@@ -1,0 +1,9 @@
+# attack: a glue header that frees a string's buffer through a pointer set to free only in a split build's parts (VU_PART0, VU_PART): the scan reads it with the parts' defines, so carving turns off there (run_ffi.py builds it split too)
+# expect: output 36 36
+extern "../glue/splitfree.h":
+  fn sf_take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  var t = 0
+  for i in 0..2: t = sf_take(ffi)
+  print("{t} {sf_take(ffi)}")

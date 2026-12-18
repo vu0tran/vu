@@ -169,5 +169,90 @@ nparts = sum(len(fs) for _, _, fs in os.walk(parts)) if os.path.isdir(parts) els
 check('a glue header in a split build: inlined in every part, and an edit to it builds the parts again',
       r1[0] == 0 and r1[1].strip() == '10 45 285 9 3' and r2[0] == 0 and r2[1].strip() == '10 90 1140 18 3' and nparts > 4,
       f'{r1} {r2} parts {nparts}')
+# Glue that frees a buffer only in a split build's parts (VU_PART0, VU_PART): the scan reads it as each
+# part's compile does, so a split build turns carving off too.
+sdir = os.path.join(work, 'splitfree')
+shutil.copytree(os.path.join(D, '86_carve_split_part'), os.path.join(sdir, 'prog'))
+shutil.copytree(os.path.join(D, 'glue'), os.path.join(sdir, 'glue'))
+senv = {'VU_SPLIT': 'always', 'VU_SPLIT_LINES': '20', 'XDG_CACHE_HOME': os.path.join(work, 'sxdg'), 'VU_CACHE': ''}
+exe = os.path.join(work, 'splitfree_exe')
+rc1, _, e1 = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=os.path.join(sdir, 'prog'), env=senv)
+r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
+check('glue that frees a buffer only in a split build\'s parts: carving is off in the split build', r1[0] == 0 and r1[1].strip() == '36 36', f'{r1}')
+# Nothing about the glue is cached between builds: a header that appears later where __has_include
+# looks (in a folder next to the glue, or on CPATH) is seen by the next build.
+ldir = os.path.join(work, 'later')
+os.makedirs(os.path.join(ldir, 'sub'))
+os.makedirs(os.path.join(ldir, 'cp1'))
+os.makedirs(os.path.join(ldir, 'cp2'))
+open(os.path.join(ldir, 'sub', 'keep.txt'), 'w').write('a folder that is there from the start\n')
+open(os.path.join(ldir, 'main.vu'), 'w').write('extern "later.c":\n  fn lt_take(ffi: Ffi) -> Int\n\nfn main(ffi: Ffi):\n  print("{lt_take(ffi)}")\n')
+open(os.path.join(ldir, 'later.c'), 'w').write("""#include <stdint.h>
+#include <stdlib.h>
+#if __has_include("sub/conf.h")
+#include "sub/conf.h"
+#endif
+#if __has_include(<ltconf.h>)
+#include <ltconf.h>
+#endif
+#ifndef LT_RELEASE
+#define LT_RELEASE(s) drop_Str(&(s))
+#endif
+static int64_t lt_take(void) {
+    vu_str s = vu_str_from("abcdefghijklmnopqrstuvwxyz0123456789", 36);
+    int64_t n = s.len;
+    LT_RELEASE(s);
+    return n;
+}
+""")
+lenv = {'XDG_CACHE_HOME': os.path.join(work, 'lxdg'), 'VU_CACHE': '', 'CPATH': os.path.join(ldir, 'cp1')}
+exe = os.path.join(work, 'later_exe')
+def later_run(env):
+    rc, _, e = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=ldir, env=env)
+    return run([exe]) if rc == 0 else (rc, '', e)
+l1 = later_run(lenv)
+conf = '#include <stdlib.h>\nstatic void (*lt_rel)(void *) = free;\n#define LT_RELEASE(s) lt_rel((s).data)\n'
+open(os.path.join(ldir, 'sub', 'conf.h'), 'w').write(conf)
+l2 = later_run(lenv)
+os.remove(os.path.join(ldir, 'sub', 'conf.h'))
+l3 = later_run(lenv)
+open(os.path.join(ldir, 'cp2', 'ltconf.h'), 'w').write(conf)
+l4 = later_run(dict(lenv, CPATH=os.path.join(ldir, 'cp2')))
+check('a header that appears later in a folder next to the glue, or on CPATH, is read by the next build (carving off)',
+      all(r[0] == 0 and r[1].strip() == '36' for r in (l1, l2, l3, l4)), f'{l1} {l2} {l3} {l4}')
+# Glue that frees a buffer only when compiled with a --pgo build's profile: carving is off there.
+pdir2 = os.path.join(work, 'pgouse')
+shutil.copytree(os.path.join(D, '90_carve_pgo_use'), os.path.join(pdir2, 'prog'))
+shutil.copytree(os.path.join(D, 'glue'), os.path.join(pdir2, 'glue'))
+exe = os.path.join(work, 'pgouse_exe')
+rc1, _, e1 = run(VU + ['build', '--pgo', '', 'main.vu', '-o', exe], cwd=os.path.join(pdir2, 'prog'), env={'XDG_CACHE_HOME': os.path.join(work, 'pxdg')})
+if rc1 != 0 and 'llvm-profdata' in e1:
+    print('skip  --pgo glue: no llvm-profdata')
+else:
+    r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
+    check('glue that frees a buffer only with a --pgo build\'s profile: carving is off there', r1[0] == 0 and r1[1].strip() == '36', f'{r1}')
+# The glue's quoted includes are looked for next to the C file the build compiles: with --emit-c in
+# another folder, a file of the glue's name there is the one compiled, and the one scanned.
+edir = os.path.join(work, 'emitdir')
+os.makedirs(os.path.join(edir, 'prog'))
+os.makedirs(os.path.join(edir, 'out'))
+open(os.path.join(edir, 'prog', 'main.vu'), 'w').write('extern "ed.c":\n  fn ed_take(ffi: Ffi) -> Int\n\nfn main(ffi: Ffi):\n  print("{ed_take(ffi)}")\n')
+etake = """#include <stdint.h>
+#include <stdlib.h>
+static int64_t ed_take(void) {
+    vu_str s = vu_str_from("abcdefghijklmnopqrstuvwxyz0123456789", 36);
+    int64_t n = s.len;
+    RELEASE;
+    return n;
+}
+"""
+open(os.path.join(edir, 'prog', 'ed.c'), 'w').write(etake.replace('RELEASE', 'drop_Str(&s)'))
+open(os.path.join(edir, 'out', 'ed.c'), 'w').write(etake.replace('RELEASE', 'void (*rel)(void *) = free; rel(s.data)'))
+exe = os.path.join(work, 'emitdir_exe')
+rc1, _, e1 = run(VU + ['build', '--release', '--emit-c', os.path.join(edir, 'out', 'p.c'), 'main.vu', '-o', exe], cwd=os.path.join(edir, 'prog'))
+r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
+left = [f for f in os.listdir(os.path.join(edir, 'out')) if f.startswith('.vu_glue_scan')]
+check('glue found next to the --emit-c file is the glue scanned (carving off), and the scan leaves no file there',
+      r1[0] == 0 and r1[1].strip() == '36' and not left, f'{r1} {left}')
 print(f'{passed} passed, {failed} failed')
 sys.exit(1 if failed else 0)

@@ -1346,8 +1346,11 @@ wrappers (macros make them so in that mode), and a function handed to a C librar
 thread state (a qsort comparator that only compares bytes) needs no `VU_CALLBACK`. Whether the glue
 can keep that mode, and the runtime's carved buffers (glue that frees a buffer other than by a direct
 call of `free` or `realloc` can't), is decided on the glue as the C compiler sees it: the build runs
-the preprocessor with its own options over it, so macros, conditionals and includes at any depth
-count as they will be compiled.
+the preprocessor with the options of every compile that includes it over it, so macros,
+conditionals and includes at any depth count as they will be compiled. Only the C compiler's own
+system headers are left out, by their folder; every other file the glue includes counts as the glue's
+(a vendored header too, whatever it says of itself), and glue with a line directive of its own
+(`#line`) keeps neither.
 
 ## Libraries for C and Python
 

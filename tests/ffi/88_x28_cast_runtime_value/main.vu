@@ -1,0 +1,17 @@
+# attack: a runtime function taken as a value behind a cast, `(void (*)(vu_str *))drop_Str` (a pointer could reach a library thread): VU_FTL_X28 turns off (mode 0), and a string-making thread's strings are right
+# expect: output 0 true 11700
+extern "../glue/castrt.c":
+  fn mode(ffi: Ffi) -> Int
+  fn run_thread(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  print("{mode(ffi)} {t > 0} {run_thread(ffi)}")

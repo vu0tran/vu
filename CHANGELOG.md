@@ -37,8 +37,8 @@ nested `(pthread_create)(...)` and a `(` in a string hiding what followed, a `he
 `CAT(pthread_, create)`). So both scans were redone on the preprocessor's output: at build time, the
 program's C up to its glue includes runs through the same C compiler with the build's own options and
 `-E` (comments, conditionals, includes at any depth, token pasting and macros as the build does them),
-and the result is read as C tokens, only from lines of the glue's own files (linemarkers without the
-system-header flag).
+and the result is read as C tokens, only from lines of the glue's own files (every file but the C
+compiler's system headers; see the second review below).
 - **Carving** goes off on any name, anywhere, among free, realloc, reallocf, reallocarray,
   `__builtin_free`/`__builtin_realloc`, malloc_size, malloc_usable_size, getline, getdelim, cfree,
   free_sized, `__libc_free`..., dlopen/dlsym (code compiled apart), and `malloc_zone_*` but statistics
@@ -59,10 +59,42 @@ system-header flag).
   registers).
 - **vu_atexit** keeps a growing stack: each call registers one shared runner with atexit and pushes
   the function, so they run in the order atexit would run them, as many as atexit takes.
-- Each scan's result is cached in `~/.cache/vu/gluescan` by the C compiler's `--version`, this
-  compiler's binary, the options and the C, checked against every glue file read (and its folder's
-  names). The step costs about 50 ms (clang -E of the runtime's 780 KB); a cache hit about half.
-  `VU_GLUE_WHY=1` prints why a mode was turned off.
+- Nothing is cached: every build with glue scans it, each scan a clang -E of the runtime's 780 KB
+  (about 30 ms of CPU, 80-90 ms wall on this loaded machine), plus one `cc -E -v` for the system's
+  folders; one to four scans a build (vlint and vtsc, split builds whose glue enters the allocator's
+  header, take four). `VU_GLUE_WHY=1` prints why a mode was turned off.
+
+**The second review** broke the scan six ways, each now an ffi case that fails on the first scan's
+compiler (a7a7483bc) and passes:
+- *Glue could call itself a system header.* A hand-written `# 1 "/usr/include/fake_sys.h" 3`, a
+  `#pragma GCC system_header` or `_Pragma("GCC system_header")` in a vendored header hid what followed
+  (`(pthread_create)` as a value: a segfault; `{ free }` in a table: an abort). Now a line is the
+  system's only when its file lies, by path (`.`/`..` resolved), under a folder the C compiler searches
+  for `<...>` on its own: asked of it with `-E -v` and only the options that choose them (sysroot,
+  target), without -I, -isystem, -F or CPATH (gs_sysdirs). Linemarker flags and pragmas are ignored,
+  and glue whose files have a line directive of their own (`#line`, `# 12 "f"`, also behind a
+  comment, a splice, `%:` or `??=`) keeps neither mode. ffi 79-82.
+- *Parenthesized declarators* (`static int (pc_cmp)(...)`, `static void *(pw_worker)(void *)`) weren't
+  the glue's functions: now a top-level name followed by `)`s and then `(` is, unless it's `(*name)(`,
+  and a definition may end in more of its declarator (`void (*f(int))(int) {`). Any name starting
+  `pthread_create` or `thrd_create` (`pthread_create_suspended_np`, `..._from_mach_thread`) turns x28
+  off. ffi 83, 84.
+- *A member named like the wrapper* (`s.vu_thread_create(&t, NULL, worker, &out)` holding
+  pthread_create_suspended_np) counted as the wrapper: now the wrappers' argument exemption holds only
+  when every use of those names in the glue is a plain call (not after `.`, `->`, `*` or a type).
+  ffi 85.
+- *The cache went stale*: a header added later where `__has_include("sub/conf.h")` looks, in a folder
+  that was already there, or one on `CPATH` (the environment wasn't in the key). The cache is gone.
+  run_ffi.py's "a header that appears later" check.
+- *Split builds* compile the glue with `VU_PART0` (part 0) and `VU_PART` (the rest), which the scan
+  never defined. The scan now runs once per compile that includes the glue (glue_sets): a split
+  build's two kinds of part, each with the program's top included from a file of its own as the parts
+  have it, a `--pgo` build's training compile (`-fprofile-generate`) and its last
+  (`__LLVM_INSTR_PROFILE_USE`, which clang defines there), and every option of the build, those
+  after the C file too (`--lib`'s `-fPIC`); a mode is kept only if every scan allows it. ffi 86 and
+  run_ffi.py's split check.
+- *A runtime function behind a cast*, `(void (*)(vu_str *))drop_Str`, wasn't a value: now any use of
+  one that isn't a call, a member or sizeof's is (type names such as `vu_str` aren't functions). ffi 88.
 
 Results against origin/main's compiler (both builds of each tool from the same source; 7 runs each,
 interleaved, `VU_THREADS=1`, caches off; median instructions and cycles, peak RSS; output bytes
@@ -79,7 +111,10 @@ vlint's runs are bimodal (2.35G-2.88G for the same binary, the kernel's share of
 vknip's absolute counts moved between sessions (3.5G-4.1G for the same base binary), so only
 interleaved runs compare; a 9-run round earlier the same day gave vknip -9.7%, vtsc -2.5%, vlint
 -1.5% (min). vlint's malloc share fell from 1.0% to 0.2% in `sample`, vknip's from 7.3% to about 0,
-vtsc's from 3.2% to 0.2%. vgolint carved already and has no such glue (its RSS moved both ways
+vtsc's from 3.2% to 0.2%. After the second review's fixes (3 interleaved runs against origin/main 2a962a45a's
+compiler, same tool source): vknip -7.9% instructions (cycles -9.5%, 164.7 -> 150.4 MB), vtsc -2.4%
+(cycles +1.7%, within these runs' noise; 272.8 -> 257.9 MB), vlint -1.5% (cycles -6.5%), vgolint +0.1%
+(cycles -2.6%), outputs identical; all four keep both modes. vgolint carved already and has no such glue (its RSS moved both ways
 between rounds: noise). The first version (the patched raw scans) measured the same gains.
 
 bench/llm, bench/lib and bench/workloads: all 89 programs built by both compilers. 83 have the same C
@@ -112,11 +147,24 @@ Attack rounds:
    comparator's call behind a macro in a header a folder down), 76 (a pure comparator with casts and
    ctype: kept).
 6. ffi 77 (vu_thread_create with a cast function) and 78 (`&free` two includes down): found nothing.
+7. The second review: ffi 79-86 and 88 above.
+8. Where the scan's view and the compiler's could still differ. Found three, fixed: the allocator's
+   header that `VU_MALLOC_H` puts in front changes what glue testing its guard compiles (ffi 89: a free
+   only when `_MALLOC_MALLOC_H_` is defined; the glue is now scanned once more with it, and carving goes
+   off if that scan disagrees); a `--pgo` build's last compile defines `__LLVM_INSTR_PROFILE_USE` (ffi
+   90 and run_ffi.py's --pgo check); with `--emit-c` into another folder, the glue's quoted includes
+   are looked for there first (run_ffi.py's check: the scan's C now goes next to the compiled C file,
+   named as it ends, so it is also read as the same language). Also made the same: the clang system
+   headers precompiled for a build (sys_pch) are left out with glue, since they'd come before the C the
+   glue was scanned in; a GPU build whose glue may be compiled by gcc keeps neither mode. Checked and
+   left: a split build's parts in the cache folder look for quoted includes there first (only the
+   compiler's own files are there: `head-*.h`, keyed `.c` files, objects), and `-I` written joined to
+   a relative folder isn't made absolute for those batches (as on main).
 
 Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
 for thread words, as on main; glue that starts threads by a pasted name could fool it.
 
-tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 113 passed with
+tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 139 passed with
 leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
 start there, as on origin/main). The full gate wasn't run.
 
