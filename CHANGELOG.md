@@ -64,6 +64,11 @@ Attack rounds (tests/targeted/5990-5999, each computed by a Python model):
    Variants checked against a Python model: u == 0, u < 1, u < -1, u == -2, u == -1, u < 0, starting
    from u = 0, -1 and -2 (the only differences were Python reading d[-1] where Vu stops). Haiku's
    dijkstra after the fix: 0.93G instructions, as before.
+6. (The gate's split check.) An optimized split rebuild of the compiler after 3 lines added at the
+   start of lex_lines compiled 5 parts, not 4: IxhScan's field default `at: Int = -1` is computed
+   in ixh_no with the type's line (`vu_neg(1, VU_L(29272))`), absolute, not relative to ixh_no, so
+   ixh_no's part changed with any edit above the type. The default is 0 now (ixh_no's at is never
+   read); 4 parts again.
 
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 
