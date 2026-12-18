@@ -289,7 +289,11 @@ fn body_fact(var g: tc.Prog, fs: Fs, var e: E, o: Int, pure: Bool) -> Bool:
 # in place. (An answer depends only on the function: see body_fact.)
 fn pk_facts(var g: tc.Prog, fs: Fs, var e: E, dep: Int) -> Shared[{Str: Int}]:
   let path = g.pk[dep].path + ""
+  if tc.in_cycle(&g, fs, path): return share(no_facts())
   return g.pfacts.get("F\n" + path) else body_facts(&g, fs, &e, dep)
+
+fn no_facts() -> {Str: Int}:
+  return {}
 
 fn body_facts(var g: tc.Prog, fs: Fs, var e: E, dep: Int) -> {Str: Int}:
   var out: {Str: Int} = {}

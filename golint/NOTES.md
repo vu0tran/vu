@@ -188,17 +188,46 @@ settings.
 
 - golangci-lint's loader parses each file without AllErrors; a package with errors (its own go
   list errors, parse errors, type errors) is "ill-typed", its errors become `typecheck` issues
-  (pkgerrors: no position means line 1 of GoFiles[0], text ": " + error) and the runner cancels the
-  others, so a run with one reports typecheck issues alone. vgolint: `lint_one` sends a package with
-  a file parse.vu rejects (or two package names: `mixed_packages`) to `parse_failed` (perr's
-  errors), Res.errs `TC_ERR`; run_lint then reports the typecheck issues of every such package
-  alone, plus, when a linter loads types (`cfg.needs_types`), the go command's compile errors of
-  those packages (`require_compiled`).
-- Strict runs (`CI`, `VGOLINT_REQUIRE_ALL`) with a types linter run `go list -e -export` with
-  `compile_tmpl()` (each package's Error and DepsErrors, Go-quoted: `go_strings`), mapped in
-  `require_compiled` as go/packages and golangci-lint map them; `add_parse_issues` adds the parse
-  errors of those packages. `tools/tc_cmp.sh VGOLINT DIR PKG...` compares a case folder under four
-  linter sets, strict and not.
+  (pkgerrors: no position means line 1 of GoFiles[0], text ": " + error). Only those are printed
+  then, whatever the package: pkg/result/processors/invalid_issue.go keeps the typecheck issues
+  alone when there is any. Which packages have some: pkg/goanalysis/runner.go analyzes a package
+  once its imports are done, and the first one whose analysis fails calls cancel()
+  (runner_loadingpackage.go, analyze), so an importer of a failing package of the patterns is never
+  reported, and of the others those whose analysis started first (timing). A dependency outside
+  the patterns has no analysis to fail (runner_checker.go: no needAnalyzeSource): its importers
+  fail in go/types, "could not import P (its first error)", nested when P fails through its own
+  imports (P is type-checked from source, its export data missing: loadImportedPackageWithFacts).
+  vgolint: `lint_one` sends a package with a file parse.vu rejects (or two package names:
+  `mixed_packages`) to `parse_failed` (perr's errors), Res.errs `TC_ERR`; run_lint then reports the
+  typecheck issues of every such package alone, plus, when a linter loads types
+  (`cfg.needs_types`), the go command's compile errors of those packages (`require_compiled`).
+- Strict runs (`CI`, `VGOLINT_REQUIRE_ALL`) with a types linter run `go list -e -export -deps` with
+  `compile_tmpl()` (P: each package of the patterns' folder, files and imports; E/D: its Error and
+  DepsErrors; Q/F/G: a dependency's imports, files and error), mapped in `compiled_issues` as
+  go/packages and golangci-lint map them: the import of a dependency failing without a position as
+  go/types reports it (`first_error`: the dependency's own error, else its first failing import in
+  its files' order, recursively), then `first_failing` (the runner's cancel: the packages estimated
+  to fail first, `est_time`); `add_parse_issues` adds the parse errors of those packages.
+  `tools/tc_cmp.sh VGOLINT DIR PKG...` compares a case folder under four linter sets, strict and not.
+- Other runs: `go_probe` (a task started with the workers, waited for before `report`) asks the go
+  command only when a package could fail to build: it reads the linted files' import clauses (from
+  main's sources in a cached run) and those of the module's packages they import, then decides: an
+  import cycle (`has_cycle`, `test_cycle` for a package's own tests), an import of the module or the
+  standard library with no folder, an imported package nothing builds in; the other modules'
+  imports' dependencies (`go list -e -deps`, cached as `g<hash>` in vgolint's cache folder under the
+  imports, go.mod, go.sum and the build context) for the packages with cgo files and those that
+  don't load; the cgo packages built (`go list -e -export`). Only a failure there runs the strict
+  compile. Linters that only parse (and formatters alone): golangci-lint's loader runs `go list
+  -compiled` (cgo runs, no export data, no imports): the linted cgo packages and cycles only, D lines
+  ignored, no import graph in `first_failing`. `VGOLINT_GO_PROBE=0` turns it off, `VGOLINT_T=1`
+  prints its steps.
+- An import cycle outside strict runs: the facts worked out from a module package's bodies for its
+  importers (ssa's `pk_facts`, sc_g4's pairs, contextcheck's) skip a package in a cycle
+  (`tc.in_cycle`, answered once in pfacts): working its facts out would ask the Memo for its own.
+- load.vu's `good_constraints` drops a file importing "C" when cgo is off (`@cgo=0`), as go/build.
+- `tools/gocases.sh VGOLINT` runs `tools/gocases/` (each folder a module, `.go.in` files, `args`,
+  `env`), plain and with CI=true, against `out.want` from `tools/gowant.sh GOLANGCI_LINT`; keep only
+  cases golangci-lint answers the same way on every run (one failing package, or one clearly first).
 
 ## Helpers in sc.vu
 
@@ -230,6 +259,7 @@ These read the session's scratch folder (`tools/env.sh` sets `$S` and Go's envir
 | `bench2.sh DIR...`, `bench_edit.sh` | wall time, cold and cached; after editing one file |
 | `gen_lintersdb.py`, `gen_misspell.py`, `gen_ssadata.py`, `gen_zx.py` | generated tables (`gen_zx.py ZXCVBN_DIR OUT.vu`: zxcvbn-go v1.0.4's word lists and keyboards for gosec's G101) |
 | `parity.sh DIR ARGS...` | `GCL=` golangci-lint, `VGL=` vgolint: both in DIR with ARGS, text then JSON, stdout, stderr and exit code compared (`OUT=` keeps the outputs) |
+| `gocases.sh VGOLINT`, `gowant.sh GOLANGCI_LINT` | `tools/gocases/`: packages the go command can't build (cgo, cycles, missing imports), plain and CI=true, against golangci-lint's output |
 | `variants.sh VGOLINT` | `tools/variants/` (an external test importing a package that imports the tested one) with -j 1 to 4: must find nothing |
 
 The x/ modules comparison (`gox/cmp.py`) is in the scratch folder too.
