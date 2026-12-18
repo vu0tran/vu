@@ -1,0 +1,12 @@
+# attack: a wrapped index whose dividend goes below 0 ((c - 1) % w is -1 at c = 0): the proof's check fails, and the read stops as before
+# expect: panic index -1 out of bounds for a list of length 12
+fn main():
+  var xs: [Int] = []
+  for i in 0..12: xs.push(i)
+  let w = 4
+  var s = 0
+  for r in 0..3:
+    for c in 0..w:
+      let lf = (c - 1) % w
+      s += xs[r * w + lf]
+  print("{s}")
