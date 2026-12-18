@@ -9005,6 +9005,9 @@ fn g_un(var g: G, e: Node, expect: Str) -> CT:
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "can't negate a " + tn(c.ty))
     if c.ty == "Int":
       if g.plain_idx.get(e.id, "") == "#": return CT("(-(int64_t)" + c.code + ")", c.ty)
+      # (a literal 0..2^63-1 negates without overflow: no check, and no line number that would tie a
+      # function's C to where a struct field's default was written; split builds key parts on their C)
+      if e.kids[0].k == "int" and e.kids[0].ival >= 0: return CT("(-(int64_t)" + c.code + ")", c.ty)
       if g.spec: return CT("vu_vf_neg(" + c.code + ", " + g.spec_flag + ")", c.ty)
       rep_check(&g, e.line, "'-' overflow")
       return CT("vu_neg(" + c.code + ", {lnc(e.line)})", c.ty)

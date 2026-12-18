@@ -7,6 +7,15 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A negated literal is a constant (no overflow check, no line number in its function's C)
+
+`-1` (and any negated Int literal 0..2^63-1) was emitted as `vu_neg(1, VU_L(line))`: a checked negation at
+run time, carrying the line it was written on. For a struct field's default that line is the type's, so the
+C of every function that builds the struct changed when lines were added above the type, and a split
+build recompiled its part (the gate's run_split.sh rebuild check: 5 parts instead of 4 after the heap
+rewrite added `at: Int = -1`). Now `(-(int64_t)1)`. A negated variable keeps its check (`-x` of Int's
+minimum still stops). Tests 6240 (folded values, from Python), 6241 (the variable's overflow).
+
 ## vgolint: the go command's errors outside strict runs (cgo, cycles, missing imports; branch vgolint-cgo)
 
 golangci-lint 2.14.0's loader always has the go command build the packages, so a package it can't
