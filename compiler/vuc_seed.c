@@ -180281,4 +180281,4 @@ VU_FN VU_CLONE void fn_or_names(T_G *restrict v_g, vu_str *restrict v_t, vu_str 
     #line 18637 "vuc.vu"
     drop_M3_StrStr(&v_first);
 }
-#include "vuc_seed_tail.h" /* 3670956584 */
+#include "vuc_seed_tail.h" /* 486244981 */

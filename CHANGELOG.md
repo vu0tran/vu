@@ -7,7 +7,7 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
-## A split of a call's text keeps views of it; short slices in one 16-byte load (calc -13% cycles, lru -28%)
+## A split of a call's text keeps views of it; short slices in one 16-byte load; pipelines over a var split's views (calc -13% cycles, lru -28%, brackets -13%)
 
 `let lines = read_all(os).split("\n")` copied each piece into a buffer of its own, then freed the text:
 the text has no name, so the views a variable's split gets (and the streamed loop over them,
@@ -27,15 +27,22 @@ bench/llm, built with #196 and with this (instructions, best of 2, same output):
 24.7 G -> 23.0 G, cycles 9.41 G -> 8.18 G, 653 -> 169 MB (Rust: 4.4 G cycles, 169 MB); on the suite's
 input 0.834 G -> 0.779 G, 25 -> 9 MB. Haiku's lru 3.83 G -> 2.75 G, 217 -> 101 MB; topo 0.766 G -> 0.627 G,
 143 -> 113 MB; roman 1.216 G -> 1.083 G, 67 -> 10 MB; csvsum 1.645 G -> 1.581 G, 89 -> 38 MB; dijkstra
-+1% instructions, -0.5% cycles, 206 -> 160 MB; Opus's csvsum -3.2%. Worse: brackets (all three models)
-+5.4% to +6.7% instructions, +1% to +4% cycles: its 1.5M lines, longer than 16 bytes, each now call
-vu_str_piece_g. Sonnet's bst 36 -> 38 MB. The other programs of bench/llm, bench/lib and
++1% instructions, -0.5% cycles, 206 -> 160 MB; Opus's csvsum -3.2%. Sonnet's bst 36 -> 38 MB.
+
+That made brackets (all three models) 5-7% worse in instructions: its lines are copied, each through
+vu_str_piece_g. Why they were copied: `for line in lines: print(check(line))` with check pure is a
+parallel pipeline, whose chunks loop over `lines[a..b]`, and a var split's pieces stay views only where
+the list is named as ls[i], ls.len, its methods or `for x in ls` (sv_uses_ok, c4_stmt.vu): a loop over a
+slice of it now counts as one over it. brackets against #196: Opus's 0.817 G -> 0.710 G instructions,
+0.334 G -> 0.303 G cycles, 93 -> 61 MB; Haiku's -13.5%, Sonnet's -14.8%, the same memory. The other programs of bench/llm, bench/lib and
 bench/workloads: within 1%.
 
 Attack round: 5965_split_call_text (against Python, and under the sanitizers): pieces returned, pushed
 into a list that outlives the block, made in a loop, a var pushed, sorted and truncated, a strip() view
 of a variable that then changes, a whitespace split, a closure, moved into a list, and every slice of
-300 views. Found nothing.
+300 views. Found nothing. 5966_split_var_pipeline: views under two parallel pipelines over 40,000
+lines, owned strings pushed and the list sorted, the text replaced after the loops (against Python,
+the sanitizers, and TSan with 8 threads): found nothing.
 
 ## A lent string's view copies itself only when its own field changes (bench/llm calc -29%)
 
