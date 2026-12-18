@@ -7,6 +7,56 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A minimum search repeated over lists the loop changes, through a heap (bench/llm dijkstra: Haiku's 680x Rust's time -> 1.1x its instructions)
+
+The two largest single-thread gaps to Rust in bench/llm were algorithms, not code. Haiku's dijkstra
+(and Sonnet's second one) find the next node by scanning all n of them (`for v in 0..n: if not
+done[v] and dist[v] < best: best = dist[v]; u = v`), O(n^2) on 200,000 nodes, where the Rust
+programs pop a binary heap. Opus's bst answers each `height` by walking the whole tree, where its
+Rust keeps a height in every node (Haiku's and Sonnet's Rust walk the tree too and are on par with
+their Vu); no transformation turns a recursive walk into a field kept up to date, so bst is left as
+it is.
+
+The search is a pattern with a sound rewrite (ixh_loop, c4_stmt.vu). A loop L whose body holds one
+such search (`d[v] < best` or `best > d[v]` with `best = d[v]` and optionally `u = v`; or
+`u == -1 or d[v] < d[u]` with `u = v`), over 0..hi, whose other test terms read only lists at v,
+literals and constants (no arithmetic), and which changes d and those lists only by stores of an
+element (`d[x] = e`, `d[x] += e`: no call, method, &, closure or new name sees them; the stored value
+changes nothing the index reads), gets a lazy heap of (key, position) pairs (vu_ixh, rt/runtime.c).
+Every such store in L is followed by a push of the position's current key, so each position that
+passes the test has an entry with its key; the search drops top entries whose key or test no longer
+holds, then runs its if once at the top's position: the least key at its first position, which leaves
+best and u as the scan's last hit does. The search runs as written when hi isn't d.len, the lists'
+lengths differ, form B's u isn't -1, or the stores since the last search are more than one in 16
+positions (a push costs about what 16 positions of the vectorized scan, amin_loop, do: a dense Prim
+whose every pass lowers every key went 45M -> 268M cycles before that test, 45M -> 48M after). Past
+2 * d.len + 64 entries the heap is dropped and filled again by the next search.
+
+| bench/llm, VU_THREADS=1 (machine loaded) | instructions before | after | Rust | cycles before | after | Rust |
+|---|---|---|---|---|---|---|
+| Haiku dijkstra (200,000 nodes, 1M edges) | 226.9G | 0.935G | 0.834G | 218.7G | 0.81G | 0.34-0.49G |
+| Sonnet v2 dijkstra | 217.9G | 0.896G | | 41.9G | 0.60G | |
+
+The 86 programs of the regression set (bench/llm, bench/lib, bench/workloads) otherwise moved
+within noise (-2.1% to +1.5% instructions, the same output); only these two have the pattern.
+
+Attack rounds (tests/targeted/5990-5997, each computed by a Python model):
+1. Dijkstra over several sources with weights 0..4 (ties: the visiting order hashed), Prim in form B
+   over a dense matrix, raised keys and [Int] marks set back to 0, a threshold best, ranges shorter
+   than d on some passes, 400 stores between searches, marks one longer than d: no wrong result.
+   Found: a store whose value calls `next(&seed)` (any & in it) turned the heap off for the loop;
+   now only a & or method on a name the index reads does.
+2. A store past the end (same panic and line), d a var parameter over 0..d.len, keys at both ends
+   of Int, a return inside the loop (LSan clean), form B with u starting at 0, a list pushed in the
+   loop, a for-each loop around the search: nothing found.
+3. An element changed through `bump(&d[i])`: the walk took `&d[i]` for a read, so the heap missed the
+   change and the search returned the wrong node (15927370 instead of 4157004550). Fixed: an & of
+   the lists makes the loop keep its search as written. Constants in the test are now checked to be
+   constants no name in the loop shadows; lists bound by for/if/match (kind ref) and views are left
+   alone.
+4. A test of several terms in any order (an or of two lists, `d[v] != 7`, a constant), the search
+   in an inner loop of a while, marks flipped with `not`: nothing found.
+
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 
 Game of Life on a torus reads `g[up * w + (c + w - 1) % w]`: the column wraps through a `let lf =
