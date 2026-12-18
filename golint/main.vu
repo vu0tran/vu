@@ -49,6 +49,7 @@ import doc
 import lintersdb
 import lints
 import tail_b
+import exstruct4
 import tail_core
 import rx
 import upstream
@@ -1982,6 +1983,9 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   if "gci" in c.fmt_enabled or cfg.is_enabled(c, "gci"): metafmt.gci_env(&c, fs, os)
   if cmd == "run" and cfg.is_enabled(c, "gci") and metafmt.gci_opts(c).err.len > 0:
     eprint("level=error msg=\"[linter] gci: create analyzer: " + metafmt.gci_opts(c).err.replace("\"", "\\\"") + "\"")
+    exit(3)
+  if cmd == "run" and exstruct4.config_error(c) != "":
+    eprint("level=error msg=" + sc_g1.go_quote("[linter] " + exstruct4.config_error(c)))
     exit(3)
   if cmd == "run" and cfg.is_enabled(c, "gofumpt") and metafmt.fumpt_warning(c).len > 0:
     # (once for the linter, once for the fixer's MetaFormatter)
