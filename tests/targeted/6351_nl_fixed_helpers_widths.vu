@@ -1,0 +1,27 @@
+# attack: one helper read with grids at 1, 2 and 4 bytes and an 8-byte list (each call its own width), with negatives
+# expect: output -814341717 821257709 642737561 999998789 0 29999 2143830 12000000000
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for i in 0..xs.len: t = (t * 3 + xs[i]) % 1000000007
+  return t
+
+fn biggest(xs: [Int], from: Int) -> Int:
+  var m = xs[from]
+  for x in xs:
+    if x > m: m = x
+  return m
+
+fn main():
+  let h = 300
+  let w = 240
+  var a: [Int] = [0] * (h * w)
+  var b: [Int] = [0] * (h * w)
+  var c: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for k in 0..w:
+      a[r * w + k] = 0 - (k % 128)
+      b[r * w + k] = (r * k) % 30000
+      c[r * w + k] = r * k * 30
+  var d: [Int] = []
+  for i in 0..5: d.push(i * 3000000000)
+  print("{total(a)} {total(b)} {total(c)} {total(d)} {biggest(a, 5)} {biggest(b, 0)} {biggest(c, 1)} {biggest(d, 2)}")

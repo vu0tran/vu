@@ -5461,6 +5461,90 @@ static void vu_nreserve(vu_nl *l, unsigned w, int64_t n, int line) {
     l->cap = c;
 }
 static inline __attribute__((always_inline)) void vu_nl_free(vu_nl *l, unsigned w) { vu_lfree(l->p, (size_t)l->cap << VU_NLB(w)); }
+/* ---- An [Int] kept narrow at a width fixed when it's compiled (nl_fixed in c4_stmt.vu): every value
+   it can ever hold is proven to fit in 1, 2 or 4 bytes (the element facts of its function, elem_facts),
+   so the width is a constant in the C, never tested, never changed, and the list is that narrow
+   whatever its size: no VU_NL_MIN, no loop copies. Stores and pushes put the value without a test; in
+   builds with VU_TRACE or VU_MALLOC (vu run, --debug, --san, --malloc) each one checks the proof
+   (VU_NL_FCHK), which a value that doesn't fit stops with an internal error instead of truncating. */
+#if defined(VU_TRACE) || defined(VU_MALLOC)
+__attribute__((noinline, cold)) static void vu_nl_fbad(int64_t v, unsigned w) {
+    vu_fail(0, "internal error: %lld stored into a list kept at %d bytes an element", (long long)v, 1 << w);
+}
+#define VU_NL_FCHK(v, w) do { if (__builtin_expect(!vu_nfits((v), (w)), 0)) vu_nl_fbad((v), (w)); } while (0)
+#else
+#define VU_NL_FCHK(v, w) ((void)0)
+#endif
+/* [v] * n at width w (fixed), into l (a copy of the header: VU_NL_OUT) */
+VU_ONCE void vu_nrepf_(vu_nl *l, int64_t v, int64_t n, unsigned w, int line);
+#ifndef VU_PART
+VU_ONCE void vu_nrepf_(vu_nl *l, int64_t v, int64_t n, unsigned w, int line) {
+    l->p = NULL;
+    l->len = l->cap = 0;
+    VU_NL_FCHK(v, w);
+    if (n <= 0) return;
+    if (n > (int64_t)(PTRDIFF_MAX / 8)) vu_fail(line, "list of %lld x %lld elements is too large", 1LL, (long long)n);
+    l->p = vu_lalloc((size_t)n << w);
+    l->len = l->cap = n;
+    if (w == 0 || v == 0) memset(l->p, (int)(uint8_t)v, (size_t)n << w);
+    else for (int64_t i = 0; i < n; i++) vu_nput(l->p, w, i, v);
+}
+#endif
+#define vu_nrepf(L, v, n, w, line) ((void)VU_NL_OUT((L), (vu_nrepf_(&vu_lc_, (v), (n), (w), (line)), 0u)))
+/* A push that finds the buffer full (fixed width w): twice the room, as a list's push makes. */
+__attribute__((noinline)) VU_ONCE void vu_nl_growf(vu_nl *l, unsigned w);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_nl_growf(vu_nl *l, unsigned w) {
+    if (l->cap > (int64_t)(PTRDIFF_MAX >> w) / 2) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : (w >= 2 ? 4 : (int64_t)16 >> w);
+    l->p = vu_lgrow(l->p, (size_t)l->cap << w, (size_t)c << w, (size_t)l->len << w);
+    l->cap = c;
+}
+#endif
+static inline __attribute__((always_inline)) void vu_npushf(vu_nl *l, unsigned w, int64_t v) {
+    VU_NL_FCHK(v, w);
+    if (__builtin_expect(l->len == l->cap, 0)) (void)VU_NL_OUT(l, (vu_nl_growf(&vu_lc_, w), 0u));
+    vu_nput(l->p, w, l->len++, v);
+}
+static inline __attribute__((always_inline)) void vu_nsetf_u(vu_nl *l, unsigned w, int64_t i, int64_t v) {
+    VU_NL_FCHK(v, w);
+    vu_nput(l->p, w, i, v);
+}
+/* x = y between a list kept at fixed width and an [Int] that isn't (nl_move in c4_stmt.vu, where one
+   of the two couldn't be kept narrow): s (its elements 8 bytes, or w bytes for vu_nl_to8) copied into
+   d at the other width, s's buffer freed. */
+VU_ONCE void vu_nl_from8(vu_nl *d, unsigned w, vu_nl *s);
+VU_ONCE void vu_nl_to8(vu_nl *d, vu_nl *s, unsigned w);
+#ifndef VU_PART
+VU_ONCE void vu_nl_from8(vu_nl *d, unsigned w, vu_nl *s) {
+    d->p = NULL;
+    d->len = d->cap = 0;
+    if (s->len > 0) {
+        d->p = vu_lalloc((size_t)s->len << w);
+        for (int64_t i = 0; i < s->len; i++) { int64_t v = ((const int64_t *)s->p)[i]; VU_NL_FCHK(v, w); vu_nput(d->p, w, i, v); }
+        d->len = d->cap = s->len;
+    }
+    if (s->p) vu_lfree(s->p, (size_t)s->cap << 3);
+    s->p = NULL;
+    s->len = s->cap = 0;
+}
+VU_ONCE void vu_nl_to8(vu_nl *d, vu_nl *s, unsigned w) {
+    d->p = NULL;
+    d->len = d->cap = 0;
+    if (s->len > 0) {
+        d->p = vu_lalloc((size_t)s->len << 3);
+        for (int64_t i = 0; i < s->len; i++) ((int64_t *)d->p)[i] = vu_nat(s->p, w, i);
+        d->len = d->cap = s->len;
+    }
+    if (s->p) vu_lfree(s->p, (size_t)s->cap << w);
+    s->p = NULL;
+    s->len = s->cap = 0;
+}
+#endif
+static inline __attribute__((always_inline)) void vu_nsetf(vu_nl *l, unsigned w, int64_t i, int64_t v, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    vu_nsetf_u(l, w, i, v);
+}
 /* The drop of a narrow list made fresh on each pass of a loop (spare_prep and nl_let in c4_stmt.vu):
    its buffer goes back to the loop's spare, an [Int]'s (data, cap in 8-byte elements), when its bytes
    are a whole number of those and it is kept as a list's would be (vu_spare_put_*: at most

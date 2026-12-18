@@ -7,6 +7,83 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## [Int] grids proven small are kept at 1, 2 or 4 bytes from the start (Game of Life: -3 to -11% cycles, half the memory)
+
+A narrow `[Int]` (one the rest of its block only indexes, pushes to, sorts and loops over) started at 8
+bytes an element and moved down only once it had 2^20 elements (`VU_NL_MIN`), with loop copies per
+width. Every Game of Life in `bench/llm` keeps two 400x400 grids of 0s and 1s: 160,000 elements, far
+under the threshold, so they stayed 8 bytes (1.28 MB each, where Rust's are `u8`). Most of them also
+weren't narrow at all: each generation ends with `swap(&g, &nx)` or `g = ng`, and the scan refused a
+list passed with `&` or assigned.
+
+**Changed** (c4_stmt.vu, c3b_calls.vu, rt/runtime.c):
+
+- `nl_fixed`: of a block's narrow lists, those whose every value is proven to fit (`elem_facts`, the
+  per-function element ranges: their `[c] * n` or `[]` start, every `xs[i] = e` and push, with swapped
+  and moved pairs sharing one range) are kept at the width that holds the range (1, 2 or 4 bytes,
+  signed), from the start and whatever their size: no `VU_NL_MIN`, no loop copies, no width variable.
+  Stores and pushes (`vu_nsetf`, `vu_npushf`, `vu_nrepf`) store without a test; builds with `VU_TRACE`
+  or `VU_MALLOC` (`vu run`, `--debug`, `--san`, `--malloc`) check every one against the proof and stop
+  with an internal error instead of truncating.
+- `swap(&x, &y)` and `x = y` of two lists are allowed in a narrow list's block when both are fixed at
+  the same width (`nl_swap_other`, `nl_move_other`); a list moved into a fixed one from an 8-byte list
+  that the proof also covers (a list declared in an inner block that isn't narrow) is copied down
+  (`vu_nl_from8`), and the other way up (`vu_nl_to8`). A pair whose other half isn't fixed at the same
+  width drops both (a fixpoint over the block's pairs), as before.
+- `rp_assigned` (the names a range walk won't follow) counts names passed with `&`: `var x = 1;
+  bump(&x); g[i] = x` gave `g` the range 1..1 (found by attack round 1, below).
+
+**Measured** (instructions retired / cycles from `/usr/bin/time -l`, best of 3, `VU_THREADS=1`; the
+default thread count gave the same numbers within 1%; peak memory; the outputs are identical, and the
+C after the runtime is byte for byte the same for every other program in bench/llm, bench/lib and
+bench/workloads):
+
+| program | instructions | cycles | memory | Rust (instructions / cycles / memory) |
+|---|---|---|---|---|
+| vu/life | 0.3181G -> 0.3215G (+1.1%) | 0.1220 -> 0.1111 (-9%) | 4.4 -> 2.2 MB | 0.6333G / 0.1316 / 2.1 MB |
+| vu_haiku/life | 0.3114G -> 0.3192G (+2.5%) | 0.1152 -> 0.1026 (-11%) | 4.3 -> 2.1 MB | 0.6886G / 0.0990 / 2.2 MB |
+| vu_sonnet/life | 0.3755G -> 0.3633G (-3.2%) | 0.0696 -> 0.0678 (-2.6%) | 4.3 -> 2.1 MB | 2.0131G / 0.2966 / 2.3 MB |
+| v2_vu_sonnet/life | 0.3630G -> 0.3609G (-0.6%) | 0.1374 -> 0.1322 (-3.8%) | 4.3 -> 2.1 MB | |
+| workloads/calc | 3.4872G -> 3.4568G (-0.9%) | 1.335 -> 1.313 (-1.7%) | 2.0 -> 2.0 MB | |
+
+Two lives retire more instructions: arm64 loads two 8-byte Ints with one `ldp`, and has no paired
+byte load, so eight neighbour reads become eight `ldrsb` plus their address adds; the cycles still
+drop (the two grids, 2.56 MB at 8 bytes, are 320 KB at 1 byte). Haiku's life went from 1.16x
+Rust's cycles to 1.04x.
+
+**Attack rounds** (tests/targeted/6340-6355; each new C path through tests/try.sh: ASan, UBSan, LSan,
+the gate's warnings):
+
+1. Widths at their edges (127/-128, 128/255, 256/-32768, 32767/32768, 65535/2^31-1, -2^31/2^31),
+   pushes after the proof, escapes into returns, structs and maps, swaps with a var parameter,
+   methods (`+=`, `.swap`, `.copy_within`, `.sort`, `.pop`), par loops, closures, ranges that could
+   overflow the analysis (`k % 3 * 2^61`, `1 << (k % 40)`), and a var passed with `&`. **Found**: the
+   last. elem_facts took `x`'s initial value as its range though `bump(&x)` added 1000, so the grid was
+   kept at a byte and 1001 came back as -23 (the `--san` build stopped with the internal error).
+   Fixed in `rp_assigned` (6352).
+2. for-in and enumerate over fixed grids, ragged `[[Int]]`, a grid moved to another name and written
+   1000000, a while loop with a break, sibling blocks declaring the same name with different ranges,
+   one helper called at 1, 2, 4 and 8 bytes, a fixed list given an 8-byte list by a move (the copy
+   down). Nothing found.
+3. Self-move (`g = g`), a three-way rotation through a loop-local list, a fixed-looking list then given
+   `[7000000] * n`. Nothing found.
+
+**Tried, not kept**:
+
+- vu_haiku and v2_vu_sonnet dijkstra (1M-element edge lists, 74.2 and 62.8 MB, Rust 53.5 and 55.0):
+  their lists aren't narrow because the main loop is wrapped as a parallel search (parfind), and a list
+  such a loop reads isn't narrowed when the loop does enough work to be worth threads, even when the
+  search can never run in chunks (it assigns the distances). Narrowing them anyway (a static "never
+  parallel" test) saved memory (74.2 -> 67.6 MB, 62.8 -> 56.1 MB) and cycles (-7%) but cost +7.9% and
+  +10.6% instructions (the loop copies per width, `vu_ngetk`); and dropping the 64K start for pushes
+  (narrow only at `VU_NL_MIN`) gave the memory back (67.6 -> 74.4 MB).
+- Restrict pointers for the fixed lists' data (as `vu_rp` does for 8-byte ones): no change.
+
+**Not done**: v2_vu's and v2_vu_haiku's lives write their next grid with a loop the compiler may run
+in parallel chunks (parmap), which narrow lists don't support; `[[Int]]` rows; unsigned widths (0..255
+in a byte); bounds through helpers' return values. In bench/, 16 `[Int]`s are now fixed; 77 narrow
+lists have no range proof (values pushed from input or computed without a bound).
+
 ## An optimized build generates each function once (vu build -17 to -29% instructions, C unchanged)
 
 Profiled with macOS `sample` and measured in instructions retired, an optimized `vu build` (the C

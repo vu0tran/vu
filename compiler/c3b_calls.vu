@@ -750,6 +750,8 @@ fn push(var g: G, e: Node) -> CT:
     let fz = g.plain_idx.get(e.id, "")
     if w == "3" and fz.startswith("^"): return CT("({{ int64_t " + tv + " = " + code + "; " + fz[1..fz.len] + " = " + tv + "; }})", "~void")
     if w == "3": return CT("({{ int64_t " + tv + " = " + code + "; vu_npush_w(&" + p.code + ", " + tv + "); }})", "~void")
+    # (a width fixed for good: the value is proven to fit, nl_fixed)
+    if nl_const(w): return CT("({{ int64_t " + tv + " = " + code + "; vu_npushf(&" + p.code + ", " + w + ", " + tv + "); }})", "~void")
     let k = nl_gk(g, p.root)
     if k != "": return CT("({{ int64_t " + tv + " = " + code + "; " + w + " = vu_npushk(&" + p.code + ", " + w + ", " + k + ", " + tv + "); }})", "~void")
     return CT("({{ int64_t " + tv + " = " + code + "; " + w + " = vu_npush(&" + p.code + ", " + w + ", " + tv + "); }})", "~void")
@@ -2124,7 +2126,13 @@ fn b_swap(var g: G, e: Node) -> CT:
   let x = tmp(&g)
   let y = tmp(&g)
   let tv = tmp(&g)
-  let ty = ct(g, ps[0].ty)
+  var ty = ct(g, ps[0].ty)
+  # (two [Int]s kept narrow at one fixed width: their headers, nl_fixed)
+  let n0 = ps[0].is_name and g.vars[ps[0].root].nlw != ""
+  let n1 = ps[1].is_name and g.vars[ps[1].root].nlw != ""
+  if n0 or n1:
+    if not (n0 and n1 and nl_const(g.vars[ps[0].root].nlw) and g.vars[ps[0].root].nlw == g.vars[ps[1].root].nlw): err(g, e.line, "internal error: swap() of a list kept narrow")
+    ty = "vu_nl"
   return CT("({{ " + ty + " *" + x + " = &" + ps[0].code + "; " + ty + " *" + y + " = &" + ps[1].code + "; " + ty + " " + tv + " = *" + x + "; *" + x + " = *" + y + "; *" + y + " = " + tv + "; }})", "~void")
 
 # ---- min/max, sorting and Python's string methods

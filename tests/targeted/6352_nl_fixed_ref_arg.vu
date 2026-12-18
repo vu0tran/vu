@@ -1,0 +1,19 @@
+# attack: a var passed with & to a function that adds 1000: elem_facts took its initial value as its range (rp_assigned didn't count & arguments), so the grid was kept at one byte and 1001 wrapped to -23
+# expect: output 0 0 1001
+fn bump(var x: Int):
+  x += 1000
+
+fn main():
+  let h = 300
+  let w = 300
+  var g: [Int] = [0] * (h * w)
+  var nx: [Int] = [0] * (h * w)
+  var x = 1
+  bump(&x)
+  for step in 0..2:
+    for r in 0..h:
+      for c in 0..w:
+        if g[r * w + c] == 0: nx[r * w + c] = x
+        else: nx[r * w + c] = 0
+    swap(&g, &nx)
+  print("{g[0]} {g[1]} {nx[0]}")

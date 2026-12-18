@@ -277,6 +277,7 @@ type G:
   nlbind: {Str: [Int]} = {}    # a function's copy (name__N<tag>: copy_tag) -> the parameters it takes kept narrow
   nl_fix: {Int: Str} = {}      # ... the width the loop copy being made is for ("3": 8 bytes; "g1": guessed)
   nl_ok: {Int: Bool} = {}   # var xs: [Int] the rest of its block only indexes, pushes to, sorts and loops over (nl_uses)
+  nl_fixw: {Int: Int} = {}   # ... of those, the ones every value of which is proven to fit in 1, 2 or 4 bytes: the width (0, 1, 2), fixed (nl_fixed)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
   small: {Str: Bool} = {}   # functions that make a bounded number of things (small_scan): no region

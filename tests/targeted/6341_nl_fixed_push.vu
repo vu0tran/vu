@@ -1,0 +1,21 @@
+# attack: pushes after the proof's loop: a list proven to fit a byte gets 127 and -128 pushed later (still a byte), another gets 900000 pushed after its small values (4 bytes), a [v] * n list written with negatives then pushed onto
+# expect: output 3465000 70002 127 -128 900000 70010 -1767602
+fn main():
+  var xs: [Int] = []
+  for i in 0..70000:
+    xs.push(i % 100)
+  var t = 0
+  for i in 0..xs.len: t += xs[i]
+  xs.push(127)
+  xs.push(-128)
+  var ys: [Int] = []
+  for i in 0..70000:
+    ys.push(i % 100)
+  for i in 0..10: ys.push(i * 100000)
+  var zs: [Int] = [5] * 70000
+  for i in 0..zs.len:
+    if i % 7 == 0: zs[i] = 0 - (i % 120)
+  zs.push(126)
+  var s = 0
+  for i in 0..zs.len: s += zs[i] * (i % 13)
+  print("{t} {xs.len} {xs[70000]} {xs[70001]} {ys[70009]} {ys.len} {s}")

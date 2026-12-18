@@ -1,0 +1,42 @@
+# attack: small-valued grids that escape: returned from a helper and pushed a big value, moved into a struct and a map and then written with values far past a byte
+# expect: output -438508 1000000 48 99999 -5 40000 -99
+type Box:
+  xs: [Int]
+
+fn mk(n: Int) -> [Int]:
+  var g: [Int] = [0] * n
+  var t: [Int] = [0] * n
+  for k in 0..2:
+    for i in 0..n / 100:
+      for j in 0..100:
+        t[i * 100 + j] = (g[i * 100 + j] + j) % 50
+    swap(&g, &t)
+  return g
+
+fn into_box(n: Int) -> Box:
+  var g: [Int] = [0] * n
+  for i in 0..n / 100:
+    for j in 0..100: g[i * 100 + j] = j % 7
+  return Box(g)
+
+fn into_map(n: Int) -> {Str: [Int]}:
+  var g: [Int] = [1] * n
+  for i in 0..n / 100:
+    for j in 0..100: g[i * 100 + j] = 0 - j
+  var m: {Str: [Int]} = {}
+  m["g"] = g
+  return m
+
+fn main():
+  var a = mk(70000)
+  a.push(1000000)
+  var b = into_box(70000)
+  b.xs[5] = 99999
+  b.xs.push(-5)
+  var m = into_map(70000)
+  m["g"][3] = 40000
+  var s = 0
+  for x in a: s += x
+  for x in b.xs: s += x
+  for x in m["g"]: s += x
+  print("{s} {a[70000]} {a[199]} {b.xs[5]} {b.xs[70000]} {m["g"][3]} {m["g"][99]}")

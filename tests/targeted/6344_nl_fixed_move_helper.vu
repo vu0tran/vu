@@ -1,0 +1,34 @@
+# attack: a fixed-width grid moved each generation (g = ng) and read by a helper (its narrow version, at the constant width); a second grid then given a list holding 4000000000 by a move
+# expect: output 70000 23198000 10 4000000000 4000000027
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  let h = 280
+  let w = 250
+  var g: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for c in 0..w:
+      if (r * 7 + c * 3) % 5 < 3: g[r * w + c] = 1
+  var hist = 0
+  for step in 0..4:
+    var ng: [Int] = [0] * (h * w)
+    for r in 0..h:
+      for c in 0..w:
+        let up = g[((r + h - 1) % h) * w + c]
+        let dn = g[((r + 1) % h) * w + c]
+        let me = g[r * w + c]
+        if up + dn + me >= 2: ng[r * w + c] = 1
+    hist = hist * 7 + total(ng)
+    g = ng
+  var cnt = 0
+  for i in 0..h * w: cnt += g[i]
+  var k: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for c in 0..w: k[r * w + c] = (r + c) % 2
+  var keep: [Int] = [3] * 10
+  keep[2] = 4000000000
+  k = keep
+  print("{cnt} {hist} {k.len} {k[2]} {total(k)}")

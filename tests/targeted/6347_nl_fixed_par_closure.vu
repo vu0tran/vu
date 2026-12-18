@@ -1,0 +1,22 @@
+# attack: a grid written by a par loop, one given a value from a helper that uses a closure, and a plain small one: only the last is fixed
+# expect: output 640001 4 100000 3
+fn scale(x: Int) -> Int:
+  let f = fn(y: Int) => y * 100000
+  return f(x)
+
+fn main():
+  let h = 300
+  let w = 240
+  var g: [Int] = [0] * (h * w)
+  par for i in 0..h * w:
+    g[i] = (i * 7) % 11
+  var cl: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for k in 0..w: cl[r * w + k] = k % 3
+  cl[9] = scale(cl[9] + 1)
+  var m: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for k in 0..w: m[r * w + k] = r % 4
+  var s = 0
+  for i in 0..h * w: s += g[i] + cl[i] + m[i]
+  print("{s} {g[241]} {cl[9]} {m[h * w - 1]}")

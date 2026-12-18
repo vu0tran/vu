@@ -1,0 +1,31 @@
+# attack: two sibling blocks declare a grid of the same name, one with values to 99000: the facts are kept per name, so both get the wider width; a loop-local var given 40000 on one pass
+# expect: output 3465962012
+fn main():
+  let n = 70000
+  var t = 0
+  if n > 5:
+    var g: [Int] = [0] * n
+    for i in 0..n / 100:
+      for j in 0..100: g[i * 100 + j] = j % 10
+    for x in g: t += x
+    g[3] = 0
+    t += g[7]
+  if n > 6:
+    var g: [Int] = [0] * n
+    for i in 0..n / 100:
+      for j in 0..100: g[i * 100 + j] = j * 1000
+    for x in g: t += x
+    t += g[7]
+  for i in 0..2:
+    var q = 5
+    if i == 0:
+      let q2 = 40000
+      q = q2
+    var h: [Int] = [0] * n
+    for a in 0..n / 100:
+      for b in 0..100: h[a * 100 + b] = q
+    t += h[n - 1]
+  for i in 0..2:
+    var q = 300000
+    t += q
+  print("{t}")
