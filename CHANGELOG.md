@@ -7,6 +7,47 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vgolint: edits and hooks without the go command's compile; undefined names stop the type linters (branch vgolint-speed)
+
+- The fast path: a run whose changes since the last successful build are only function bodies, new
+  unexported plain functions or comments, each found certain to compile by `golint/vfy.vu` (a strict
+  checker of one body against vgolint's type checker: it answers "certain" only for what it checks as
+  the compiler does: assignability, method sets, constants with exact arithmetic and overflow, unused
+  variables and imports, missing returns, duplicate cases; it declines generics, local types and
+  constants, labels, select, cgo, assembly, `//go:embed`, `//go:linkname`, directives), skips the
+  `go list -export` build. go_probe keeps a snapshot of the last build (each file's shape: header,
+  declarations without their bodies, bodies; the build setup's digest; each folder's assembly and
+  embedded files). Strict runs (`CI`, `VGOLINT_REQUIRE_ALL`) always build; `VGOLINT_FAST=0` turns it off.
+  x/net hook run 390 to 50-60 ms (golangci-lint 810-880 ms: 14.7x-16x); edit loop x/net 290/260 to
+  60/40 ms (16x, 22x), x/text 500 to 210 ms (11.7x; its cgo package is still built every run).
+- Soundness, measured with `golint/tools/fast_harness.py` (seeded mutations of function bodies and
+  new functions in copies of x/net, logrus, testify, x/crypto, cobra, x/mod, x/text, x/tools: 377
+  buildable package folders; deleted, duplicated and moved lines, identifier, operator, literal and
+  argument swaps, 90 statement templates, new functions with colliding names; the go command's
+  `go list -e -export -test` asked for every "certain"). Round 1 (2121 mutations, cut short by a full
+  disk): 1 miss: `t: &t` for an interface field, a pointer to an interface taken as having the
+  interface's methods (`implements` and method values now refuse an interface's method found through
+  a pointer). Rounds 2 and 3 after the fix: 5739 mutations, 548 certain, 0 misses. Corpus check over
+  all 1079 modules of the module cache (`VGOLINT_VFY=all`: a package is certain when it has no
+  undefined name and every function's body is certain; the go command's `go list -e -export -test`,
+  offline): 4106 packages certain where the go command answered, 3131 of them built, 970 failing
+  through a dependency (modules missing offline), 5 with their own error: 3 modules missing offline,
+  2 package-level errors no body check covers (`main` declared in two files, a .c file without cgo;
+  the fast path never skips those: it needs a build that succeeded with the same declarations and
+  files). The undefined-name check flagged 14 packages, none of which the go command built (3 failed,
+  5 through dependencies, 6 not listed).
+- Undefined names (golangci-lint's `undefined: X (typecheck)`): a package vgolint's type checker
+  finds an undeclared identifier in (no dot import, no cgo, every import loaded) runs no type-dependent
+  linter: the go command builds it and its errors are reported as golangci-lint reports them (a
+  package with only a test file calling an undefined function panicked in gossa with
+  `--default=all`: index -1). gossa also takes such an identifier without indexing with -1. Six new
+  gocases (undefined names in a library, a test-only package, an in-package test, an external test, a
+  selector, a dependency) and three for the fast path (a redeclared new function, an import left
+  unused, a body edit that compiles): `tools/gocases.sh` 240/240 (60 cases, 4 ways each). Output
+  the same as before (and as golangci-lint's) on edits that compile, don't compile, and add functions
+  (hook command and plain run on x/net), and on the speed branch's parity runs (5 modules default
+  linters, 3 with every linter; uncached, split, cached cold and warm).
+
 ## vgolint: a result cache that hits, hooks from the cache, the go command's answers kept (branch vgolint-speed)
 
 Measured against golangci-lint 2.14.0 on an M1 Max shared with other sessions (best wall of 3, fewest

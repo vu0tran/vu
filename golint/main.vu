@@ -57,6 +57,7 @@ import goimports
 import gosec
 import vet_ssa
 import impenv
+import vfy
 from impenv import IEnv
 import swaggo
 import gofumpt
@@ -91,11 +92,19 @@ type Spec:
   path: Str       # import path
   ignored: [Str] = []  # the folder's .go files its build constraints leave out (go/packages' IgnoredFiles)
   split: Bool = false  # (split_wanted: the run has a core to spare for a helper thread if it's large)
+  force: Bool = false  # (linted although vgolint's type check found undefined names: the go command built it)
+  # (the fast path: for each file, "" when it's as the snapshot has it, else the snapshot's shape of it
+  # ("-" none): lint_one checks the changes (vfy.check_file); none of them: nothing to check)
+  old: [Str] = []
 
 # (a package's errs entry for an analyzer's error, which ends the run)
 const RUN_ERR = "!run-error!"
 # (a Res's errs: its issues are typecheck issues, go/parser's errors in files that don't parse)
 const TC_ERR = "!typecheck-issues!"
+# (a Res's errs: vgolint's type check found names no scope declares (tc.Pk.undef), so no linter that
+# reads types ran: the go command is asked, and the run ends with its typecheck issues, or the package
+# is linted again (Spec.force) when it builds)
+const TC_UNDEF = "!typecheck-undefined!"
 
 type Res:
   idx: Int
@@ -103,6 +112,7 @@ type Res:
   cnt: proc.Counts
   errs: [Str]
   warns: [Str] = []   # warnings the linters logged as they ran (golangci-lint's linters_context)
+  fast: Str = "?"     # (the fast path: "" when the package certainly builds as the snapshot's did, with its changes)
 
 # staticcheck's enabled checks, from linters.settings.staticcheck.checks (golangci-lint's defaults
 # when unset).
@@ -235,6 +245,14 @@ fn spec_src(fs: Fs, g: tc.Prog, f: Str, var ok: Bool) -> Str:
 # =1 every package (to check that the split changes nothing).
 const SPLIT_BYTES = 256000
 
+fn vfy_all(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg):
+  for fi in 0..g.pk[pi].roots.len:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[g.pk[pi].roots[fi]]):
+      if g.pk[pi].t.k[d] != ast.N_FUNCDECL or g.pk[pi].t.d[d] < 0: continue
+      let why = vfy.verify_func(&g, fs, pi, d)
+      let nm = g.pk[pi].t.names[g.pk[pi].t.s[g.pk[pi].t.b[d]]]
+      eprint("V {g.pk[pi].path} {p.paths[fi]} {nm}: " + ("ok" if why.len == 0 else why))
+
 fn split_wanted(os: Os, c: cfg.Cfg, sp: Spec, nbytes: Int) -> Bool:
   if not cfg.is_enabled(c, "staticcheck"): return false
   let e = os.env("VGOLINT_SPLIT")
@@ -289,6 +307,21 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   var roots: [Int] = []
   for r in p.roots: roots.push(r)
   let pi = tc.add_target_ast(&g, fs, path, sp.dir, &p.t, roots)
+  # (VGOLINT_VFY=all: the fast path's verifier on every function of the package, its answers on stderr)
+  if os.env("VGOLINT_VFY") == "all": vfy_all(&g, fs, pi, p)
+  if g.pk[pi].undef.len > 0 and not sp.force and cfg.needs_types(c) and os.env("VGOLINT_UNDEF_SKIP") != "0":
+    if split:
+      let _ = late.recv() else []
+    if os.env("VGOLINT_T") == "1":
+      for x in g.pk[pi].undef: eprint("T undefined in {path}: {g.pk[pi].t.names[g.pk[pi].t.s[x]]} at {p.paths[g.pk[pi].t.file[x]]}:{g.pk[pi].t.pos[x]}")
+    swap(&p.t, &g.pk[pi].t)
+    tc.drop_target(&g, pi)
+    var ur = Res(0, [], cnt, [TC_UNDEF])
+    ur.fast = "undefined names"
+    return ur
+  # (the fast path: whether the package's changes since the snapshot's build certainly compile)
+  var fast = "?"
+  if sp.old.len > 0: fast = fast_check(&g, fs, pi, p, sp, &kw, os.env("VGOLINT_T") == "1")
   var rerr = gerr + ""
   if cfg.is_enabled(c, "goimports"): goimports_issues(c, &g, fs, os, &ienv, pi, p, &issues, false, &rerr)
   if cfg.is_enabled(c, "swaggo"): goimports_issues(c, &g, fs, os, &ienv, pi, p, &issues, true, &rerr)
@@ -358,7 +391,29 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   let res = proc.process_pkg(c, &rs, p, kept, &cnt, diff, ch)
   var r = Res(0, res, cnt, [])
   swap(&r.warns, &gw)
+  r.fast = fast
   return r
+
+# "" when every change to the package's files since the snapshot's build (sp.old: the old shapes) is
+# one vfy checks and finds certain to compile; else why not
+fn fast_check(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, sp: Spec, var kw: {Str: Int}, tm: Bool) -> Str:
+  if p.paths.len != sp.files.len: return "files the parser left out"
+  var why = ""
+  for fi in 0..sp.files.len:
+    let o = sp.old[fi]
+    if o.len == 0: continue
+    if o == "-": why = "a new file " + sp.files[fi]
+    else:
+      let a = vfy.dec_shape(o)
+      let b = vfy.shape_of(p.srcs[fi], &kw)
+      let d = vfy.shape_diff(a, b)
+      if d.len == 1 and d[0] == -1: why = sp.files[fi] + ": not a change to function bodies or a new function"
+      elif d.len > 0:
+        let w = vfy.check_file(&g, fs, pi, fi, d, b.starts)
+        if w.len > 0: why = sp.files[fi] + ": " + w
+    if why.len > 0: break
+  if tm: eprint("T fast check {sp.path}: " + ("certain" if why.len == 0 else why))
+  return why
 
 # The linters lint_one runs after govet, in its order: staticcheck, then the SSA's and the rest (on
 # lint_one's thread, or on late_part's)
@@ -431,6 +486,9 @@ fn late_part(fs: Fs, own g: tc.Prog, own sp: Spec, own conf: Shared[cfg.Cfg], go
   var roots: [Int] = []
   for r in p.roots: roots.push(r)
   let pi = tc.add_target_ast(&g, fs, sp.path, sp.dir, &p.t, roots)
+  if g.pk[pi].undef.len > 0 and not sp.force:
+    out.send([])
+    return
   var no_gen = true
   for fi in 0..p.gen.len:
     if p.gen[fi]: no_gen = false
@@ -1252,7 +1310,7 @@ fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs
 # The cache key of each package: the run's hash h, its files, and for each package of the module it
 # imports, that package's hash without its tests (its non-test files and theirs, transitively); an
 # external test package also takes the package it tests whole (it's compiled with its tests).
-fn spec_keys(fs: Fs, specs: [Spec], srcs: {Str: Str}, h: [Int], var kw: {Str: Int}, rmods: [Str], rdirs: [Str]) -> [Str]:
+fn spec_keys(fs: Fs, specs: [Spec], srcs: {Str: Str}, h: [Int], var kw: {Str: Int}, rmods: [Str], rdirs: [Str], var fh_out: {Str: Str}, var ext_out: [Str]) -> [Str]:
   let n = specs.len
   var ext: {Str: Str} = {}
   # (each file's content hashed once, on all cores; the keys take that hash)
@@ -1344,6 +1402,8 @@ fn spec_keys(fs: Fs, specs: [Spec], srcs: {Str: Str}, h: [Int], var kw: {Str: In
           hash_feed(&hk, f)
           hash_feed(&hk, fh.get(f, ""))
     keys.push(hex8(hk[0]) + hex8(hk[1]))
+  for i in 0..n: ext_out.push(xl[i] + "|" + xt[i])
+  swap(&fh_out, &fh)
   return keys
 
 # A package of a module replaced with a local folder (import path ip): a hash of its folder's .go
@@ -2432,7 +2492,7 @@ fn sh_output(os: Os, args: [Str]) -> Str:
 fn empty_src() -> {Str: Str}:
   return {}
 
-fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own chk_dirs: [Str], own chk_keys: [Str], outside: Bool, own result: Chan[Str]):
+fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own chk_dirs: [Str], own chk_keys: [Str], outside: Bool, own result: Chan[Str], own frame: Str, own snap_file: Str, own snap: Shared[{Str: Str}], own fhash: Shared[{Str: Str}], own fastv: Chan[Str]):
   let t0 = os.clock()
   var gflags: [Str] = []
   for a in pkargs:
@@ -2604,11 +2664,15 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
     var marks: [Str] = []
     var mk: [Str] = []
     var all = "vgolint-built1\n"
+    var exs: [Str] = []   # (each folder's assembly and embedded files, for the snapshot)
     for i in 0..chk_dirs.len:
       let d = chk_dirs[i]
       var k = "vgolint-built1\n" + chk_keys[i]
-      if ".s\n" in chk_keys[i]: k += "\n" + dir_listing(fs, d, false)
-      if d in embeds: k += "\n" + embed_listing(fs, d, embeds[d])
+      var ex = ""
+      if ".s\n" in chk_keys[i]: ex += "\n" + dir_listing(fs, d, false)
+      if d in embeds: ex += "\n" + embed_listing(fs, d, embeds[d])
+      k += ex
+      exs.push(cache_digest(ex))
       let m = cache_digest(k)
       mk.push(m)
       all += m + "\n"
@@ -2621,6 +2685,19 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
       if cdir.len > 0 and fs.exists(mark): continue
       todo.push(("." if d == "." else "./" + d))
       marks.push(mark)
+    # (the fast path: the linters' type check found every change since the snapshot's build certain to
+    # compile: nothing is built, and the markers and snapshot stay as they were)
+    var fast = false
+    if todo.len > 0 and frame.len > 0:
+      let fv = fastv.recv() else "no answer"
+      var why = fv + ""
+      if why.len == 0:
+        for i in 0..chk_dirs.len:
+          if snap.value.get("@" + chk_dirs[i], "") != exs[i]: why = chk_dirs[i] + ": assembly or embedded files changed"
+      if tm: eprint("T go_probe fast path: " + ("certain" if why.len == 0 else why) + ": {os.clock() - t0}")
+      if why.len == 0:
+        fast = true
+        todo = []
     if todo.len > 0:
       var cmd = ["go", "list", "-e", "-export", "-f", "{{{{if or .Error .DepsErrors}}}}E{{{{end}}}}"]
       for a in pkargs:
@@ -2635,7 +2712,8 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
       if not bad and cdir.len > 0:
         fs.mkdir(cdir) else 0
         for m in marks: fs.write(m, "") else 0
-    if not bad and not all_known and cdir.len > 0: fs.write(allmark, "") else 0
+        if frame.len > 0: write_snapshot(fs, files, msrc, frame, snap_file, snap, fhash, &kw, chk_dirs, exs)
+    if not bad and not all_known and not fast and cdir.len > 0: fs.write(allmark, "") else 0
     if tm: eprint("T go_probe built {todo.len} of {chk_dirs.len} packages' folders, failed {bad}: {os.clock() - t0}")
   if not bad:
     result.send("vgolint-none")
@@ -2645,6 +2723,36 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
   if syntax: cmd = ["go", "list", "-e", "-compiled", "-f", compile_tmpl()]
   for a in pkargs: cmd.push(a + "")
   result.send(sh_output(os, cmd))
+
+# The snapshot of a build that succeeded: the build setup's digest, then each linted file's hash and
+# shape (vfy.shape_of), the unchanged files' taken from the snapshot before
+fn write_snapshot(fs: Fs, files: [Str], msrc: Shared[{Str: Str}], frame: Str, snap_file: Str, snap: Shared[{Str: Str}], fhash: Shared[{Str: Str}], var kw: {Str: Int}, dirs: [Str], exs: [Str]):
+  var out = "vgolint-snap1\n" + frame + "\n"
+  for i in 0..dirs.len: out += "@" + dirs[i] + "\t" + exs[i] + "\n"
+  for f in files:
+    if not f.endswith(".go"): continue
+    let h = fhash.value.get(f, "")
+    if h.len != 16: continue
+    let was = snap.value.get(f, "")
+    if was.len > 17 and was[0..16] == h:
+      out += f + "\t" + was + "\n"
+      continue
+    var src = ""
+    if f in msrc.value: src = msrc.value[f] + ""
+    else: src = fs.read(f) else continue
+    let sh = vfy.shape_of(src, &kw)
+    out += f + "\t" + h + " " + vfy.enc_shape(sh) + "\n"
+  fs.write(snap_file + ".tmp", out) else return
+  fs.rename(snap_file + ".tmp", snap_file) else 0
+
+fn load_snapshot(fs: Fs, snap_file: Str, var snap: {Str: Str}):
+  let text = fs.read(snap_file) else return
+  let lines = text.split("\n")
+  if lines.len < 2 or lines[0] != "vgolint-snap1": return
+  snap[""] = lines[1] + ""
+  for i in 2..lines.len:
+    let t = lines[i].find("\t")
+    if t > 0: snap[lines[i][0..t]] = lines[i][t + 1..lines[i].len]
 
 # What in folder d, besides the Go files the keys cover and the names of its other files (the walk's,
 # in the key already), decides whether its package builds: the text of its assembly; for a package
@@ -3393,6 +3501,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   let modpath = probe.mod_path + ""
   # (outside strict runs, the go command asked only when a package could fail to build: go_probe)
   let probed: Chan[Str] = chan(1)
+  let fastv: Chan[Str] = chan(1)
   let probing = not compile and not late and probe_on
   var pfiles: [Str] = []
   var pdir = ""
@@ -3409,7 +3518,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   # (started now when the workers read the files themselves; else once main has read them: go_probe
   # reads them from there)
   if probing and not use_cache:
-    spawn go_probe(fs, os, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, [], [], modpath == "" or ws, probed)
+    spawn go_probe(fs, os, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, [], [], modpath == "" or ws, probed, "", "", share(empty_src()), share(empty_src()), fastv.share())
   # Scoped runs can import local packages outside the selected specs.
   if use_cache and modpath != "":
     rmods.push(modpath + "")
@@ -3528,10 +3637,12 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     let n = specs.len
     for k in 0..n: results.push([])
     var keys: [Str] = []
+    var fhash: {Str: Str} = {}
+    var exts: [Str] = []
     var cdir = ""
     var pending: [Int] = []
     if use_cache:
-      keys = spec_keys(fs, specs, srcs, h, &kw, rmods, rdirs)
+      keys = spec_keys(fs, specs, srcs, h, &kw, rmods, rdirs, &fhash, &exts)
       cdir = os.env("XDG_CACHE_HOME")
       if cdir.len == 0: cdir = os.env("HOME") + "/.cache"
       cdir += "/vgolint"
@@ -3540,6 +3651,19 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     # out, the build setup)
     var chk_dirs: [Str] = []
     var chk_keys: [Str] = []
+    var chk_frames: [Str] = []
+    # (the fast path: a package whose changes since the last build vfy finds certainly compile isn't
+    # built (go_probe); VGOLINT_FAST=0 turns it off)
+    # (strict runs, CI's, build every time)
+    let strict_run = os.env("VGOLINT_REQUIRE_ALL").len > 0 or os.env("CI") in ["true", "1"]
+    let fast_on = probing and types and use_cache and not late and not strict_run and os.env("VGOLINT_FAST") != "0"
+    var frame = ""
+    var fast_why = ""
+    var snap: {Str: Str} = {}
+    var fast_changed: {Int: Bool} = {}
+    var fast_feat: {Int: Bool} = {}
+    var fast_res: {Int: Str} = {}
+    let snap_file = cdir + "/s" + cache_digest("vgolint-snap1\n" + c.cwd + "\n" + "\n".join(pkargs) + "\n" + "\n".join(c.build_tags))
     if probing and types and use_cache and not late:
       let ek = cache_digest(built_env_key(fs, os, c.cwd, pkargs))
       var other: {Str: Str} = {}
@@ -3551,11 +3675,41 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
           at[d + ""] = chk_dirs.len
           chk_dirs.push(d + "")
           chk_keys.push(ek + "\n" + other.get(d, ""))
+          chk_frames.push("")
         let i = at[d]
         var part = specs[k].path + " " + keys[k] + "\n"
-        for f in specs[k].ignored: part += f + " " + cache_digest(msrc.value.get(f, "")) + "\n"
+        var fpart = specs[k].path + " " + exts[k] + "\n" + "\n".join(specs[k].files) + "\n"
+        for f in specs[k].ignored:
+          let ig = f + " " + cache_digest(msrc.value.get(f, "")) + "\n"
+          part += ig
+          fpart += ig
         chk_keys[i] = chk_keys[i] + part
-    if probing: spawn go_probe(fs, os, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not types, tm, chk_dirs, chk_keys, modpath == "" or ws, probed)
+        chk_frames[i] = chk_frames[i] + fpart
+      if fast_on:
+        # (the build setup the snapshot holds: everything chk_keys has but the linted files' text)
+        var fr = "vgolint-frame1\n" + ek + "\n" + (fs.read("go.mod") else "-") + "\n" + (fs.read("go.sum") else "-") + "\n" + (fs.read(goroot + "/VERSION") else "-") + "\n" + "\n".join(c.build_tags) + "\n"
+        for i in 0..chk_dirs.len: fr += chk_dirs[i] + "\n" + chk_frames[i] + "\n" + other.get(chk_dirs[i], "") + "\n"
+        frame = cache_digest(fr)
+        if fs.exists("vendor"): fast_why = "vendor"
+        if fast_why.len == 0: load_snapshot(fs, snap_file, &snap)
+        if snap.len == 0 and fast_why.len == 0: fast_why = "no snapshot"
+        if fast_why.len == 0 and snap.get("", "") != frame: fast_why = "the build setup changed"
+        if fast_why.len == 0:
+          # (each package's files that changed since the snapshot)
+          for k in 0..n:
+            for f in specs[k].files:
+              let was = snap.get(f, "")
+              if was.len < 17 or was[0..16] != fhash.get(f, ""):
+                if not (k in fast_changed): fast_changed[k] = true
+              if was.len > 17 and was[17] == 'F': fast_feat[k] = true
+          # (what in a changed package's folder the verifier doesn't see: assembly, objects, C)
+          for k in fast_changed:
+            for nm in other.get(specs[k].dir, "").split("\n"):
+              for ext in [".s", ".S", ".syso", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".f", ".F", ".for", ".f90", ".swig", ".swigcxx"]:
+                if nm.endswith(ext): fast_feat[k] = true
+    let snapsh = share(copy(snap))
+    let fhsh = share(copy(fhash))
+    if probing: spawn go_probe(fs, os, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not types, tm, chk_dirs, chk_keys, modpath == "" or ws, probed, (frame + "" if fast_on else ""), snap_file + "", snapsh, fhsh, fastv.share())
     var ctext: [Str] = []
     if use_cache:
       var cpaths: [Str] = []
@@ -3662,7 +3816,14 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
         for f in specs[k].files: fl.push(f + "")
         var ig: [Str] = []
         for f in specs[k].ignored: ig.push(f + "")
-        lspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig, np * 2 <= ncpu))
+        var olds: [Str] = []
+        if fast_why.len == 0 and k in fast_changed and not (k in fast_feat):
+          for f in specs[k].files:
+            let was = snap.get(f, "")
+            if was.len >= 17 and was[0..16] == fhash.get(f, ""): olds.push("")
+            elif was.len > 17: olds.push(was[17..was.len])
+            else: olds.push("-")
+        lspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig, np * 2 <= ncpu, false, olds))
       let shared = share(lspecs)
       let sch = share(ch)
       let rc: Chan[Res] = chan(np + 1)
@@ -3681,9 +3842,14 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
         var mine: [Chan[Int]] = []
         for q in 0..jobs: mine.push(chs[(k + q) % jobs].share())
         spawn worker(fs, os, tm, msrc, mf, dsrc, dast, rxc, shared, shc, sch, diff and not use_cache, mine, rc, ".", goroot + "", modcache + "", gover, facts, pfacts)
+      var undef_k: [Int] = []
       for k in 0..np:
         var r = rc.recv()?
         let si = pending[r.idx]
+        fast_res[si] = r.fast + ""
+        if TC_UNDEF in r.errs:
+          undef_k.push(si)
+          continue
         for e in r.errs: perrs.push(e + "")
         for w in r.warns: lwarn.push(w + "")
         if use_cache and r.errs.len == 0:
@@ -3695,6 +3861,61 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
           fs.rename(file + ".tmp", file) else 0
         add_counts(&tot, r.cnt)
         swap(&results[si], &r.issues)
+      # (packages with names vgolint's type check found undeclared: the go command builds them; its
+      # typecheck issues end the run (TC_ERR), and a package it builds is linted again, in full)
+      if undef_k.len > 0:
+        var udirs: [Str] = []
+        for k in undef_k:
+          let d = ("./" + specs[k].dir if specs[k].dir != "." else ".")
+          if not (d in udirs): udirs.push(d)
+        var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
+        for a in pkargs:
+          if a == "--": break
+          cmd.push(a + "")
+        cmd.push("--")
+        for d in udirs: cmd.push(d + "")
+        let uch: Chan[Str] = chan(1)
+        compile_packages(os, cmd, uch.share())
+        var ulogs: [Str] = []
+        let blocks = require_compiled(fs, c, uch, &ulogs)?
+        if tm: eprint("T undefined names in {undef_k.len} packages, the go command's issues: {blocks.len}: {os.clock() - t0}")
+        if blocks.len > 0 or ulogs.len > 0:
+          for b in blocks: results[undef_k[0]].push(proc.dup(b))
+          for l in ulogs: perrs.push(l + "")
+          perrs.push(TC_ERR)
+        else:
+          var fspecs: [Spec] = []
+          for k in undef_k:
+            var fl: [Str] = []
+            for f in specs[k].files: fl.push(f + "")
+            var ig: [Str] = []
+            for f in specs[k].ignored: ig.push(f + "")
+            fspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig, false, true))
+          let fshared = share(fspecs)
+          let frc: Chan[Res] = chan(undef_k.len + 1)
+          let fch: Chan[Int] = chan(undef_k.len + 1)
+          for q in 0..undef_k.len: fch.send(q)
+          fch.close()
+          spawn worker(fs, os, tm, msrc, mf, dsrc, dast, rxc, fshared, shc, sch, diff and not use_cache, [fch.share()], frc, ".", goroot + "", modcache + "", gover, facts, pfacts)
+          for _ in 0..undef_k.len:
+            var r = frc.recv()?
+            let si = undef_k[r.idx]
+            for e in r.errs: perrs.push(e + "")
+            for w in r.warns: lwarn.push(w + "")
+            add_counts(&tot, r.cnt)
+            swap(&results[si], &r.issues)
+    # (the fast path's answer for go_probe: every package with a changed file linted and checked)
+    if fast_on:
+      var fv = fast_why + ""
+      if fv.len == 0:
+        for k in 0..n:
+          if not (k in fast_changed): continue
+          if k in fast_feat: fv = specs[k].path + ": cgo, //go:embed, //go:linkname or a function without a body"
+          elif not (k in fast_res): fv = specs[k].path + ": not checked (its results were cached)"
+          elif fast_res[k].len > 0: fv = specs[k].path + ": " + fast_res[k]
+          if fv.len > 0: break
+      if tm: eprint("T fast path: " + ("certain" if fv.len == 0 else fv) + " ({fast_changed.len} packages changed): {os.clock() - t0}")
+      fastv.send(fv)
   if tm: eprint("T packages linted: {os.clock() - t0}")
   for k in 0..results.len:
     for is in results[k]:

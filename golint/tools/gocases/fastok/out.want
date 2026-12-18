@@ -1,0 +1,10 @@
+a/a.go:12:21: Error return value of `os.Remove` is not checked (errcheck)
+func G() { os.Remove("y"); os.Remove("x") }
+                    ^
+a/a.go:14:6: func h is unused (unused)
+func h() int { return F() }
+     ^
+2 issues:
+* errcheck: 1
+* unused: 1
+rc=1
