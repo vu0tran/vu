@@ -922,6 +922,9 @@ fn stmt(var p: Parser) -> Int:
     if k == K_DEFER: kind = ast.N_DEFER
     let s = nd(&p, kind, pos)
     p.t.a[s] = expr(&p)
+    # (go/parser: the expression must be a call, not parenthesized)
+    let cx = p.t.a[s]
+    if cx <= 0 or p.t.k[cx] != ast.N_CALL: error(&p, p.t.end[p.t.a[s]] if p.t.a[s] > 0 else pos, "expression in " + ("defer" if k == K_DEFER else "go") + " must be function call")
     fin(&p, s)
     expect_semi(&p)
     return s
@@ -985,6 +988,8 @@ fn simple_stmt(var p: Parser, mode: Int) -> Int:
     p.t.b[s] = expr_list(&p)
     return fin(&p, s)
   let x = ast.item(p.t, lhs, 0)
+  # (go/parser: a list before anything but = := op= is one expression too many, at its first)
+  if ast.count(p.t, lhs) > 1: error(&p, pos, "expected 1 expression")
   if k == T_COLON and mode == 1 and ast.count(p.t, lhs) == 1 and p.t.k[x] == ast.N_IDENT:
     next(&p)
     let s = nd(&p, ast.N_LABELED, pos)
@@ -1005,8 +1010,6 @@ fn simple_stmt(var p: Parser, mode: Int) -> Int:
     p.t.a[s] = x
     p.t.f[s] = k
     return fin(&p, s)
-  if ast.count(p.t, lhs) > 1:
-    error(&p, p.sc.ts, "expected 1 expression")
   let s = nd(&p, ast.N_EXPRSTMT, pos)
   p.t.a[s] = x
   return s

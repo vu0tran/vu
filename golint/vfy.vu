@@ -123,9 +123,42 @@ fn known(var g: tc.Prog, fs: Fs, var v: V, t: Int) -> Bool:
   if t <= 0: return false
   if t in v.known_memo: return v.known_memo[t]
   v.known_memo[t] = false
-  let r = known1(&g, fs, &v, t)
+  # (and small: cmd/compile's limits (a channel's element over 64 KB, a map's, a stack frame over
+  # 1 GB) aren't go/types'; every type a checked body mentions stays under 64 KB)
+  let r = known1(&g, fs, &v, t) and size_bound(&g, fs, t, 0) <= 65536
   v.known_memo[t] = r
   return r
+
+# An upper bound of type t's size in bytes (alignment included), 1 << 40 when unknown
+fn size_bound(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> Int:
+  let big = 1 << 40
+  if t <= 0 or depth > 50: return big
+  let k = g.tk[t]
+  if k == tc.TY_BASIC: return 16
+  if k == tc.TY_NAMED:
+    let u = under(&g, fs, t)
+    if u <= 0 or u == t: return big
+    return size_bound(&g, fs, u, depth + 1)
+  if k == tc.TY_PTR or k == tc.TY_MAP or k == tc.TY_CHAN or k == tc.TY_FUNC: return 8
+  if k == tc.TY_SLICE: return 24
+  if k == tc.TY_IFACE: return 16
+  if k == tc.TY_ARRAY:
+    let n = g.tb[t]
+    if n < 0 or n > big: return big
+    if n == 0: return 0
+    let e = size_bound(&g, fs, g.ta[t], depth + 1)
+    if e >= big or e > big / n: return big
+    return n * e
+  if k == tc.TY_STRUCT or k == tc.TY_TUPLE:
+    var sum = 0
+    for f in tc.tlist(g, t):
+      let ft = (tc.obj_type(&g, fs, f) if k == tc.TY_STRUCT else f)
+      let e = size_bound(&g, fs, ft, depth + 1)
+      if e >= big: return big
+      sum += e + 8
+      if sum >= big: return big
+    return sum + 8
+  return big
 
 fn known1(var g: tc.Prog, fs: Fs, var v: V, t: Int) -> Bool:
   let k = g.tk[t]
@@ -1592,6 +1625,11 @@ fn builtin(var g: tc.Prog, fs: Fs, var v: V, n: Int, fun: Int, args: [Int], dots
       if tc.is_untyped(x):
         if x == tc.B_UNIL or not simple_const(&g, fs, &v, a, x): return nope(&v, "print value")
       elif not known(&g, fs, &v, x): return nope(&v, "print value")
+      else:
+        # (cmd/compile's walk: "illegal types for operand: print" for a struct or an array)
+        let pu = under(&g, fs, x)
+        let pk = g.tk[pu] if pu > 0 else 0
+        if not (pk == tc.TY_BASIC or pk == tc.TY_PTR or pk == tc.TY_CHAN or pk == tc.TY_MAP or pk == tc.TY_FUNC or pk == tc.TY_SLICE or pk == tc.TY_IFACE): return nope(&v, "print of a {pk}")
     return novalue(&g, &v, n, t)
   return nope(&v, "builtin {bn}")
 
@@ -2452,6 +2490,8 @@ fn shape_of(src: Str, var kw: {Str: Int}) -> Shape:
       if bo < 0:
         kind = "b"
         sh.feat = true
+    # (a function with a directive before it isn't a plain new function: "e")
+    if kind == "f" and dirs_in(cst, ctx, prev_end, ts[st]).len > 0: kind = "e"
     sh.kinds.push(kind)
     sh.starts.push(ts[st])
     if bo >= 0:
@@ -2536,6 +2576,7 @@ fn shape_diff(a: Shape, b: Shape) -> [Int]:
 # declarations starting at starts: "" when the package certainly still compiles for it
 fn check_file(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, diff: [Int], starts: [Int]) -> Str:
   if not tc.plain_file(&g, fs, pi, fi): return "a dot import, cgo, or an import vgolint can't load"
+  if g.pk[pi].t.k.len > 4000000: return "too large"
   let root = g.pk[pi].roots[fi]
   var decls: [Int] = []
   for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
@@ -2555,16 +2596,41 @@ fn check_file(var g: tc.Prog, fs: Fs, pi: Int, fi: Int, diff: [Int], starts: [In
     if is_new:
       let why = new_name_ok(&g, fs, pi, d, nm)
       if why.len > 0: return why
+    # (a body of under 20000 nodes, each type in it under 64 KB: a stack frame under 1 GB)
+    let bd = g.pk[pi].t.d[d]
+    if count_nodes(g, pi, bd) > 20000: return "{nm}: a large body"
     let why = verify_func(&g, fs, pi, d)
     if why.len > 0: return "{nm}: {why}"
     if refs_package(&g, fs, pi, g.pk[pi].t.d[d]) and named_elsewhere(g, pi, id) and init_refs(&g, pi): return "{nm}: may join an initialization cycle"
   return imports_used(&g, fs, pi, fi)
+
+fn count_nodes(g: tc.Prog, pi: Int, b: Int) -> Int:
+  let lo = g.pk[pi].t.pos[b]
+  let hi = g.pk[pi].t.end[b]
+  let f = g.pk[pi].t.file[b]
+  var c = 0
+  for n in 1..g.pk[pi].t.k.len:
+    if g.pk[pi].t.file[n] == f and g.pk[pi].t.pos[n] >= lo and g.pk[pi].t.pos[n] < hi: c += 1
+  return c
+
+# A file's own language version: a //go:build line naming a go1.N version
+fn has_go_version(src: Str) -> Bool:
+  for l in src.split("\n"):
+    let t = l.strip()
+    if t.startswith("package "): return false
+    if (t.startswith("//go:build") or t.startswith("// +build") or t.startswith("//+build")) and t.find("go1") >= 0: return true
+  return false
 
 # A new function's name: unexported, not special, declared once in the package, not an import's
 # name in any of its files, not a predeclared name
 fn new_name_ok(var g: tc.Prog, fs: Fs, pi: Int, d: Int, nm: Str) -> Str:
   if g.pk[pi].t.a[d] >= 0: return "a new method"
   if nm == "_" or nm == "init" or nm == "main" or exported(nm): return "a new function {nm}"
+  # (ASCII, not upper case: unexported as go/token.IsExported says, so no importer's dot import sees it)
+  for i in 0..nm.len:
+    let c = nm[i]
+    if c >= 128: return "a new function with a non-ASCII name"
+  if not ((nm[0] >= 'a' and nm[0] <= 'z') or nm[0] == '_'): return "a new function {nm}"
   if nm in g.universe: return "{nm} shadows a predeclared name"
   var count = 0
   for fi in 0..g.pk[pi].roots.len:

@@ -394,6 +394,29 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
   r.fast = fast
   return r
 
+# The minor version of go.mod's go directive (go 1.N...), -1 without one
+fn go_mod_minor(gm: Str) -> Int:
+  for l in gm.split("\n"):
+    let t = l.strip()
+    if not t.startswith("go "): continue
+    let v = t[3..t.len].strip()
+    if not v.startswith("1."): return -1
+    var n = 0
+    var i = 2
+    var any = false
+    while i < v.len and v[i] >= '0' and v[i] <= '9':
+      n = n * 10 + int(v[i] - '0')
+      i += 1
+      any = true
+    return (n if any else -1)
+  return -1
+
+# Whether go/parser (fparse.vu, its port) parses src without an error
+fn syntax_ok(src: Str) -> Bool:
+  var err = ""
+  let _ = fparse.parse(src, &err)
+  return err.len == 0
+
 # "" when every change to the package's files since the snapshot's build (sp.old: the old shapes) is
 # one vfy checks and finds certain to compile; else why not
 fn fast_check(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, sp: Spec, var kw: {Str: Int}, tm: Bool) -> Str:
@@ -403,6 +426,8 @@ fn fast_check(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, sp: Spec, var kw: {St
     let o = sp.old[fi]
     if o.len == 0: continue
     if o == "-": why = "a new file " + sp.files[fi]
+    elif vfy.has_go_version(p.srcs[fi]): why = sp.files[fi] + ": a go version in its build constraints"
+    elif not syntax_ok(p.srcs[fi]): why = sp.files[fi] + ": go/parser's syntax errors"
     else:
       let a = vfy.dec_shape(o)
       let b = vfy.shape_of(p.srcs[fi], &kw)
@@ -3691,6 +3716,8 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
         for i in 0..chk_dirs.len: fr += chk_dirs[i] + "\n" + chk_frames[i] + "\n" + other.get(chk_dirs[i], "") + "\n"
         frame = cache_digest(fr)
         if fs.exists("vendor"): fast_why = "vendor"
+        # (the language version: vfy checks what go1.21 has; an older go.mod's -lang gates some of it)
+        if go_mod_minor(fs.read("go.mod") else "") < 21: fast_why = "go.mod's go version is below 1.21"
         if fast_why.len == 0: load_snapshot(fs, snap_file, &snap)
         if snap.len == 0 and fast_why.len == 0: fast_why = "no snapshot"
         if fast_why.len == 0 and snap.get("", "") != frame: fast_why = "the build setup changed"

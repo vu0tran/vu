@@ -16,7 +16,18 @@ STMTS = ['{a} = {b}', '{a} := {b}', '_ = {a} + {b}', '_ = {a}.{b}', '{a}({b})', 
          'switch x := {a}.(type) {{ case {b}: }}', 'const c = {a}', 'type T {a}', 'var _ = {a}', '{a} := 1', '_, _ = {a}, {b}',
          '_ = {a}[{lit}]', '_ = {a}{op}{lit}', '{a}.{b} = {lit}', '_ = string({a})', '_ = int({a})', '_ = []byte({a})', '_ = float64({a})',
          '_ = {a} != nil', '_ = {a} == nil', 'if {a} := {b}; {a} {{}}', 'for i := 0; i < {a}; i++ {{}}', '_ = {a}...', 'unsafe.Pointer({a})',
-         '//go:noinline', '//go:embed x', '//line x.go:1', '/* {a} */', '// {a}']
+         '//go:noinline', '//go:embed x', '//line x.go:1', '/* {a} */', '// {a}',
+         # (version gates, cmd/compile's own limits and checks, go/parser's grammar)
+         'var _ any = {a}', '_ = {a} << {b}', '_ = 0b1 + 0o7 + 1_0', '_ = min({a}, {b})', '_ = max({a}, 1)', 'clear({a})',
+         'for range 3 {{}}', 'for i := range {a} {{ _ = i }}', '_ = new({a})', '_ = [4]int({a})', '_ = (*[4]int)({a})',
+         'var _ [70000]byte', 'var _ chan [70000]byte', '_ = make(chan [65537]byte)', 'var _ map[int][1 << 40]int64',
+         '_ = func(x [1 << 28]int64) {{}}', 'var _ [1 << 20]struct{{ a, b int }}', '_ = [100000]int{{}}',
+         'println({a}, struct{{}}{{}})', 'print([1]int{{}})', 'print({a})', 'println({a}, {b})',
+         '{a}, {b}++', '{a}, {b}--', '{a}, {b} <- 1', 'go {a}', 'defer ({a}())', 'go ({a})()', 'x := range {a}',
+         'for a, b, c := range {a} {{}}', 'for a := range {a}, {b} {{}}', 'if x := 1; {{}}', 'if {a} {{}} else if {{}}',
+         'for ;; i := 0 {{}}', 'for var i = 0; i < 1; i++ {{}}', '//go:nosplit', '//go:build ignore', '//export {a}']
+DIRS = ['//go:noescape', '//go:noinline', '//go:nosplit', '//go:build ignore', '//go:uintptrkeepalive', '//go:systemstack',
+        '//go:nowritebarrier', '//go:yeswritebarrierrec', '//go:cgo_unsafe_args', '//go:linkname x y', '//line x.go:1', '// +build ignore', '//export vglx']
 
 def funcs(lines):
     out = []
@@ -44,7 +55,7 @@ def mutate(src, rng):
     for k in body:
         for m in toks(lines[k]): names.append(m.group(0))
     if not names: names = ['x']
-    op = rng.choice(['del', 'dup', 'ident', 'ident', 'ident', 'op', 'op', 'lit', 'lit', 'stmt', 'stmt', 'stmt', 'stmt', 'stmt', 'arg', 'arg', 'assign', 'star', 'star', 'newfn', 'newfn', 'move', 'swapargs'])
+    op = rng.choice(['del', 'dup', 'ident', 'ident', 'ident', 'op', 'op', 'lit', 'lit', 'stmt', 'stmt', 'stmt', 'stmt', 'stmt', 'arg', 'arg', 'assign', 'star', 'star', 'newfn', 'newfn', 'newfn', 'move', 'swapargs', 'directive', 'gover', 'comment'])
     k = rng.choice(body)
     l = lines[k]
     if op == 'del': lines.pop(k)
@@ -93,14 +104,16 @@ def mutate(src, rng):
     elif op == 'newfn':
         # a new function: another function's body, under a new or colliding name
         c, d = rng.choice(fs)
-        nm = rng.choice(['vglNew%d' % rng.randrange(1000), rng.choice(names), 'init', 'main', 'len', 'string', 'TestVgl', 'Vgl', '_'])
+        nm = rng.choice(['vglNew%d' % rng.randrange(1000), rng.choice(names), 'init', 'main', 'len', 'string', 'TestVgl', 'Vgl', '_',
+                         '\u00c3x', '\u01c5x', '\u00e9x', '_x', 'x\u00c3', 'any', 'min', 'clear'])
         sig = rng.choice(['()', '() int', '() error', '(s string) int', '() (int, error)'])
         body2 = lines[c + 1:d]
         if rng.random() < 0.5 and body2:
             j = rng.randrange(len(body2))
             t = rng.choice(STMTS).format(a=rng.choice(names), b=rng.choice(names), op=rng.choice(OPS), lit=rng.choice(LITS))
             body2.insert(j, '\t' + t)
-        lines += ['', 'func %s%s {' % (nm, sig)] + body2 + ['}']
+        pre = [rng.choice(DIRS)] if rng.random() < 0.3 else []
+        lines += [''] + pre + ['func %s%s {' % (nm, sig)] + body2 + ['}']
     elif op == 'move':
         j = rng.choice(body)
         x = lines.pop(k)
@@ -115,6 +128,14 @@ def mutate(src, rng):
         lines[k] = l[:m.start()] + '(' + ','.join(args) + ')' + l[m.end():]
     elif op == 'comment':
         lines.insert(k, '\t// vgl %d' % rng.randrange(10**6))
+    elif op == 'directive':
+        # (a directive anywhere: in a body, between declarations, at the end)
+        j = rng.choice([k, a, b + 1, len(lines)])
+        lines.insert(j, rng.choice(DIRS))
+    elif op == 'gover':
+        # (a go version in the file's build constraints)
+        lines.insert(0, '//go:build go1.%d' % rng.randrange(12, 27))
+        lines.insert(1, '')
     return '\n'.join(lines), op
 
 if __name__ == '__main__':

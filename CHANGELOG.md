@@ -36,6 +36,21 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
   the fast path never skips those: it needs a build that succeeded with the same declarations and
   files). The undefined-name check flagged 14 packages, none of which the go command built (3 failed,
   5 through dependencies, 6 not listed).
+- An independent attack (branch vgolint-080) found 7 kinds of edit the fast path called certain and
+  the go command rejects; CI=true vgolint answered all of them as golangci-lint does. Each is now
+  refused (the run builds): the language version (`x << n` and `any` under `go 1.12`: go.mod below
+  1.21 or a file's go1.N constraint), print/println of a struct or array, types over 64 KB (a
+  channel of `[70000]byte`, a map of `[1<<40]int64`, a 2.4 GB parameter) and bodies over 20000
+  nodes, a directive before a new function (`//go:noescape` and the rest), a new name that isn't
+  ASCII lower case (`Ãx` against another package's dot import), and go/parser's syntax errors (a
+  changed file must parse with fparse.vu). parse.vu accepted `a, b++`, `m[1], m[2]++`, `c, c <- 1`
+  and `go 1` (the last one panicked vet.callee on every run): it reports them now. cmd/compile's own
+  errors beyond go/types (noder, walk, ssagen in Go 1.27.3) were listed: the rest concern the runtime,
+  cgo, assembly, wasm and internal types, refused before vfy runs. Eight gocases (fastlang, fastany,
+  fastprint, fastchan, fastnoescape, fastunicode, fastincdec, fastgo), each failing before the fix;
+  their out.want is CI=true vgolint's (golangci-lint wasn't available: regenerate with gowant.sh).
+  The harness gained these classes (go.mod at go 1.21, version-gated statements, big array types,
+  directives anywhere and before new functions, Unicode names, the parse errors, file go versions).
 - Undefined names (golangci-lint's `undefined: X (typecheck)`): a package vgolint's type checker
   finds an undeclared identifier in (no dot import, no cgo, every import loaded) runs no type-dependent
   linter: the go command builds it and its errors are reported as golangci-lint reports them (a
@@ -43,7 +58,7 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
   `--default=all`: index -1). gossa also takes such an identifier without indexing with -1. Six new
   gocases (undefined names in a library, a test-only package, an in-package test, an external test, a
   selector, a dependency) and three for the fast path (a redeclared new function, an import left
-  unused, a body edit that compiles): `tools/gocases.sh` 240/240 (60 cases, 4 ways each). Output
+  unused, a body edit that compiles): `tools/gocases.sh` 272/272 (68 cases, 4 ways each). Output
   the same as before (and as golangci-lint's) on edits that compile, don't compile, and add functions
   (hook command and plain run on x/net), and on the speed branch's parity runs (5 modules default
   linters, 3 with every linter; uncached, split, cached cold and warm).

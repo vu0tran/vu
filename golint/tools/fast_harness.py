@@ -2,7 +2,7 @@
 # such as GOPROXY=off GOFLAGS=-mod=mod in the environment). In a copy of each module, N seeded
 # mutations of a buildable package's files; vgolint's verdict (VGOLINT_T's "T fast path"), and when it's
 # "certain", the go command's (go list -e -export -test): a miss is certain with the go command failing.
-import os, random, subprocess, sys, shutil, json, time
+import os, re, random, subprocess, sys, shutil, json, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fast_mut as mut
 FH = os.path.dirname(os.path.abspath(__file__))
@@ -22,7 +22,7 @@ def vg(cwd, d):
     for l in r.stderr.split('\n'):
         if l.startswith('T fast path: '): why = l[len('T fast path: '):].rsplit(' (', 1)[0]
         if l.startswith('panic') or ('index' in l and 'out of bounds' in l): why = 'PANIC ' + l
-    if r.returncode not in (0, 1, 3, 5): why = 'PANIC rc=%d' % r.returncode
+    if r.returncode not in (0, 1, 3, 5, 7): why = 'PANIC rc=%d' % r.returncode
     return r.returncode, why, r.stderr
 rng = random.Random(SEED)
 work = OUT + '.mods'
@@ -33,6 +33,13 @@ for m in mods:
     if not os.path.exists(dst):
         shutil.copytree(m, dst, symlinks=True)
         subprocess.run(['chmod', '-R', 'u+w', dst])
+    gv = os.environ.get('HARNESS_GO')
+    if gv:
+        # (the module's go version set to HARNESS_GO: the language version's gates)
+        gm = open(os.path.join(dst, 'go.mod')).read()
+        gm = re.sub(r'(?m)^go \S+$', 'go ' + gv, gm)
+        gm = re.sub(r'(?m)^toolchain .*$', '', gm)
+        open(os.path.join(dst, 'go.mod'), 'w').write(gm)
     r = subprocess.run(['go', 'list', '-e', '-export', '-test', '-f', '{{.Dir}} {{if or .Error .DepsErrors}}E{{end}}', './...'], cwd=dst, env=env, capture_output=True, text=True)
     bad = set(); dirs = set()
     for l in r.stdout.split('\n'):
