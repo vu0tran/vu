@@ -7,6 +7,43 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vgolint: the go command's errors outside strict runs (cgo, cycles, missing imports; branch vgolint-cgo)
+
+golangci-lint 2.14.0's loader always has the go command build the packages, so a package it can't
+build (cgo: a `#cgo pkg-config` library missing, a C name cgo can't resolve; an import cycle; an import
+nothing provides) gives `typecheck` issues, and then only those are printed
+(pkg/result/processors/invalid_issue.go keeps the typecheck issues alone when there is any). Which
+packages get one: pkg/goanalysis/runner.go analyzes a package after its imports, and the first
+failure cancels the packages not yet started, so an importer of a failing package of the patterns is
+never reported; a dependency outside the patterns has no analysis of its own, its importers fail in
+go/types with `could not import P (-: # P ...)`, nested (`could not import Q (FILE:L:C: could not
+import P (...))`) when the failing package is further down. vgolint ran the go command for this only
+in strict runs, and printed the other linters' issues otherwise.
+
+- Outside strict runs a task (`go_probe`) reads the linted files' imports (and the module's packages
+  they import), lists the other modules' imports' dependencies (`go list -deps`, kept on disk while
+  the imports, go.mod and go.sum don't change), builds the packages with cgo files (`go list
+  -export`), and only when one fails (or an import doesn't load, or there's a cycle) compiles the
+  patterns as a strict run does. Syntax-only linters and formatters alone get `go list -compiled`'s
+  errors of the linted packages, as golangci-lint's loader does.
+- The strict compile now lists dependencies too (`-deps`): cgo packages' files (CgoFiles; they have
+  no GoFiles, so their errors went to the log), nested `could not import` texts, `build constraints
+  exclude all Go files` through an import, Go 1.27's ImportStack entries (with positions),
+  GOPROXY=off's "cannot find module providing package", and golangci-lint's cancellation: packages
+  importing a failing package of the patterns dropped, of the rest those estimated to fail first.
+- Files importing "C" are left out when cgo is off (`CGO_ENABLED=0`), as go/build does.
+- An import cycle outside strict runs stopped vgolint (a Memo computing a cycle member's facts asked
+  for its own): the module's packages in a cycle get no body facts (`tc.in_cycle`).
+
+Checked: `golint/tools/gocases.sh` (new; 18 hand-written modules, plain and `CI=true`): 36 of 36
+identical to golangci-lint (stdout, stderr, status), 9 of 36 before; golangci-lint answered each case
+the same way on 3 runs. A private module with two cgo libraries missing: stdout and status identical
+(golangci-lint the same on 3 runs). fixtest 14/14, variants -j 1-4 clean. Where several packages fail
+at once golangci-lint's answer depends on timing and varies between runs (more on a loaded machine);
+vgolint picks one. Cost when nothing fails (x/tools copy, warm): the probe answers 3 ms after main has
+read the files, instructions within run-to-run noise; a module with a cgo package that builds pays
+about 0.1 s a run (0.04 -> 0.14 s). Measured on a machine at load 25-78, so wall times are rough.
+Not done: compile errors outside strict runs (they need every package compiled).
 ## CI: no repeated suites, shards by measured time, passed tests not run again
 
 A full CI run (ci.yml and gate.yml on a push) took 486 job-minutes and about 36 minutes, and the plan

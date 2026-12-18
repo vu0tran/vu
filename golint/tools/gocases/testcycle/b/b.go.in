@@ -1,0 +1,9 @@
+package b
+
+import (
+	"os"
+
+	"example.com/testcycle/a"
+)
+
+func B() int { os.Remove("x"); return a.A() }

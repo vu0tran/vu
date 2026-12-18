@@ -2177,10 +2177,305 @@ fn go_output(os: Os, own cmd: [Str], own result: Chan[Str]):
 
 # (through sh, to have the go command's exit status after what it wrote)
 fn compile_packages(os: Os, own args: [Str], own result: Chan[Str]):
+  result.send(sh_output(os, args))
+
+fn sh_output(os: Os, args: [Str]) -> Str:
   var cmd = ["sh", "-c", "\"$@\" 2>&1; st=$?; echo \"vgolint-pwd=$PWD\"; echo \"vgolint-status=$st\"", "sh"]
   for a in args: cmd.push(a + "")
-  let text = os.output(cmd) else "vgolint-status=3"
-  result.send(text)
+  return os.output(cmd) else "vgolint-status=3"
+
+# ---- the go command's errors outside strict runs
+# golangci-lint's loader always has the go command build the packages (go list -export), so a package
+# it can't build gives typecheck issues, and then only those are printed: cgo's errors (a pkg-config
+# library or a C header missing, a C name cgo can't resolve), in the packages linted or in any package
+# they import (the tests' imports too), an import cycle, an import nothing provides. A run that isn't
+# strict compiles nothing, so go_probe asks the go command only when one of these is possible, while
+# the linters run:
+# - the linted files' import clauses are read (and those of the module's packages they import, without
+#   tests): the module's packages that import "C", its import graph (a cycle), imports of the module
+#   or the standard library that name no folder, and the other modules' packages imported;
+# - those packages' dependencies: `go list -e -deps` on them for the ones with cgo files and the ones
+#   that don't load, kept on disk under a key of the imports, go.mod, go.sum and the build context
+#   (vgolint's cache folder, file g<hash>), as a module's packages in the module cache don't change;
+# - the packages with cgo files are built (`go list -e -export`, from Go's build cache once built:
+#   pkg-config and the C compiler's answers aren't kept);
+# - only when one fails (or an import doesn't load, or there's a cycle) are the patterns compiled as
+#   in a strict run (compile_tmpl), and compiled_issues maps the errors.
+# With linters that only parse (syntax), golangci-lint's loader runs `go list -compiled` (cgo runs:
+# its errors are the package's) without the imports: only the linted packages' cgo and cycles count.
+# Sends that output, or "vgolint-none" when nothing can fail.
+fn empty_src() -> {Str: Str}:
+  return {}
+
+fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own result: Chan[Str]):
+  let t0 = os.clock()
+  var gflags: [Str] = []
+  for a in pkargs:
+    if a == "--": break
+    if a != "-test": gflags.push(a + "")
+  let cgo_on = "@cgo=1" in tags
+  var kw = scan.keywords()
+  var bad = false
+  var ext: {Str: Bool} = {}
+  var cgo: [Str] = []
+  var edges: {Str: [Str]} = {}
+  var tedges: {Str: [Str]} = {}   # (a package's own tests' imports of the module's packages)
+  var empty: {Str: Bool} = {}
+  var known: {Str: Bool} = {}   # (the module's packages read or queued)
+  var std_ok: {Str: Bool} = {}
+  var queue: [Str] = []
+  # (the linted files by folder, in order)
+  var dirs: [Str] = []
+  var dfiles: {Str: [Str]} = {}
+  for f in files:
+    let sl = cfg.rfind_slash(f)
+    let d = f[0..sl] if sl >= 0 else "."
+    if not (d in dfiles):
+      dfiles[d + ""] = []
+      dirs.push(d + "")
+    dfiles[d].push(f + "")
+  var lint_ips: {Str: Bool} = {}
+  for d in dirs:
+    known[mod_ip(modpath, d)] = true
+    lint_ips[mod_ip(modpath, d)] = true
+  var di = 0
+  while di < dirs.len + queue.len:
+    var d = ""
+    var paths: [Str] = []
+    var linted = di < dirs.len
+    if linted:
+      d = dirs[di] + ""
+      for f in dfiles[d]: paths.push(f + "")
+    else:
+      d = queue[di - dirs.len] + ""
+      let names = sorted(fs.list(d) else [])
+      for nm in names:
+        if nm.endswith(".go") and not nm.endswith("_test.go") and load.good_name(nm, tags): paths.push((nm + "" if d == "." else d + "/" + nm))
+    di += 1
+    let ip = mod_ip(modpath, d)
+    var own_edges: [Str] = []
+    var test_edges: [Str] = []
+    var any = false
+    var has_c = false
+    for path in paths:
+      var src = ""
+      if path in msrc.value: src = msrc.value[path] + ""
+      else: src = fs.read(path) else continue
+      if not load.good_constraints(src, tags): continue
+      let imps = tc.file_imports(src, &kw)
+      if "C" in imps and not cgo_on: continue
+      any = true
+      let xtest = path.endswith("_test.go") and probe_pkg_name(src, &kw).endswith("_test")
+      for x in imps:
+        if x == "C":
+          if not xtest: has_c = true
+          continue
+        if x == "unsafe": continue
+        if modpath.len > 0 and (x == modpath or x.startswith(modpath + "/")):
+          if path.endswith("_test.go"):
+            if not xtest and not (x in test_edges): test_edges.push(x + "")
+          elif not (x in own_edges): own_edges.push(x + "")
+          if not (x in known):
+            known[x + ""] = true
+            queue.push((x[modpath.len + 1..x.len] if x.len > modpath.len else "."))
+          continue
+        let slash = x.find("/")
+        let first = x[0..slash] if slash >= 0 else x
+        if first.find(".") >= 0:
+          ext[x + ""] = true
+          continue
+        if not (x in std_ok):
+          std_ok[x + ""] = fs.exists(goroot + "/src/" + x)
+        if not std_ok[x]:
+          if tm and not bad: eprint("T go_probe: no folder for " + x)
+          bad = true
+    if not any:
+      empty[ip + ""] = true
+      if not linted:
+        if tm and not bad: eprint("T go_probe: nothing builds in " + d)
+        bad = true
+    if has_c: cgo.push(ip + "")
+    edges[ip + ""] = own_edges
+    if test_edges.len > 0: tedges[ip + ""] = test_edges
+  # (a package of the patterns in which nothing builds, imported)
+  if not bad and empty.len > 0:
+    for _, es in edges:
+      for x in es:
+        if x in empty: bad = true
+    for _, es in tedges:
+      for x in es:
+        if x in empty: bad = true
+  if syntax:
+    # (only the packages linted are listed, with their own errors (go list -compiled runs cgo): a
+    # dependency's or an import's don't count)
+    bad = false
+    var own_cgo: [Str] = []
+    for x in cgo:
+      if x in lint_ips: own_cgo.push(x + "")
+    cgo = own_cgo
+    ext = {}
+  if not bad and (has_cycle(edges, tm) or test_cycle(edges, tedges)):
+    if tm: eprint("T go_probe: an import cycle")
+    bad = true
+  if tm: eprint("T go_probe read {di} folders, {ext.len} other modules' imports, {cgo.len} cgo: {os.clock() - t0}")
+  if not bad and ext.len > 0:
+    var xs: [Str] = []
+    for k in ext: xs.push(k + "")
+    xs = sorted(xs)
+    var key = "vgolint-probe1\n" + "\n".join(gflags) + "\n" + "\n".join(tags) + "\n" + goroot + "\n" + os.env("GOFLAGS") + "\n" + os.env("CGO_ENABLED") + "\n"
+    for f in ["go.mod", "go.sum", "go.work", "go.work.sum", "vendor/modules.txt", goroot + "/VERSION"]: key += (fs.read(f) else "-") + "\n"
+    key += "\n".join(xs)
+    # (a module replaced with a local folder or a workspace can change: asked every run)
+    let gm = fs.read("go.mod") else ""
+    var local = fs.exists("go.work")
+    for l in gm.split("\n"):
+      let ar = l.find("=>")
+      if ar >= 0:
+        let rhs = l[ar + 2..l.len].strip()
+        if rhs.startswith(".") or rhs.startswith("/"): local = true
+    let cfile = (cdir + "/g" + cache_digest(key)) if cdir.len > 0 and not local else ""
+    var text = (fs.read(cfile) else "") if cfile.len > 0 else ""
+    if not text.startswith("vgolint-probe1\n"):
+      var cmd = ["go", "list", "-e", "-deps", "-f", "{{{{if not .Standard}}}}{{{{if .CgoFiles}}}}C {{{{.ImportPath}}}}{{{{end}}}}{{{{if .Error}}}}E {{{{.ImportPath}}}}{{{{end}}}}{{{{end}}}}"]
+      for a in gflags: cmd.push(a + "")
+      cmd.push("--")
+      for x in xs: cmd.push(x + "")
+      let out = sh_output(os, cmd)
+      text = "vgolint-probe1\n" + out
+      if cfile.len > 0 and out.endswith("vgolint-status=0\n"):
+        fs.mkdir(cdir) else 0
+        fs.write(cfile + ".tmp", text) else 0
+        fs.rename(cfile + ".tmp", cfile) else 0
+    if not text.endswith("vgolint-status=0\n"): bad = true
+    for l in text.split("\n"):
+      if l.startswith("E "): bad = true
+      elif l.startswith("C ") and not (l[2..l.len] in cgo): cgo.push(l[2..l.len])
+    if tm: eprint("T go_probe deps ({ext.len} imports, cached {cfile.len > 0 and fs.exists(cfile)}): {os.clock() - t0}")
+  if not bad and cgo.len > 0:
+    var cmd = ["go", "list", "-e", "-export", "-f", "{{{{if or .Error .DepsErrors}}}}E{{{{end}}}}"]
+    if syntax: cmd = ["go", "list", "-e", "-compiled", "-f", "{{{{if .Error}}}}E{{{{end}}}}"]
+    for a in gflags: cmd.push(a + "")
+    cmd.push("--")
+    for x in cgo: cmd.push(x + "")
+    let out = sh_output(os, cmd)
+    if not out.endswith("vgolint-status=0\n"): bad = true
+    for l in out.split("\n"):
+      if l == "E": bad = true
+    if tm: eprint("T go_probe built {cgo.len} cgo packages, failed {bad}: {os.clock() - t0}")
+  if not bad:
+    result.send("vgolint-none")
+    return
+  var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
+  # (linters that only parse: golangci-lint's loader asks for the compiled files alone)
+  if syntax: cmd = ["go", "list", "-e", "-compiled", "-f", compile_tmpl()]
+  for a in pkargs: cmd.push(a + "")
+  result.send(sh_output(os, cmd))
+
+# The import path of the module's folder d (relative to the module's root, the working directory)
+fn mod_ip(modpath: Str, d: Str) -> Str:
+  # (no go.mod here: the folder, as a pattern the go command reads)
+  if modpath == "": return ("." if d == "." else "./" + d)
+  if d == ".": return modpath + ""
+  return modpath + "/" + d
+
+# A file's package name, read with the scanner
+fn probe_pkg_name(src: Str, var kw: {Str: Int}) -> Str:
+  var k2: {Str: Int} = {}
+  swap(&k2, &kw)
+  var scn = scan.scanner(src + "", k2)
+  var out = ""
+  scan.next(&scn)
+  while scn.tok == scan.T_SEMI: scan.next(&scn)
+  if scn.tok == scan.K_PACKAGE:
+    scan.next(&scn)
+    if scn.tok == scan.T_IDENT: out = scn.src[scn.ts..scn.te]
+  swap(&scn.kw, &kw)
+  return out
+
+# Whether a package's own tests import a package that imports it (go test's "import cycle not allowed
+# in test"): each package's descendants by its own imports (the graph has no cycle: has_cycle) as bit
+# sets, worked out in postorder
+fn test_cycle(edges: {Str: [Str]}, tedges: {Str: [Str]}) -> Bool:
+  if tedges.len == 0: return false
+  var idx: {Str: Int} = {}
+  var names: [Str] = []
+  for u, _ in edges:
+    idx[u + ""] = names.len
+    names.push(u + "")
+  let n = names.len
+  let w = (n + 31) / 32
+  var adj: [[Int]] = []
+  for u in names:
+    var a: [Int] = []
+    for v in edges[u]:
+      let j = idx.get(v, -1)
+      if j >= 0: a.push(j)
+    adj.push(a)
+  var desc: [[Int]] = []
+  for _ in 0..n: desc.push([])
+  var done: [Bool] = []
+  for _ in 0..n: done.push(false)
+  for r in 0..n:
+    if done[r]: continue
+    var stack: [Int] = [r]
+    var pos: [Int] = [0]
+    while stack.len > 0:
+      let u = stack[stack.len - 1]
+      let i = pos[pos.len - 1]
+      if i < adj[u].len:
+        pos[pos.len - 1] = i + 1
+        let v = adj[u][i]
+        if not done[v] and desc[v].len == 0:
+          stack.push(v)
+          pos.push(0)
+        continue
+      var bits: [Int] = []
+      for _ in 0..w: bits.push(0)
+      for v in adj[u]:
+        bits[v / 32] = bits[v / 32] | (1 << (v % 32))
+        if desc[v].len == w:
+          for k in 0..w: bits[k] = bits[k] | desc[v][k]
+      desc[u] = bits
+      done[u] = true
+      stack.pop()
+      pos.pop()
+  for p, ts in tedges:
+    let pi = idx.get(p, -1)
+    for t in ts:
+      if t == p: return true
+      let ti = idx.get(t, -1)
+      if pi < 0 or ti < 0 or desc[ti].len != w: continue
+      if (desc[ti][pi / 32] >> (pi % 32)) & 1 == 1: return true
+  return false
+
+# Whether the import graph (package -> the module's packages it imports) has a cycle
+fn has_cycle(edges: {Str: [Str]}, tm: Bool) -> Bool:
+  var state: {Str: Int} = {}   # 1 on the path, 2 done
+  for start in edges:
+    if state.get(start, 0) != 0: continue
+    var stack: [Str] = [start + ""]
+    var pos: [Int] = [0]
+    state[start + ""] = 1
+    while stack.len > 0:
+      let top = stack[stack.len - 1] + ""
+      let i = pos[pos.len - 1]
+      let n = edges[top].len if top in edges else 0
+      if i >= n:
+        state[top] = 2
+        stack.pop()
+        pos.pop()
+        continue
+      pos[pos.len - 1] = i + 1
+      let nx = edges[top][i] + ""
+      let st = state.get(nx, 0)
+      if st == 1:
+        if tm: eprint("T go_probe: a cycle: " + " ".join(stack) + " -> " + nx)
+        return true
+      if st == 0:
+        state[nx + ""] = 1
+        stack.push(nx)
+        pos.push(0)
+  return false
 
 # The go command's errors for the packages (go list -e -export with COMPILE_TMPL: each package's
 # Error and DepsErrors, Go-quoted), as go/packages and golangci-lint turn them into typecheck issues:
@@ -2192,6 +2487,9 @@ fn compile_packages(os: Os, own args: [Str], own result: Chan[Str]):
 # status when there's nothing else.
 fn require_compiled(fs: Fs, c: cfg.Cfg, result: Chan[Str], var logs: [Str]) -> [proc.Iss] throws:
   let text = result.recv()?
+  return compiled_issues(fs, c, text, false, &logs)?
+
+fn compiled_issues(fs: Fs, c: cfg.Cfg, text: Str, syntax: Bool, var logs: [Str]) -> [proc.Iss] throws:
   var lines = text.rstrip("\n").split("\n")
   var status = 3
   if lines.len > 0 and lines[lines.len - 1].startswith("vgolint-status="):
@@ -2203,6 +2501,8 @@ fn require_compiled(fs: Fs, c: cfg.Cfg, result: Chan[Str], var logs: [Str]) -> [
     gopwd = lines[lines.len - 1][12..lines[lines.len - 1].len]
     lines.pop()
   var out: [proc.Iss] = []
+  var opk: [Str] = []    # (each issue's package)
+  var g = Graph({}, {}, {}, {}, {}, {}, {}, {})
   var rest: [Str] = []
   # (the packages with errors of their own; a package whose test variant has some too is left to it,
   # as golangci-lint loads the test variant in its place)
@@ -2211,10 +2511,16 @@ fn require_compiled(fs: Fs, c: cfg.Cfg, result: Chan[Str], var logs: [Str]) -> [
     if l.startswith("E "):
       let q = go_strings(l[2..l.len])
       if q.len > 0: own.push(q[0] + "")
+  # (the packages whose dependencies fail without a position: their imports are looked at below)
+  var dproc: [Str] = []
   for l in lines:
     if l.strip() == "": continue
+    if l.startswith("P ") or l.startswith("Q ") or l.startswith("F ") or l.startswith("G "):
+      read_graph_line(fs, c, gopwd, l, &g)
+      continue
     if not (l.startswith("E ") or l.startswith("D ")):
-      rest.push(l + "")
+      # (go/packages drops the go command's progress lines)
+      if not l.startswith("go: finding module for package ") and not l.startswith("go: warning: "): rest.push(l + "")
       continue
     let q = go_strings(l[2..l.len])
     if q.len > 0 and l.startswith("E "):
@@ -2223,76 +2529,278 @@ fn require_compiled(fs: Fs, c: cfg.Cfg, result: Chan[Str], var logs: [Str]) -> [
         if x.startswith(q[0] + " ["): variant = true
       if variant: continue
     if l.startswith("E ") and q.len >= 5:
-      # (ImportPath, Dir, GoFiles..., Pos, Err, ImportStack...: GoFiles and ImportStack are
-      # bracketed lists, flattened here; go_strings marks each list's end with "]")
+      # (ImportPath, Dir, GoFiles..., CgoFiles..., Pos, Err, ImportStack...: the files (go/packages'
+      # GoFiles: GoFiles then CgoFiles) and ImportStack are bracketed lists, flattened here; go_strings marks each list's end with "]")
       var k = 2
       var files: [Str] = []
-      while k < q.len and q[k] != "]":
-        files.push(q[k] + "")
+      for _ in 0..2:
+        while k < q.len and q[k] != "]":
+          files.push(q[k] + "")
+          k += 1
         k += 1
-      k += 1
       if k + 1 >= q.len: continue
       let pos = q[k] + ""
       var msg = q[k + 1].strip()
       var stack: [Str] = []
       k += 2
       while k < q.len and q[k] != "]":
-        stack.push(q[k] + "")
+        # (Go 1.27's ImportStack entries carry the import's position too: go list -json and
+        # go/packages keep the package paths)
+        if q[k].find(".go:", 0) < 0: stack.push(q[k] + "")
         k += 1
       if msg == "import cycle not allowed" and stack.len > 0: msg = msg + ": import stack: [" + " ".join(stack) + "]"
+      g.err[base_path(q[0])] = (msg + "" if pos == "" else pos + ": " + msg)
       if pos != "":
         let iss = at_pos(fs, c, pos, msg)
         if iss.line > 0:
           out.push(iss)
+          opk.push(q[0] + "")
           continue
       if files.len == 0:
         logs.push(msg + "")
         continue
       let file = cfg.rel_path(c.cwd, go_dir(c, gopwd, q[1]) + "/" + files[0])
       out.push(typecheck_at(fs, c, file, 1, 0, shorten(c, ": " + msg)))
-    elif l.startswith("D ") and q.len >= 5:
+      opk.push(q[0] + "")
+    elif l.startswith("D ") and q.len >= 5 and not syntax:
       var k = 2
-      var files: [Str] = []
-      while k < q.len and q[k] != "]":
-        files.push(q[k] + "")
+      for _ in 0..2:
+        while k < q.len and q[k] != "]": k += 1
         k += 1
-      k += 1
       if k + 1 >= q.len: continue
       let pos = q[k] + ""
       let m = q[k + 1].strip()
-      if pos == "" and m.startswith("# "):
-        # (a dependency outside the patterns that doesn't compile: go/types' error at the import)
-        var dep = m[2..m.find("\n", 0)] if m.find("\n", 0) > 0 else m[2..m.len]
-        if dep.find(" [", 0) > 0: dep = dep[0..dep.find(" [", 0)]
-        var listed = false
-        for x in own:
-          if x == dep or x.startswith(dep + " ["): listed = true
-        if listed: continue
-        for f in files:
-          let path = cfg.rel_path(c.cwd, go_dir(c, gopwd, q[1]) + "/" + f)
-          let src = fs.read(path) else continue
-          let at = src.find("\"" + dep + "\"", 0)
-          if at < 0: continue
-          var line = 1
-          var ls = 0
-          for i in 0..at:
-            if src[i] == '\n':
-              line += 1
-              ls = i + 1
-          out.push(typecheck_at(fs, c, path, line, at - ls + 1, shorten(c, "could not import " + dep + " (-: " + m + ")")))
-          break
+      g.failed[base_path(q[0])] = true
+      if pos == "":
+        # (a dependency that fails without a position, as a compile error or build constraints
+        # excluding every file: go/types' errors at the imports, below; an import cycle is the
+        # package's own error)
+        if (m.startswith("# ") or m.startswith("build constraints exclude all Go files in ")) and not (q[0] in dproc): dproc.push(q[0] + "")
         continue
       var imp = ""
       if m.startswith("no required module provides package "): imp = m[36..m.len].split(";")[0]
+      elif m.startswith("cannot find module providing package "): imp = m[37..m.len].split(":")[0]
       elif m.startswith("package ") and m.find(" is not in std", 0) > 0: imp = m[8..m.find(" is not in std", 0)]
-      if imp == "" or pos == "": continue
+      if imp == "": continue
       let iss = at_pos(fs, c, pos, "could not import " + imp + " (" + cfg.abs_path(c.cwd, pos) + ": " + m + ")")
-      if iss.line > 0: out.push(iss)
+      if iss.line > 0:
+        out.push(iss)
+        opk.push(q[0] + "")
+  # (the initial packages that fail: their own errors, a failing dependency)
+  for x in own: g.failed[base_path(x)] = true
+  var kw = scan.keywords()
+  var memo_err: {Str: Str} = {}
+  for id in dproc:
+    if not (id in g.files): continue
+    var seen: {Str: Bool} = {}
+    let dir = g.dir.get(id, "")
+    var fl: [Str] = []
+    for f in g.files[id]: fl.push(f + "")
+    for f in fl:
+      let path = cfg.rel_path(c.cwd, dir + "/" + f)
+      let src = fs.read(path) else continue
+      for ip in tc.file_imports(src, &kw):
+        if ip in seen or not g.failed.get(ip, false): continue
+        seen[ip + ""] = true
+        let at = import_offset(src, ip)
+        if at < 0: continue
+        var line = 1
+        var ls = 0
+        for i in 0..at:
+          if src[i] == '\n':
+            line += 1
+            ls = i + 1
+        let inner = first_error(fs, &g, ip, &kw, &memo_err)
+        out.push(typecheck_at(fs, c, path, line, at - ls + 1, shorten(c, "could not import " + ip + " (" + inner + ")")))
+        opk.push(id + "")
   if out.len == 0 and logs.len == 0 and status != 0:
     for l in rest: eprint(l)
     exit(status)
   for l in rest: eprint(l)
+  # (golangci-lint's loader asks for the imports only for the linters that load types)
+  if syntax: g.imps = {}
+  if out.len > 1: out = first_failing(fs, out, opk, &g)
   return uniq_tc(out)
+
+# What compiled_issues knows of the packages go list -deps listed: each one's folder (as vgolint names
+# it) and files (go/packages' GoFiles), its imports, its own error as packages.Error.Error() words it
+# (a position or "-", ": ", the text), whether it fails (its own error or a dependency's), whether it's
+# one of the patterns' (P), and its files' size
+type Graph:
+  dir: {Str: Str}
+  files: {Str: [Str]}
+  imps: {Str: [Str]}
+  err: {Str: Str}
+  failed: {Str: Bool}
+  initial: {Str: Bool}
+  size: {Str: Int}
+  est: {Str: Int}
+
+# A package ID without its variant ("P [Q.test]": P)
+fn base_path(id: Str) -> Str:
+  let sp = id.find(" [", 0)
+  return id[0..sp] if sp > 0 else id + ""
+
+# A P line (a package of the patterns: ImportPath Dir GoFiles CgoFiles Imports), a Q line (a
+# dependency: ImportPath Imports), an F line (a dependency with an error: ImportPath Dir GoFiles
+# CgoFiles Imports Pos Err) or a G line (a dependency failing through its own: ImportPath Dir GoFiles
+# CgoFiles Imports)
+fn read_graph_line(fs: Fs, c: cfg.Cfg, gopwd: Str, l: Str, var g: Graph):
+  let q = go_strings(l[2..l.len])
+  if q.len < 2: return
+  let id = q[0] + ""
+  if l.startswith("Q "):
+    var xs: [Str] = []
+    for k in 1..q.len:
+      if q[k] != "]": xs.push(q[k] + "")
+    g.imps[id] = xs
+    return
+  let dir = go_dir(c, gopwd, q[1])
+  var k = 2
+  var files: [Str] = []
+  for _ in 0..2:
+    while k < q.len and q[k] != "]":
+      files.push(q[k] + "")
+      k += 1
+    k += 1
+  var xs: [Str] = []
+  while k < q.len and q[k] != "]":
+    xs.push(q[k] + "")
+    k += 1
+  k += 1
+  g.imps[id + ""] = xs
+  g.dir[id + ""] = dir + ""
+  g.size[id + ""] = files_size(fs, dir, files)
+  g.files[id + ""] = files
+  if l.startswith("P "):
+    g.initial[id + ""] = true
+    return
+  g.failed[base_path(id)] = true
+  if l.startswith("F ") and k + 1 < q.len:
+    let pos = q[k] + ""
+    let msg = q[k + 1].strip()
+    g.err[base_path(id)] = ("-: " + msg if pos == "" else pos + ": " + msg)
+
+# Where src imports path (the offset of its quoted path), or -1
+fn import_offset(src: Str, path: Str) -> Int:
+  let want = "\"" + path + "\""
+  var at = src.find(want, 0)
+  while at >= 0:
+    var ls = at
+    while ls > 0 and src[ls - 1] != '\n': ls -= 1
+    let before = src[ls..at].strip()
+    if before == "" or before == "import" or before == "import (" or before.find("//", 0) < 0 and before.find("\"", 0) < 0: return at
+    at = src.find(want, at + 1)
+  return -1
+
+# The first error of a failing package as go/types sees it in an importer (packages.Error.Error()): its
+# own error from the go command, else the first of its imports, in its files' order, that fails, as
+# go/types reports it there ("FILE:LINE:COL: could not import PATH (ITS FIRST ERROR)"): golangci-lint
+# loads a dependency without export data from source.
+fn first_error(fs: Fs, var g: Graph, path: Str, var kw: {Str: Int}, var memo: {Str: Str}) -> Str:
+  if path in memo: return memo[path] + ""
+  if path in g.err: return (g.err[path] + "" if g.err[path].startswith("-: ") or g.err[path].find(".go:", 0) > 0 else "-: " + g.err[path])
+  memo[path + ""] = "-: could not import " + path
+  if not (path in g.files): return memo[path] + ""
+  let dir = g.dir.get(path, "")
+  var fl: [Str] = []
+  for f in g.files[path]: fl.push(f + "")
+  for f in fl:
+    let full = dir + "/" + f
+    let src = fs.read(full) else continue
+    for ip in tc.file_imports(src, &kw):
+      if ip == path or not g.failed.get(ip, false): continue
+      let at = import_offset(src, ip)
+      if at < 0: continue
+      var line = 1
+      var ls = 0
+      for i in 0..at:
+        if src[i] == '\n':
+          line += 1
+          ls = i + 1
+      let inner = first_error(fs, &g, ip, &kw, &memo)
+      let r = full + ":{line}:{at - ls + 1}: could not import " + ip + " (" + inner + ")"
+      memo[path + ""] = r + ""
+      return r
+  return memo[path] + ""
+
+# The issues golangci-lint's runner gets to report (pkg/goanalysis/runner.go, analyze, and
+# runner_loadingpackage.go): it analyzes a package once the packages it imports are done, and the
+# first package that fails to type-check cancels the rest (analyze's cancel()): a package importing
+# a failing package of the patterns is never reported, and of the others only those whose analysis
+# started before the first failure was known. That depends on timing; vgolint keeps the packages that
+# would fail first by an estimate of when (est_time): a package of the patterns under one costs its
+# analysis, far more than the rest; a dependency loaded from its export data costs a little (8 KB of
+# source's worth), and a failing one, which golangci-lint type-checks from source, its files' size.
+# The ones within 8 KB of the first are kept: two small packages failing together are both reported.
+fn first_failing(fs: Fs, own out: [proc.Iss], opk: [Str], var g: Graph) -> [proc.Iss]:
+  var failing: {Str: Bool} = {}
+  for id in opk: failing[id + ""] = true
+  var below: {Str: Int} = {}   # (1: a failing package of the patterns under it; 0 none; -1 being worked out)
+  var keep: {Str: Bool} = {}
+  var when: {Str: Int} = {}
+  var best = -1
+  for id in opk:
+    if id in keep: continue
+    if fails_below(id, g.imps, g.initial, failing, &below) == 1:
+      keep[id + ""] = false
+      continue
+    keep[id + ""] = true
+    var t = g.size.get(id, 0)
+    var m = 0
+    var xs: [Str] = []
+    if id in g.imps:
+      for x in g.imps[id]: xs.push(x + "")
+    for x in xs:
+      let e = est_time(&g, x)
+      if e > m: m = e
+    t += m
+    when[id + ""] = t
+    if best < 0 or t < best: best = t
+  var res: [proc.Iss] = []
+  for i in 0..out.len:
+    let id = opk[i]
+    if keep.get(id, false) and when.get(id, 0) <= best + 8192: res.push(proc.dup(out[i]))
+  return res
+
+fn est_time(var g: Graph, id: Str) -> Int:
+  let known = g.est.get(id, -2)
+  if known != -2: return (0 if known < 0 else known)
+  g.est[id + ""] = -1
+  var m = 0
+  var xs: [Str] = []
+  if id in g.imps:
+    for x in g.imps[id]: xs.push(x + "")
+  for x in xs:
+    let e = est_time(&g, x)
+    if e > m: m = e
+  var cost = 8192
+  if id in g.initial: cost = 8192000
+  elif g.failed.get(base_path(id), false): cost = g.size.get(id, 0)
+  g.est[id + ""] = m + cost
+  return m + cost
+
+fn fails_below(id: Str, imps: {Str: [Str]}, initial: {Str: Bool}, failing: {Str: Bool}, var below: {Str: Int}) -> Int:
+  let known = below.get(id, -2)
+  if known != -2: return (0 if known < 0 else known)
+  below[id + ""] = -1
+  var r = 0
+  if id in imps:
+    for x in imps[id]:
+      if not (x in initial): continue
+      if x in failing or fails_below(x, imps, initial, failing, &below) == 1:
+        r = 1
+        break
+  below[id + ""] = r
+  return r
+
+# The size of a package's files (in dir)
+fn files_size(fs: Fs, dir: Str, files: [Str]) -> Int:
+  var n = 0
+  for f in files:
+    let src = fs.read(dir + "/" + f) else ""
+    n += src.len
+  return n
 
 # A folder the go command names (absolute, under its $PWD) under vgolint's working directory
 fn go_dir(c: cfg.Cfg, gopwd: Str, dir: Str) -> Str:
@@ -2301,9 +2809,11 @@ fn go_dir(c: cfg.Cfg, gopwd: Str, dir: Str) -> Str:
     if dir.startswith(gopwd + "/"): return c.cwd + dir[gopwd.len..dir.len]
   return dir + ""
 
-# go list -e -export's template for require_compiled
+# go list -e -export -deps's template for require_compiled: for each package of the patterns (P) its
+# folder, files and imports, its error (E) and its dependencies' (D); for a dependency outside them its
+# imports (Q), its files too when it fails (G), and its error when it has one (F)
 fn compile_tmpl() -> Str:
-  return "{{{{if .Error}}}}E {{{{printf \"%q %q %q %q %q %q\" .ImportPath .Dir .GoFiles .Error.Pos .Error.Err .Error.ImportStack}}}}\n{{{{end}}}}{{{{range .DepsErrors}}}}D {{{{printf \"%q %q %q %q %q\" $.ImportPath $.Dir $.GoFiles .Pos .Err}}}}\n{{{{end}}}}"
+  return "{{{{if .DepOnly}}}}{{{{if .Error}}}}F {{{{printf \"%q %q %q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Imports .Error.Pos .Error.Err}}}}{{{{else if .DepsErrors}}}}G {{{{printf \"%q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Imports}}}}{{{{else}}}}Q {{{{printf \"%q %q\" .ImportPath .Imports}}}}{{{{end}}}}\n{{{{else}}}}P {{{{printf \"%q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Imports}}}}\n{{{{if .Error}}}}E {{{{printf \"%q %q %q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Error.Pos .Error.Err .Error.ImportStack}}}}\n{{{{end}}}}{{{{range .DepsErrors}}}}D {{{{printf \"%q %q %q %q %q %q\" $.ImportPath $.Dir $.GoFiles $.CgoFiles .Pos .Err}}}}\n{{{{end}}}}{{{{end}}}}"
 
 # The Go-quoted strings of a line printed with %q, in order; each bracketed list ([...], a []string
 # printed with %q) is followed by a "]" entry.
@@ -2475,7 +2985,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   # (golangci-lint compiles, go list -export, only for linters that load types: needs_types)
   let compile = strict and cfg.needs_types(c)
   if compile:
-    var cmd = ["go", "list", "-e", "-export", "-f", compile_tmpl()]
+    var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
     for arg in pkargs: cmd.push(arg + "")
     spawn compile_packages(os, cmd, compiled)
   var use_cache = not o.no_cache and not diff
@@ -2523,6 +3033,25 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   var probe = tc.new_prog("", "")
   tc.read_gomod(fs, &probe, ".")
   let modpath = probe.mod_path + ""
+  # (outside strict runs, the go command asked only when a package could fail to build: go_probe)
+  let probed: Chan[Str] = chan(1)
+  let probing = not compile and os.env("VGOLINT_GO_PROBE") != "0"
+  var pfiles: [Str] = []
+  var pdir = ""
+  if probing:
+    for d in dirs:
+      for nm in d.files:
+        if not load.good_name(nm, c.build_tags): continue
+        if not c.tests and nm.endswith("_test.go"): continue
+        pfiles.push((nm + "" if d.path == "." else d.path + "/" + nm))
+    if not o.no_cache:
+      pdir = os.env("XDG_CACHE_HOME")
+      if pdir.len == 0 and os.env("HOME").len > 0: pdir = os.env("HOME") + "/.cache"
+      if pdir.len > 0: pdir += "/vgolint"
+  # (started now when the workers read the files themselves; else once main has read them: go_probe
+  # reads them from there)
+  if probing and not use_cache:
+    spawn go_probe(fs, os, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, probed)
   # Scoped runs can import local packages outside the selected specs.
   if use_cache and modpath != "":
     rmods.push(modpath + "")
@@ -2634,6 +3163,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     specs = golist_order(fs, specs, &kw, rsrc)
     let msrc = share(rsrc)
     if tm: eprint("T files read, packages ordered: {os.clock() - t0}")
+    if probing: spawn go_probe(fs, os, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, probed)
     let n = specs.len
     for k in 0..n: results.push([])
     var keys: [Str] = []
@@ -2825,6 +3355,16 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   # (a package with files that don't parse: golangci-lint reports its typecheck issues alone, those
 # of the go command's compile too when a linter loads types; with several such packages, which ones
 # it reports depends on its goroutines' timing: all of them here)
+  if probing:
+    let ptext = probed.recv() else "vgolint-none"
+    if tm: eprint("T go_probe answered: {os.clock() - t0}")
+    if ptext != "vgolint-none":
+      var logs: [Str] = []
+      var tci = compiled_issues(fs, c, ptext, not cfg.needs_types(c), &logs)?
+      if tci.len > 0 or logs.len > 0:
+        add_parse_issues(fs, c, &tci)
+        tci = uniq_tc(tci)
+        report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), merge_logs(pre_errs, logs), [], false, pkargs, tm, t0)?
   if TC_ERR in perrs:
     var tci: [proc.Iss] = []
     for is in all:
@@ -2837,7 +3377,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
       for is in tci:
         let d = "./" + cfg.dir_of(is.path) if is.path.find("/") >= 0 else "."
         if not (d in dirs2): dirs2.push(d)
-      var cmd = ["go", "list", "-e", "-export", "-f", compile_tmpl()]
+      var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
       for a in pkargs:
         if a == "--": break
         cmd.push(a + "")
