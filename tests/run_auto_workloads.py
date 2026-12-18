@@ -37,9 +37,23 @@ for mode in ['off', 'default']:
                        env=dict(env, CC='true'), check=True)
         code = emitted.read_text()
         assert (call in code) == (mode == 'default'), (name, mode)
+        if name == 'distinct':
+            # The ordinary build folds keys as rows arrive. With that
+            # pass off, main's set-size pass counts the materialized list.
+            assert ('vu_count_distinct((' in code) == (mode == 'off')
         if mode == 'default' and name in ('distinct', 'groupsum'):
             # A folded list has no remaining rows to fetch ahead.
             assert '(ins_prefetch) */' not in code, name
+
+# A plain check skips the set-size pass. Compare its diagnostics with
+# the optimizing front end before the C compiler can run.
+for number in (6028, 6029, 6030):
+    path, = (src.parent / 'targeted').glob(f'{number}_auto_*.vu')
+    message = path.read_text().splitlines()[1].split('reject ', 1)[1]
+    for args in (['check', str(path)], ['build', str(path), '-o', os.path.join(work, 'invalid')]):
+        r = subprocess.run(VU + args, env=dict(os.environ, CC='true', VU_CACHE=''),
+                           capture_output=True, text=True)
+        assert r.returncode == 1 and message in r.stderr, (path, args, r.stderr)
 
 # Also check that ordinary service and tool code actually takes the
 # intended path. A retained list or changed input must keep the full work.
@@ -89,7 +103,7 @@ for number, call, note in [
         (6023, 'static const uint8_t vu_bt[16]', None),
         (6024, 'vu_b16_member(vu_sl', None),
         (6025, 'vu_b16_member(vu_sl', 'use a 16-byte table for the prefix, then test blocks')]:
-    path, = (src.parent / 'targeted').glob(f'{number}_*.vu')
+    path, = (src.parent / 'targeted').glob(f'{number}_auto_*.vu')
     for mode in ['off', 'on']:
         out = Path(work) / f'{number}-{mode}.c'
         result = subprocess.run(VU + ['build', str(path), '--explain', '--emit-c', str(out),

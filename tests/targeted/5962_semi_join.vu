@@ -1,0 +1,58 @@
+# attack: a loop whose body is only `if key in m: ...` with many keys missing (sj_copy: a filter of m's keys, rows in batches of 32, the body for the ones that may be in m): [Int] keys and a struct's field, a hashed and a dense map, a body with continue, order-sensitive sums, the rows' count not a multiple of 32, a map of under 4,096 keys (no filter), a loop where every key hits (no filter), and a body that pushes in order
+# expect: output 6609497929503481501 -3314233946372054353 4411694467709708660 5919367898708040328 0 8747193704473748800 27809 -9206228706308713617 3
+type Row:
+  key, val: Int
+
+fn pick(r: Row) -> Int:
+  return r.val
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn ints(xs: [Int], m: {Int: Int}) -> Int:
+  var h = 0
+  for x in xs:
+    if x in m:
+      h = h *% 1000003 +% m[x] +% x
+  return h
+
+fn fields(rows: [Row], m: {Int: Int}) -> Int:
+  var h = 0
+  var n = 0
+  for r in rows:
+    if r.key in m:
+      if r.val % 5 == 0: continue
+      n += 1
+      h = h *% 31 +% m[r.key] *% r.val
+  return h +% n
+
+fn pushed(xs: [Int], m: {Int: Int}) -> [Int]:
+  var out: [Int] = []
+  for x in xs:
+    if x in m: out.push(m.get(x, 0) - x)
+  return out
+
+fn main():
+  var s = 5
+  var hashed: {Int: Int} = {}
+  for i in 0..60000:
+    let k = next(&s) % 1000000 * 7919
+    hashed[k] = i
+  var dense: {Int: Int} = {}
+  for i in 0..50000: dense[i * 2] = i * 3
+  var small: {Int: Int} = {}
+  for i in 0..3000: small[i * 5] = i
+  var xs: [Int] = []
+  for i in 0..100003:
+    let r = next(&s)
+    if r % 3 == 0: xs.push(r % 1000000 * 7919)
+    else: xs.push(r % 120000)
+  var rows: [Row] = []
+  for i in 0..70001: rows.push(Row(next(&s) % 160000, i))
+  var allin: [Int] = []
+  for i in 0..80000: allin.push(i % 50000 * 2)
+  let p = pushed(xs, dense)
+  var ph = 0
+  for v in p: ph = ph *% 7 +% v
+  print("{ints(xs, hashed)} {ints(xs, dense)} {ints(xs, small)} {fields(rows, dense)} {fields(rows, hashed)} {ints(allin, dense)} {p.len} {ph} {pick(rows[3])}")

@@ -1267,6 +1267,87 @@ static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {
    counted as above. A big map whose lookups go to a few keys keeps those in cache, where the fetches
    only cost (bench/intent/join with 1,000 keys of a 1M-key map: 12% more time). A short list isn't
    sampled. */
+/* (a semi-join's filter: the bit for key k in a filter of 2^l bits, vu_msjf) */
+#define VU_SJ_HASH(k, l) (((uint64_t)(k) * 0x9E3779B97F4A7C15ULL) >> (64 - (l)))
+#define VU_SJ_HAS(f, k, l) ((f)[VU_SJ_HASH(k, l) >> 6] >> (VU_SJ_HASH(k, l) & 63) & 1)
+/* How many different Int keys n rows have, each read at base + i*stride + off: the count a set filled
+   by a loop gives when only its length is used afterwards (dc_plan). A range no bigger than 64 keys a
+   row: a bitmap. Else the keys are put in 2^b parts by their top bits, each part's table small enough
+   to stay in cache (bench/intent/distinct_best.c, which this follows): bench/intent/distinct with 2M
+   keys over 44 bits, 1.20 G -> 0.24 G instructions. */
+__attribute__((noinline)) VU_ONCE int64_t vu_count_distinct(const void *base, size_t stride, size_t off, int64_t n);
+#ifndef VU_PART
+static inline uint64_t vu_dc_key(const void *base, size_t stride, size_t off, int64_t i) {
+    uint64_t k; memcpy(&k, (const char *)base + (size_t)i * stride + off, 8); return k;
+}
+__attribute__((noinline)) VU_ONCE int64_t vu_count_distinct(const void *base, size_t stride, size_t off, int64_t n) {
+    if (n <= 0) return 0;
+    int64_t lo = (int64_t)vu_dc_key(base, stride, off, 0), hi = lo;
+    for (int64_t i = 1; i < n; i++) {
+        int64_t k = (int64_t)vu_dc_key(base, stride, off, i);
+        lo = k < lo ? k : lo; hi = k > hi ? k : hi;
+    }
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    int64_t d = 0;
+    if (span <= 64 * (uint64_t)n + 4096 && span < ((uint64_t)1 << 36)) {
+        size_t nw = (size_t)(span / 64 + 1);
+        uint64_t *bits = (uint64_t *)calloc(nw, 8);
+        if (!bits) vu_oom();
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t k = vu_dc_key(base, stride, off, i) - (uint64_t)lo;
+            bits[k >> 6] |= (uint64_t)1 << (k & 63);
+        }
+        for (size_t w = 0; w < nw; w++) d += __builtin_popcountll(bits[w]);
+        free(bits);
+        return d;
+    }
+    int kbits = 64 - __builtin_clzll(span);   /* (span > 0 here) */
+    int nb = 0;
+    while (((int64_t)1 << nb) * 8192 < n && nb < kbits && nb < 20) nb++;
+    int shift = kbits - nb;
+    size_t np = (size_t)1 << nb;
+    size_t *offs = (size_t *)calloc(np + 1, sizeof(size_t));
+    size_t *pos = (size_t *)malloc(np * sizeof(size_t));
+    uint64_t *part = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    if (!offs || !pos || !part) vu_oom();
+    /* (one part when nb is 0: a shift of 64 is undefined in C) */
+#define VU_DC_PART(k) (nb ? (size_t)((k) >> shift) : 0)
+    for (int64_t i = 0; i < n; i++) offs[VU_DC_PART(vu_dc_key(base, stride, off, i) - (uint64_t)lo) + 1]++;
+    for (size_t p = 0; p < np; p++) offs[p + 1] += offs[p];
+    memcpy(pos, offs, np * sizeof(size_t));
+    /* (stored as key - lo, 0 marking an empty slot: key lo, which is there, is counted once at the end
+       instead, so a span of all 64 bits needs no k + 1 that would wrap) */
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t k = vu_dc_key(base, stride, off, i) - (uint64_t)lo;
+        part[pos[VU_DC_PART(k)]++] = k;
+    }
+#undef VU_DC_PART
+    free(pos);
+    size_t maxc = 0;
+    for (size_t p = 0; p < np; p++) if (offs[p + 1] - offs[p] > maxc) maxc = offs[p + 1] - offs[p];
+    int lg = 4;
+    while (((size_t)1 << lg) < 2 * maxc) lg++;
+    uint64_t *t = (uint64_t *)malloc(((size_t)1 << lg) * sizeof(uint64_t));
+    if (!t) vu_oom();
+    for (size_t p = 0; p < np; p++) {
+        size_t c = offs[p + 1] - offs[p];
+        int l = 4;
+        while (((size_t)1 << l) < 2 * c) l++;
+        size_t sz = (size_t)1 << l;
+        memset(t, 0, sz * sizeof(uint64_t));
+        for (size_t i = offs[p]; i < offs[p + 1]; i++) {
+            uint64_t k = part[i];
+            if (!k) continue;
+            size_t h = (size_t)((k * 0x9E3779B97F4A7C15ULL) >> (64 - l));
+            while (t[h] != 0 && t[h] != k) h = (h + 1) & (sz - 1);
+            d += t[h] == 0;
+            t[h] = k;
+        }
+    }
+    free(part); free(offs); free(t);
+    return d + 1;
+}
+#endif
 static inline bool vu_pf_lsmp(const void *base, size_t stride, size_t off, int64_t n) {
     if (n < 4 * VU_PF_SAMPLE) return true;
     vu_pf_smp s;

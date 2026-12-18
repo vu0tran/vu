@@ -1,0 +1,79 @@
+# attack: lent views inside a function whose struct is a var parameter, through callees, sort, swap, pop, a lending function over a whole list, and a closure that reads the view
+# expect: output alpha1|alpha1 alpha1 gamma3/gamma3 alpha1 l0 m0 alpha1!
+type P:
+  toks: [Str]
+  pos: Int
+  log: [Str]
+
+fn peek(c: P) -> Str:
+  if c.pos < c.toks.len: return c.toks[c.pos]
+  return ""
+
+fn first(xs: [Str]) -> Str:
+  return xs[0]
+
+fn note(var c: P, s: Str):
+  c.log.push(s + "")
+
+fn eat(var c: P):
+  var rest: [Str] = []
+  for i in 1..c.toks.len: rest.push(c.toks[i] + "")
+  c.toks = rest
+
+fn mk() -> P:
+  return P(["alpha" + "1", "beta" + "2", "gamma" + "3"], 0, [])
+
+fn step(var c: P) -> Str:
+  let t = peek(c)
+  c.pos += 1
+  note(&c, "x")
+  c.log.push(t)
+  eat(&c)
+  return t + "|" + c.log[1]
+
+fn sorter(var c: P) -> Str:
+  let t = peek(c)
+  c.toks.sort()
+  c.toks.swap(0, 1)
+  return t
+
+fn popper(var c: P) -> Str:
+  c.pos = 2
+  let t = peek(c)
+  let p = c.toks.pop()
+  c.toks.push("re" + "pushed")
+  return t + "/" + p
+
+fn swapper(var c: P) -> Str:
+  let t = peek(c)
+  c.toks.swap(0, 2)
+  c.toks[2] = "s" + "w"
+  return t
+
+fn main():
+  var out: [Str] = []
+  var c = mk()
+  out.push(step(&c))
+  var c2 = mk()
+  out.push(sorter(&c2))
+  var c3 = mk()
+  out.push(popper(&c3))
+  var c4 = mk()
+  out.push(swapper(&c4))
+  var xs = ["l" + "0", "l" + "1"]
+  let f = first(xs)
+  xs[0] = "chg" + "d"
+  out.push(f)
+  var ys = ["m" + "0"]
+  let g = first(ys)
+  ys.push("m" + "1")
+  for i in 0..100: ys.push("z{i}")
+  out.push(g)
+  # a closure reads the view after a write to another field
+  var c5 = mk()
+  let t5 = peek(c5)
+  c5.pos = 1
+  let show = fn() => t5 + "!"
+  c5.toks[0] = "late" + "!"
+  out.push(show())
+  print(" ".join(out))

@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Combining the distinct-count passes
+
+Count keys while producing rows when possible. When a list already
+exists, keep the size-only pass from main. Never count a second time
+on the empty list left by a folded producer. In the first round,
+optimized builds of six invalid programs accepted a moved input, an
+immutable output or a duplicate binding that a plain check rejected.
+Check the original loop before discarding its generated C. A second
+round matched the diagnostics on all six cases and preserved the two
+valid controls. In 13 rotating rounds on an M1 Max, counting dense
+keys over three million generated rows took 7.25 ms against 15.17 ms
+on `cb5abf2f6`. With scattered keys it took 18.39 vs 22.96 ms.
+
+The last full main CI run for that revision compiled the same seed
+seven times on ARM64. On main pushes the regular matrix job can
+prepare it once, in parallel with the gate's x86-64 bootstrap.
+Each job still builds locally on a cache miss. Pull request plans
+and custom ARM runner configurations keep their usual runner.
+
 ## Pure byte tests and indented JSON
 
 Recognize a guarded constant shift of a Byte when neither endpoint can
@@ -428,6 +447,138 @@ including both address-sanitized builds. GCC 14 audited the generated C.
 Checked literal argument passing, stdin, one write per request, nonzero
 exit, failed training, cache damage and isolation of memo profiles.
 A trial can still cost more than it saves on a changing workload.
+
+## A lent string's view copies itself only when its own field changes (bench/llm calc -29%)
+
+`let t = peek(c)`, where peek returns `c.toks[c.pos]` (or ""), is a view of the token, not a copy
+(lent strings, vr_let). It copied itself before anything that might change c, so `c.pos += 1` and a
+call `expr(&c)` that moves only the position each copied the token: 12 such copies in a
+recursive-descent parser. A lending function now records, for each parameter, the fields its lent
+returns read (vr_lend_paths, c5_build.vu: "toks" for `return c.toks[c.pos]`; anything after an index
+counts as the list itself; two different fields, or a return through another lending function, make
+it unknown), and the view's path is that place of the argument (vr_soft_paths, c4_stmt.vu), as a
+slice's view already had: writes to other fields leave it alone, and a write to the field, an element,
+a push, the whole struct or a callee that writes it still copies first.
+
+bench/llm/vu_haiku/calc (the parser above) on 174 MB of expressions, same output: 34.8 G -> 24.6 G
+instructions, 11.9 G -> 9.2 G cycles; on the suite's input 1.172 G -> 0.833 G. The other 85 programs of bench/llm (all three
+models' programs, both versions), bench/lib and bench/workloads: within 1% (built with #195's tip and
+with this; topo's +1.1% at first was level again on three more runs). The compiler checking itself:
+3.22 G both.
+
+Attack rounds: 5963_lent_field_paths (views kept while pos changes, and copied for an element, a
+growing list, a callee replacing or growing it, the struct replaced, a nested field and its element,
+a two-field lender, a moved owner, truncate, a loop) and 5964_lent_field_paths_var (the same inside
+functions taking the struct as a var parameter, sort, swap, pop, a lending function over a whole list,
+a closure reading the view): every value right and the sanitizers clean, on the first run of each.
+Found nothing.
+
+## Semi-joins skip the keys a filter rules out (join with half the keys missing -23%)
+
+`for row in rows: if row.key in m: ...` (the whole body), with m a map of 4,096 keys or more that
+the loop doesn't change: when a sample of 1,024 of the loop's keys shows a quarter or more aren't in
+m (vu_msjf, rt/map_ic.c), a filter of m's keys is made (8 bits a key, one multiplicative hash) and the
+rows are taken 32 at a time: the filter marks without a branch the ones that may be in m, their
+lookups are fetched ahead together, and the body runs for those only, in order (sj_copy, c4_stmt.vu,
+the first of each_as_range's copies). A key the filter rules out isn't in m, so its `if` would have
+been false and nothing else in the body would have run. As bench/intent/join_best.c does. Tried
+first by hand on the generated C: the filter tested row by row (a branch each, taken half the time)
+was 45% slower than none, and batches without the filter 0-35% slower; the filter is the gain.
+
+bench/intent/join, 10M rows probing a map of 1M ids, half of them missing (cycles, best of 3, same
+output): scattered ids 0.545 G -> 0.420 G; ids 0..1M (a dense map, where the gain is the branch on
+each key that is gone) 0.300 G -> 0.225 G; 1,000 keys unchanged (no filter for a small map). With
+every key in the map, and with 80% in it, the sample leaves the loop as it was: 0.24 G and 0.27 G
+both.
+
+Attack round: 5962_semi_join (against Python, and under the sanitizers): [Int] keys and a struct's
+field, a hashed and a dense map, a body with continue, order-sensitive sums, rows not a multiple of
+32, every key missing; a build printing each filter made showed it on those four loops and not on a
+map of 3,000 keys or a loop where every key hits. Findings: none in the rewrite. In my first version
+the batched copy also fetched ahead 16 rows on (made after the prefetching copy's setting), and only
+for hashed maps: dense ones gained nothing until the filter no longer waited for the big-map flag.
+
+## A split in a loop's body keeps its pieces as views again (bench/lib/textops 3.98G -> 3.40G instructions)
+
+#189 keeps the pieces of a split that is only indexed as places in the text (one Int each), which
+saves memory when the list is big and kept: bench/llm's dijkstra (3M tokens) 114 -> 68 MB. It did so in
+a loop's body too, where a split is one line's few pieces and the views were in a buffer every pass
+reuses: there the places' list was made new on every pass, each piece's end was found again at every
+read, and `f[2].strip()` copied the piece instead of viewing it. Found by comparing bench/lib with the
+compiler before #188 after rays' regression: textops alone had moved (3.410G -> 3.974G instructions,
+the same output), and bisecting put it at #189. Now not in a loop's body (each, range, while).
+
+bench/lib/textops: 3.974G -> 3.399G instructions (3.410G before #189), the same output. bench/llm's
+split-heavy programs (dijkstra, lru, csvsum, topo, all three models) keep their memory (68-71, 46-78,
+31, 52-61 MB) and time; Haiku's dijkstra 0.371G -> 0.336G cycles. The rest of bench/lib was within 1.2%
+of the compiler before #188.
+
+## A pipeline that is one batch learns at its own site again (bench/mem/rays 24.8G -> 5.9G instructions)
+
+#188 runs a parallel pipeline in batches of 65,536 passes, and asked each batch whether to split at
+a site of the batch's own. A pipeline's try that gives up (the calls too cheap for the pool) is noted
+at the site last asked, so it went to the batch's site, and the loop's own site, the one that decides
+whether to try at all, never learnt that its calls don't pay: it tried on every call, where it had
+run as written on 31 calls in 32. bench/mem/rays' nearest() (40 spheres a call, 4.3M calls) set up the
+chunks' lists, ran one, threw them away and ran the loop again every time. Found by bisecting the
+merges since #179 on rays' instructions: 4.68G until #187, 24.77G from #188. A loop that is one batch
+(any loop of up to 65,536 passes) now takes the loop's answer for its batch; a longer one asks for each
+batch as before.
+
+bench/mem/rays 2400x1800 (same output): 2.09 s, 24.77G instructions -> 0.67 s, 5.93G (before #188:
+0.30 s, 4.68G). What was left: nearest() was no longer inlined into the pixel loop. Clang's remarks gave
+its cost as 525 against a threshold of 525 (520 before #188, where it fitted), as the cold path's
+vu_cold_box is now inlined into it (its last caller); making vu_cold_box a call cost more (595).
+
+### A cold path's literal lets aren't copied through its block (rays 1.387G -> 0.989G cycles)
+
+cold_else copies every variable the moved code names into a block and back, at the caller: each copy
+costs clang 15 of the caller's inlining budget (removing them one at a time from rays' C: 525, 510,
+480). A let of an Int declared with a literal (a pipeline's or a parallel sum's start, 0, in every loop
+over a list) is now a local of the cold function's own, set to the literal (a local, not the literal:
+the chunks' context array takes its address). rays' nearest() is inlined into the pixel loop again:
+1.387G -> 0.989G cycles, 5.93G -> 4.81G instructions, the same output (0.94G and 4.68G before #188).
+spectral-norm and life unchanged (0.542/0.544G, 0.387/0.379G); par_tasks within its own spread
+(2.0-3.4G instructions from run to run, either way). A first version #defined the name to the
+literal, and life and par_tasks' C didn't compile (`&` of it): found by building the parallel
+workloads, before any suite.
+
+## A set used only for its size counted without making it (plain distinct at C's speed)
+
+`var seen: {Int: Bool} = {}`, a loop putting `true` at each row's key, and then nothing but
+`seen.len`: people's way of counting different keys. It built a hash table of every key only to read
+its size: bench/intent/distinct with 10M rows over 2M keys spread across 44 bits took 3x the
+instructions of the C that partitions the keys first. dc_plan (c4_stmt.vu) turns such a loop into one
+call, vu_count_distinct (rt/runtime.c), and stores the count as the map's size, so `seen.len` reads it
+and the map, left empty, is freed as before. The count follows bench/intent/distinct_best.c: a bitmap
+when the keys' range is at most 64 a row, else the keys put in parts by their top bits, each part's
+table small enough to stay in cache. Taken for `for x in xs: seen[x] = true` (an [Int]), `for r in
+rows: seen[r.key] = true` (an Int field, read at its offset in each row) and `for i in 0..xs.len:
+seen[xs[i]] = true` (also the form the struct-of-arrays rewrite leaves, a column); the map declared
+empty in the same block, not mentioned before the loop, and only as `.len` after it. The keys are
+plain reads that can't fail, so nothing else can tell.
+
+bench/intent/distinct (run.py, 10M rows, the operation's own cost, gen taken off; best C in brackets):
+
+| keys | before | after |
+|---|---|---|
+| 1,000 | 0.023 s, 0.43 G | 0.015 s, 0.18 G (0.014 s, 0.14 G) |
+| 2M in 0..2M | 0.048 s, 0.44 G | 0.014 s, 0.16 G (0.014 s, 0.14 G) |
+| 2M over 44 bits | 0.132 s, 1.20 G | 0.041 s, 0.46 G (0.040 s, 0.39 G) |
+
+Peak memory 266 MB -> 230 MB (C's) with scattered keys. The plain loop is now faster than the same
+program written with data.count_distinct (0.059 s with scattered keys), which calls its key function
+three times a row.
+
+Attack round: 5961_set_size_only (against Python, and under the sanitizers: no leak from the loop
+not generated): [Int] elements, a struct's field in a list kept whole, a range loop by index, a column
+after the struct-of-arrays rewrite; no keys, one, keys at both ends of Int (a span of all 64 bits),
+negatives, a small range (the bitmap), 300K scattered keys (the parts); and five loops that must stay
+as written (a lookup after, a map not empty before, false stored, `..=`, a body of two statements).
+The C showed the count on the four meant to get it and on none of the five. Findings, both in the
+port of the C before any test ran: a key range of all 64 bits wrapped the stored key + 1 to the empty
+slot's 0 (the smallest key, always there, is now counted once at the end instead), and one part made a
+shift of 64 bits, undefined in C.
 
 ## A list element a later call needs read before an earlier call (index-tree walks -10%)
 

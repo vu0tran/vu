@@ -31,7 +31,9 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: ubuntu-24.04
+    # On main, gate.yml prepares x86-64 in parallel. Use the existing
+    # planning job to prepare ARM64 once for its seven standard jobs.
+    runs-on: ${{ github.event_name == 'push' && !vars.CI_RUNNER_LINUX_ARM && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     outputs:
       bytes: ${{ steps.budget.outputs.bytes }}
       m: ${{ steps.m.outputs.m }}
@@ -56,6 +58,19 @@ jobs:
           if [ "$EVENT" = pull_request ]; then g=$(python3 tests/ci_select.py "$BASE") || g=all; fi
           echo "groups: $g (draft: $DRAFT)"
           G="$g" python3 tests/ci_matrix.py >> "$GITHUB_OUTPUT"
+          echo "image=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
+      - name: Check for the shared ARM64 compiler
+        if: github.event_name == 'push' && runner.arch == 'ARM64' && runner.environment == 'github-hosted'
+        id: compiler
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: compiler/vuc
+          lookup-only: true
+          key: vuc-ubuntu-24.04-arm-${{ steps.m.outputs.image }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
+      - name: Bootstrap on a miss
+        if: steps.compiler.outcome == 'success' && steps.compiler.outputs.cache-hit != 'true'
+        run: ./vu version
   test:
     name: ${{ matrix.name }} (${{ matrix.os }})
     needs: matrix

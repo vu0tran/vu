@@ -1060,13 +1060,16 @@ fn stmts(var g: G, b: Node) -> Bool:
         let w = pf_stmt_w(g, st, nm[0], nm[1], nm[2], nm[3])
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
-    let bulk = not g.bulk_off and not g.par_on and not st.is_par
+    # A folded producer has already counted the keys. The consumer
+    # still needs checking, its input list is intentionally empty.
+    let dc_done = i != folded and i != streamed and not g.lean and not g.par_on and not g.spec and dc_plan(&g, b, i)
+    let bulk = not dc_done and not g.bulk_off and not g.par_on and not st.is_par
     var sink = RowSink()
     if bulk and i + 1 < b.kids.len and (st.k == "range" or (st.k == "if" and st.op == "parmap")):
       sink = row_sink(&g, b, i)
     var decode = 0
     if bulk and st.k == "let": decode = bulk_decode(&g, b, i)
-    hoist_tries(&g, st)
+    if not dc_done: hoist_tries(&g, st)
     var guard = ""
     if bulk and i != folded and (st.k == "range" or st.k == "each"):
       guard = dense_group(g, b, i)
@@ -1076,7 +1079,17 @@ fn stmts(var g: G, b: Node) -> Bool:
         guard = bulk_edges(&g, b, i, &edge_drop)
         if guard != "": edge_end = i + 1
       if guard != "": open(&g, "if (!(" + guard + ")) {{")
-    if st.k == "let" and i + 1 < b.kids.len and immediate_probe(&g, st, b.kids[i + 1]):
+    if dc_done or i == folded:
+      # Check the original loop even when its work was done by the
+      # producer or vu_count_distinct. Only the latter replaces it
+      # outright. Keep move, mutation and loop binding diagnostics.
+      let start = g.lines.len
+      let was = g.ipf_on
+      g.ipf_on = true
+      div = stmt(&g, st)
+      g.ipf_on = was
+      if dc_done and not g.c_off: g.lines.truncate(start)
+    elif st.k == "let" and i + 1 < b.kids.len and immediate_probe(&g, st, b.kids[i + 1]):
       let sb = tmp(&g)
       emit(&g, "uint8_t " + sb + "[VU_BUILD_BUF]; /* transient cache key */")
       g.str_seed = "{{" + sb + ", 0, -VU_BUILD_BUF - 1}}"
@@ -1090,12 +1103,6 @@ fn stmts(var g: G, b: Node) -> Bool:
       # ordered loop with the fold in place of the list push.
       g.pm_pick[st.id] = false
       div = stmt(&g, pm_loop_of(st.kids[1].kids[0]))
-    elif i == folded:
-      # Keep checking the consumer, but don't tune or duplicate an empty loop.
-      let was = g.ipf_on
-      g.ipf_on = true
-      div = stmt(&g, st)
-      g.ipf_on = was
     elif i == streamed:
       var direct = copy_node(st)
       direct.kids[0] = copy_node(b.kids[i - 1].kids[0])
@@ -3296,11 +3303,52 @@ fn vr_let(var g: G, n: Node, roots: [Int]) -> Bool:
   emit(&g, "vu_str *" + vc + " = &" + hv + ";")
   hc_decl(&g, v)
   let si = g.scopes.len - 1
-  for r in roots:
+  let sps = vr_soft_paths(&g, e, roots)
+  for j in 0..roots.len:
+    let r = roots[j]
+    while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
     g.scopes[si].softs.push(v)
     g.scopes[si].soft_roots.push(soft_root(g, r))
     g.scopes[si].soft_owns.push(ot)
+    g.scopes[si].soft_paths.push(sps[j] + "")
   return false
+
+# For each of vr_roots(e)'s roots in order, the path under it the lent string may point into: where
+# the argument is a plain variable and its parameter's lent strings come from known fields
+# (vr_path), the place of those fields of it (soft_path), else "?".
+fn vr_soft_paths(var g: G, e: Node, roots: [Int]) -> [Str]:
+  let n = roots.len
+  var out: [Str] = []
+  var ok = e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.vr_path
+  var j = 0
+  if ok:
+    let f = e.kids[0].name
+    for k in 1..e.kids.len:
+      if is_scalar(g.fns[f].params[k - 1].ty): continue
+      var a = copy_node(e.kids[k].kids[0])
+      if a.k == "ref" and a.kids.len > 0: a = copy_node(a.kids[0])
+      var sp = "?"
+      let fp = g.vr_path[f][k - 1]
+      if a.k == "name" and fp != "?":
+        let v = lookup(g, a.name)
+        if v >= 0 and soft_root(g, v) == v:
+          let ln = a.line
+          var x = a
+          if fp != "":
+            for fname in fp.split("."):
+              var fx = synth_node(&g, "field", ln)
+              fx.name = fname + ""
+              fx.kids.push(x)
+              x = fx
+          let p = place(&g, x)
+          if p.ok and j < n and soft_root(g, p.root) == p.root and p.root == soft_root(g, roots[j]): sp = soft_path(g, p.root, p.code)
+      out.push(sp)
+      j += 1
+  if out.len != n:
+    var un: [Str] = []
+    for i in 0..n: un.push("?")
+    return un
+  return out
 
 fn bool_c(b: Bool) -> Str:
   if b: return "1"
@@ -5025,6 +5073,16 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         if g.vars[v].ptr: cty = cty + " *"
       if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
       seen[c] = true
+      # (a let of an Int literal, as a pipeline's start, 0: the literal there, not a copy through the
+      # block. Each value copied in costs clang 15 of a function's inlining budget: bench/mem/rays'
+      # nearest() 525 against 525 with its pipeline's start copied, 510 without)
+      let lit = cold_lit(g, v, c)
+      if lit != "":
+        # (a local of its own there: the chunks' context array takes its address)
+        pre.push("    int64_t vu_cp_" + c + " = " + lit + ";")
+        defs.push("#define " + c + " vu_cp_" + c)
+        undefs.push("#undef " + c)
+        continue
       # (the caller's own temporaries (a lent m.get's copies, a loop's held list header) and a pointer
       # pointed elsewhere are written in ways the copies back can't follow: such an else stays inline)
       if c.startswith("_t") or (g.vars[v].ptr and c != "env" and text.find(c + " = &", 0) >= 0): inl = true
@@ -5080,6 +5138,26 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   for x in backs: emit(&g, x)
   emit(&g, "vu_cold_unbox(" + cb + ");")
   close(&g)
+
+# The literal a let of an Int was declared with in the function so far (`int64_t c = 12;`, the only
+# declaration of c there), or ""
+fn cold_lit(g: G, v: Int, c: Str) -> Str:
+  if g.vars[v].mutable or g.vars[v].ptr or g.vars[v].ty != "Int": return ""
+  let d = "int64_t " + c + " = "
+  var found = ""
+  for l in g.lines:
+    let at = l.find(d, 0)
+    if at < 0: continue
+    if at > 0 and l[0..at].strip() != "": return ""
+    if found != "": return ""
+    var e = at + d.len
+    var j = e
+    if j < l.len and l[j] == '-': j += 1
+    let ds = j
+    while j < l.len and l[j] >= '0' and l[j] <= '9': j += 1
+    if j == ds or j - e > 18 or l[j..l.len].strip() != ";": return ""
+    found = l[e..j]
+  return found
 
 fn has_try(e: Node) -> Bool:
   if e.k == "try": return true
@@ -8568,11 +8646,20 @@ fn each_as_range(var g: G, n: Node) -> Bool:
       let fd = find_byte(ws[j], '.', 0)
       flags.push(ws[j][0..fd] if fd >= 0 else ws[j] + "")
       j += 2
+    # (a body that is only `if key in m: ...`: a third copy, first, that skips keys a filter of m's
+    # keys rules out, sj_copy)
+    let sj = sj_shape(g, n.kids[1], en, ws)
+    var lead = ""
+    if sj > 0 and g.vars[v].nlw == "" and not g.vars[v].bits:
+      let sb = snapshot(g)
+      sj_copy(&g, r, v, ws[sj], ws[sj + 1])
+      restore(&g, sb)
+      lead = "else "
     g.pf_lets[ltid] = ln + " " + cv + pf
     let ipf_was = g.ipf_on
     g.ipf_on = true
     let before = snapshot(g)
-    open(&g, "if (" + join(flags, " || ") + ") {{")
+    open(&g, lead + "if (" + join(flags, " || ") + ") {{")
     # (the copy reaches each map through a pointer the C compiler can't see through: otherwise it
     # reads the map's fields once above the `if` for both copies, and the plain one, short of
     # registers, then rebuilt constants and reloaded spills on every pass, 20 more instructions a
@@ -13026,3 +13113,158 @@ fn ehl_plan(var g: G, b: Node, i: Int, var mine: [Int]):
       emit(&g, "int64_t " + tv + " __attribute__((unused)) = (uint64_t)(" + ic + ") < (uint64_t)(" + xc + ").len ? (int64_t)(" + xc + ").data[" + ic + "] : 0;")
       g.ehl[r.id] = tv
       mine.push(r.id)
+
+# ---- a set used only for its size: `var seen: {Int: Bool} = {}`, then `for row in rows: seen[row.key]
+# = true` (or `for x in xs: seen[x] = true`, or `for i in 0..xs.len: seen[xs[i]] = true`, the form the
+# struct-of-arrays rewrite leaves), and after the loop nothing but seen.len: the loop becomes one count
+# of the different keys, vu_count_distinct (rt/runtime.c: a bitmap for a small range, else parts that
+# fit in cache), stored as the map's size. Nothing else can see the map (no entries are made), the
+# keys are plain reads that can't fail, so nothing else changes. bench/intent/distinct, 10M rows:
+# see CHANGELOG.
+
+# The C for the list xs, its element's size and the key's offset in it, "" if e isn't a key dc_plan takes
+fn dc_list(var g: G, lp: Node) -> [Str]:
+  var none: [Str] = []
+  let body = lp.kids[lp.kids.len - 1]
+  if body.kids.len != 1: return none
+  let st = body.kids[0]
+  if st.k != "assign" or st.kids.len != 2 or (st.op != "" and st.op != "="): return none
+  let tg = st.kids[0]
+  if tg.k != "index" or tg.kids.len != 2 or tg.kids[0].k != "name": return none
+  if st.kids[1].k != "bool" or not st.kids[1].flag: return none
+  let key = tg.kids[1]
+  if lp.k == "each":
+    if lp.name2 != "" or lp.flag or lp.kids[0].k != "name": return none
+    let lv = lookup(g, lp.kids[0].name)
+    if lv < 0 or g.vars[lv].nlw != "" or g.vars[lv].bits or tkind(g, g.vars[lv].ty) != "list": return none
+    let et = inner_of(g.vars[lv].ty)
+    let xs = var_lv(g, lv)
+    if et == "Int" and key.k == "name" and key.name == lp.name: return [xs, "8", "0"]
+    if tkind(g, et) == "struct" and key.k == "field" and key.kids.len == 1 and key.kids[0].k == "name" and key.kids[0].name == lp.name and struct_field(g, et, key.name) == "Int" and not is_n32(g, et, key.name):
+      return [xs, "sizeof *(" + xs + ").data", "__builtin_offsetof(__typeof__(*(" + xs + ").data), " + cf(key.name) + ")"]
+    return none
+  if lp.k != "range" or lp.flag or lp.flag2 or lp.is_par or lp.kids.len != 3: return none
+  if lp.kids[0].k != "int" or lp.kids[0].ival != 0: return none
+  let hi = lp.kids[1]
+  if hi.k != "field" or hi.name != "len" or hi.kids.len != 1: return none
+  if (key.k != "index" and key.k != "uindex") or key.kids.len != 2 or key.kids[1].k != "name" or key.kids[1].name != lp.name: return none
+  let ln = ipf_list(key.kids[0])
+  if ln == "" or ln != ipf_list(hi.kids[0]): return none
+  if key.kids[0].k == "name":
+    let lv = lookup(g, ln)
+    if lv < 0 or g.vars[lv].nlw != "" or g.vars[lv].bits or g.vars[lv].ty != "[Int]": return none
+    return [var_lv(g, lv), "8", "0"]
+  let rv = lookup(g, key.kids[0].kids[0].name)
+  if rv < 0 or tkind(g, g.vars[rv].ty) != "struct" or probe_type(&g, key.kids[0]) != "[Int]": return none
+  return [ipf_col_c(g, ln), "8", "0"]
+
+# Whether e mentions name other than as name.len
+fn dc_only_len(e: Node, name: Str) -> Bool:
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "name" and e.name == name: return false
+  if e.k != "field" and e.k != "call" and (e.name == name or e.name2 == name): return false
+  for x in e.kids:
+    if not dc_only_len(x, name): return false
+  return true
+
+fn dc_plan(var g: G, b: Node, i: Int) -> Bool:
+  let lp = b.kids[i]
+  if lp.k != "each" and lp.k != "range": return false
+  let body = lp.kids[lp.kids.len - 1]
+  if body.kids.len != 1 or body.kids[0].k != "assign": return false
+  let tg = body.kids[0].kids[0]
+  if tg.k != "index" or tg.kids.len != 2 or tg.kids[0].k != "name": return false
+  let sn = tg.kids[0].name + ""
+  let sv = lookup(g, sn)
+  if sv < 0 or g.vars[sv].ty != "{{Int: Bool}}": return false
+  # (declared empty in this block, not mentioned between, only its size after)
+  var d = -1
+  for j in 0..i:
+    if b.kids[j].k == "let" and b.kids[j].name == sn: d = j
+  if d < 0 or b.kids[d].kids.len == 0 or b.kids[d].kids[b.kids[d].kids.len - 1].k != "map" or b.kids[d].kids[b.kids[d].kids.len - 1].kids.len != 0: return false
+  for j in d + 1..i:
+    if not dc_only_len(b.kids[j], sn) or mentions(b.kids[j], sn): return false
+  for j in i + 1..b.kids.len:
+    if not dc_only_len(b.kids[j], sn): return false
+  let l = dc_list(&g, lp)
+  if l.len == 0: return false
+  emit(&g, "(" + var_lv(g, sv) + ").live = vu_count_distinct((" + l[0] + ").data, " + l[1] + ", " + l[2] + ", vu_len((" + l[0] + ").len));")
+  rep_note(&g, "a set used only for its size: its different keys counted, no set made")
+  return true
+
+# ---- semi-joins: `for row in rows: if row.key in m: ...` (the whole body), m a big Int-key map the
+# loop doesn't change. When a sample of the keys shows a quarter or more aren't in m (vu_msjf), the
+# rows are taken 32 at a time: a filter of m's keys (8 bits a key) marks the ones that may be in it,
+# without a branch, their lookups are fetched ahead together, and the body runs for those only, in
+# order. A key the filter rules out isn't in m, so its if would have been false: nothing else runs for
+# it either way. Testing the filter row by row instead (a branch each, taken half the time) was 45%
+# slower than no filter; batches without the filter 0-35% slower: the filter is what gains.
+# bench/intent/join: see CHANGELOG.
+const SJ_BATCH = 32
+
+# The index in ws (each_prefetch's " m1 f1 m2 f2") of the map body's only statement tests the
+# element or its field against, -1 if the body isn't that
+fn sj_shape(g: G, body: Node, en: Str, ws: [Str]) -> Int:
+  if body.kids.len != 1: return -1
+  let st = body.kids[0]
+  if st.k != "if" or st.kids.len != 2 or st.name != "" or (st.op != "" and st.op != "likely"): return -1
+  let c = st.kids[0]
+  if c.k != "bin" or c.op != "in" or c.kids.len != 2 or c.kids[1].k != "name": return -1
+  let pk = pf_key(c.kids[0], en)
+  if pk == "" or pp_exits(st.kids[1]): return -1
+  var j = 1
+  while j + 1 < ws.len:
+    if ws[j] == c.kids[1].name:
+      let fd = find_byte(ws[j + 1], '.', 0)
+      if pk == " " and fd < 0: return j
+      if pk != " " and fd >= 0 and ws[j + 1][fd..ws[j + 1].len] == pk: return j
+      return -1
+    j += 2
+  return -1
+
+fn sj_copy(var g: G, r: Node, lv: Int, m: Str, flag: Str):
+  let mv = lookup(g, m)
+  let xs = var_lv(g, lv)
+  let mm = mg(g, g.vars[mv].ty)
+  let fd = find_byte(flag, '.', 0)
+  var off = "0"
+  var key = "(" + xs + ").data[@@]"
+  if fd >= 0:
+    let fc = cf(flag[fd + 1..flag.len])
+    off = "__builtin_offsetof(__typeof__(*(" + xs + ").data), " + fc + ")"
+    key = "(" + xs + ").data[@@]." + fc
+  let f = tmp(&g)
+  let l = tmp(&g)
+  let nn = tmp(&g)
+  let b0 = tmp(&g)
+  let e = tmp(&g)
+  let c = tmp(&g)
+  let ix = tmp(&g)
+  let q = tmp(&g)
+  let h = tmp(&g)
+  let cn = tmp(&g)
+  # (a dense map too, whose flag is false: there the gain is the branch on each key that is gone)
+  emit(&g, "int " + l + " = 0; uint64_t *" + f + " = vu_msjf_" + mm + "(&" + var_lv(g, mv) + ", (" + xs + ").data, sizeof *(" + xs + ").data, " + off + ", vu_len((" + xs + ").len), &" + l + ");")
+  open(&g, "if (" + f + ") {{")
+  emit(&g, "int64_t " + nn + " = vu_len((" + xs + ").len);")
+  open(&g, "for (int64_t " + b0 + " = 0; " + b0 + " < " + nn + "; " + b0 + " += {SJ_BATCH}) {{")
+  emit(&g, "int64_t " + e + " = " + b0 + " + {SJ_BATCH} < " + nn + " ? " + b0 + " + {SJ_BATCH} : " + nn + ", " + c + " = 0, " + ix + "[{SJ_BATCH}];")
+  emit(&g, "for (int64_t " + q + " = " + b0 + "; " + q + " < " + e + "; " + q + "++) {{ " + ix + "[" + c + "] = " + q + "; " + c + " += VU_SJ_HAS(" + f + ", " + key.replace("@@", q) + ", " + l + "); }}")
+  if fd >= 0: emit(&g, "for (int64_t " + q + " = 0; " + q + " < " + c + "; " + q + "++) vu_mpff_" + mm + "(&" + var_lv(g, mv) + ", (" + xs + ").data, sizeof *(" + xs + ").data, " + off + ", " + ix + "[" + q + "], " + nn + ");")
+  else: emit(&g, "for (int64_t " + q + " = 0; " + q + " < " + c + "; " + q + "++) vu_mpf_" + mm + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + ix + "[" + q + "], " + nn + ");")
+  var lp = Loop([], [], false)
+  g.rep_mute += 1
+  let l0 = g.lines.len
+  let dv = loop_copy(&g, r, "for (int64_t " + h + " = 0; " + h + " < " + c + "; " + h + "++) {{", cn, "int64_t " + cn + " = " + ix + "[" + h + "];", &lp)
+  g.rep_mute -= 1
+  # (the lookups' twins, as the copy that fetches ahead calls: each_as_range)
+  for i in l0..g.lines.len:
+    if g.lines[i].find("_" + mm + "(") < 0: continue
+    var t = g.lines[i] + ""
+    for fn_ in ["mfindx", "mfind", "mfindv", "mget", "mhas", "mgetor"]:
+      t = t.replace("vu_" + fn_ + "_" + mm + "(", "vu_" + fn_ + "p_" + mm + "(")
+    g.lines[i] = t
+  if dv: emit(&g, "/* (the body always leaves the loop) */")
+  close(&g)
+  emit(&g, "free(" + f + ");")
+  close(&g)

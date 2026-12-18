@@ -1232,7 +1232,17 @@ fn vr_prepare(var g: G, items: [Node]):
     var ps: {Str: Bool} = {}
     for pa in g.fns[it.name].params:
       if not pa.is_own: ps[pa.name] = true
-    if ps.len > 0 and vr_returns(it.kids[1], ps): g.vr_ok[it.name] = true
+    if ps.len > 0 and vr_returns(it.kids[1], ps):
+      g.vr_ok[it.name] = true
+      var names: [Str] = []
+      var paths: [Str] = []
+      for pa in g.fns[it.name].params:
+        names.push(pa.name + "")
+        paths.push("#")
+      if vr_lend_paths(g, it.kids[1], ps, names, &paths):
+        for j in 0..paths.len:
+          if paths[j] == "#": paths[j] = "?"
+        g.vr_path[it.name] = paths
   # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
   # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)
   var changed = true
@@ -1288,6 +1298,41 @@ fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   for c in e.kids:
     if vr_returns(c, ps): return true
   return false
+
+# The field chain under its parameter each lent return of a lending function reads (return c.toks[c.pos]
+# lends from c's toks, "toks"; elements and anything past them count as the list itself), into paths by
+# parameter ("#" none yet, "?" several): a caller's view of the result then copies itself only when
+# those fields may change (vr_let), not at c.pos += 1. False when a return lends some other way (another
+# lending function's call): then every parameter is unknown.
+fn vr_lend_paths(g: G, e: Node, ps: {Str: Bool}, names: [Str], var paths: [Str]) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return true
+  if e.k == "return" and e.kids.len == 1:
+    var x = copy_node(e.kids[0])
+    if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": x = copy_node(x.kids[0])
+    if vr_syn_place(x) and root_name_node(x) in ps:
+      let rn = root_name_node(x)
+      # (the node kinds and names from x down to its variable, then read from the variable up)
+      var ks: [Str] = []
+      var nm: [Str] = []
+      var c = copy_node(x)
+      while c.k != "name":
+        ks.push(c.k + "")
+        nm.push(c.name + "")
+        c = copy_node(c.kids[0])
+      var path = ""
+      var j = ks.len - 1
+      while j >= 0 and ks[j] == "field":
+        path = path + ("." if path != "" else "") + nm[j]
+        j -= 1
+      for k in 0..names.len:
+        if names[k] == rn:
+          if paths[k] == "#": paths[k] = path
+          elif paths[k] != path: paths[k] = "?"
+      return true
+    if vr_wrap_ok(g, e.kids[0], ps, blank_node()): return false
+  for k in e.kids:
+    if not vr_lend_paths(g, k, ps, names, &paths): return false
+  return true
 
 # fn_f__v: f with its returns of a parameter's string lending it (vr_on: s_return)
 fn gen_vr_copies(var g: G, items: [Node], var wi: Int):
@@ -5947,11 +5992,15 @@ fn spl_inline(var g: G, var items: [Node]):
   for it in items:
     if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1], false)
 
-fn spl_block(var g: G, var b: Node):
-  for j in 0..b.kids.len: spl_block(&g, &b.kids[j])
-  if b.k != "block": return
+# (not in a loop's body: a split made on each pass is one line's pieces, a few views in a buffer the next
+# pass reuses (vu_spare_take), against places in a list made new each pass, a piece's end found again at
+# each read, and a strip of one copied: bench/lib/textops 3.40G -> 3.98G instructions with them)
+fn spl_block(var g: G, var b: Node, inloop: Bool):
+  let lp = inloop or b.k == "each" or b.k == "range" or b.k == "while"
+  for j in 0..b.kids.len: spl_block(&g, &b.kids[j], lp)
+  if b.k != "block" or inloop: return
   for i in 0..b.kids.len: spl_at(&g, &b, i)
 
 fn spl_line(var e: Node, line: Int):
