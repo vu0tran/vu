@@ -1951,8 +1951,18 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "let": return s_let(&g, n)
   if k == "exprstmt": return s_exprstmt(&g, n)
   if k == "spawn": return s_spawn(&g, n)
+  if k == "scanmark":
+    # (a range loop's skip in its last if's else: scan_else_mark)
+    if n.ival in g.scan_plans:
+      open(&g, "{{ int64_t vu_rn = " + n.name + " + 1;")
+      for l in scan_code(g.scan_plans[n.ival], "vu_rn"): emit(&g, l)
+      emit(&g, n.name + " = vu_rn - 1;")
+      close(&g)
+    return false
   if k == "assign": return s_assign(&g, n)
   if k == "return": return s_return(&g, n)
+  if k == "$ixpush": return s_ixpush(&g, n)
+  if k == "$ixscan": return s_ixscan(&g, n)
   if k == "fail": return s_fail(&g, n)
   if k == "break" or k == "continue": return loop_exit(&g, n, k)
   if k == "if":
@@ -1971,6 +1981,11 @@ fn stmt(var g: G, n: Node) -> Bool:
     if lr > 0:
       for id in spares: g.spare_lets.remove(id)
       return lr == 2
+    # (a search for the least element of a list it changes: through a heap, ixh_loop)
+    let xr = ixh_loop(&g, n)
+    if xr > 0:
+      for id in spares: g.spare_lets.remove(id)
+      return xr == 2
     # (pure calls computed once: ph_enter)
     var ph: [Int] = []
     var decls: [Str] = []
@@ -5430,9 +5445,13 @@ fn cpu_range(var g: G, n: Node) -> Bool:
       if sp_ok:
         scan_hoist(&g, n, &sp)
         rep_note(&g, "passes that do nothing skipped 16 at a time, testing " + sp.what + " in blocks")
+        # (after the passes that fall through the body's last if, not at the top: scan_else)
+        if scan_else_ok(n.kids[n.kids.len - 1]): g.scan_inb[n.id] = true
         g.scan_plans[n.id] = sp
       div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
-      if sp_ok: g.scan_plans.remove(n.id)
+      if sp_ok:
+        g.scan_plans.remove(n.id)
+        g.scan_inb.remove(n.id)
   if gpf_at >= 0: g.gpf_pre.remove(gpf_at)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
@@ -5579,13 +5598,20 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
   declare(&g, lv_id)
   # (a counter going up from a start of 0 or more never goes below it: vhoist's guards, len_sure)
   if not range_down(n) and nonneg_node(g, n.kids[0], 0): g.nn_ctr[nn_key(g, lv_id)] = true
+  var inb = false
   if decl != "": emit(&g, decl)
+  elif n.id in g.scan_plans and not g.spec and n.id in g.scan_inb: inb = true
   elif n.id in g.scan_plans and not g.spec:
     # (passes that do nothing skipped 16 at a time: c4d_scan.vu)
     scan_emit(&g, n.id, cn)
     let sb = g.scan_plans[n.id].bounds[0] + ""
     emit(&g, "if (!(" + cn + " < " + sb + ")) break;")
-  let div = run_block(&g, n.kids[n.kids.len - 1])
+  var div = false
+  if inb:
+    var body = copy_node(n.kids[n.kids.len - 1])
+    scan_else_mark(&g, &body, n.id, cn)
+    div = run_block(&g, body)
+  else: div = run_block(&g, n.kids[n.kids.len - 1])
   lp = g.loops.pop()
   close(&g)
   rst_wrap(&g, start)
@@ -6767,6 +6793,7 @@ type RCtx:
   ewrites: {Str: IV}     # list -> the range of the values written into it (not ok: unknown)
   lmod: {Str: RIdx}      # let l = x % m (x >= 0, m steady): l -> m's C (cond) and what x >= 0 relies on
   lits: {Str: IV} = {}   # elem_facts: vars only ever assigned Int literals -> the hull of those (ef_lit_vars)
+  flow: {Str: Bool} = {} # vars followed statement by statement (rp_flow)
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -7104,6 +7131,7 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     elif c.facts and st.flag and st.name in c.lits and r.ok and (st.ty == "" or st.ty == "Int") and not (st.name in s.changed or st.name in s.inc or st.name in s.dec):
       let lv = c.lits[st.name]
       env[st.name] = iv_mk(min(r.lo, lv.lo), max(r.hi, lv.hi), r.deps, [])
+    elif c.depth == 0 and st.flag and st.name in c.flow: env[st.name] = r
     elif (st.flag and (st.name in assigned or st.name in s.changed or st.name in s.inc or st.name in s.dec)) or (st.ty != "" and st.ty != "Int"): env[st.name] = iv_top()
     else: env[st.name] = r
     return
@@ -7127,14 +7155,46 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     let r = rp_bin(&c, st.id, m, op, iv_copy(c.hyp[x]), r0)
     rp_hyp_set(&c, x, r)
     return
+  if k == "assign" and c.depth == 0 and st.kids.len == 2 and st.kids[0].k == "name" and st.kids[0].name in c.flow and st.kids[0].name in env:
+    # (a var followed in order: its range here is its value's)
+    let x = st.kids[0].name
+    let r0 = rp_expr(g, &c, s, st.kids[1], &env)
+    if st.op == "=":
+      env[x] = r0
+      return
+    let op = st.op[0..st.op.len - 1]
+    var m = ""
+    if op == "+" or op == "-": m = "+"   # (s_assign adds or subtracts without a check)
+    env[x] = rp_bin(&c, st.id, m, op, iv_copy(env[x]), r0)
+    return
   if k == "if":
     rp_expr(g, &c, s, st.kids[0], &env)
+    var ends: [{Str: IV}] = []
     for bi in 1..st.kids.len:
       var benv: {Str: IV} = {}
       for x, v in env: benv[x] = iv_copy(v)
       if st.flag2: benv[st.name] = iv_top()
       elif c.depth == 0: rp_narrow(g, &c, s, st.kids[0], bi == 1, &benv, st.kids[bi])
-      rp_block(g, &c, s, st.kids[bi], &benv, assigned)
+      var inner: {Str: IV} = {}
+      for x, v in benv: inner[x] = iv_copy(v)
+      for bst in st.kids[bi].kids: rp_stmt(g, &c, s, bst, &inner, assigned)
+      ends.push(inner)
+    # (a followed var after the if: any branch's value, or its value before when there's no else)
+    if c.depth == 0 and c.flow.len > 0:
+      var joined: {Str: IV} = {}
+      for x, v in env:
+        if not (x in c.flow): continue
+        var h = iv_copy(v)
+        if st.kids.len > 2:
+          if x in ends[0]: h = iv_copy(ends[0][x])
+          else: h = iv_top()
+        for be in ends:
+          var bv = iv_top()
+          if x in be: bv = iv_copy(be[x])
+          if not h.ok or not bv.ok: h = iv_top()
+          else: h = iv_mk(min(h.lo, bv.lo), max(h.hi, bv.hi), h.deps, bv.deps)
+        joined[x] = h
+      for x, v in joined: env[x] = iv_copy(v)
     return
   if k == "range":
     let a = rp_expr(g, &c, s, st.kids[0], &env)
@@ -7479,6 +7539,7 @@ fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan:
   let assigned: {Str: Bool} = {}
   var env: {Str: IV} = {}
   if c.clo > c.chi: return c
+  rp_flow(n.kids[n.kids.len - 1], s, n.name, &c.flow)
   rp_block(g, &c, s, n.kids[n.kids.len - 1], &env, assigned)
   var total: {Str: Int} = {}
   rp_count_assigns(n.kids[n.kids.len - 1], &total)
@@ -7487,6 +7548,51 @@ fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan:
     if c.hseen.get(x, 0) != total.get(x, 0): missed.push(x + "")
   for x in missed: c.viol[x] = true
   return c
+
+# The vars a loop's body declares (var x = e, no type or Int) whose every assignment is in the block
+# that declares them or in an if's branches within it (never in a nested loop, match, closure or other
+# block, so each runs at most once between the declaration and the end of its block), declared once
+# and never passed with &: rp_stmt follows their ranges in order (x += e from x's range then, not a box)
+# and joins them after an if. A body's `var cnt = 0` then `cnt += xs[..]` eight times (a neighbour count
+# written out, unr_inline in c5_build.vu) adds without checks when the elements' ranges bound the sum.
+fn rp_flow(b: Node, s: VScan, lv: Str, var out: {Str: Bool}):
+  var decl: {Str: Int} = {}
+  var asg: {Str: [Int]} = {}
+  var next = 0
+  for st in b.kids: rp_flow_walk(st, 0, &next, &decl, &asg)
+  for x, r in decl:
+    if r < 0 or x == lv or x in s.refd: continue
+    var ok = true
+    if x in asg:
+      for ar in asg[x]:
+        if ar != r: ok = false
+    if ok: out[x] = true
+
+# (reg: the region e is in; an if's branches stay in its region, any other node's parts are a new one)
+fn rp_flow_walk(e: Node, reg: Int, var next: Int, var decl: {Str: Int}, var asg: {Str: [Int]}):
+  if e.k == "let":
+    if e.flag and (e.ty == "" or e.ty == "Int") and e.name2 == "" and e.names.len == 0 and e.name != "":
+      if e.name in decl: decl[e.name] = -1
+      else: decl[e.name] = reg
+    elif e.name in decl: decl[e.name] = -1
+    for k in e.kids: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name":
+    var l: [Int] = []
+    if e.kids[0].name in asg: l = copy(asg[e.kids[0].name])
+    l.push(reg)
+    asg[e.kids[0].name] = l
+    for k in e.kids: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  if e.k == "if" and e.op == "" and not e.is_par:
+    for k in e.kids:
+      if k.k == "block":
+        for st in k.kids: rp_flow_walk(st, reg, &next, &decl, &asg)
+      else: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  next += 1
+  let r = next
+  for k in e.kids: rp_flow_walk(k, r, &next, &decl, &asg)
 
 fn rp_count_assigns(e: Node, var out: {Str: Int}):
   if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name": out[e.kids[0].name] = out.get(e.kids[0].name, 0) + 1
@@ -12938,3 +13044,428 @@ fn sj_copy(var g: G, r: Node, lv: Int, m: Str, flag: Str):
   close(&g)
   emit(&g, "free(" + f + ");")
   close(&g)
+
+# ---- a minimum search repeated over lists the loop around it changes, through a heap (ixh_loop)
+#
+# A loop L whose body searches, by hand, for the least element of an [Int] d among the positions a
+# test passes (a naive Dijkstra or Prim: for v in 0..n: if not done[v] and d[v] < best: best = d[v];
+# u = v), and changes d and the test's lists only by storing elements (d[x] = ..., done[u] = true),
+# gets a heap of (key, position) pairs before it (vu_ixh in rt/runtime.c). Each such store inside L
+# is followed by an $ixpush: the position's key as it is now. The first search fills the heap from
+# the lists; each later one drops from the top the entries whose key or test no longer holds (each
+# position that passes the test has an entry with its key: one was pushed at its last store) and
+# runs the search's if once, at the top's position: the least key, at its first position, which is
+# the pass of the scan that leaves best and u as the scan does (its if only sets best and u). Values
+# never alias, so nothing but the names can change the lists, and L uses them in no other way: no
+# call, method, & or closure sees them. The test reads only the lists at the position, constants and
+# literals, without arithmetic, so it changes only with a store at that position. The search runs as
+# written when its range isn't all of d (0..d.len, every list as long) or, in the form
+# `u == -1 or d[v] < d[u]`, when u isn't -1 then. A heap past 2 * d.len + 64 entries is off until the
+# next search fills it again, so it stays within a few times d's size; a search costs O(log n)
+# amortized instead of n. Haiku's dijkstra in bench/llm (200,000 nodes): 680x Rust's time before.
+
+type IxhUse:
+  bad: Bool
+  writes: Int = 0
+
+type IxhScan:
+  ok: Bool
+  d: Str = ""
+  marks: [Str] = []
+  sel: Node? = nil      # form B's u == -1 (else nil)
+  at: Int = 0           # the test's term that compares d[iv] (the selector; a default of -1 is computed
+                        # with the type's line, so a split build recompiled ixh_no after edits above it)
+  consts: [Str] = []    # the constants the test names
+
+fn ixh_no() -> IxhScan:
+  return IxhScan(false)
+
+# (d[iv] for a list d: its name, else "")
+fn ixh_at(e: Node, iv: Str) -> Str:
+  return amin_idx(e, iv)
+
+# A test's term that changes only with a store into a list at the position: lists read at iv, not,
+# and/or, comparisons, literals and constants (names as given by consts, checked by ixh_names)
+fn ixh_filt(e: Node, iv: Str, var marks: [Str], var names: [Str]) -> Bool:
+  let k = e.k
+  if k == "int" or k == "bool": return true
+  if k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int": return true
+  if k == "un" and e.op == "not" and e.kids.len == 1: return ixh_filt(e.kids[0], iv, &marks, &names)
+  if k == "bin" and e.kids.len == 2 and (e.op == "and" or e.op == "or" or e.op == "==" or e.op == "!=" or e.op == "<" or e.op == ">" or e.op == "<=" or e.op == ">="):
+    return ixh_filt(e.kids[0], iv, &marks, &names) and ixh_filt(e.kids[1], iv, &marks, &names)
+  let a = ixh_at(e, iv)
+  if a != "":
+    if not has_str(marks, a): marks.push(a)
+    return true
+  if k == "name" and e.name != iv:
+    if not has_str(names, e.name): names.push(e.name + "")
+    return true
+  return false
+
+fn ixh_conj(e: Node, var out: [Node]):
+  if e.k == "bin" and e.op == "and" and e.kids.len == 2:
+    ixh_conj(e.kids[0], &out)
+    ixh_conj(e.kids[1], &out)
+  else: out.push(copy_node(e))
+
+# (u OP lit false for every u >= 0: == a negative literal, < one that is 0 or negative)
+fn ixh_none_at(op: Str, e: Node) -> Bool:
+  if e.k == "int" and not e.big: return (op == "==" and e.ival < 0) or (op == "<" and e.ival <= 0)
+  if e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int" and not e.kids[0].big: return e.kids[0].ival >= 0 and (op == "<" or e.kids[0].ival > 0)
+  return false
+
+# for iv in 0..hi: if TEST: best = d[iv]; u = iv (TEST: d[iv] < best and filter terms), or
+# if TEST: u = iv; best = d[iv] (TEST: (u == -1 or d[iv] < d[u]) and filter terms); best optional there
+fn ixh_match(g: G, s: Node) -> IxhScan:
+  if s.k != "range" or s.is_par or s.flag or s.flag2 or s.kids.len != 3: return ixh_no()
+  let iv = s.name + ""
+  if iv == "" or iv.startswith("$"): return ixh_no()
+  if s.kids[0].k != "int" or s.kids[0].ival != 0: return ixh_no()
+  let hi = s.kids[1]
+  if not (hi.k == "name" or hi.k == "int" or (hi.k == "field" and hi.name == "len" and hi.kids.len == 1 and hi.kids[0].k == "name")): return ixh_no()
+  let body = s.kids[2]
+  if body.kids.len != 1: return ixh_no()
+  let st = body.kids[0]
+  if st.k != "if" or st.op != "" or st.flag or st.flag2 or st.kids.len != 2 or st.kids[1].k != "block": return ixh_no()
+  var terms: [Node] = []
+  ixh_conj(st.kids[0], &terms)
+  var d = ""
+  var bn = ""
+  var un = ""
+  var sel: Node? = nil
+  var marks: [Str] = []
+  var names: [Str] = []
+  var at = -1
+  for ti in 0..terms.len:
+    let t = terms[ti]
+    var a = ""
+    var b = ""
+    if t.k == "bin" and t.kids.len == 2 and (t.op == "<" or t.op == ">"):
+      let l = 0 if t.op == "<" else 1
+      a = ixh_at(t.kids[l], iv)
+      if a != "" and t.kids[1 - l].k == "name" and t.kids[1 - l].name != iv: b = t.kids[1 - l].name + ""
+    if b != "" and d == "" and un == "":
+      d = a + ""
+      bn = b + ""
+      at = ti
+      continue
+    if t.k == "bin" and t.op == "or" and t.kids.len == 2 and d == "" and un == "":
+      let g0 = t.kids[0]
+      let c = t.kids[1]
+      # (the guard must hold for no position the search sets u to, 0 and up: u == L with L < 0, or
+      # u < L with L <= 0; u == 3 would hold again once u is 3, and the scan go on from there)
+      if g0.k == "bin" and (g0.op == "==" or g0.op == "<") and g0.kids.len == 2 and g0.kids[0].k == "name" and g0.kids[0].name != iv and ixh_none_at(g0.op, g0.kids[1]) and c.k == "bin" and c.kids.len == 2 and (c.op == "<" or c.op == ">"):
+        let u0 = g0.kids[0].name + ""
+        let l = 0 if c.op == "<" else 1
+        let da = ixh_at(c.kids[l], iv)
+        let db = ixh_at(c.kids[1 - l], u0)
+        if da != "" and da == db and da != u0:
+          d = da + ""
+          un = u0 + ""
+          sel = copy_node(g0)
+          at = ti
+          continue
+    if not ixh_filt(t, iv, &marks, &names): return ixh_no()
+  if d == "": return ixh_no()
+  # (constants: Int, Bool and text ones are no variables; one a local could shadow, ixh_loop checks)
+  for nm in names:
+    let v = lookup(g, nm)
+    if v >= 0 or not (nm in g.consts): return ixh_no()
+  # the if's body: best = d[iv] and u = iv (form A: best required; form B: u required)
+  var got_b = false
+  var got_u = false
+  var seen: [Str] = []
+  for x in st.kids[1].kids:
+    if x.k != "assign" or x.op != "=" or x.kids.len != 2 or x.kids[0].k != "name": return ixh_no()
+    let tn_ = x.kids[0].name + ""
+    if has_str(seen, tn_) or tn_ == iv or tn_ == d or has_str(marks, tn_): return ixh_no()
+    seen.push(tn_ + "")
+    if ixh_at(x.kids[1], iv) == d:
+      if un != "" and tn_ == un: return ixh_no()
+      if bn != "" and tn_ != bn: return ixh_no()
+      got_b = true
+    elif x.kids[1].k == "name" and x.kids[1].name == iv:
+      if bn != "" and tn_ == bn: return ixh_no()
+      if un != "" and tn_ != un: return ixh_no()
+      got_u = true
+    else: return ixh_no()
+  if bn != "" and not got_b: return ixh_no()
+  if un != "" and not got_u: return ixh_no()
+  if bn == iv or un == iv or has_str(marks, bn) or has_str(marks, un) or has_str(marks, iv) or d == iv: return ixh_no()
+  if hi.k == "name" and (hi.name == iv or hi.name == bn or hi.name == un): return ixh_no()
+  var all = [d + ""]
+  for m in marks:
+    if not has_str(all, m): all.push(m + "")
+  return IxhScan(true, d + "", all, sel, at, names)
+
+# The searches inside e (not inside a closure, or one already given a heap)
+fn ixh_find(g: G, e: Node, var out: [Node]):
+  if e.k == "$ixscan" or e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return
+  if e.k == "range" and ixh_match(g, e).ok:
+    out.push(copy_node(e))
+    return
+  for c in e.kids: ixh_find(g, c, &out)
+
+# (an index a store's push computes again: simple, without the lists, and the stored value changes
+# nothing it reads: no & or method on a variable it names)
+fn ixh_moves(e: Node, ix: Node) -> Bool:
+  var r = ""
+  if e.k == "ref" or (e.k == "un" and e.op == "&"): r = root_name_node(e.kids[0]) if e.kids.len > 0 else ""
+  elif e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field": r = root_name_node(e.kids[0].kids[0])
+  elif e.k == "lambda": return true
+  else: r = "-"
+  if r == "" or (r != "-" and names_node(ix, r)): return true
+  for c in e.kids:
+    if ixh_moves(c, ix): return true
+  return false
+
+fn ixh_declares(e: Node, nm: Str) -> Bool:
+  if e.k != "name" and (e.name == nm or e.name2 == nm or has_str(e.names, nm)): return true
+  for c in e.kids:
+    if ixh_declares(c, nm): return true
+  return false
+
+fn ixh_use(e: Node, xs: Str, all: [Str], var u: IxhUse):
+  if u.bad: return
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par) or (k == "if" and (e.op == "parmap" or e.op == "unordered")):
+    if names_node(e, xs): u.bad = true
+    return
+  if k != "name" and k != "field" and k != "arg" and k != "call" and (e.name == xs or e.name2 == xs or has_str(e.names, xs)):
+    u.bad = true
+    return
+  # (an element passed as &d[i] may be changed by the call, without a store here)
+  if (k == "ref" or (k == "un" and e.op == "&")) and names_node(e, xs):
+    u.bad = true
+    return
+  if k == "field" and e.name == "len" and lix_is(e.kids[0], xs): return
+  if k == "index" and e.kids.len == 2 and lix_is(e.kids[0], xs):
+    ixh_use(e.kids[1], xs, all, &u)
+    return
+  if k == "assign" and e.kids.len == 2 and root_name_node(e.kids[0]) == xs:
+    let t = e.kids[0]
+    if t.k != "index" or t.kids.len != 2 or not lix_is(t.kids[0], xs) or not lix_simple(t.kids[1]) or ixh_moves(e.kids[1], t.kids[1]):
+      u.bad = true
+      return
+    for a in all:
+      if names_node(t.kids[1], a): u.bad = true
+    u.writes += 1
+    ixh_use(t.kids[1], xs, all, &u)
+    ixh_use(e.kids[1], xs, all, &u)
+    return
+  if k == "name" and e.name == xs:
+    u.bad = true
+    return
+  for c in e.kids: ixh_use(c, xs, all, &u)
+
+# A copy of e with new ids (its own types, none of the scan's loop's facts), iv renamed to to
+fn ixh_fresh(var g: G, e: Node, iv: Str, to: Str) -> Node:
+  var c = copy_node(e)
+  g.synth -= 1
+  c.id = g.synth
+  if c.k == "name" and c.name == iv: c.name = to + ""
+  for i in 0..c.kids.len: c.kids[i] = ixh_fresh(&g, e.kids[i], iv, to)
+  return c
+
+fn ixh_name(var g: G, name: Str, line: Int) -> Node:
+  var n = synth_node(&g, "name", line)
+  n.name = name + ""
+  return n
+
+fn ixh_bin(var g: G, op: Str, own a: Node, own b: Node) -> Node:
+  var n = synth_node(&g, "bin", a.line)
+  n.op = op + ""
+  n.kids.push(a)
+  n.kids.push(b)
+  return n
+
+fn ixh_index(var g: G, xs: Str, i: Str, line: Int) -> Node:
+  var n = synth_node(&g, "index", line)
+  n.kids.push(ixh_name(&g, xs, line))
+  n.kids.push(ixh_name(&g, i, line))
+  return n
+
+fn ixh_len(var g: G, xs: Str, line: Int) -> Node:
+  var n = synth_node(&g, "field", line)
+  n.name = "len"
+  n.kids.push(ixh_name(&g, xs, line))
+  return n
+
+type IxhRw:
+  writes: Int = 0
+  scans: Int = 0
+
+# L's copy with a push after each store into the lists, and the search an $ixscan
+fn ixh_rewrite(var g: G, e: Node, sc: Node, m: IxhScan, h: Str, iv: Str, kv: Str, var rw: IxhRw) -> Node:
+  if e.id == sc.id and e.k == "range":
+    rw.scans += 1
+    return ixh_scan_node(&g, e, m, h, iv, kv)
+  var c = copy_node(e)
+  if e.k == "block":
+    c.kids = []
+    for s in e.kids:
+      c.kids.push(ixh_rewrite(&g, s, sc, m, h, iv, kv, &rw))
+      if s.k == "assign" and s.kids.len == 2 and s.kids[0].k == "index" and has_str(m.marks, root_name_node(s.kids[0])):
+        rw.writes += 1
+        var p = synth_node(&g, "$ixpush", s.line)
+        p.name = h + ""
+        let t = s.kids[0]
+        var at = synth_node(&g, "index", s.line)
+        at.kids.push(ixh_name(&g, m.d, s.line))
+        at.kids.push(ixh_fresh(&g, t.kids[1], "", ""))
+        p.kids.push(at)
+        p.kids.push(ixh_fresh(&g, t.kids[1], "", ""))
+        c.kids.push(p)
+    return c
+  for i in 0..c.kids.len: c.kids[i] = ixh_rewrite(&g, e.kids[i], sc, m, h, iv, kv, &rw)
+  return c
+
+# kids: the search as written, the test before the heap is used, the filter at $ixi (or nil), d[$ixi],
+# d.len, the entry's test (d[$ixi] == $ixk and the filter), the search's if at $ixi
+fn ixh_scan_node(var g: G, s: Node, m: IxhScan, h: Str, iv: Str, kv: Str) -> Node:
+  let line = s.line
+  var n = synth_node(&g, "$ixscan", line)
+  n.name = h + ""
+  n.names = [iv + "", kv + ""]
+  n.kids.push(copy_node(s))
+  let hi = ixh_fresh(&g, s.kids[1], "", "")
+  let dl = ixh_len(&g, m.d, line)
+  var guard = ixh_bin(&g, "==", hi, dl)
+  for a in m.marks:
+    if a == m.d: continue
+    let al = ixh_len(&g, a, line)
+    let dl2 = ixh_len(&g, m.d, line)
+    let eq = ixh_bin(&g, "==", al, dl2)
+    guard = ixh_bin(&g, "and", guard, eq)
+  if sel = m.sel:
+    let sc = ixh_fresh(&g, sel, "", "")
+    guard = ixh_bin(&g, "and", guard, sc)
+  n.kids.push(guard)
+  let st = s.kids[2].kids[0]
+  var terms: [Node] = []
+  ixh_conj(st.kids[0], &terms)
+  var fs: [Node] = []
+  for ti in 0..terms.len:
+    if ti != m.at: fs.push(ixh_fresh(&g, terms[ti], s.name, iv))
+  let dat = ixh_index(&g, m.d, iv, line)
+  let da2 = ixh_index(&g, m.d, iv, line)
+  let kn = ixh_name(&g, kv, line)
+  var valid = ixh_bin(&g, "==", da2, kn)
+  if fs.len > 0:
+    var f = ixh_fresh(&g, fs[0], "", "")
+    for i in 1..fs.len:
+      let fi = ixh_fresh(&g, fs[i], "", "")
+      f = ixh_bin(&g, "and", f, fi)
+    n.kids.push(ixh_fresh(&g, f, "", ""))
+    valid = ixh_bin(&g, "and", valid, f)
+  else:
+    var tr = synth_node(&g, "bool", line)
+    tr.ival = 1
+    tr.v = "true"
+    n.kids.push(tr)
+  n.kids.push(dat)
+  n.kids.push(ixh_len(&g, m.d, line))
+  n.kids.push(valid)
+  n.kids.push(ixh_fresh(&g, st, s.name, iv))
+  return n
+
+fn ixh_loop(var g: G, n: Node) -> Int:
+  if n.id in g.ixh_skip or n.is_par or g.par_on: return 0
+  var found: [Node] = []
+  for c in n.kids: ixh_find(g, c, &found)
+  if found.len != 1: return 0
+  let sc = found[0]
+  let m = ixh_match(g, sc)
+  for a in m.marks:
+    let v = lookup(g, a)
+    if v < 0: return 0
+    let kd = g.vars[v].kind
+    if not (kd == "local" or kd == "param"): return 0
+    let t = g.vars[v].ty
+    if tkind(g, t) != "list": return 0
+    let et = inner_of(t)
+    if a == m.d and et != "Int": return 0
+    if not (et == "Int" or et == "Bool" or et == "Byte"): return 0
+  for c in m.consts:
+    if ixh_declares(n, c): return 0
+  var writes = 0
+  for a in m.marks:
+    var u = IxhUse(false)
+    for c in n.kids: ixh_use(c, a, m.marks, &u)
+    if u.bad: return 0
+    writes += u.writes
+  if writes == 0: return 0
+  let h = tmp(&g)
+  let ci = tmp(&g)
+  let ck = tmp(&g)
+  let iv = "$" + ci
+  let kv = "$" + ck
+  var rw = IxhRw()
+  let l2 = ixh_rewrite(&g, n, sc, m, h, iv, kv, &rw)
+  if rw.writes != writes or rw.scans != 1: return 0
+  open(&g, "{{")
+  emit(&g, "vu_ixh " + h + " __attribute__((cleanup(vu_ixh_drop))) = {{0}};   /* searches of the least " + m.d + " (ixh_loop) */")
+  emit(&g, "int64_t " + h + "w = 0;   /* (the stores since the last search) */")
+  push_scope(&g, false)
+  let vi = new_var(&g, iv, "Int", ci, "local", true, false, n.line)
+  declare(&g, vi)
+  let vk = new_var(&g, kv, "Int", ck, "local", true, false, n.line)
+  declare(&g, vk)
+  emit(&g, "int64_t " + ci + " = 0, " + ck + " = 0;")
+  g.ixh_skip[n.id] = true
+  let d = stmt(&g, l2)
+  g.ixh_skip.remove(n.id)
+  lix_note(&g, n.line, "its search for the least " + m.d + " looks in a heap")
+  let scp = take_scope(&g)
+  emit_drops_scope(&g, scp)
+  close(&g)
+  if d: return 2
+  return 1
+
+fn s_ixpush(var g: G, n: Node) -> Bool:
+  open(&g, "if (" + n.name + ".on) {{")
+  let kc = value(&g, n.kids[0], "Int")
+  let ic = value(&g, n.kids[1], "Int")
+  emit(&g, "vu_ixh_push(&" + n.name + ", " + kc.code + ", " + ic.code + ");")
+  close(&g)
+  emit(&g, n.name + "w++;")
+  return false
+
+fn s_ixscan(var g: G, n: Node) -> Bool:
+  let h = n.name
+  let ci = var_lv(g, lookup(g, n.names[0]))
+  let ck = var_lv(g, lookup(g, n.names[1]))
+  # (the heap when the search's range is all of d and the stores since the last search were few:
+  # vu_ixh_use)
+  let gc = value(&g, n.kids[1], "Bool")
+  let use = tmp(&g)
+  let tl = tmp(&g)
+  emit(&g, "bool " + use + " = " + gc.code + "; int64_t " + tl + " = 0;")
+  open(&g, "if (" + use + ") {{")
+  let lc = value(&g, n.kids[4], "Int")
+  emit(&g, tl + " = " + lc.code + "; " + use + " = vu_ixh_use(&" + h + ", &" + h + "w, " + tl + ");")
+  close(&g)
+  open(&g, "if (" + use + ") {{")
+  open(&g, "if (!" + h + ".on) {{")
+  emit(&g, "vu_ixh_start(&" + h + ", " + tl + ");")
+  open(&g, "for (" + ci + " = 0; " + ci + " < " + tl + "; " + ci + "++) {{")
+  let fc = value(&g, n.kids[2], "Bool")
+  let kc = value(&g, n.kids[3], "Int")
+  emit(&g, "if (" + fc.code + ") vu_ixh_push(&" + h + ", " + kc.code + ", " + ci + ");")
+  close(&g)
+  close(&g)
+  open(&g, "for (;;) {{")
+  emit(&g, "if (" + h + ".n == 0) break; " + ci + " = " + h + ".a[1]; " + ck + " = " + h + ".a[0];")
+  let vc = value(&g, n.kids[5], "Bool")
+  emit(&g, "if (" + vc.code + ") break; vu_ixh_pop(&" + h + ");")
+  close(&g)
+  open(&g, "if (" + h + ".n > 0) {{")
+  stmt(&g, n.kids[6])
+  close(&g)
+  close(&g)
+  open(&g, "else {{")
+  g.ixh_skip[n.kids[0].id] = true
+  stmt(&g, n.kids[0])
+  g.ixh_skip.remove(n.kids[0].id)
+  close(&g)
+  return false

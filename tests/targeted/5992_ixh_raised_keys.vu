@@ -1,0 +1,29 @@
+# attack: keys raised (d[u] += x) and lowered through a computed index (d[(j * 7) % n] -= x, x from a call with &seed), an [Int] test (st[v] == 0) whose marks go back to 0, a threshold best that isn't INF, written best > d[v]: stale heap entries dropped, every passing position still found
+# expect: output 237400335
+fn next(var s: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return s / 65536
+
+fn main():
+  var seed = 5
+  let n = 200
+  var d = [0] * n
+  var st = [0] * n
+  for i in 0..n: d[i] = next(&seed) % 1000
+  var h = 0
+  for round in 0..3000:
+    var u = -1
+    var best = 500
+    for v in 0..n:
+      if st[v] == 0 and best > d[v]:
+        best = d[v]
+        u = v
+    h = (h * 131 + u + 7) % 1000000007
+    h = (h * 131 + best + 1000) % 1000000007
+    if u >= 0:
+      d[u] += next(&seed) % 300
+      if next(&seed) % 3 == 0: st[u] = 1
+    let j = next(&seed) % n
+    st[j] = 0
+    d[(j * 7) % n] -= next(&seed) % 50
+  print("{h}")

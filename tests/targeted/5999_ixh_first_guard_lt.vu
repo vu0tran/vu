@@ -1,0 +1,17 @@
+# attack: form u < 5 or d[v] < d[u] (u starting at 2): u < 5 holds for positions 0..4 the search sets u to, so the loop keeps its scan
+# expect: output 7,5,9,8,6,4,
+fn main():
+  let n = 10
+  var d = [5, 3, 8, 1, 9, 2, 7, 1, 6, 4]
+  var done = [false] * n
+  var out = ""
+  var k = 0
+  while k < 6:
+    var u = 2
+    for v in 0..n:
+      if (u < 5 or d[v] < d[u]) and not done[v]:
+        u = v
+    out = out + "{u},"
+    done[u] = true
+    k += 1
+  print(out)

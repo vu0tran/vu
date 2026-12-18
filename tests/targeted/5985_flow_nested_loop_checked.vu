@@ -1,0 +1,25 @@
+# attack: a var followed in order but added to in a nested loop (or with elements of unknown range) keeps its checks
+# expect: panic integer overflow
+fn main():
+  var xs = [0] * 10
+  for i in 0..10:
+    if i % 2 == 0: xs[i] = 1
+  var big: [Int] = []
+  for i in 0..4: big.push(4611686018427387904 + i)
+  var tot = 0
+  for i in 0..10:
+    var c = 0
+    c += xs[i]
+    if xs[i] == 1:
+      c += 2
+    else:
+      c -= 3
+    c += xs[(i + 1) % 10]
+    tot += c
+  print("{tot}")
+  for i in 0..3:
+    var c = 0
+    for j in 0..2:
+      c += big[i]
+    tot += c % 7
+  print("{tot}")

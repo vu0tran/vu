@@ -1,0 +1,25 @@
+# attack: x.split(...) where x's type has a split method from an interface's impl block (not Str's split), then a statement that stops the program, then a loop over the list: the split must run first, where written (sps_inline runs before types are known)
+# expect: panic split ran first
+interface Sp:
+  fn split(x: Self, sep: Str) -> [Str]
+
+type D:
+  s: Str
+
+impl Sp for D:
+  fn split(x: D, sep: Str) -> [Str]:
+    panic("split ran first")
+    return [x.s]
+
+fn boom(k: Int) -> Int:
+  if k > 0: panic("the statement after it ran first")
+  return k
+
+fn main():
+  let d = D("ab")
+  let ls = d.split(" ")
+  let z = boom(1)
+  var n = z
+  for x in ls:
+    n += x.len
+  print("{n}")

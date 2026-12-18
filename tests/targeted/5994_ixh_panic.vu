@@ -1,0 +1,21 @@
+# attack: a store past the end in a loop whose search goes through a heap: the same message and line
+# expect: panic index 50 out of bounds for a list of length 30
+const INF = 1000000000000000000
+
+fn main():
+  let n = 30
+  var d = [INF] * n
+  var done = [false] * n
+  d[0] = 0
+  for it in 0..n:
+    var u = -1
+    var best = INF
+    for v in 0..n:
+      if not done[v] and d[v] < best:
+        best = d[v]
+        u = v
+    if u < 0: break
+    done[u] = true
+    let k = u + 25
+    d[k] = it
+  print("unreachable")

@@ -1,0 +1,31 @@
+# attack: a written-out pass keeps its own scope: a view of b.items ends with the pass (b.items.push after the loop), locals drop each pass, return from a pass, an inner while with break; against Python
+# expect: output 00:30 2,01:11 3,02:44 4,10:30 2,11:11 3,12:44 4, 42 -1 10
+type Box:
+  name: Str
+  items: [Int]
+
+fn find(xs: [Int], want: Int) -> Int:
+  for i in 0..xs.len:
+    for d in 0..3:
+      if xs[i] + d == want: return i * 10 + d
+  return -1
+
+fn sq(x: Int) -> Int:
+  return x * x
+
+fn main():
+  var b = Box("box", [3, 1, 4, 1, 5, 9, 2, 6])
+  var log = ""
+  for r in 0..2:
+    for d in 0..3:
+      let v = b.items
+      let first = v[d]
+      log += "{r}{d}:{first}{sq(d)} "
+      var k = 0
+      while true:
+        k += 1
+        if k > d: break
+      let w = [d] * (k + 1)
+      log += "{w.len},"
+    b.items.push(r)
+  print(log + " {find(b.items, 7)} {find(b.items, 100)} {b.items.len}")

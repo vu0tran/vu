@@ -1,0 +1,92 @@
+# attack: the keys a var parameter searched over 0..d.len, keys at both ends of Int, a return from inside the loop, form u < 0 or k[v] < k[u] with u starting at 0 (as written), a list pushed in the loop (as written), a for-each loop around the search
+# expect: output 6938568638 789 202580348 194836118 412242913
+const INF = 9223372036854775807
+
+fn next(var s: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return s / 65536
+
+# d a var parameter, the search's range d.len, keys at both ends of Int, a return from inside
+fn pick(var d: [Int], var seen: [Bool], rounds: Int, seed0: Int) -> Int:
+  var seed = seed0
+  var h = 0
+  for r in 0..rounds:
+    var u = -1
+    var best = INF
+    for v in 0..d.len:
+      if seen[v] == false and d[v] < best:
+        best = d[v]
+        u = v
+    if u < 0: return h * 7 + 1
+    h = (h * 131 + u + 1) % 1000000007
+    seen[u] = true
+    let p = next(&seed) % d.len
+    let x = next(&seed) % 5
+    if x == 0: d[p] = -9223372036854775807 - 1
+    elif x == 1: d[p] = 9223372036854775806
+    else: d[p] = next(&seed) % 3 - 1
+    if r % 4 == 0: seen[p] = false
+  return h
+
+# form B whose u isn't -1 when the search starts: as written
+fn sticky(n: Int) -> Int:
+  var k = [0] * n
+  var taken = [false] * n
+  for i in 0..n: k[i] = (i * 37) % 11
+  var h = 0
+  var u = 0
+  for it in 0..n:
+    for v in 0..n:
+      if not taken[v] and (u < 0 or k[v] < k[u]):
+        u = v
+    h = (h * 131 + u + 1) % 1000000007
+    taken[u] = true
+    k[(u * 3) % n] = it % 5
+  return h
+
+# the search's list also changed through a method in the loop: as written
+fn pushed(n: Int) -> Int:
+  var d = [5] * n
+  var done = [false] * n
+  var h = 0
+  for it in 0..n:
+    var u = -1
+    var best = INF
+    for v in 0..n:
+      if not done[v] and d[v] < best:
+        best = d[v]
+        u = v
+    h = (h * 131 + u + 1) % 1000000007
+    if u >= 0: done[u] = true
+    d.push(it)
+    d[it] = it % 3
+  return h
+
+fn main():
+  var d: [Int] = []
+  var s: [Bool] = []
+  var seed = 21
+  for i in 0..64:
+    d.push(next(&seed) % 9 - 4)
+    s.push(false)
+  let a = pick(&d, &s, 500, 99)
+  var tot = 0
+  for x in d: tot = (tot + x % 1000) % 1000000007
+  # the lists walked by a for-each loop, which holds the search
+  var e = [INF] * 40
+  var dn = [false] * 40
+  e[3] = 0
+  var h = 0
+  for w in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]:
+    var u = -1
+    var best = INF
+    for v in 0..40:
+      if not dn[v] and e[v] < best:
+        best = e[v]
+        u = v
+    if u < 0: break
+    dn[u] = true
+    h = h * 41 + u
+    let t = (u * 7 + w) % 40
+    e[t] = best + w
+  print("{a} {tot} {sticky(50)} {pushed(30)} {h}")

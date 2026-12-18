@@ -503,6 +503,48 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   out.push("}}")
   return out
 
+# A range loop's skip, when its body does work (ss_work) and ends with an if (with elifs) that has no
+# else: in an else added to it, for the passes that fall through, as the end of such a pass is the top
+# of the next (the counter stepped, then the bound, which the skip's own bounds include). The passes
+# that do work then cost no test (bench/llm's brackets, whose lines mix brackets with other bytes in
+# short runs: 10% fewer cycles).
+fn scan_else_ok(body: Node) -> Bool:
+  if body.k != "block" or body.kids.len == 0 or not ss_work(body): return false
+  return se_last(body.kids[body.kids.len - 1])
+
+fn se_last(st: Node) -> Bool:
+  if st.k != "if" or st.op != "" or st.flag2 or st.kids.len < 2: return false
+  if st.kids.len == 2: return true
+  let e = st.kids[2]
+  if e.k != "block" or e.kids.len != 1 or not e.kids[0].elif_: return false
+  return se_last(e.kids[0])
+
+# (the else, holding a scanmark node: stmt in c4_stmt.vu emits the skip there)
+fn scan_else_mark(var g: G, var body: Node, id: Int, cn: Str):
+  se_add(&g, &body.kids[body.kids.len - 1], id, cn)
+
+fn se_add(var g: G, var st: Node, id: Int, cn: Str):
+  if st.kids.len == 2:
+    var m = synth_node(&g, "scanmark", st.line)
+    m.ival = id
+    m.name = cn + ""
+    var b = synth_node(&g, "block", st.line)
+    b.kids.push(m)
+    st.kids.push(b)
+    return
+  se_add(&g, &st.kids[2].kids[0], id, cn)
+
+# Whether a pass may do work and go on (a statement but an if or a way out of the loop): a loop whose
+# passes only skip or leave mostly skips, and the test at the top is as cheap as one in the else
+fn ss_work(b: Node) -> Bool:
+  for st in b.kids:
+    let k = st.k
+    if k == "if" and st.op == "" and not st.flag2:
+      for j in 1..st.kids.len:
+        if st.kids[j].k == "block" and ss_work(st.kids[j]): return true
+    elif not (k == "return" or k == "break" or k == "continue" or k == "fail"): return true
+  return false
+
 fn scan_emit(var g: G, id: Int, ctr: Str):
   let lines = scan_code(g.scan_plans[id], ctr)
   for l in lines: emit(&g, l)

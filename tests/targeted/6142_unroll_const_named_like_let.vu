@@ -1,0 +1,11 @@
+# attack: a written-out pass reads a global const t before its let t: the let isn't renamed, the read stays the const's
+# expect: output 48
+const t = 5
+fn main():
+  var s = 0
+  for r in 0..2:
+    for d in 0..3:
+      s += t
+      let t = d * 3
+      s += t
+  print("{s}")

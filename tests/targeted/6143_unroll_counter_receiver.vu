@@ -1,0 +1,11 @@
+# attack: a counter used as a method's receiver whose self is var (d.bump()): the loop isn't written out, so the error is the counter's
+# expect: reject loop counter 'd' can't be modified
+fn bump(var x: Int):
+  x += 1
+fn main():
+  var s = 0
+  for r in 0..2:
+    for d in 0..3:
+      d.bump()
+      s += d
+  print("{s}")
