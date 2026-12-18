@@ -7,6 +7,31 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A lent string's view copies itself only when its own field changes (bench/llm calc -29%)
+
+`let t = peek(c)`, where peek returns `c.toks[c.pos]` (or ""), is a view of the token, not a copy
+(lent strings, vr_let). It copied itself before anything that might change c, so `c.pos += 1` and a
+call `expr(&c)` that moves only the position each copied the token: 12 such copies in a
+recursive-descent parser. A lending function now records, for each parameter, the fields its lent
+returns read (vr_lend_paths, c5_build.vu: "toks" for `return c.toks[c.pos]`; anything after an index
+counts as the list itself; two different fields, or a return through another lending function, make
+it unknown), and the view's path is that place of the argument (vr_soft_paths, c4_stmt.vu), as a
+slice's view already had: writes to other fields leave it alone, and a write to the field, an element,
+a push, the whole struct or a callee that writes it still copies first.
+
+bench/llm/vu_haiku/calc (the parser above) on 174 MB of expressions, same output: 34.8 G -> 24.6 G
+instructions, 11.9 G -> 9.2 G cycles; on the suite's input 1.172 G -> 0.833 G. The other 85 programs of bench/llm (all three
+models' programs, both versions), bench/lib and bench/workloads: within 1% (built with #195's tip and
+with this; topo's +1.1% at first was level again on three more runs). The compiler checking itself:
+3.22 G both.
+
+Attack rounds: 5963_lent_field_paths (views kept while pos changes, and copied for an element, a
+growing list, a callee replacing or growing it, the struct replaced, a nested field and its element,
+a two-field lender, a moved owner, truncate, a loop) and 5964_lent_field_paths_var (the same inside
+functions taking the struct as a var parameter, sort, swap, pop, a lending function over a whole list,
+a closure reading the view): every value right and the sanitizers clean, on the first run of each.
+Found nothing.
+
 ## Semi-joins skip the keys a filter rules out (join with half the keys missing -23%)
 
 `for row in rows: if row.key in m: ...` (the whole body), with m a map of 4,096 keys or more that
