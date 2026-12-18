@@ -40,7 +40,7 @@ whose every pass lowers every key went 45M -> 268M cycles before that test, 45M 
 The 86 programs of the regression set (bench/llm, bench/lib, bench/workloads) otherwise moved
 within noise (-2.1% to +1.5% instructions, the same output); only these two have the pattern.
 
-Attack rounds (tests/targeted/5990-5997, each computed by a Python model):
+Attack rounds (tests/targeted/5990-5999, each computed by a Python model):
 1. Dijkstra over several sources with weights 0..4 (ties: the visiting order hashed), Prim in form B
    over a dense matrix, raised keys and [Int] marks set back to 0, a threshold best, ranges shorter
    than d on some passes, 400 stores between searches, marks one longer than d: no wrong result.
@@ -56,6 +56,14 @@ Attack rounds (tests/targeted/5990-5997, each computed by a Python model):
    alone.
 4. A test of several terms in any order (an or of two lists, `d[v] != 7`, a constant), the search
    in an inner loop of a while, marks flipped with `not`: nothing found.
+5. (An independent review.) Form B accepted any literal in its guard, `u == 3 or d[v] < d[u]` and
+   `u < 5 or ...`: once the scan sets u to a position the guard passes (3, or 0..4), the guard holds
+   again and the scan goes on from there, so running the if once at the least key is wrong
+   (`7,5,9,8,6,4,` printed as `3,7,5,1,9,0,`). Now only a guard no position can pass is taken:
+   `u == L` with L < 0, `u < L` with L <= 0 (ixh_none_at); the others keep the scan (5998, 5999).
+   Variants checked against a Python model: u == 0, u < 1, u < -1, u == -2, u == -1, u < 0, starting
+   from u = 0, -1 and -2 (the only differences were Python reading d[-1] where Vu stops). Haiku's
+   dijkstra after the fix: 0.93G instructions, as before.
 
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 

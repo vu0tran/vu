@@ -13008,6 +13008,12 @@ fn ixh_conj(e: Node, var out: [Node]):
     ixh_conj(e.kids[1], &out)
   else: out.push(copy_node(e))
 
+# (u OP lit false for every u >= 0: == a negative literal, < one that is 0 or negative)
+fn ixh_none_at(op: Str, e: Node) -> Bool:
+  if e.k == "int" and not e.big: return (op == "==" and e.ival < 0) or (op == "<" and e.ival <= 0)
+  if e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int" and not e.kids[0].big: return e.kids[0].ival >= 0 and (op == "<" or e.kids[0].ival > 0)
+  return false
+
 # for iv in 0..hi: if TEST: best = d[iv]; u = iv (TEST: d[iv] < best and filter terms), or
 # if TEST: u = iv; best = d[iv] (TEST: (u == -1 or d[iv] < d[u]) and filter terms); best optional there
 fn ixh_match(g: G, s: Node) -> IxhScan:
@@ -13046,7 +13052,9 @@ fn ixh_match(g: G, s: Node) -> IxhScan:
     if t.k == "bin" and t.op == "or" and t.kids.len == 2 and d == "" and un == "":
       let g0 = t.kids[0]
       let c = t.kids[1]
-      if g0.k == "bin" and (g0.op == "==" or g0.op == "<") and g0.kids.len == 2 and g0.kids[0].k == "name" and g0.kids[0].name != iv and (g0.kids[1].k == "int" or (g0.kids[1].k == "un" and g0.kids[1].op == "-" and g0.kids[1].kids.len == 1 and g0.kids[1].kids[0].k == "int")) and c.k == "bin" and c.kids.len == 2 and (c.op == "<" or c.op == ">"):
+      # (the guard must hold for no position the search sets u to, 0 and up: u == L with L < 0, or
+      # u < L with L <= 0; u == 3 would hold again once u is 3, and the scan go on from there)
+      if g0.k == "bin" and (g0.op == "==" or g0.op == "<") and g0.kids.len == 2 and g0.kids[0].k == "name" and g0.kids[0].name != iv and ixh_none_at(g0.op, g0.kids[1]) and c.k == "bin" and c.kids.len == 2 and (c.op == "<" or c.op == ">"):
         let u0 = g0.kids[0].name + ""
         let l = 0 if c.op == "<" else 1
         let da = ixh_at(c.kids[l], iv)

@@ -13760,6 +13760,7 @@ VU_FN T_IxhScan fn_ixh_no(void);
 VU_FN vu_str fn_ixh_at(T_Node *restrict v_e, vu_str *restrict v_iv);
 VU_FN bool fn_ixh_filt(T_Node *restrict v_e, vu_str *restrict v_iv, L_Str *restrict v_marks, L_Str *restrict v_names);
 VU_FN void fn_ixh_conj(T_Node *restrict v_e, L_S_Node *restrict v_out);
+VU_FN bool fn_ixh_none_at(vu_str *restrict v_op, T_Node *restrict v_e);
 VU_FN VU_CLONE T_IxhScan fn_ixh_match(T_G *restrict v_g, T_Node *restrict v_s);
 VU_FN void fn_ixh_find(T_G *restrict v_g, T_Node *restrict v_e, L_S_Node *restrict v_out);
 VU_FN bool fn_ixh_moves(T_Node *restrict v_e, T_Node *restrict v_ix);
@@ -180022,4 +180023,4 @@ VU_FN vu_str fn_pat_key(vu_str *restrict v_prefix, vu_str *restrict v_name) {
     #line 18633 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2352883576 */
+#include "vuc_seed_tail.h" /* 1005956682 */
