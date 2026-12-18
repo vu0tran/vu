@@ -4716,6 +4716,101 @@ static inline int64_t vu_span_hi(const vu_str *s, const vu_str *sep, int64_t x) 
     if (!sep) return vu_ws_skip(s->data, a, s->len, false);
     return vu_split_end(s, sep, a);
 }
+/* A let split's places packed in a Str (spl_inline in the compiler), 4 bytes each where they fit:
+   after a first byte that isn't one, each piece's start << 6 | length, for a text under 64 MB and
+   pieces under 64 bytes; else 8 bytes each in vu_span_pack's form, with no first byte. The form is told
+   by the length alone (odd: 4 bytes each), which a local or a parameter keeps in a register, as an
+   [Int]'s; vu_span_at gives a place in vu_span_pack's form either way. The places of 3M tokens of a
+   17 MB text: 12 MB, against 24 MB as [Int] (and 72 MB as the pieces). The buffer is made for the most
+   pieces the text can have (pages never written are never resident), so it's never copied as it fills;
+   a piece that doesn't fit copies the places made so far into 8 bytes each, once. */
+#define VU_SPANS_LB 6
+static void vu_spans_wide(vu_str *r, int64_t room) {
+    int64_t n = r->len >> 2;
+    vu_str w = {0};
+    vu_str_reserve(&w, 8 * room);
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t v;
+        memcpy(&v, r->data + 1 + 4 * i, 4);
+        int64_t x = (int64_t)((uint64_t)(v >> VU_SPANS_LB) << 32 | (v & ((1u << VU_SPANS_LB) - 1)));
+        memcpy(w.data + 8 * i, &x, 8);
+    }
+    w.len = 8 * n;
+    drop_Str(r);
+    *r = w;
+}
+static inline void vu_spans_put(vu_str *r, const vu_str *s, vu_str c, int64_t room) {
+    uint64_t a = c.data && s->data ? (uint64_t)(c.data - s->data) : 0;
+    if (__builtin_expect((r->len & 1) && (uint64_t)c.len < ((uint64_t)1 << VU_SPANS_LB), 1)) {
+        uint32_t v = (uint32_t)(a << VU_SPANS_LB | (uint64_t)c.len);
+        memcpy(r->data + r->len, &v, 4);
+        r->len += 4;
+        return;
+    }
+    if (r->len & 1) vu_spans_wide(r, room);
+    int64_t x = vu_span_pack(s, c);
+    memcpy(r->data + r->len, &x, 8);
+    r->len += 8;
+}
+/* (the small form's fill: the count in a register and the buffer's end never checked, until a piece of
+   64 bytes or more, which goes through vu_spans_put; bench/llm's dijkstra 0.666G -> 0.634G instructions
+   against vu_spans_put for every piece) */
+#define VU_SPANS_FILL(NEXT) \
+    if (small) { \
+        uint8_t *d = r.data + 1; int64_t n = 0; \
+        for (;;) { \
+            if (!(NEXT)) { r.len = 1 + 4 * n; return r; } \
+            if (__builtin_expect((uint64_t)c.len >= ((uint64_t)1 << VU_SPANS_LB), 0)) { \
+                r.len = 1 + 4 * n; vu_spans_put(&r, s, c, room); break; \
+            } \
+            uint64_t a = c.data && s->data ? (uint64_t)(c.data - s->data) : 0; \
+            uint32_t v = (uint32_t)(a << VU_SPANS_LB | (uint64_t)c.len); \
+            memcpy(d + 4 * n, &v, 4); n++; \
+        } \
+    } \
+    while (NEXT) vu_spans_put(&r, s, c, room);
+static vu_str vu_spans_make(const vu_str *s, const vu_str *sep, int line) {
+    if (sep && sep->len == 0) vu_fail(line, "split() separator can't be empty");
+    /* (the most pieces: words of one byte between single spaces, or a separator everywhere) */
+    int64_t room = sep ? s->len / sep->len + 1 : s->len / 2 + 1;
+    bool small = s->len < ((int64_t)1 << (32 - VU_SPANS_LB));
+    vu_str r = {0};
+    vu_str_reserve(&r, small ? 1 + 4 * room : 8 * room);
+    if (small) { r.data[0] = 0xff; r.len = 1; }
+    vu_str c;
+    if (sep) {
+        int64_t pos = 0;
+        VU_SPANS_FILL(vu_split_view(s, sep, &pos, &c, line))
+    } else {
+        vu_wsit it = VU_WSIT_INIT;
+        VU_SPANS_FILL(vu_ws_next(&it, s, &c))
+    }
+    return r;
+}
+#undef VU_SPANS_FILL
+static inline int64_t vu_spans_n(const vu_str *p) { return (p->len & 1) ? p->len >> 2 : p->len >> 3; }
+/* (place e, in range: a loop around it checked its index once, vaffine in the compiler) */
+static inline __attribute__((always_inline)) int64_t vu_span_at_nc(const vu_str *p, int64_t e) {
+    if (__builtin_expect(p->len & 1, 1)) {
+        uint32_t v;
+        memcpy(&v, p->data + 1 + 4 * e, 4);
+        return (int64_t)((uint64_t)(v >> VU_SPANS_LB) << 32 | (v & ((1u << VU_SPANS_LB) - 1)));
+    }
+    int64_t x;
+    memcpy(&x, p->data + 8 * e, 8);
+    return x;
+}
+/* (a tried loop's read: out of range records a failure and reads an empty piece at 0) */
+static inline __attribute__((always_inline)) int64_t vu_vf_span_at(const vu_str *p, int64_t e, uint64_t *f) {
+    int in = (uint64_t)e < (uint64_t)vu_spans_n(p);
+    *f |= (uint64_t)!in;
+    return in ? vu_span_at_nc(p, e) : 0;
+}
+static inline __attribute__((always_inline)) int64_t vu_span_at(const vu_str *p, int64_t e, int line) {
+    int64_t n = (p->len & 1) ? p->len >> 2 : p->len >> 3;
+    if (__builtin_expect((uint64_t)e >= (uint64_t)n, 0)) VU_OOB(e, n, line);
+    return vu_span_at_nc(p, e);
+}
 /* A literal index needs only one field. Scan to the end on a
    miss so the bounds diagnostic still reports the exact list length. */
 static vu_str vu_split_at_view(const vu_str *s, const vu_str *sep, int64_t index, int line, int index_line) {

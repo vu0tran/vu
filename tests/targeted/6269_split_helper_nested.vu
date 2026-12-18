@@ -1,0 +1,35 @@
+# attack: a helper over a split's places that splits a piece again, walks them in a while loop, and is called from a function whose text is its own parameter, and from inside loops, against Python
+# expect: output 3 21 b 10 7 8|3
+fn fields(rows: [Str], i: Int) -> Int:
+  let parts = rows[i].split(",")
+  var s = 0
+  for p in parts: s += int(p) else 0
+  return s
+
+fn walk(rows: [Str]) -> Int:
+  var i = 0
+  var n = 0
+  while i < rows.len:
+    if rows[i].len > 3: n += 1
+    i += 1
+  return n
+
+fn second(rows: [Str], i: Int) -> Str:
+  let parts = rows[i].split(",")
+  return parts[1]
+
+fn run(text: Str) -> Str:
+  let rows = text.split("\n")
+  var s = 0
+  for i in 0..rows.len: s += fields(rows, i)
+  return "{rows.len} {s} {second(rows, 2)} {walk(rows) + 8}"
+
+fn main():
+  let out = run("1,2,3\n4,5\na,b,6")
+  var text = ""
+  for i in 0..3: text += "{i},{i + 1},{i * 2}\n"
+  let rows = text.split("\n")
+  var acc = 0
+  for i in 0..rows.len - 1:
+    if fields(rows, i) > 0: acc += 1
+  print("{out} {acc + 4} {fields(rows, 2) - 1}|{walk(rows)}")

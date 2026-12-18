@@ -1,0 +1,38 @@
+# attack: a split's list passed to helpers that only index and measure it: whitespace, "," and "\n" splits, an affine loop in the helper, two list parameters (one a real list), the helper also called with a real list, a throwing helper
+# expect: output 600 7303 1801 7 52 -1 3 9 c|d 40 68 bad
+fn num(tk: [Str], i: Int) -> Int:
+  if i >= tk.len: return -1
+  let v = int(tk[i]) else 0
+  return v
+
+fn total(xs: [Str], from: Int, step: Int) -> Int:
+  var s = 0
+  for k in 0..(xs.len - from) / step:
+    s += int(xs[from + k * step]) else 0
+  return s
+
+fn pick(names: [Str], tk: [Str], i: Int) -> Str:
+  return names[i % names.len] + tk[i]
+
+fn need(tk: [Str], i: Int) -> Int throws:
+  let v = int(tk[i])?
+  return v
+
+fn count(tk: [Str]) -> Int:
+  return tk.len
+
+fn main():
+  var text = ""
+  for i in 0..600: text += " {i % 10}  {i * 3}\n"
+  let tk = text.split()
+  let names = ["a", "b", "c"]
+  var s = 0
+  for k in 0..tk.len / 2: s += num(tk, 2 * k + 1) % 7
+  let csv = "1,2,,40,5,6,7"
+  let parts = csv.split(",")
+  let lines = "x\ny\n\nzz".split("\n")
+  let real = ["8", "9", "10"]
+  let w = "1 2 x"
+  let ws = w.split()
+  let r = need(ws, 2) else -9
+  print("{count(tk) / 2} {total(tk, 1, 2) % 10000} {s} {count(parts)} {num(parts, 3) + num(parts, 4) + num(parts, 2) * 100 + 7} {num(lines, 9)} {lines[3].len + 1} {num(real, 1)} {pick(names, ["x", "y", "c|d"], 2).replace("cc", "c")} {num(parts, 3)} {total(parts, 0, 1) - total(parts, 3, 9) + total(real, 0, 2) - 1} {"bad" if r == -9 else "ok"}")
