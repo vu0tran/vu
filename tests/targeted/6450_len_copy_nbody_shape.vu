@@ -1,0 +1,57 @@
+# attack: a copy for the one length (7) a struct list is built with: a big triangular pass (n-body's shape, Float order kept; with its inner loops unrolled it is past the budget for unrolling the outer one), checked against Python, and the same functions on lists of 3 and 9
+# expect: output 1384.214721809160 15.014813177052 -0.163431400276 8761.231962374439 -1.082489613329
+type B:
+  x, y, z, vx, vy, vz, m: Float
+
+fn start() -> [B]:
+  return [B(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 39.47), B(4.84, -1.16, -0.10, 0.60, 2.81, -0.02, 0.037), B(8.34, 4.12, -0.40, -1.01, 1.82, 0.008, 0.011), B(12.89, -15.11, -0.22, 1.08, 0.86, -0.01, 0.0017), B(15.37, -25.91, 0.17, 0.97, 0.59, -0.03, 0.002), B(-3.5, 2.25, 1.5, 0.1, -0.2, 0.3, 0.5), B(7.0, 7.0, -7.0, -0.5, 0.5, 0.0, 0.25)]
+
+fn step(var bs: [B], dt: Float):
+  let n = bs.len
+  for i in 0..n:
+    var b = bs[i]
+    for j in i + 1..n:
+      let dx = b.x - bs[j].x
+      let dy = b.y - bs[j].y
+      let dz = b.z - bs[j].z
+      let d2 = dx * dx + dy * dy + dz * dz
+      let mag = dt / (d2 * sqrt(d2))
+      let mj = bs[j].m * mag
+      b.vx -= dx * mj
+      b.vy -= dy * mj
+      b.vz -= dz * mj
+      let mi = b.m * mag
+      bs[j].vx += dx * mi
+      bs[j].vy += dy * mi
+      bs[j].vz += dz * mi
+    b.x += dt * b.vx
+    b.y += dt * b.vy
+    b.z += dt * b.vz
+    bs[i] = b
+
+fn energy(bs: [B]) -> Float:
+  var e = 0.0
+  for i in 0..bs.len:
+    let b = bs[i]
+    e += 0.5 * b.m * (b.vx * b.vx + b.vy * b.vy + b.vz * b.vz)
+    for j in i + 1..bs.len:
+      let dx = b.x - bs[j].x
+      let dy = b.y - bs[j].y
+      let dz = b.z - bs[j].z
+      e -= b.m * bs[j].m / sqrt(dx * dx + dy * dy + dz * dz)
+  return e
+
+fn main():
+  var bs = start()
+  for _ in 0..2000:
+    step(&bs, 0.01)
+  var small = start()
+  small.truncate(3)
+  for _ in 0..500:
+    step(&small, 0.01)
+  var big = start()
+  big.push(B(1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.1))
+  big.push(B(-9.0, 4.0, 2.0, 0.0, 0.1, 0.0, 0.2))
+  for _ in 0..500:
+    step(&big, 0.01)
+  print("{energy(bs):.12} {bs[3].x:.12} {energy(small):.12} {energy(big):.12} {big[8].vy:.12}")
