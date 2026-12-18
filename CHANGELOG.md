@@ -7,7 +7,7 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
-## Carved buffers and the x28 register kept for programs whose glue is plain C
+## Carved buffers and the x28 register decided on the glue as compiled
 
 Where the time went in the four large Vu programs (macOS `sample` on bigger copies of their workloads,
 top-of-stack shares; workloads all from the repo: vlint on copies of ts/vtests and ts/probes plus a
@@ -23,68 +23,102 @@ bench/*.go and golint/tools synth and variants files, one per package):
 
 The malloc shares were the compiler's: vlint, vtsc and vknip were all built with `VU_NO_CARVE`, so
 every string and list buffer went to malloc instead of the runtime's carved slabs, and vknip also
-lost the x28 register (each thread's table read through `_tlv_get_addr`, 20,850 call sites):
+lost the x28 register (each thread's table read through `_tlv_get_addr`, 20,850 call sites). Both
+choices came from reading the glue's raw text: std/dir_glue.c's `#endif` before a `free(pp);` read as
+a declaration (every program importing std/dir), `<malloc.h>` refused outright (ts/lcache_glue.c,
+ts/ctab.h), an optional `#if __has_include("...")` include that isn't there refused (ljs_glue.c), and
+term_glue.c's plain `pthread_create`, `atexit` and memcmp qsort comparator refused for x28.
 
-- **carve_ok refused every program that imports std/dir**: dir_glue.c has `#endif` on the line
-  before a `free(pp);`, and the check read `endif free(` as a declaration (a type before the name).
-  A name ending a directive line is now no type.
-- **carve_ok refused glue that includes `<malloc.h>` or `<malloc/malloc.h>`** (ts/lcache_glue.c and
-  ts/ctab.h, for pressure relief and statistics), since that header declares free and realloc again
-  after the runtime's macros. The runtime now includes it before its macros when the glue names it
-  (`VU_MALLOC_H`, `glue_malloc_h`), so the glue's own include is skipped by the header's guard. A word
-  `malloc_zone_*` that takes a buffer (free, realloc, from_ptr) still turns carving off.
-- **glue_all refused an optional include that isn't there** (ljs_glue.c's `jsplug/host_blob.h`,
-  under `#if __has_include("...")`); it is skipped now when that guard is on the line before.
-- **x28 for glue written for plain C** (knip/term_glue.c): in an x28 build (`-DVU_X28_GLUE`) macros
-  around the glue's includes make its `pthread_create` and `atexit` the runtime's `vu_thread_create`
-  and `vu_atexit` (now up to 32), so those calls no longer turn the mode off; the blocked words are
-  matched as names (`pthread_cond_signal(` is no `signal(`, `vk_node_atexit` no `atexit`) and in code,
-  not comments; a function handed to qsort and the like is fine when its body only compares bytes
-  (`glue_fn_pure`: no `vu_`/`drop_` names, no call through a pointer, no macro of the glue's own, only
-  memcmp/strcmp/strlen/ctype-like calls); and a name the runtime defines as an object-like macro
-  (`vu_my`) is a value, not a function handed on.
+**The glue as the C compiler sees it (glue_choose, glue_scan in c5_build.vu).** A first version patched
+the raw-text scans; an independent review then broke them with five glue files that crashed
+(`dlsym(RTLD_DEFAULT, "pthread_create")`, `__cxa_atexit`, a decoy comparator under an `#ifdef`, a
+nested `(pthread_create)(...)` and a `(` in a string hiding what followed, a `helper.h` found through
+`-iquote .`), atexit failing past 32 registrations, and two that main has too (`__builtin_free`,
+`CAT(pthread_, create)`). So both scans were redone on the preprocessor's output: at build time, the
+program's C up to its glue includes runs through the same C compiler with the build's own options and
+`-E` (comments, conditionals, includes at any depth, token pasting and macros as the build does them),
+and the result is read as C tokens, only from lines of the glue's own files (linemarkers without the
+system-header flag).
+- **Carving** goes off on any name, anywhere, among free, realloc, reallocf, reallocarray,
+  `__builtin_free`/`__builtin_realloc`, malloc_size, malloc_usable_size, getline, getdelim, cfree,
+  free_sized, `__libc_free`..., dlopen/dlsym (code compiled apart), and `malloc_zone_*` but statistics
+  and pressure relief (vlint's). The runtime's macros have already made the glue's direct calls
+  `vu_free_any`/`vu_realloc_any`, so what's left as `free` is a pointer, `(free)(p)`, an `#undef`'s.
+  posix_memalign and aligned_alloc are fine (their buffers aren't carved, and vu_free_any gives those
+  to libc). A linked library turns it off as before. When the glue enters the allocator's header, the
+  runtime includes it first (`VU_MALLOC_H`).
+- **x28** goes off on any name or string word for thread creation, signals, exit hooks (`__cxa_*`,
+  at_quick_exit, on_exit), dlopen/dlsym, `pthread_once`/`key_create`/`atfork`/cleanup, constructors
+  and destructors, dispatch, blocks, ObjC, OpenMP (pragmas too), any string naming x28 or w28 (asm),
+  and any function of the glue's used as a value (stored, cast, handed to a library) unless it is the
+  plain argument of `vu_thread_create`/`vu_atexit` (the macros' rewrite of direct `pthread_create` and
+  `atexit` calls, checked after -E), a VU_CALLBACK function (its body starts with VU_X28_IN's tokens),
+  or pure: its one body as compiled names nothing of the runtime's, has no asm, no call through a
+  pointer, and calls only builtins, libc leaf functions (memcmp, strcmp, ctype...) and pure functions
+  of the glue. fork and longjmp stay allowed (they return on the same thread with the glue's own
+  registers).
+- **vu_atexit** keeps a growing stack: each call registers one shared runner with atexit and pushes
+  the function, so they run in the order atexit would run them, as many as atexit takes.
+- Each scan's result is cached in `~/.cache/vu/gluescan` by the C compiler's `--version`, this
+  compiler's binary, the options and the C, checked against every glue file read (and its folder's
+  names). The step costs about 50 ms (clang -E of the runtime's 780 KB); a cache hit about half.
+  `VU_GLUE_WHY=1` prints why a mode was turned off.
 
-Results against origin/main's compiler (both builds of each tool from the same source; 9 runs each,
+Results against origin/main's compiler (both builds of each tool from the same source; 7 runs each,
 interleaved, `VU_THREADS=1`, caches off; median instructions and cycles, peak RSS; output bytes
 identical for all four):
 
 | tool | instructions | cycles | memory |
 |---|---|---|---|
-| vknip | 4.093G -> 3.766G (-8.0%) | 1.175G -> 1.141G (-2.9%) | 165.4 -> 151.8 MB |
-| vtsc | 4.673G -> 4.553G (-2.6%) | 1.644G -> 1.592G (-3.2%) | 277.9 -> 259.0 MB |
-| vlint | 2.883G -> 2.838G (-1.6%) | 0.891G -> 0.892G (+0.1%) | 76.7 -> 75.9 MB |
-| vgolint | 7.984G -> 7.982G (0.0%) | 2.075G -> 2.063G (-0.6%) | 73.8 -> 71.8 MB |
+| vknip | 4.064G -> 3.758G (-7.5%) | 1.103G -> 1.032G (-6.4%) | 164.5 -> 151.3 MB |
+| vtsc | 4.641G -> 4.525G (-2.5%) | 1.470G -> 1.394G (-5.2%) | 275.4 -> 257.0 MB |
+| vlint | 2.879G -> 2.837G (-1.4%) | 0.816G -> 0.795G (-2.6%) | 75.7 -> 75.2 MB |
+| vgolint | 7.967G -> 7.961G (-0.1%) | 1.865G -> 1.843G (-1.2%) | 72.2 -> 73.6 MB |
 
-vlint's runs are bimodal (2.34G-2.86G for the same binary, the kernel's share of file reads), so its
-median is the number to read; its malloc share fell from 1.0% to 0.2% in `sample`, vknip's from 7.3%
-to about 0, vtsc's from 3.2% to 0.2%. vgolint carved already and has no such glue.
+vlint's runs are bimodal (2.35G-2.88G for the same binary, the kernel's share of file reads), and
+vknip's absolute counts moved between sessions (3.5G-4.1G for the same base binary), so only
+interleaved runs compare; a 9-run round earlier the same day gave vknip -9.7%, vtsc -2.5%, vlint
+-1.5% (min). vlint's malloc share fell from 1.0% to 0.2% in `sample`, vknip's from 7.3% to about 0,
+vtsc's from 3.2% to 0.2%. vgolint carved already and has no such glue (its RSS moved both ways
+between rounds: noise). The first version (the patched raw scans) measured the same gains.
 
 bench/llm, bench/lib and bench/workloads: all 89 programs built by both compilers. 83 have the same C
 apart from an 11-line block the preprocessor drops (`#ifdef VU_MALLOC_H`); 4 more (idiomatic and
-haiku dijkstra and topo) differ only in the path of std/heap.vu in `#line`; the two that use glue
-(bench/lib/lines, bench/workloads/log_size) also get the 32-entry exit table: lines 1.801G -> 1.800G
-instructions, log_size 2.139G -> 2.139G, outputs the same, RSS +16 KB for log_size.
+haiku dijkstra and topo) differ only in the path of std/heap.vu in `#line`; the two that use glue keep
+their modes (lines carves, log_size doesn't, as before) and get the new exit stack: lines 1.824G ->
+1.800G instructions, log_size 2.140G -> 2.139G, outputs the same.
 
 Attack rounds:
 
-1. ffi 56 (glue with the allocator's header, a free after `#endif`, an optional include: release
-   build carves, `VU_MALLOC_H` set), 57 (plain pthread_create, atexit, pthread_cond_signal, a memcmp
-   qsort comparator, threads and the exit function making strings), 58 (a comparator calling a
-   string-making helper: x28 off), targeted 6400-6402 (std/dir with string, list and map churn, tasks
-   on several threads, buffers past a MB). Found: glue whose **comments** named pthread_create or
-   atexit still turned x28 off (57's own header did). Fixed: the words are matched in the code; `x28`
-   itself is still matched anywhere (an asm string).
-2. ffi 59 (twenty plain atexit functions, run last first), 60 (a comparator whose helper call hides
-   behind the glue's own macro), 61 (malloc_zone_free). Found: carve_ok, now that the allocator's
-   header is accepted, would have let `malloc_zone_free(zone, p)` through with a carved p; and
-   glue_fn_pure didn't look through macros. Fixed both (61 and 60 pass). (59's first version named
-   `60_x28_...` in a comment, which turned x28 off: the test's mistake, `x28` anywhere is meant.)
-3. Threads started through a function pointer chosen at run time and through a macro of the glue's
-   own around pthread_create (ffi 62), under ASan and TSan: found nothing.
+1. ffi 56 (the allocator's header, a free after `#endif`, an optional include: carves), 57 (plain
+   pthread_create, atexit, pthread_cond_signal, a memcmp comparator: x28 kept), 58 (a string-making
+   comparator: off), targeted 6400-6402 (std/dir with string, list and map churn, tasks, buffers past a
+   MB). Found: comments naming pthread_create turned x28 off (raw scan; fixed then).
+2. ffi 59-61. Found: `malloc_zone_free` let through, and a macro hiding a call in a comparator (raw
+   scan; fixed then).
+3. ffi 62 (threads through a pointer and a macro): nothing, at the time.
+4. The review: ffi 63-72, one per repro (dlsym'd pthread_create, `__cxa_atexit`, the `#ifdef` decoy,
+   nested and pointer pthread_create, pasted pthread_create, 41 atexit functions, `__builtin_free`, a
+   split `#undef free`, the helper found through `-iquote .`). All but 71 crash or misbehave on the
+   first version's compiler (release builds; run_ffi.py now runs every x28 and carve case as a
+   release build too), and all pass now. 62 now expects the safe mode: its functions are values before
+   they reach the wrapper.
+5. Attacking the new scans: found that the wrapper's argument was misread when it had parentheses
+   (all of vknip's own `pthread_create` calls: x28 off), that a linked library no longer wrote
+   `VU_NO_CARVE` (01_sqlite), that `int` in a typedef counted as a function of the glue's (73), and
+   that fork, longjmp, posix_memalign and any asm were refused (vlint and vtsc lost both modes, and
+   ffi 52's stand-in for foreign code, now written as `.inst` encodings). Fixed all; added ffi 73 (a
+   comparator stored in a table), 74 (pthread_create through an object-like macro: kept), 75 (a
+   comparator's call behind a macro in a header a folder down), 76 (a pure comparator with casts and
+   ctype: kept).
+6. ffi 77 (vu_thread_create with a cast function) and 78 (`&free` two includes down): found nothing.
 
-tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed.
-tests/run_ffi.py: 69 passed with leak checks off (LeakSanitizer doesn't run on this macOS; with it on,
-every sanitizer case fails to start there, as on origin/main). The full gate wasn't run.
+Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
+for thread words, as on main; glue that starts threads by a pasted name could fool it.
+
+tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 113 passed with
+leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
+start there, as on origin/main). The full gate wasn't run.
 
 Ideas that didn't pay or weren't taken: string site hints for `+=`-built keys (the strings are kept
 as map keys, so a bigger first buffer is memory kept); smaller inline map headers for vtsc's map of

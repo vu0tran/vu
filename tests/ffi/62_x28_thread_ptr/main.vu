@@ -1,5 +1,5 @@
-# attack: glue starting threads through a function pointer chosen at run time and through a macro of its own around pthread_create, the threads making Vu strings, in a program with tasks: it keeps VU_FTL_X28 (mode 1) and the sums are right
-# expect: output 1 SUM 8
+# attack: glue starting threads through a function pointer chosen at run time and through a macro of its own around pthread_create, the threads making Vu strings, in a program with tasks: the functions are values before they reach the wrapper, so no VU_FTL_X28 (mode 0), and the sums are right
+# expect: output 0 SUM 8
 extern "../glue/threadptr.c":
   fn tp_mode(ffi: Ffi) -> Int
   fn tp_run(ffi: Ffi, n: Int) -> Int

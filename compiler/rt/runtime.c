@@ -1719,7 +1719,7 @@ static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <=
    of its size, under vu_cv_mu, which every thread takes from before it carves more, so what's carved
    stays within what was once alive at the same time. On one thread the thread's own list takes it.
    Off with exported functions, and with C glue that links a library or names free or realloc other
-   than in a call (VU_NO_CARVE, carve_ok in the compiler: C code compiled apart may free the buffers,
+   than in a call (VU_NO_CARVE, glue_choose in the compiler: C code compiled apart may free the buffers,
    and the macros below break free used as a name; the glue's own calls go through them), in --malloc
    and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
    and when the reservation can't be made. */
@@ -2057,8 +2057,8 @@ static void *vu_realloc_any(void *p, size_t n);
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
 /* (C glue that includes the allocator's header, which declares free and realloc: included here,
-   before the macros, so the glue's own include of it is skipped by its guard. carve_ok and
-   glue_malloc_h in the compiler.) */
+   before the macros, so the glue's own include of it is skipped by its guard. glue_choose in the
+   compiler.) */
 #ifdef VU_MALLOC_H
 #if __has_include(<malloc/malloc.h>)
 #include <malloc/malloc.h>

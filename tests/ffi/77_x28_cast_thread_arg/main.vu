@@ -1,0 +1,17 @@
+# attack: glue that starts a string-making thread with vu_thread_create but casts its function on the way in: more than the plain name in the wrapper's argument, so no VU_FTL_X28 (mode 0), and the thread's strings are right
+# expect: output 0 2700 8
+extern "../glue/castthread.c":
+  fn ct_mode(ffi: Ffi) -> Int
+  fn ct_run(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..(k + 1): s += "ab"
+  out.send(1 if s.len > 0 else 0)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  print("{ct_mode(ffi)} {ct_run(ffi)} {t}")

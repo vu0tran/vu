@@ -4276,7 +4276,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     # own: it is included in every part, and so are its functions' bodies, to be inlined)
     out.push("#if defined(VU_PART) || defined(VU_PART0)\n#define VU_XDROP\n#else\n#define VU_XDROP static\n#endif")
     for n, d in g.exttypes: out.push("VU_XDROP void drop_X_" + n + "(void **p);")
-    # (the glue's pthread_create and atexit through rt/ffi.c's wrappers when x28 is kept: x28_glue_ok)
+    # (the glue's pthread_create and atexit through rt/ffi.c's wrappers when x28 is kept: glue_choose)
     out.push("#ifdef VU_X28_GLUE\n#define pthread_create(t, a, f, p) vu_thread_create((t), (a), (f), (p))\n#define atexit(f) vu_atexit(f)\n#endif")
     for p in g.ext_paths:
       if p.endswith(".h"): out.push("#include " + cstr(p))
@@ -7557,7 +7557,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     clines = build_c(&g, items, consts)
   # (the defines before the C, and the C joined once: vlint's is 70 MB, and each define put in front
   # of the joined text copied it all again)
-  # (the C up to the functions, where extern blocks' glue is included, for one_thread and carve_ok)
+  # (the C up to the functions, where extern blocks' glue is included, for one_thread)
   var chead = ""
   if g.has_extern:
     var ph: [Str] = []
@@ -7572,9 +7572,9 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   # (carved buffers, rt/runtime.c VU_CARVE, redirect free and realloc by macro, which C glue's own
   # code, such as a struct member named free, may not survive; and a library's buffers may be freed
   # by the program that loaded it, or should go back to it. Glue that only calls free and realloc,
-  # and links no library, keeps carving: carve_ok)
-  if exports or (g.has_extern and not carve_ok(fs, g, chead)): cpre.push("#define VU_NO_CARVE 1")
-  elif g.has_extern and glue_malloc_h(fs, chead): cpre.push("#define VU_MALLOC_H 1")
+  # and links no library, keeps carving: glue_choose)
+  # (glue's: decided when it's built, on what the C compiler makes of it, glue_choose)
+  if exports: cpre.push("#define VU_NO_CARVE 1")
   if one_thread(fs, g, chead): cpre.push("#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */")
   if clines.len == 0: clines.push("")
   for i in 0..clines.len:
@@ -10585,385 +10585,467 @@ fn sp_part(c0: Int, c1: Int, texts: [Str], nms: [Str], refs: [[Int]], calls: [[I
     else: body += "\n/* vu-part */\nstatic " + sp_renamed(texts[c], 6, calls[c], ren) + "\n"
   return pre + body
 
-# Whether a program with C glue can keep carved buffers (rt/runtime.c VU_CARVE): the glue is compiled
-# with the program, after the macros that send free and realloc to the runtime, so its own calls of
-# them handle a carved buffer too. What can't is code compiled apart (a library it links: a buffer
-# handed to it could be freed there), free or realloc named other than in a call (a function pointer
-# handed to a library, a struct member named free), the C library's functions that reallocate a
-# buffer they're given, and a declaration of free or realloc of its own or a header that has one.
-# Comments and literals in the glue don't count. (vgolint, whose glue frees two
-# strings it makes, 0.8% fewer instructions with its buffers carved.)
-fn carve_ok(fs: Fs, g: G, csrc: Str) -> Bool:
-  if g.links.len > 0: return false
-  var glue = ""
-  let end = csrc.find("\n/* vu-parts */\n", 0)
-  let lim = csrc.len if end < 0 else end
-  var i = csrc.find("\n#include \"", 0)
-  while i >= 0 and i < lim:
-    let e = csrc.find("\n", i + 1)
-    let ln = csrc[i + 1..e]
-    if ln.endswith(".c\"") or ln.endswith(".h\""):
-      if not glue_all(fs, ln[10..ln.len - 1], 0, &glue): return false
-    i = csrc.find("\n#include \"", e)
-  # (a header that declares free and realloc again, <malloc.h> or <malloc/malloc.h>, is included by
-  # the runtime before its macros when the glue names one (VU_MALLOC_H, glue_malloc_h), so the glue's
-  # own include of it declares nothing again)
-  if glue == "": return false
-  # the glue without comments, string and character literals
-  var t = ""
-  i = 0
-  var from = 0
-  while i < glue.len:
-    let c = glue[i]
-    if c == '/' and i + 1 < glue.len and glue[i + 1] == '/':
-      t += glue[from..i] + " "
-      while i < glue.len and glue[i] != '\n': i += 1
-      from = i
-    elif c == '/' and i + 1 < glue.len and glue[i + 1] == '*':
-      t += glue[from..i] + " "
-      let e = glue.find("*/", i + 2)
-      i = glue.len if e < 0 else e + 2
-      from = i
-    elif c == '"' or c == '\'':
-      t += glue[from..i] + " "
-      i += 1
-      while i < glue.len and glue[i] != c and glue[i] != '\n':
-        if glue[i] == '\\': i += 1
-        i += 1
-      i += 1
-      from = i
-    else: i += 1
-  if from < glue.len: t += glue[from..glue.len]
-  var j = 0
-  while j < t.len:
-    if not is_name_start(t[j]):
-      j += 1
+# ============================================================================ C glue, as compiled
+# Two choices depend on what a program's C glue (its extern blocks' files) does:
+# - carved buffers (rt/runtime.c VU_CARVE): the runtime sends the glue's calls of free and realloc to
+#   its own (macros, so a call compiled with the program handles a carved buffer), and that holds only
+#   for calls the macros see. Code compiled apart (a library linked or loaded with dlopen: a buffer
+#   handed to it could be freed there) can't, nor free or realloc reached other than by a direct call
+#   (a function pointer, `(free)(p)`, `__builtin_free`, an `#undef free`), the C library's functions
+#   that free or reallocate a buffer they're given (reallocarray, getline, a zone's functions...), or
+#   another allocator's (posix_memalign's, aligned_alloc's buffers given back some other way).
+# - register x28 for each thread's table (VU_FTL_X28 in rt/runtime.c, macOS arm64): code not built
+#   with -ffixed-x28 (libc, a loaded library) may hold anything there when it calls into the program,
+#   so every way C code calls the glue later must set it: threads started with vu_thread_create,
+#   exit functions given to vu_atexit (macros make the glue's own direct calls of pthread_create and
+#   atexit these, VU_X28_GLUE), functions written with VU_CALLBACK. Anything else that runs glue code
+#   from outside a call turns the mode off: a thread, signal, exit or fork hook started any other way,
+#   a function looked up by name (dlsym), a constructor, asm, OpenMP, a block, and any function of the
+#   glue's handed on as a value (its address given to a library, stored, cast), unless it touches no
+#   thread state at all (gs_pure: a qsort comparator that compares bytes).
+# Both are decided on the glue as the C compiler sees it: the program's C up to the glue's includes,
+# run through the same C compiler with the build's own options and -E (comments, conditionals,
+# includes at any depth, token pasting and macros all done as the build does them), then read as C
+# tokens. Only lines from the glue's files count (not the system's headers, linemarker flag 3).
+# A preprocessor that fails leaves both off (the build then reports the glue's errors itself). The
+# result is cached by the C compiler's identity, the options, that C and the glue files' contents.
+
+type GlueTok:
+  k: Int
+  t: Str
+
+type GlueScan:
+  ran, x28, carve, malloc_h: Bool
+  deps: [Str]
+
+# (the scan of one preprocessor run: carve and x28 as that C has them)
+fn glue_scan(fs: Fs, os: Os, flags: [Str], tu: Str, work: Str, want_x28: Bool) -> GlueScan:
+  var none = GlueScan(false, false, false, false, [])
+  var home = os.env("XDG_CACHE_HOME")
+  if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  var cdir = ""
+  var key = ""
+  if home != "" and os.env("VU_GLUE_CACHE") != "0":
+    let ccid = os.output([flags[0] + "", "--version"]) else ""
+    # (and this compiler's own build: the scan's rules are in it)
+    var exe = args()[0] + ""
+    if exe.len == 0 or exe[0] != '/': exe = os.env("PWD") + "/" + exe
+    let me = sha256(fs.read(exe) else "").hex()
+    cdir = home + "/vu/gluescan"
+    key = sha256(join(flags, "\n") + "\n" + ccid + "\n" + me + "\n" + ("x28" if want_x28 else "") + "\n" + tu).hex()
+    let cached = fs.read(cdir + "/" + key) else ""
+    if cached != "":
+      let r = gs_cached(fs, cached)
+      if r.ran: return r
+  let tf = work + "/glue_scan.c"
+  let of = work + "/glue_scan.i"
+  fs.write(tf, tu) else return none
+  var argv: [Str] = []
+  for f in flags: argv.push(f + "")
+  argv.push("-w")
+  argv.push("-E")
+  argv.push(tf + "")
+  argv.push("-o")
+  argv.push(of + "")
+  let msg = os.output(argv) else "failed"
+  let pp = fs.read(of) else ""
+  fs.remove(tf) else 0
+  fs.remove(of) else 0
+  if pp == "" or msg.find("error", 0) >= 0: return none
+  var deps: [Str] = []
+  var malloc_h = false
+  var omp = false
+  let toks = gs_tokens(pp, tf, &deps, &malloc_h, &omp)
+  let cwhy = gs_carve(toks)
+  let xwhy = gs_x28(toks, omp, tu) if want_x28 else "not wanted"
+  let carve = cwhy == ""
+  let x28 = want_x28 and xwhy == ""
+  if os.env("VU_GLUE_WHY") == "1": eprint("vu: glue scan: carve " + ("kept" if carve else "off: " + cwhy) + ", x28 " + ("kept" if x28 else "off: " + xwhy))
+  if key != "":
+    var txt = "x28={1 if x28 else 0} carve={1 if carve else 0} malloc_h={1 if malloc_h else 0}\n"
+    for d in deps: txt += gs_dep_key(fs, d) + "\t" + d + "\n"
+    txt += gs_dep_key(fs, ".") + "\t.\n"
+    fs.mkdir(home + "/vu") else 0
+    fs.mkdir(cdir) else 0
+    let tmp = cdir + "/." + key + "." + random_bytes(6).hex()
+    match fs.write(tmp, txt):
+      ok: fs.rename(tmp, cdir + "/" + key) else 0
+      err(_): fs.remove(tmp) else 0
+  return GlueScan(true, x28, carve, malloc_h, deps)
+
+# (a file's contents and the names in its folder, hashed: a file put next to the glue later, which a
+# quoted include or __has_include would now find, changes it)
+fn gs_dep_key(fs: Fs, p: Str) -> Str:
+  var dir = "."
+  let sl = find_last(p, "/")
+  if sl > 0: dir = p[0..sl]
+  var names = fs.list(dir) else []
+  names.sort()
+  var body = "-"
+  if p != ".": body = fs.read(p) else "(missing)"
+  return sha256(body + "\n--\n" + join(names, "\n")).hex()
+
+fn gs_cached(fs: Fs, txt: Str) -> GlueScan:
+  let lines = txt.split("\n")
+  var bad = GlueScan(false, false, false, false, [])
+  if lines.len < 2 or not lines[0].startswith("x28="): return bad
+  var deps: [Str] = []
+  for i in 1..lines.len:
+    let ln = lines[i]
+    if ln == "": continue
+    let tab = ln.find("\t", 0)
+    if tab < 0: return bad
+    let p = ln[tab + 1..ln.len]
+    if gs_dep_key(fs, p) != ln[0..tab]: return bad
+    if p != ".": deps.push(p)
+  let h = lines[0]
+  return GlueScan(true, h.find("x28=1", 0) >= 0, h.find("carve=1", 0) >= 0, h.find("malloc_h=1", 0) >= 0, deps)
+
+# (the preprocessor's output after the marker line, as tokens: names (k 0), string and character
+# literals (k 1, adjacent strings joined as the compiler joins them), the rest (k 2); lines from the
+# system's headers left out. deps: the other files read; malloc_h: the allocator's header entered;
+# omp: an OpenMP pragma)
+fn gs_tokens(pp: Str, tf: Str, var deps: [Str], var malloc_h: Bool, var omp: Bool) -> [GlueTok]:
+  var out: [GlueTok] = []
+  let at = pp.find("vu_glue_scan_begin_", 0)
+  if at < 0: return out
+  var i = pp.find("\n", at)
+  if i < 0: return out
+  i += 1
+  var sys = false
+  let ops3 = ["...", "<<=", ">>="]
+  let ops2 = ["->", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]
+  while i < pp.len:
+    var e = pp.find("\n", i)
+    if e < 0: e = pp.len
+    var j = i
+    while j < e and is_space(pp[j]): j += 1
+    if j < e and pp[j] == '#':
+      let ln = pp[j..e]
+      let q1 = ln.find("\"", 0)
+      let q2 = find_last(ln, "\"")
+      if ln.startswith("#pragma"):
+        if not sys and ln.find("omp", 0) >= 0: omp = true
+      elif q1 > 0 and q2 > q1:
+        let file = ln[q1 + 1..q2]
+        sys = (ln[q2 + 1..ln.len] + " ").find(" 3 ", 0) >= 0
+        if file.endswith("/malloc.h") or file == "malloc.h": malloc_h = true
+        if not sys and file != tf and not file.startswith("<") and not (file in deps): deps.push(file)
+      i = e + 1
       continue
-    var e = j
-    while e < t.len and is_name_char(t[e]): e += 1
-    let w = t[j..e]
-    if w == "getline" or w == "getdelim" or w == "reallocf" or w == "malloc_size" or w == "malloc_usable_size": return false
-    # (a zone function handed a buffer (malloc_zone_free, _realloc, _from_ptr...) would get a carved one;
-    # the whole-zone ones the allocator's header has, as statistics and pressure relief, take none)
-    if w.startswith("malloc_zone_") and not (w in ["malloc_zone_statistics", "malloc_zone_pressure_relief", "malloc_zone_print"]): return false
-    if w == "free" or w == "realloc":
-      # a call: ( next, and no . or -> (a member) or # (a macro line) before it
-      var k = e
-      while k < t.len and is_space(t[k]): k += 1
-      if k >= t.len or t[k] != '(': return false
-      var b = j - 1
-      while b >= 0 and is_space(t[b]): b -= 1
-      if b >= 0 and (t[b] == '.' or t[b] == '>' or t[b] == '#' or t[b] == '*'): return false
-      # (a type or a name before it: a declaration or definition of its own, as void free(void *p);
-      # the words a call can follow are fine)
-      if b >= 0 and is_name_char(t[b]):
-        var a = b
-        while a > 0 and is_name_char(t[a - 1]): a -= 1
-        let pw = t[a..b + 1]
-        # (a name ending a directive line before it, as #endif, is no type: std/dir_glue.c's free
-        # after an #endif turned carving off for every program that imports std/dir)
-        var pl = a
-        while pl > 0 and t[pl - 1] != '\n': pl -= 1
-        while pl < a and is_space(t[pl]): pl += 1
-        let directive = t[pl] == '#' and t.find("\n", a) >= 0 and t.find("\n", a) < j
-        if pw != "return" and pw != "else" and pw != "do" and not directive: return false
-      # (#define free(p) or #undef free: the directive's name comes after it)
-      var ls = j
-      while ls > 0 and t[ls - 1] != '\n': ls -= 1
-      while ls < j and is_space(t[ls]): ls += 1
-      if ls < j and t[ls] == '#': return false
-    j = e
-  return true
-
-# (carve_ok: C file p's text and that of every file it includes with quotes, added to out; false
-# when one can't be read)
-fn glue_all(fs: Fs, p: Str, depth: Int, var out: Str) -> Bool:
-  if depth > 8: return false
-  var txt = ""
-  match fs.read(p):
-    ok(t): txt = t
-    err(e): return false
-  out += txt + "\n"
-  let dir = p[0..find_last(p, "/") + 1]
-  var j = txt.find("#include \"", 0)
-  while j >= 0:
-    let q = txt.find("\"", j + 10)
-    if q < 0: return false
-    let inc = txt[j + 10..q]
-    # (an optional file, included only when it's there: #if __has_include("F") on the line before,
-    # as ts/ljs_glue.c's jsplug/host_blob.h; when it isn't there, it's not compiled)
-    if not fs.exists(dir + inc) and has_include_guard(txt, j, inc): j = txt.find("#include \"", q)
-    else:
-      if not glue_all(fs, dir + inc, depth + 1, &out): return false
-      j = txt.find("#include \"", q)
-  return true
-
-# (glue_all: whether the #include at j, of inc, is on the line right after #if __has_include("inc"))
-fn has_include_guard(txt: Str, j: Int, inc: Str) -> Bool:
-  var e = j
-  while e > 0 and txt[e - 1] != '\n': e -= 1
-  if e == 0: return false
-  var s = e - 1
-  while s > 0 and txt[s - 1] != '\n': s -= 1
-  let prev = txt[s..e - 1].strip()
-  return prev == "#if __has_include(\"" + inc + "\")"
-
-# Whether the glue includes the allocator's header (<malloc.h>, <malloc/malloc.h>): the runtime then
-# includes it first, before its free and realloc macros (rt/runtime.c VU_MALLOC_H).
-fn glue_malloc_h(fs: Fs, csrc: Str) -> Bool:
-  let t = glue_text(fs, csrc)
-  return t.find("<malloc.h>", 0) >= 0 or t.find("<malloc/malloc.h>", 0) >= 0
-
-# What the C includes from extern blocks' C files (and the files those include with quotes, one
-# level down): it isn't in the C, so the build caches' keys add it.
-# (whether a program's extern C code can live with x28 kept for the runtime: it starts no threads, sets
-# no signal handlers or atexit functions, switches no contexts, names no x28 itself, and hands no
-# function to a C library to call (a sort's comparator, a directory walker's, a constructor, a block):
-# code not built with -ffixed-x28 may hold anything in x28 when it calls one, and a callback that made
-# a Vu string would read the thread's pools through it. Callbacks read and found to touch no thread
-# state are let through: std/dir_glue.c's qsort comparator (strcmp only) and ts/lcache_glue.c's
-# dl_iterate_phdr walker (Linux only, reads memory into a buffer).
-# The runtime's wrappers for glue (rt/ffi.c) set x28 for what they run: threads started with
-# vu_thread_create and exit functions given to vu_atexit (their calls are taken out of the text before
-# the words are searched), and functions written with VU_CALLBACK. Glue that names a way of handing a
-# function to C code (a sort or walker, dlopen, a callback) is let through when every function it
-# defines and uses other than by calling it (its address taken: given to a library, stored, cast) is
-# a VU_CALLBACK one (glue_fns_wrapped).)
-# (The glue's own calls of pthread_create and atexit go through those wrappers too: the C has macros
-# around the glue's includes that make them vu_thread_create and vu_atexit when x28 is kept (rt/ffi.c
-# VU_X28_GLUE), so their calls are taken out of the text as well. The words are searched for as names:
-# pthread_cond_signal( isn't a signal(, nor vk_node_atexit an atexit. A function handed to a library
-# whose body touches no thread state, calling only C library functions that call nothing back
-# (glue_fn_pure: a qsort comparator that compares bytes), is let through like a VU_CALLBACK one.)
-fn x28_glue_ok(fs: Fs, csrc: Str) -> Bool:
-  return x28_glue_text_ok(glue_text(fs, csrc), csrc)
-
-fn x28_glue_text_ok(text: Str, csrc: Str) -> Bool:
-  var glue = text + ""
-  for ok in ["qsort(es, n, sizeof(vdir_ent), vdir_ent_cmp)", "static int vl_note_cb("]:
-    glue = glue.replace(ok, "")
-  let wrapped = glue_wrapped_fns(glue)
-  glue = strip_calls(glue, "vu_thread_create")
-  glue = strip_calls(glue, "vu_atexit").replace("vu_atexit", "")
-  glue = strip_calls(glue, "pthread_create")
-  glue = strip_calls(glue, "atexit")
-  # (x28 anywhere, an inline asm string's included; the other words in the code, not its comments)
-  if glue.find("x28", 0) >= 0: return false
-  let code = c_code_only(glue)
-  for w in ["pthread_create", "thrd_create", "tss_create", "call_once", "#pragma omp", "omp_", "dispatch_", "signal(", "sigaction", "sigev", "atexit", "at_quick_exit", "on_exit", "pthread_key_create", "pthread_once", "pthread_atfork", "pthread_cleanup_push", "makecontext", "swapcontext", "setcontext", "constructor", "destructor", "^(", "Block_", "objc", "@import", "@interface", "CFRunLoop", "set_verify", "zalloc", "sqlite3_create_function", "sqlite3_exec", "sqlite3_busy_handler", "sqlite3_update_hook"]:
-    if find_name(code, w) >= 0: return false
-  for w in ["dlopen", "qsort", "bsearch", "heapsort", "mergesort", "radixsort", "tsearch", "tfind", "tdelete", "twalk", "scandir(", "nftw", "ftw(", "fts_open", "glob(", "callback", "_cb("]:
-    if glue.find(w, 0) >= 0: return glue_fns_wrapped(glue, wrapped, csrc)
-  return true
-
-# (x28_glue_text_ok: where w is in text, -1 when it isn't. A word that is a name's start for a C
-# library function (signal(, atexit, pthread_create, ...) counts only where a name starts, not right
-# after a letter, digit or '_': pthread_cond_signal( isn't a signal(, nor vk_node_atexit an atexit, while
-# atexit_b still is one. Every other word is found anywhere, as part of a longer name too
-# (objc_msgSend, SSL_CTX_set_verify, sigevent).)
-fn find_name(text: Str, w: Str) -> Int:
-  let start = w in ["signal(", "atexit", "at_quick_exit", "on_exit", "pthread_create", "pthread_once", "pthread_atfork", "pthread_key_create", "call_once", "thrd_create", "tss_create", "makecontext", "swapcontext", "setcontext"]
-  var i = text.find(w, 0)
-  while i >= 0:
-    if not start or i == 0 or not is_ident(text[i - 1]): return i
-    i = text.find(w, i + 1)
-  return -1
-
-# (the glue's functions run through the wrappers: the third argument of each vu_thread_create or
-# pthread_create call, the argument of each vu_atexit or atexit call, when it's a plain name)
-fn glue_wrapped_fns(glue: Str) -> [Str]:
-  var out: [Str] = []
-  for nm in ["vu_thread_create", "pthread_create", "vu_atexit", "atexit"]:
-    let want = 2 if nm.endswith("create") else 0
-    var i = find_name(glue, nm)
-    while i >= 0:
-      var j = i + nm.len
-      while j < glue.len and is_space(glue[j]): j += 1
-      if j < glue.len and glue[j] == '(':
-        # the arguments at depth 1, split at commas
-        var depth = 1
+    if sys:
+      i = e + 1
+      continue
+    while j < e:
+      let c = pp[j]
+      if is_space(c):
+        j += 1
+      elif is_name_start(c):
+        var k = j
+        while k < e and is_name_char(pp[k]): k += 1
+        let w = pp[j..k]
+        if k < e and (pp[k] == '"' or pp[k] == 39) and (w == "L" or w == "u" or w == "U" or w == "u8"):
+          j = k
+        else:
+          out.push(GlueTok(0, w))
+          j = k
+      elif c == '"' or c == 39:
         var k = j + 1
-        var arg = 0
-        var from = k
-        while k < glue.len and depth > 0:
-          let c = glue[k]
-          if c == '(': depth += 1
-          elif c == ')': depth -= 1
-          if (depth == 0 or (depth == 1 and c == ',')):
-            if arg == want:
-              let a = glue[from..k].strip()
-              var ok = a.len > 0
-              for ch in a.codes():
-                if not ((ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95): ok = false
-              if ok: out.push(a)
-            arg += 1
-            from = k + 1
+        while k < e and pp[k] != c:
+          if pp[k] == '\\': k += 1
           k += 1
-      let nx = glue[i + nm.len..glue.len]
-      let f = find_name(nx, nm)
-      i = -1 if f < 0 else i + nm.len + f
+        let s = pp[j + 1..(k if k < e else e)]
+        if c == '"' and out.len > 0 and out[out.len - 1].k == 1 and out[out.len - 1].t.startswith("\""):
+          let prev = out[out.len - 1].t + s
+          out[out.len - 1] = GlueTok(1, prev)
+        else:
+          out.push(GlueTok(1, ("\"" if c == '"' else "'") + s))
+        j = k + 1
+      elif is_digit(c):
+        var k = j
+        while k < e and (is_name_char(pp[k]) or pp[k] == '.'): k += 1
+        out.push(GlueTok(2, pp[j..k]))
+        j = k
+      else:
+        var n = 1
+        if j + 3 <= e and pp[j..j + 3] in ops3: n = 3
+        elif j + 2 <= e and pp[j..j + 2] in ops2: n = 2
+        out.push(GlueTok(2, pp[j..j + n]))
+        j += n
+    i = e + 1
   return out
 
-# (text with every call of the function named taken out, from its name to its closing parenthesis)
-fn strip_calls(text: Str, name: Str) -> Str:
-  var out = ""
-  var from = 0
-  var i = text.find(name + "(", 0)
-  while i >= 0:
-    if i > 0 and is_ident(text[i - 1]):
-      i = text.find(name + "(", i + 1)
-      continue
-    var j = i + name.len + 1
-    var depth = 1
-    while j < text.len and depth > 0:
-      if text[j] == '(': depth += 1
-      elif text[j] == ')': depth -= 1
-      j += 1
-    if depth > 0: break
-    out += text[from..i]
-    from = j
-    i = text.find(name + "(", j)
-  return out + text[from..text.len]
+# (names that free or reallocate a buffer behind the runtime's macros, or bring in code compiled apart.
+# The allocator's other ways to allocate (posix_memalign, aligned_alloc) are fine: their buffers aren't
+# carved, and vu_free_any gives one it didn't carve to the C library's free.)
+fn gs_alloc_name(w: Str) -> Bool:
+  if w in ["free", "realloc", "reallocf", "reallocarray", "__builtin_free", "__builtin_realloc", "malloc_size", "malloc_usable_size", "getline", "getdelim", "cfree", "free_sized", "free_aligned_sized", "__libc_free", "__libc_realloc", "__libc_memalign", "dlopen", "dlmopen", "dlsym", "dlvsym"]: return true
+  # (a zone's functions take a buffer, but for the two that take only the zone: vlint's pressure relief)
+  return w.startswith("malloc_zone_") and not (w in ["malloc_zone_statistics", "malloc_zone_pressure_relief"])
 
-# (C text without its comments, and with its string and character literals emptied)
-fn c_code_only(t: Str) -> Str:
-  var out = ""
+# (why the glue can't keep carved buffers, "" when it can)
+fn gs_carve(toks: [GlueTok]) -> Str:
+  for tk in toks:
+    if tk.k == 0 and gs_alloc_name(tk.t): return tk.t
+  return ""
+
+# (names that run glue code from outside a call, or start a thread, or look a function up by name.
+# fork and longjmp are fine: each comes back into the glue on the same thread with the registers its
+# own code had, x28 among them. asm is fine unless its text names the register, x28 or w28, which any
+# string that does turns the mode off for: asm that changes a register it doesn't name is wrong anyway.)
+fn gs_x28_name(w: Str) -> Bool:
+  if w in ["pthread_create", "atexit", "at_quick_exit", "on_exit", "signal", "sigaction", "sigset", "sigvec", "bsd_signal", "sysv_signal", "ssignal", "timer_create", "clone", "__clone", "makecontext", "swapcontext", "setcontext", "getcontext", "dlopen", "dlmopen", "dlsym", "dlvsym", "pthread_once", "pthread_key_create", "pthread_atfork", "thrd_create", "tss_create", "call_once", "constructor", "destructor", "__constructor__", "__destructor__", "__routine", "__cancel_routine"]: return true
+  for p in ["__cxa_", "sigev", "dispatch_", "objc_", "Block_", "CFRunLoop", "omp_", "__kmpc_", "pthread_cleanup", "__pthread_cleanup", "_pthread_cleanup", "__pthread_register_cancel"]:
+    if w.startswith(p): return true
+  return false
+
+# (the names in a string literal)
+fn gs_words(s: Str) -> [Str]:
+  var out: [Str] = []
   var i = 0
-  var from = 0
-  while i < t.len:
-    let c = t[i]
-    if c == '/' and i + 1 < t.len and t[i + 1] == '*':
-      out += t[from..i] + " "
-      let e = t.find("*/", i + 2)
-      i = t.len if e < 0 else e + 2
-      from = i
-    elif c == '/' and i + 1 < t.len and t[i + 1] == '/':
-      out += t[from..i]
-      let e = t.find("\n", i + 2)
-      i = t.len if e < 0 else e
-      from = i
-    elif c == '"' or c == 39:
-      out += t[from..i + 1]
-      i += 1
-      while i < t.len and t[i] != c and t[i] != '\n':
-        if t[i] == '\\': i += 1
-        i += 1
-      if i > t.len: i = t.len
-      from = i
-      if i < t.len: i += 1
+  while i < s.len:
+    if is_name_start(s[i]):
+      var k = i
+      while k < s.len and is_name_char(s[k]): k += 1
+      out.push(s[i..k])
+      i = k
     else: i += 1
-  return out + t[from..t.len]
+  return out
 
-# (whether every function the glue defines, other than with VU_CALLBACK, is only ever called: its name
-# followed by '(' wherever it appears. A function's address given to a library, stored or cast would
-# be called by code that may hold anything in x28.)
-fn glue_fns_wrapped(glue: Str, wrapped: [Str], csrc: Str) -> Bool:
-  let code = c_code_only(glue)
-  var names: [Str] = []
-  for ln in code.split("\n"):
-    if ln.len == 0 or not ((ln[0] >= 'a' and ln[0] <= 'z') or (ln[0] >= 'A' and ln[0] <= 'Z') or ln[0] == '_'): continue
-    # (the name before the line's first parenthesis, past any __attribute__((...)))
-    var p = ln.find("(", 0)
-    var nm = ""
-    while p > 0:
-      var e = p
-      while e > 0 and ln[e - 1] == ' ': e -= 1
-      var b = e
-      while b > 0 and is_ident(ln[b - 1]): b -= 1
-      nm = ln[b..e]
-      # (a pointer to a function declared, as `int (*f)(int)`, defines none)
-      if p + 1 < ln.len and ln[p + 1] == '*': nm = ""
-      if nm != "__attribute__": break
-      var depth = 1
-      var j = p + 1
-      while j < ln.len and depth > 0:
-        if ln[j] == '(': depth += 1
-        elif ln[j] == ')': depth -= 1
-        j += 1
-      nm = ""
-      p = ln.find("(", j)
-    if nm == "" or nm == "VU_CALLBACK" or nm == "VU_CALLBACK_VOID": continue
-    if nm in ["int", "char", "void", "long", "short", "unsigned", "signed", "double", "float", "bool", "static", "const", "struct", "union", "enum", "typedef", "return", "if", "while", "for", "switch", "sizeof", "extern", "inline", "defined"]: continue
-    names.push(nm)
-  # (the runtime's functions too: one handed to a library as a value, as `qsort(p, n, 1, cmp_fn)` or
-  # `.alloc = vu_alloc`, would run with the library's x28)
-  for pre in ["vu_", "drop_"]:
-    var i = code.find(pre, 0)
-    while i >= 0:
-      var e = i
-      while e < code.len and is_ident(code[e]): e += 1
-      if not (i > 0 and is_ident(code[i - 1])) and code[i..e] != "vu_str":
-        var a = i
-        while a > 0 and (code[a - 1] == ' ' or code[a - 1] == '\n' or code[a - 1] == '\t'): a -= 1
-        var k = e
-        while k < code.len and (code[k] == ' ' or code[k] == '\n' or code[k] == '\t'): k += 1
-        if a > 0 and k < code.len and (code[a - 1] == ',' or code[a - 1] == '(' or code[a - 1] == '=' or code[a - 1] == '{' or code[a - 1] == '&') and (code[k] == ',' or code[k] == ')' or code[k] == ';' or code[k] == '}'):
-          # (a name the runtime defines as a macro that isn't a function's, as tasks.c's vu_my, the
-          # thread's loop, is a value, not a function handed on)
-          if not (code[a - 1] == '(' and a >= 7 and code[a - 7..a - 1] == "sizeof") and csrc.find("\n#define " + code[i..e] + " ", 0) < 0: return false
-      i = code.find(pre, e)
-  for nm in names:
-    if nm in wrapped: continue
-    var i = code.find(nm, 0)
-    while i >= 0:
-      let e = i + nm.len
-      if not ((i > 0 and is_ident(code[i - 1])) or (e < code.len and is_ident(code[e]))):
-        var k = e
-        while k < code.len and (code[k] == ' ' or code[k] == '\n' or code[k] == '\t'): k += 1
-        if (k >= code.len or code[k] != '(') and not glue_fn_pure(code, nm): return false
-      i = code.find(nm, e)
-  return true
-
-# (glue_fns_wrapped: whether the glue's function nm, defined in code (comments and literals out),
-# touches no thread state: its body names nothing of the runtime's (vu_, VU_, drop_), calls nothing
-# through a pointer, and calls only C library functions that call nothing back. Called with any x28,
-# it can't reach the thread's pools.)
-fn glue_fn_pure(code: Str, nm: Str) -> Bool:
-  let pure = ["memcmp", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strlen", "memchr", "strchr", "strrchr", "tolower", "toupper", "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower", "abs", "labs", "llabs"]
-  let kw = ["if", "while", "for", "switch", "return", "sizeof", "else", "do", "case"]
-  var found = false
-  var body = ""
-  var i = code.find(nm, 0)
-  while i >= 0 and not found:
-    let e = i + nm.len
-    # a definition: at a line's start (after its type), the name then '(' then, before any ';', a '{'
-    var ls = i
-    while ls > 0 and code[ls - 1] != '\n': ls -= 1
-    var k = e
-    while k < code.len and is_space(code[k]): k += 1
-    if not (i > 0 and is_ident(code[i - 1])) and k < code.len and code[k] == '(' and ls < code.len and is_ident(code[ls]):
-      let ob = code.find("{{", e)
-      let sc = code.find(";", e)
-      if ob >= 0 and (sc < 0 or ob < sc):
-        var depth = 1
-        var j = ob + 1
-        while j < code.len and depth > 0:
-          if code[j] == '{': depth += 1
-          elif code[j] == '}': depth -= 1
-          j += 1
-        if depth == 0:
-          body = code[ob..j]
-          found = true
-    i = code.find(nm, e)
-  if not found: return false
-  if body.find("(*", 0) >= 0: return false
+# (why the glue can't keep x28, "" when it can)
+fn gs_x28(toks: [GlueTok], omp: Bool, rt: Str) -> Str:
+  if omp: return "an OpenMP pragma"
+  for i in 0..toks.len:
+    let tk = toks[i]
+    if tk.k == 0 and gs_x28_name(tk.t): return tk.t
+    if tk.k == 1:
+      if tk.t.find("x28", 0) >= 0 or tk.t.find("w28", 0) >= 0: return "x28 in a string"
+      for sec in ["init_array", "fini_array", "mod_init_func", "mod_term_func", ".ctors", ".dtors"]:
+        if tk.t.find(sec, 0) >= 0: return sec
+      for w in gs_words(tk.t):
+        if gs_x28_name(w): return w + " in a string"
+    # (a block literal: ^ where an expression starts, then its parameters or body)
+    if tk.t == "^" and i > 0 and i + 1 < toks.len and (toks[i + 1].t == "(" or toks[i + 1].t == "{{") and toks[i - 1].t in ["(", ",", "=", "return", "?", ":", "{{", ";"]: return "a block"
+  # the glue's functions: those it defines (with the body each starts at) and every name it declares
+  # as one at the top level
+  var defs: {Str: Int} = {}
+  var decl: {Str: Int} = {}
+  var depth = 0
   var p = 0
-  while p < body.len:
-    if not (is_ident(body[p]) and not (body[p] >= '0' and body[p] <= '9')):
-      p += 1
-      continue
-    var e = p
-    while e < body.len and is_ident(body[e]): e += 1
-    let w = body[p..e]
-    if w.startswith("vu_") or w.startswith("VU_") or w.startswith("drop_"): return false
-    # (a macro of the glue's own may hide a call)
-    if code.find("#define " + w, 0) >= 0: return false
-    var k = e
-    while k < body.len and is_space(body[k]): k += 1
-    if k < body.len and body[k] == '(' and not (w in pure) and not (w in kw): return false
-    p = e
+  while p < toks.len:
+    let t = toks[p].t
+    if toks[p].k == 2 and t == "{{": depth += 1
+    elif toks[p].k == 2 and t == "}}": depth -= 1
+    elif depth == 0 and toks[p].k == 0 and p + 1 < toks.len and toks[p + 1].t == "(" and not (t in ["void", "char", "short", "int", "long", "unsigned", "signed", "float", "double", "_Bool", "const", "volatile", "static", "extern", "inline", "__inline", "__inline__", "struct", "union", "enum", "typedef", "register", "restrict", "__restrict", "_Atomic", "_Alignas", "__attribute__", "__typeof__", "typeof", "__extension__", "__declspec", "_Static_assert", "sizeof"]):
+      decl[t] = 1
+      var k = gs_close(toks, p + 1)
+      # (attributes and an asm name after the parameters)
+      while k + 1 < toks.len and toks[k + 1].t in ["__attribute__", "__asm__", "asm", "__asm"] and k + 2 < toks.len and toks[k + 2].t == "(":
+        k = gs_close(toks, k + 2)
+      if k + 1 < toks.len and toks[k + 1].t == "{{" and not (t in defs): defs[t] = k + 1
+      if k > p: p = k
+    p += 1
+  var memo: {Str: Int} = {}
+  var rtfn: {Str: Int} = {}
+  for j in 0..toks.len:
+    let tk = toks[j]
+    if tk.k != 0: continue
+    let nm = tk.t
+    let glue_fn = nm in decl
+    var rt_fn = false
+    if not glue_fn and (nm.startswith("vu_") or nm.startswith("drop_")):
+      if not (nm in rtfn): rtfn[nm] = 1 if gs_rt_fn(rt, nm) else 0
+      rt_fn = rtfn[nm] == 1
+    if not glue_fn and not rt_fn: continue
+    # (a call, a definition or a declaration; a member of that name)
+    if j + 1 < toks.len and toks[j + 1].t == "(": continue
+    if j > 0 and (toks[j - 1].t == "." or toks[j - 1].t == "->"): continue
+    if gs_wrapped_arg(toks, j): continue
+    if glue_fn:
+      if nm in defs and (gs_fn_wrapped(toks, defs[nm]) or gs_pure(toks, defs, nm, &memo)): continue
+      return nm + " as a value"
+    if gs_value_pos(toks, j): return nm + " as a value"
+  return ""
+
+# (the index of the ) that closes the ( at o; the last token if none does)
+fn gs_close(toks: [GlueTok], o: Int) -> Int:
+  var d = 0
+  var k = o
+  while k < toks.len:
+    if toks[k].k == 2:
+      if toks[k].t == "(": d += 1
+      elif toks[k].t == ")":
+        d -= 1
+        if d == 0: return k
+    k += 1
+  return toks.len - 1
+
+# (whether nm is one of the runtime's functions: written as a call or a definition in its C)
+fn gs_rt_fn(rt: Str, nm: Str) -> Bool:
+  var i = rt.find(nm, 0)
+  while i >= 0:
+    let e = i + nm.len
+    if (i == 0 or not is_name_char(rt[i - 1])) and e < rt.len and (rt[e] == '(' or (rt[e] == ' ' and e + 1 < rt.len and rt[e + 1] == '(')): return true
+    i = rt.find(nm, e)
+  return false
+
+# (a runtime name where a value goes: an argument, an initializer, a returned value)
+fn gs_value_pos(toks: [GlueTok], j: Int) -> Bool:
+  if j == 0 or j + 1 >= toks.len: return false
+  let p = toks[j - 1].t
+  let n = toks[j + 1].t
+  if not (p in [",", "(", "=", "{{", "&", "return", "?", ":"]) or not (n in [",", ")", ";", "}}"]): return false
+  return not (p == "(" and j >= 2 and toks[j - 2].t in ["sizeof", "_Alignof", "__alignof__", "alignof", "__typeof__", "typeof", "__builtin_offsetof"])
+
+# (whether the name at j is, alone, the function argument of a vu_thread_create or vu_atexit call:
+# the macros' `vu_thread_create((t), (a), (f), (p))`, parentheses and & around it allowed)
+fn gs_wrapped_arg(toks: [GlueTok], j: Int) -> Bool:
+  var d = 0
+  var k = j - 1
+  var o = -1
+  while k >= 0:
+    let t = toks[k].t
+    if toks[k].k == 2 and t == ")": d += 1
+    elif toks[k].k == 2 and t == "(":
+      if d == 0:
+        if k > 0 and toks[k - 1].k == 0:
+          o = k
+          break
+      else: d -= 1
+    elif toks[k].k == 2 and d == 0 and (t == ";" or t == "{{" or t == "}}"): return false
+    k -= 1
+  if o < 1: return false
+  let callee = toks[o - 1].t
+  if callee != "vu_thread_create" and callee != "vu_atexit": return false
+  # (the argument's index, and its tokens)
+  var idx = 0
+  var start = o + 1
+  d = 0
+  k = o + 1
+  while k < j:
+    let t = toks[k].t
+    if toks[k].k == 2:
+      if t == "(": d += 1
+      elif t == ")": d -= 1
+      elif t == "," and d == 0:
+        idx += 1
+        start = k + 1
+    k += 1
+  let close = gs_close(toks, o)
+  var end = close
+  d = 0
+  k = start
+  while k < close:
+    let t = toks[k].t
+    if toks[k].k == 2:
+      if t == "(": d += 1
+      elif t == ")": d -= 1
+      elif t == "," and d == 0:
+        end = k
+        break
+    k += 1
+  for q in start..end:
+    if q != j and not (toks[q].k == 2 and toks[q].t in ["(", ")", "&"]): return false
+  return (callee == "vu_thread_create" and idx == 2) or (callee == "vu_atexit" and idx == 0)
+
+# (a body that starts by setting x28: VU_CALLBACK's, rt/runtime.c VU_X28_IN)
+fn gs_fn_wrapped(toks: [GlueTok], b: Int) -> Bool:
+  let want = ["uintptr_t", "vu_x28_old", "=", "vu_x28_get", "(", ")", ";", "vu_ftl_fill", "(", ")", ";"]
+  if b + want.len >= toks.len: return false
+  for i in 0..want.len:
+    if toks[b + 1 + i].t != want[i]: return false
   return true
 
+# (whether the glue's function nm touches no thread state, whatever x28 holds: its body names nothing
+# of the runtime's, has no asm, calls nothing through a pointer, and calls only C library functions
+# that call nothing back, builtins and functions of the glue that are such too)
+fn gs_pure(toks: [GlueTok], defs: {Str: Int}, nm: Str, var memo: {Str: Int}) -> Bool:
+  if nm in memo: return memo[nm] != 2
+  memo[nm] = 3
+  let leaf = ["memcmp", "memcpy", "memmove", "memset", "memchr", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strlen", "strnlen", "strchr", "strrchr", "strstr", "strspn", "strcspn", "abs", "labs", "llabs", "tolower", "toupper", "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower", "isxdigit", "ispunct", "isprint", "iscntrl", "isgraph", "__istype", "__isctype", "__maskrune", "__tolower", "__toupper", "__memcpy_chk", "__memmove_chk", "__memset_chk"]
+  let kw = ["if", "while", "for", "switch", "return", "sizeof", "_Alignof", "__alignof__", "__typeof__", "typeof", "__attribute__", "__extension__", "_Static_assert", "_Generic", "do", "else", "case"]
+  let b = defs[nm]
+  var depth = 0
+  var ok = true
+  var j = b
+  while j < toks.len:
+    let t = toks[j]
+    if t.k == 2 and t.t == "{{": depth += 1
+    elif t.k == 2 and t.t == "}}":
+      depth -= 1
+      if depth == 0: break
+    elif t.k == 0:
+      if t.t.startswith("vu_") or t.t.startswith("drop_") or t.t.startswith("VU_") or t.t in ["asm", "__asm", "__asm__"]:
+        ok = false
+        break
+      if j + 1 < toks.len and toks[j + 1].t == "(" and not (t.t in kw) and not (t.t.startswith("__builtin_") and not gs_alloc_name(t.t)) and not (t.t in leaf):
+        if not (t.t in defs) or not gs_pure(toks, defs, t.t, &memo):
+          ok = false
+          break
+    elif t.k == 2 and t.t == "(" and j > b + 1 and (toks[j - 1].t == "]" or (toks[j - 1].t == ")" and not gs_plain_cast(toks, j - 1))):
+      ok = false
+      break
+    j += 1
+  memo[nm] = 1 if ok else 2
+  return ok
+
+# (whether the ) at c closes a cast to a plain C type: `(int)(a - b)` is no call through a pointer)
+fn gs_plain_cast(toks: [GlueTok], c: Int) -> Bool:
+  var o = c - 1
+  while o >= 0 and toks[o].t != "(": o -= 1
+  if o < 0 or o == c - 1: return false
+  for k in o + 1..c:
+    if not (toks[k].t in ["void", "char", "short", "int", "long", "unsigned", "signed", "float", "double", "_Bool", "bool", "const", "volatile", "size_t", "ssize_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "intptr_t", "uintptr_t", "ptrdiff_t", "*"]): return false
+  return true
+
+# (the glue's choices for a build with options argl: x28_on, kept only if the glue allows it, and
+# pre, the defines to put in front of the C: VU_NO_CARVE when the glue can't live with carved
+# buffers, VU_MALLOC_H when it includes the allocator's header and they're kept. deps: the glue's files.
+# Each choice is made on the C as it will be built: x28 on the C with carving, carving on the C with
+# x28 as chosen, and x28 once more on the C without carving when that's what it gets.)
+fn glue_choose(fs: Fs, os: Os, argl: [Str], csrc: Str, work: Str, x28_cand: Bool, links: Bool, var x28_on: Bool, var pre: Str, var deps: [Str]):
+  x28_on = false
+  let endm = "\n#ifdef VU_X28_GLUE\n#undef pthread_create\n#undef atexit\n#endif\n"
+  let a = csrc.find("\n#ifdef VU_X28_GLUE\n#define pthread_create", 0)
+  let b = csrc.find(endm, 0)
+  let top_end = csrc.find("/* generated by vu */", 0)
+  let off_already = top_end > 0 and csrc[0..top_end].find("#define VU_NO_CARVE 1", 0) >= 0
+  # (a library linked: its code, compiled apart, could free a buffer handed to it)
+  if links and not off_already: pre = "#define VU_NO_CARVE 1\n"
+  let carving = not links and not off_already
+  if a < 0 or b < a:
+    if carving: pre = "#define VU_NO_CARVE 1\n"
+    return
+  let tu = csrc[0..a] + "\nint vu_glue_scan_begin_;" + csrc[a..b + endm.len]
+  var flags: [Str] = []
+  for f in argl: flags.push(f + "")
+  var fx: [Str] = []
+  for f in argl: fx.push(f + "")
+  fx.push("-ffixed-x28")
+  fx.push("-DVU_X28")
+  fx.push("-DVU_X28_GLUE")
+  var s = GlueScan(false, false, false, false, [])
+  if x28_cand: s = glue_scan(fs, os, fx, tu, work, true)
+  else: s = glue_scan(fs, os, flags, tu, work, false)
+  for d in s.deps: deps.push(d + "")
+  x28_on = x28_cand and s.ran and s.x28
+  if not carving: return
+  var carve = s.ran and s.carve
+  var malloc_h = s.malloc_h
+  if x28_cand and not x28_on and s.ran:
+    let s2 = glue_scan(fs, os, flags, tu, work, false)
+    carve = s2.ran and s2.carve
+    malloc_h = s2.malloc_h
+  if not carve:
+    pre = "#define VU_NO_CARVE 1\n"
+    if x28_on:
+      let s3 = glue_scan(fs, os, fx, pre + tu, work, true)
+      x28_on = s3.ran and s3.x28
+  elif malloc_h: pre = "#define VU_MALLOC_H 1\n"
+
+# What the C includes from extern blocks' C files (and the files those include with quotes, one
+# level down): it isn't in the C, so the build caches' keys add it when the glue scan read nothing
+# (glue_choose's deps are every file the preprocessor read).
 fn glue_text(fs: Fs, csrc: Str) -> Str:
   var out = ""
   let end = csrc.find("\n/* vu-parts */\n", 0)
@@ -12066,17 +12148,15 @@ fn main(fs: Fs, os: Os):
   # Apple's or LLVM's clang, a program on several threads that are all the runtime's own, not profiled:
   # no exported functions, no OpenMP, no C library linked (one could call back into the program), and
   # extern C code only when it starts no threads and hands nothing to the C library to call later
-  # (x28_glue_ok). The extern C is compiled with the program's flags, so it leaves x28 alone too.
+  # (glue_choose). The extern C is compiled with the program's flags, so it leaves x28 alone too.
   # VU_X28=0 turns it off.
   # (VU_ONE_THREAD is defined above the C's first line, not in a string of a program such as the compiler)
   let bcc0 = cc[find_last(cc, "/") + 1..cc.len]
   let top_end = csrc.find("/* generated by vu */", 0)
   let one_thr = top_end > 0 and csrc[0..top_end].find("#define VU_ONE_THREAD 1", 0) >= 0
-  if (bcc0 == "cc" or bcc0.startswith("clang")) and not lib and links.len == 0 and (not has_ext or x28_glue_ok(fs, csrc)) and not profile and not use_omp and os.env("VU_X28") != "0" and top_end > 0 and not one_thr and csrc.find("\n#line 1 \"(exported functions)\"\n", 0) < 0:
-    if (os.output(["uname", "-sm"]) else "").strip() == "Darwin arm64":
-      argl.push("-ffixed-x28")
-      argl.push("-DVU_X28")
-      argl.push("-DVU_X28_GLUE")
+  var x28_cand = false
+  if (bcc0 == "cc" or bcc0.startswith("clang")) and not lib and links.len == 0 and not profile and not use_omp and os.env("VU_X28") != "0" and top_end > 0 and not one_thr and csrc.find("\n#line 1 \"(exported functions)\"\n", 0) < 0:
+    x28_cand = (os.output(["uname", "-sm"]) else "").strip() == "Darwin arm64"
   if uses_par:
     if use_omp:
       for f in openmp_flags(fs, os): argl.push(f)
@@ -12103,6 +12183,19 @@ fn main(fs: Fs, os: Os):
   # or the sanitizers (they keep the tested thread); VU_MAIN_LINK=0 turns it off.
   let main_link = fs.exists("/System/Library/CoreServices/SystemVersion.plist") and os.env("CC") == "" and not lib and not wasm and not san and not san_pool and not tsan and not static and os.env("VU_MAIN_LINK") != "0"
   if main_link: argl.push("-DVU_MAIN_LINKED")
+  # (with C glue, both as the C compiler makes of the glue with these options: glue_choose)
+  var x28_on = x28_cand and not has_ext
+  var glue_deps: [Str] = []
+  if has_ext:
+    var pre = ""
+    glue_choose(fs, os, argl, csrc, work, x28_cand, links.len > 0, &x28_on, &pre, &glue_deps)
+    if pre != "":
+      csrc = pre + csrc
+      if not split or emit_c != "": fs.write(cfile, csrc) else 0
+  if x28_on:
+    argl.push("-ffixed-x28")
+    argl.push("-DVU_X28")
+    argl.push("-DVU_X28_GLUE")
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
@@ -12238,7 +12331,10 @@ fn main(fs: Fs, os: Os):
     # (-march=native: the CPU is part of what the binary is made for)
     let cpu = cpu_key(fs, os, parts)
     var glue = ""
-    if has_ext: glue = glue_text(fs, csrc)
+    if has_ext:
+      if glue_deps.len > 0:
+        for d in glue_deps: glue += d + "\n" + (fs.read(d) else "") + "\n"
+      else: glue = glue_text(fs, csrc)
     key = sha256(join(parts, "\n") + "\n" + ver + "\n" + cpu + csrc + glue).hex()
     let hit = cache + "/" + key
     # (a hit is a hard link to the cached file, and a new binary goes into the cache the same way: macOS

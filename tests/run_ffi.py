@@ -110,6 +110,21 @@ mh56 = '#define VU_MALLOC_H 1' in open(os.path.join(work, '56_glue_carve_kept_re
 ok61, carved61, d61 = release_c('61_glue_zone_free', '1000 copies 6890 bytes')
 check('glue with the allocator\'s header, a free after #endif and an optional include keeps carved buffers; a zone function handed a buffer turns them off',
       ok56 and carved56 and mh56 and ok61 and not carved61, f'{ok56} {carved56} {mh56} {ok61} {carved61} {d56[:200]} {d61[:200]}')
+# Glue that decides the x28 mode or carving (the glue scan in c5_build.vu, glue_choose) runs as a
+# release build too: its wrong mode crashes there, where the sanitizer builds above malloc each buffer.
+for case in sorted(os.listdir(D)):
+    if not ('_x28_' in case or '_carve' in case):
+        continue
+    d = os.path.join(D, case)
+    head = open(os.path.join(d, 'main.vu')).read().split('\n')
+    kind, _, want = head[1].removeprefix('# expect: ').partition(' ')
+    if kind != 'output':
+        continue
+    exe = os.path.join(work, case + '_release')
+    rc, out, err = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=d)
+    if rc == 0:
+        rc, out, err = run([exe], cwd=d)
+    check(f'{case}: the same in a release build', rc == 0 and out.rstrip('\n') == want, f'exit {rc}, output [{out.rstrip()}], {err[:300]}')
 # The build cache (VU_CACHE) keeps programs that call C too, keyed by their C files as well: the
 # same build again is a copy, and an edit to the glue is built again.
 import shutil

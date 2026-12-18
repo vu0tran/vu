@@ -1336,14 +1336,18 @@ free a borrowed handle, or return a handle that is still owned elsewhere.
 
 Glue that runs code later, outside a call from Vu, goes through the runtime's wrappers whenever that
 code can reach Vu's runtime (makes a string, frees one): `vu_thread_create(&t, attr, fn, arg)` in place
-of `pthread_create`, `vu_atexit(fn)` (up to 32; -1 after) in place of `atexit`, and
+of `pthread_create`, `vu_atexit(fn)` in place of `atexit`, and
 `VU_CALLBACK(static, R, name, (params), (args)) { ... }` (or `VU_CALLBACK_VOID(static, name, (params),
 (args))`) to define a function a C library calls back, such as a qsort comparator. On macOS arm64 a
 program keeps each thread's runtime state in a register only when its glue uses no other way to start
-threads, register exit or signal functions, or hand out function pointers; other glue still works,
-without that mode. Plain `pthread_create` and `atexit` calls in the glue count as the wrappers (macros
-make them so in that mode), and a function handed to a C library that only compares bytes and calls
-nothing of Vu's (a `memcmp` qsort comparator) needs no `VU_CALLBACK`.
+threads, register exit or signal functions, look functions up by name, or hand out function pointers;
+other glue still works, without that mode. Direct calls of `pthread_create` and `atexit` count as the
+wrappers (macros make them so in that mode), and a function handed to a C library that touches no
+thread state (a qsort comparator that only compares bytes) needs no `VU_CALLBACK`. Whether the glue
+can keep that mode, and the runtime's carved buffers (glue that frees a buffer other than by a direct
+call of `free` or `realloc` can't), is decided on the glue as the C compiler sees it: the build runs
+the preprocessor with its own options over it, so macros, conditionals and includes at any depth
+count as they will be compiled.
 
 ## Libraries for C and Python
 

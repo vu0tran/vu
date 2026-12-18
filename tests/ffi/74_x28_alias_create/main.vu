@@ -1,0 +1,17 @@
+# attack: glue starting string-making threads through an object-like macro of its own that names pthread_create: the preprocessor makes it the runtime's wrapper, so the program keeps VU_FTL_X28 (mode 1) and the sums are right
+# expect: output 1 18400 18400 8
+extern "../glue/aliascreate.c":
+  fn ac_mode(ffi: Ffi) -> Int
+  fn ac_run(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..(k + 1): s += "ab"
+  out.send(1 if s.len > 0 else 0)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  print("{ac_mode(ffi)} {ac_run(ffi)} {ac_run(ffi)} {t}")

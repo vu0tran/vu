@@ -1720,7 +1720,7 @@ static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <=
    of its size, under vu_cv_mu, which every thread takes from before it carves more, so what's carved
    stays within what was once alive at the same time. On one thread the thread's own list takes it.
    Off with exported functions, and with C glue that links a library or names free or realloc other
-   than in a call (VU_NO_CARVE, carve_ok in the compiler: C code compiled apart may free the buffers,
+   than in a call (VU_NO_CARVE, glue_choose in the compiler: C code compiled apart may free the buffers,
    and the macros below break free used as a name; the glue's own calls go through them), in --malloc
    and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
    and when the reservation can't be made. */
@@ -2058,8 +2058,8 @@ static void *vu_realloc_any(void *p, size_t n);
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
 /* (C glue that includes the allocator's header, which declares free and realloc: included here,
-   before the macros, so the glue's own include of it is skipped by its guard. carve_ok and
-   glue_malloc_h in the compiler.) */
+   before the macros, so the glue's own include of it is skipped by its guard. glue_choose in the
+   compiler.) */
 #ifdef VU_MALLOC_H
 #if __has_include(<malloc/malloc.h>)
 #include <malloc/malloc.h>
@@ -12171,6 +12171,8 @@ typedef struct T_IncFile T_IncFile;
 typedef struct T_SpSum T_SpSum;
 typedef struct T_SpLines T_SpLines;
 typedef struct T_SpScan T_SpScan;
+typedef struct T_GlueTok T_GlueTok;
+typedef struct T_GlueScan T_GlueScan;
 typedef struct T_SpJob T_SpJob;
 typedef struct T_Need T_Need;
 typedef struct T_Manifest T_Manifest;
@@ -12277,6 +12279,7 @@ typedef struct { T_FnReg *data; int64_t len, cap; } L_S_FnReg;
 typedef struct { T_ModParse *data; int64_t len, cap; } L_S_ModParse;
 typedef struct { T_Res *data; int64_t len, cap; } L_S_Res;
 typedef struct { T_SpSum *data; int64_t len, cap; } L_S_SpSum;
+typedef struct { T_GlueTok *data; int64_t len, cap; } L_S_GlueTok;
 typedef struct { T_SpJob *data; int64_t len, cap; } L_S_SpJob;
 typedef struct { T_Locked *data; int64_t len, cap; } L_S_Locked;
 typedef struct { T_RegPkg *data; int64_t len, cap; } L_S_RegPkg;
@@ -12400,6 +12403,8 @@ struct T_IncFile { vu_str f_path; vu_str f_caps; vu_str f_text; vu_str f_face; v
 struct T_SpSum { vu_str f_name; vu_str f_sum; int64_t f_lines; };
 struct T_SpLines { vu_str f_text; int64_t f_base; };
 struct T_SpScan { L_Int f_refs; L_Int f_calls; bool f_small; bool f_fit; };
+struct T_GlueTok { int64_t f_k; vu_str f_t; };
+struct T_GlueScan { L_Str f_deps; bool f_ran; bool f_x28; bool f_carve; bool f_malloc_h; };
 struct T_SpJob { vu_str f_obj; int64_t f_lines; vu_str f_err; vu_str f_c; };
 struct T_Need { vu_str f_source; vu_str f_version; vu_str f_name; L_Str f_caps; int64_t f_line; };
 struct T_Manifest { vu_str f_path; L_S_Need f_needs; };
@@ -12537,6 +12542,8 @@ static void drop_S_IncFile(T_IncFile *p);
 static void drop_S_SpSum(T_SpSum *p);
 static void drop_S_SpLines(T_SpLines *p);
 static void drop_S_SpScan(T_SpScan *p);
+static void drop_S_GlueTok(T_GlueTok *p);
+static void drop_S_GlueScan(T_GlueScan *p);
 static void drop_S_SpJob(T_SpJob *p);
 static void drop_S_Need(T_Need *p);
 static void drop_S_Manifest(T_Manifest *p);
@@ -12645,6 +12652,7 @@ VU_ONCE void drop_L_S_FnReg(L_S_FnReg *p);
 VU_ONCE void drop_L_S_ModParse(L_S_ModParse *p);
 VU_ONCE void drop_L_S_Res(L_S_Res *p);
 VU_ONCE void drop_L_S_SpSum(L_S_SpSum *p);
+VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p);
 VU_ONCE void drop_L_S_SpJob(L_S_SpJob *p);
 static void drop_R_S_Manifest(R_S_Manifest *p);
 VU_ONCE void drop_L_S_Locked(L_S_Locked *p);
@@ -14701,18 +14709,23 @@ VU_FN int64_t fn_sp_lkey(vu_str *restrict v_nm, int64_t v_seed);
 VU_FN vu_str fn_sp_nolines(vu_str *restrict v_t);
 VU_FN T_SpScan fn_sp_scan(vu_str *restrict v_t, M3_StrInt *restrict v_idx, bool v_decl, int64_t v_copy_lines, int64_t v_ai_lines);
 VU_FN VU_CLONE vu_str fn_sp_part(int64_t v_c0, int64_t v_c1, L_Str *restrict v_texts, L_Str *restrict v_nms, L_L_Int *restrict v_refs, L_L_Int *restrict v_calls, L_Str *restrict v_proto, L_Bool *restrict v_href, L_Bool *restrict v_shared, L_Bool *restrict v_small, L_Bool *restrict v_tiny, L_Bool *restrict v_fni);
-VU_FN bool fn_carve_ok(vu_cap v_fs, T_G *restrict v_g, vu_str *restrict v_csrc);
-VU_FN bool fn_glue_all(vu_cap v_fs, vu_str *restrict v_p, int64_t v_depth, vu_str *restrict v_out);
-VU_FN bool fn_has_include_guard(vu_str *restrict v_txt, int64_t v_j, vu_str *restrict v_inc);
-VU_FN bool fn_glue_malloc_h(vu_cap v_fs, vu_str *restrict v_csrc);
-VU_FN bool fn_x28_glue_ok(vu_cap v_fs, vu_str *restrict v_csrc);
-VU_FN bool fn_x28_glue_text_ok(vu_str *restrict v_text, vu_str *restrict v_csrc);
-VU_FN int64_t fn_find_name(vu_str *restrict v_text, vu_str *restrict v_w);
-VU_FN L_Str fn_glue_wrapped_fns(vu_str *restrict v_glue);
-VU_FN vu_str fn_strip_calls(vu_str *restrict v_text, vu_str *restrict v_name);
-VU_FN vu_str fn_c_code_only(vu_str *restrict v_t);
-VU_FN bool fn_glue_fns_wrapped(vu_str *restrict v_glue, L_Str *restrict v_wrapped, vu_str *restrict v_csrc);
-VU_FN bool fn_glue_fn_pure(vu_str *restrict v_code, vu_str *restrict v_nm);
+VU_FN T_GlueScan fn_glue_scan(vu_cap v_fs, vu_cap v_os, L_Str *restrict v_flags, vu_str *restrict v_tu, vu_str *restrict v_work, bool v_want_x28);
+VU_FN vu_str fn_gs_dep_key(vu_cap v_fs, vu_str *restrict v_p);
+VU_FN T_GlueScan fn_gs_cached(vu_cap v_fs, vu_str *restrict v_txt);
+VU_FN L_S_GlueTok fn_gs_tokens(vu_str *restrict v_pp, vu_str *restrict v_tf, L_Str *restrict v_deps, bool *restrict v_malloc_h, bool *restrict v_omp);
+VU_FN bool fn_gs_alloc_name(vu_str *restrict v_w);
+VU_FN vu_str fn_gs_carve(L_S_GlueTok *restrict v_toks);
+VU_FN bool fn_gs_x28_name(vu_str *restrict v_w);
+VU_FN L_Str fn_gs_words(vu_str *restrict v_s);
+VU_FN VU_CLONE vu_str fn_gs_x28(L_S_GlueTok *restrict v_toks, bool v_omp, vu_str *restrict v_rt);
+VU_FN int64_t fn_gs_close(L_S_GlueTok *restrict v_toks, int64_t v_o);
+VU_FN bool fn_gs_rt_fn(vu_str *restrict v_rt, vu_str *restrict v_nm);
+VU_FN bool fn_gs_value_pos(L_S_GlueTok *restrict v_toks, int64_t v_j);
+VU_FN VU_CLONE bool fn_gs_wrapped_arg(L_S_GlueTok *restrict v_toks, int64_t v_j);
+VU_FN VU_CLONE bool fn_gs_fn_wrapped(L_S_GlueTok *restrict v_toks, int64_t v_b);
+VU_FN VU_CLONE bool fn_gs_pure(L_S_GlueTok *restrict v_toks, M3_StrInt *restrict v_defs, vu_str *restrict v_nm, M3_StrInt *restrict v_memo);
+VU_FN VU_CLONE bool fn_gs_plain_cast(L_S_GlueTok *restrict v_toks, int64_t v_c);
+VU_FN void fn_glue_choose(vu_cap v_fs, vu_cap v_os, L_Str *restrict v_argl, vu_str *restrict v_csrc, vu_str *restrict v_work, bool v_x28_cand, bool v_links, bool *restrict v_x28_on, vu_str *restrict v_pre, L_Str *restrict v_deps);
 VU_FN vu_str fn_glue_text(vu_cap v_fs, vu_str *restrict v_csrc);
 VU_FN VU_CLONE_NI void fn_vu_par_split_build_1(vu_cap v_fs, L_Str v_parts, vu_str v_slot, vu_str v_glue, vu_str v_part0, vu_str v_pdir, vu_str v_hkey, vu_str v_tag, vu_str v_pch, vu_str v_cmd0, L_S_SpJob v_made, bool v_dbg, bool v_bat, int64_t v_itab, int64_t _t682, bool _t687, uint64_t _t689, uint64_t _t690);
 VU_FN void fn_vu_par_split_build_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
@@ -14933,7 +14946,6 @@ VU_FN vu_str fn_list_code__O7(vu_str v_m, vu_str v_lt, vu_str v_et);
 VU_FN vu_str fn_map_code__O15(vu_str v_m, vu_str v_kc, vu_str v_vc, vu_str v_vm, bool v_str_key, bool v_copy_val);
 VU_FN void fn_np_report__O4(L_S_Ctx *restrict v_files, int64_t v_line, vu_str v_msg);
 VU_FN VU_CLONE void fn_hdr_replace__O32(T_Node *restrict v_e, vu_str *restrict v_ls, vu_str *restrict v_iv, vu_str *restrict v_h, vu_str *restrict v_n, vu_str v_x);
-VU_FN bool fn_x28_glue_text_ok__O1(vu_str v_text, vu_str *restrict v_csrc);
 VU_FN bool fn_host_cc__O1(vu_str v_cc);
 VU_FN vu_str fn_join_path_or__O2(vu_str *restrict v_d, vu_str v_name);
 VU_FN void fn_add_item__O16(L_S_LspItem *restrict v_items, M3_StrBool *restrict v_seen, vu_str *restrict v_label, int64_t v_kind, vu_str v_detail);
@@ -39430,6 +39442,175 @@ static L_S_SpSum vu_rep_L_S_SpSum(L_S_SpSum src, int64_t n, int line) {
    runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
    allocation, free and growth of this type's buffers goes through these, so one made in a region is
    never handed to the free lists, nor one made outside it to the region. */
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_GlueTok)
+#define vu_rl_L_S_GlueTok (vu_tl.rl_L_S_GlueTok)
+static inline void *vu_la_L_S_GlueTok(size_t b) { if (vu_rl_L_S_GlueTok.on) return vu_rgnl_alloc(&vu_rl_L_S_GlueTok, b); return vu_lalloc(b); }
+static inline void *vu_lai_L_S_GlueTok(size_t b) { if (vu_rl_L_S_GlueTok.on) return vu_rgnl_alloc(&vu_rl_L_S_GlueTok, b); return vu_lalloc_in(b); }
+static inline void vu_lf_L_S_GlueTok(void *p, size_t b) { if (vu_rl_L_S_GlueTok.on) vu_rgnl_free(&vu_rl_L_S_GlueTok, p, b); else vu_lfree(p, b); }
+static inline void vu_lfi_L_S_GlueTok(void *p, size_t b) { if (vu_rl_L_S_GlueTok.on) vu_rgnl_free(&vu_rl_L_S_GlueTok, p, b); else vu_lfree_in(p, b); }
+static inline void *vu_lg_L_S_GlueTok(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_L_S_GlueTok.on) return vu_rgnl_grow(&vu_rl_L_S_GlueTok, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
+/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
+static inline void vu_lff_L_S_GlueTok(void *p) { if (!vu_rl_L_S_GlueTok.on) free(p); }
+#define VU_PRESIZE_L_S_GlueTok(L, n) do { if (vu_rl_L_S_GlueTok.on) vu_reserve_L_S_GlueTok(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#else
+#define vu_la_L_S_GlueTok vu_lalloc
+#define vu_lai_L_S_GlueTok vu_lalloc_in
+#define vu_lf_L_S_GlueTok vu_lfree
+#define vu_lfi_L_S_GlueTok vu_lfree_in
+#define vu_lg_L_S_GlueTok vu_lgrow
+#define vu_lff_L_S_GlueTok free
+#define VU_PRESIZE_L_S_GlueTok VU_PRESIZE
+#endif
+static inline T_GlueTok *vu_at_L_S_GlueTok(L_S_GlueTok *l, int64_t i, int line) {
+    /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:
+   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the
+   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break
+   (vu_len in the runtime; CHANGELOG "Round 14C"). Measured: no program slower for it. */
+static inline T_GlueTok *vu_atn_L_S_GlueTok(L_S_GlueTok *l, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */
+/* (const after the element type: for a list of pointers, the pointers are what's const) */
+static inline T_GlueTok const *vu_vfat_L_S_GlueTok(const L_S_GlueTok *l, int64_t i, uint64_t *f) {
+    static T_GlueTok const zero;
+    int in = (uint64_t)i < (uint64_t)l->len;
+    *f |= (uint64_t)!in;
+    return in ? &l->data[i] : &zero;
+}
+/* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's
+   part of is frozen while the view lives. */
+static inline L_S_GlueTok vu_view_L_S_GlueTok(const L_S_GlueTok *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_GlueTok r = { .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 };   /* (NULL + 0 is undefined) */
+    return r;
+}
+/* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */
+static L_S_GlueTok vu_sub_L_S_GlueTok(const L_S_GlueTok *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_GlueTok r = {0};
+    if (b > a) {
+        r.data = (T_GlueTok *)vu_la_L_S_GlueTok((size_t)(b - a) * sizeof(T_GlueTok));
+        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(T_GlueTok));
+        r.len = r.cap = b - a;
+    }
+    return r;
+}
+/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
+   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
+   many short lists; fasta is 17% better with it out of line, but still 21% better than before the
+   push was inlined) */
+VU_ONCE void vu_grow_L_S_GlueTok(L_S_GlueTok *l);
+#ifndef VU_PART
+VU_ONCE void vu_grow_L_S_GlueTok(L_S_GlueTok *l) {
+    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(T_GlueTok) / 2)) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(T_GlueTok));
+    T_GlueTok *d = (T_GlueTok *)vu_lg_L_S_GlueTok(l->data, (size_t)l->cap * sizeof(T_GlueTok), (size_t)c * sizeof(T_GlueTok), (size_t)l->len * sizeof(T_GlueTok));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
+   sizes come from the free lists, but in one allocation. */
+static inline void vu_litres_L_S_GlueTok(L_S_GlueTok *l, int64_t n) {
+    int64_t c = VU_CAP0(sizeof(T_GlueTok));
+    while (c < n) c *= 2;
+    l->data = (T_GlueTok *)vu_lai_L_S_GlueTok((size_t)c * sizeof(T_GlueTok));
+    l->cap = c;
+}
+VU_ONCE void vu_reserve_L_S_GlueTok(L_S_GlueTok *l, int64_t n, int line);
+#ifndef VU_PART
+VU_ONCE void vu_reserve_L_S_GlueTok(L_S_GlueTok *l, int64_t n, int line) {
+    if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
+    if (n <= l->cap - l->len) return;
+    if (n > (int64_t)(PTRDIFF_MAX / sizeof(T_GlueTok)) - l->len) vu_oom();
+    int64_t c = l->len + n;
+    T_GlueTok *d = (T_GlueTok *)vu_lg_L_S_GlueTok(l->data, (size_t)l->cap * sizeof(T_GlueTok), (size_t)c * sizeof(T_GlueTok), (size_t)l->len * sizeof(T_GlueTok));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+static inline T_GlueTok vu_pop_L_S_GlueTok(L_S_GlueTok *l, int line) {
+    if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
+    return l->data[--l->len];
+}
+static inline __attribute__((always_inline)) void vu_push_L_S_GlueTok(L_S_GlueTok *l, T_GlueTok v) {
+    if (l->len == l->cap) vu_grow_L_S_GlueTok(l);
+    l->data[l->len++] = v;
+}
+/* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the
+   local's address goes nowhere and it stays in registers, its length not read back from memory after
+   each store of an element, which a byte's store could have changed as far as the C compiler knows
+   (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory
+   anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */
+static inline __attribute__((always_inline)) void vu_pushl_L_S_GlueTok(L_S_GlueTok *l, T_GlueTok v) {
+    if (l->len == l->cap) { L_S_GlueTok g = *l; vu_grow_L_S_GlueTok(&g); *l = g; }
+    l->data[l->len++] = v;
+}
+/* var xs: [T] = [] made in a function and filled by pushes (lh_site in c4_stmt.vu; tokenizers, a line's
+   fields): its first buffer has the capacity the site's lists grew to before (*h, noted here), when
+   the thread's free list holds a buffer of that size, so most lists grow no more. The buffer is one
+   already freed, never new memory: while a site's lists are kept (pushed into a list of lists) the
+   free list of that size stays empty and each grows as before, so memory isn't worse. Taken at the
+   first push, so a list left empty takes nothing; out of line, so the function filling the list is
+   compiled as before (inlined, clang compiled bench/llm wordfreq's word loop differently). (Taken where the list is declared instead, Haiku's
+   calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
+   +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
+   tokens each, -11% instructions on top of the one-byte strings.) */
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_GlueTok(L_S_GlueTok *l, int64_t *h);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_GlueTok(L_S_GlueTok *l, int64_t *h) {
+    int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
+    if (c > l->cap && !l->data) {
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_GlueTok)
+        if (!vu_rl_L_S_GlueTok.on)
+#endif
+        {
+            void *p = vu_ltake((size_t)c * sizeof(T_GlueTok));
+            if (p) { l->data = (T_GlueTok *)p; l->cap = c; return; }
+        }
+    }
+    vu_grow_L_S_GlueTok(l);
+    vu_lh_note(h, l->cap, sizeof(T_GlueTok));
+}
+#endif
+static inline __attribute__((always_inline)) void vu_pushh_L_S_GlueTok(L_S_GlueTok *l, T_GlueTok v, int64_t *h) {
+    if (l->len == l->cap) vu_growh_L_S_GlueTok(l, h);
+    l->data[l->len++] = v;
+}
+static inline __attribute__((always_inline)) void vu_pushlh_L_S_GlueTok(L_S_GlueTok *l, T_GlueTok v, int64_t *h) {
+    if (l->len == l->cap) { L_S_GlueTok g = *l; vu_growh_L_S_GlueTok(&g, h); *l = g; }
+    l->data[l->len++] = v;
+}
+static L_S_GlueTok vu_rep_L_S_GlueTok(L_S_GlueTok src, int64_t n, int line) {
+    L_S_GlueTok r = {0};
+    if (n > 0 && src.len > 0) {
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_GlueTok))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lf_L_S_GlueTok(src.data, (size_t)src.cap * sizeof(T_GlueTok));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
+        int64_t total = src.len * n;
+        r.data = (T_GlueTok *)vu_la_L_S_GlueTok((size_t)total * sizeof(T_GlueTok));
+        r.len = r.cap = total;
+        if (src.len == 1) { T_GlueTok v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
+        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(T_GlueTok));
+    }
+    vu_lf_L_S_GlueTok(src.data, (size_t)src.cap * sizeof(T_GlueTok));
+    return r;
+}
+/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the
+   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
+   allocation, free and growth of this type's buffers goes through these, so one made in a region is
+   never handed to the free lists, nor one made outside it to the region. */
 #if defined(VU_RGN) && defined(VU_RGNL_L_S_SpJob)
 #define vu_rl_L_S_SpJob (vu_tl.rl_L_S_SpJob)
 static inline void *vu_la_L_S_SpJob(size_t b) { if (vu_rl_L_S_SpJob.on) return vu_rgnl_alloc(&vu_rl_L_S_SpJob, b); return vu_lalloc(b); }
@@ -44160,6 +44341,8 @@ static void drop_S_IncFile(T_IncFile *p) { drop_Str(&p->f_path); drop_Str(&p->f_
 static void drop_S_SpSum(T_SpSum *p) { drop_Str(&p->f_name); drop_Str(&p->f_sum); }
 static void drop_S_SpLines(T_SpLines *p) { drop_Str(&p->f_text); }
 static void drop_S_SpScan(T_SpScan *p) { drop_L_Int(&p->f_refs); drop_L_Int(&p->f_calls); }
+static void drop_S_GlueTok(T_GlueTok *p) { drop_Str(&p->f_t); }
+static void drop_S_GlueScan(T_GlueScan *p) { drop_L_Str(&p->f_deps); }
 static void drop_S_SpJob(T_SpJob *p) { drop_Str(&p->f_obj); drop_Str(&p->f_err); drop_Str(&p->f_c); }
 static void drop_S_Need(T_Need *p) { drop_Str(&p->f_source); drop_Str(&p->f_version); drop_Str(&p->f_name); drop_L_Str(&p->f_caps); }
 static void drop_S_Manifest(T_Manifest *p) { drop_Str(&p->f_path); drop_L_S_Need(&p->f_needs); }
@@ -44749,6 +44932,17 @@ VU_ONCE void vu_freeitems_L_S_SpSum(void *v, int64_t n) { vu_dropitems_L_S_SpSum
 VU_ONCE void drop_L_S_SpSum(L_S_SpSum *p);
 #ifndef VU_PART
 VU_ONCE void drop_L_S_SpSum(L_S_SpSum *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_SpSum(p->data, p->len); vu_lfi_L_S_SpSum(p->data, (size_t)p->cap * sizeof(T_SpSum)); }, vu_freeitems_L_S_SpSum, p->data, p->len); }
+#endif
+static inline L_S_GlueTok vu_spare_take_L_S_GlueTok(L_S_GlueTok *s) { L_S_GlueTok r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static void vu_dropitems_L_S_GlueTok(T_GlueTok *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GlueTok(&d[i]); }
+static inline void vu_spare_put_L_S_GlueTok(L_S_GlueTok *s, L_S_GlueTok *x) { if (!x->data) return; vu_dropitems_L_S_GlueTok(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_GlueTok); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_GlueTok) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_GlueTok(x->data, b); }
+VU_ONCE void vu_freeitems_L_S_GlueTok(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeitems_L_S_GlueTok(void *v, int64_t n) { vu_dropitems_L_S_GlueTok((T_GlueTok *)v, n); vu_lff_L_S_GlueTok(v); }
+#endif
+VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p);
+#ifndef VU_PART
+VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GlueTok(p->data, p->len); vu_lfi_L_S_GlueTok(p->data, (size_t)p->cap * sizeof(T_GlueTok)); }, vu_freeitems_L_S_GlueTok, p->data, p->len); }
 #endif
 static inline L_S_SpJob vu_spare_take_L_S_SpJob(L_S_SpJob *s) { L_S_SpJob r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_SpJob(T_SpJob *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_SpJob(&d[i]); }
@@ -95902,11 +96096,11 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
     #line 7704 "vuc.vu"
     VU_AT(VU_L(7704));
     #line 7704 "vuc.vu"
-    int64_t v_view__A8 = 0;
+    int64_t v_view__A9 = 0;
     #line 7704 "vuc.vu"
     VU_AT(VU_L(7704));
     #line 7704 "vuc.vu"
-    int64_t v_view__B8 = ({ vu_str *_t1 = &(*v_v); int64_t _t2 = vu_len(((*_t1)).len); _t2; });
+    int64_t v_view__B9 = ({ vu_str *_t1 = &(*v_v); int64_t _t2 = vu_len(((*_t1)).len); _t2; });
     #line 7705 "vuc.vu"
     VU_AT(VU_L(7705));
     #line 7705 "vuc.vu"
@@ -95922,15 +96116,15 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
         #line 7707 "vuc.vu"
         vu_str _t10 = {0};
         #line 7707 "vuc.vu"
-        vu_str *v_view__C10 = &_t7;
+        vu_str *v_view__C11 = &_t7;
         #line 7707 "vuc.vu"
         VU_AT(VU_L(7707));
         #line 7707 "vuc.vu"
-        v_view__A8 = 1;
+        v_view__A9 = 1;
         #line 7707 "vuc.vu"
         VU_AT(VU_L(7707));
         #line 7707 "vuc.vu"
-        v_view__B8 = ({ vu_str *_t15 = &(*v_v); int64_t _t16 = vu_len(((*_t15)).len); _t16; });
+        v_view__B9 = ({ vu_str *_t15 = &(*v_v); int64_t _t16 = vu_len(((*_t15)).len); _t16; });
         #line 7708 "vuc.vu"
         VU_AT(VU_L(7708));
         #line 7708 "vuc.vu"
@@ -95942,7 +96136,7 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
     #line 7709 "vuc.vu"
     VU_AT(VU_L(7709));
     #line 7709 "vuc.vu"
-    vu_str _t19 = vu_str_view(&(*v_v), v_view__A8, v_view__B8, VU_L(7709));
+    vu_str _t19 = vu_str_view(&(*v_v), v_view__A9, v_view__B9, VU_L(7709));
     #line 7709 "vuc.vu"
     vu_str _t20 = {0};
     #line 7709 "vuc.vu"
@@ -180060,4 +180254,4 @@ VU_FN vu_str fn_pr_why(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 18126 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2512584447 */
+#include "vuc_seed_tail.h" /* 1522357919 */

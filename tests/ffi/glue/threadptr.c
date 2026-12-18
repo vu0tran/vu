@@ -1,10 +1,11 @@
 /* Test glue: threads started through a function pointer chosen at run time and through a macro of the
-   glue's own that calls pthread_create, each thread making Vu strings. In a program that keeps each
-   thread's table in a register, the program's macros make both calls the runtime's wrapper. */
+   glue's own that calls pthread_create, each thread making Vu strings. The macros make both calls the
+   runtime's wrapper, but the functions are handed on as values first (into the pointer), so the
+   program doesn't keep each thread's table in a register. */
 #include <pthread.h>
 #include <stdint.h>
 static int64_t tp_mode(void) {
-#if defined(VU_FTL_X28) || !(defined(__APPLE__) && defined(__aarch64__))
+#if defined(VU_FTL_X28)
     return 1;
 #else
     return 0;

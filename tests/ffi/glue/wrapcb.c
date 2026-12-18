@@ -50,17 +50,19 @@ static int64_t thread_sum(int64_t n) {
 }
 /* Code that wasn't built with the program's flags: it puts its own value in the register the
    program keeps its table in, as any C library may, while it calls fn back (macOS arm64; elsewhere a
-   plain call). */
+   plain call). The instructions that name that register are written as their encodings: asm that
+   names it turns the mode off (the glue scan in c5_build.vu), and this stands for code compiled
+   apart. */
 #if defined(__APPLE__) && defined(__aarch64__)
 __attribute__((naked, noinline)) static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) {
     __asm__ volatile(
         "stp x29, x30, [sp, #-32]!\n"
-        "str x2" "8, [sp, #16]\n"
+        ".inst 0xf9000bfc\n" /* (that register stored at [sp, #16]) */
         "mov x16, x0\n"
         "mov x0, x1\n"
-        "mov x2" "8, #64\n"
+        ".inst 0xd280081c\n" /* (64 put in it) */
         "blr x16\n"
-        "ldr x2" "8, [sp, #16]\n"
+        ".inst 0xf9400bfc\n" /* (and loaded back) */
         "ldp x29, x30, [sp], #32\n"
         "ret\n");
 }

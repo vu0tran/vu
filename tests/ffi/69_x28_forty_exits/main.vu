@@ -1,0 +1,17 @@
+# attack: glue registering 41 exit functions with plain atexit (the runtime's vu_atexit in x28 mode): every registration works, all 41 run, the report last, and the program keeps VU_FTL_X28 (mode 1)
+# expect: output 1 true 0 exit functions run: 40
+extern "../glue/fortyexits.c":
+  fn mode(ffi: Ffi) -> Int
+  fn reg(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  write("{mode(ffi)} {t > 0} {reg(ffi)} ")
