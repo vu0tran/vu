@@ -7,6 +7,36 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A split of a call's text keeps views of it; short slices in one 16-byte load (calc -13% cycles, lru -28%)
+
+`let lines = read_all(os).split("\n")` copied each piece into a buffer of its own, then freed the text:
+the text has no name, so the views a variable's split gets (and the streamed loop over them,
+vu_split_view) weren't possible. The text is now named first, `let split__tN = read_all(os)` (stx_inline,
+c5_build.vu), and the split is a variable's, living to the end of the block.
+
+Lines kept as views made a tokenizer's short slices slower: a slice of 1 to 16 bytes is copied as one
+16-byte load when those bytes are readable, which a view's last 16 bytes weren't known to be (cap -1),
+so every token near a line's end went through vu_salloc and vu_copy_small, whose branches on the length
+mispredict. Now (vu_str_piece, rt/runtime.c) 16 bytes are readable also within a view's length, or when
+they're on the same memory page as the first byte (VU_PAGE_READ16; off in sanitizer, --malloc and
+WebAssembly builds), and everything else is out of line (vu_str_piece_g), which keeps the inline part
+small enough for clang to inline into the tokenizer's loop: letting clang inline the rest too made
+calc 20% slower again.
+
+bench/llm, built with #196 and with this (instructions, best of 2, same output): Haiku's calc on 174 MB
+24.7 G -> 23.0 G, cycles 9.41 G -> 8.18 G, 653 -> 169 MB (Rust: 4.4 G cycles, 169 MB); on the suite's
+input 0.834 G -> 0.779 G, 25 -> 9 MB. Haiku's lru 3.83 G -> 2.75 G, 217 -> 101 MB; topo 0.766 G -> 0.627 G,
+143 -> 113 MB; roman 1.216 G -> 1.083 G, 67 -> 10 MB; csvsum 1.645 G -> 1.581 G, 89 -> 38 MB; dijkstra
++1% instructions, -0.5% cycles, 206 -> 160 MB; Opus's csvsum -3.2%. Worse: brackets (all three models)
++5.4% to +6.7% instructions, +1% to +4% cycles: its 1.5M lines, longer than 16 bytes, each now call
+vu_str_piece_g. Sonnet's bst 36 -> 38 MB. The other programs of bench/llm, bench/lib and
+bench/workloads: within 1%.
+
+Attack round: 5965_split_call_text (against Python, and under the sanitizers): pieces returned, pushed
+into a list that outlives the block, made in a loop, a var pushed, sorted and truncated, a strip() view
+of a variable that then changes, a whitespace split, a closure, moved into a list, and every slice of
+300 views. Found nothing.
+
 ## A lent string's view copies itself only when its own field changes (bench/llm calc -29%)
 
 `let t = peek(c)`, where peek returns `c.toks[c.pos]` (or ""), is a view of the token, not a copy

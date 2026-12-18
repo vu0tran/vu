@@ -1,0 +1,66 @@
+# attack: a split of a call's text (let ps = text(n).split(",")) names the text first so the pieces are views: pieces returned, pushed out, in a loop, a var pushed/sorted/truncated, a strip() view of a changing variable, whitespace split, a closure, moved into a list, and every short slice of the views (the 16-byte piece path)
+# expect: output w0,w7,w1,w8,w2 w8 1334 extra!:w0:w1:w2 x1z3changed! 3w7 w1? w7 410040812
+fn text(n: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    if i > 0: s += ","
+    s += "w{i * 7 % 13}"
+  return s
+
+fn parts_of(n: Int) -> [Str]:
+  let ps = text(n).split(",")
+  return ps
+
+fn keep(n: Int) -> [Str]:
+  var out: [Str] = []
+  let ps = text(n).split(",")
+  for p in ps: out.push(p)
+  return out
+
+fn main():
+  var r: [Str] = []
+  # returned (the pieces must outlive the hidden text)
+  let a = parts_of(5)
+  r.push(",".join(a))
+  # pushed into a list that outlives the block
+  let b = keep(4)
+  r.push(b[3])
+  # in a loop body, each pass its own text
+  var acc = 0
+  for i in 1..50:
+    let ps = text(i).split(",")
+    acc += ps.len + ps[ps.len - 1].len
+  r.push("{acc}")
+  # var: pushed to, truncated, sorted
+  var vs = text(6).split(",")
+  vs.push("extra" + "!")
+  vs.sort()
+  vs.truncate(4)
+  r.push(":".join(vs))
+  # the text a strip() view of a variable that changes afterwards
+  var s = "  x1,y2,z3  "
+  let st = s.strip().split(",")
+  s = "changed" + "!"
+  r.push(st[0] + st[2] + s)
+  # whitespace split of a call
+  let ws = text(3).replace(",", "  ").split()
+  r.push("{ws.len}" + ws[1])
+  # a closure reading the pieces
+  let cs = text(4).split(",")
+  let f = fn(i: Int) => cs[i] + "?"
+  r.push(f(2))
+  # moved into a struct field
+  let ms = text(3).split(",")
+  var holder: [[Str]] = []
+  holder.push(ms)
+  r.push(holder[0][1])
+  # many short slices of views at every offset (tokens near a line's end)
+  let lines = text(300).replace(",", "\n").split("\n")
+  var h = 0
+  for ln in lines:
+    for i in 0..ln.len:
+      for j in i..ln.len + 1:
+        let p = ln[i..j]
+        h = (h * 31 + p.len + (int(p[0]) if p.len > 0 else 0)) % 1000000007
+  r.push("{h}")
+  print(" ".join(r))
