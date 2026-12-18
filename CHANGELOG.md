@@ -7,6 +7,84 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A split's places packed 4 bytes a piece, and passed to helpers that only index it
+
+Where the memory goes, against Rust, on bench/llm (peak RSS, VU_THREADS=1, origin/main): Sonnet's topo
+83 MB (Rust 44) and dijkstra 109 MB (Rust 55); Haiku's and the plain topo and dijkstra 52-76 MB against
+44-57. Accounted with a malloc/mmap interposer (sizes asked, the class given, a timeline of the live
+total): the text itself (a 16 MB buffer) and then the tokens of `text.split()`, 2-3M pieces of 24 bytes
+each (48 MB of sonnet/topo's 83, 72 MB of sonnet/dijkstra's 109), kept because the list was passed to
+`num(tk, i)`, which spl_inline didn't follow; where spl_inline did apply (vu/topo, vu/dijkstra), the places
+as an [Int] of 8 bytes a piece (16-24 MB). The rest was the programs' own: Int lists of exactly 1M
+elements (below VU_NL_MIN, so 8 bytes each), queues that grow without bound in both lru programs, life's
+Int grid against Rust's u8. Checked and not a cause: an empty program (Vu 1.4 MB, Rust 1.55, C 1.38),
+print (5M lines in 1.5 MB), maps (1M Int->Int: Vu 60.5 MB, Rust 73; 1M Str->Int: 68 against 156), the
+string classes (vu check of the compiler's source: 181 MB live under malloc, about 1 MB more under Vu's
+classes; its Nodes and their kids' lists are most of it).
+
+- **Packed places.** A `let` split only indexed and measured keeps its places in a Str (`vu_spans_make`,
+  rt/runtime.c): after a first byte 0xff, each piece's start << 6 | length in 4 bytes, for a text under
+  64 MB with pieces under 64 bytes; a longer piece converts what's there to 8 bytes each (vu_span_pack's
+  form), once. The form is the length's parity, so a read is one test of a value already in a register
+  (`spans__at`, `spans__n`). The buffer is reserved for the most pieces the text can have and never
+  copied; pages never written stay unmapped. A `var` split (whose places truncate changes) keeps the
+  [Int]. Reads in range loops are checked once before the loop as list reads are (vaffine_walk learns
+  `spans__at`), and tried loops use `vu_vf_span_at`.
+- **Helpers.** A top-level function whose [Str] parameter (not var, own or const, no default) its body
+  only indexes and measures (the rules spl_uses_ok asks of the list itself) gets a version for the
+  places, `f__spl_J_FORM_SEP(..., T, P, ...)`, made once for each parameter, separator and form, called
+  where the split's list is passed by its name alone. Not for generic, extern, operator or doubly
+  defined functions, a helper that passes the list on or recurses with it, a function where a local
+  shadows the helper's name, or under `vu check --index`/`--checks` (the function list and the
+  reports). Panic traces and profiles show the helper's name (disp in c1_front.vu).
+
+Measured, old -> new (bench/llm and bench/lib and bench/workloads, 86 programs, origin/main's compiler
+against this one: peak RSS, instructions retired; every output identical):
+
+| program | memory | instructions |
+|---|---|---|
+| vu/topo | 52 -> 44 MB | 0.646G -> 0.639G (-1.1%) |
+| vu/dijkstra | 64 -> 50 MB | 0.658G -> 0.646G (-1.7%) |
+| vu_sonnet/topo | 82 -> 44 MB | 0.622G -> 0.636G (+2.3%) |
+| vu_sonnet/dijkstra | 108 -> 51 MB | 0.571G -> 0.607G (+6.2%) |
+| v2_vu/topo, dijkstra | 61 -> 53, 68 -> 56 MB | -0.7%, -0.6% |
+| v2_vu_haiku/topo, dijkstra | 57 -> 49, 70 -> 59 MB | -2.3%, -2.1% |
+| v2_vu_sonnet/topo, dijkstra | 52 -> 44, 74 -> 62 MB | -0.3%, -1.4% |
+
+Sonnet's two now sit at Rust's memory (44 and 55 MB). Their extra instructions are the helper's: each
+read goes through `num(T, P, i)`, decodes the place and slices T. The other 72 programs: memory the
+same, instructions within 0.7%, except v2_vu_sonnet/life +2.1% (its split went packed, 403 pieces; the
+generation loop's C is the same but for temporaries' numbers: clang's choices, cycles 0.143 -> 0.140)
+and three 13M-instruction programs at +-2% (lib/fasta, workloads/log_size). Cycles on the loaded shared
+machine: vu/dijkstra 2-7% more in repeated runs, the rest within noise; not settled. `vu check
+compiler/vuc.vu` with the compiler built by each: 219-223 MB and 3.31-3.33G both, the same.
+
+Attack rounds (tests 6260-6271; tests/memory/split_places.vu checks 2M places stay under 14 MB, 60 -> 20 MB
+peak here, but reads /proc, so it runs on Linux CI only and wasn't run as a check on this Mac):
+
+- Round 1 (6260-6265): helpers over whitespace, "," and "\n" splits, an affine loop inside the helper, two
+  list parameters (one a real list), a helper also called with a real list, a throwing helper; pieces
+  of 63, 64 and 200 bytes (the conversion to 8 bytes mid-fill, and after); empty texts and separators
+  at the ends; an out-of-range read in a versioned loop (panics on the same pass as before, the same
+  message, `in word`). Found nothing.
+- Round 2 (6266-6270): helpers that must keep the list (recursive, passing it on, owning a copy, `for w
+  in tk`, called as a method, given it twice, a generic, a closure of a helper's name); a par loop
+  and an auto-parallel loop reading through the helper (also clean under TSan); pieces returned by
+  the helper kept after the text is gone; a helper that splits a piece again and walks with while; a
+  `var` split with truncate beside a `let` one (two versions). Found two: `vu check --index` listed the
+  versions as functions of the program, and `--checks` would report a helper's checks twice; both
+  now skip the rewrite. (A third, `let v: Int = tk[i]` in a helper, reported the error once, at the
+  helper's line, as before.)
+- Round 3 (6271): defaults filled in, a named argument, the list inside another argument of the same
+  call, a helper through a function value, a helper in another module called as `util.num` (the last
+  four keep the list). Found nothing.
+
+Measured and not taken: a header byte giving the place width per split (pieces up to any length
+packed in 4 bytes when the text allowed): +7-11% instructions from the width's load and shift at each
+read. Filling the small form through vu_spans_put for every piece: dijkstra 0.666G, against 0.634G with
+the fill loop. Not tried: a lower VU_NL_MIN for 1M-element Int lists (its comment documents the speed
+cost), a 16-byte Str.
+
 ## A negated literal is a constant (no overflow check, no line number in its function's C)
 
 `-1` (and any negated Int literal 0..2^63-1) was emitted as `vu_neg(1, VU_L(line))`: a checked negation at

@@ -1,0 +1,16 @@
+# attack: a var split whose last empty line is truncated (places kept as an [Int]) passed to a helper, beside a let split of the same text passed to the same helper: two versions of it, against Python
+# expect: output 4 5 3 9 abc 4 10
+fn width(rows: [Str], i: Int) -> Int:
+  if i >= rows.len: return -1
+  return rows[i].len
+
+fn main():
+  let text = "ab\ncde\n\nabc\n"
+  let t1 = text + ""
+  var lines = t1.split("\n")
+  if lines[lines.len - 1] == "": lines.truncate(lines.len - 1)
+  let t2 = text + ""
+  let all = t2.split("\n")
+  var s = 0
+  for i in 0..lines.len: s += width(lines, i)
+  print("{lines.len} {all.len} {width(lines, 1)} {s + width(all, 4) + 1} {lines[3]} {width(lines, 9) + 5} {s + width(all, 2) + 2}")

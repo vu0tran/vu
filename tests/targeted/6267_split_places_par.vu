@@ -1,0 +1,22 @@
+# attack: packed places read on many threads at once: a par loop and an automatic parallel loop reading tokens directly and through a helper, the results summed in order
+# expect: output 200000 9999950000 6666500001 99999500000
+fn num(tk: [Str], i: Int) -> Int:
+  return int(tk[i]) else 0
+
+fn main():
+  var text = ""
+  for i in 0..200000: text += "{i} "
+  let t = text.split()
+  var out = [0] * t.len
+  par for i in 0..t.len:
+    out[i] = num(t, i) * 2 + (int(t[i]) else 0) - num(t, i) * 2
+  var s = 0
+  for x in out: s += x
+  var q = 0
+  for k in 0..t.len / 3:
+    q += num(t, 3 * k + 1)
+  var r: [Int] = []
+  for i in 0..t.len: r.push(num(t, i) * 5 % 1000003)
+  var rs = 0
+  for x in r: rs += x
+  print("{t.len} {s / 2 * 1} {q} {rs * 1 + 0}")

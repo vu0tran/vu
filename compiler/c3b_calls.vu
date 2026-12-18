@@ -1898,6 +1898,28 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "spans__lo":
     let x = value(&g, e.kids[1].kids[0], "Int")
     return CT("vu_span_lo(" + x.code + ")", "Int")
+  # (a let split's places packed in a Str, 4 bytes each where they fit: vu_spans_make)
+  if n == "spans__pack":
+    let tp = place(&g, e.kids[1].kids[0])
+    if tp.ty != "Str" and e.id in g.lsh_ids: return die_ct(g, e.line, "expected Str, found " + tn(tp.ty))
+    if tp.ty != "Str": return die_ct(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
+    read_check(g, tp, e.line)
+    if e.kids.len > 2:
+      let sv = value(&g, e.kids[2].kids[0], "Str")
+      let sn = tmp(&g)
+      return CT("({{ vu_str " + sn + " = " + sv.code + "; vu_str " + sn + "r = vu_spans_make(&(" + tp.code + "), &" + sn + ", {lnc(e.line)}); drop_Str(&" + sn + "); " + sn + "r; }})", "Str")
+    return CT("vu_spans_make(&(" + tp.code + "), NULL, {lnc(e.line)})", "Str")
+  if n == "spans__at" or n == "spans__n":
+    let pp = place(&g, e.kids[1].kids[0])
+    if pp.ty != "Str": return die_ct(g, e.line, "internal error: places not packed")
+    if n == "spans__n": return CT("vu_spans_n(&(" + pp.code + "))", "Int")
+    let x = value(&g, e.kids[2].kids[0], "Int")
+    # (unchecked where the loop around it checked the index once, vaffine in c4_stmt.vu; the tried form
+    # in a tried loop; as an [Int]'s element: elem_ptr)
+    if g.plain_idx.get(e.id, "") == "*": return CT("vu_span_at_nc(&(" + pp.code + "), " + x.code + ")", "Int")
+    if g.spec: return CT("vu_vf_span_at(&(" + pp.code + "), " + x.code + ", " + g.spec_flag + ")", "Int")
+    rep_check(&g, e.line, "index into " + node_desc(e.kids[1].kids[0]))
+    return CT("vu_span_at(&(" + pp.code + "), " + x.code + ", {lnc(e.line)})", "Int")
   # (an Int reduction's pieces: parred_wrap in c1_front.vu; vu_red_* in the runtime)
   if n == "parred__ok": return CT("vu_red_ok()", "Bool")
   # (a search's pieces: parfind_wrap; PB[0] holds the lowest chunk that has found)

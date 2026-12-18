@@ -1,0 +1,53 @@
+# attack: helpers a split's list must stay a list for: one that recurses on it, passes it on, changes a copy, loops over it, is called as a method, gets it twice, or is shadowed by a closure of the same name; and generic ones
+# expect: output 15 5 6 3x 10 20 5 a 12 5
+fn rec(tk: [Str], i: Int) -> Int:
+  if i >= tk.len: return 0
+  return (int(tk[i]) else 0) + rec(tk, i + 1)
+
+fn inner(tk: [Str]) -> Int:
+  return tk.len
+
+fn outer(tk: [Str]) -> Int:
+  return inner(tk)
+
+fn each(tk: [Str]) -> Int:
+  var n = 0
+  for w in tk: n += w.len
+  return n
+
+fn last(tk: [Str]) -> Str:
+  return tk[tk.len - 1] + "x"
+
+fn both(a: [Str], b: [Str]) -> Int:
+  return a.len + b.len + (int(a[0]) else 0) + (int(b[1]) else 0)
+
+fn first[T](xs: [T]) -> T:
+  return xs[0]
+
+fn total(tk: [Str]) -> Int:
+  var s = 0
+  for i in 0..tk.len: s += int(tk[i]) else 0
+  return s
+
+fn sizes(own tk: [Str]) -> Int:
+  var c = tk
+  c.push("zz")
+  return c.len
+
+fn main():
+  let text = "1 2 3 4 5"
+  let tk = text.split()
+  let t2 = text.split()
+  let t3 = text.split()
+  let t4 = text.split()
+  let t5 = text.split()
+  let t6 = text.split()
+  let s1 = rec(tk, 0)
+  let s2 = outer(t2)
+  let s3 = sizes(t3)
+  let s4 = t4.last()
+  let s5 = both(t5, t5)
+  let s6 = each(t6) + total(t6) * 1
+  let w = ("a b").split()
+  let total2 = fn(xs: [Str]) => xs.len
+  print("{s1} {s2} {s3} {"3" if s4 == "5x" else s4}x {s5 - 3} {s6} {total2(t6)} {first(w)} {each(t6) + total(t6) - 8} {inner(t6)}")

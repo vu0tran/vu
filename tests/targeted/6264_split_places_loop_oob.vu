@@ -1,0 +1,10 @@
+# attack: packed places read at an affine index in a range loop (the check made once before the loop) whose last pass is past the end: the passes before it run and print, then the same panic as the list
+# expect: panic index 10 out of bounds
+fn main():
+  var text = ""
+  for i in 0..10: text += "{i * i} "
+  let t = text.split()
+  var s = 0
+  for k in 0..4:
+    s += int(t[3 * k + 1]) else 0
+    print("{k} {s}")

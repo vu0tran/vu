@@ -7723,6 +7723,23 @@ fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, ta: Str, last: Str, var conds:
         plan.ids[e.id] = "*"
       elif e.kids[1].k == "bin" and e.kids[1].op == "+" and e.kids[1].kids.len == 2:
         vaff_mod_index(g, n, s, e, v, ta, last, &conds, &plan)
+  # (a split's packed places read at an affine index, as a list's element: spl_inline in c5_build.vu.
+  # The places, spans__P (a let) or spans__S (a parameter), never change.)
+  if e.k == "call" and e.kids.len == 3 and e.kids[0].k == "name" and e.kids[0].name == "spans__at" and not (e.id in plan.ids) and e.kids[1].kids.len == 1 and e.kids[1].kids[0].k == "name" and e.kids[2].kids.len == 1:
+    let pn = e.kids[1].kids[0].name
+    let v = lookup(g, pn)
+    let ix = e.kids[2].kids[0]
+    if (pn.startswith("spans__P") or pn.startswith("spans__S")) and not (pn in s.decl) and v >= 0 and g.vars[v].ty == "Str" and ix.k != "int":
+      var a = VAff(true, false, 0)
+      vaff(g, s, ix, n.name, &a)
+      if a.ok and a.dep:
+        let ts = [ta, last]
+        vaff_ops(g, s, ix, n.name, ts, true, &conds, &plan)
+        let len = "(__int128)vu_spans_n(&(" + var_lv(g, v) + "))"
+        for t in ts:
+          let c = vaff_c(g, s, ix, n.name, t)
+          conds.push(c + " >= 0 && " + c + " < " + len)
+        plan.ids[e.id] = "*"
   for k in e.kids: vaffine_walk(g, n, s, k, ta, last, &conds, &plan)
 
 # A wrapped index: xs[A + l], xs[l * k + l2] (any sum of such terms, in any order) where the loop's

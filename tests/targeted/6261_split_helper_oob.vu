@@ -1,0 +1,12 @@
+# attack: a split's places read by a helper past their end: the same panic, at the helper's line, as the list of pieces
+# expect: panic index 4 out of bounds
+fn word(tk: [Str], i: Int) -> Str:
+  return tk[i] + "."
+
+fn main():
+  let text = "ab cd  ef " + "gh"
+  let tk = text.split()
+  var i = 0
+  while i < 6:
+    print(word(tk, i))
+    i += 1
