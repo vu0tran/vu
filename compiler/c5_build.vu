@@ -5402,6 +5402,7 @@ fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
 # `for line in text.split(sep)` stopping at the last piece when D holds (each_split, op "droplast").
 # bench/llm brackets: 1.5M lines of 16 bytes, a list of their views took 36 MB beside the text.
 fn lfl_inline(var g: G, var items: [Node]):
+  if g.split_user: return
   # (VU_WORKLOAD=off: the lists as written, as for stream_pair in c4_stmt.vu)
   if g.workload_off: return
   for i in 0..items.len:
@@ -5582,6 +5583,7 @@ fn lfl_block(var g: G, var b: Node):
 # list's would. text must not be named from the split to the loop's end. Opus's csvsum:
 # 1M lines, a list of 16 MB beside the 28 MB text.
 fn hdr_inline(var g: G, var items: [Node]):
+  if g.split_user: return
   if g.workload_off: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: hdr_block(&g, &items[i].kids[1])
@@ -5799,12 +5801,34 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
 # lsh_inline), then of the places. T must not be named after the split (moved or changed, the places would point at nothing), e only
 # names, numbers and arithmetic (it's computed twice), T read only by len, endswith, startswith, find and count, and no function named split may exist (x.split()
 # would be it for a type that has no split of its own).
+# Whether the program (every module) declares a function, method, interface function, struct field or
+# enum variant named split: the passes below rewrite x.split(...) before types are known, as Str's split
+# (lfl, hdr, stx, sps, spl), and with one of these x.split may be the program's own, whose effects (a
+# print) must stay where they are written. (A method or a module's function is checked by its last
+# part: D__split, D.split.)
+fn split_user_any(items: [Node]) -> Bool:
+  for it in items:
+    if su_node(it): return true
+  return false
+
+fn su_name(n: Str) -> Bool:
+  return n == "split" or n.endswith("__split") or n.endswith(".split")
+
+fn su_node(n: Node) -> Bool:
+  if (n.k == "fn" or n.k == "variant") and su_name(n.name): return true
+  if n.k == "type":
+    for f in n.kids:
+      if su_name(f.name): return true
+  for x in n.kids:
+    if su_node(x): return true
+  return false
+
 # lfl_inline and hdr_inline again, for the functions where stx_inline named a call's text (`var lines
 # = read_all(os).split("\n")`, then the truncate and the loop: Haiku's brackets in bench/llm, 61 ->
 # 26 MB; its lru, `let lines = read_all(os).split("\n")` read as a header and rows, 103 -> 80 MB),
 # which they need named
 fn stx_again(var g: G, var items: [Node]):
-  if g.workload_off: return
+  if g.workload_off or g.split_user: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2 and stx_named(items[i].kids[1]):
       lfl_block(&g, &items[i].kids[1])
@@ -5854,8 +5878,7 @@ fn spl_solo(var g: G, solo: [Node], orig: [Node], line: Int) -> Node:
 # a.push(num(t))`, a parallel map; 2M views in a list of 48 MB.)
 fn sps_inline(var g: G, var items: [Node]):
   if g.workload_off: return
-  for it in items:
-    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  if g.split_user: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: sps_block(&g, &items[i].kids[1])
 
@@ -5914,8 +5937,7 @@ fn sps_at(var g: G, var b: Node, i: Int) -> Bool:
 # while the text is freed. The text lives to the end of the block instead. bench/llm's Haiku calc on 174
 # MB of input: 653 -> 169 MB. (Not when a function named split exists: x.split() could be it.)
 fn stx_inline(var g: G, var items: [Node]):
-  for it in items:
-    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  if g.split_user: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: stx_block(&g, &items[i].kids[1])
 
@@ -5948,8 +5970,7 @@ fn stx_ok(n: Node) -> Bool:
 
 fn spl_inline(var g: G, var items: [Node]):
   if g.workload_off: return
-  for it in items:
-    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  if g.split_user: return
   for i in 0..items.len:
     if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1], false)
 
@@ -6931,6 +6952,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.ce_report = os.env("VU_COMPTIME_REPORT") == "1"
   g.pf_on = pf_on and not c_off
   memo_setup(&g, memo)
+  g.split_user = split_user_any(items)
   lsh_inline(&g, &items)
   lfl_inline(&g, &items)
   hdr_inline(&g, &items)
@@ -6982,6 +7004,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
         g2.vdepth = 1000
         g2.tile_mute = 1000
       memo_setup(&g2, memo)
+      g2.split_user = split_user_any(items2)
       lsh_inline(&g2, &items2)
       lfl_inline(&g2, &items2)
       hdr_inline(&g2, &items2)

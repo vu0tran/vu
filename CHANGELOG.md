@@ -83,8 +83,20 @@ Attacks:
   Both are fixed above.
 - **Round 2.** 3,000 random strings (brackets, the skipped byte, two-byte UTF-8) through two
   else-placed skips, against Python, with 1 and 8 threads and under try.sh. Found nothing.
+- **Round 3 (an independent review).** Found one bug. sps_inline runs before types are known, and its only
+  guard against a split that isn't Str's was "no top-level fn split". So `h.split(" ")`, with `split` a
+  struct field holding a function or an interface's method in an impl block, was moved below the
+  statements after it, and its effects ran after theirs (the build this branch started from printed
+  `split called / gap / 2`, this one `gap / split called / 2`). lfl_inline and hdr_inline had the same
+  gap before this branch, but they don't move a split past other statements. Now the program is checked
+  once (split_user_any, c5_build.vu): a function, method, interface function, struct field or enum
+  variant named split anywhere in it, modules included, turns off lfl, hdr, stx, sps and spl
+  (g.split_user). Tests: 5974_split_field_fn_order.vu and 5975_split_method_order.vu (the split
+  stops the program, and so does the statement after it: the split's message must come first). Both
+  fail on the previous commit. bench/llm, bench/lib and bench/workloads declare no split, so the table
+  is unchanged (re-measured).
 
-Suites: run_quick (597, scan, split, lines, stream) 123/123, targeted 2172/2172, TSan (run_mt.sh, clang) 136/136. The full gate was not run here (the machine was shared).
+Suites: run_quick (597, scan, split, lines, stream) 123/123, targeted 2174/2174 (after round 3), TSan (run_mt.sh, clang) 136/136. The full gate was not run here (the machine was shared).
 
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 
