@@ -1,0 +1,16 @@
+# A line-length check with an exception for links. Input is UTF-8.
+fn inspect(line: Str) -> Int:
+  let n = line.chars().len
+  if n > 100 and line.count("http") == 0: return n
+  return 0
+
+fn main(fs: Fs):
+  let text = fs.read(arg(1, "SPEC.md")) else ""
+  var hits = 0
+  var length = 0
+  for line in text.split("\n"):
+    let n = inspect(line)
+    if n > 0:
+      hits += 1
+      length += n
+  print("{hits} {length}")

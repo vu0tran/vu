@@ -7,6 +7,34 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Skip unused text results
+
+For `s.chars().len` and `s.codes().len`, count directly using the
+same UTF-8 decoder. For `s.hex().len`, double the byte length with
+checked arithmetic. Keep receiver evaluation and borrowing in place.
+When an integer literal comparison only asks if a string contains
+another, `s.count(part) > 0` and equivalent spellings use the first
+match. Exact counts still scan for every occurrence.
+
+In 11 alternating rounds against `d3a2d06de` on an M1 Max, varying
+the starting byte on a 1,920-byte UTF-8 path, 4,500 calls to
+`chars().len` went from 65.98 to 5.15 ms. For 24,000 calls,
+`codes().len` took 45.54 vs 16.98 ms and `hex().len` took 41.93 vs
+2.81 ms. In 180,000 presence checks on 8 KiB strings with one worker,
+a match usually at the start took 47.96 vs 4.70 ms, one usually at
+the end 46.74 vs 35.77 ms, and no match 46.63 vs 35.84 ms. Times
+include process startup. All checksums agreed.
+
+Round one tested temporary inputs with effects, slices inside UTF-8,
+out-of-bounds reads, function-valued fields, empty needles, overlapping
+matches and comparisons in both orders. The four tests passed in
+eight configurations, including GCC 14 and both sanitizer builds.
+Round two compared 81,536 strings against Python and the previous
+compiler, including all two-byte strings. No differences appeared.
+The CLI check for loop explanations still expected a pure Byte
+offset to run one byte at a time. Require that it alone qualifies
+among the calls in test 1621 and keep the checks on both mutations.
+
 ## Combining the distinct-count passes
 
 Count keys while producing rows when possible. When a list already

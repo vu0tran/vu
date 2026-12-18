@@ -183,16 +183,16 @@ out2=$($VU check --checks targeted/1392_nl_kept_as_list.vu 2>&1)
 check "check --checks: notes the loops that read [Int]s kept narrow (none for lists used as lists)" $? "rc=$rc out=[$out] out2=[$out2]"
 
 # --checks says which loops skip the passes that only step their counter 16 at a time (c4d_scan.vu):
-# the four scans in 1610 (a while, a for, one of three bytes, a skip in a set), not their references
-# (whose tests call a function), and none of 1621's loops, which all call one
+# Four direct scans and the pure is_z predicate in 1610.
 out=$($VU check --checks targeted/1610_scan_find_positions.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1621_scan_call_in_test.vu 2>&1)
-# (1610's line 8 tests a one-return Byte predicate, is_z, which the scan substitutes: bp_prepare;
-# 1621's calls have effects, so none of its loops skip)
+# Only 1621's guarded Byte offset qualifies. In particular neither
+# call that changes the counter can skip even a single invocation.
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'skipped 16 at a time, testing s in blocks')" -eq 5 ] \
   && echo "$out" | grep -A1 '1610_scan_find_positions.vu:19: for i' | grep -q 'passes that do nothing skipped 16 at a time' \
   && echo "$out" | grep -A1 '1610_scan_find_positions.vu:8: while' | grep -q 'skipped' \
-  && ! echo "$out2" | grep -q 'skipped 16'
+  && [ "$(echo "$out2" | grep -c 'skipped 16')" -eq 1 ] \
+  && echo "$out2" | grep -A1 '1621_scan_call_in_test.vu:28: while' | grep -q 'skipped 16 at a time, testing t in blocks'
 check "check --checks: names the loops that skip passes 16 at a time (a Byte predicate's too; none whose test calls a function with effects)" $? "rc=$rc out=[$out] out2=[$out2]"
 
 # --checks says which loops run their chases' calls 16 at a time (chase_loop, c4_stmt.vu)

@@ -10072,8 +10072,38 @@ fn byte_edge(op: Str, a: Int, b: Int) -> Str:
     if op == "<": return "false"
   return ""
 
+# A nonnegative count tested only for existence can stop at the first
+# match. Require a literal on the other side so operand order is unchanged.
+fn count_presence(var g: G, e: Node) -> CT:
+  let side = 1 if e.kids[0].k == "int" else 0
+  let count = e.kids[side]
+  let limit = e.kids[1 - side]
+  if limit.k != "int" or limit.big or count.k != "call" or count.kids.len != 2: return CT("", "")
+  let method = count.kids[0]
+  if method.k != "field" or method.name != "count" or method.kids.len != 1 or count.id in g.delta_counts: return CT("", "")
+  let arg1 = count.kids[1]
+  if arg1.k != "arg" or arg1.flag or arg1.name != "" or arg1.kids.len != 1: return CT("", "")
+  var op = e.op + ""
+  if side == 1:
+    if op == "<": op = ">"
+    elif op == "<=": op = ">="
+    elif op == ">": op = "<"
+    elif op == ">=": op = "<="
+  let any = (limit.ival == 0 and (op == "!=" or op == ">")) or (limit.ival == 1 and op == ">=")
+  let none = (limit.ival == 0 and (op == "==" or op == "<=")) or (limit.ival == 1 and op == "<")
+  if not any and not none: return CT("", "")
+  let recv = method.kids[0]
+  if recv.k != "name" or probe_type(&g, recv) != "Str": return CT("", "")
+  let result = text_method(&g, count, false, true)
+  opt_note(&g, e.line, "stop counting at the first match")
+  if any: return CT("(" + result.code + " >= 0)", "Bool")
+  return CT("(" + result.code + " < 0)", "Bool")
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   let op = e.op
+  if not g.lean and not g.workload_off and is_cmp_op(op) and (e.kids[0].k == "call" or e.kids[1].k == "call"):
+    let test = count_presence(&g, e)
+    if test.ty != "": return test
   if op == "or":
     let lx = lex_or(&g, e)
     if lx.ty != "": return lx
@@ -10335,6 +10365,12 @@ fn direct_split_index(g: G, e: Node) -> Bool:
   return consumer_method(g, e.kids[0], false) == "split"
 
 fn g_field(var g: G, e: Node) -> CT:
+  # The result is never observed, only its length. Check the receiver
+  # type before bypassing method dispatch (including function fields).
+  if e.name == "len" and not g.workload_off and not g.lean and e.kids[0].k == "call" and e.kids[0].kids.len == 1:
+    let f = e.kids[0].kids[0]
+    if f.k == "field" and f.kids.len == 1 and (f.name == "chars" or f.name == "codes" or f.name == "hex") and probe_type(&g, f.kids[0]) == "Str":
+      return text_method(&g, e.kids[0], true, false)
   if e.name == "len" and direct_split_index(g, e.kids[0]):
     let item = e.kids[0]
     let index = value(&g, item.kids[1], "Int")
@@ -14508,7 +14544,7 @@ fn float_method(var g: G, e: Node) -> CT:
 fn is_text_method(n: Str) -> Bool:
   return n == "upper" or n == "lower" or n == "chars" or n == "codes" or n == "char_count" or n == "is_utf8" or n == "find" or n == "rfind" or n == "count" or n == "replace" or n == "hex" or n == "normalize" or is_class_method(n)
 
-fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
+fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   let name = e.kids[0].name
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   let na = nargs_of(e)
@@ -14524,6 +14560,7 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
   let tm = e.kids[0].name
+  if count_only and tm == "chars": slice_view_ok(&g, recv, e)
   if name == "count" and recv.k == "slice" and long_fixed(g, recv.kids[0]) and fixed_text(g, e.kids[1].kids[0]) and fixed_text_of(g, e.kids[1].kids[0]).len == 1: return count_rank(&g, e, recv)
   if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
@@ -14542,7 +14579,8 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
         opt_note(&g, e.line, "reuse an owned string at its last case conversion")
         return CT("vu_case_take(" + move_place(&g, b.p, e.line) + ", " + up + ")", "Str")
       code = "vu_case(&(" + rc + "), " + up + ")"
-    elif name == "char_count":
+    elif name == "char_count" or (count_only and (name == "chars" or name == "codes")):
+      if count_only: opt_note(&g, e.line, "count characters without building the " + name + " list")
       code = "vu_char_count(&(" + rc + "))"
       ty = "Int"
     elif is_class_method(name):
@@ -14552,6 +14590,10 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
     elif name == "is_utf8":
       code = "vu_is_utf8(&(" + rc + "))"
       ty = "Bool"
+    elif name == "hex" and count_only:
+      opt_note(&g, e.line, "measure hex output without encoding it")
+      code = "vu_mul(vu_len((" + rc + ").len), 2, {lnc(e.line)})"
+      ty = "Int"
     elif name == "hex":
       g.uses_crypto = true
       code = "vu_hex(&(" + rc + "))"
@@ -14581,6 +14623,7 @@ fn text_method(var g: G, e: Node, count_only: Bool) -> CT:
     return bw_end(&g, recv, b, inner.code, inner.ty)
   if want == 1:
     var call = "vu_str_" + name + "(&(" + rc + "), &(" + ab.code + "))"
+    if find_only: call = "vu_str_find(&(" + rc + "), &(" + ab.code + "))"
     if name == "count" and e.id in g.delta_counts:
       call = "vu_delta_count(&" + g.delta_counts[e.id] + ", &(" + rc + "), &(" + ab.code + "))"
     if name == "find" and long_fixed(g, recv): call = find_ix_code(&g, rc, ab.code, "0")
@@ -14729,7 +14772,7 @@ fn split_at_code(var g: G, rc: Str, sep: Str, index_code: Str, line: Int, index_
 
 fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_line: Int, literal_args: Str) -> CT:
   let name = e.kids[0].name
-  if is_text_method(name): return text_method(&g, e, count_only)
+  if is_text_method(name): return text_method(&g, e, count_only, false)
   if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   var usage = ""

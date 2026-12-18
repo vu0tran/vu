@@ -102,7 +102,11 @@ for number, call, note in [
         (6022, 'vu_b16_member(vu_sl', 'test the Byte with a 16-byte table'),
         (6023, 'static const uint8_t vu_bt[16]', None),
         (6024, 'vu_b16_member(vu_sl', None),
-        (6025, 'vu_b16_member(vu_sl', 'use a 16-byte table for the prefix, then test blocks')]:
+        (6025, 'vu_b16_member(vu_sl', 'use a 16-byte table for the prefix, then test blocks'),
+        (6031, 'vu_char_count(&(', 'count characters without building the chars list'),
+        (6032, 'vu_char_count(&(', None),
+        (6033, 'vu_mul(vu_len(', 'measure hex output without encoding it'),
+        (6034, 'vu_str_find(&(', 'stop counting at the first match')]:
     path, = (src.parent / 'targeted').glob(f'{number}_auto_*.vu')
     for mode in ['off', 'on']:
         out = Path(work) / f'{number}-{mode}.c'
@@ -112,6 +116,12 @@ for number, call, note in [
                                 capture_output=True, text=True, check=True)
         code = out.read_text()
         assert (call in code) == (mode == 'on' and note is not None), (path, mode, call)
+        if number == 6031:
+            assert code.count('vu_char_count(&(') == (4 if mode == 'on' else 0)
+            assert code.count('vu_hex(&(') == (0 if mode == 'on' else 2)
+        if number == 6034:
+            assert code.count('vu_str_find(&(') == (12 if mode == 'on' else 0)
+            assert code.count('vu_str_count(&(') == (4 if mode == 'on' else 16)
         if number == 6007:
             assert ('VU_WORD_INLINE bool fn_agrees' in code) == (mode == 'on')
             if mode == 'on':

@@ -2085,8 +2085,38 @@ fn byte_edge(op: Str, a: Int, b: Int) -> Str:
     if op == "<": return "false"
   return ""
 
+# A nonnegative count tested only for existence can stop at the first
+# match. Require a literal on the other side so operand order is unchanged.
+fn count_presence(var g: G, e: Node) -> CT:
+  let side = 1 if e.kids[0].k == "int" else 0
+  let count = e.kids[side]
+  let limit = e.kids[1 - side]
+  if limit.k != "int" or limit.big or count.k != "call" or count.kids.len != 2: return CT("", "")
+  let method = count.kids[0]
+  if method.k != "field" or method.name != "count" or method.kids.len != 1 or count.id in g.delta_counts: return CT("", "")
+  let arg1 = count.kids[1]
+  if arg1.k != "arg" or arg1.flag or arg1.name != "" or arg1.kids.len != 1: return CT("", "")
+  var op = e.op + ""
+  if side == 1:
+    if op == "<": op = ">"
+    elif op == "<=": op = ">="
+    elif op == ">": op = "<"
+    elif op == ">=": op = "<="
+  let any = (limit.ival == 0 and (op == "!=" or op == ">")) or (limit.ival == 1 and op == ">=")
+  let none = (limit.ival == 0 and (op == "==" or op == "<=")) or (limit.ival == 1 and op == "<")
+  if not any and not none: return CT("", "")
+  let recv = method.kids[0]
+  if recv.k != "name" or probe_type(&g, recv) != "Str": return CT("", "")
+  let result = text_method(&g, count, false, true)
+  opt_note(&g, e.line, "stop counting at the first match")
+  if any: return CT("(" + result.code + " >= 0)", "Bool")
+  return CT("(" + result.code + " < 0)", "Bool")
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   let op = e.op
+  if not g.lean and not g.workload_off and is_cmp_op(op) and (e.kids[0].k == "call" or e.kids[1].k == "call"):
+    let test = count_presence(&g, e)
+    if test.ty != "": return test
   if op == "or":
     let lx = lex_or(&g, e)
     if lx.ty != "": return lx
@@ -2348,6 +2378,12 @@ fn direct_split_index(g: G, e: Node) -> Bool:
   return consumer_method(g, e.kids[0], false) == "split"
 
 fn g_field(var g: G, e: Node) -> CT:
+  # The result is never observed, only its length. Check the receiver
+  # type before bypassing method dispatch (including function fields).
+  if e.name == "len" and not g.workload_off and not g.lean and e.kids[0].k == "call" and e.kids[0].kids.len == 1:
+    let f = e.kids[0].kids[0]
+    if f.k == "field" and f.kids.len == 1 and (f.name == "chars" or f.name == "codes" or f.name == "hex") and probe_type(&g, f.kids[0]) == "Str":
+      return text_method(&g, e.kids[0], true, false)
   if e.name == "len" and direct_split_index(g, e.kids[0]):
     let item = e.kids[0]
     let index = value(&g, item.kids[1], "Int")

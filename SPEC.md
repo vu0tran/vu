@@ -2220,6 +2220,11 @@ if "ab" in s: ...          # whether s contains "ab"
 s.is_utf8()                # whether s is valid UTF-8
 ```
 
+- When only the length is needed, Vu can count characters for
+  `s.chars().len` and `s.codes().len` without making a list.
+  `s.hex().len` takes twice the byte length. A test like
+  `s.count(part) > 0` can stop after the first match. An empty
+  pattern always matches, even in an empty string.
 - Bytes that aren't UTF-8 are read as Python's `decode(errors="replace")` reads them: each bad
   stretch is one character, U+FFFD in `chars()`, counted once by `char_count()`; `upper()` and
   `lower()` leave them as they are. `ord` of such a string, of `""` or of more than one character

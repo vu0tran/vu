@@ -180,6 +180,24 @@ vgolint returned identical diagnostics. In 11 alternating runs using
 `run --no-config --no-cache --color never ./...`, the medians were
 97.68 and 97.63 ms. No clear change was measured on that workload.
 
+## Line-length check
+
+Run `python3 bench/automatic/compare_text.py` from the root. Set
+`BEFORE` to another checkout's `vu` executable to include it. Each
+program reads the same UTF-8 file made from CHANGELOG.md and SPEC.md.
+It counts lines over 100 characters without `http` and sums their
+character counts. The Rust program uses `chars().count()` and
+`contains()`. Vu uses ordinary `chars().len` and `count() == 0`.
+
+On an M1 Max the input had 25,318 lines. All programs matched the
+Python result of 3,104 long lines and 336,562 characters. In 21
+rotating runs after a warm-up, including launch and file I/O, the
+medians were 17.34 ms on `d3a2d06de`, 4.26 ms on the updated Vu
+compiler and 4.61 ms on native optimized Rust. Median absolute
+deviations were 0.34, 0.10 and 0.20 ms respectively. The small
+difference between languages can vary with launch time and file
+caching. The documentation input changes as the project grows.
+
 ## Byte scans, typed JSON and HTTP
 
 Compare a build from `6d1811821` with the same source built by the
