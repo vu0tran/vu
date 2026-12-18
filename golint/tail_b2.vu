@@ -791,6 +791,129 @@ fn gomodguard_v2(fs: Fs, g: tc.Prog, var l: tail_core.L, p: pkg.Pkg, c: cfg.Cfg)
         for r in m.reasons: l.out.push(pkg.Issue(fi, t.pos[im], "gomodguard_v2", go_sprintf1(r, path), l.out.len, -1, "", false, ""))
         break
 
+# ---- gomodguard (ryancurrah/gomodguard v1.4.1, the deprecated linter)
+
+# a blocked.modules or blocked.versions entry: its module, recommendations, reason and version
+type G1Block:
+  module: Str
+  recs: [Str]
+  reason: Str
+  version: Str
+
+fn g1_blocks(c: cfg.Cfg, key: Str) -> [G1Block]:
+  var out: [G1Block] = []
+  let n = doc.at(c.d, cfg.lsettings(c, "gomodguard"), key)
+  if n < 0 or c.d.kind[n] != doc.K_SEQ: return out
+  for m in c.d.kids[n]:
+    if c.d.kind[m] != doc.K_MAP or c.d.keys[m].len == 0: continue
+    let v = c.d.kids[m][0]
+    out.push(G1Block(c.d.keys[m][0] + "", doc.strs_of(c.d, doc.get(c.d, v, "recommendations")), doc.str_of(c.d, doc.get(c.d, v, "reason"), ""), doc.str_of(c.d, doc.get(c.d, v, "version"), "")))
+  return out
+
+fn g1_find(bs: [G1Block], name: Str) -> Int:
+  for i in 0..bs.len:
+    if name.strip() == bs[i].module.strip(): return i
+  return -1
+
+fn g1_trim_dots(s: Str) -> Str:
+  var r = s + ""
+  while r.endswith("."): r = r[0..r.len - 1]
+  return r
+
+# BlockedModule.Message
+fn g1_module_msg(b: G1Block) -> Str:
+  var sb = ""
+  let n = b.recs.len
+  for i in 0..n:
+    if n == 1: sb += "`{b.recs[i]}` is a recommended module."
+    elif i + 1 != n and i + 1 == n - 1: sb += "`{b.recs[i]}` "
+    elif i + 1 != n: sb += "`{b.recs[i]}`, "
+    else: sb += "and `{b.recs[i]}` are recommended modules."
+  if b.reason == "": return sb
+  if sb.len == 0: return g1_trim_dots(b.reason) + "."
+  return sb + " " + g1_trim_dots(b.reason) + "."
+
+# semver.NewConstraint's error ("" for none)
+fn g1_cons_err(c: Str) -> Str:
+  if c.len > 512: return "constraint string is too long (max 512 bytes)"
+  if sv_constraints(c).ok: return ""
+  let ors = c.split("||")
+  if ors.len > 32: return "too many constraint groups (max 32)"
+  for v in ors:
+    if not sv_constraints(v).ok: return "improper constraint: " + go_quote_str(v)
+  return "improper constraint: " + go_quote_str(c)
+
+# Processor.SetBlockedModules on go.mod's text
+fn g1_blocked(c: cfg.Cfg, src: Str) -> [GgMod]:
+  let f = gm_parse(src)
+  let L1 = "gomodguard"
+  let mods = doc.strs_of(c.d, doc.at(c.d, cfg.lsettings(c, L1), "allowed.modules"))
+  let doms = doc.strs_of(c.d, doc.at(c.d, cfg.lsettings(c, L1), "allowed.domains"))
+  let bmods = g1_blocks(c, "blocked.modules")
+  let bvers = g1_blocks(c, "blocked.versions")
+  var cur = ""
+  for l in f.lines:
+    if l.verb == "module" and l.toks.len > 0: cur = gm_unq(l.toks[0])
+  var out: [GgMod] = []
+  let inlist = "import of package `%s` is blocked because the module is in the blocked modules list."
+  for l in f.lines:
+    if l.verb != "require" or l.toks.len < 2: continue
+    let name = gm_unq(l.toks[0]).strip()
+    let ver = gm_unq(l.toks[1]).strip()
+    var allowed = mods.len == 0 and doms.len == 0
+    for d in doms:
+      if name.strip().lower().startswith(d.lower().strip()): allowed = true
+    for m in mods:
+      if name.strip() == m.strip(): allowed = true
+    let bm = g1_find(bmods, name)
+    let bv = g1_find(bvers, name)
+    if not allowed and bm < 0 and bv < 0:
+      gg_add(&out, name, ["import of package `%s` is blocked because the module is not in the allowed modules list."])
+      continue
+    if bm >= 0:
+      var rec = false
+      for r in bmods[bm].recs:
+        if cur.strip() == r.strip(): rec = true
+      if not rec: gg_add(&out, name, [inlist + " " + g1_module_msg(bmods[bm])])
+    if bv >= 0 and bvers[bv].version != "":
+      let b = bvers[bv]
+      var err = g1_cons_err(b.version)
+      var blocked = true
+      if err == "":
+        let v = sv_parse(ver)
+        if ver.len > 128: err = "version string is too long (max 128 bytes)"
+        elif not v.ok: err = "invalid semantic version"
+        else: blocked = sv_check(sv_constraints(b.version), v)
+      if blocked:
+        if err != "": gg_add(&out, name, ["import of package `%s` is blocked because the version constraint is invalid. " + err])
+        else:
+          var msg = inlist + " version `{ver}` is blocked because it does not meet the version constraint `{b.version}`."
+          if b.reason != "": msg += " " + g1_trim_dots(b.reason) + "."
+          gg_add(&out, name, [msg])
+  if doc.bool_of(c.d, doc.at(c.d, cfg.lsettings(c, L1), "blocked.local-replace-directives"), false):
+    for l in f.lines:
+      if l.verb != "replace": continue
+      let ai = idx_of(l.toks, "=>")
+      if ai < 1 or ai + 2 != l.toks.len: continue
+      let np = gm_unq(l.toks[ai + 1]).strip()
+      if np == "": continue
+      gg_add(&out, gm_unq(l.toks[0]).strip(), ["import of package `%s` is blocked because the module has a local replace directive."])
+  return out
+
+fn gomodguard(fs: Fs, g: tc.Prog, var l: tail_core.L, p: pkg.Pkg, c: cfg.Cfg):
+  let src = fs.read("go.mod") else return
+  let mods = g1_blocked(c, src)
+  if mods.len == 0: return
+  let t = g.pk[l.pi].t
+  for fi in 0..g.pk[l.pi].roots.len:
+    if not p.paths[fi].endswith(".go"): continue
+    for im in ast.items(t, t.b[g.pk[l.pi].roots[fi]]):
+      let path = tc.unquote(tail_core.nm(t, t.b[im])).strip()
+      for m in mods:
+        if not gg_in_module(path, m.name): continue
+        for r in m.reasons: l.out.push(pkg.Issue(fi, t.pos[im], "gomodguard", go_sprintf1(r, path), l.out.len, -1, "", false, ""))
+        break
+
 fn idx_of(xs: [Str], x: Str) -> Int:
   for i in 0..xs.len:
     if xs[i] == x: return i
