@@ -232,14 +232,18 @@ fn inst_disp(name: Str, i: Int) -> Str:
 # x__urN and its counter's values x__urkN or x__urkmN.
 fn unr_demangle(m: Str) -> Str:
   # (a name written with __ is refused as it was written)
-  if not m.contains("__ur") or m.contains("can't contain '__'"): return m
+  if not (m.contains("__ur") or m.contains(".ur")) or m.contains("can't contain '__'"): return m
   var out = ""
   var i = 0
   while i < m.len:
-    if i + 4 < m.len and m[i] == '_' and m[i + 1] == '_' and m[i + 2] == 'u' and m[i + 3] == 'r':
-      var j = i + 4
+    # (as the C names it, x__ur3, or as an error shows a name with __, x.ur3)
+    var at = -1
+    if i + 4 < m.len and m[i] == '_' and m[i + 1] == '_' and m[i + 2] == 'u' and m[i + 3] == 'r': at = i + 4
+    elif i > 0 and i + 3 < m.len and m[i] == '.' and m[i + 1] == 'u' and m[i + 2] == 'r': at = i + 3
+    if at > 0:
+      var j = at
       if j < m.len and m[j] == 'k': j += 1
-      if j < m.len and m[j] == 'm' and j > i + 4: j += 1
+      if j < m.len and m[j] == 'm' and j > at: j += 1
       let d0 = j
       while j < m.len and m[j] >= '0' and m[j] <= '9': j += 1
       let endok = j >= m.len or not (m[j] == '_' or (m[j] >= '0' and m[j] <= '9') or (m[j] >= 'a' and m[j] <= 'z') or (m[j] >= 'A' and m[j] <= 'Z'))
@@ -38127,8 +38131,9 @@ fn unr_copies(var u: Unr, n: Node, var out: [Node]) -> Bool:
   let body0 = n.kids[2]
   if not unr_names_only(body0, n.name) or not unr_read_only(body0, n.name): return false
   var lets: [Str] = []
-  for st in body0.kids:
-    if st.k == "let" and unr_names_only(body0, st.name): lets.push(st.name + "")
+  for si in 0..body0.kids.len:
+    let st = body0.kids[si]
+    if st.k == "let" and unr_rename_ok(body0, si, st.name): lets.push(st.name + "")
   var made: [Node] = []
   var size = 0
   for p in 0..t:
@@ -38140,7 +38145,7 @@ fn unr_copies(var u: Unr, n: Node, var out: [Node]) -> Bool:
     for l in lets: ren[l] = l + "__ur{u.seq}"
     ren[n.name] = kname
     var body = copy_node(body0)
-    unr_subst(&u, &body, ren)
+    unr_subst(&u, &body, ren, lets)
     let vs = copy(u.vals)
     let sts = unr_cont(&u, body.kids, vs, n.line)
     if sts.len == 0: continue
@@ -38158,16 +38163,18 @@ fn unr_copies(var u: Unr, n: Node, var out: [Node]) -> Bool:
   for wi in 0..made.len: out.push(copy_node(made[wi]))
   return true
 
-# nm is never assigned nor passed with & (the counter's errors stay its own)
+# nm is never assigned, passed with & or a method's receiver (the counter's errors stay its own)
 fn unr_read_only(e: Node, nm: Str) -> Bool:
   if (e.k == "assign" or e.k == "ref") and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == nm: return false
+  # (nor a method's receiver, which a var self would change: d.bump())
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == nm: return false
   for c in e.kids:
     if not unr_read_only(c, nm): return false
   return true
 
 # every node naming nm (name or name2) is a name, a let, a field or an argument's label
 fn unr_names_only(e: Node, nm: Str) -> Bool:
-  if (e.name == nm or e.name2 == nm) and not (e.k in ["name", "let", "field", "arg"]): return false
+  if ((e.name == nm or e.name2 == nm) and not (e.k in ["name", "let", "field", "arg"])) or has_str(e.names, nm): return false
   if e.k == "let" and e.name == nm and (e.name2 != "" or e.names.len > 0): return false
   for c in e.kids:
     if not unr_names_only(c, nm): return false
@@ -38181,12 +38188,54 @@ fn unr_node(var u: Unr, k: Str, line: Int) -> Node:
   u.nid += 1
   return n
 
-# names renamed (the counter to its const, the body's lets apart), every node a fresh id
-fn unr_subst(var u: Unr, var e: Node, ren: {Str: Str}):
+# names renamed (the counter to its const everywhere; each renamed let from its statement on, where
+# every mention is it: unr_rename_ok), every node a fresh id. b is the pass's body.
+fn unr_subst(var u: Unr, var b: Node, ren: {Str: Str}, lets: [Str]):
+  var seen: {Str: Bool} = {}
+  b.id = u.nid
+  u.nid += 1
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and has_str(lets, b.kids[i].name): seen[b.kids[i].name] = true
+    var on: {Str: Str} = {}
+    for x, y in ren:
+      if not has_str(lets, x) or x in seen: on[x] = y + ""
+    unr_ren(&u, &b.kids[i], on)
+
+fn unr_ren(var u: Unr, var e: Node, ren: {Str: Str}):
   e.id = u.nid
   u.nid += 1
   if (e.k == "name" or e.k == "let") and e.name in ren: e.name = ren[e.name] + ""
-  for i in 0..e.kids.len: unr_subst(&u, &e.kids[i], ren)
+  for i in 0..e.kids.len: unr_ren(&u, &e.kids[i], ren)
+
+# A first-level let of the body (statement si) may be renamed: no statement before it mentions its name
+# in any way (a function, a const, a binding of the same name), and from it on every mention is a name,
+# a field or an argument's label, nothing binds it again (a match arm's or an if's binding, a let) and
+# no call names it as its function.
+fn unr_rename_ok(b: Node, si: Int, nm: Str) -> Bool:
+  for i in 0..si:
+    if unr_mentions(b.kids[i], nm): return false
+  let lt = b.kids[si]
+  if lt.name2 != "" or lt.names.len > 0: return false
+  for k in lt.kids:
+    if unr_mentions(k, nm): return false
+  for i in si + 1..b.kids.len:
+    if not unr_names_only(b.kids[i], nm) or unr_binds(b.kids[i], nm): return false
+  return true
+
+fn unr_mentions(e: Node, nm: Str) -> Bool:
+  if e.name == nm or e.name2 == nm or has_str(e.names, nm): return true
+  for c in e.kids:
+    if unr_mentions(c, nm): return true
+  return false
+
+fn unr_binds(e: Node, nm: Str) -> Bool:
+  if e.k == "let" and e.name == nm: return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == nm: return true
+  if e.k != "name" and e.k != "field" and e.k != "arg" and (e.name == nm or e.name2 == nm): return true
+  if has_str(e.names, nm): return true
+  for c in e.kids:
+    if unr_binds(c, nm): return true
+  return false
 
 # a pass's statements with its first-level `if C: continue`s gone: C folded true ends the pass there,
 # false drops the if, unknown puts the rest in `if not C:`
@@ -39860,7 +39909,10 @@ fn autopar_info(var g: G, items: [Node]):
   var tbf: {Str: Bool} = {}
   swap(&tbf, &g.pscan.bfields)
   swap(&g.ap_bfields, &tbf)
-  g.pw_false = pw
+  # (the others' purity, strict: an eprint without exit is output there, not an abort. A call computed
+  # once (once_call), at compile time (ce_fns) or shared by cse_key would print once where the program
+  # printed at each call)
+  g.pw_false = pure_from(g.pscan, false, false)
 
 fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
   let pw = pure_why(items, false)

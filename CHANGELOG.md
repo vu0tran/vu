@@ -54,11 +54,25 @@ release builds named renamed lets in errors (`'x__u4' can't be modified`) and th
 gave a const's message instead of the counter's: fixed (unr_demangle; such a loop isn't written out).
 Round 2 (shift and division of the counter, max/abs, 2x2x2 nests, 8 and 9 passes, Float sums, a var set
 in a match arm, a while or through &) found nothing.
+Round 3 (an independent review, against the parent compiler and --debug) found four, fixed:
+- a body's let was renamed at every mention of its name, so a match arm's binding `A(t)` before `let t`,
+  a call of a function `t` before it, or a global const `t` read before it became `t__urN` (unknown
+  name). A let is now renamed only when nothing before it in the body mentions its name and nothing
+  after it binds or calls it (unr_rename_ok), and only from its statement on; otherwise the passes keep
+  the name, each in its own scope. tests/targeted/6140_unroll_arm_binding.vu, 6141, 6142.
+- `d.bump()` of a method with a var self on the counter gave a const's error instead of the counter's:
+  a counter used as a receiver isn't written out (6143_unroll_counter_receiver.vu). The demangling also
+  handles an error's display form `t.urN`.
+- An older bug made visible: a function that eprints and goes on was "pure, aborting" for computing a
+  call once (once_call), at compile time (ce_fns) and sharing calls (cse_key), so `f(3)` in a loop, or
+  `f(d)` once written out, eprinted once instead of every time. g.pw_false is now the strict purity
+  (pure_from with eprint not an abort); only autopar's chunks take eprint as an abort, as before.
+  tests/run_cli.sh checks the count of eprints.
 
 Broad comparison against vu-fast-ten (86 programs: bench/llm, bench/lib, bench/workloads): only the two
-Sonnet lifes changed (v2's 0.729G -> 0.365G instructions, 0.200G -> 0.145G cycles); Sonnet topo and v2
-brackets +1.3%, knucleotide and wordfreq -7% and -1% with identical C (noise); every output the same.
-Suites: targeted 2178/2178, TSan 136/136.
+Sonnet lifes changed (v2's 0.729G -> 0.364G instructions, 0.193G -> 0.141G cycles); four others moved
+1-2% with identical C (noise); every output the same (rerun after round 3).
+Suites: targeted 2182/2182, TSan 136/136, run_cli 93/94 (the failure is --static, which macOS can't do).
 
 ## Wrapped indexes and 0/1 grids read without checks (bench/llm life: Haiku -21% cycles, Opus -18%)
 

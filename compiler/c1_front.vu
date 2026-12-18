@@ -232,14 +232,18 @@ fn inst_disp(name: Str, i: Int) -> Str:
 # x__urN and its counter's values x__urkN or x__urkmN.
 fn unr_demangle(m: Str) -> Str:
   # (a name written with __ is refused as it was written)
-  if not m.contains("__ur") or m.contains("can't contain '__'"): return m
+  if not (m.contains("__ur") or m.contains(".ur")) or m.contains("can't contain '__'"): return m
   var out = ""
   var i = 0
   while i < m.len:
-    if i + 4 < m.len and m[i] == '_' and m[i + 1] == '_' and m[i + 2] == 'u' and m[i + 3] == 'r':
-      var j = i + 4
+    # (as the C names it, x__ur3, or as an error shows a name with __, x.ur3)
+    var at = -1
+    if i + 4 < m.len and m[i] == '_' and m[i + 1] == '_' and m[i + 2] == 'u' and m[i + 3] == 'r': at = i + 4
+    elif i > 0 and i + 3 < m.len and m[i] == '.' and m[i + 1] == 'u' and m[i + 2] == 'r': at = i + 3
+    if at > 0:
+      var j = at
       if j < m.len and m[j] == 'k': j += 1
-      if j < m.len and m[j] == 'm' and j > i + 4: j += 1
+      if j < m.len and m[j] == 'm' and j > at: j += 1
       let d0 = j
       while j < m.len and m[j] >= '0' and m[j] <= '9': j += 1
       let endok = j >= m.len or not (m[j] == '_' or (m[j] >= '0' and m[j] <= '9') or (m[j] >= 'a' and m[j] <= 'z') or (m[j] >= 'A' and m[j] <= 'Z'))
