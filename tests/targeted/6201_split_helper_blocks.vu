@@ -1,0 +1,41 @@
+# attack: lines_of-style helpers written in place in blocks walked without being rebuilt: calls nested in statements before the first one written in place, after it, in a block where none is (a call with a literal argument, not written in place), in a while and a match arm
+# expect: output 5,6,2,2,3,4,50,
+fn lines_of(text: Str) -> [Str]:
+  var ls = text.split("\n")
+  if text.len == 0 or text.endswith("\n"):
+    ls.truncate(ls.len - 1)
+  return ls
+
+fn count(xs: [Str]) -> Int:
+  var n = 0
+  for x in xs: n += x.len + 1
+  return n
+
+fn main():
+  let a = "p\nqq\n"
+  let b = "r\ns\nt"
+  var out: [Int] = []
+  if a.len > 0:
+    let x = lines_of(a)
+    out.push(count(x))
+  let y = lines_of(b)
+  out.push(count(y))
+  for i in 0..2:
+    if i == 1:
+      let z = lines_of(a)
+      out.push(z.len)
+  let w = lines_of("lit\nx\n")
+  out.push(w.len)
+  var k = 0
+  while k < 2:
+    let v = lines_of(b)
+    out.push(v.len + k)
+    k += 1
+  match k:
+    2:
+      let m = lines_of(a)
+      out.push(count(m) * 10)
+    _: out.push(-1)
+  var s = ""
+  for o in out: s += "{o},"
+  print(s)

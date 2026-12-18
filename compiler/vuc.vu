@@ -21158,6 +21158,9 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   var off = "0"
   var seen: {Str: Bool} = {}
   var inl = false
+  # (the else's words, found once: has_word on its text for each variable in scope read the text once
+  # per variable, 10% of building vlint)
+  let words = word_set(text)
   for hv in g.hh_back:
     for t in g.hh_back[hv].split("\n"):
       if text.find(t + " = ", 0) >= 0: inl = true
@@ -21174,7 +21177,7 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
       else:
         cty = ct(g, g.vars[v].ty)
         if g.vars[v].ptr: cty = cty + " *"
-      if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
+      if c == "" or c in seen or not is_name_start(c[0]) or not (c in words if all_name_chars(c) else has_word(text, c)): continue
       seen[c] = true
       # (a let of an Int literal, as a pipeline's start, 0: the literal there, not a copy through the
       # block. Each value copied in costs clang 15 of a function's inlining budget: bench/mem/rays'
@@ -21215,18 +21218,15 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   # (a temporary of the caller's named in the else but not one of its variables, as the flag a split's
   # views are copied under when its text changes: temporaries' names are unique in a function, so one
   # also in the code before the else is the caller's, and the else stays inline)
+  # (the else's temporaries first, then one pass over the code before it for any of them: a has_word
+  # over the whole function so far for each temporary was quadratic in a long function)
   if not inl:
-    let before = join(g.lines, "\n")
-    var i = 0
-    while i < text.len and not inl:
-      let at = text.find("_t", i)
-      if at < 0: break
-      var j = at + 2
-      while j < text.len and text[j] >= '0' and text[j] <= '9': j += 1
-      let wordy = at > 0 and (is_name_start(text[at - 1]) or (text[at - 1] >= '0' and text[at - 1] <= '9'))
-      let tail = j < text.len and (is_name_start(text[j]) or text[j] == '_')
-      if j > at + 2 and not wordy and not tail and has_word(before, text[at..j]): inl = true
-      i = j
+    let temps = temp_words(text)
+    if temps.len > 0:
+      let before = join(g.lines, "\n")
+      let bt = temp_words(before)
+      for t in temps:
+        if t in bt: inl = true
   if inl:
     for l in wl: g.lines.push(l)
     close(&g)
@@ -27577,6 +27577,42 @@ fn par_check_owned(g: G, ta: Str, cnt: Str, step: Str) -> Str:
   return join(out, " && ")
 
 # Whether identifier w appears in C text t as a whole word.
+# The temporaries' names (_t and digits, a whole word) t names
+fn temp_words(t: Str) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  var i = 0
+  while i < t.len:
+    let at = t.find("_t", i)
+    if at < 0: break
+    var j = at + 2
+    while j < t.len and t[j] >= '0' and t[j] <= '9': j += 1
+    let wordy = at > 0 and (is_name_start(t[at - 1]) or (t[at - 1] >= '0' and t[at - 1] <= '9'))
+    let tail = j < t.len and (is_name_start(t[j]) or t[j] == '_')
+    if j > at + 2 and not wordy and not tail: out[t[at..j]] = true
+    i = j
+  return out
+
+# The words of t (its longest runs of name characters): w in word_set(t) is has_word(t, w) for a w
+# made of name characters only, for any number of w after one pass over t.
+fn word_set(t: Str) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  var i = 0
+  while i < t.len:
+    if not is_name_char(t[i]):
+      i += 1
+      continue
+    var j = i + 1
+    while j < t.len and is_name_char(t[j]): j += 1
+    out[t[i..j]] = true
+    i = j
+  return out
+
+fn all_name_chars(w: Str) -> Bool:
+  if w.len == 0: return false
+  for i in 0..w.len:
+    if not is_name_char(w[i]): return false
+  return true
+
 fn has_word(t: Str, w: Str) -> Bool:
   var i = t.find(w)
   while i >= 0:
@@ -38034,18 +38070,33 @@ fn lsh_declares(e: Node, hs: {Str: Node}) -> Bool:
   return false
 
 fn lsh_block(var g: G, var b: Node, hs: {Str: Node}):
+  # (statements walked in place, and the block rebuilt only once a call expands: copying every
+  # statement's tree at every level of nesting cost more than the rest of the pass)
   var out: [Node] = []
   var changed = false
   for i in 0..b.kids.len:
+    if not lsh_cand(b.kids[i], hs):
+      for j in 0..b.kids[i].kids.len: lsh_block(&g, &b.kids[i].kids[j], hs)
+      if changed: out.push(copy_node(b.kids[i]))
+      continue
     var st = copy_node(b.kids[i])
     let ex = lsh_expand(&g, st, hs)
     if ex.len > 0:
+      if not changed:
+        for k in 0..i: out.push(copy_node(b.kids[k]))
+        changed = true
       for x in ex: out.push(copy_node(x))
-      changed = true
     else:
       for j in 0..st.kids.len: lsh_block(&g, &st.kids[j], hs)
-      out.push(st)
-  if changed or b.kids.len > 0: b.kids = out
+      if changed: out.push(st)
+      else: b.kids[i] = st
+  if changed: b.kids = out
+
+# (the start of lsh_expand's test: let x = f(...) for a helper f)
+fn lsh_cand(st: Node, hs: {Str: Node}) -> Bool:
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]"): return false
+  let c = st.kids[0]
+  return c.k == "call" and c.kids.len == 2 and c.kids[0].k == "name" and c.kids[0].name in hs
 
 # let x = f(a) for a helper f: its body's statements for this call, or none
 fn lsh_expand(var g: G, st: Node, hs: {Str: Node}) -> [Node]:
@@ -38188,9 +38239,22 @@ fn lfl_trunc(st: Node, ls: Str) -> Bool:
   let f = m.kids[0]
   return f.k == "field" and f.name == "len" and f.kids.len == 1 and f.kids[0].k == "name" and f.kids[0].name == ls
 
+# (a let of a name's split, the start of the shapes lfl_block, hdr_at and spl_at rewrite: tested on
+# the statement in place, before anything is copied)
+fn split_let_cand(st: Node) -> Bool:
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return false
+  let e = st.kids[0]
+  return e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"
+
 fn lfl_block(var g: G, var b: Node):
   for j in 0..b.kids.len: lfl_block(&g, &b.kids[j])
   if b.k != "block": return
+  # (a block with no split let is left as it is: rebuilding it copied every statement's tree, at every
+  # level of nesting, 9% of a check of the compiler's own source)
+  var any = false
+  for k in 0..b.kids.len:
+    if split_let_cand(b.kids[k]): any = true
+  if not any: return
   var out: [Node] = []
   var i = 0
   while i < b.kids.len:
@@ -38353,6 +38417,7 @@ fn hdr_block(var g: G, var b: Node):
 
 # The rewrite at b.kids[i], if it applies there (b.kids changed in place)
 fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
+  if not split_let_cand(b.kids[i]): return false
   let st = copy_node(b.kids[i])
   if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return false
   let e = st.kids[0]
@@ -39077,6 +39142,7 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, 
   for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep, base)
 
 fn spl_at(var g: G, var b: Node, i: Int):
+  if not split_let_cand(b.kids[i]): return
   let st = copy_node(b.kids[i])
   if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return
   var e = copy_node(st.kids[0])
@@ -39225,7 +39291,12 @@ fn vsl_rw(var g: G, e: Node, bn: Str, tx: Str, an_: Str, bn_: Str) -> [Node]:
   out.push(c)
   return out
 
+# (vsl_at's start, tested in place before the statement is copied)
+fn vsl_cand(st: Node) -> Bool:
+  return st.k == "let" and st.flag and st.kids.len == 1 and st.kids[0].k == "name"
+
 fn vsl_at(var g: G, var b: Node, i: Int):
+  if not vsl_cand(b.kids[i]): return
   let st = copy_node(b.kids[i])
   if st.k != "let" or not st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "Str") or st.name == "": return
   if st.kids[0].k != "name": return

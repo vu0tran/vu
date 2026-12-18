@@ -13739,6 +13739,9 @@ VU_FN void fn_append_interp(T_G *restrict v_g, T_Node *restrict v_rhs, vu_str *r
 VU_FN VU_CLONE void fn_append_pieces(T_G *restrict v_g, T_Node *restrict v_rhs, vu_str *restrict v_target);
 VU_FN bool fn_has_orelse(T_Node *restrict v_e);
 VU_FN vu_str fn_par_check_owned(T_G *restrict v_g, vu_str *restrict v_ta, vu_str *restrict v_cnt, vu_str *restrict v_step);
+VU_FN M3_StrBool fn_temp_words(vu_str *restrict v_t);
+VU_FN M3_StrBool fn_word_set(vu_str *restrict v_t);
+VU_FN bool fn_all_name_chars(vu_str *restrict v_w);
 VU_FN bool fn_has_word(vu_str *restrict v_t, vu_str *restrict v_w);
 VU_FN VU_CLONE bool fn_stack_list_ok(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
 VU_FN int64_t fn_stack_count(T_G *restrict v_g, T_Node *restrict v_e);
@@ -14266,6 +14269,7 @@ VU_FN bool fn_lsh_plain(T_Node *restrict v_e, vu_str *restrict v_p, vu_str *rest
 VU_FN VU_CLONE void fn_lsh_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN bool fn_lsh_declares(T_Node *restrict v_e, M3_StrS_Node *restrict v_hs);
 VU_FN VU_CLONE void fn_lsh_block(T_G *restrict v_g, T_Node *restrict v_b, M3_StrS_Node *restrict v_hs);
+VU_FN bool fn_lsh_cand(T_Node *restrict v_st, M3_StrS_Node *restrict v_hs);
 VU_FN VU_CLONE L_S_Node fn_lsh_expand(T_G *restrict v_g, T_Node *restrict v_st, M3_StrS_Node *restrict v_hs);
 VU_FN VU_CLONE void fn_lsh_rename(T_Node *restrict v_e, vu_str *restrict v_p, vu_str *restrict v_a, vu_str *restrict v_l, vu_str *restrict v_x, int64_t v_line);
 VU_FN VU_CLONE void fn_lfl_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
@@ -14277,6 +14281,7 @@ VU_FN bool fn_lfl_last_empty(T_Node *restrict v_c, vu_str *restrict v_ls);
 VU_FN bool fn_lfl_len_of(T_Node *restrict v_e, vu_str *restrict v_ls);
 VU_FN bool fn_lfl_last_of(T_Node *restrict v_e, vu_str *restrict v_ls);
 VU_FN bool fn_lfl_trunc(T_Node *restrict v_st, vu_str *restrict v_ls);
+VU_FN bool fn_split_let_cand(T_Node *restrict v_st);
 VU_FN VU_CLONE void fn_lfl_block(T_G *restrict v_g, T_Node *restrict v_b);
 VU_FN VU_CLONE void fn_hdr_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN bool fn_hdr_is_len(T_Node *restrict v_e, vu_str *restrict v_ls);
@@ -14342,6 +14347,7 @@ VU_FN bool fn_vsl_bound(T_Node *restrict v_e, vu_str *restrict v_tx);
 VU_FN bool fn_vsl_pre(T_Node *restrict v_e, vu_str *restrict v_bn, vu_str *restrict v_tx);
 VU_FN bool fn_vsl_reads(T_Node *restrict v_e, vu_str *restrict v_bn);
 VU_FN L_S_Node fn_vsl_rw(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_bn, vu_str *restrict v_tx, vu_str *restrict v_an_, vu_str *restrict v_bn_);
+VU_FN bool fn_vsl_cand(T_Node *restrict v_st);
 VU_FN VU_CLONE void fn_vsl_at(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
 VU_FN bool fn_vsl_has_slice(T_Node *restrict v_e, vu_str *restrict v_bn, vu_str *restrict v_tx);
 VU_FN bool fn_vsl_assigns_only(T_Node *restrict v_e, vu_str *restrict v_bn, vu_str *restrict v_tx);
@@ -180519,4 +180525,4 @@ VU_FN VU_CLONE bool fn_s_match(T_G *restrict v_g, T_Node *restrict v_n) {
     #line 18519 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 346397413 */
+#include "vuc_seed_tail.h" /* 3619670004 */

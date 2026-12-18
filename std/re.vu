@@ -1160,6 +1160,10 @@ fn build_dfa(r: Regex, prog: [Inst], reps: [Int], forward: Bool, anchored: Bool)
     ctxs.push(c)
   var rmarks = new_marks(prog.len)
   var cmarks = new_marks(prog.len)
+  # (a position's threads and the live ones, kept from one symbol to the next: made new for each, they
+  # were two lists per state and symbol)
+  var here: [Int] = []
+  var live: [Int] = []
   var q = 0
   while q < lists.len:
     if (q + 1) * nsym > MAX_DFA_CELLS: fail "too big"
@@ -1174,12 +1178,12 @@ fn build_dfa(r: Regex, prog: [Inst], reps: [Int], forward: Bool, anchored: Bool)
         if sym < nc: rep_cp = reps[sym]
         let word_sym = sym < nc and is_word_cp(rep_cp)
         # this position's threads: those carried, then (while starting) a new one at the lowest priority
-        var here: [Int] = []
+        here.truncate(0)
         rmarks.gen += 1
         resolve(prog, lists[q], forward, ctxs[q], sym, word_sym, nl, end, &here, &rmarks, &cmarks)
         if starting[q]: resolve(prog, first, forward, ctxs[q], sym, word_sym, nl, end, &here, &rmarks, &cmarks)
         var acc = false
-        var live: [Int] = []
+        live.truncate(0)
         for pc in here:
           if prog[pc].op == MATCH:
             acc = true
@@ -1201,14 +1205,16 @@ fn build_dfa(r: Regex, prog: [Inst], reps: [Int], forward: Bool, anchored: Bool)
           elif word_sym: nctx2 = C_WORD
           else: nctx2 = C_OTHER
         let next_start = forward and not anchored and starting[q] and not acc
-        var key = state_key(next, next_start, nctx2)
-        if not (key in ids):
-          ids[key] = lists.len
+        let key = state_key(next, next_start, nctx2)
+        var id = ids.get(key, -1)
+        if id < 0:
+          id = lists.len
+          ids[key] = id
           lists.push(next)
           starting.push(next_start)
           ctxs.push(nctx2)
-        if round == 0: d.trans.push(ids[key])
-        else: uncut_row.push(ids[key])
+        if round == 0: d.trans.push(id)
+        else: uncut_row.push(id)
     if q == 0: d.first_uncut = uncut_row
     elif uncut_row.len > 0:
       for x in uncut_row: d.first_uncut.push(x)
@@ -1241,16 +1247,15 @@ fn byte_table(r: Regex, var d: Dfa, with_idle: Bool):
       bt[st * 128 + b] = x
   d.bt = bt
 
+# (built in place: a string per thread and a list of them joined made the key 40% of a compile)
 fn state_key(l: [Int], start: Bool, ctx: Int) -> Str:
   var key = "{ctx}"
   if start: key += "s:"
   else: key += ":"
-  return key + ",".join(int_strs(l))
-
-fn int_strs(xs: [Int]) -> [Str]:
-  var out: [Str] = []
-  for x in xs: out.push("{x}")
-  return out
+  for i in 0..l.len:
+    if i > 0: key += ","
+    key += "{l[i]}"
+  return key
 
 # Where the match the VM would find ends (forward DFA from `from`), or -1 if there's none.
 # skip_first: a match that would end at from (an empty one) doesn't count. stop >= 0: when nothing is
