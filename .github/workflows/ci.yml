@@ -1,4 +1,6 @@
-# Every push: the tests on Linux (x86-64, ARM64) and macOS (ARM64), as parallel jobs per platform:
+# Every push: the tests on Linux ARM64 and macOS (ARM64), as parallel jobs per platform (Linux x86-64 is
+# the gate's: gate.yml runs every suite these groups run there, so running them here too was 112 of a
+# full run's 486 job-minutes, and it held the plan's 20 concurrent jobs while these queued):
 #   core      the compiler from its seed and to a fixed point, the examples, memoization, libraries
 #   targeted1-4  the targeted tests (several at a time), a quarter each
 #   services  PostgreSQL and the backend modules (Linux), std/ai against fake model APIs
@@ -23,7 +25,7 @@ permissions:
 jobs:
   # The test matrix. A pull request runs only the groups its changed files need (tests/ci_select.py:
   # docs only, none; only tool folders such as golint/ and ts/, core; anything else, every group), and
-  # a draft runs at most core on Linux x86-64 (agents open many drafts, and each full matrix would fill
+  # a draft runs at most core on Linux ARM64 (agents open many drafts, and each full matrix would fill
   # the plan's concurrent jobs). Marking a draft ready, a push to main and a manual run get the full
   # matrix, with the same job names. (The targeted tests run as 4 jobs and the split builds as 3, with
   # run_split.sh dealing its checks to all 3, so a run takes as long as its longest group, not the sum.)
@@ -51,10 +53,10 @@ jobs:
           full = ["core", "services", "mcp", "fetch", "split", "targeted1", "targeted2", "targeted3", "targeted4", "split2", "split3"]
           g = os.environ["G"]
           groups = full if g == "all" else [x for x in json.loads(g) if x in full]
-          oses = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]
+          oses = ["ubuntu-24.04-arm", "macos-15"]
           if os.environ.get("DRAFT") == "true":
               groups = [x for x in groups if x == "core"]
-              oses = ["ubuntu-24.04"]
+              oses = ["ubuntu-24.04-arm"]
           m = {"os": oses, "group": groups or ["core"]}
           ex = []
           if "macos-15" in oses and "fetch" in groups:
