@@ -1,0 +1,10 @@
+# attack: a written-out loop renames its body's lets apart (x__urN); a compile error still names x as written
+# expect: reject 'x' can't be modified; declare it with 'var' instead of 'let'
+fn main():
+  var s = 0
+  for i in 0..4:
+    for d in 0..3:
+      let x = d + i
+      x = 2
+      s += x
+  print("{s}")

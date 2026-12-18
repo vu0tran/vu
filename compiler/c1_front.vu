@@ -228,8 +228,31 @@ fn inst_disp(name: Str, i: Int) -> Str:
   if is_digit(name[0]): return "(" + join(targs, ", ") + ")"
   return disp(name[0..i]) + "[" + join(targs, ", ") + "]"
 
-fn report(ctx: Ctx, where: Int, msg: Str):
+# A name as the program wrote it: a loop written out (unr_inline in c5_build.vu) renames its body's lets
+# x__urN and its counter's values x__urkN or x__urkmN.
+fn unr_demangle(m: Str) -> Str:
+  # (a name written with __ is refused as it was written)
+  if not m.contains("__ur") or m.contains("can't contain '__'"): return m
+  var out = ""
+  var i = 0
+  while i < m.len:
+    if i + 4 < m.len and m[i] == '_' and m[i + 1] == '_' and m[i + 2] == 'u' and m[i + 3] == 'r':
+      var j = i + 4
+      if j < m.len and m[j] == 'k': j += 1
+      if j < m.len and m[j] == 'm' and j > i + 4: j += 1
+      let d0 = j
+      while j < m.len and m[j] >= '0' and m[j] <= '9': j += 1
+      let endok = j >= m.len or not (m[j] == '_' or (m[j] >= '0' and m[j] <= '9') or (m[j] >= 'a' and m[j] <= 'z') or (m[j] >= 'A' and m[j] <= 'Z'))
+      if j > d0 and endok:
+        i = j
+        continue
+    out += m[i..i + 1]
+    i += 1
+  return out
+
+fn report(ctx: Ctx, where: Int, m0: Str):
   let line = lnum(where)
+  let msg = unr_demangle(m0)
   if line == 0 and not ctx.json:
     eprint(ctx.path + ": error: " + msg)
     exit(1)

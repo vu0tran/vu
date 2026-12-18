@@ -6767,6 +6767,7 @@ type RCtx:
   ewrites: {Str: IV}     # list -> the range of the values written into it (not ok: unknown)
   lmod: {Str: RIdx}      # let l = x % m (x >= 0, m steady): l -> m's C (cond) and what x >= 0 relies on
   lits: {Str: IV} = {}   # elem_facts: vars only ever assigned Int literals -> the hull of those (ef_lit_vars)
+  flow: {Str: Bool} = {} # vars followed statement by statement (rp_flow)
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -7104,6 +7105,7 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     elif c.facts and st.flag and st.name in c.lits and r.ok and (st.ty == "" or st.ty == "Int") and not (st.name in s.changed or st.name in s.inc or st.name in s.dec):
       let lv = c.lits[st.name]
       env[st.name] = iv_mk(min(r.lo, lv.lo), max(r.hi, lv.hi), r.deps, [])
+    elif c.depth == 0 and st.flag and st.name in c.flow: env[st.name] = r
     elif (st.flag and (st.name in assigned or st.name in s.changed or st.name in s.inc or st.name in s.dec)) or (st.ty != "" and st.ty != "Int"): env[st.name] = iv_top()
     else: env[st.name] = r
     return
@@ -7127,14 +7129,46 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     let r = rp_bin(&c, st.id, m, op, iv_copy(c.hyp[x]), r0)
     rp_hyp_set(&c, x, r)
     return
+  if k == "assign" and c.depth == 0 and st.kids.len == 2 and st.kids[0].k == "name" and st.kids[0].name in c.flow and st.kids[0].name in env:
+    # (a var followed in order: its range here is its value's)
+    let x = st.kids[0].name
+    let r0 = rp_expr(g, &c, s, st.kids[1], &env)
+    if st.op == "=":
+      env[x] = r0
+      return
+    let op = st.op[0..st.op.len - 1]
+    var m = ""
+    if op == "+" or op == "-": m = "+"   # (s_assign adds or subtracts without a check)
+    env[x] = rp_bin(&c, st.id, m, op, iv_copy(env[x]), r0)
+    return
   if k == "if":
     rp_expr(g, &c, s, st.kids[0], &env)
+    var ends: [{Str: IV}] = []
     for bi in 1..st.kids.len:
       var benv: {Str: IV} = {}
       for x, v in env: benv[x] = iv_copy(v)
       if st.flag2: benv[st.name] = iv_top()
       elif c.depth == 0: rp_narrow(g, &c, s, st.kids[0], bi == 1, &benv, st.kids[bi])
-      rp_block(g, &c, s, st.kids[bi], &benv, assigned)
+      var inner: {Str: IV} = {}
+      for x, v in benv: inner[x] = iv_copy(v)
+      for bst in st.kids[bi].kids: rp_stmt(g, &c, s, bst, &inner, assigned)
+      ends.push(inner)
+    # (a followed var after the if: any branch's value, or its value before when there's no else)
+    if c.depth == 0 and c.flow.len > 0:
+      var joined: {Str: IV} = {}
+      for x, v in env:
+        if not (x in c.flow): continue
+        var h = iv_copy(v)
+        if st.kids.len > 2:
+          if x in ends[0]: h = iv_copy(ends[0][x])
+          else: h = iv_top()
+        for be in ends:
+          var bv = iv_top()
+          if x in be: bv = iv_copy(be[x])
+          if not h.ok or not bv.ok: h = iv_top()
+          else: h = iv_mk(min(h.lo, bv.lo), max(h.hi, bv.hi), h.deps, bv.deps)
+        joined[x] = h
+      for x, v in joined: env[x] = iv_copy(v)
     return
   if k == "range":
     let a = rp_expr(g, &c, s, st.kids[0], &env)
@@ -7479,6 +7513,7 @@ fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan:
   let assigned: {Str: Bool} = {}
   var env: {Str: IV} = {}
   if c.clo > c.chi: return c
+  rp_flow(n.kids[n.kids.len - 1], s, n.name, &c.flow)
   rp_block(g, &c, s, n.kids[n.kids.len - 1], &env, assigned)
   var total: {Str: Int} = {}
   rp_count_assigns(n.kids[n.kids.len - 1], &total)
@@ -7487,6 +7522,51 @@ fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan:
     if c.hseen.get(x, 0) != total.get(x, 0): missed.push(x + "")
   for x in missed: c.viol[x] = true
   return c
+
+# The vars a loop's body declares (var x = e, no type or Int) whose every assignment is in the block
+# that declares them or in an if's branches within it (never in a nested loop, match, closure or other
+# block, so each runs at most once between the declaration and the end of its block), declared once
+# and never passed with &: rp_stmt follows their ranges in order (x += e from x's range then, not a box)
+# and joins them after an if. A body's `var cnt = 0` then `cnt += xs[..]` eight times (a neighbour count
+# written out, unr_inline in c5_build.vu) adds without checks when the elements' ranges bound the sum.
+fn rp_flow(b: Node, s: VScan, lv: Str, var out: {Str: Bool}):
+  var decl: {Str: Int} = {}
+  var asg: {Str: [Int]} = {}
+  var next = 0
+  for st in b.kids: rp_flow_walk(st, 0, &next, &decl, &asg)
+  for x, r in decl:
+    if r < 0 or x == lv or x in s.refd: continue
+    var ok = true
+    if x in asg:
+      for ar in asg[x]:
+        if ar != r: ok = false
+    if ok: out[x] = true
+
+# (reg: the region e is in; an if's branches stay in its region, any other node's parts are a new one)
+fn rp_flow_walk(e: Node, reg: Int, var next: Int, var decl: {Str: Int}, var asg: {Str: [Int]}):
+  if e.k == "let":
+    if e.flag and (e.ty == "" or e.ty == "Int") and e.name2 == "" and e.names.len == 0 and e.name != "":
+      if e.name in decl: decl[e.name] = -1
+      else: decl[e.name] = reg
+    elif e.name in decl: decl[e.name] = -1
+    for k in e.kids: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name":
+    var l: [Int] = []
+    if e.kids[0].name in asg: l = copy(asg[e.kids[0].name])
+    l.push(reg)
+    asg[e.kids[0].name] = l
+    for k in e.kids: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  if e.k == "if" and e.op == "" and not e.is_par:
+    for k in e.kids:
+      if k.k == "block":
+        for st in k.kids: rp_flow_walk(st, reg, &next, &decl, &asg)
+      else: rp_flow_walk(k, reg, &next, &decl, &asg)
+    return
+  next += 1
+  let r = next
+  for k in e.kids: rp_flow_walk(k, r, &next, &decl, &asg)
 
 fn rp_count_assigns(e: Node, var out: {Str: Int}):
   if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name": out[e.kids[0].name] = out.get(e.kids[0].name, 0) + 1
