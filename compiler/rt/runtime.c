@@ -3824,16 +3824,15 @@ VU_G VU_TL int vu_draining;
    loop with a small body (VU_UNROLL_LEN): n-body 15.2 -> 8.6 G instructions. On the outer loop too
    (VU_UNROLL_LENB, a bigger body), whole: then clang pairs the divisions and square roots of two
    bodies in one instruction, as Rust's n-body does: 0.739 -> 0.549 s on an AMD EPYC 9V45 (Rust 0.537)
-   and 1.133 -> 1.018 s on a Neoverse-N2 (clang 18), but 1.19 -> 1.50 s on an M1 (8.6 -> 13.3 G, with
-   Apple's clang and with clang 19 alike): not on Apple's arm64. gcc, on both loops: n-body 1.96 ->
-   1.41 s (M1, gcc 14), where only the inner one was 2.50 s and only the outer one 1.67 s. Not under
+   and 1.133 -> 1.018 s on a Neoverse-N2 (clang 18), and on an M1 Max 1.57G -> 0.95G cycles (n-body
+   10M steps; Apple's clang 21 and clang 19 alike; Rust 1.13G). (Apple's arm64 once had only the inner
+   one, from a measurement of 1.19 -> 1.50 s on an M1 with both: there the inner one alone now made the
+   loop 1.39 times as slow as with no pragma at all.) gcc, on both loops: n-body 1.96 -> 1.41 s (M1,
+   gcc 14), where only the inner one was 2.50 s and only the outer one 1.67 s. Not under
    AddressSanitizer, where gcc's whole unrolling reported a stack-use-after-scope that isn't one
    (VU_UNROLL16, below). */
 #define VU_PRAGMA_(x) _Pragma(#x)
 #if defined(VU_UNROLL_LEN)
-#elif defined(__clang__) && defined(__APPLE__) && defined(__aarch64__)
-#define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
-#define VU_UNROLL_LENB(n)
 #elif defined(__clang__)
 #define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
 #define VU_UNROLL_LENB(n) VU_PRAGMA_(clang loop unroll(full))
