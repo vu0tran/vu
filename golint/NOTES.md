@@ -253,6 +253,17 @@ settings.
   go_probe waits for that answer (`fastv`) before building. A fast run writes no markers and no
   snapshot: the next one diffs against the same build. A package with undefined names is never
   certain. `VGOLINT_T=1` prints `T fast check` and `T fast path` with the reason.
+  What cmd/compile rejects beyond go/types (its noder, walk and ssagen errors in Go 1.27.3's
+  src/cmd/compile) is refused, not checked: the language version (go.mod's go below 1.21, or a file
+  with a go1.N build constraint: vfy accepts nothing newer than go1.21's language); print/println of a
+  struct or array (walk: illegal types for operand); every type a body mentions over 64 KB, or a body
+  of over 20000 nodes (chan/map element too large, type too large, stack frame over 1 GB); directives
+  (in a changed body, before a new function: kind `e` in the shape; anywhere else they change the
+  shape); a body file that fparse.vu (go/parser's port) doesn't parse cleanly (parse.vu accepted `a,
+  b++`, `c, c <- 1` and `go 1`; it now reports them too); new function names that aren't ASCII and
+  lower case or `_` first (go/token.IsExported: a dot import elsewhere could see an upper-case
+  Unicode one). The rest of cmd/compile's own errors are for the runtime, cgo, assembly, wasm and
+  internal types, all refused before vfy runs.
   vfy.vu is a strict checker of one function body against tc's answers: it says "" only for what it
   checks fully as the compiler would (no generics, no local types or constants, labels, select,
   goto...), else why not. `VGOLINT_VFY=all` prints its answer for every function (`V` lines).

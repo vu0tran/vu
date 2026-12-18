@@ -890,7 +890,11 @@ that compile. Its soundness was checked with `tools/fast_harness.py`: 7860 seede
 bodies and new functions in copies of eight modules, the go command asked about every "certain"
 answer: one miss in the first round (a pointer to an interface taken as having its methods), fixed;
 none in the 5739 after. Over the module cache's 1079 modules, no package whose bodies it calls
-certain fails to build for a reason in a body.
+certain fails to build for a reason in a body. An independent attack then found 7 kinds of edit it
+wrongly called certain, all where cmd/compile rejects what go/types accepts or where vgolint's parser
+was lenient (the language version, print of a struct, size limits, directives before a new function,
+Unicode exported names, `a, b++`, `go 1`): each is refused now, with a gocase, and 6646 more
+mutations including those classes found no miss.
 
 Where the time goes now: a warm run is reading the sources, hashing them and reading one entry per
 package (x/net: 10 ms, 0.20 G). An edit or hook run lints the edited packages again (x/net's
