@@ -140,3 +140,32 @@ vu_str gl_write_mode(const vu_str *path, const vu_str *src, int64_t mode) {
   if (mi >= 0 && mi < n) buf[mi] = (char)tolower((unsigned char)buf[mi]);
   return vu_str_from(buf, n);
 }
+
+// A file's identity for the caches keyed by a program (vgolint itself, the go command): its path
+// with links resolved, device, inode, size and modification and change times ("" when it can't be
+// stat'ed). A rebuilt or replaced binary gets another.
+#include <stdio.h>
+vu_str gl_file_id(const vu_str *path) {
+  char *p = vu_cstr(path);
+  if (!p) return vu_str_from("", 0);
+  char real[PATH_MAX];
+  struct stat st;
+  if (!realpath(p, real) || stat(real, &st) != 0) {
+    free(p);
+    return vu_str_from("", 0);
+  }
+  free(p);
+  char buf[PATH_MAX + 160];
+#ifdef __APPLE__
+  long long ms = (long long)st.st_mtimespec.tv_sec, mn = (long long)st.st_mtimespec.tv_nsec;
+  long long cs = (long long)st.st_ctimespec.tv_sec, cn = (long long)st.st_ctimespec.tv_nsec;
+#else
+  long long ms = (long long)st.st_mtim.tv_sec, mn = (long long)st.st_mtim.tv_nsec;
+  long long cs = (long long)st.st_ctim.tv_sec, cn = (long long)st.st_ctim.tv_nsec;
+#endif
+  int n = snprintf(buf, sizeof buf, "%s\n%llu %llu %lld %lld.%09lld %lld.%09lld", real,
+                   (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                   (long long)st.st_size, ms, mn, cs, cn);
+  if (n < 0 || n >= (int)sizeof buf) return vu_str_from("", 0);
+  return vu_str_from(buf, (int64_t)n);
+}

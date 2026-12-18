@@ -12,11 +12,11 @@ this file says where things are. Keep it current when you move things.
 
 | file | what |
 |---|---|
-| `main.vu` | the CLI (`go list`'s build context and `go env` asked as two tasks while main walks the folders: `go_output`, `walk_roots`), `run`/`linters`/`config`/`cache` commands, workers, the per-package result cache (`spec_keys`: a package's key covers its sources and the lib hashes of its in-module imports; entries `p<key>` in the `vgolint3` format with a counts line) |
+| `main.vu` | the CLI (`go list`'s build context and `go env` asked as two tasks while main walks the folders: `go_output`, `walk_roots`), `run`/`linters`/`config`/`cache` commands, workers, the per-package result cache (`spec_keys`: a package's key covers its sources and the lib hashes of its in-module imports, and `config_key`: the config tree without the diff options and `--fix`; entries `p<key>` in the `vgolint3` format with a counts line, holding a package's issues before the diff filter, which run_lint applies as it gathers them, so diff and hook runs share them); the go command's answers kept between runs (`go_key`: `b<key>` the build context, `e<key>` go env; `self_digest`: `x<id>` vgolint's own binary's digest, by `gl_file_id` in sys_glue.c); a large package's late linters (staticcheck and after) on a helper thread with a `tc.sibling` Prog (`split_wanted`, `late_part`, `late_linters`; `Spec.split` when the run has twice as many cores as packages; `VGOLINT_SPLIT=0/1`) |
 | `cfg.vu`, `doc.vu`, `rx.vu` | golangci-lint's config file (YAML/TOML/JSON into one tree), Go regexps |
 | `load.vu`, `pkg.vu` | finding packages as `go list ./...` does; a package's files and issues |
 | `scan.vu`, `parse.vu`, `ast.vu`, `resolve.vu` | the Go scanner, parser, flat tree, go/parser's object resolution. An imported package's files are parsed with `skip` (tc.parse_src, add_src): function bodies skipped, and a composite literal with its type written keeps no elements (`[...]T` keeps them, for its length): nothing reads an imported package's values |
-| `tc.vu` | the type checker: `expr(&g, fs, pi, fi, n, hint)` gives an expression's type, `obj_type`, `under`, `core`, `type_str`, `load_pkg` (keyed by import path; in an external test `x_test`'s run, `x [test]` for x with its test files and `p [x.test]` for a package importing x, as go test recompiles them: `imports_xtest`); imported packages' cache on disk (`read_dep`, `ensure_file`, `# ---- the imported packages' cache`) |
+| `tc.vu` | the type checker: `expr(&g, fs, pi, fi, n, hint)` gives an expression's type, `obj_type`, `under`, `core`, `type_str`, `load_pkg` (keyed by import path; in an external test `x_test`'s run, `x [test]` for x with its test files and `p [x.test]` for a package importing x, as go test recompiles them: `imports_xtest`); imported packages' cache on disk (`read_dep`, `ensure_file`: a file's entry read once per run for every worker, through `mfile` by its absolute path, `# ---- the imported packages' cache`) |
 | `vet.vu`, `printf.vu` | govet's analyzers; `vet.Walk` (all nodes and parents of a package, shared with staticcheck). Suggested fixes: `pkg.fix_obj`/`pkg.fixes_json` build the JSON; refactor.DeleteStmt (`delete_stmt`) and refactor.AddImport (`ai_*`) live here, shared with inline. printf's wrappers include function literals assigned to a variable or field (`candidates`, `lit_var`, `var_callee`) |
 | `vet_ns.vu` | govet's non-default analyzers on the syntax and types (atomicalign, deepequalerrors, fieldalignment, findcall, httpmux, reflectvaluecompare, shadow, sortslice), each run when `main.vet_extra` turns it on, with `settings` |
 | `vet_inline.vu` | govet's inline (x/tools v0.50.0's passes/inline and internal/refactor/inline): `//go:fix inline` directives checked, constants and aliases, and calls: `analyze_callee` models the callee (a body `return exprs`, or a function with no results whose body is statements, or empty: `Ce.kind`), `inline_call` the caller (free names renamed or qualified, shadowing and version checks, parameters substituted or bound by a `var` declaration before statements, effects order, the strategies for each context, conversions where a type would change, imports added and removed). Text is printed as go/printer prints the new node (gofmt on a wrapper: `fmt_expr`, `fmt_stmts`), with go/printer's line break after a qualified result type's dot (`broken_selectors`) |
@@ -209,8 +209,30 @@ settings.
   its files' order, recursively), then `first_failing` (the runner's cancel: the packages estimated
   to fail first, `est_time`); `add_parse_issues` adds the parse errors of those packages.
   `tools/tc_cmp.sh VGOLINT DIR PKG...` compares a case folder under four linter sets, strict and not.
-- Other runs: `go_probe` (a task started with the workers, waited for before `report`) asks the go
-  command only when a package could fail to build: it reads the linted files' import clauses (from
+- Other runs with a types linter build the patterns too, as golangci-lint's loader always does, but
+  wait only at the end (`late` in run_lint, before the no-package check): without the result cache
+  (`--no-cache`, diff runs, no go.mod in the working folder) or in a workspace (`in_workspace`), the
+  strict command (`compile_cmd`) runs while the workers lint; with the cache, `go_probe` builds the
+  linted folders whose build marker is missing (`go list -e -export` with the patterns' flags, -test
+  included; markers `k<digest>` in the cache folder, one per folder and one for the whole run, written
+  when they build): the key is the folder's specs' keys (spec_keys: sources, in-module dependencies'
+  lib hashes, local replaces, go.mod/go.sum/VERSION/tags/config/binary), the hashes of the files build
+  constraints leave out, `built_env_key` (the go command's environment, its go env file, the flags,
+  vendor/modules.txt), the walk's names of the folder's other files (`load.Dir.other`), its assembly's
+  text (`dir_listing`) and what its `//go:embed` patterns can match (`embed_listing`). A failure there
+  runs the strict compile as below.
+- Setup failures (main): the build-context probe (`go list ... runtime`, now through `go_stdout` for
+  its status) failing means the go command can't load anything: `go_setup_fail` re-runs go/packages'
+  first queries (types: `go list -f "{{context.GOARCH}} {{context.Compiler}}" -- unsafe`, whose error
+  wins; syntax-only: the GO111MODULE=off version query, then the list itself) and prints golangci-lint's
+  `Running error: context loading failed: ...` (exit 3), after `goenv_failed`'s three lines when `go
+  env` fails too. An unknown GOARCH: go/packages' sizes error. GOMOD is asked (`module_mode_plain`
+  false: no go.mod above, GO111MODULE off/auto/odd, or a go env file setting it); empty means GOPATH
+  mode: gci's and gomod_salt's warnings. compiled_issues: the go command failing with no package
+  listed is fatal only for syntax-only linters (go/packages tolerates it with export data: no package,
+  exit 5). `cfg.check_go_version`: goutil.CheckGoVersion (run.go or go.mod above go1.27).
+- Syntax-only runs, and the cgo, cycle and missing-import checks: `go_probe` (a task started with the
+  workers, waited for before `report`) asks the go command only when a package could fail to build: it reads the linted files' import clauses (from
   main's sources in a cached run) and those of the module's packages they import, then decides: an
   import cycle (`has_cycle`, `test_cycle` for a package's own tests), an import of the module or the
   standard library with no folder, an imported package nothing builds in; the other modules'
@@ -226,7 +248,7 @@ settings.
   (`tc.in_cycle`, answered once in pfacts): working its facts out would ask the Memo for its own.
 - load.vu's `good_constraints` drops a file importing "C" when cgo is off (`@cgo=0`), as go/build.
 - `tools/gocases.sh VGOLINT` runs `tools/gocases/` (each folder a module, `.go.in` files, `args`,
-  `env`), plain and with CI=true, against `out.want` from `tools/gowant.sh GOLANGCI_LINT`; keep only
+  `env`, `_prime/`), plain, with CI=true and with the result cache (cold, then warm), against `out.want` from `tools/gowant.sh GOLANGCI_LINT`; keep only
   cases golangci-lint answers the same way on every run (one failing package, or one clearly first).
 
 ## Helpers in sc.vu
@@ -257,9 +279,10 @@ These read the session's scratch folder (`tools/env.sh` sets `$S` and Go's envir
 | `cmp_cfg.py`, `own_cmp.py` | any config; each repo's own config, printed blocks in order |
 | `scen.sh DIR ARGS...` | one command line, both tools: stdout, stderr, exit code |
 | `bench2.sh DIR...`, `bench_edit.sh` | wall time, cold and cached; after editing one file |
+| `bench_hook.sh MODULE N FILE...` | a pre-commit hook's run (`--fix --new-from-patch --whole-files`) on a git copy of a module, FILEs edited uniquely each run; `VG`, `GCL`, `CFG` |
 | `gen_lintersdb.py`, `gen_misspell.py`, `gen_ssadata.py`, `gen_zx.py` | generated tables (`gen_zx.py ZXCVBN_DIR OUT.vu`: zxcvbn-go v1.0.4's word lists and keyboards for gosec's G101) |
 | `parity.sh DIR ARGS...` | `GCL=` golangci-lint, `VGL=` vgolint: both in DIR with ARGS, text then JSON, stdout, stderr and exit code compared (`OUT=` keeps the outputs) |
-| `gocases.sh VGOLINT`, `gowant.sh GOLANGCI_LINT` | `tools/gocases/`: packages the go command can't build (cgo, cycles, missing imports), plain and CI=true, against golangci-lint's output |
+| `gocases.sh VGOLINT`, `gowant.sh GOLANGCI_LINT` | `tools/gocases/`: packages the go command can't build (cgo, cycles, missing imports, compile errors), the go command failing (go.mod/go.work, GOFLAGS, GOTOOLCHAIN, ...), no module, GOPATH mode; plain, CI=true and cached (cold, warm; `_prime/`: an edit after a clean run), against golangci-lint's output |
 | `variants.sh VGOLINT` | `tools/variants/` (an external test importing a package that imports the tested one) with -j 1 to 4: must find nothing |
 
 The x/ modules comparison (`gox/cmp.py`) is in the scratch folder too.
