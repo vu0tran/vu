@@ -1,0 +1,71 @@
+# attack: bytes that aren't UTF-8 (each one character, read by . and negated classes only) now share a class with the code points every instruction treats alike; newlines that end the text; search, fullmatch and finditer agree with Python's re on the text decoded with surrogateescape
+# expect: output 0:1 - 6 6 0:1 5:6 / 0:1 - 6 9 0:1 6:9 / 0:1 - 3 3 0:1 2:3 / 1:7 - 1 6 1:7 1:7 / 0:11 0:11 1 11 0:11 0:11 / 1:3 - 1 2 1:3 1:3 / 1:2 - 3 4 1:2 5:7 / 0:3 - 2 10 0:3 4:11 / 2:3 - 1 1 2:3 2:3 / 0:6 - 1 6 0:6 0:6 / 0:2 - 2 8 0:2 3:9 / 0:3 0:3 1 3 0:3 0:3 / 0:1 - 3 3 0:1 4:5 / - - 0 0 - / 0:2 - 1 2 0:2 0:2 / 5:6 - 1 1 5:6 5:6 / - - 0 0 - / 2:3 - 1 1 2:3 2:3 / 0:1 - 3 3 0:1 4:5 / 3:4 - 1 1 3:4 3:4 / 0:2 - 1 2 0:2 0:2 / 0:6 - 1 6 0:6 0:6 / - - 0 0 - / 0:3 0:3 1 3 0:3 0:3 / - - 0 0 - / 3:9 - 1 6 3:9 3:9 / - - 0 0 - / - - 0 0 - / 4:6 - 2 5 4:6 6:9 / - - 0 0 - / 5:7 - 1 2 5:7 5:7 / 6:10 - 1 4 6:10 6:10 / - - 0 0 -
+import re
+
+fn spans(r: re.Regex, m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  for k in 1..r.ngroups + 1:
+    parts.push("{m.groups[2 * k - 2]}:{m.groups[2 * k - 1]}")
+  return ",".join(parts)
+
+fn one(pat: Str, s: Str, ops: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var out: [Str] = []
+  if ops.find("s") >= 0:
+    if m = re.search(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("p") >= 0:
+    if m = re.prefix(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("f") >= 0:
+    if m = re.fullmatch(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("i") >= 0:
+    let ms = re.finditer(r, s)
+    var tot = 0
+    for m in ms: tot += m.end - m.start
+    if ms.len == 0: out.push("{ms.len} {tot} -")
+    else: out.push("{ms.len} {tot} {ms[0].start}:{ms[0].end} {ms[ms.len - 1].start}:{ms[ms.len - 1].end}")
+  return " ".join(out)
+
+fn raw(i: Int) -> Str:
+  if i == 0: return "a" + str([byte(255)]) + "b" + str([byte(0xC3)]) + "c" + str([byte(0x80)]) + "\n"
+  if i == 1: return str([byte(255), byte(254)]) + " x" + str([byte(0xC3), byte(0xA9), byte(0xE2), byte(0x82), byte(0xAC)]) + "\n\n"
+  return "ab" + str([byte(0xC3)])
+
+fn main():
+  var out: [Str] = []
+  out.push(one(".", raw(0), "sfi"))
+  out.push(one(".", raw(1), "sfi"))
+  out.push(one(".", raw(2), "sfi"))
+  out.push(one("[^a]+", raw(0), "sfi"))
+  out.push(one("[^a]+", raw(1), "sfi"))
+  out.push(one("[^a]+", raw(2), "sfi"))
+  out.push(one("\\W+", raw(0), "sfi"))
+  out.push(one("\\W+", raw(1), "sfi"))
+  out.push(one("\\W+", raw(2), "sfi"))
+  out.push(one("\\S+", raw(0), "sfi"))
+  out.push(one("\\S+", raw(1), "sfi"))
+  out.push(one("\\S+", raw(2), "sfi"))
+  out.push(one("[a-c]+", raw(0), "sfi"))
+  out.push(one("[a-c]+", raw(1), "sfi"))
+  out.push(one("[a-c]+", raw(2), "sfi"))
+  out.push(one(".$", raw(0), "sfi"))
+  out.push(one(".$", raw(1), "sfi"))
+  out.push(one(".$", raw(2), "sfi"))
+  out.push(one("\\w+\\b", raw(0), "sfi"))
+  out.push(one("\\w+\\b", raw(1), "sfi"))
+  out.push(one("\\w+\\b", raw(2), "sfi"))
+  out.push(one("[^\\n]+$", raw(0), "sfi"))
+  out.push(one("[^\\n]+$", raw(1), "sfi"))
+  out.push(one("[^\\n]+$", raw(2), "sfi"))
+  out.push(one("x.+", raw(0), "sfi"))
+  out.push(one("x.+", raw(1), "sfi"))
+  out.push(one("x.+", raw(2), "sfi"))
+  out.push(one("[é€]", raw(0), "sfi"))
+  out.push(one("[é€]", raw(1), "sfi"))
+  out.push(one("[é€]", raw(2), "sfi"))
+  out.push(one(".\\n", raw(0), "sfi"))
+  out.push(one(".\\n", raw(1), "sfi"))
+  out.push(one(".\\n", raw(2), "sfi"))
+  print(" / ".join(out))

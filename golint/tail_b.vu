@@ -1775,7 +1775,7 @@ fn gdl_unused_links(text: Str) -> [Str]:
     if not d.lused[i]: out.push(d.ltext[i] + "")
   return out
 
-fn gdl_match_name(text: Str, sym: Str) -> Bool:
+fn gdl_match_name(x: rx.Rx, text: Str, sym: Str) -> Bool:
   var head = text
   let nl = head.find("\n")
   if nl >= 0: head = head[0..nl]
@@ -1785,7 +1785,6 @@ fn gdl_match_name(text: Str, sym: Str) -> Bool:
   let tb = head.find("\t")
   if tb >= 0: head = head[0..tb]
   if head == sym: return true
-  let x = rx.compile("^(?:(A|a|AN|An|an|THE|The|the) )?(?P<symbol_name>.+?)\\b")
   if r = x.r:
     if m = re.search(r, text):
       if gs = re.group(m, text, 2): return gs == sym
@@ -1964,13 +1963,14 @@ fn godoclint(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
           has = has or (dc.trailing >= 0 and docs[dc.trailing].text != "") or (dc.parent >= 0 and docs[dc.parent].text != "")
         if not has: l.out.push(pkg.Issue(f.fi, dc.pos, L_, "symbol should have a godoc (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
   if "start-with-name" in on:
+    let swn_rx = rx.compile("^(?:(A|a|AN|An|an|THE|The|the) )?(?P<symbol_name>.+?)\\b")
     for f in files:
       if not gdl_file_ok(p, f, gc.tests.get("start-with-name", false), "start-with-name"): continue
       for dc in f.decls:
         if (not gdl_exported(dc) and not swn_private) or dc.name == "_" or dc.doc < 0: continue
         let d = docs[dc.doc]
         if d.text == "" or gdl_doc_off(d, "start-with-name") or dc.multi_name or gdl_has_deprecated(d.text): continue
-        if gdl_match_name(d.text, dc.name): continue
+        if gdl_match_name(swn_rx, d.text, dc.name): continue
         l.out.push(pkg.Issue(f.fi, d.pos, L_, "godoc should start with symbol name (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
   if "deprecated" in on:
     var seen: {Int: Bool} = {}

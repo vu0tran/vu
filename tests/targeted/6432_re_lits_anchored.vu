@@ -1,0 +1,60 @@
+# attack: patterns that are texts or | between texts (no DFA is built for them now): prefix and fullmatch compare the texts in the pattern's order (a|ab takes a; fullmatch takes the one that is the whole text), groups around them all, a non-ASCII text, an empty text to match against; with search and finditer, agreeing with Python's re
+# expect: output 0:7 0:7 0:7 1 7 0:7 0:7 / 0:7 0:7 - 1 7 0:7 0:7 / 2:9 - - 1 7 2:9 2:9 / - - - 0 0 - / - - - 0 0 - / 0:1 0:1 0:2 1 1 0:1 0:1 / 0:1 0:1 0:1 1 1 0:1 0:1 / - - - 0 0 - / 0:1 0:1 - 2 2 0:1 2:3 / 0:2 0:2 0:2 1 2 0:2 0:2 / 0:1 0:1 0:1 1 1 0:1 0:1 / 1:2 - - 1 1 1:2 1:2 / 0:3,0:3 0:3,0:3 0:6,0:6 1 3 0:3 0:3 / 0:3,0:3 0:3,0:3 0:3,0:3 1 3 0:3 0:3 / - - - 0 0 - / 0:1,0:1,0:1 0:1,0:1,0:1 0:2,0:2,0:2 1 1 0:1 0:1 / 0:1,0:1,0:1 0:1,0:1,0:1 0:1,0:1,0:1 1 1 0:1 0:1 / 0:2 0:2 0:3 1 2 0:2 0:2 / 0:2 0:2 0:2 1 2 0:2 0:2 / - - - 0 0 - / 0:4 0:4 0:4 1 4 0:4 0:4 / 0:4 0:4 - 1 4 0:4 0:4 / 1:5 - - 1 4 1:5 1:5 / 0:3 0:3 0:3 1 3 0:3 0:3 / 1:4 - - 1 3 1:4 1:4 / 0:3 0:3 0:3 1 3 0:3 0:3 / 0:1 0:1 - 1 1 0:1 0:1
+import re
+
+fn spans(r: re.Regex, m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  for k in 1..r.ngroups + 1:
+    parts.push("{m.groups[2 * k - 2]}:{m.groups[2 * k - 1]}")
+  return ",".join(parts)
+
+fn one(pat: Str, s: Str, ops: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var out: [Str] = []
+  if ops.find("s") >= 0:
+    if m = re.search(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("p") >= 0:
+    if m = re.prefix(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("f") >= 0:
+    if m = re.fullmatch(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("i") >= 0:
+    let ms = re.finditer(r, s)
+    var tot = 0
+    for m in ms: tot += m.end - m.start
+    if ms.len == 0: out.push("{ms.len} {tot} -")
+    else: out.push("{ms.len} {tot} {ms[0].start}:{ms[0].end} {ms[ms.len - 1].start}:{ms[ms.len - 1].end}")
+  return " ".join(out)
+
+fn main():
+  var out: [Str] = []
+  out.push(one("timeout", "timeout", "spfi"))
+  out.push(one("timeout", "timeouts", "spfi"))
+  out.push(one("timeout", "a timeout", "spfi"))
+  out.push(one("timeout", "", "spfi"))
+  out.push(one("timeout", "time", "spfi"))
+  out.push(one("a|ab", "ab", "spfi"))
+  out.push(one("a|ab", "a", "spfi"))
+  out.push(one("a|ab", "b", "spfi"))
+  out.push(one("a|ab", "abab", "spfi"))
+  out.push(one("ab|a", "ab", "spfi"))
+  out.push(one("ab|a", "a", "spfi"))
+  out.push(one("ab|a", "ba", "spfi"))
+  out.push(one("(foo|foobar)", "foobar", "spfi"))
+  out.push(one("(foo|foobar)", "foo", "spfi"))
+  out.push(one("(foo|foobar)", "fo", "spfi"))
+  out.push(one("((x|xy))", "xy", "spfi"))
+  out.push(one("((x|xy))", "x", "spfi"))
+  out.push(one("é|ée", "ée", "spfi"))
+  out.push(one("é|ée", "é", "spfi"))
+  out.push(one("é|ée", "e", "spfi"))
+  out.push(one("G104|G304|G307", "G307", "spfi"))
+  out.push(one("G104|G304|G307", "G304: x", "spfi"))
+  out.push(one("G104|G304|G307", "xG104", "spfi"))
+  out.push(one("\\.go", ".go", "spfi"))
+  out.push(one("\\.go", "a.go", "spfi"))
+  out.push(one("a\nb|c", "a\nb", "spfi"))
+  out.push(one("a\nb|c", "c\n", "spfi"))
+  print(" / ".join(out))

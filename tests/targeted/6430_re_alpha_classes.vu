@@ -1,0 +1,69 @@
+# attack: the DFAs' alphabet in classes (intervals every instruction treats alike, merged): case-folded words, overlapping and negated classes, classes against literals, non-ASCII ranges and characters of 2, 3 and 4 bytes, ., \s \w; search (with groups), fullmatch and finditer agree with Python's re
+# expect: output 0:30,23:30,-1:-1,-1:-1 - 1 30 0:30 0:30 / - - 0 0 - / 100:126 - 1 26 100:126 100:126 / - - 0 0 - / 47:68 - 3 39 47:68 109:113 / - - 0 0 - / 1:5 - 16 61 1:5 125:126 / 0:1 - 5 5 0:1 35:36 / 0:1 - 17 46 0:1 124:125 / 1:2 - 16 26 1:2 42:43 / 14:15 - 15 16 14:15 125:126 / 0:4 - 4 8 0:4 35:36 / 0:5 - 19 104 0:5 114:126 / 0:4 - 6 13 0:4 35:36 / 5:6 - 23 27 5:6 126:127 / 4:5 - 6 33 4:5 36:44 / 0:1 - 124 124 0:1 125:126 / 0:1 - 36 43 0:1 42:43 / 0:1 - 124 124 0:1 126:127 / 1:2 - 36 43 1:2 43:44 / - - 0 0 - / 15:17 - 2 4 15:17 18:20 / - - 0 0 - / 15:17 - 4 11 15:17 25:29 / - - 0 0 - / 21:24 - 2 7 21:24 25:29 / 0:5 - 20 107 0:5 114:126 / 0:4 - 13 31 0:4 42:43 / - - 0 0 - / 30:31 - 7 7 30:31 42:43 / 14:15 - 8 8 14:15 125:126 / 0:1 - 5 5 0:1 35:36 / - - 0 0 - / 1:3,1:2,2:3 - 1 2 1:3 1:3 / 116:118 - 1 2 116:118 116:118 / 8:10 - 2 3 8:10 11:12
+import re
+
+fn spans(r: re.Regex, m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  for k in 1..r.ngroups + 1:
+    parts.push("{m.groups[2 * k - 2]}:{m.groups[2 * k - 1]}")
+  return ",".join(parts)
+
+fn one(pat: Str, s: Str, ops: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var out: [Str] = []
+  if ops.find("s") >= 0:
+    if m = re.search(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("p") >= 0:
+    if m = re.prefix(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("f") >= 0:
+    if m = re.fullmatch(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("i") >= 0:
+    let ms = re.finditer(r, s)
+    var tot = 0
+    for m in ms: tot += m.end - m.start
+    if ms.len == 0: out.push("{ms.len} {tot} -")
+    else: out.push("{ms.len} {tot} {ms[0].start}:{ms[0].end} {ms[ms.len - 1].start}:{ms[ms.len - 1].end}")
+  return " ".join(out)
+
+fn main():
+  var out: [Str] = []
+  out.push(one("(?:[Ee][Rr][Rr][Oo][Rr]) [Rr][Ee][Tt][Uu][Rr][Nn] [Vv]alue of .((os\\.)?[Ss]td(out|err)\\..*|.*Close)", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("(?:[Ee][Rr][Rr][Oo][Rr]) [Rr][Ee][Tt][Uu][Rr][Nn] [Vv]alue of .((os\\.)?[Ss]td(out|err)\\..*|.*Close)", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[Ss][Ee][Ll][Ee][Cc][Tt] \\* [Ff][Rr][Oo][Mm] [Pp][Gg]_[a-z]+\\.\\w", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[Ss][Ee][Ll][Ee][Cc][Tt] \\* [Ff][Rr][Oo][Mm] [Pp][Gg]_[a-z]+\\.\\w", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[A-Z][A-Z ]+[A-Z]", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[A-Z][A-Z ]+[A-Z]", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[a-z]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[a-z]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[^a-z\\s]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[^a-z\\s]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[a-dA-D]+|[w-zW-Z]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[a-dA-D]+|[w-zW-Z]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[\\w.-]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[\\w.-]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[^\\w]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[^\\w]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one(".", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one(".", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[^a]", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[^a]", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[é-ü]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[é-ü]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[^\\x00-\\x7f]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[^\\x00-\\x7f]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[€😀]", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[€😀]", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("\\S+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("\\S+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[\\[\\]{{}}\\\\^$]+", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[\\[\\]{{}}\\\\^$]+", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("x|[a-c]|y|[x-z]", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("x|[a-c]|y|[x-z]", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("(a|A)(b|B)", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("(a|A)(b|B)", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  out.push(one("[0-9_]+[a-z]?", "Error return value of `f.Close` is not checked\nERROR RETURN VALUE OF os.Stdout.Write IS NOT CHECKED\nselect * FROM pg_catalog.x\n", "sfi"))
+  out.push(one("[0-9_]+[a-z]?", "aAbB zZ 09 _-. é ü € 😀 [x] {{y}} \\ ^ $\n", "sfi"))
+  print(" / ".join(out))

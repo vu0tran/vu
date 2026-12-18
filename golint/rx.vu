@@ -192,10 +192,9 @@ fn check(p: Str) -> Str:
   var err = ""
   let t = translate(p, &err)
   if err.len > 0: return err
-  match re.compile(t):
-    ok(r): return ""
-    err(msg): return "error parsing regexp: " + msg
-  return ""
+  let msg = re.check(t)   # (compile's error, without building the DFAs)
+  if msg == "": return ""
+  return "error parsing regexp: " + msg
 
 fn matches(x: Rx, s: Str) -> Bool:
   if not x.ok: return false

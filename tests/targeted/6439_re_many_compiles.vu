@@ -1,0 +1,55 @@
+# attack: 1,500 different patterns compiled one after another and then again on par threads (case-mixed alternations with counted classes, \b, texts with no DFA, (a|b)*a(a|b){n} up to n = 12, past the state limit): every match agrees with Python's re, and every DFA stays within its bounds (4,096 states, 50,000 cells, a byte table of at most 262,144 entries) whatever the alphabet's size
+# expect: output 1238340 1238340 bounded
+import re
+
+fn words() -> [Str]:
+  return ["alpha", "beta", "Gamma", "delta", "eps", "Zeta", "eta", "theta"]
+
+fn pat(i: Int) -> Str:
+  let w = words()
+  let a = w[i % 8]
+  let b = w[(i * 3 + 1) % 8]
+  let k = i % 5
+  if k == 0: return "(?:" + a + "|" + b + ")[a-z]{{{i % 4}}}\\b"
+  if k == 1: return "[" + a[0..1] + b[0..1].upper() + "]\\w*{i % 10}"
+  if k == 2: return a + "|" + b + "|x{i}"
+  if k == 3: return "\\b" + a[0..2] + "[^ ]{{0,{i % 6}}} \\d+"
+  return "(a|b)*a(a|b){{{i % 13}}}"
+
+fn text() -> Str:
+  let w = words()
+  var parts: [Str] = []
+  for i in 0..400:
+    var x = ""
+    for j in 0..i % 4: x += "xyz"[i % 3..i % 3 + 1]
+    var y = ""
+    for j in 0..i % 7: y += "ba"
+    parts.push(w[i % 8] + x + " " + w[(i + 3) % 8].upper() + "{i % 10} ab" + y + "a {i}")
+  return " ".join(parts)
+
+fn bounded(d: re.Dfa, nsym: Int) -> Bool:
+  return d.dead.len <= 4096 and d.trans.len <= 50000 and d.trans.len == d.dead.len * nsym and d.bt.len <= 262144
+
+fn score(r: re.Regex, t: Str) -> Int:
+  var s = 0
+  for m in re.finditer(r, t): s += 1 + m.end - m.start
+  return s
+
+fn main():
+  let t = text()
+  var tot = 0
+  var ok = true
+  for i in 0..1500:
+    let r = re.compile(pat(i)) else continue
+    tot += score(r, t)
+    let nsym = r.nclass + 2
+    if r.dfa and not (bounded(r.fwd, nsym) and bounded(r.anch, nsym) and bounded(r.rev, nsym)): ok = false
+  var each = [0] * 1500
+  par for i in 0..1500:
+    let r = re.compile(pat(i)) else continue
+    each[i] = score(r, t)
+  var tot2 = 0
+  for x in each: tot2 += x
+  var b = "bounded"
+  if not ok: b = "UNBOUNDED"
+  print("{tot} {tot2} " + b)

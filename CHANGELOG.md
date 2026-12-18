@@ -307,6 +307,92 @@ warm: the same within noise (x/tools 0.484 -> 0.472 G best of 7; uuid 0.125 -> 0
 the go command's build of every package overlapped with linting (x/tools CPU 1.66 -> 2.97 s, wall 0.36
 -> 0.62 s; uuid wall 0.06 -> 0.27 s); one file edited: the edited package built (x/tools
 `go/ssa/func.go` wall 0.18 -> 0.79 s, x/net `http2/frame.go` 0.11 -> 0.63 s).
+## std/re: compiling a pattern 7.5x cheaper; vgolint's result cache hits again
+
+Where the time went (instructions retired, `/usr/bin/time -l`): nearly all of `re.compile` was
+building its DFAs eagerly. Each pattern builds three (forward, anchored, reverse; a fourth for an
+inner literal) over one symbol per code-point interval the pattern mentions: case-folded patterns had
+50+ symbols, every state was found by a string key built for it, and each state's closure was
+recomputed for every symbol. In vgolint, compiling regexes was about 44% of a cached run with an
+exclusions config: exclusion and preset patterns were compiled twice (`rx.check` at config load,
+then `compile`), and several linters compile their settings' patterns per package. A lazy DFA or a
+process-wide pattern cache would need an API change (a Regex is read-only in `Shared` and `Memo`
+values, and Vu has no global mutable state), so the build itself got cheaper:
+
+- **A smaller alphabet.** Intervals every instruction treats alike share one class (`alphabet`,
+  `Regex.cmap`); word-character boundaries are split out only when the pattern has `\b` or `\B`; a
+  byte that isn't UTF-8 has a class of its own.
+- **States in a hash table.** Open addressing over the thread lists (`Sts`, compared in full), in place
+  of a string key per state.
+- **Less closure work.** A state's live threads and its accept test are computed once per context
+  kind; when a state has at most 62 live threads, each class gets a bitmask of the threads that take
+  it, and classes with the same mask share one successor (a memo per state).
+- **The byte table** keeps its 128-byte rows, filled class by class.
+- **Text patterns build no DFA.** A pattern that is text, or `|` between texts, is found with memmem;
+  anchored and full matches use `text_at`.
+- **A state cap.** `MAX_DFA_STATES = 4096` on top of the 50,000-cell cap: a pathological pattern gives
+  up building sooner and runs on the Pike VM.
+- **`re.check(pattern) -> Str`**: compile's error message, or `""`, without building the DFAs.
+  golint's `rx.check` uses it; godoclint's start-with-name pattern is compiled once per package
+  instead of once per doc comment (`gdl_match_name`).
+
+vgolint's result cache never hit, from two bugs, both fixed here:
+- **The time in the key.** Since goheader's `{{year}}` (aa9c8be6a), `prepare` put the current second in
+  the config tree, which is part of every package's key: each run wrote 49 new entries for
+  golang.org/x/net and read none. Only the year goes in the tree now.
+- **Fields with line breaks.** A record is one line of the cache file, and only the source and fix
+  fields had their line breaks escaped: an issue whose message (or another field) has several lines
+  split its record, and that package missed every time (35 of 49 packages with all linters on).
+  Every text field is escaped now (`proc.esc`, `proc.unesc`).
+
+Results (instructions retired; the base is main's std/re with the same vgolint cache fixes, so the
+cached rows measure std/re alone):
+
+| what | before | after |
+|---|---|---|
+| 63 vgolint-translated patterns compiled 30 times (micro-benchmark; same 19,290 matches) | 11.22G | 1.50G |
+| vgolint on golang.org/x/net, all linters, `--no-cache` | 51.70G | 48.30G |
+| same, all linters, exclusions config, `--no-cache` | 52.69G | 48.70G |
+| same, standard linters, exclusions config, cached (best of 2 warm runs) | 468M | 266M |
+| same, all linters, exclusions config, cached | 813M | 570M |
+| `(a\|b)*a(a\|b){8}` (compile and match) | 66.7M | 30.2M |
+| `\b(\w+\s*){20}` | 153M | 43M |
+| `x{1,1000}` | 62M | 28M |
+
+Before the cache fixes, a "cached" run with standard linters re-linted every package: 7.9-8.5G. The
+default config (no regexes) is about 7.27G either way. bench/re (finditer over 4 MB): all 20 patterns
+agree with Python, instructions from -3.6% (`\w+@\w+\.com`, 28.18M to 27.18M) to +1.7% (`[0-9]+ ms`,
+50.26M to 51.13M), most within 1%; one run each. vgolint's stdout, stderr and exit code were identical
+to the old binary's in four configs (default, all linters, and both exclusions configs) with the new
+std/re before the cache fixes; with the final build, stdout and exit code are identical to the base's in
+both exclusions configs on the first, second and third run, so a cached run prints what an uncached one
+does. vugrep (`grep/tests/compare.sh`, old against new): 320 of 320 identical. vknip on every
+knip/test case project: 146 of 146 identical (cases12.py didn't load). vlint and vtsc don't use
+std/re. A goheader `{{year}}` check gives the same issue as before, cached or not.
+
+Tests: `tests/run_re.sh` (Python 3.12) 3,102 passed; `run_re_inner.sh` 3,812 passed; targeted
+6430-6440; `tests/memory/re_compile.vu` (memory stays bounded over many compiles; the check reads /proc,
+so it was run on macOS only as a program). `tests/run_targeted.sh`: 2,255 passed, 0 failed; `CC=clang tests/run_mt.sh`: 140 passed, 0 failed.
+
+Attack rounds:
+- **Round 1** (6430 alphabet classes, 6431 `\b`/`\B`, 6432 text patterns anchored and full, 6433
+  `re.check` against compile's messages and against the old compile, 6434 the state cap and the
+  fallback): nothing in std/re. One mistake of my own (a repeat count over 1000 in an expectation).
+- **Round 2** (6435 a Shared list of patterns used by 8 tasks and a `par for`, clean under TSan with
+  VU_THREADS=8 three times; 6436 states with more than 62 live threads, 15,532 of them; 6437 bytes that
+  aren't UTF-8; 6438 states that differ only in thread order; 6439 1,500 compiles serially and in
+  parallel, every DFA within its caps; the memory test): nothing.
+- **Round 3** (6440 empty matches, NUL, U+10FFFF, a 150-class alphabet, `sub` and `split`): nothing.
+- **Round 4** (random patterns against Python's `re` with case pairs, `\n`-`\r` ranges, `\b`, `\B`, `^`,
+  `$` and non-ASCII ranges as atoms, 3 seeds of 3,000, and the old std/re run on the same inputs):
+  nothing in std/re. The old and new std/re gave identical output on all 9,000 cases. The 9 differences
+  from Python were all `\B` on the empty text, which Python before 3.14 never matches (RE2, Go and
+  std/re, old and new, do); the harness skips those, and cases where Python's backtracking takes over
+  2 s (it hung the first attempt of this round).
+
+Tried and dropped: a lazy DFA or a global pattern cache (as above); a byte table indexed by state and
+class (+12% instructions on bench/re's scans); dropping the byte table for the anchored and reverse
+DFAs (up to +12% on `\w+`).
 
 ## One-byte strings without a buffer, and a list's first buffer sized by its site
 
