@@ -1,0 +1,19 @@
+# attack: element facts from vars only ever assigned literals, if expressions and x = y moves: a large literal (2^62) in each must keep the sum's overflow check
+# expect: panic integer overflow
+fn main():
+  let n = 8
+  var g = [0] * n
+  var big = 0
+  for i in 0..n:
+    var v = 1
+    if i == 5: v = 4611686018427387904
+    g[i] = v
+  var h = [0] * n
+  for i in 0..n: h[i] = 4611686018427387904 if i % 2 == 0 else 0
+  var k = [0] * n
+  k = h
+  var s = 0
+  for i in 0..n - 2:
+    s = g[i] + g[i + 1] + k[i] + k[i + 2] + g[i + 2]
+    big += s % 7
+  print("{big} {s}")
