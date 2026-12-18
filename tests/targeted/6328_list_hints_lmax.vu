@@ -1,0 +1,27 @@
+# attack: hints at and past the pool's largest size ([Int] of 127/128/129/256/1000) and lists of large structs (never hinted)
+# expect: output 77334297
+type Big:
+  a, b, c, d, e, f, g, h: Int
+  s: Str
+
+fn ints(n: Int) -> Int:
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i * 3)
+  var t = 0
+  for x in xs: t += x
+  return t + xs.len
+
+fn bigs(n: Int) -> Int:
+  var bs: [Big] = []
+  for i in 0..n: bs.push(Big(i, i, i, i, i, i, i, i + 1, "b{i}"))
+  var t = 0
+  for b in bs: t += b.h + b.s.len
+  return t
+
+fn main():
+  var t = 0
+  for n in [128, 127, 129, 256, 0, 1, 2, 4, 5, 128, 3, 1000, 128, 7]:
+    t = (t * 31 + ints(n)) % 1000000007
+  for n in [1, 2, 5, 64, 3, 0, 9]:
+    t = (t * 31 + bigs(n)) % 1000000007
+  print("{t}")

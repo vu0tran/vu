@@ -7,6 +7,74 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## One-byte strings without a buffer, and a list's first buffer sized by its site
+
+Where the time went (instructions retired, `/usr/bin/time -l`, VU_THREADS=1, best of 3, inputs as in
+bench/llm at 1M lines): Haiku's calc ran 1.689G against its Rust twin's 1.134G; every other calc,
+tokenizer, csv, word-count and bracket program in bench/llm and bench/lib was already at or under its
+Rust twin. Haiku's tokenizer makes every token a one-byte string (`expr[i..i + 1]`, digits one at a
+time) and pushes it into a fresh `var tokens: [Str] = []` per line: per line about 30 pops and frees
+of a 16-byte string buffer and 3-4 grows of the list (4, 8, 16, 32: each a pool take, a copy and a
+give-back), read in `sample` and in the emitted C.
+
+- **One-byte strings are static text.** A piece of one byte (`s[i..i + 1]`), a copy of one made out
+  of line (`vu_str_dup_g`), and `chr(c)` under 0x80 point into `vu_byte1`, a table of all 256 one-byte strings (each byte
+  and a 0, 16 bytes of padding) with cap 0, as a literal: nothing taken, nothing freed, and every
+  change copies first, as it already did for literals (rt/runtime.c, `VU_STR1`). `var x = s[a..b]` and
+  `x = s[a..b]` (a string that may grow next: csvsum pads a fraction with zeros) still take a buffer of
+  their own (`vu_str_slice_own`, `g.slice_owned`), since the first change of static text copies it.
+- **A list's first buffer sized by its site.** `var xs: [T] = []` in a function, filled by pushes, gets
+  a static hint for its site (lh_site in c4_stmt.vu): the largest capacity its lists grew to (up to
+  VU_LMAX bytes, a pool size). Its first push (`vu_pushh_`/`vu_pushlh_`, rt/list.c) takes a buffer of
+  that capacity if the thread's free list of that size has one, and otherwise grows as before and notes
+  the capacity. Only freed memory is reused, never new memory taken: while a site's lists are kept, that
+  free list stays empty. A kept list can hold at most VU_LMAX (1024) bytes more than it would have.
+  Not for `[Byte]`/`[Bool]` (16 already fit: a bracket checker's per-line stack was +1.7% with a hint),
+  region lists while their region is on, lists with a spare or a bit form, or vu check's lean pass.
+  `vu_growh_` is out of line (inlined, it changed how clang compiled wordfreq's word loop). The hint is
+  read and written with relaxed atomics (sites shared by tasks and `par for`).
+
+Results against the old compiler (all 72 bench/llm and bench/lib programs built by both, outputs hashed
+and identical; instructions best of 3; memory peak RSS):
+
+| program | before | after | Rust | memory |
+|---|---|---|---|---|
+| vu_haiku/calc | 1.689G | 1.265G (-25.1%) | 1.134G | 15.3 MB, same (Rust 15.3) |
+| v2_vu_haiku/calc | 1.167G | 1.052G (-9.8%) | (no twin) | same |
+| vu_sonnet/calc | 0.796G | 0.781G (-1.9%) | 4.326G | same |
+| v2_vu_sonnet/calc | 0.712G | 0.696G (-2.2%) | | same |
+| vu/calc | 0.988G | 0.973G (-1.6%) | 2.800G | same |
+| v2_vu_haiku/csvsum, v2_vu_sonnet/csvsum | | -0.7% each | | same |
+
+Haiku's calc: 1.49x Rust's instructions before, 1.12x after (1.690G to 1.424G from the one-byte strings,
+-15.7%, then to 1.265G from the hints, -11.2%, measured by building the new C with the hints taken out); cycles 0.559G to 0.470G (Rust 0.344G).
+Programs that moved up by more than 0.3%: lib/json +0.8% (1.656G to 1.669G; best of 5 alone: +0.5%),
+vu_sonnet/wordfreq +0.6%, v2_vu/brackets +0.4%; nothing over 1%. Memory is the same on every program
+(bst's peak varies by 0.8 MB from run to run with either compiler). The compiler checking its own
+source: 2.114G to 2.106G instructions, 254 MB either way. A program built to cost memory (400k lines
+tokenized, every other line's list kept, lists of 0-39 tokens): 197.8 MB to 201.6 MB (+2%: kept
+lists start at the site's largest capacity), 1.40G to 1.30G instructions.
+
+Tried and dropped: the hint taken where the list is declared (Haiku's calc -30%, but a list left empty
+held a buffer: lib/json +1.2% instructions and +2% memory, the bracket checkers +3-6%); the hint read
+inline at the declaration with a relaxed atomic or volatile load, or passed by address to an inline
+helper (clang kept the list in memory: csvsum +2.6-3.5%); the last capacity instead of the largest
+(-10% only); a learned capacity with a shrink at return (didn't pay); growing 4x; a
+two-byte static table (128 KB); small strings stored inline in vu_str (too large a change of
+representation); the one-byte case in vu_str_dup's inline path and a one-byte copy without memcpy in
+vu_str_grow (with growh inlined, vu/wordfreq was +1.8%; each removal brought it down, to +0.1%).
+
+Tests: tests/targeted/6320-6328, each output computed by a Python model, each run through tests/try.sh
+(ASan/UBSan/LSan same output, C audited without warnings); 6323 under ThreadSanitizer (6 tasks and a
+par for sharing hint sites, lists sent through channels and freed on another thread): clean.
+Attack rounds: (1) one-byte strings changed every way a Str can be (+=, var parameters, fields, list
+elements, map keys and counts, reserve, upper, split, strip, padding, NUL bytes, comparisons): nothing
+(three expected values of mine were wrong, not the compiler); (2) hinted lists in trees, returned early,
+reassigned to [] and refilled, kept in lists of lists, sent across threads, in a generic function,
+filled through a var parameter: nothing; (3) hints at and past the pool's largest size and lists of
+large structs, slices of 1/2/16/17 bytes through multi-byte UTF-8: nothing.
+tests/run_targeted.sh: 2244 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. The full gate
+wasn't run.
 ## An optimized build generates each function once (vu build -17 to -29% instructions, C unchanged)
 
 Profiled with macOS `sample` and measured in instructions retired, an optimized `vu build` (the C

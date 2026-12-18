@@ -1,0 +1,101 @@
+# attack: one-byte strings (pieces, copies, chr) are static text: used as map keys, compared, sorted, joined, grown, kept in lists and structs
+# expect: output 9 | (q ( a(+)é9 z | ab,(,++ | 195 169 | 32;40;41;43.43;57;97.98;122;169;195; | (=10 )=10 *=10 +=10 -=10 a=5 b=2 c=1 d=1 r=2 x=30 y=10 | hey h h | Aa1 2 195.169 1 0 | BCD | [a][b][][c][dd][] | +) ) 0 0 | w! | 17202 | 1516 aAbBcCdDeEfFgGhHiIjJ00 aAbBcCdDeEfFgGhHiIjJ6633 | true
+type Tok:
+  t: Str
+  n: Int
+
+fn toks(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    out.push(s[i..i + 1])
+    i += 1
+  return out
+
+fn first(s: Str) -> Str:
+  return s[0..1]
+
+fn codes(s: Str) -> Str:
+  var o = ""
+  for i in 0..s.len:
+    if i > 0: o += "."
+    o += "{int(s[i])}"
+  return o
+
+fn work(i: Int) -> Str:
+  let s = "abcdefghij{i}"
+  var acc = ""
+  for k in 0..s.len:
+    let p = s[k..k + 1]
+    acc += p
+    acc += s[k..k + 1].upper()
+  return acc
+
+fn main():
+  var res: [Str] = []
+  let src = "a(+)é9 z" + ""
+  var ts = toks(src)
+  res.push("{ts.len}")
+  var x = ts[1]
+  x += "q"
+  res.push("{x} {ts[1]} {src}")
+  ts[0] += "b"
+  ts[2] = ts[2] + ts[2]
+  var head: [Str] = []
+  for k in 0..3: head.push(ts[k])
+  res.push(",".join(head))
+  res.push(codes(ts[4]) + " " + codes(ts[5]))
+  ts.sort()
+  var s2 = ""
+  for t in ts: s2 += codes(t) + ";"
+  res.push(s2)
+  var m: {Str: Int} = {}
+  for c in "abracadabra".chars():
+    m[c] = m.get(c, 0) + 1
+  let line = "x+y*x-(x)"
+  for i in 0..line.len:
+    let k = line[i..i + 1]
+    m[k] = m.get(k, 0) + 10
+  var ks: [Str] = []
+  for k, v in m: ks.push("{k}={v}")
+  ks.sort()
+  res.push(" ".join(ks))
+  var tk = Tok(first("hello"), 1)
+  let keep = tk.t
+  tk.t += "ey"
+  res.push("{tk.t} {keep} {first("hello")}")
+  res.push("{chr(65)}{chr(97)}{chr(127).len} {chr(128).len} {codes(chr(233))} {chr(0).len} {int(chr(0)[0])}")
+  var c = chr(66)
+  c += chr(67)
+  c = c + chr(68)
+  res.push(c)
+  let parts = "a,b,,c,dd,".split(",")
+  var q = ""
+  for p in parts: q += "[{p}]"
+  res.push(q)
+  let v = src[2..3]
+  var lst: [Str] = []
+  lst.push(v)
+  lst.push(src[3..4])
+  lst[0] += lst[1]
+  res.push("{lst[0]} {lst[1]} {src[0..0].len} {src[8..8].len}")
+  var r = "w" + ""
+  r = r[0..1]
+  r += "!"
+  res.push(r)
+  var big: [Str] = []
+  for i in 0..300:
+    big.push(chr(i % 128))
+  var tot = 0
+  for b in big: tot += int(b[0])
+  res.push("{tot}")
+  var outs: [Str] = []
+  for i in 0..64: outs.push("")
+  par for i in 0..64:
+    outs[i] = work(i)
+  var all = 0
+  for o in outs: all += o.len
+  res.push("{all} {outs[0]} {outs[63]}")
+  res.push("{first("Z") == "Z" and first("ZZ") == chr(90) and "(" == toks("(")[0]}")
+
+  print(" | ".join(res))

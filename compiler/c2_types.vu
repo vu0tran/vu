@@ -25,6 +25,7 @@ type Var:
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
+  lh: Str = ""   # var xs: [T] = [] filled by pushes: the C static holding its site's capacity hint (lh_site)
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
   take: Int = 0   # a for loop's element whose list the loop consumes (each_take): moved out by a move
                   # in the loop's own body (g.loops.len + 1 equal to this), the list's slot left empty; or
@@ -492,6 +493,7 @@ type G:
   stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
   sf_check: Bool = false        # (VU_SF_CHECK=1: self_free checked against the walk, for tests)
   const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
+  slice_owned: {Int: Bool} = {} # s[a..b] node id -> stored in a var, which may grow: its own buffer even for one byte (vu_str_slice_own)
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the

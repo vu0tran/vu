@@ -1,0 +1,70 @@
+# attack: a one-byte piece changed afterwards (+=, var parameter, struct field, list element, reserve, upper, split, strip, padding) copies first; the static table stays intact
+# expect: output quick | 3 | ,ab q, ,,, | orld | Bz | 2 | [] |  8,a6,b2,c1,e1,h1,m1,n1,o1,s1,t5,y1 | 12 | 3 0 true true true | 0123456789 | xabcdefghijklmnopqrst |   k|k  | | 1 169 1 | 4 195195
+type R:
+  name: Str
+  tags: [Str]
+
+fn app(var s: Str):
+  s += "!"
+
+fn one(s: Str, i: Int) -> Str:
+  return s[i..i + 1]
+
+fn main():
+  let src = "q,é,\t,z" + ""
+  var res: [Str] = []
+  var x = src[0..1]
+  x += "uick"
+  res.push(x)
+  var y = ""
+  y = src[2..3]
+  app(&y)
+  app(&y)
+  res.push("{y.len}")
+  var r = R(src[6..7], [])
+  r.name += "ab"
+  r.tags.push(one(src, 0))
+  r.tags.push(one(src, 6))
+  r.tags[0] += r.tags[1]
+  r.tags[1] = r.tags[1] + r.tags[1] + r.tags[1]
+  res.push("{r.name} {r.tags[0]} {r.tags[1]}")
+  var w = one("hello", 4)
+  w.reserve(40)
+  w += "rld"
+  res.push(w)
+  let u = one("abc", 1).upper() + one("XYZ", 2).lower()
+  res.push(u)
+  let sp = one("a,b", 1).split(",")
+  res.push("{sp.len}")
+  let st = one(" x ", 0).strip()
+  res.push("[{st}]")
+  var set: {Str: Bool} = {}
+  var cnt: {Str: Int} = {}
+  let text = "the cat sat on a mat by a bat"
+  for i in 0..text.len:
+    let c = one(text, i)
+    set[c] = true
+    cnt[c] = cnt.get(c, 0) + 1
+  var keys: [Str] = []
+  for k, v in cnt: keys.push("{k}{v}")
+  keys.sort()
+  res.push(",".join(keys))
+  res.push("{set.len}")
+  let z = chr(0)
+  var zs = z + "a" + z
+  res.push("{zs.len} {int(zs[2])} {z == one(zs, 0)} {z < "a"} {"b" > one("ab", 0)}")
+  var ls: [Str] = []
+  for i in 0..10: ls.push(one("9876543210", i))
+  ls.sort()
+  res.push("".join(ls))
+  var acc = one("x", 0)
+  for i in 0..20: acc += one("abcdefghijklmnopqrstuvwxyz", i)
+  res.push(acc)
+  res.push("{one("k", 0):>3}|{one("k", 0):<3}|")
+  let e = "é"
+  res.push("{one(e, 0).len} {int(one(e, 1)[0])} {e.chars().len}")
+  var mix = one(src, 2)
+  mix = mix + mix
+  mix += mix
+  res.push("{mix.len} {int(mix[0])}{int(mix[3])}")
+  print(" | ".join(res))

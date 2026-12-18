@@ -1,0 +1,48 @@
+# attack: hinted lists inside a tree's nodes, a hinted list returned early, reassigned to [] and refilled, kept in a list of lists
+# expect: output 63336 3707 485733727
+type Node:
+  name: Str
+  kids: [Node]
+  tags: [Str]
+
+fn build(d: Int, k: Int) -> Node:
+  var kids: [Node] = []
+  var tags: [Str] = []
+  for i in 0..(k % 5):
+    tags.push("t{i}"[0..1 + (i % 2)])
+  if d > 0:
+    for i in 0..3: kids.push(build(d - 1, k * 3 + i))
+  return Node("n{k}"[0..1], kids, tags)
+
+fn weigh(n: Node) -> Int:
+  var s = n.tags.len + n.name.len
+  for t in n.tags: s += t.len
+  for c in n.kids: s += weigh(c)
+  return s
+
+fn words(n: Int) -> [Str]:
+  var ws: [Str] = []
+  for i in 0..n:
+    if i == 7: return ws
+    ws.push("w{i}")
+  return ws
+
+fn main():
+  var tot = 0
+  for r in 0..30:
+    let t = build(5, r)
+    tot += weigh(t)
+  var w = 0
+  for n in [0, 3, 9, 0, 20]:
+    let ws = words(n)
+    w = w * 10 + ws.len
+  var acc: [[Str]] = []
+  for n in 0..12:
+    var xs: [Str] = []
+    for i in 0..n * 3: xs.push("{i}")
+    if n % 3 == 0: xs = []
+    for i in 0..n: xs.push("x")
+    acc.push(xs)
+  var al = 0
+  for xs in acc: al = al * 7 + xs.len
+  print("{tot} {w} {al % 1000000007}")

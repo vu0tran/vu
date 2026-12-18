@@ -764,10 +764,15 @@ fn push(var g: G, e: Node) -> CT:
   if p.is_name and p.root in g.hh_back:
     fnp = "vu_pushl_"
     for t in g.hh_back[p.root].split("\n"): back = back + " " + t + " = " + p.code + ";"
+  # (a list of a site with a capacity hint notes what it grows to: lh_site in c4_stmt.vu)
+  var lh = ""
+  if p.is_name and g.vars[p.root].lh != "":
+    fnp = fnp[0..fnp.len - 1] + "h_"
+    lh = ", &" + g.vars[p.root].lh
   if mv_hits(code, p.code):
     let lp = tmp(&g)
-    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(" + lp + ", " + tv + ");" + back + " }})", "~void")
-  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(&" + p.code + ", " + tv + ");" + back + " }})", "~void")
+    return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(" + lp + ", " + tv + lh + ");" + back + " }})", "~void")
+  return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fnp + mg(g, p.ty) + "(&" + p.code + ", " + tv + lh + ");" + back + " }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
 # may not change any variable.
