@@ -1951,6 +1951,14 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "let": return s_let(&g, n)
   if k == "exprstmt": return s_exprstmt(&g, n)
   if k == "spawn": return s_spawn(&g, n)
+  if k == "scanmark":
+    # (a range loop's skip in its last if's else: scan_else_mark)
+    if n.ival in g.scan_plans:
+      open(&g, "{{ int64_t vu_rn = " + n.name + " + 1;")
+      for l in scan_code(g.scan_plans[n.ival], "vu_rn"): emit(&g, l)
+      emit(&g, n.name + " = vu_rn - 1;")
+      close(&g)
+    return false
   if k == "assign": return s_assign(&g, n)
   if k == "return": return s_return(&g, n)
   if k == "fail": return s_fail(&g, n)
@@ -5430,9 +5438,13 @@ fn cpu_range(var g: G, n: Node) -> Bool:
       if sp_ok:
         scan_hoist(&g, n, &sp)
         rep_note(&g, "passes that do nothing skipped 16 at a time, testing " + sp.what + " in blocks")
+        # (after the passes that fall through the body's last if, not at the top: scan_else)
+        if scan_else_ok(n.kids[n.kids.len - 1]): g.scan_inb[n.id] = true
         g.scan_plans[n.id] = sp
       div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
-      if sp_ok: g.scan_plans.remove(n.id)
+      if sp_ok:
+        g.scan_plans.remove(n.id)
+        g.scan_inb.remove(n.id)
   if gpf_at >= 0: g.gpf_pre.remove(gpf_at)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
@@ -5579,13 +5591,20 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
   declare(&g, lv_id)
   # (a counter going up from a start of 0 or more never goes below it: vhoist's guards, len_sure)
   if not range_down(n) and nonneg_node(g, n.kids[0], 0): g.nn_ctr[nn_key(g, lv_id)] = true
+  var inb = false
   if decl != "": emit(&g, decl)
+  elif n.id in g.scan_plans and not g.spec and n.id in g.scan_inb: inb = true
   elif n.id in g.scan_plans and not g.spec:
     # (passes that do nothing skipped 16 at a time: c4d_scan.vu)
     scan_emit(&g, n.id, cn)
     let sb = g.scan_plans[n.id].bounds[0] + ""
     emit(&g, "if (!(" + cn + " < " + sb + ")) break;")
-  let div = run_block(&g, n.kids[n.kids.len - 1])
+  var div = false
+  if inb:
+    var body = copy_node(n.kids[n.kids.len - 1])
+    scan_else_mark(&g, &body, n.id, cn)
+    div = run_block(&g, body)
+  else: div = run_block(&g, n.kids[n.kids.len - 1])
   lp = g.loops.pop()
   close(&g)
   rst_wrap(&g, start)

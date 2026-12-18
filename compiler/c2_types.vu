@@ -495,6 +495,7 @@ type G:
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
   scan_on: Bool = true      # loops scan 16 bytes a step where they can (c4d_scan.vu); off with VU_SCAN=0
   scan_plans: {Int: ScanPlan} = {}  # range loop node id -> its skip, for loop_copy (c4d_scan.vu)
+  scan_inb: {Int: Bool} = {}   # range loops whose skip goes in their last if's else, not at the top of each pass (scan_else_ok)
   tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
   # compile-time evaluation (ce_*, c3b_calls.vu): the pure functions it may run, as written; its state
@@ -1221,7 +1222,7 @@ fn is_builtin(n: Str) -> Bool:
 
 # (a parallel map's pieces: parmap_wrap in c1_front.vu, pm_builtin in c3b_calls.vu)
 fn is_pm_builtin(n: Str) -> Bool:
-  return n == "spans__make" or n == "spans__lo" or n == "spans__hi" or n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
+  return n == "spans__make" or n == "spans__lo" or n == "spans__hi" or n == "parpipe__empty" or n == "parmap__lib" or n == "parmap__solo" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"

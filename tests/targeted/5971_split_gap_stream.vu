@@ -1,0 +1,80 @@
+# attack: a split walked once by a for loop with statements between that name neither the list nor the text streams the loop (the parallel form kept for several threads): a call's text on whitespace (tabs, leading and trailing runs, empty), a separator, statements between that print and declare, a break, the text changed after the loop, a body or a statement between naming the text, the list used after, in a loop
+# expect: output 0:0 1:0 20000:400243628 12/12/changed 193<285 193 171+40+1 220848 0
+fn text(n: Int) -> Str:
+  var s = "  "
+  for i in 0..n:
+    s += "{i * 7919 % 10007}"
+    s += "\t" if i % 5 == 0 else "  "
+  return s
+
+fn num(t: Str) -> Int:
+  let v = int(t) else -1
+  return v
+
+fn sum_of(n: Int) -> Str:
+  let toks = text(n).split()
+  var a: [Int] = []
+  var b = 3
+  b += 1
+  for t in toks: a.push(num(t))
+  var s = 0
+  for x in a: s = (s + x * b) % 1000000007
+  return "{a.len}:{s}"
+
+fn csv(n: Int) -> Str:
+  var t = ""
+  for i in 0..n: t += "{i % 13},"
+  let parts = t.split(",")
+  var seen = 0
+  var acc: [Int] = []
+  for p in parts:
+    if p == "12": break
+    acc.push(p.len)
+    seen += 1
+  t = "changed"
+  return "{seen}/{acc.len}/{t}"
+
+fn names_text(n: Int) -> Str:
+  let t = text(n)
+  let ws = t.split()
+  var c = 0
+  let L = t.len
+  for w in ws: c += w.len
+  return "{c}<{L}"
+
+fn body_text(n: Int) -> Str:
+  let t = text(n)
+  let ws = t.split()
+  var c = 0
+  var k = 0
+  for w in ws: c += w.len + t.len - t.len
+  k += 1
+  return "{c}"
+
+fn used_after(n: Int) -> Str:
+  let ws = text(n).split()
+  var c = 0
+  var d = 1
+  for w in ws: c += num(w) % 10
+  return "{c}+{ws.len}+{d}"
+
+fn main():
+  var r: [Str] = []
+  r.push(sum_of(0))
+  r.push(sum_of(1))
+  r.push(sum_of(20000))
+  r.push(csv(30))
+  r.push(names_text(50))
+  r.push(body_text(50))
+  r.push(used_after(40))
+  var tot = 0
+  for k in 0..6:
+    let ws = text(k * 3).split()
+    var z = k
+    for w in ws: tot += num(w) + z
+  r.push("{tot}")
+  let e = "".split()
+  var q = 0
+  for w in e: q += 1
+  r.push("{q}")
+  print(" ".join(r))
