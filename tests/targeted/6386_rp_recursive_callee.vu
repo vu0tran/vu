@@ -1,0 +1,20 @@
+# attack: a recursive callee whose var r is reassigned from its own calls, named like the caller's literal-only r
+# expect: output 1641750 4181 1
+fn fib(v: Int) -> Int:
+  var r = v % 2
+  if v < 2: return r
+  r = fib(v - 1) + fib(v - 2)
+  return r
+
+fn main():
+  let n = 3000
+  var xs: [Int] = [0] * n
+  var r = 0
+  var i = 0
+  while i < n:
+    if i % 2 == 0: r = 1
+    xs[i] = fib(i % 20)
+    i += 1
+  var s = 0
+  for j in 0..n: s += xs[j]
+  print("{s} {xs[19]} {r}")

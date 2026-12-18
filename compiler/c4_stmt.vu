@@ -7424,7 +7424,17 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   var cb: {Str: Bool} = {}
   rp_binders(fnode, &cb)
   swap(&cb, &c.bound)
+  # (the tables of names the walk reads are the callee's own: the caller's literal-only vars (c.lits)
+  # read in the callee gave a callee's `var nv = v % 2; nv = 1000 + v` the hull of the caller's own
+  # nv's literals, and h(i) the range -1..1 (stored at a byte, 1000 came back as -24))
+  var cl: {Str: IV} = {}
+  if c.facts:
+    var cbad: {Str: Bool} = {}
+    ef_lit_vars(fnode.kids[1], &cl, &cbad)
+    for x, _ in cbad: cl.remove(x)
+  swap(&cl, &c.lits)
   rp_block(g, &c, s, fnode.kids[1], &cenv, assigned)
+  swap(&cl, &c.lits)
   swap(&cb, &c.bound)
   c.depth -= 1
   swap(&outer, &c.marks)

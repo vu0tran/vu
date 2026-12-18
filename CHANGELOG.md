@@ -54,7 +54,7 @@ program in bench/llm, bench/lib and bench/workloads (their binaries' code, check
 dijkstra, life, calc and knucleotide, too: the runtime's new functions are unused there). The
 grids hold 0 and 1, so the unsigned widths change no bench program; nor do the helpers' early returns.
 
-**Attack rounds** (tests/targeted/6370-6381; each new C path through tests/try.sh, and the par ones
+**Attack rounds** (tests/targeted/6370-6389; each new C path through tests/try.sh, and the par ones
 under `CC=clang --tsan` with `VU_THREADS=8`):
 
 1. Par reads of fixed lists at their edges (127/-128, 32767/-32768), a map wrapper reading a fixed
@@ -72,6 +72,22 @@ under `CC=clang --tsan` with `VU_THREADS=8`):
    `&` after its bound, a `break` out of a loop, a `while true`, a par loop's `+ 1` of 255, negative
    `%`, a big `>>`, lists sent on a channel, moved to a task, through a generic `own` parameter, pushed
    into a `[[Int]]`. Nothing found.
+4. (An independent review.) **Found**: a silent truncation. `rp_call` walks a callee's body with the
+   callee's own parameters, binders and assigned names, but with the caller's literal-only vars
+   (`c.lits`, ef_lit_vars over the caller): a callee's `var nv = v % 2; nv = 1000 + v` named like a
+   caller's `var nv` that only takes 0 and 1 took the caller's hull (the `let` case reads `c.lits`
+   before it looks at `assigned`), the reassignment wasn't followed, and `h(i)` was -1..1, so
+   `xs[i] = h(i)` kept xs at a byte and printed `-24 -19` for `1000 1005`. The hole was on vu-agent-k
+   too (a while loop: `2820` for `7498500`); the auto-parallel reads above made it reachable from an
+   ordinary `xs[i] = helper(i)` for loop. Fixed at the root: the walk of a callee swaps in the
+   callee's own literal-only vars, computed over the callee. Audited every table the walk reads:
+   `bound`, `assigned` and `env` were already the callee's; `hyp`, `flow`, the loop variable,
+   steady values, `lmod`'s reads, `divs` and elem_iv's are read only at depth 0; `lmod.remove` and
+   `ewrites` by a callee's name only lose or widen facts; the VScan's sets only make names unknown.
+   Tests 6382-6389 (same-named vars and parameters, reassignment, nested callees, recursion, `+=`,
+   `&`, a branch): 6382-6385, 6387 and 6389 failed before (6383 and 6389 on vu-agent-k too); 6386
+   (recursion) and 6388 (`&`) were already right, as the list wasn't kept at a fixed width. The C of
+   every bench program is unchanged.
 
 **Not done**:
 
