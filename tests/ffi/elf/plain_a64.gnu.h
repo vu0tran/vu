@@ -1,0 +1,17 @@
+
+plain_a64.o:     file format elf64-littleaarch64
+
+Sections:
+Idx Name          Size      VMA               LMA               File off  Algn
+  0 .text         00000070  0000000000000000  0000000000000000  00000040  2**2
+                  CONTENTS, ALLOC, LOAD, RELOC, READONLY, CODE
+  1 .data         00000008  0000000000000000  0000000000000000  000000b0  2**3
+                  CONTENTS, ALLOC, LOAD, RELOC, DATA
+  2 .bss          00000000  0000000000000000  0000000000000000  000000b8  2**0
+                  ALLOC
+  3 .comment      0000002f  0000000000000000  0000000000000000  000000b8  2**0
+                  CONTENTS, READONLY
+  4 .note.GNU-stack 00000000  0000000000000000  0000000000000000  000000e7  2**0
+                  CONTENTS, READONLY
+  5 .eh_frame     00000070  0000000000000000  0000000000000000  000000e8  2**3
+                  CONTENTS, ALLOC, LOAD, RELOC, READONLY, DATA

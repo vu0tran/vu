@@ -1348,15 +1348,16 @@ can keep that mode, and the runtime's carved buffers (glue that frees a buffer o
 call of `free` or `realloc` can't), is decided on the glue as the linker would see it: the build
 compiles the program's C up to and including the glue to an object, with the options of every compile
 that includes it (at -O0, with the predefined macros of the build's own level, so nothing of the glue's
-is inlined away), and reads its symbols and relocations. Carving goes off on any reference to a
-function that frees or reallocates a buffer it's given (free under any name, asm labels too, realloc,
-the zone functions, hdestroy, sl_free, dispatch's free destructor...) or to dlopen/dlsym. The register
-mode goes off on a constructor or destructor, a reference to a C library function not known to call
-nothing back on another thread, a write to x28, or a function's address taken other than for the
-wrappers, `VU_CALLBACK`, or a pure function (one that calls only leaf functions such as memcmp, nothing
-through a pointer). A scan of the preprocessor's output can only turn a mode off, as can a linked
-library; glue with a line directive of its own (`#line`), a raw string or a `#pragma` that gives
-functions attributes keeps neither.
+is inlined away), and reads its symbols and relocations. Both are allowlists: carving stays only if
+every C library function the glue refers to is one known never to free, reallocate or keep a buffer
+it's given (not free under any name, realloc, getline, setvbuf, the zone functions, hdestroy...), and
+the register mode only if each is known not to call back on another thread, the glue has no
+constructor or destructor, writes x28 nowhere but in the C compiler's own save and restore, and takes no
+function's address but for the wrappers, `VU_CALLBACK`, or a pure function (one that calls only leaf
+functions such as memcmp, nothing through a pointer), in this compile or another part of a split build.
+Code in any section but the main text section, a linked library, a line directive of the glue's own
+(`#line`), a raw string or a `#pragma` that gives functions attributes keeps neither; a sanitizer's
+build of a program with glue doesn't keep the register mode.
 
 ## Libraries for C and Python
 

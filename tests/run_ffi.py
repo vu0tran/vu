@@ -32,7 +32,7 @@ def run(args, cwd=None, env=None, timeout=300):
 
 D = os.path.join(HERE, 'ffi')
 for case in sorted(os.listdir(D)):
-    if case == 'glue':
+    if case in ('glue', 'elf'):
         continue
     # libvips (vips/, the vuvips package) is tested only where it's installed
     if 'vips' in case and subprocess.run(['pkg-config', '--exists', 'vips']).returncode != 0:
@@ -179,6 +179,18 @@ exe = os.path.join(work, 'splitfree_exe')
 rc1, _, e1 = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=os.path.join(sdir, 'prog'), env=senv)
 r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
 check('glue that frees a buffer only in a split build\'s parts: carving is off in the split build', r1[0] == 0 and r1[1].strip() == '36 36', f'{r1}')
+# A glue header that hands qsort, only in a split build's other parts, a string-making function part 0
+# defines: that part's scan sees only an undefined name taken as a value, and part 0's scan that the
+# function isn't pure, so the split build doesn't keep x28.
+vdir = os.path.join(work, 'splitval')
+shutil.copytree(os.path.join(D, '102_x28_split_value'), os.path.join(vdir, 'prog'))
+shutil.copytree(os.path.join(D, 'glue'), os.path.join(vdir, 'glue'))
+venv = {'VU_SPLIT': 'always', 'VU_SPLIT_LINES': '20', 'XDG_CACHE_HOME': os.path.join(work, 'vxdg'), 'VU_CACHE': ''}
+exe = os.path.join(work, 'splitval_exe')
+rc1, _, e1 = run(VU + ['build', 'main.vu', '-o', exe], cwd=os.path.join(vdir, 'prog'), env=venv)
+r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
+want = '0 bcefhiknooqrtuwx 8' if os.uname().sysname == 'Darwin' and os.uname().machine == 'arm64' else '1 bcefhiknooqrtuwx 8'
+check('a split build whose other parts hand qsort part 0\'s string-making function: no x28 there', r1[0] == 0 and r1[1].strip() == want, f'{r1}')
 # Nothing about the glue is cached between builds: a header that appears later where __has_include
 # looks (in a folder next to the glue, or on CPATH) is seen by the next build.
 ldir = os.path.join(work, 'later')
@@ -307,5 +319,20 @@ else:
     r1 = run([exe]) if rc1 == 0 else (rc1, '', e1)
     check('glue whose header is reached through a link and .. that reads, as written, as a system folder: carving is off',
           r1[0] == 0 and r1[1].strip() == '36', f'{inc} {r1}')
+# The judging of a glue scan's object on ELF (Linux), on objdump output saved in tests/ffi/elf/ (the
+# objects made by clang for aarch64 and x86-64 Linux from the .c files there, read with llvm-objdump,
+# whose ELF output has GNU objdump's form; the .gnu.h files are GNU objdump -h's form): a C library
+# function under a symbol version (free@GLIBC_2.17), one that reallocates or reads a buffer it's given,
+# and code in a section of its own turn carving off; plain calls keep it.
+E = os.path.join(D, 'elf')
+for name, want in [('symver_a64', 'carve off: free'), ('symver_x64', 'carve off: free'), ('plain_a64', 'carve kept'),
+                   ('usable_a64', 'carve off: malloc_usable_size'), ('getline_x64', 'carve off: getline'),
+                   ('section_x64', 'carve off: code in a section of its own, vucode')]:
+    for h in ['.h', '.gnu.h']:
+        hp = os.path.join(E, name + h)
+        if not os.path.exists(hp):
+            continue
+        rc, out, err = run(VU + ['glue-judge', os.path.join(E, name + '.t'), os.path.join(E, name + '.r'), hp])
+        check(f'ELF object {name} ({h}): {want}', rc == 0 and out.startswith(want + ';'), f'{rc} {out} {err}')
 print(f'{passed} passed, {failed} failed')
 sys.exit(1 if failed else 0)

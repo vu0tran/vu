@@ -2,8 +2,13 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define VU_TEST_SAN 1   /* (a sanitizer's build: glue never keeps x28 there) */
+#endif
+#endif
 static int64_t mode(void) {
-#if defined(VU_FTL_X28)
+#if defined(VU_FTL_X28) || defined(VU_TEST_SAN)
     return 1;
 #else
     return 0;

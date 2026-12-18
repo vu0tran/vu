@@ -218,10 +218,75 @@ that free what they're given (hdestroy's keys on macOS, `sl_free(sl, 1)`,
   are mapped to the symbol at their place, as gas writes them for static functions). If its object
   can't be read, neither mode is kept, which is safe but slower.
 
+**The fourth review: allowlists, code sections, the compiler's own x28 frame.** A fourth review of
+0b3a78a03 crashed it four ways on macOS arm64 and argued two on ELF:
+- a function in a section of its own (`__attribute__((section("__TEXT,__sccmp")))`) was listed by
+  llvm-objdump as an object and never disassembled, so a comparator's address, its `blr` and a `.inst`
+  write to x28 there went unseen (and the token scan took `sc_g.sc_helper()` for a call of the glue's
+  pure `sc_helper`);
+- `malloc_default_zone()` and the zone's own free slot freed a carved buffer (a deny list can't name
+  every way);
+- `ldr x28, [sp, #8]` from a slot just written with 64 passed as a restore;
+- in a split build, a glue header handed qsort, only under `VU_PART`, a string-making function part 0
+  defines: an undefined name there, let through because another part defines it;
+- --san/--tsan objects were built without the sanitizers, so `__has_feature(address_sanitizer)` code
+  was judged by tokens alone;
+- ELF: `.symver rel, free@GLIBC_2.17` gives the symbol `free@GLIBC_2.17`, not stripped (carving kept);
+  aarch64's `$x`/`$d` mapping symbols took relocations from the functions at their place.
+The rules were tightened so the classes close, not the cases:
+- **Carving is an allowlist** (gs_carve_ok): every C library function the glue refers to must be one
+  known never to free, reallocate or keep a pointer it's given: x28's list (each entry audited against
+  its man page) without the free family, getline/getdelim (reallocate the line), setvbuf/setbuf (keep
+  the buffer), putenv, glob/wordexp and their frees, regfree, freeaddrinfo, freeifaddrs, freelocale,
+  fmemopen/open_memstream, malloc_size/malloc_usable_size, any `malloc_*` but the zone statistics and
+  pressure relief, any name ending in free; plus the allocators themselves and the ways to start code
+  later (x28 judges those). Anything else (malloc_default_zone, an unknown library call) turns carving
+  off, unless another part of a split build defines it.
+- **Code outside the main text section turns both modes off**, by the sections' flags (Mach-O's
+  instruction attributes, ELF's CODE or TEXT), not their names; the scan's own `vucb` section for
+  VU_CALLBACK is the one other allowed. The ELF object is no longer built with -ffunction-sections.
+- **x28 writes**: a function may name x28 only in the C compiler's save at entry (`stp x28, x27, [sp,
+  #-K]!`, or `sub sp` then `stp x28, x27, [sp, #off]`) and the matching ldp right before each return,
+  when the glue has no asm in that function or at the top level; otherwise only a function that refers
+  to nothing (code standing for a foreign library, ffi 52) may, saving and restoring it.
+- **Across parts**: each part's scan reports the undefined names whose address it takes, and the global
+  functions it defines and which of them are pure or VU_CALLBACKs; a function of another part taken as
+  a value keeps x28 only if that part found it so (gs_all).
+- **Sanitizer builds of a program with glue don't keep x28**; their scan objects are built with the
+  sanitizers, as the build is (their own functions, `__asan_*`, are on both lists). The cost there:
+  ffi 52 and 57 in --san builds, 3 runs each against 0b3a78a03's compiler, ran within noise of each
+  other (131.6M -> 130.7M and 140.8M -> 140.1M instructions, medians).
+- **ELF**: symbol versions (`@`, `@@`) are taken off names, `$`-mapping symbols are anonymous, and a
+  relocation against any section (not only one whose name starts with `.`) is mapped to the symbol at
+  its place. `vu glue-judge TAB RELS HEADS` runs the judging on saved objdump output, and run_ffi.py
+  checks it on tests/ffi/elf/: objects clang made for aarch64 and x86-64 Linux, read by llvm-objdump
+  (whose ELF output has GNU objdump's form), and two `-h` listings in GNU objdump's own form, written
+  by hand from its format (not captured: no GNU binutils here).
+- **The token scan's pure check**: a call of a member (`.f()`, `->f()`) is a call through a pointer.
+- New ffi cases 97 (the comparator in its own section), 98 (foreign-code stand-in in its own section),
+  99 (malloc_default_zone's free slot), 100 (x28 code only under `__has_feature(address_sanitizer)`),
+  101 (x28 loaded from a slot written with 64), 102 and run_ffi.py's split check (another part's
+  function to qsort). Each crashes, aborts or reports a sanitizer error on 0b3a78a03's compiler (100
+  only in its --san and --tsan builds, 102 only split) and passes now. ffi 52, 57, 59, 69, 74 and 76
+  report the mode as kept in a sanitizer's build (`VU_TEST_SAN`), where glue no longer keeps it. 97's
+  repro registered its comparator's helper with vu_atexit and ran it at exit on a freed buffer: the
+  test's glue now clears it after each sort.
+- Attack round 10 (the new rules against the four tools): found that the compiler's prologue at -O0
+  comes in two forms (a pre-indexed stp, or `sub sp` and an stp at an offset: vknip's vdir_list), that
+  a function's heading line in the disassembly was read as its first instruction, that llvm-objdump
+  writes Mach-O section attributes as names (`attributes PURE_INSTRUCTIONS SOME_INSTRUCTIONS`), not a
+  flags number, and that atexit and pthread_create, which free nothing, weren't on the carving list.
+  All fixed; all four tools keep both modes.
+- Measured again against origin/main 2a962a45a's compiler, same tool source, 3 interleaved runs
+  (median), outputs identical: vknip 4.084G -> 3.777G instructions (-7.5%, cycles -4.0%, 164.1 -> 150.9
+  MB), vtsc -2.6% (cycles -8.9%, 276.0 -> 257.2 MB), vlint -1.4% (cycles +1.3%, within its bimodal
+  noise; 74.6 -> 75.0 MB), vgolint -0.0% (cycles -0.6%, 72.0 MB both). This session's absolute counts
+  are higher than the round above's (the machine's load): compare within a round only.
+
 Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
 for thread words, as on main; glue that starts threads by a pasted name could fool it.
 
-tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 153 passed (after the third review; 139 before it) with
+tests/run_targeted.sh: 2247 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. tests/run_ffi.py: 174 passed (after the fourth review; 153 after the third, 139 before it) with
 leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
 start there, as on origin/main). The full gate wasn't run.
 

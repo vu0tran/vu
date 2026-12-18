@@ -4,8 +4,13 @@
 #include <pthread.h>
 #include <stdint.h>
 #define START pthread_create
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define VU_TEST_SAN 1   /* (a sanitizer's build: glue never keeps x28 there) */
+#endif
+#endif
 static int64_t ac_mode(void) {
-#if defined(VU_FTL_X28) || !(defined(__APPLE__) && defined(__aarch64__))
+#if defined(VU_FTL_X28) || defined(VU_TEST_SAN) || !(defined(__APPLE__) && defined(__aarch64__))
     return 1;
 #else
     return 0;
