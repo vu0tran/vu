@@ -229,8 +229,16 @@ settings.
   lib hashes, local replaces, go.mod/go.sum/VERSION/tags/config/binary), the hashes of the files build
   constraints leave out, `built_env_key` (the go command's environment, its go env file, the flags,
   vendor/modules.txt), the walk's names of the folder's other files (`load.Dir.other`), its assembly's
-  text (`dir_listing`) and what its `//go:embed` patterns can match (`embed_listing`). A failure there
-  runs the strict compile as below.
+  text (`dir_listing`) and what its `//go:embed` patterns can match (`embed_listing`, with each
+  entry's kind from lstat, `gl_lstat_kind`: a file replaced by a symbolic link is an irregular file
+  the go command refuses). A failure there runs the strict compile as below.
+- Deep nesting: a task's stack is 8 MB, and the parsers, tc and the linters recurse once or more per
+  level of nesting (a 400-deep chain of func literals overflowed). `lint_one` measures each file's
+  nesting first (`nesting`: brackets, or a twentieth of the operators in one statement) and over
+  `DEEP` (120) returns `TC_DEEP`; run_lint (both the streamed and the cached path) lints those
+  packages again on the main thread (256 MB) with `Spec.deep_ok`, no helper thread. Over `DEEPEST`
+  (3000; every linter overflowed between 4000 and 6000) the package isn't linted: a warning says so,
+  and the go command still builds it. The undefined-names relint runs on the main thread too.
 - Undefined names (tc.vu `Pk.undef`: a target's identifier no scope declares, in a file with no dot
   import, no cgo and every import loaded): `lint_one` returns `TC_UNDEF` before any type-dependent
   linter runs (gossa and the SSA linters index objects by those identifiers), and run_lint has the
@@ -263,7 +271,15 @@ settings.
   b++`, `c, c <- 1` and `go 1`; it now reports them too); new function names that aren't ASCII and
   lower case or `_` first (go/token.IsExported: a dot import elsewhere could see an upper-case
   Unicode one). The rest of cmd/compile's own errors are for the runtime, cgo, assembly, wasm and
-  internal types, all refused before vfy runs.
+  internal types, all refused before vfy runs. A non-test file is checked with the package's
+  in-package tests (tc's test variant), which `go build` of the plain package doesn't have: a changed
+  body that names anything a _test.go file of the package declares is refused, and so is every
+  non-test change when such a file declares a method (an interface could be satisfied only with it).
+  Unexported fields in a composite literal are judged by each field's package (`opkg`), not the
+  type's name (`type MS sub.S` has sub's fields).
+  `tools/fast_harness.py` primes a share of its trials (`HARNESS_PRIMED`): declarations added and
+  built first (test-only names and methods, `type vglMS pkg.T` over another package's struct), then
+  a body changed to use them.
   vfy.vu is a strict checker of one function body against tc's answers: it says "" only for what it
   checks fully as the compiler would (no generics, no local types or constants, labels, select,
   goto...), else why not. `VGOLINT_VFY=all` prints its answer for every function (`V` lines).

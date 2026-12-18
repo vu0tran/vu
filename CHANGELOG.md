@@ -230,6 +230,28 @@ lists have no range proof (values pushed from input or computed without a bound)
   their out.want is CI=true vgolint's (golangci-lint wasn't available: regenerate with gowant.sh).
   The harness gained these classes (go.mod at go 1.21, version-gated statements, big array types,
   directives anywhere and before new functions, Unicode names, the parse errors, file go versions).
+- A second independent attack (about 960 attempts) found 2 more fast-path misses and 2 side bugs.
+  (1) vfy checked a non-test file's changed body against the package's test variant, so a body
+  using a helper, type, var, const or method declared only in a _test.go file was certain while `go
+  build` failed: such names are refused now, and so is every non-test change in a package whose
+  in-package tests declare a method (an interface could be satisfied only with it; 71 of the
+  harness's ~1440 plain trials hit that). (2) Unexported fields in composite literals were checked
+  only for another package's named type: `type MS sub.S` with `MS{x: 1}`, `MS{1, 2}` and the elided
+  `map[int]MS{1: {1, 2}}` were certain; the check is by each field's package now (the other
+  same-package decisions in vfy were already by object). (3) A `//go:embed` file replaced by a
+  symbolic link (`cannot embed irregular file`) kept the folder's marker: the embed listing records
+  each entry's kind (lstat) now. (4) About 400 nested func literals overflowed a task's 8 MB stack
+  (`panic: stack overflow`, every mode): a package nested over 120 levels is linted on the main
+  thread (256 MB; checked to 10000 levels with the default linters, every linter overflowed between
+  4000 and 6000), and over 3000 it isn't linted, with a warning (the go command still builds it).
+  The harness's runs also found `switch &a := x.(type)` panicking tc (index -1; before this branch
+  too): the go command answers it now, as for an undefined name. Seven gocases (fasttesthelper,
+  fasttestmethod, fastforeign, fastforeignelided, embedlink, deepnest, switchguard), each failing
+  before the fix, their out.want from CI=true vgolint; gocases.sh and gowant.sh make `NAME.symlink`
+  a symbolic link. The harness primes declarations before mutating (test-only names and methods,
+  local types over another package's structs): the old binary missed 2 of 45 primed trials; the new
+  one, 0 misses in 2533 trials (467 primed, 151 certain in all; the one panic was the switch guard
+  above). `tools/gocases.sh` 300/300 (75 cases).
 - Undefined names (golangci-lint's `undefined: X (typecheck)`): a package vgolint's type checker
   finds an undeclared identifier in (no dot import, no cgo, every import loaded) runs no type-dependent
   linter: the go command builds it and its errors are reported as golangci-lint reports them (a

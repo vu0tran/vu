@@ -97,6 +97,13 @@ type Spec:
   # (the fast path: for each file, "" when it's as the snapshot has it, else the snapshot's shape of it
   # ("-" none): lint_one checks the changes (vfy.check_file); none of them: nothing to check)
   old: [Str] = []
+  deep_ok: Bool = false  # (linted on the main thread, whose stack is 256 MB: nested deeper than DEEP)
+
+# (a Res's errs: the package nests deeper than DEEP brackets, too deep for a task's 8 MB stack with
+# the passes' recursion: run_lint lints it again on the main thread)
+const TC_DEEP = "!too-deep!"
+const DEEP = 120
+const DEEPEST = 3000
 
 # (a package's errs entry for an analyzer's error, which ends the run)
 const RUN_ERR = "!run-error!"
@@ -262,6 +269,59 @@ fn split_wanted(os: Os, c: cfg.Cfg, sp: Spec, nbytes: Int) -> Bool:
   if e == "1": return true
   return sp.split and nbytes >= SPLIT_BYTES
 
+# How deep the passes' recursion goes on Go source src, about: the deepest nesting of ( [ { (strings,
+# runes and comments skipped), or a twentieth of the most operators in one statement (a chain of
+# binary operators is a tree that deep)
+fn nesting(src: Str) -> Int:
+  var d = 0
+  var mx = 0
+  var ops = 0
+  var mops = 0
+  var last: Byte = ';'
+  var i = 0
+  let n = src.len
+  while i < n:
+    let ch = src[i]
+    if ch == '(' or ch == '[' or ch == '{':
+      d += 1
+      if d > mx: mx = d
+      if ch == '{': ops = 0
+      last = ch
+    elif ch == ')' or ch == ']' or ch == '}':
+      if d > 0: d -= 1
+      if ch == '}': ops = 0
+      last = ch
+    elif ch == ';':
+      ops = 0
+      last = ch
+    elif ch == '\n':
+      # (a line break ends a statement after a name, a literal or a closing bracket, as Go's semicolons)
+      if (last >= 'a' and last <= 'z') or (last >= 'A' and last <= 'Z') or (last >= '0' and last <= '9') or last == '_' or last == ')' or last == ']' or last == '}' or last == '"' or last == '`' or last == '\'': ops = 0
+    elif ch == '/' and i + 1 < n and src[i + 1] == '/':
+      while i < n and src[i] != '\n': i += 1
+      continue
+    elif ch == '/' and i + 1 < n and src[i + 1] == '*':
+      i += 2
+      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/'): i += 1
+      i += 1
+    elif ch == '"' or ch == '\'':
+      i += 1
+      while i < n and src[i] != ch and src[i] != '\n':
+        if src[i] == '\\': i += 1
+        i += 1
+      last = ch
+    elif ch == '`':
+      i += 1
+      while i < n and src[i] != '`': i += 1
+      last = ch
+    elif ch == '+' or ch == '-' or ch == '*' or ch == '/' or ch == '%' or ch == '&' or ch == '|' or ch == '^' or ch == '<' or ch == '>' or ch == '=' or ch == '!':
+      ops += 1
+      if ops > mops: mops = ops
+      last = ch
+    elif ch != ' ' and ch != '\t' and ch != '\r': last = ch
+    i += 1
+  return (mx if mx > mops / 20 else mops / 20)
+
 fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c: cfg.Cfg, var rs: proc.Rxs, var rs_ready: Bool, diff: Bool, ch: proc.Changed, var dict: lints.Dict) -> Res:
   var p = pkg.new_pkg(sp.dir)
   var spaths: [Str] = []
@@ -274,9 +334,20 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
     nbytes += src.len
     spaths.push(f + "")
     srcs.push(src)
+  var deepest = 0
+  for src in srcs:
+    let d = nesting(src)
+    if d > deepest: deepest = d
+  if not sp.deep_ok and deepest > DEEP: return Res(0, [], proc.new_counts(c), [TC_DEEP])
+  # (deeper than the main thread's 256 MB stack takes the passes' recursion (every linter, about 5000 levels): not
+  # linted, said in a warning; the go command still builds it)
+  if deepest > DEEPEST:
+    var dr = Res(0, [], proc.new_counts(c), [])
+    dr.warns.push("[vgolint] {sp.path}: nested {deepest} levels deep, deeper than vgolint lints ({DEEPEST}): not linted")
+    return dr
   # (a large package's staticcheck and the linters after it run meanwhile on a helper thread with a
   # Prog of its own: late_part; their issues come after the others', as one thread would give them)
-  let split = split_wanted(os, c, sp, nbytes)
+  let split = not sp.deep_ok and split_wanted(os, c, sp, nbytes)
   let late: Chan[[pkg.Issue]] = chan(1)
   if split: spawn late_part(fs, tc.sibling(fs, g), Spec(sp.dir + "", copy_strs(sp.files), sp.path + "", copy_strs(sp.ignored)), share(copy(c)), gover, late.share())
   for k in 0..spaths.len: pkg.add_file(&p, spaths[k], srcs[k], &kw)
@@ -436,7 +507,7 @@ fn fast_check(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, sp: Spec, var kw: {St
       let d = vfy.shape_diff(a, b)
       if d.len == 1 and d[0] == -1: why = sp.files[fi] + ": not a change to function bodies or a new function"
       elif d.len > 0:
-        let w = vfy.check_file(&g, fs, pi, fi, d, b.starts)
+        let w = vfy.check_file(&g, fs, pi, fi, d, b.starts, p.test)
         if w.len > 0: why = sp.files[fi] + ": " + w
     if why.len > 0: break
   if tm: eprint("T fast check {sp.path}: " + ("certain" if why.len == 0 else why))
@@ -1331,6 +1402,21 @@ fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs
       var r = Res(0, [], proc.new_counts(c), [])
       swap(&r, &got[di].res[si])
       res.push(r)
+  # (packages nested too deep for a task's stack: linted again here, on the main thread's)
+  var deep: [Int] = []
+  for k in 0..specs.len:
+    if TC_DEEP in res[k].errs: deep.push(k)
+  if deep.len > 0:
+    var dspecs: [Spec] = []
+    for sp in specs: dspecs.push(Spec(sp.dir + "", copy_strs(sp.files), sp.path + "", copy_strs(sp.ignored), false, false, [], true))
+    let dch: Chan[Int] = chan(deep.len + 1)
+    for q in deep: dch.send(q)
+    dch.close()
+    let drc: Chan[Res] = chan(deep.len + 1)
+    worker(fs, os, tm, share(empty_src()), mf, dsrc, dast, rxc, share(dspecs), shc, sch, diff, [dch.share()], drc, ".", goroot + "", modcache + "", gover, facts, pfacts)
+    for _ in 0..deep.len:
+      var r = drc.recv()?
+      swap(&res[r.idx], &r)
   for k in golist_perm(specs, deps):
     for e in res[k].errs: perrs.push(e + "")
     for w in res[k].warns: lwarn.push(w + "")
@@ -2528,7 +2614,7 @@ fn sh_output(os: Os, args: [Str]) -> Str:
 fn empty_src() -> {Str: Str}:
   return {}
 
-fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own chk_dirs: [Str], own chk_keys: [Str], outside: Bool, own result: Chan[Str], own frame: Str, own snap_file: Str, own snap: Shared[{Str: Str}], own fhash: Shared[{Str: Str}], own fastv: Chan[Str]):
+fn go_probe(fs: Fs, os: Os, ffi: Ffi, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own chk_dirs: [Str], own chk_keys: [Str], outside: Bool, own result: Chan[Str], own frame: Str, own snap_file: Str, own snap: Shared[{Str: Str}], own fhash: Shared[{Str: Str}], own fastv: Chan[Str]):
   let t0 = os.clock()
   var gflags: [Str] = []
   for a in pkargs:
@@ -2705,8 +2791,8 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
       let d = chk_dirs[i]
       var k = "vgolint-built1\n" + chk_keys[i]
       var ex = ""
-      if ".s\n" in chk_keys[i]: ex += "\n" + dir_listing(fs, d, false)
-      if d in embeds: ex += "\n" + embed_listing(fs, d, embeds[d])
+      if ".s\n" in chk_keys[i]: ex += "\n" + dir_listing(fs, ffi, d, false)
+      if d in embeds: ex += "\n" + embed_listing(fs, ffi, d, embeds[d])
       k += ex
       exs.push(cache_digest(ex))
       let m = cache_digest(k)
@@ -2793,15 +2879,16 @@ fn load_snapshot(fs: Fs, snap_file: Str, var snap: {Str: Str}):
 # What in folder d, besides the Go files the keys cover and the names of its other files (the walk's,
 # in the key already), decides whether its package builds: the text of its assembly; for a package
 # with //go:embed, every name under it (what the patterns can match)
-fn dir_listing(fs: Fs, d: Str, rec: Bool) -> Str:
+fn dir_listing(fs: Fs, ffi: Ffi, d: Str, rec: Bool) -> Str:
   var out = ""
   let names = sorted(fs.list(d) else [])
   for nm in names:
     let path = nm + "" if d == "." else d + "/" + nm
     if nm.endswith("/"):
-      if rec: out += nm + "\n" + dir_listing(fs, path[0..path.len - 1], true)
+      if rec: out += nm + " {gl_lstat_kind(ffi, path[0..path.len - 1])}\n" + dir_listing(fs, ffi, path[0..path.len - 1], true)
       continue
-    if rec: out += nm + "\n"
+    # (and what it is: go:embed refuses a link or another irregular file)
+    if rec: out += nm + " {gl_lstat_kind(ffi, path)}\n"
     if nm.endswith(".s"): out += cache_digest(fs.read(path) else "") + "\n"
   return out
 
@@ -2834,7 +2921,7 @@ fn built_env_key(fs: Fs, os: Os, cwd: Str, pkargs: [Str]) -> Str:
 
 # What a package's //go:embed patterns can match beyond its files' names (in the key): each pattern's
 # first element, when a folder, listed through (all of the package's folder for a glob there)
-fn embed_listing(fs: Fs, d: Str, pats: [Str]) -> Str:
+fn embed_listing(fs: Fs, ffi: Ffi, d: Str, pats: [Str]) -> Str:
   var out = ""
   var seen: {Str: Bool} = {}
   for p in pats:
@@ -2842,10 +2929,10 @@ fn embed_listing(fs: Fs, d: Str, pats: [Str]) -> Str:
     if first in seen: continue
     seen[first + ""] = true
     if first.find("*", 0) >= 0 or first.find("?", 0) >= 0 or first.find("[", 0) >= 0 or first.find("\\", 0) >= 0:
-      return dir_listing(fs, d, true)
+      return dir_listing(fs, ffi, d, true)
     let path = first + "" if d == "." else d + "/" + first
-    if cfg.is_dir(fs, path): out += first + "/\n" + dir_listing(fs, path, true)
-    else: out += first + (" file" if fs.exists(path) else " none") + "\n"
+    if cfg.is_dir(fs, path): out += first + "/ {gl_lstat_kind(ffi, path)}\n" + dir_listing(fs, ffi, path, true)
+    else: out += first + " {gl_lstat_kind(ffi, path)}\n"
   return out
 
 # The import path of the module's folder d (relative to the module's root, the working directory)
@@ -3554,7 +3641,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   # (started now when the workers read the files themselves; else once main has read them: go_probe
   # reads them from there)
   if probing and not use_cache:
-    spawn go_probe(fs, os, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, [], [], modpath == "" or ws, probed, "", "", share(empty_src()), share(empty_src()), fastv.share())
+    spawn go_probe(fs, os, ffi, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, [], [], modpath == "" or ws, probed, "", "", share(empty_src()), share(empty_src()), fastv.share())
   # Scoped runs can import local packages outside the selected specs.
   if use_cache and modpath != "":
     rmods.push(modpath + "")
@@ -3747,7 +3834,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
                 if nm.endswith(ext): fast_feat[k] = true
     let snapsh = share(copy(snap))
     let fhsh = share(copy(fhash))
-    if probing: spawn go_probe(fs, os, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not types, tm, chk_dirs, chk_keys, modpath == "" or ws, probed, (frame + "" if fast_on else ""), snap_file + "", snapsh, fhsh, fastv.share())
+    if probing: spawn go_probe(fs, os, ffi, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not types, tm, chk_dirs, chk_keys, modpath == "" or ws, probed, (frame + "" if fast_on else ""), snap_file + "", snapsh, fhsh, fastv.share())
     var ctext: [Str] = []
     if use_cache:
       var cpaths: [Str] = []
@@ -3881,9 +3968,16 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
         for q in 0..jobs: mine.push(chs[(k + q) % jobs].share())
         spawn worker(fs, os, tm, msrc, mf, dsrc, dast, rxc, shared, shc, sch, diff and not use_cache, mine, rc, ".", goroot + "", modcache + "", gover, facts, pfacts)
       var undef_k: [Int] = []
-      for k in 0..np:
+      var deep: [Int] = []
+      var todo_n = np
+      var phase = 0
+      while true:
+       for _ in 0..todo_n:
         var r = rc.recv()?
         let si = pending[r.idx]
+        if phase == 0 and TC_DEEP in r.errs:
+          deep.push(r.idx)
+          continue
         fast_res[si] = r.fast + ""
         if TC_UNDEF in r.errs:
           undef_k.push(si)
@@ -3899,6 +3993,22 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
           fs.rename(file + ".tmp", file) else 0
         add_counts(&tot, r.cnt)
         swap(&results[si], &r.issues)
+       if phase == 1 or deep.len == 0: break
+       # (packages nested too deep for a task's stack: linted here, on the main thread's)
+       phase = 1
+       todo_n = deep.len
+       if tm: eprint("T {deep.len} packages nested deeper than {DEEP}: linted on the main thread")
+       var dspecs: [Spec] = []
+       for k in pending:
+         var fl: [Str] = []
+         for f in specs[k].files: fl.push(f + "")
+         var ig: [Str] = []
+         for f in specs[k].ignored: ig.push(f + "")
+         dspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig, false, false, [], true))
+       let dch: Chan[Int] = chan(deep.len + 1)
+       for q in deep: dch.send(q)
+       dch.close()
+       worker(fs, os, tm, msrc, mf, dsrc, dast, rxc, share(dspecs), shc, sch, diff and not use_cache, [dch.share()], rc, ".", goroot + "", modcache + "", gover, facts, pfacts)
       # (packages with names vgolint's type check found undeclared: the go command builds them; its
       # typecheck issues end the run (TC_ERR), and a package it builds is linted again, in full)
       if undef_k.len > 0:
@@ -3928,13 +4038,14 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
             for f in specs[k].files: fl.push(f + "")
             var ig: [Str] = []
             for f in specs[k].ignored: ig.push(f + "")
-            fspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig, false, true))
+            fspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig, false, true, [], true))
           let fshared = share(fspecs)
           let frc: Chan[Res] = chan(undef_k.len + 1)
           let fch: Chan[Int] = chan(undef_k.len + 1)
           for q in 0..undef_k.len: fch.send(q)
           fch.close()
-          spawn worker(fs, os, tm, msrc, mf, dsrc, dast, rxc, fshared, shc, sch, diff and not use_cache, [fch.share()], frc, ".", goroot + "", modcache + "", gover, facts, pfacts)
+          # (on this thread: its stack takes a package nested deeper than DEEP)
+          worker(fs, os, tm, msrc, mf, dsrc, dast, rxc, fshared, shc, sch, diff and not use_cache, [fch.share()], frc, ".", goroot + "", modcache + "", gover, facts, pfacts)
           for _ in 0..undef_k.len:
             var r = frc.recv()?
             let si = undef_k[r.idx]
