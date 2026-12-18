@@ -33,6 +33,87 @@ Not done:
   strconv. These are skipped with the "not implemented" warning.
 - Assignability and convertibility follow the spec without generic type sets.
 - golangci-lint's own panic on x/net/quic (a go/types Sizeof assertion) isn't reproduced.
+## Length copies unrolled whole on Apple's arm64 too, within a size budget (n-body: 1.39x Rust's cycles -> 0.84x)
+
+A survey of the benchmarks with a reference in the repository (bench/llm's 60 programs against the
+three models' Rust on large inputs, bench/lib, bench/mem and bench/design against their Rust twins,
+the classic five against bench/*.c and bench/cflags/nbody.rs; instructions and cycles from
+`/usr/bin/time -l`, best of 3, one thread, M1 Max) found Vu ahead or level nearly everywhere. The
+gaps left, by cycles:
+
+| program | Vu / reference cycles | instructions | cause |
+|---|---|---|---|
+| examples/nbody (10M steps) vs nbody.rs | 1.39x | 0.99x | an unroll pragma (below) |
+| bench/llm Haiku's and Sonnet's v2 dijkstra (200,000 nodes) | 1.88x, 1.58x | 0.99x, 1.05x | their edge lists are linked lists of indexes (`head`/`nxt`): cache misses on an input past the task's N <= 2000; the Rust keeps a `Vec` a node |
+| bench/llm v2 Sonnet's life, Opus's life vs the fastest Rust | 1.32x, 1.13x | 0.52x, 0.47x | (against their own model's Rust: 0.45x, 0.85x) index checks and instruction order, as found before |
+| bench/llm roman, all six (vs Opus's Rust) | 1.05-1.26x | 0.70-0.96x | the programs' own extra passes; against their own model's Rust 0.16-1.08x (Opus's two 1.05x and 1.08x) |
+| bench/design tmplist, hof, soa_all | 1.16x, 1.10x, 1.10x | 0.96x, 1.36x, 1.22x | hof: `fold`'s closure adds with an overflow check, so the loop isn't vectorized (Rust's wraps) |
+| bench/mem rows, memo | 1.0x wall | 1.13x, 1.11x | |
+
+n-body's was a C pragma. Its `advance` has a copy for the bodies' one length (5, len_prepare), whose
+inner loop carried `VU_UNROLL_LEN(5)` (clang's `unroll_count`) and whose outer loop, on Apple's arm64
+only, nothing, from an M1 measurement that unrolling the outer one too made it slower. With Apple's
+clang 21 (and Homebrew's clang 19) the inner pragma alone made the loop 1.39 times as slow as no
+pragma at all, and both pragmas made it the fastest:
+
+| n-body, 10M steps, cycles | Apple clang 21 | clang 19 |
+|---|---|---|
+| no pragma | 1.132G | |
+| inner `unroll_count(5)` only (as it was) | 1.568G | 1.132G |
+| outer `unroll(full)` only | 0.973G | |
+| both (now) | 0.951G | 0.947G |
+| Rust (nbody.rs, the same fmas) | 1.128G | |
+
+**Changed:**
+
+- rt/runtime.c: Apple's arm64 takes the clang branch of `VU_UNROLL_LEN`/`VU_UNROLL_LENB`, like
+  every other clang (outer loops of a length copy unrolled whole).
+- c4_stmt.vu (cpu_range): a length copy's loop gets no pragma when it would come to more than 16,384
+  nodes with the loops inside it unrolled too (`len_unrolled`): attack round 2 found two nested loops
+  of 200 to 600 nodes in a copy for 16 took clang 11.4 s instead of 0.28 s, for a binary 4.6 times
+  as big and no faster (on Linux's clang and gcc as well, before this change). n-body's outer loop
+  comes to 10,245. And `VU_UNROLL_LENB` (a whole unroll) only on a loop whose end is known in the
+  copy (`len_const`): round 3 found clang's "loop not unrolled" (-Wpass-failed, hidden by -w) on a
+  big loop of `rounds` passes in a length copy.
+
+**Measured** (best of 3, `VU_THREADS=1`):
+
+| program | instructions | cycles | Rust |
+|---|---|---|---|
+| examples/nbody 10M | 3.024G -> 2.664G (-12%) | 1.566G -> 0.950G (-39%) | 3.046G / 1.124G |
+
+The outputs are identical (n-body at 1,000 and 50M steps, against Rust's too). Every other program
+of bench/llm and bench/workloads keeps byte-identical machine code (objdump of all 74 binaries), and
+the C of bench/lib, bench/mem, bench/design, examples, bench/cold and bench/auto differs only in the
+runtime's comment and macro lines: none of them has a length copy. Neither do vlint, vtsc, vknip,
+vgolint or the compiler, so their builds and runs are unchanged.
+
+**Attack rounds** (tests/targeted/6450-6456, expected values from Python; each through tests/try.sh:
+ASan, UBSan, the C audit; and compiled with clang -O3 and gcc 14 -Wall for warnings):
+
+1. An n-body-shaped pass on 7 bodies (Float order kept) and on 3 and 9; a copy for 16, the largest,
+   with continue, break and an early return inside the whole-unrolled loops, and lists of 15, 17 and 0;
+   an index past the end and an Int overflow on the third pass of a whole-unrolled outer loop (the same
+   panic and line); copies for 2, the smallest, with three nested loops and a while. Found nothing.
+2. Size: nested big loops in a copy for 16 (6455). **Found** the 11.4 s build above; fixed with the
+   budget.
+3. A big loop counted at run time and one with `by 3` in a length copy (6456). **Found** the
+   -Wpass-failed warning above; fixed with `len_const`.
+4. The same seven under gcc 14 (only as C, to objects: gcc 14 can't link a Vu program on macOS here,
+   `_vu_bm_v` and the other thread-locals undefined, for programs this change doesn't touch too, as
+   bench/mem/bt): no warnings. Found nothing.
+
+**Not done / didn't pay:**
+
+- Dropping `VU_UNROLL16` (small constant loops) on Apple: measured on the eleven programs that use it;
+  roman 34% more instructions and 17% more cycles without it, mbt 5% more cycles, the rest level. Kept.
+- hof's closure fold (`acc = f(acc, x)` with `f` adding): the add is checked, so clang keeps the loop
+  scalar; the accumulator proof (vaccum) covers `acc += term`, not a call. One benchmark; not done.
+- wl/lru's Str-key lookups (40% of its samples) are the map's probe and compare; the map is already
+  tuned (bench/strmap); nothing general found there.
+
+Suites: tests/run_targeted.sh 2294 passed, `CC=clang tests/run_mt.sh` 141 passed, tests/run_split.sh
+2409 passed (the gate not run).
 
 ## Fixed-width grids read by parallel loops, unsigned widths, helpers' early returns (v2 lives: -14% cycles, 2.3x less memory)
 

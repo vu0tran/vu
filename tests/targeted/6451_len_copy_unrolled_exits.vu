@@ -1,0 +1,45 @@
+# attack: a copy for length 16 (the largest specialized) whose outer loop is unrolled whole, with continue, break and an early return inside the unrolled loops, and the same function on lists of 15, 17 and 0
+# expect: output 91704 63 166167 13 26501 7 7339 18 19254 -18 39540 149 24741 29760 0
+type C:
+  a, b: Int
+
+fn mk() -> [C]:
+  return [C(3, 1), C(-4, 1), C(5, 9), C(2, -6), C(5, 3), C(-5, 8), C(9, 7), C(9, -3), C(2, 3), C(8, 4), C(-6, 2), C(6, 4), C(3, 3), C(-8, 3), C(2, 7), C(9, 5)]
+
+fn mix(var cs: [C], k: Int) -> Int:
+  var acc = 0
+  for i in 0..cs.len:
+    if (cs[i].a + k) % 5 == 0: continue
+    var c = cs[i]
+    for j in i + 1..cs.len:
+      if cs[j].b == k: break
+      let d = c.a - cs[j].a
+      c.b += d * (j - i)
+      cs[j].a += c.b % 7
+      acc += d * c.b - cs[j].a
+    if c.b > 150 + k * 40: return acc * 3 + i
+    let p = c.a * 3 - c.b % 11 + (i * k) % 13 - (c.a + c.b) * 2 + (c.a - k) % 9 + c.b / 3
+    let q = (p + cs[0].a * c.a - cs[cs.len - 1].b) % 1000 + (p * 7 - c.a * c.a + k * k * i) % 97
+    let r = (q * 3 + p * 2 - c.b * k + i * i * i) % 1009 - (q - p + c.a * 5) % 31 + (p + q) / 7
+    acc += p - q + r * 2 - (r % 17) * (q % 5) + (p % 23) * (r % 3)
+    c.a += r % 5 - q % 3 + p % 2
+    cs[i] = c
+  return acc
+
+fn main():
+  var out: [Int] = []
+  for k in 0..6:
+    var cs = mk()
+    out.push(mix(&cs, k))
+    out.push(cs[15].a + cs[0].b)
+  var short = mk()
+  short.pop()
+  out.push(mix(&short, 2))
+  var long = mk()
+  long.push(C(1, 1))
+  out.push(mix(&long, 2))
+  var none: [C] = []
+  out.push(mix(&none, 1))
+  var s = ""
+  for x in out: s += "{x} "
+  print(s.strip())

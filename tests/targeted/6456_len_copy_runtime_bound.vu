@@ -1,0 +1,34 @@
+# attack: in a copy for length 4, a big loop over a count read at run time (not the list's length) and one with a step of 3: the whole-unrolling request can't be met, the build stays quiet and the results right
+# expect: output 27 2694 6944 7674 107982 1732324 188690
+type U:
+  a, b: Int
+
+fn mk() -> [U]:
+  return [U(2, 9), U(-7, 4), U(5, 5), U(1, -3)]
+
+fn spin(var us: [U], rounds: Int) -> Int:
+  var t = 0
+  for r in 0..rounds:
+    let i = r % us.len
+    let a = us[i].a * 3 + us[i].b * 5 - r % 7
+    let b = (a * a + us[i].b) % 101 + (a - r) % 13 + us[(i + 1) % us.len].a
+    let c = (b * 7 + a * 3) % 97 - (a + b) % 11 + us[(i + 2) % us.len].b * 2
+    let d = (c + b * a) % 89 + (c - a) % 13 + (b * c) % 7 + us[(i + 3) % us.len].a
+    let e = (d * 3 + c * 2 - b + a % 5) % 83 + (d - c + b * 2) % 17 + (a * d) % 19
+    let f = (e * e + d) % 79 - (e + c * 3) % 23 + (b * e - a) % 29 + (d * c) % 31
+    us[i].a = (us[i].a + f) % 1000
+    us[i].b = (us[i].b - e) % 1000
+    t += a + b + c + d + e + f
+  for k in 0..us.len * 7 by 3:
+    t += us[k % us.len].a * k
+  return t
+
+fn main():
+  var out = ""
+  for n in [0, 1, 3, 4, 50, 1001]:
+    var us = mk()
+    out += "{spin(&us, n)} "
+  var five = mk()
+  five.push(U(8, 8))
+  out += "{spin(&five, 77)}"
+  print(out)
