@@ -3099,7 +3099,9 @@ fn lh_site(var g: G, v: Int):
   if g.lean or tkind(g, g.vars[v].ty) != "list" or g.vars[v].nlw != "" or g.vars[v].bits: return
   let et = g.vars[v].ty[1..g.vars[v].ty.len - 1]
   if et == "Byte" or et == "Bool": return
-  let h = tmp(&g)
+  # (named vu_lh_..: a function the parts' header holds gives each part its own copy, which is fine for a
+  # hint, tests/split_state.py)
+  let h = "vu_lh" + tmp(&g)
   emit(&g, "static int64_t " + h + ";")
   g.vars[v].lh = h
 
