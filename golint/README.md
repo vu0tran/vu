@@ -801,6 +801,62 @@ Enabled linters that vgolint doesn't implement are skipped with one stderr warni
 
 ## Speed
 
+### 2026-12-18: against golangci-lint 2.14.0 on an M1 Max (10 cores)
+
+Default linters (`tools/golangci.yml`), no limits, offline module copies of x/mod, cobra, x/crypto,
+x/net, x/tools and x/text; Go 1.27.3. The machine was shared with other sessions (load average 11
+to 100), so each number is the best wall time of 3 (hook: 5) and the fewest instructions retired
+(`/usr/bin/time -l`, the whole process tree), both tools measured one after the other. This includes
+the go command building the linted packages in every run with a types linter (branch
+vgolint-drop-in, merged), which golangci-lint's loader does too.
+
+| situation | vgolint | golangci-lint | vgolint faster by (wall) |
+|---|---:|---:|---:|
+| both caches warm (nothing changed) | under 10 to 100 ms, 0.04-0.38 G | 300-870 ms, 3.5-16.2 G | 43x-63x and more; x/text 7.9x (the go command builds its cgo package every run) |
+| cold (vgolint `--no-cache` with an empty cache folder; golangci-lint after `cache clean`)* | 220-1120 ms, 2.7-10.5 G | 1630-8119 ms, 26-98 G | 5.5x-7.9x (instructions 7.7x-13.7x) |
+| vgolint `--no-cache` against golangci-lint warm | 110-510 ms, 0.9-12.2 G | 300-870 ms, 3.5-16.2 G | 1.7x-3.2x |
+| edit loop: x/net http2/frame.go, html/parse.go; x/text language/language.go | 290, 260, 500 ms | 1010, 930, 2190 ms | 3.5x, 3.6x, 4.4x |
+| pre-commit hook: `run --fix --new-from-patch=P --whole-files ./http2 ./html` on x/net, 2 files edited (`tools/bench_hook.sh`) | 390 ms, 1.66 G | 760 ms, 11.4 G | 1.9x |
+
+\* cold: x/mod, cobra, x/crypto, x/net, measured before the merge of vgolint-drop-in. The 2026-11-09 table's 18x-88x was measured on a 2-core VM (not measured again there).
+
+Where the time goes now: a warm run is reading the sources, hashing them and reading one entry per
+package (x/net: 10 ms, 0.20 G). An edit or hook run lints the edited packages again (x/net's
+http2: about 60 ms) but waits for `go list -export` to compile them (the hook's: 0.45 s, 2.0 G, most of
+it one compile of http2's test variant): that compile is now the critical path of every run that
+lints a changed package, and the reason edits and hooks are 2x-4x rather than 10x. Without it (before
+the merge) the hook run took 70 ms against 760-870 ms (11x-12x) and the edit loop 50-70 ms
+(14x-19x). An uncached run is bound by the linting itself (x/net: 7.3 G, of which imported packages'
+loading is about 12%, the target's type check 18%, parsing 8%, staticcheck 36%, govet 12%): its
+instructions are about golangci-lint's warm run's, so `--no-cache` can't be 10x faster than
+golangci-lint's cache.
+
+What changed (2026-12-18):
+- the result cache hits: its keys held the config tree, which held the run's time in seconds
+  (goheader's year), so no run read another's entry (x/net warm: 7.4 G to 0.20 G);
+- diff runs (`--new`, `--new-from-rev`, `--new-from-patch`, `--whole-files`) and `--fix` use the
+  result cache too: an entry holds a package's issues before the diff filter, applied as they're
+  gathered, and the diff options and `--fix` are left out of the keys (a hook run with nothing new:
+  0.02 G);
+- the go command's build context and `go env` answers are kept between runs (`b<key>`, `e<key>`,
+  keyed by the go binary's identity, the environment, the go env file, go.mod and go.work): 30 ms
+  and 0.25 G less per run; vgolint's own digest for the keys is kept by the binary's identity (13 ms
+  of hashing 24 MB);
+- a large package (256 KB of source) is linted on two threads when the run has cores to spare
+  (twice as many as packages): staticcheck and the linters after it on a helper thread with its own
+  type checker (the hook's lint phase 58 to 50 ms, +0.18 G);
+- the imported packages' cache entries are read once per run for all workers (they were read by
+  each: x/net uncached 7.48 to 7.30 G, x/crypto 6.01 to 5.69 G).
+
+Output is the same byte for byte (stdout, stderr, exit code, the files after `--fix`) as before
+these changes, uncached, with a cold cache and with a warm one, text and JSON: 8 modules with the
+default linters, 8 with every linter (`default: all`), opt_a and opt_c; and the hook's commands
+(patch with `--whole-files`, `--new`, `--new-from-rev`, each with and without `--fix`, with gofmt,
+whitespace and godot fixes) on x/net; every package also split on two threads (`VGOLINT_SPLIT=1`).
+`tools/gocases.sh`: 204/204.
+
+### 2026-11-09
+
 Wall clock, ms, default linters, no limits, 2-core VM, 2026-11-09 (`tools/bench2.sh`,
 `tools/bench_edit.sh`; best of 3, cold runs once). Over the 21 corpus modules and x/net, text,
 crypto and mod:
