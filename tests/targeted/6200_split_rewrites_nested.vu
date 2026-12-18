@@ -1,0 +1,57 @@
+# attack: the split rewrites (lines walked once, header and rows, places, a var view) inside nested blocks, after and between statements that aren't candidates, two in one block, and a let split that matches none of them
+# expect: output 562 4 4 1:aa3|2:bba3|3:ccc;dda3|4:e;fa3| 125 126 4006
+fn walk(text: Str, k: Int) -> Int:
+  var total = 0
+  if k > 0:
+    let pre = k * 2
+    total += pre
+    for j in 0..k:
+      if j % 2 == 0:
+        var ls = text.split("\n")
+        if text.len == 0 or text.endswith("\n"):
+          ls.truncate(ls.len - 1)
+        for line in ls:
+          total += line.len + j
+      else:
+        let rows = text.split("\n")
+        let head = rows[0]
+        total += head.len * 100
+        for i in 1..rows.len:
+          total += rows[i].len * (i + 1)
+  return total
+
+fn places(text: Str, n: Int) -> Str:
+  var out = ""
+  for r in 0..n:
+    let skip = r + 1
+    out += "{skip}:"
+    if r != 7:
+      let ps = text.split(",")
+      out += ps[r % ps.len] + ps[0]
+      let qs = text.split(";")
+      out += "{qs.len}"
+    out += "|"
+  return out
+
+fn view(text: Str, cut: Bool) -> Int:
+  var n = 0
+  for z in 0..2:
+    n += z
+    if z == 1:
+      var body = text
+      if cut: body = text[0..text.len - 1]
+      for w in body.split("\n"):
+        n += w.len * 10 + 1
+  return n
+
+fn other(text: Str) -> Int:
+  let parts = text.split()
+  var m = 0
+  for p in parts: m += p.len
+  let ws = text.split(" ")
+  return m * 1000 + ws.len
+
+fn main():
+  let t = "alpha\nbe\n\ngamma\n"
+  let u = "a,bb,ccc;dd,e;f"
+  print("{walk(t, 3)} {walk("", 2)} {walk("x\ny", 1)} {places(u, 4)} {view(t, true)} {view(t, false)} {other(" p  qq r ")}")

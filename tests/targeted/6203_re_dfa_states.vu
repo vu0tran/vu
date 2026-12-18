@@ -1,0 +1,24 @@
+# attack: DFAs with many states (keys built in place, the per-symbol thread lists reused): case-folded words, alternations sharing prefixes, counted repeats, \b and ^ $ with contexts, threads whose numbers print alike when joined (1,12 against 11,2), and the same pattern compiled again; each match count, total length, first and last span agree with Python's re
+# expect: output 40 830 0:20 3863:3884 / 40 400 27:37 3891:3901 / 120 1070 9:20 3918:3925 / 40 160 84:88 3951:3955 / 0 0 - - / 40 200 75:80 3941:3946 / 40 240 89:95 3956:3962 / 38 253 228:234 3900:3907 / 40 840 21:42 3887:3908 / 1240 80 0:0 3962:3962 / 1 2 3960:3962 3960:3962 / 1 6 0:6 0:6 / 40 830 0:20 3863:3884
+import re
+
+fn one(pat: Str, s: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  let ms = re.finditer(r, s)
+  var tot = 0
+  for m in ms: tot += m.end - m.start
+  var first = "-"
+  var last = "-"
+  if ms.len > 0:
+    first = "{ms[0].start}:{ms[0].end}"
+    last = "{ms[ms.len - 1].start}:{ms[ms.len - 1].end}"
+  return "{ms.len} {tot} " + first + " " + last
+
+fn main():
+  var text = ""
+  for k in 0..40: text += "Select * From info_{k} where COUNT( * ) > {k * 7}; sElEcT x from t{k % 3}\nmax(*) min( *) abab{k}aba ab12 a1b2c3\n"
+  let pats = ["[Ss][Ee][Ll][Ee][Cc][Tt] \\* [Ff][Rr][Oo][Mm] [a-z_]+[0-9]*", "[Cc][Oo][Uu][Nn][Tt]\\(\\s*\\*\\s*\\)", "(select|sElEcT|Select|from|From) \\w+", "\\b(ab|aba|abab)[0-9]*\\b", "^max\\(\\*\\)|min\\(\\s*\\*\\)$", "(a|b){{3,7}}[0-9]", "([a-c][0-9]){{2,3}}", "\\)\\s*>\\s*\\d{{2,}}", "[^\\n;]{{10,20}};", "(x|xy|xyz|y)*z?\\b", "c3$", "^\\w+"]
+  var out: [Str] = []
+  for p in pats: out.push(one(p, text))
+  out.push(one(pats[0], text))
+  print(" / ".join(out))

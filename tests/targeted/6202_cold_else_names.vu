@@ -1,0 +1,25 @@
+# attack: a loop's chunked form outlined as a function of its own, naming variables whose C names are prefixes, suffixes and parts of other names in it (a, ab, a_b, b, n, nn, nn2), and one variable in scope it doesn't name
+# expect: output 24169200 8199817 200000 200001 74
+fn f(x: Int, k: Int) -> Int:
+  return (x * 7 + k) % 101
+
+fn main():
+  let a = arg(1, 3)
+  let ab = a + 10
+  let a_b = ab * 2
+  let b = 5
+  let n = 200000
+  let nn = n + 1
+  let nn2 = 9
+  let unused = 77
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i % 1000)
+  var out: [Int] = []
+  for x in xs: out.push(f(x, ab) + a_b + nn2 * b)
+  var ys: [Int] = []
+  for i in 0..nn: ys.push(f(i, a) - nn2)
+  var s = 0
+  for o in out: s += o
+  var t = 0
+  for y in ys: t += y
+  print("{s} {t} {out.len} {ys.len} {unused - a}")

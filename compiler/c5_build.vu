@@ -5349,18 +5349,33 @@ fn lsh_declares(e: Node, hs: {Str: Node}) -> Bool:
   return false
 
 fn lsh_block(var g: G, var b: Node, hs: {Str: Node}):
+  # (statements walked in place, and the block rebuilt only once a call expands: copying every
+  # statement's tree at every level of nesting cost more than the rest of the pass)
   var out: [Node] = []
   var changed = false
   for i in 0..b.kids.len:
+    if not lsh_cand(b.kids[i], hs):
+      for j in 0..b.kids[i].kids.len: lsh_block(&g, &b.kids[i].kids[j], hs)
+      if changed: out.push(copy_node(b.kids[i]))
+      continue
     var st = copy_node(b.kids[i])
     let ex = lsh_expand(&g, st, hs)
     if ex.len > 0:
+      if not changed:
+        for k in 0..i: out.push(copy_node(b.kids[k]))
+        changed = true
       for x in ex: out.push(copy_node(x))
-      changed = true
     else:
       for j in 0..st.kids.len: lsh_block(&g, &st.kids[j], hs)
-      out.push(st)
-  if changed or b.kids.len > 0: b.kids = out
+      if changed: out.push(st)
+      else: b.kids[i] = st
+  if changed: b.kids = out
+
+# (the start of lsh_expand's test: let x = f(...) for a helper f)
+fn lsh_cand(st: Node, hs: {Str: Node}) -> Bool:
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]"): return false
+  let c = st.kids[0]
+  return c.k == "call" and c.kids.len == 2 and c.kids[0].k == "name" and c.kids[0].name in hs
 
 # let x = f(a) for a helper f: its body's statements for this call, or none
 fn lsh_expand(var g: G, st: Node, hs: {Str: Node}) -> [Node]:
@@ -5487,9 +5502,22 @@ fn lfl_trunc(st: Node, ls: Str) -> Bool:
   let f = m.kids[0]
   return f.k == "field" and f.name == "len" and f.kids.len == 1 and f.kids[0].k == "name" and f.kids[0].name == ls
 
+# (a let of a name's split, the start of the shapes lfl_block, hdr_at and spl_at rewrite: tested on
+# the statement in place, before anything is copied)
+fn split_let_cand(st: Node) -> Bool:
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return false
+  let e = st.kids[0]
+  return e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"
+
 fn lfl_block(var g: G, var b: Node):
   for j in 0..b.kids.len: lfl_block(&g, &b.kids[j])
   if b.k != "block": return
+  # (a block with no split let is left as it is: rebuilding it copied every statement's tree, at every
+  # level of nesting, 9% of a check of the compiler's own source)
+  var any = false
+  for k in 0..b.kids.len:
+    if split_let_cand(b.kids[k]): any = true
+  if not any: return
   var out: [Node] = []
   var i = 0
   while i < b.kids.len:
@@ -5637,6 +5665,7 @@ fn hdr_block(var g: G, var b: Node):
 
 # The rewrite at b.kids[i], if it applies there (b.kids changed in place)
 fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
+  if not split_let_cand(b.kids[i]): return false
   let st = copy_node(b.kids[i])
   if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return false
   let e = st.kids[0]
@@ -5914,6 +5943,7 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, 
   for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep, base)
 
 fn spl_at(var g: G, var b: Node, i: Int):
+  if not split_let_cand(b.kids[i]): return
   let st = copy_node(b.kids[i])
   if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return
   var e = copy_node(st.kids[0])
@@ -6062,7 +6092,12 @@ fn vsl_rw(var g: G, e: Node, bn: Str, tx: Str, an_: Str, bn_: Str) -> [Node]:
   out.push(c)
   return out
 
+# (vsl_at's start, tested in place before the statement is copied)
+fn vsl_cand(st: Node) -> Bool:
+  return st.k == "let" and st.flag and st.kids.len == 1 and st.kids[0].k == "name"
+
 fn vsl_at(var g: G, var b: Node, i: Int):
+  if not vsl_cand(b.kids[i]): return
   let st = copy_node(b.kids[i])
   if st.k != "let" or not st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "Str") or st.name == "": return
   if st.kids[0].k != "name": return
