@@ -1,0 +1,10 @@
+# attack: a Shared closure: copy() of a Shared is allowed only when what it holds could be copied itself, and a function value can't be, so it is refused as copying the function would be
+# expect: reject can't copy H values: H.h holds a function value (fn(Int) -> Int), which can't be copied; copy the parts you mean
+type H:
+  h: Shared[fn(Int) -> Int]
+
+fn main():
+  let base = 3
+  let x = H(share(own fn(a: Int) => a + base))
+  let y = copy(x)
+  print("{y.h.value(1)}")

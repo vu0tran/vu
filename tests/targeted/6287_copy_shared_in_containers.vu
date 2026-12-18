@@ -1,0 +1,14 @@
+# attack: the Shared holding a channel is reached through a list, an optional and an enum variant inside a struct: copy() still refuses, naming the variant's field
+# expect: reject can't copy Box values: Box.ks.Has.q holds a channel (Chan[Int]), which can't be copied; copy the parts you mean
+type K:
+  Has(q: Shared[Chan[Int]])
+  Empty
+
+type Box:
+  ks: [K?] = []
+
+fn main():
+  var b = Box()
+  b.ks.push(Has(share(chan(2))))
+  let c = copy(b)
+  print("{c.ks.len}")

@@ -3478,8 +3478,15 @@ fn eq_bad(g: G, t: Str, cp: Bool, var seen: {Str: Bool}) -> Str:
     return ""
   if k == "fn" or k == "lfn": return "\tis a function value (" + tn(t) + ")"
   if k == "chan": return "\tis a channel (" + tn(t) + ")"
-  # (copy() of a Shared value is another handle to the same read-only value: cp_expr)
-  if k == "shared": return "" if cp else "\tis a Shared value (" + tn(t) + ")"
+  # (copy() of a Shared value is another handle to the same read-only value, cp_expr: allowed when what
+  # it holds could be copied itself, so nothing reached through the copy (a SharedMap, a channel) changes
+  # what the original sees)
+  if k == "shared":
+    if not cp: return "\tis a Shared value (" + tn(t) + ")"
+    let b = eq_bad(g, inner_of(t), cp, &seen)
+    if b.startswith("\tis "): return "\tholds " + b[4..b.len]
+    if b != "": return ".value" + b
+    return ""
   if k == "iface": return "\tis an interface value (" + tn(t) + ")"
   if k == "cap": return "\tis a capability (" + tn(t) + ")"
   if k == "ext": return "\tis a " + tn(t) + " (a connection or handle)"

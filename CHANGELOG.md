@@ -22,8 +22,11 @@ also `pscan` (40), `memo_cg` (29), `pw_false`, `ap_fns`.
   `copy(g)` now takes another handle to them; the few writers (before the parts, or after them once the
   parts' handles are gone) write through `.unique`, which stops the program if a part's handle were
   still alive. G's remaining copy is mostly the function table, which the parts change.
-- Language: `copy()` of a `Shared` value (or of a struct, list or map holding one) gives another
-  handle to the same value; it was a compile error. `==` on one is still one.
+- Language: `copy()` of a `Shared` value (wherever it sits: a field, a list, a map, an optional, a
+  variant) gives another handle to the same value when what it holds could be copied itself; it was a
+  compile error. One holding a `SharedMap`, a channel or a function value is still refused, naming the
+  path through it (`S.t.value.ids is a SharedMap[Str, Int]`): adds or sends through the copy would
+  reach the original. `==` on one is still refused.
 - The split rewrites (lfl, hdr, stx, sps, spl and the Str-view vsl pass) each walked every function
   looking for a `.split` call; one walk after lsh_inline (`rw_scan`) now marks the items that have one
   (or a slice assigned, for vsl), and the passes skip the rest. On vlint they went from about 290 of the
@@ -53,7 +56,11 @@ stops while one lives); found nothing. 2: `copy()` of a Shared itself, of a list
 and an enum holding one, read after the original handle is gone (6283), and `==` still refused with
 its message (6282); found nothing. 3: the split rewrites on functions that get their split only
 through an inlined helper, a sliced Str var in a function with no split, and functions with neither
-(6284, C compared with the old compiler's); found nothing.
+(6284, C compared with the old compiler's); found nothing. 4 (a review of the commit): a Shared
+holding a struct with a SharedMap, or a channel, was copied as a handle, so an add or a send through
+the copy showed through the original, while copying the SharedMap itself was refused; now refused
+the same way (6285-6289: a SharedMap through a struct, a Shared channel alone, through a list, an
+optional and a variant, a Shared inside a Shared, a Shared closure).
 
 Not done (measured or read, didn't pay or didn't fit): the function table is most of what a part
 still copies (~5% of a check) but the parts change it (309 read sites, map iterations among them), so

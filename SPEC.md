@@ -1161,8 +1161,11 @@ let h = share(own fn(req: Request) => answer(req, base))   # closures too: h.val
   can then be one `Shared` field from the start.
 - Passing a `Shared` value to an `own` parameter (or `spawn`) gives the callee another handle, as
   for channels; `s.share()` makes one to store. `let t = s` moves the handle. `copy()` of a `Shared`
-  value, or of a struct, list or map holding one, gives another handle to the same value (the rest is
-  copied): a task's copy of a big state can share its read-only tables instead of copying them.
+  value gives another handle to the same value, wherever the `Shared` sits (a field, a list, a map,
+  an optional, an enum variant; the rest is copied), when what it holds could be copied itself: a
+  task's copy of a big state shares its read-only tables instead of copying them. One holding a
+  `SharedMap`, a channel, a function value or anything else `copy` refuses is refused too (adds or
+  sends through the copy would reach the original): `S.t.value.ids is a SharedMap[Str, Int]`.
 - A `Shared` value can't hold a connection, a listener or a C handle (using one from several tasks
   at once isn't safe), nor a closure that borrows local variables. Channels inside are fine,
   whatever they carry: a task takes a value out of a channel to own, so a `Chan[Conn]` is too.
@@ -2058,8 +2061,11 @@ let snapshot = copy(state.items)        # a field, an element, a view: any value
 ```
 
 Values that hold something that can't be copied are rejected, naming the path to it as `==` does:
-a function value, a channel, an interface value, a `Shared` value, a capability or a C handle
-(`can't copy Job values: Job.done is a function value (fn(Int)), which can't be copied`). Plain
+a function value, a channel, a `SharedMap`, an interface value, a capability or a C handle
+(`can't copy Job values: Job.done is a function value (fn(Int)), which can't be copied`). A `Shared`
+value is copied as another handle to the same value when what it holds could be copied itself, and
+refused otherwise, with the path through it (`S.t.value.ids is a SharedMap[Str, Int]`; see Shared
+values). Plain
 values (numbers, plain-data structs) are the value itself, and a call's result is used as it is
 (nobody else has it). Each type copied gets one C function, so recursive types work (a linked list
 of 3,000,000 nodes copies; one of 30,000,000 stops with "stack overflow"), and the copy costs no
