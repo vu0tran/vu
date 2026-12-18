@@ -668,8 +668,13 @@ fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package
     if path in check_fmt: text = goimports.drop_unused_fmt(text)?
     var warns: [Str] = []
     text = metafmt.format(fc, path, text, &env, fs, os, &warns)
-    # (MetaFormatter.Format: a formatter that fails is skipped with a warning, its input kept)
-    for w in warns: fix_warning(w)
+    # (MetaFormatter.Format: a formatter that fails is skipped with a warning, its input kept; the
+    # fixer names the file by its absolute path)
+    let fpre = " formatting file " + path + ": "
+    for w in warns:
+      let at = w.find(fpre)
+      if at >= 0: fix_warning(w[0..at] + " formatting file " + cfg.abs_path(c.cwd, path) + ": " + w[at + fpre.len..w.len])
+      else: fix_warning(w)
     if text != src: replacements[path] = text
   # every file's new text made before any file is replaced
   for path, text in replacements:
@@ -2026,6 +2031,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   deprecated_warnings(c)
   tail_b.prepare(os, &c)
+  gocritic.rg_prepare(os, fs, &c)
   for e in tail_b.config_errors(c): eprint("level=error msg=\"[linters_context] " + e.replace("\"", "\\\"") + "\"")
   var skipped: [Str] = []
   for n in c.enabled:
