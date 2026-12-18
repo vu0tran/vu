@@ -1,0 +1,19 @@
+# attack: form u == K or d[v] < d[u] with K = 3, a position the search sets u to: the guard holds again once u is 3, so the scan goes on from there; the heap may only stand in for it when no position can pass the guard (u == L, L < 0; u < L, L <= 0): as written here
+# expect: output 7,5,9,8,6,4,
+fn main():
+  let n = 10
+  var d = [5, 3, 8, 1, 9, 2, 7, 1, 6, 4]
+  var done = [false] * n
+  var out = ""
+  var k = 0
+  while k < 6:
+    var u = 3
+    for v in 0..n:
+      if (u == 3 or d[v] < d[u]) and not done[v]:
+        u = v
+    out = out + "{u},"
+    if u >= 0 and u < n:
+      done[u] = true
+      d[(u + 1) % n] = d[(u + 1) % n] + 0
+    k += 1
+  print(out)

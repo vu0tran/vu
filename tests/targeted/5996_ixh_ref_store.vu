@@ -1,0 +1,26 @@
+# attack: an element changed through &d[i] by a call in the loop around the search: no store the heap sees, so the search stays as written (through the heap it printed 15927370)
+# expect: output 4157004550
+const INF = 1000000000000000000
+
+fn bump(var x: Int):
+  x = x - 100
+
+fn main():
+  let n = 20
+  var d = [0] * n
+  var done = [false] * n
+  for i in 0..n: d[i] = (i * 7) % 13 + 10
+  var h = 0
+  for it in 0..n:
+    var u = -1
+    var best = INF
+    for v in 0..n:
+      if not done[v] and d[v] < best:
+        best = d[v]
+        u = v
+    if u < 0: break
+    h = h * 3 + u
+    done[u] = true
+    bump(&d[(u + 5) % n])
+    if it == 0: d[0] = 99
+  print("{h}")

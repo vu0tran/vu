@@ -523,6 +523,7 @@ type G:
   lix_rows: {Str: Bool} = {} # row types whose field index needs the original list layout
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
+  ixh_skip: {Int: Bool} = {} # loops ixh_loop is generating, and searches compiled as written
   fs_skip: {Int: Bool} = {}
   am_skip: {Int: Bool} = {}   # argmin loops compiled as written (amin_loop's other copy)
   takes: [Str] = []   # the elements of the for loops being compiled that consume their lists (each_take):

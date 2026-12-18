@@ -7978,6 +7978,56 @@ static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
     vu_lix_clear(ix);
 }
+/* A loop's heap of (key, position) pairs for a hand-written minimum search over a list it changes
+   (ixh_loop in c4_stmt.vu): every store into the lists the search reads adds the position's current
+   key, so each position that passes the search's test has an entry holding its key; an entry whose
+   key or test no longer holds is dropped when it reaches the top. The least (key, position) on top is
+   the first position holding the least key, as the scan finds it. Past lim entries the heap is off,
+   and the next search fills it again from the lists. w (a local of the loop's, kept out of the heap
+   so the stores' loops keep it in a register) counts the stores since the last search: a
+   search after more than one store for every 16 positions scans as written, the heap off (a push
+   costs about what 16 positions of a scan do: a dense Prim, a key lowered at every position each
+   pass, was 6x slower through the heap). */
+typedef struct vu_ixh { int64_t *a; int64_t n, cap, lim; bool on; } vu_ixh;
+static inline void vu_ixh_drop(vu_ixh *h) { free(h->a); }
+static inline void vu_ixh_start(vu_ixh *h, int64_t len) { h->n = 0; h->on = true; h->lim = 2 * len + 64; }
+static inline bool vu_ixh_use(vu_ixh *h, int64_t *w, int64_t len) {
+    bool u = *w <= len / 16;
+    *w = 0;
+    if (!u) { h->on = false; h->n = 0; }
+    return u;
+}
+static __attribute__((noinline)) void vu_ixh_push(vu_ixh *h, int64_t k, int64_t i) {
+    if (h->n >= h->lim) { h->on = false; h->n = 0; return; }
+    if (h->n == h->cap) {
+        int64_t c = h->cap ? 2 * h->cap : 64;
+        int64_t *a = realloc(h->a, (size_t)c * 2 * sizeof(int64_t));
+        if (!a) vu_oom();
+        h->a = a; h->cap = c;
+    }
+    int64_t *a = h->a, j = h->n++;
+    while (j > 0) {
+        int64_t p = (j - 1) >> 1;
+        if (a[2 * p] < k || (a[2 * p] == k && a[2 * p + 1] <= i)) break;
+        a[2 * j] = a[2 * p]; a[2 * j + 1] = a[2 * p + 1];
+        j = p;
+    }
+    a[2 * j] = k; a[2 * j + 1] = i;
+}
+static __attribute__((noinline)) void vu_ixh_pop(vu_ixh *h) {
+    int64_t *a = h->a, n = --h->n;
+    if (n == 0) return;
+    int64_t k = a[2 * n], i = a[2 * n + 1], j = 0;
+    for (;;) {
+        int64_t c = 2 * j + 1;
+        if (c >= n) break;
+        if (c + 1 < n && (a[2 * c + 2] < a[2 * c] || (a[2 * c + 2] == a[2 * c] && a[2 * c + 3] < a[2 * c + 1]))) c++;
+        if (k < a[2 * c] || (k == a[2 * c] && i <= a[2 * c + 1])) break;
+        a[2 * j] = a[2 * c]; a[2 * j + 1] = a[2 * c + 1];
+        j = c;
+    }
+    a[2 * j] = k; a[2 * j + 1] = i;
+}
 /* Paths often share a leading directory or an extension. If even the byte
    buckets have scanned eight list lengths for longer queries, hash up to
    32 bytes of the next query's prefix or suffix. Keep the byte buckets for

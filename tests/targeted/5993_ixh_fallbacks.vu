@@ -1,0 +1,56 @@
+# attack: the search's range shorter than the list on some passes (as written then, the heap kept), 400 stores between two searches (past the heap's limit: off, filled again), and marks one longer than the keys (always as written)
+# expect: output 36630904 412926131
+const INF = 1000000000000000000
+
+fn next(var s: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return s / 65536
+
+fn other(n: Int) -> Int:
+  # marks one longer than the keys: every search as written
+  var seed = 3
+  var d = [INF] * n
+  var dn = [false] * (n + 1)
+  var h = 0
+  for i in 0..n: d[i] = next(&seed) % 100
+  for round in 0..300:
+    var u = -1
+    var best = INF
+    for v in 0..n:
+      if not dn[v] and d[v] < best:
+        best = d[v]
+        u = v
+    h = (h * 131 + u + 7) % 1000000007
+    if u >= 0: dn[u] = true
+    let k = next(&seed) % n
+    d[k] = next(&seed) % 100
+    dn[k] = false
+  return h
+
+fn main():
+  var seed = 9
+  let n = 50
+  var d = [INF] * n
+  var dn = [false] * n
+  for i in 0..n: d[i] = next(&seed) % 1000
+  var h = 0
+  var m = n
+  for round in 0..400:
+    m = n if round % 3 != 0 else n - 5 - round % 7
+    var u = -1
+    var best = INF
+    for v in 0..m:
+      if not dn[v] and d[v] < best:
+        best = d[v]
+        u = v
+    h = (h * 131 + u + 7) % 1000000007
+    if u >= 0: dn[u] = true
+    if round % 10 == 0:
+      for k in 0..400:
+        let p = next(&seed) % n
+        d[p] = next(&seed) % 1000
+        dn[p] = false
+    else:
+      let p = next(&seed) % n
+      d[p] = next(&seed) % 1000
+  print("{h} {other(40)}")
