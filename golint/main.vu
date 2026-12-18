@@ -72,6 +72,7 @@ import cli
 import clihelp
 import migcmd
 import misccmds
+import time
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -83,12 +84,14 @@ extern "sys_glue.c":
   fn gl_write_file(ffi: Ffi, path: Str, src: Str) -> Bool
   fn gl_file_mode(ffi: Ffi, path: Str) -> Int
   fn gl_write_mode(ffi: Ffi, path: Str, src: Str, mode: Int) -> Str
+  fn gl_file_id(ffi: Ffi, path: Str) -> Str
 
 type Spec:
   dir: Str
   files: [Str]
   path: Str       # import path
   ignored: [Str] = []  # the folder's .go files its build constraints leave out (go/packages' IgnoredFiles)
+  split: Bool = false  # (split_wanted: the run has a core to spare for a helper thread if it's large)
 
 # (a package's errs entry for an analyzer's error, which ends the run)
 const RUN_ERR = "!run-error!"
@@ -212,18 +215,52 @@ fn check_on(c: cfg.Cfg, is: pkg.Issue, gover: Int) -> Bool:
     if k > 0: return vet_enabled(c, is.msg[0..k], gover)
   return true
 
+# A linted file's source: read before the workers started, else through mfile, else from disk (ok
+# false when it can't be read)
+fn spec_src(fs: Fs, g: tc.Prog, f: Str, var ok: Bool) -> Str:
+  if f in g.msrc.value: return g.msrc.value[f] + ""
+  if g.stream:
+    let sv = g.mfile.get(f, fn(fp) => tc.read_src(fs, fp))
+    if not sv.value.ok:
+      ok = false
+      return ""
+    return sv.value.text + ""
+  let src = fs.read(f) else read_failed(&ok)
+  return src
+
+# Whether lint_one splits a package of nbytes of source in two threads (late_part): a package that
+# large is most of a run's critical path when the run lints few packages (a hook's run: Spec.split,
+# set by run_lint when there are at least twice as many cores as packages to lint). It costs the
+# helper's own loading and checking (+0.18 G on a hook run linting x/net's http2 and html, whose lint
+# phase it took from 58 to 50 ms), so it's not done when every core is busy. VGOLINT_SPLIT=0 never,
+# =1 every package (to check that the split changes nothing).
+const SPLIT_BYTES = 256000
+
+fn split_wanted(os: Os, c: cfg.Cfg, sp: Spec, nbytes: Int) -> Bool:
+  if not cfg.is_enabled(c, "staticcheck"): return false
+  let e = os.env("VGOLINT_SPLIT")
+  if e == "0": return false
+  if e == "1": return true
+  return sp.split and nbytes >= SPLIT_BYTES
+
 fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c: cfg.Cfg, var rs: proc.Rxs, var rs_ready: Bool, diff: Bool, ch: proc.Changed, var dict: lints.Dict) -> Res:
   var p = pkg.new_pkg(sp.dir)
+  var spaths: [Str] = []
+  var srcs: [Str] = []
+  var nbytes = 0
   for f in sp.files:
-    # (the sources read before the workers started, else through mfile, else from disk)
-    var src = ""
-    if f in g.msrc.value: src = g.msrc.value[f] + ""
-    elif g.stream:
-      let sv = g.mfile.get(f, fn(fp) => tc.read_src(fs, fp))
-      if not sv.value.ok: continue
-      src = sv.value.text + ""
-    else: src = fs.read(f) else continue
-    pkg.add_file(&p, f, src, &kw)
+    var ok = true
+    let src = spec_src(fs, g, f, &ok)
+    if not ok: continue
+    nbytes += src.len
+    spaths.push(f + "")
+    srcs.push(src)
+  # (a large package's staticcheck and the linters after it run meanwhile on a helper thread with a
+  # Prog of its own: late_part; their issues come after the others', as one thread would give them)
+  let split = split_wanted(os, c, sp, nbytes)
+  let late: Chan[[pkg.Issue]] = chan(1)
+  if split: spawn late_part(fs, tc.sibling(fs, g), Spec(sp.dir + "", copy_strs(sp.files), sp.path + "", copy_strs(sp.ignored)), share(copy(c)), gover, late.share())
+  for k in 0..spaths.len: pkg.add_file(&p, spaths[k], srcs[k], &kw)
   var cnt = proc.new_counts(c)
   var issues: [pkg.Issue] = []
   # (the folder's files its build constraints leave out: govet's buildtag and directive read them)
@@ -290,14 +327,52 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
         var vv = vet.new_v(pi)
         vet_ns.run(&g, fs, &vv, p, w.nodes, w.parent, von, vset, "")
         for is in vv.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
-    if want_sc:
-      sc.run(&g, fs, pi, p, &issues, gover, &w, sc_dotw(c), sc_httpw(c))
-      sc_g1.run(&g, fs, pi, p, &issues, gover, &w)
-      sc_g2.run(&g, fs, pi, p, &issues, gover, w.nodes)
-      sc_g3.run(&g, fs, pi, p, &issues, gover, w.nodes)
-      sc_g4.run(&g, fs, pi, p, &issues, gover, &w)
-      sc_g5.run(&g, fs, pi, p, &issues, gover, w.nodes)
-      sc_g7.run(&g, fs, pi, p, &issues, gover, w.nodes, sc_inits(c))
+  if split:
+    let li = late.recv() else []
+    for is in li: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + "", is.nocol, is.dofs, is.col0))
+  else: late_linters(&g, fs, pi, p, c, gover, &kw, &dict, &w, have_w, no_gen, &issues)
+  if cfg.is_enabled(c, "copyloopvar") and gover < 22: issues = drop_linter(issues, "copyloopvar")
+  if cfg.is_enabled(c, "intrange") and gover < 22: issues = drop_linter(issues, "intrange")
+  # (its exported functions' facts, for the packages importing it: ssa.pk_facts)
+  if want_sc and not path.endswith("_test") and not split: ssa.publish(&g, fs, pi, p.test)
+  swap(&p.t, &g.pk[pi].t)
+  tc.drop_target(&g, pi)
+  # (issues in left-out files: those files join the package for nolint, exclusions and printing)
+  let nreal = p.paths.len
+  var in_ign = false
+  for is in issues:
+    if is.file >= nreal: in_ign = true
+  if in_ign:
+    for k in 0..ip.paths.len:
+      let _ = pkg.add_file(&p, ip.paths[k], ip.srcs[k] + "", &kw)
+  var kept: [pkg.Issue] = []
+  var ord: [Int] = []
+  for i in 0..issues.len: ord.push(i)
+  ord.sort(by: fn(a, b) => errcheck_before(p, issues[a], issues[b]))
+  for i in ord:
+    let is = issues[i]
+    if check_on(c, is, gover): kept.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", rank_of(is), is.endp, is.lsev + "", is.zoff, is.fix + "", is.nocol, is.dofs, is.col0))
+  # (the exclusion patterns are compiled when a package first has an issue, or nolint comments to check)
+  if not rs_ready and (kept.len > 0 or cfg.is_enabled(c, "nolintlint")):
+    rs = proc.compile_all(c, rs.cache.share())
+    rs_ready = true
+  let res = proc.process_pkg(c, &rs, p, kept, &cnt, diff, ch)
+  var r = Res(0, res, cnt, [])
+  swap(&r.warns, &gw)
+  return r
+
+# The linters lint_one runs after govet, in its order: staticcheck, then the SSA's and the rest (on
+# lint_one's thread, or on late_part's)
+fn late_linters(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, gover: Int, var kw: {Str: Int}, var dict: lints.Dict, var w: vet.Walk, have_w: Bool, no_gen: Bool, var issues: [pkg.Issue]):
+  let want_vet = cfg.is_enabled(c, "govet")
+  if cfg.is_enabled(c, "staticcheck"):
+    sc.run(&g, fs, pi, p, &issues, gover, &w, sc_dotw(c), sc_httpw(c))
+    sc_g1.run(&g, fs, pi, p, &issues, gover, &w)
+    sc_g2.run(&g, fs, pi, p, &issues, gover, w.nodes)
+    sc_g3.run(&g, fs, pi, p, &issues, gover, w.nodes)
+    sc_g4.run(&g, fs, pi, p, &issues, gover, &w)
+    sc_g5.run(&g, fs, pi, p, &issues, gover, w.nodes)
+    sc_g7.run(&g, fs, pi, p, &issues, gover, w.nodes, sc_inits(c))
   # (the SSA, for unparam, and for bodyclose in a package importing net/http)
   let want_up = cfg.is_enabled(c, "unparam")
   let ssa_dump = g.env.get("VGOLINT_SSA_DUMP", "") != ""
@@ -332,35 +407,45 @@ fn lint_one(fs: Fs, os: Os, var ienv: IEnv, sp: Spec, var g: tc.Prog, var kw: {S
       let w3 = vet.walk_pkg(g.pk[pi].t, all_roots2)
       vet.keep_walk(&g, pi, w3)
       tail2.run(&g, fs, pi, p, c, gover, w3, &issues)
-  if cfg.is_enabled(c, "copyloopvar") and gover < 22: issues = drop_linter(issues, "copyloopvar")
-  if cfg.is_enabled(c, "intrange") and gover < 22: issues = drop_linter(issues, "intrange")
-  # (its exported functions' facts, for the packages importing it: ssa.pk_facts)
-  if want_sc and not path.endswith("_test"): ssa.publish(&g, fs, pi, p.test)
-  swap(&p.t, &g.pk[pi].t)
-  tc.drop_target(&g, pi)
-  # (issues in left-out files: those files join the package for nolint, exclusions and printing)
-  let nreal = p.paths.len
-  var in_ign = false
-  for is in issues:
-    if is.file >= nreal: in_ign = true
-  if in_ign:
-    for k in 0..ip.paths.len:
-      let _ = pkg.add_file(&p, ip.paths[k], ip.srcs[k] + "", &kw)
-  var kept: [pkg.Issue] = []
-  var ord: [Int] = []
-  for i in 0..issues.len: ord.push(i)
-  ord.sort(by: fn(a, b) => errcheck_before(p, issues[a], issues[b]))
-  for i in ord:
-    let is = issues[i]
-    if check_on(c, is, gover): kept.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", rank_of(is), is.endp, is.lsev + "", is.zoff, is.fix + "", is.nocol, is.dofs, is.col0))
-  # (the exclusion patterns are compiled when a package first has an issue, or nolint comments to check)
-  if not rs_ready and (kept.len > 0 or cfg.is_enabled(c, "nolintlint")):
-    rs = proc.compile_all(c, rs.cache.share())
-    rs_ready = true
-  let res = proc.process_pkg(c, &rs, p, kept, &cnt, diff, ch)
-  var r = Res(0, res, cnt, [])
-  swap(&r.warns, &gw)
-  return r
+
+# lint_one's late linters for a large package, on a thread of their own with a Prog of its own (g,
+# tc.sibling): the package read, parsed and checked again, as another worker would, and its walk
+# made again; the issues sent on out ([] when the package doesn't parse: lint_one reports that)
+fn late_part(fs: Fs, own g: tc.Prog, own sp: Spec, own conf: Shared[cfg.Cfg], gover: Int, own out: Chan[[pkg.Issue]]):
+  let c = conf.value
+  var kw = scan.keywords()
+  var p = pkg.new_pkg(sp.dir)
+  for f in sp.files:
+    var ok = true
+    let src = spec_src(fs, g, f, &ok)
+    if ok: pkg.add_file(&p, f, src, &kw)
+  if p.errs.len > 0:
+    out.send([])
+    return
+  if c.gen_mode == "disable":
+    for f in 0..p.gen.len: p.gen[f] = false
+  if (cfg.is_enabled(c, "revive") or cfg.is_enabled(c, "govet") or tail2.needs_resolve(c)) and p.pobj.len == 0:
+    var r = resolve.new_res(p.t.k.len)
+    for fi in 0..p.roots.len: resolve.resolve_file(p.t, &r, p.roots[fi])
+    for x in r.obj: p.pobj.push(x)
+    for x in r.decl: p.pdecl.push(x)
+  var roots: [Int] = []
+  for r in p.roots: roots.push(r)
+  let pi = tc.add_target_ast(&g, fs, sp.path, sp.dir, &p.t, roots)
+  var no_gen = true
+  for fi in 0..p.gen.len:
+    if p.gen[fi]: no_gen = false
+  var roots2: [Int] = []
+  for fi in 0..g.pk[pi].roots.len:
+    if not p.gen[fi]: roots2.push(g.pk[pi].roots[fi])
+  var w = vet.walk_pkg(g.pk[pi].t, roots2)
+  vet.keep_walk(&g, pi, w)
+  var dict = lints.Dict({}, {}, {}, [], [])
+  if cfg.is_enabled(c, "misspell"): dict = lints.new_dict(c)
+  var issues: [pkg.Issue] = []
+  late_linters(&g, fs, pi, p, c, gover, &kw, &dict, &w, true, no_gen, &issues)
+  out.send(issues)
+  if not sp.path.endswith("_test"): ssa.publish(&g, fs, pi, p.test)
 
 # go/build's MultiplePackageError for a package's files (its external tests aside), as golangci-lint
 # reports go list's error: "" when every file names the same package.
@@ -887,13 +972,14 @@ fn rank_of(is: pkg.Issue) -> Int:
     if names[i] == is.linter: return 10000000 + i * 100000 + local
   return 90000000 + local
 
-fn worker(fs: Fs, os: Os, tm: Bool, own msrc: Shared[{Str: Str}], own dsrc: Memo[Str, tc.DepPkg], own dast: Memo[Str, tc.DepFile], own rxc: Memo[Str, rx.Rx], own specs: Shared[[Spec]], own conf: Shared[cfg.Cfg], own chg: Shared[proc.Changed], diff: Bool, own jobs: [Chan[Int]], own res: Chan[Res], own modroot: Str, own goroot: Str, own modcache: Str, gover: Int, own facts: SharedMap[Str, Int], own pfacts: Memo[Str, {Str: Int}]):
+fn worker(fs: Fs, os: Os, tm: Bool, own msrc: Shared[{Str: Str}], own mf: Memo[Str, tc.Src], own dsrc: Memo[Str, tc.DepPkg], own dast: Memo[Str, tc.DepFile], own rxc: Memo[Str, rx.Rx], own specs: Shared[[Spec]], own conf: Shared[cfg.Cfg], own chg: Shared[proc.Changed], diff: Bool, own jobs: [Chan[Int]], own res: Chan[Res], own modroot: Str, own goroot: Str, own modcache: Str, gover: Int, own facts: SharedMap[Str, Int], own pfacts: Memo[Str, {Str: Int}]):
   var kw = scan.keywords()
   var g = tc.new_prog(goroot, modcache)
   g.facts = facts
   g.pfacts = pfacts
   for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "GOROOT", "VGOLINT_REVIVE_STD", "VGOLINT_SSA_DUMP"]: g.env[ev] = os.env(ev)
   g.msrc = msrc
+  g.mfile = mf
   g.dsrc = dsrc
   g.dast = dast
   g.trace = tm
@@ -2105,9 +2191,14 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   var modcache = os.env("GOMODCACHE")
   let gech: Chan[Str] = chan(1)
   let ask_env = goroot.len == 0 or modcache.len == 0
-  if ask_env: spawn go_output(os, ["go", "env", "GOROOT", "GOMODCACHE"], gech)
+  # (both answers kept between runs: go_key)
+  let gkey = go_key(fs, os, ffi)
+  let gcdir = vg_cache_dir(os) if gkey.len > 0 else ""
+  let ge_kept = read_kept(fs, gcdir, "e" + gkey) if ask_env else ""
+  let bc_kept = read_kept(fs, gcdir, "b" + gkey)
+  if ask_env and ge_kept.len == 0: spawn go_output(os, ["go", "env", "GOROOT", "GOMODCACHE"], gech)
   let bcch: Chan[Str] = chan(1)
-  spawn go_output(os, ["go", "list", "-e", "-f", "{{{{context.GOOS}}}} {{{{context.GOARCH}}}} {{{{context.CgoEnabled}}}} {{{{join context.ToolTags \",\"}}}} {{{{join context.ReleaseTags \",\"}}}}", "runtime"], bcch)
+  if bc_kept.len == 0: spawn go_output(os, ["go", "list", "-e", "-f", "{{{{context.GOOS}}}} {{{{context.GOARCH}}}} {{{{context.CgoEnabled}}}} {{{{join context.ToolTags \",\"}}}} {{{{join context.ReleaseTags \",\"}}}}", "runtime"], bcch)
   # (the patterns' folders listed meanwhile; which of their files build needs the context)
   var pre: [load.Dir] = []
   if not fix:
@@ -2115,7 +2206,11 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     var recs: [Bool] = []
     arg_roots(o, &roots, &recs)
     pre = walk_roots(fs, roots, recs)
-  let bc = (bcch.recv() else "").strip().split(" ")
+  var bc_text = bc_kept + ""
+  if bc_text.len == 0:
+    bc_text = bcch.recv() else ""
+    if bc_text.strip().split(" ").len >= 5 and bc_text.find("go1.") >= 0: write_kept(fs, gcdir, "b" + gkey, bc_text)
+  let bc = bc_text.strip().split(" ")
   if strict and bc.len < 5: fail "go list did not return a build context"
   if bc.len >= 5 and bc[0].len > 0:
     c.build_tags.push("@goos=" + bc[0])
@@ -2135,7 +2230,12 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   let shc = share(c)
   # as golangci-lint finds them: from the go command on PATH (setup-go, Homebrew, a GOPATH of its own)
   if ask_env:
-    let ge = (gech.recv() else "").split("\n")
+    var ge_text = ge_kept + ""
+    if ge_text.len == 0:
+      ge_text = gech.recv() else ""
+      let gl = ge_text.split("\n")
+      if gl.len >= 2 and gl[0].strip().len > 0 and gl[1].strip().len > 0: write_kept(fs, gcdir, "e" + gkey, ge_text)
+    let ge = ge_text.split("\n")
     if goroot.len == 0 and ge.len >= 1: goroot = ge[0].strip()
     if modcache.len == 0 and ge.len >= 2: modcache = ge[1].strip()
   if goroot.len == 0: goroot = "/usr/local/go"
@@ -2988,7 +3088,9 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
     for arg in pkargs: cmd.push(arg + "")
     spawn compile_packages(os, cmd, compiled)
-  var use_cache = not o.no_cache and not diff
+  # (a diff run reads and writes the same entries: they hold a package's issues before the diff
+  # filter, which is applied as the results are gathered)
+  var use_cache = not o.no_cache
   var h = [2166136261, 84696351]
   var rmods: [Str] = []
   var rdirs: [Str] = []
@@ -3013,7 +3115,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     hash_feed(&h, gm)
     let gs = fs.read("go.sum") else ""
     hash_feed(&h, gs)
-    hash_feed(&h, doc.dump(c.d, c.d.root))
+    hash_feed(&h, config_key(c))
     hash_feed(&h, c.cwd + "\n" + c.base + "\n" + ",".join(c.enabled) + "\n" + ",".join(roots))
     # (revive's type check imports the standard library only with GOROOT set: revive_c.bad_pkg)
     if cfg.is_enabled(c, "revive"): hash_feed(&h, "revive-std=" + os.env("GOROOT") + "|" + os.env("VGOLINT_REVIVE_STD"))
@@ -3062,7 +3164,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     hash_feed(&h, gv)
     # (the build context and tags: which files a package has)
     hash_feed(&h, "\n".join(c.build_tags))
-    let exe = fs.read(gl_self_exe(ffi)) else ""
+    let exe = self_digest(fs, os, ffi)
     if exe.len == 0: use_cache = false
     hash_feed(&h, exe)
   var all: [proc.Iss] = []
@@ -3092,6 +3194,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
       tci = uniq_tc(tci)
       report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), merge_logs(pre_errs, logs), [], false, pkargs, tm, t0)?
   let modiss = tail_b.module_issues(fs, c, rxc.share(), diff, ch, &tot)
+  let chk = copy(ch)
   if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, pfacts, &results, &perrs, &tot, &lwarn)?
   else:
     var specs: [Spec] = []
@@ -3219,6 +3322,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
       var jobs = o.jobs
       if jobs == 0: jobs = c.concurrency
       if jobs == 0: jobs = cpu_count(fs, os, ffi)
+      let ncpu = jobs
       if jobs > pending.len: jobs = pending.len
       if jobs < 1: jobs = 1
       var gover = minor_of(c.go_ver)
@@ -3280,7 +3384,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
         for f in specs[k].files: fl.push(f + "")
         var ig: [Str] = []
         for f in specs[k].ignored: ig.push(f + "")
-        lspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig))
+        lspecs.push(Spec(specs[k].dir + "", fl, specs[k].path + "", ig, np * 2 <= ncpu))
       let shared = share(lspecs)
       let sch = share(ch)
       let rc: Chan[Res] = chan(np + 1)
@@ -3298,7 +3402,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
       for k in 0..jobs:
         var mine: [Chan[Int]] = []
         for q in 0..jobs: mine.push(chs[(k + q) % jobs].share())
-        spawn worker(fs, os, tm, msrc, dsrc, dast, rxc, shared, shc, sch, diff, mine, rc, ".", goroot + "", modcache + "", gover, facts, pfacts)
+        spawn worker(fs, os, tm, msrc, mf, dsrc, dast, rxc, shared, shc, sch, diff and not use_cache, mine, rc, ".", goroot + "", modcache + "", gover, facts, pfacts)
       for k in 0..np:
         var r = rc.recv()?
         let si = pending[r.idx]
@@ -3315,7 +3419,9 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
         swap(&results[si], &r.issues)
   if tm: eprint("T packages linted: {os.clock() - t0}")
   for k in 0..results.len:
-    for is in results[k]: all.push(proc.dup(is))
+    for is in results[k]:
+      if diff and use_cache and not proc.in_diff(chk, is.path, is.line): continue
+      all.push(proc.dup(is))
   for is in modiss: all.push(proc.dup(is))
   if tm: eprint("T issues gathered: {os.clock() - t0}")
   if true:
@@ -3524,3 +3630,106 @@ fn emit(fs: Fs, c: cfg.Cfg, path: Str, text: Str):
   if not p.startswith("/"): p = cfg.clean_path(c.base + "/" + p)
   fs.mkdir(cfg.dir_of(p)) else 0
   fs.write(p, text) else 0
+
+# ---- what the go command and vgolint's own binary answer, kept between runs
+# The build context (`go list ... runtime`) and `go env GOROOT GOMODCACHE` cost a go process each
+# before anything is linted (about 30 ms and 0.25 G instructions together on an M1: most of a run that
+# reads its results from the cache), and the result cache's key took a hash of vgolint's own 24 MB
+# binary (13 ms). Their answers are kept in the cache folder: the go command's as `b<key>` and
+# `e<key>`, keyed by the go binary PATH finds (its file identity, gl_file_id), the environment the go
+# command reads, its env file and the go.mod and go.work it finds; the binary's digest as
+# `x<hash of its identity>`. VGOLINT_DEP_CACHE=0 turns them off, with the imported packages' cache.
+
+fn vg_cache_dir(os: Os) -> Str:
+  var cdir = os.env("XDG_CACHE_HOME")
+  if cdir.len == 0:
+    let home = os.env("HOME")
+    if home.len == 0: return ""
+    cdir = home + "/.cache"
+  return cdir + "/vgolint"
+
+fn is_listable(fs: Fs, p: Str) -> Bool:
+  let _ = fs.list(p) else return false
+  return true
+
+# The key of the go command's answers ("" when they can't be kept)
+fn go_key(fs: Fs, os: Os, ffi: Ffi) -> Str:
+  if os.env("VGOLINT_DEP_CACHE") == "0": return ""
+  var gid = ""
+  for d in os.env("PATH").split(":"):
+    let gp = ("." if d.len == 0 else d) + "/go"
+    let id = gl_file_id(ffi, gp)
+    if id.len > 0 and not is_listable(fs, gp):
+      gid = id
+      break
+  if gid.len == 0: return ""
+  let cwd = gl_getcwd(ffi)
+  var parts = ["vgolint-go1", gid, cwd]
+  for ev in ["GOOS", "GOARCH", "GOARM", "GOARM64", "GOAMD64", "GO386", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GOEXPERIMENT", "GOFIPS140", "CGO_ENABLED", "CC", "CXX", "GOFLAGS", "GOTOOLCHAIN", "GOROOT", "GOENV", "GOPATH", "GOMODCACHE", "GOWORK", "GO111MODULE", "GOTOOLDIR", "GODEBUG", "PATH", "HOME", "XDG_CONFIG_HOME"]: parts.push(ev + "=" + os.env(ev))
+  # (the go env file: GOENV, else os.UserConfigDir()/go/env, macOS's and the others')
+  let home = os.env("HOME")
+  var xdg = os.env("XDG_CONFIG_HOME")
+  if xdg.len == 0: xdg = home + "/.config"
+  for p in [os.env("GOENV"), home + "/Library/Application Support/go/env", xdg + "/go/env"]:
+    if p.len > 0 and p != "off": parts.push("env " + p + "\n" + (fs.read(p) else "-"))
+  # (the go.mod and go.work the go command finds from here: their go and toolchain lines can switch it)
+  var dir = cwd + ""
+  var mod_found = false
+  var work_found = false
+  while dir.len > 0:
+    if not mod_found:
+      let m = fs.read(dir + "/go.mod") else "vgolint-none"
+      if m != "vgolint-none":
+        mod_found = true
+        parts.push("mod " + dir + "\n" + m)
+    if not work_found:
+      let w = fs.read(dir + "/go.work") else "vgolint-none"
+      if w != "vgolint-none":
+        work_found = true
+        parts.push("work " + dir + "\n" + w)
+    let sl = cfg.rfind_slash(dir)
+    if sl <= 0: break
+    dir = dir[0..sl]
+  return cache_digest("\n--vgolint--\n".join(parts))
+
+fn read_kept(fs: Fs, cdir: Str, name: Str) -> Str:
+  if cdir.len == 0: return ""
+  return fs.read(cdir + "/" + name) else ""
+
+fn write_kept(fs: Fs, cdir: Str, name: Str, text: Str):
+  if cdir.len == 0: return
+  fs.mkdir(cdir) else 0
+  let tmp = cdir + "/" + name + ".tmp{tmp_tag(text)}"
+  fs.write(tmp, text) else return
+  fs.rename(tmp, cdir + "/" + name) else 0
+
+fn tmp_tag(text: Str) -> Str:
+  return cache_digest(text)[0..6]
+
+# The digest of vgolint's own binary for the result cache's key ("" when it can't be read)
+fn self_digest(fs: Fs, os: Os, ffi: Ffi) -> Str:
+  let exe = gl_self_exe(ffi)
+  if exe.len == 0: return ""
+  let id = gl_file_id(ffi, exe)
+  var cdir = ""
+  if id.len > 0 and os.env("VGOLINT_DEP_CACHE") != "0": cdir = vg_cache_dir(os)
+  let name = "x" + cache_digest(id)
+  let kept = read_kept(fs, cdir, name)
+  if kept.len == id.len + 17 and kept.startswith(id + "\n"): return kept[id.len + 1..kept.len]
+  let text = fs.read(exe) else ""
+  if text.len == 0: return ""
+  let d = cache_digest(text)
+  write_kept(fs, cdir, name, id + "\n" + d)
+  return d
+
+# The config as the result cache's key sees it (run_lint): what only chooses which of a package's
+# issues are printed (the diff options: a diff run filters the package's cached issues) and --fix
+# (applied after) left out, so that a hook's runs share their entries with each other and with the
+# plain runs; and the time tail_b.prepare keeps (goheader reads only its year) as its year: with
+# the time in seconds, no run ever read another's entry.
+fn config_key(c: cfg.Cfg) -> Str:
+  var d = copy(c.d)
+  let at = doc.at(d, d.root, "x-vgolint.now")
+  if at >= 0: doc.set_path(&d, "x-vgolint.now", time.iso(float(doc.int_of(d, at, 0)))[0..4])
+  for k in ["new", "new-from-rev", "new-from-merge-base", "new-from-patch", "whole-files", "fix"]: doc.set_path(&d, "issues." + k, "-")
+  return doc.dump(d, d.root)

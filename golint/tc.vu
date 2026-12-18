@@ -219,6 +219,26 @@ type Prog:
   zx_ent: {Str: Float} = {}
   gs_rx: {Str: rx.Rx} = {}   # (gosec's regular expressions, compiled once per worker: gs_core.rx_match)
 
+# A Prog for a helper thread that lints part of g's target package (main.lint_one's split): the
+# run's shared tables, memos and settings, nothing loaded (it loads what its part asks for, as
+# another worker would).
+fn sibling(fs: Fs, g: Prog) -> Prog:
+  var h = new_prog(g.goroot, g.modcache)
+  h.facts = g.facts.share()
+  h.pfacts = g.pfacts.share()
+  for k, v in g.env: h.env[k] = v + ""
+  h.msrc = g.msrc.share()
+  h.mfile = g.mfile.share()
+  h.dsrc = g.dsrc.share()
+  h.dast = g.dast.share()
+  h.trace = g.trace
+  h.stream = g.stream
+  for t in g.tags: h.tags.push(t + "")
+  h.dcache = g.dcache + ""
+  h.dkey = g.dkey + ""
+  read_gomod(fs, &h, g.mod_dir)
+  return h
+
 fn empty_srcs() -> {Str: Str}:
   return {}
 
@@ -1062,14 +1082,16 @@ fn ensure_file(var g: Prog, fs: Fs, pi: Int, lf: Int):
   g.pk[pi].lparsed[lf] = true
   let di = g.pk[pi].dpi
   if di >= 0 and g.dps[di].value.cfile.len > 0:
-    # (from the cache: this file's own entry, read only now that it's needed)
-    let s = fs.read(g.dps[di].value.cfile + ".{lf}") else ""
+    # (from the cache: this file's own entry, read only now that it's needed, once for the run's
+    # workers (mfile, by its absolute path): each read on its own was 6.5% of an uncached run's time
+    # on x/net, opening the same entries in ten workers)
+    let sv = g.mfile.get(g.dps[di].value.cfile + ".{lf}", fn(p) => read_src(fs, p))
     var r = Rd(0, true)
     var src = ""
-    var ok = s.len > 0 and get_str(s, &r) == g.dps[di].value.ckey + "\n{lf}"
+    var ok = sv.value.ok and sv.value.text.len > 0 and get_str(sv.value.text, &r) == g.dps[di].value.ckey + "\n{lf}"
     if ok:
-      src = get_str(s, &r)
-      ok = r.ok and add_enc(&g, pi, lf, s, r.at, src)
+      src = get_str(sv.value.text, &r)
+      ok = r.ok and add_enc(&g, pi, lf, sv.value.text, r.at, src)
     if not ok:
       # (no entry, or one that doesn't read back: the file itself)
       src = fs.read(g.dps[di].value.paths[lf]) else ""
