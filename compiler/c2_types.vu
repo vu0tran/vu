@@ -271,6 +271,7 @@ type G:
   nl_fn_copies: Int = 0   # the loop copies nl_versions has made in the function being made (at most NL_FN_COPIES)
   nl_prog_copies: Int = 0   # ... and in the whole program (at most NL_PROG_COPIES)
   nl_ks_copies: Int = 0   # ... and in the program's copies of functions for their closures (kspec: at most NL_KS_COPIES)
+  nl_wanted: Bool = false   # a loop that would have made copies had the budget not been spent (nl_versions; pbuild)
   nl_cur: Int = -4611686018427387904   # the loop whose copies are being made (its node's id)
   nl_pok: {Str: Bool} = {}     # "f#j": f's j-th parameter, a borrowed [Int], may take one kept narrow (nl_prepare)
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)

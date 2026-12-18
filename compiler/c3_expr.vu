@@ -1184,15 +1184,18 @@ fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
 # a check that could fail: each mark is a consequence of the test the loop itself just made.
 fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
   var out: {Int: Int} = {}
-  lr_facts(body, params, &out)
-  let loops = lt_has_loop(body)
-  let slices = lt_has_slice(body)
-  if not loops and not slices: return out
+  # (what the body has, found in one walk (lt_has), and the names' bindings counted once for all three)
+  let has = lt_has(body, 0)
+  if has == 0: return out
   var binds: {Str: Int} = {}
   var lets: {Str: Bool} = {}
   var lam: {Str: Bool} = {}
   for pa in params: binds[pa.name] = binds.get(pa.name, 0) + 1
   lt_binds(body, &binds, &lets, &lam, false)
+  if has & 1 != 0: lr_find(body, binds, lam, &out)
+  let loops = has & 2 != 0
+  let slices = has & 4 != 0
+  if not loops and not slices: return out
   if loops:
     let nn = lt_nonneg(g, body, binds, lets)
     lt_find(g, body, binds, lam, nn, &out)
@@ -1216,23 +1219,6 @@ fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
 # may change: x stays below (above) the value e had when tested. A range loop `for i in a..e` (no ..=,
 # no by, not par, its body binding no other i) holds i < e at the start of its body the same way.
 # Nothing else here removes a check.
-fn lr_facts(body: Node, params: [Param], var out: {Int: Int}):
-  if not lr_has_step(body): return
-  var binds: {Str: Int} = {}
-  var lets: {Str: Bool} = {}
-  var lam: {Str: Bool} = {}
-  for pa in params: binds[pa.name] = binds.get(pa.name, 0) + 1
-  lt_binds(body, &binds, &lets, &lam, false)
-  lr_find(body, binds, lam, &out)
-
-# (any `x += 1`, `x -= 1`, `x + 1` or `x - 1` on a name)
-fn lr_has_step(e: Node) -> Bool:
-  if e.k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): return true
-  if e.k == "bin" and (e.op == "+" or e.op == "-") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): return true
-  for c in e.kids:
-    if lr_has_step(c): return true
-  return false
-
 fn lr_one(e: Node) -> Bool:
   return e.k == "int" and not e.big and e.ival == 1
 
@@ -1312,17 +1298,19 @@ fn lr_stmt(s: Node, v: Str, d: Str, st: Int, var out: {Int: Int}) -> Int:
   if k == "return" or k == "fail": return 2
   return st
 
-fn lt_has_slice(e: Node) -> Bool:
-  if e.k == "slice": return true
+# Whether e has a step (`x += 1`, `x -= 1`, `x + 1` or `x - 1` on a name: lr_find), a while or range
+# loop, a slice: bits 1, 2 and 4, or'd into has
+fn lt_has(e: Node, has: Int) -> Int:
+  var h = has
+  if h & 1 == 0:
+    if e.k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): h = h | 1
+    elif e.k == "bin" and (e.op == "+" or e.op == "-") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): h = h | 1
+  if e.k == "while" or e.k == "range": h = h | 2
+  if e.k == "slice": h = h | 4
   for c in e.kids:
-    if lt_has_slice(c): return true
-  return false
-
-fn lt_has_loop(e: Node) -> Bool:
-  if e.k == "while" or e.k == "range": return true
-  for c in e.kids:
-    if lt_has_loop(c): return true
-  return false
+    if h == 7: return h
+    h = lt_has(c, h)
+  return h
 
 # binds: how many times each name is bound (every node naming something that isn't a use counts:
 # more is only more careful); lets: names bound by let (immutable); lam: names used in closures
