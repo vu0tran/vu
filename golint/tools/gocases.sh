@@ -5,26 +5,53 @@
 # path written W) must be out.want, which gowant.sh makes from golangci-lint v2.14.0. The cases are
 # packages the go command can't build (cgo's errors, import cycles, missing modules, through
 # dependencies and tests), each with one package golangci-lint reports (with several, which ones it
-# reports depends on its goroutines' timing). Needs go on PATH, pkg-config and a C compiler.
+# reports depends on its goroutines' timing), compile errors, and the go command failing (go.mod or
+# go.work that don't parse, a bad GOFLAGS, no module, GOPATH mode, no go command). Each case also runs
+# with the result cache (a fresh one: cold, then warm); a case with a _prime/ folder is first linted
+# (cached) as _prime/ has it, then as the case has it, in the same folder: an edit after a clean run.
+# Needs go on PATH, pkg-config and a C compiler.
 cd "$(dirname "$0")"
 V=${1:?usage: gocases.sh VGOLINT [CASE...]}; shift
 cases=("$@")
 [ ${#cases[@]} = 0 ] && cases=(gocases/*/)
 export GOPROXY=off GOFLAGS=-mod=mod GOTOOLCHAIN=local
 pass=0; fail=0
+# copy CASE TO [SUB]: the case's files (or its SUB folder's) into TO, NAME.go.in as NAME.go
+copy() {
+  (cd "$1/$3" && find . -type f ! -name out.want ! -name args ! -name env ! -path './_prime/*') | while read -r f; do
+    t="$2/${f%.in}"; mkdir -p "$(dirname "$t")"; cp "$1/$3/$f" "$t"
+  done
+}
 for d in "${cases[@]}"; do
   d=${d%/}
-  for ci in "" true; do
+  for mode in plain ci cached; do
     w=$(mktemp -d)
-    (cd "$d" && find . -type f ! -name out.want ! -name args ! -name env) | while read -r f; do
-      t="$w/${f%.in}"; mkdir -p "$(dirname "$t")"; cp "$d/$f" "$t"
-    done
     args="./..."; [ -f "$d/args" ] && args=$(cat "$d/args")
     envs=""; [ -f "$d/env" ] && envs=$(cat "$d/env")
     real=$(cd "$w" && pwd -P)
-    (cd "$real" && env $envs CI=$ci VGOLINT_QUIET=1 "$V" run --no-cache $args > out.txt 2> err.txt; echo "rc=$?" > rc.txt)
-    cat "$w/out.txt" "$w/err.txt" "$w/rc.txt" | sed -e "s|$real|W|g" -e "s|$w|W|g" > "$w/got.txt"
-    if diff -u "$d/out.want" "$w/got.txt" > "$w/diff.txt"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $d CI=$ci"; head -30 "$w/diff.txt"; fi
+    ci=""; [ $mode = ci ] && ci=true
+    if [ $mode = cached ]; then
+      export XDG_CACHE_HOME="$w.cache"
+      if [ -d "$d/_prime" ]; then
+        copy "$d" "$real" _prime
+        (cd "$real" && env $envs CI= VGOLINT_QUIET=1 "$V" run $args > /dev/null 2>&1)
+        rm -rf "$real"; mkdir -p "$real"
+      fi
+      copy "$d" "$real"
+      for run in cold warm; do
+        (cd "$real" && env $envs CI= VGOLINT_QUIET=1 "$V" run $args > out.txt 2> err.txt; echo "rc=$?" > rc.txt)
+        cat "$w/out.txt" "$w/err.txt" "$w/rc.txt" | sed -e "s|$real|W|g" -e "s|$w|W|g" > "$w/got.txt"
+        rm -f "$w/out.txt" "$w/err.txt" "$w/rc.txt"
+        if diff -u "$d/out.want" "$w/got.txt" > "$w/diff.txt"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $d cached $run"; head -30 "$w/diff.txt"; fi
+      done
+      unset XDG_CACHE_HOME
+      rm -rf "$w.cache"
+    else
+      copy "$d" "$real"
+      (cd "$real" && env $envs CI=$ci VGOLINT_QUIET=1 "$V" run --no-cache $args > out.txt 2> err.txt; echo "rc=$?" > rc.txt)
+      cat "$w/out.txt" "$w/err.txt" "$w/rc.txt" | sed -e "s|$real|W|g" -e "s|$w|W|g" > "$w/got.txt"
+      if diff -u "$d/out.want" "$w/got.txt" > "$w/diff.txt"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $d CI=$ci"; head -30 "$w/diff.txt"; fi
+    fi
     rm -rf "$w"
   done
 done

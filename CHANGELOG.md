@@ -7,6 +7,49 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vgolint: compile errors in every run, the go command's setup failures, no module (branch vgolint-drop-in)
+
+golangci-lint 2.14.0's loader always has the go command build the packages and lists them through
+go/packages, so three things showed in every golangci-lint run that vgolint only showed in strict runs
+(`CI=true`, `VGOLINT_REQUIRE_ALL`) or not at all:
+
+- Compile errors (go/types' errors in a package that parses): a plain run printed the other linters'
+  issues. Now every run with a linter that loads types has the go command build the patterns; strict
+  runs wait for it before linting as before, the others act on its answer at the end. With the result
+  cache only the folders whose sources, in-module dependencies or build setup changed since they last
+  built are built (a marker per folder and one per run in the cache folder: the result cache's keys,
+  the go command's environment and go env file, the folder's other files' names, its assembly, what
+  its `//go:embed` patterns match); without it (`--no-cache`, `--new*`, a subfolder) and in a
+  workspace, all of them.
+- The go command failing before it lists anything (go.mod or go.work that doesn't parse, a bad
+  `GOFLAGS`, `GOTOOLCHAIN`, `GOEXPERIMENT` or `GO111MODULE`, a go.mod asking for a Go the toolchain
+  doesn't reach, no go command): vgolint printed `0 issues.` and exited 0 (or the go command's lines
+  and its status in strict runs); golangci-lint prints go/packages' error (its sizes query's first
+  when a linter loads types) as `Running error: context loading failed: ...` and exits 3, after `go
+  env`'s three failure lines when that fails too. An architecture go/types has no sizes for, and a
+  Go version above 1.27 (`run.go`, go.mod's toolchain or go line: goutil.CheckGoVersion, a config
+  error, exit 3), too. When the linters load types, a list that fails with nothing listed is no
+  package at all (exit 5), as go/packages takes it with export data.
+- Outside a module: vgolint linted and printed `0 issues.`; golangci-lint logs go list's `typechecking
+  error` for the pattern (`directory prefix . does not contain main module ...`, or `... modules listed
+  in go.work ...`) and exits 7 (a single folder: no go files, exit 5). GOPATH mode (`GO111MODULE=off`,
+  or `auto` without go.mod) lints, with golangci-lint's two go.mod warnings (gci's, the cache salt's).
+- Found on the way: the result cache's keys included the run's time in seconds (goheader's year was
+  kept in the config tree as `x-vgolint.now`), so a run hit the cache only within the same second;
+  now the year.
+
+Checked: `tools/gocases.sh` (51 modules, 33 new; each plain, `CI=true`, and cached cold and warm, with
+`_prime/` folders for an edit after a clean cached run): 204 of 204 identical to golangci-lint
+(stdout, stderr, status), 24 of the 132 new runs before. By hand: no go command, go 1.27.99 and
+toolchain go1.28.1 above the local 1.27.3, four `run.go` values; `tc_cmp.sh` on six new cases 48/48;
+fixtest 14/14, variants -j 1-4 clean; output unchanged against the previous build on 20 modules under
+seven settings (137 runs). Not checked: the 21-repo corpus (`gd.py`: its saved findings aren't on this
+machine). Cost (vgolint's instructions; CPU of the process tree; load average 30-55): nothing changed,
+warm: the same within noise (x/tools 0.484 -> 0.472 G best of 7; uuid 0.125 -> 0.127 G); `--no-cache`:
+the go command's build of every package overlapped with linting (x/tools CPU 1.66 -> 2.97 s, wall 0.36
+-> 0.62 s; uuid wall 0.06 -> 0.27 s); one file edited: the edited package built (x/tools
+`go/ssa/func.go` wall 0.18 -> 0.79 s, x/net `http2/frame.go` 0.11 -> 0.63 s).
+
 ## One-byte strings without a buffer, and a list's first buffer sized by its site
 
 Where the time went (instructions retired, `/usr/bin/time -l`, VU_THREADS=1, best of 3, inputs as in

@@ -72,7 +72,6 @@ import cli
 import clihelp
 import migcmd
 import misccmds
-import time
 
 extern "sys_glue.c":
   fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
@@ -2187,18 +2186,21 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   # environment's GOOS and friends override as they do for go)
   # (GOROOT and GOMODCACHE, when the environment doesn't give them, asked of the go command while
   # it lists the build context: two processes at once instead of one after the other)
+  # (and GOMOD when the module mode isn't plain from go.mod and the environment: golangci-lint's
+  # builder reads go.mod for gci, and for its cache salt, warning when it can't: GOPATH mode)
   var goroot = os.env("GOROOT")
   var modcache = os.env("GOMODCACHE")
   let gech: Chan[Str] = chan(1)
-  let ask_env = goroot.len == 0 or modcache.len == 0
-  # (both answers kept between runs: go_key)
+  let ask_mod = not module_mode_plain(fs, os, c.cwd)
+  let ask_env = goroot.len == 0 or modcache.len == 0 or ask_mod
+  # (both answers kept between runs: go_key; only answers with a zero status are kept)
   let gkey = go_key(fs, os, ffi)
   let gcdir = vg_cache_dir(os) if gkey.len > 0 else ""
   let ge_kept = read_kept(fs, gcdir, "e" + gkey) if ask_env else ""
   let bc_kept = read_kept(fs, gcdir, "b" + gkey)
-  if ask_env and ge_kept.len == 0: spawn go_output(os, ["go", "env", "GOROOT", "GOMODCACHE"], gech)
+  if ask_env and ge_kept.len == 0: spawn go_stdout(os, ["go", "env", "GOROOT", "GOMODCACHE", "GOMOD"], gech)
   let bcch: Chan[Str] = chan(1)
-  if bc_kept.len == 0: spawn go_output(os, ["go", "list", "-e", "-f", "{{{{context.GOOS}}}} {{{{context.GOARCH}}}} {{{{context.CgoEnabled}}}} {{{{join context.ToolTags \",\"}}}} {{{{join context.ReleaseTags \",\"}}}}", "runtime"], bcch)
+  if bc_kept.len == 0: spawn go_stdout(os, ["go", "list", "-e", "-f", "{{{{context.GOOS}}}} {{{{context.GOARCH}}}} {{{{context.CgoEnabled}}}} {{{{join context.ToolTags \",\"}}}} {{{{join context.ReleaseTags \",\"}}}}", "runtime"], bcch)
   # (the patterns' folders listed meanwhile; which of their files build needs the context)
   var pre: [load.Dir] = []
   if not fix:
@@ -2206,12 +2208,41 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     var recs: [Bool] = []
     arg_roots(o, &roots, &recs)
     pre = walk_roots(fs, roots, recs)
+  var bcst = 0
   var bc_text = bc_kept + ""
   if bc_text.len == 0:
-    bc_text = bcch.recv() else ""
-    if bc_text.strip().split(" ").len >= 5 and bc_text.find("go1.") >= 0: write_kept(fs, gcdir, "b" + gkey, bc_text)
+    bc_text = st_text(bcch.recv() else "", &bcst)
+    if bcst == 0 and bc_text.strip().split(" ").len >= 5 and bc_text.find("go1.") >= 0: write_kept(fs, gcdir, "b" + gkey, bc_text)
   let bc = bc_text.strip().split(" ")
-  if strict and bc.len < 5: fail "go list did not return a build context"
+  var gest = 0
+  var ge: [Str] = []
+  if ask_env:
+    var ge_text = ge_kept + ""
+    if ge_text.len == 0:
+      ge_text = st_text(gech.recv() else "", &gest)
+      let gl = ge_text.split("\n")
+      if gest == 0 and gl.len >= 3 and gl[0].strip().len > 0 and gl[1].strip().len > 0: write_kept(fs, gcdir, "e" + gkey, ge_text)
+    ge = ge_text.split("\n")
+  # (the go command can't load anything: go.mod or go.work doesn't parse, a bad GOFLAGS, GOTOOLCHAIN,
+  # GOEXPERIMENT or GO111MODULE, a Go version the toolchain doesn't reach, no go command: golangci-lint's
+  # loader fails as go/packages does)
+  if bcst != 0 or bc.len < 5:
+    if not ask_env:
+      let gech2: Chan[Str] = chan(1)
+      go_stdout(os, ["go", "env", "GOROOT", "GOMODCACHE", "GOMOD"], gech2.share())
+      ge = st_text(gech2.recv() else "", &gest).split("\n")
+    if gest != 0: goenv_failed(gest)
+    go_setup_fail(os, package_args, cfg.needs_types(c), gest)
+    # (it fails no further than that: the go command's own answer, without the build markers)
+    o.no_cache = true
+  elif ask_mod and ge.len >= 3 and ge[2].strip() == "":
+    # (GOPATH mode: GOMOD is empty, and filepath.Clean("") is ".")
+    eprint("level=error msg=\"[formatter] gci: reading go.mod: read .: is a directory\"")
+    eprint("level=warning msg=\"[gomod_salt] Failed to calculate go.mod salt: failed to read go.mod: read .: is a directory\"")
+  # (go/types has no sizes for an architecture gc doesn't know: go/packages fails the load)
+  if bc.len >= 5 and cfg.needs_types(c) and not (bc[1] in ["386", "amd64", "amd64p32", "arm", "arm64", "loong64", "mips", "mipsle", "mips64", "mips64le", "ppc64", "ppc64le", "riscv64", "s390x", "sparc64", "wasm"]):
+    eprint("level=error msg=" + sc_g1.go_quote("Running error: context loading failed: failed to load packages: failed to load packages: failed to load with go/packages: can't determine type sizes for compiler \"gc\" on GOARCH " + sc_g1.go_quote(bc[1])))
+    exit(3)
   if bc.len >= 5 and bc[0].len > 0:
     c.build_tags.push("@goos=" + bc[0])
     c.build_tags.push("@goarch=" + bc[1])
@@ -2230,12 +2261,6 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   let shc = share(c)
   # as golangci-lint finds them: from the go command on PATH (setup-go, Homebrew, a GOPATH of its own)
   if ask_env:
-    var ge_text = ge_kept + ""
-    if ge_text.len == 0:
-      ge_text = gech.recv() else ""
-      let gl = ge_text.split("\n")
-      if gl.len >= 2 and gl[0].strip().len > 0 and gl[1].strip().len > 0: write_kept(fs, gcdir, "e" + gkey, ge_text)
-    let ge = ge_text.split("\n")
     if goroot.len == 0 and ge.len >= 1: goroot = ge[0].strip()
     if modcache.len == 0 and ge.len >= 2: modcache = ge[1].strip()
   if goroot.len == 0: goroot = "/usr/local/go"
@@ -2275,6 +2300,106 @@ fn cc_roots(fs: Fs, o: Opts, pre: [load.Dir]) -> {Str: Bool}:
 fn go_output(os: Os, own cmd: [Str], own result: Chan[Str]):
   result.send(os.output(cmd) else "")
 
+# The command's stdout (stderr dropped) and its exit status, for st_text
+fn go_stdout(os: Os, own args: [Str], own result: Chan[Str]):
+  var cmd = ["sh", "-c", "\"$@\" 2>/dev/null; echo \"vgolint-status=$?\"", "sh"]
+  for a in args: cmd.push(a + "")
+  result.send(os.output(cmd) else "vgolint-status=127\n")
+
+# What go_stdout or sh_output sent, without its status line (set in st)
+fn st_text(text: Str, var st: Int) -> Str:
+  let t = text.rstrip("\n")
+  let nl = t.rfind("\n")
+  let last = t[nl + 1..t.len]
+  if not last.startswith("vgolint-status="):
+    st = 3
+    return t
+  st = int(last[15..last.len]) else 3
+  return t[0..nl + 1] if nl >= 0 else ""
+
+# Whether the module mode is clear without asking the go command: a go.mod here or above, and
+# GO111MODULE on (or unset or auto, when no go env file sets it)
+fn module_mode_plain(fs: Fs, os: Os, cwd: Str) -> Bool:
+  let m = os.env("GO111MODULE")
+  if m == "off" or not (m in ["", "on", "auto"]): return false
+  if m != "on":
+    var files: [Str] = []
+    let ge = os.env("GOENV")
+    if ge == "off": files = []
+    elif ge.len > 0: files.push(ge + "")
+    else:
+      let home = os.env("HOME")
+      if os.env("XDG_CONFIG_HOME").len > 0: files.push(os.env("XDG_CONFIG_HOME") + "/go/env")
+      if home.len > 0:
+        files.push(home + "/.config/go/env")
+        files.push(home + "/Library/Application Support/go/env")
+    for f in files:
+      let t = fs.read(f) else ""
+      if t.find("GO111MODULE", 0) >= 0: return false
+  var dir = cwd + ""
+  while dir.len > 0:
+    let f = (dir if dir != "/" else "") + "/go.mod"
+    if fs.exists(f) and not cfg.is_dir(fs, f): return true
+    let parent = cfg.dir_of(dir)
+    if parent == dir: break
+    dir = parent
+  return false
+
+# grignotin's goenv.Get failing (golangci-lint asks `go env -json` for gci's module path, for its
+# cache salt and for its go env): what it logs. (127: sh found no go command)
+fn goenv_failed(st: Int):
+  let why = "exec: \"go\": executable file not found in $PATH" if st == 127 else "exit status {st}"
+  eprint("level=error msg=" + sc_g1.go_quote("[formatter] gci: command \"go env -json GOMOD\": " + why + ": "))
+  eprint("level=warning msg=" + sc_g1.go_quote("[gomod_salt] Failed to calculate go.mod salt: failed to get goenv: command \"go env -json GOMOD\": " + why + ": "))
+  eprint("level=warning msg=" + sc_g1.go_quote("Failed to discover go env: command \"go env -json GOCACHE GOROOT\": " + why + ": "))
+
+# The go command failing before it lists anything, as golangci-lint reports it (exit 3): go/packages'
+# error. When a linter loads types its sizes query (go list ... -- unsafe) fails the load, and the
+# package list's failure doesn't (it asks for export data: no package then); otherwise its Go version
+# query (GO111MODULE=off) and then the package list fail it. Returns when they don't.
+fn go_setup_fail(os: Os, pkargs: [Str], types: Bool, gest: Int):
+  var flags: [Str] = []
+  var pats: [Str] = []
+  var past = false
+  for a in pkargs:
+    if past: pats.push(a + "")
+    elif a == "--": past = true
+    elif a != "-test": flags.push(a + "")
+  var msg = ""
+  if types:
+    var cmd = ["go", "list"]
+    for a in flags: cmd.push(a + "")
+    for a in ["-f", "{{{{context.GOARCH}}}} {{{{context.Compiler}}}}", "--", "unsafe"]: cmd.push(a)
+    var st = 0
+    let err = st_text(sh_stderr(os, cmd), &st)
+    if st != 0 and err.find("cannot find main module", 0) < 0 and err.find("go.mod file not found", 0) < 0: msg = gopkgs_err(st, err)
+  else:
+    var st = 0
+    let err = st_text(sh_stderr(os, ["env", "GO111MODULE=off", "go", "list", "-e", "-f", "{{{{context.ReleaseTags}}}}", "--", "unsafe"]), &st)
+    if st != 0: msg = gopkgs_err(st, err)
+  if msg == "" and not types:
+    var cmd = ["go", "list", "-e", "-json=Name", "-compiled=true", "-test=true", "-export=false", "-deps=false", "-find=false", "-pgo=off"]
+    for a in flags: cmd.push(a + "")
+    cmd.push("--")
+    for a in pats: cmd.push(a + "")
+    var st = 0
+    let err = st_text(sh_stderr(os, cmd), &st)
+    if st != 0: msg = gopkgs_err(st, err)
+  if msg == "": return
+  eprint("level=error msg=" + sc_g1.go_quote("Running error: context loading failed: failed to load packages: failed to load packages: failed to load with go/packages: " + msg))
+  exit(3)
+
+# gocommand's friendly error for a go command that exited with st, having written err on stderr
+fn gopkgs_err(st: Int, err: Str) -> Str:
+  if st == 127: return "err: go command required, not found: exec: \"go\": executable file not found in $PATH: stderr: "
+  return "err: exit status {st}: stderr: " + err
+
+# The command's stderr (stdout dropped) and its exit status, for st_text
+fn sh_stderr(os: Os, args: [Str]) -> Str:
+  var cmd = ["sh", "-c", "\"$@\" 2>&1 >/dev/null; echo \"vgolint-status=$?\"", "sh"]
+  for a in args: cmd.push(a + "")
+  return os.output(cmd) else "vgolint-status=127\n"
+
 # (through sh, to have the go command's exit status after what it wrote)
 fn compile_packages(os: Os, own args: [Str], own result: Chan[Str]):
   result.send(sh_output(os, args))
@@ -2307,7 +2432,7 @@ fn sh_output(os: Os, args: [Str]) -> Str:
 fn empty_src() -> {Str: Str}:
   return {}
 
-fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own result: Chan[Str]):
+fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own modpath: Str, own goroot: Str, own tags: [Str], own pkargs: [Str], own cdir: Str, syntax: Bool, tm: Bool, own chk_dirs: [Str], own chk_keys: [Str], outside: Bool, own result: Chan[Str]):
   let t0 = os.clock()
   var gflags: [Str] = []
   for a in pkargs:
@@ -2324,6 +2449,7 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
   var known: {Str: Bool} = {}   # (the module's packages read or queued)
   var std_ok: {Str: Bool} = {}
   var queue: [Str] = []
+  var embeds: {Str: [Str]} = {}   # (linted folders' //go:embed patterns: what they match is listed too)
   # (the linted files by folder, in order)
   var dirs: [Str] = []
   var dfiles: {Str: [Str]} = {}
@@ -2365,6 +2491,12 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
       let imps = tc.file_imports(src, &kw)
       if "C" in imps and not cgo_on: continue
       any = true
+      if linted and "embed" in imps:
+        for l in src.split("\n"):
+          let t = l.strip()
+          if not t.startswith("//go:embed"): continue
+          if not (d in embeds): embeds[d + ""] = []
+          for w in t[10..t.len].split(): embeds[d].push(w.strip("\"`").replace("all:", ""))
       let xtest = path.endswith("_test.go") and probe_pkg_name(src, &kw).endswith("_test")
       for x in imps:
         if x == "C":
@@ -2414,6 +2546,8 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
       if x in lint_ips: own_cgo.push(x + "")
     cgo = own_cgo
     ext = {}
+  # (no go.mod here, or a workspace: the patterns may be outside every module, go list's error)
+  if outside and syntax: bad = true
   if not bad and (has_cycle(edges, tm) or test_cycle(edges, tedges)):
     if tm: eprint("T go_probe: an import cycle")
     bad = true
@@ -2462,6 +2596,47 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
     for l in out.split("\n"):
       if l == "E": bad = true
     if tm: eprint("T go_probe built {cgo.len} cgo packages, failed {bad}: {os.clock() - t0}")
+  # (the linted packages whose markers are missing are built, tests too as the patterns ask; when they
+  # build, their markers are written)
+  # (one marker for them all first: the run after one where nothing changed stats one file)
+  if not bad and chk_dirs.len > 0:
+    var todo: [Str] = []
+    var marks: [Str] = []
+    var mk: [Str] = []
+    var all = "vgolint-built1\n"
+    for i in 0..chk_dirs.len:
+      let d = chk_dirs[i]
+      var k = "vgolint-built1\n" + chk_keys[i]
+      if ".s\n" in chk_keys[i]: k += "\n" + dir_listing(fs, d, false)
+      if d in embeds: k += "\n" + embed_listing(fs, d, embeds[d])
+      let m = cache_digest(k)
+      mk.push(m)
+      all += m + "\n"
+    let allmark = cdir + "/k" + cache_digest(all)
+    let all_known = cdir.len > 0 and fs.exists(allmark)
+    for i in 0..chk_dirs.len:
+      if all_known: break
+      let d = chk_dirs[i]
+      let mark = cdir + "/k" + mk[i]
+      if cdir.len > 0 and fs.exists(mark): continue
+      todo.push(("." if d == "." else "./" + d))
+      marks.push(mark)
+    if todo.len > 0:
+      var cmd = ["go", "list", "-e", "-export", "-f", "{{{{if or .Error .DepsErrors}}}}E{{{{end}}}}"]
+      for a in pkargs:
+        if a == "--": break
+        cmd.push(a + "")
+      cmd.push("--")
+      for x in todo: cmd.push(x + "")
+      let out = sh_output(os, cmd)
+      if not out.endswith("vgolint-status=0\n"): bad = true
+      for l in out.split("\n"):
+        if l == "E": bad = true
+      if not bad and cdir.len > 0:
+        fs.mkdir(cdir) else 0
+        for m in marks: fs.write(m, "") else 0
+    if not bad and not all_known and cdir.len > 0: fs.write(allmark, "") else 0
+    if tm: eprint("T go_probe built {todo.len} of {chk_dirs.len} packages' folders, failed {bad}: {os.clock() - t0}")
   if not bad:
     result.send("vgolint-none")
     return
@@ -2470,6 +2645,64 @@ fn go_probe(fs: Fs, os: Os, own files: [Str], own msrc: Shared[{Str: Str}], own 
   if syntax: cmd = ["go", "list", "-e", "-compiled", "-f", compile_tmpl()]
   for a in pkargs: cmd.push(a + "")
   result.send(sh_output(os, cmd))
+
+# What in folder d, besides the Go files the keys cover and the names of its other files (the walk's,
+# in the key already), decides whether its package builds: the text of its assembly; for a package
+# with //go:embed, every name under it (what the patterns can match)
+fn dir_listing(fs: Fs, d: Str, rec: Bool) -> Str:
+  var out = ""
+  let names = sorted(fs.list(d) else [])
+  for nm in names:
+    let path = nm + "" if d == "." else d + "/" + nm
+    if nm.endswith("/"):
+      if rec: out += nm + "\n" + dir_listing(fs, path[0..path.len - 1], true)
+      continue
+    if rec: out += nm + "\n"
+    if nm.endswith(".s"): out += cache_digest(fs.read(path) else "") + "\n"
+  return out
+
+# Whether the go command works in a workspace (GOWORK, or a go.work here or above): other modules'
+# folders can change, and the working folder's module may not be one of it
+fn in_workspace(fs: Fs, os: Os, cwd: Str) -> Bool:
+  let gw = os.env("GOWORK")
+  if gw == "off": return false
+  if gw.len > 0: return true
+  var dir = cwd + ""
+  while dir.len > 0:
+    if fs.exists((dir if dir != "/" else "") + "/go.work"): return true
+    let parent = cfg.dir_of(dir)
+    if parent == dir: break
+    dir = parent
+  return false
+
+# The build setup a package's build marker depends on besides its sources (go.mod, go.sum, the Go
+# version, the build tags and the context are in the keys already): the go command's environment and
+# its go env file, the patterns' flags, a vendor folder's list
+fn built_env_key(fs: Fs, os: Os, cwd: Str, pkargs: [Str]) -> Str:
+  var k = "vgolint-env1\n"
+  for a in pkargs: k += a + "\n"
+  for v in ["GO111MODULE", "GOARCH", "GOOS", "GOFLAGS", "GOEXPERIMENT", "GOTOOLCHAIN", "GOROOT", "GOPATH", "GOMODCACHE", "GOPROXY", "GONOPROXY", "GOPRIVATE", "GONOSUMDB", "GOSUMDB", "GOINSECURE", "GOVCS", "GOENV", "GODEBUG", "GOFIPS140", "GO386", "GOAMD64", "GOARM", "GOARM64", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GCCGO", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS", "CC", "CXX", "FC", "AR", "PKG_CONFIG", "PATH"]:
+    k += v + "=" + os.env(v) + "\n"
+  let home = os.env("HOME")
+  for f in [os.env("GOENV"), os.env("XDG_CONFIG_HOME") + "/go/env", home + "/.config/go/env", home + "/Library/Application Support/go/env", "vendor/modules.txt"]:
+    if f.len > 0 and f != "off": k += f + ":" + (fs.read(f) else "-") + "\n"
+  return k
+
+# What a package's //go:embed patterns can match beyond its files' names (in the key): each pattern's
+# first element, when a folder, listed through (all of the package's folder for a glob there)
+fn embed_listing(fs: Fs, d: Str, pats: [Str]) -> Str:
+  var out = ""
+  var seen: {Str: Bool} = {}
+  for p in pats:
+    let first = p.split("/")[0]
+    if first in seen: continue
+    seen[first + ""] = true
+    if first.find("*", 0) >= 0 or first.find("?", 0) >= 0 or first.find("[", 0) >= 0 or first.find("\\", 0) >= 0:
+      return dir_listing(fs, d, true)
+    let path = first + "" if d == "." else d + "/" + first
+    if cfg.is_dir(fs, path): out += first + "/\n" + dir_listing(fs, path, true)
+    else: out += first + (" file" if fs.exists(path) else " none") + "\n"
+  return out
 
 # The import path of the module's folder d (relative to the module's root, the working directory)
 fn mod_ip(modpath: Str, d: Str) -> Str:
@@ -2713,6 +2946,16 @@ fn compiled_issues(fs: Fs, c: cfg.Cfg, text: Str, syntax: Bool, var logs: [Str])
         let inner = first_error(fs, &g, ip, &kw, &memo_err)
         out.push(typecheck_at(fs, c, path, line, at - ls + 1, shorten(c, "could not import " + ip + " (" + inner + ")")))
         opk.push(id + "")
+  # (the go command failing before it lists any package: go/packages' error, golangci-lint's exit 3,
+  # when the linters only parse; when they load types go/packages asks for export data, and then
+  # takes the failure as no package at all)
+  if status != 0 and g.dir.len == 0 and g.imps.len == 0 and out.len == 0 and logs.len == 0:
+    if not syntax:
+      eprint("level=error msg=\"Running error: context loading failed: no go files to analyze: running `go mod tidy` may solve the problem\"")
+      exit(5)
+    let err = ("\n".join(rest) + "\n") if rest.len > 0 else ""
+    eprint("level=error msg=" + sc_g1.go_quote("Running error: context loading failed: failed to load packages: failed to load packages: failed to load with go/packages: " + gopkgs_err(status, err)))
+    exit(3)
   if out.len == 0 and logs.len == 0 and status != 0:
     for l in rest: eprint(l)
     exit(status)
@@ -2912,6 +3155,12 @@ fn go_dir(c: cfg.Cfg, gopwd: Str, dir: Str) -> Str:
 # go list -e -export -deps's template for require_compiled: for each package of the patterns (P) its
 # folder, files and imports, its error (E) and its dependencies' (D); for a dependency outside them its
 # imports (Q), its files too when it fails (G), and its error when it has one (F)
+# The strict compile of the patterns (go list -e -export -deps, compile_tmpl)
+fn compile_cmd(pkargs: [Str]) -> [Str]:
+  var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
+  for arg in pkargs: cmd.push(arg + "")
+  return cmd
+
 fn compile_tmpl() -> Str:
   return "{{{{if .DepOnly}}}}{{{{if .Error}}}}F {{{{printf \"%q %q %q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Imports .Error.Pos .Error.Err}}}}{{{{else if .DepsErrors}}}}G {{{{printf \"%q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Imports}}}}{{{{else}}}}Q {{{{printf \"%q %q\" .ImportPath .Imports}}}}{{{{end}}}}\n{{{{else}}}}P {{{{printf \"%q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Imports}}}}\n{{{{if .Error}}}}E {{{{printf \"%q %q %q %q %q %q %q\" .ImportPath .Dir .GoFiles .CgoFiles .Error.Pos .Error.Err .Error.ImportStack}}}}\n{{{{end}}}}{{{{range .DepsErrors}}}}D {{{{printf \"%q %q %q %q %q %q\" $.ImportPath $.Dir $.GoFiles $.CgoFiles .Pos .Err}}}}\n{{{{end}}}}{{{{end}}}}"
 
@@ -3084,10 +3333,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   let compiled: Chan[Str] = chan(1)
   # (golangci-lint compiles, go list -export, only for linters that load types: needs_types)
   let compile = strict and cfg.needs_types(c)
-  if compile:
-    var cmd = ["go", "list", "-e", "-export", "-deps", "-f", compile_tmpl()]
-    for arg in pkargs: cmd.push(arg + "")
-    spawn compile_packages(os, cmd, compiled)
+  if compile: spawn compile_packages(os, compile_cmd(pkargs), compiled)
   # (a diff run reads and writes the same entries: they hold a package's issues before the diff
   # filter, which is applied as the results are gathered)
   var use_cache = not o.no_cache
@@ -3119,6 +3365,16 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     hash_feed(&h, c.cwd + "\n" + c.base + "\n" + ",".join(c.enabled) + "\n" + ",".join(roots))
     # (revive's type check imports the standard library only with GOROOT set: revive_c.bad_pkg)
     if cfg.is_enabled(c, "revive"): hash_feed(&h, "revive-std=" + os.env("GOROOT") + "|" + os.env("VGOLINT_REVIVE_STD"))
+  # (outside strict runs the go command builds the packages too, as golangci-lint's loader always does,
+  # but its answer is waited for only at the end: without the result cache, all of them, while the
+  # linters run; with it, go_probe builds only the packages whose sources, dependencies or build
+  # setup changed since they last built (their markers, `built_key`))
+  let types = cfg.needs_types(c)
+  let probe_on = os.env("VGOLINT_GO_PROBE") != "0"
+  # (in a workspace: always, as other modules' folders aren't in the keys)
+  let ws = in_workspace(fs, os, c.cwd)
+  var late = not compile and types and (not use_cache or ws) and probe_on
+  if late: spawn compile_packages(os, compile_cmd(pkargs), compiled)
   # (walked by main while the go command gave the build context; a fix run walks again: its
   # rewrites came first)
   var dirs: [load.Dir] = []
@@ -3137,7 +3393,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   let modpath = probe.mod_path + ""
   # (outside strict runs, the go command asked only when a package could fail to build: go_probe)
   let probed: Chan[Str] = chan(1)
-  let probing = not compile and os.env("VGOLINT_GO_PROBE") != "0"
+  let probing = not compile and not late and probe_on
   var pfiles: [Str] = []
   var pdir = ""
   if probing:
@@ -3153,7 +3409,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   # (started now when the workers read the files themselves; else once main has read them: go_probe
   # reads them from there)
   if probing and not use_cache:
-    spawn go_probe(fs, os, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, probed)
+    spawn go_probe(fs, os, copy(pfiles), share(empty_src()), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, [], [], modpath == "" or ws, probed)
   # Scoped runs can import local packages outside the selected specs.
   if use_cache and modpath != "":
     rmods.push(modpath + "")
@@ -3167,6 +3423,9 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     let exe = self_digest(fs, os, ffi)
     if exe.len == 0: use_cache = false
     hash_feed(&h, exe)
+    if not use_cache and not compile and types and probe_on:
+      late = true
+      spawn compile_packages(os, compile_cmd(pkargs), compiled)
   var all: [proc.Iss] = []
   var warnings: [Str] = []     # tag, text pairs
   var lwarn: [Str] = []        # the linters' own, as they ran
@@ -3266,7 +3525,6 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     specs = golist_order(fs, specs, &kw, rsrc)
     let msrc = share(rsrc)
     if tm: eprint("T files read, packages ordered: {os.clock() - t0}")
-    if probing: spawn go_probe(fs, os, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not cfg.needs_types(c), tm, probed)
     let n = specs.len
     for k in 0..n: results.push([])
     var keys: [Str] = []
@@ -3278,6 +3536,26 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
       if cdir.len == 0: cdir = os.env("HOME") + "/.cache"
       cdir += "/vgolint"
       fs.mkdir(cdir) else 0
+    # (each linted folder's build marker key: its packages' keys, the files build constraints leave
+    # out, the build setup)
+    var chk_dirs: [Str] = []
+    var chk_keys: [Str] = []
+    if probing and types and use_cache and not late:
+      let ek = cache_digest(built_env_key(fs, os, c.cwd, pkargs))
+      var other: {Str: Str} = {}
+      for d in dirs: other[d.path] = d.other
+      var at: {Str: Int} = {}
+      for k in 0..n:
+        let d = specs[k].dir
+        if not (d in at):
+          at[d + ""] = chk_dirs.len
+          chk_dirs.push(d + "")
+          chk_keys.push(ek + "\n" + other.get(d, ""))
+        let i = at[d]
+        var part = specs[k].path + " " + keys[k] + "\n"
+        for f in specs[k].ignored: part += f + " " + cache_digest(msrc.value.get(f, "")) + "\n"
+        chk_keys[i] = chk_keys[i] + part
+    if probing: spawn go_probe(fs, os, pfiles, msrc.share(), modpath + "", goroot + "", copy(c.build_tags), copy(pkargs), pdir + "", not types, tm, chk_dirs, chk_keys, modpath == "" or ws, probed)
     var ctext: [Str] = []
     if use_cache:
       var cpaths: [Str] = []
@@ -3453,6 +3731,14 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     if tot.unknown.len > 0:
       warnings.push("runner/nolint_filter")
       warnings.push("Found unknown linters in //nolint directives: " + ", ".join(sorted(tot.unknown)))
+  if late:
+    var logs: [Str] = []
+    var tci = require_compiled(fs, c, compiled, &logs)?
+    if tm: eprint("T the go command's build answered: {os.clock() - t0}")
+    if tci.len > 0 or logs.len > 0:
+      add_parse_issues(fs, c, &tci)
+      tci = uniq_tc(tci)
+      report(fs, os, ffi, o, c, (tci if missing_errs.len == 0 else []), merge_logs(pre_errs, logs), [], false, pkargs, tm, t0)?
   # (no package at all, as when ./... meets only nested modules: golangci-lint's loader fails, and so
   # does the run, with nothing on stdout)
   if results.len == 0 and perrs.len == 0 and not test_pkg:
@@ -3664,7 +3950,7 @@ fn go_key(fs: Fs, os: Os, ffi: Ffi) -> Str:
       break
   if gid.len == 0: return ""
   let cwd = gl_getcwd(ffi)
-  var parts = ["vgolint-go1", gid, cwd]
+  var parts = ["vgolint-go2", gid, cwd]
   for ev in ["GOOS", "GOARCH", "GOARM", "GOARM64", "GOAMD64", "GO386", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GOEXPERIMENT", "GOFIPS140", "CGO_ENABLED", "CC", "CXX", "GOFLAGS", "GOTOOLCHAIN", "GOROOT", "GOENV", "GOPATH", "GOMODCACHE", "GOWORK", "GO111MODULE", "GOTOOLDIR", "GODEBUG", "PATH", "HOME", "XDG_CONFIG_HOME"]: parts.push(ev + "=" + os.env(ev))
   # (the go env file: GOENV, else os.UserConfigDir()/go/env, macOS's and the others')
   let home = os.env("HOME")
@@ -3725,11 +4011,8 @@ fn self_digest(fs: Fs, os: Os, ffi: Ffi) -> Str:
 # The config as the result cache's key sees it (run_lint): what only chooses which of a package's
 # issues are printed (the diff options: a diff run filters the package's cached issues) and --fix
 # (applied after) left out, so that a hook's runs share their entries with each other and with the
-# plain runs; and the time tail_b.prepare keeps (goheader reads only its year) as its year: with
-# the time in seconds, no run ever read another's entry.
+# plain runs.
 fn config_key(c: cfg.Cfg) -> Str:
   var d = copy(c.d)
-  let at = doc.at(d, d.root, "x-vgolint.now")
-  if at >= 0: doc.set_path(&d, "x-vgolint.now", time.iso(float(doc.int_of(d, at, 0)))[0..4])
   for k in ["new", "new-from-rev", "new-from-merge-base", "new-from-patch", "whole-files", "fix"]: doc.set_path(&d, "issues." + k, "-")
   return doc.dump(d, d.root)

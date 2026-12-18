@@ -8,6 +8,7 @@
 type Dir:
   path: Str
   files: [Str]      # names of the .go files that build here, test files included
+  other: Str = ""   # the names of its other files, a line each (main's build markers)
 
 fn known_os(s: Str) -> Bool:
   return s in ["aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "nacl", "netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows", "zos"]
@@ -205,6 +206,7 @@ fn walk2(fs: Fs, dir: Str, root: Bool, rec: Bool, var out: [Dir]):
   if not root and "go.mod" in names: return
   var gofiles: [Str] = []
   var subdirs: [Str] = []
+  var other = ""
   for nm in names:
     if nm.startswith(".") or nm.startswith("_"): continue
     if nm.endswith("/"):
@@ -212,7 +214,8 @@ fn walk2(fs: Fs, dir: Str, root: Bool, rec: Bool, var out: [Dir]):
       if d == "testdata" or d == "vendor": continue
       subdirs.push(d)
     elif nm.endswith(".go"): gofiles.push(nm + "")
-  if gofiles.len > 0: out.push(Dir(dir + "", gofiles))
+    else: other += nm + "\n"
+  if gofiles.len > 0: out.push(Dir(dir + "", gofiles, other))
   if not rec: return
   for d in subdirs:
     var p = dir + "/" + d

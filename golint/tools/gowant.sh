@@ -10,7 +10,7 @@ export GOPROXY=off GOFLAGS=-mod=mod GOTOOLCHAIN=local
 for d in "${cases[@]}"; do
   d=${d%/}
   w=$(mktemp -d)
-  (cd "$d" && find . -type f ! -name out.want ! -name args ! -name env) | while read -r f; do
+  (cd "$d" && find . -type f ! -name out.want ! -name args ! -name env ! -path './_prime/*') | while read -r f; do
     t="$w/${f%.in}"; mkdir -p "$(dirname "$t")"; cp "$d/$f" "$t"
   done
   args="./..."; [ -f "$d/args" ] && args=$(cat "$d/args")

@@ -209,8 +209,30 @@ settings.
   its files' order, recursively), then `first_failing` (the runner's cancel: the packages estimated
   to fail first, `est_time`); `add_parse_issues` adds the parse errors of those packages.
   `tools/tc_cmp.sh VGOLINT DIR PKG...` compares a case folder under four linter sets, strict and not.
-- Other runs: `go_probe` (a task started with the workers, waited for before `report`) asks the go
-  command only when a package could fail to build: it reads the linted files' import clauses (from
+- Other runs with a types linter build the patterns too, as golangci-lint's loader always does, but
+  wait only at the end (`late` in run_lint, before the no-package check): without the result cache
+  (`--no-cache`, diff runs, no go.mod in the working folder) or in a workspace (`in_workspace`), the
+  strict command (`compile_cmd`) runs while the workers lint; with the cache, `go_probe` builds the
+  linted folders whose build marker is missing (`go list -e -export` with the patterns' flags, -test
+  included; markers `k<digest>` in the cache folder, one per folder and one for the whole run, written
+  when they build): the key is the folder's specs' keys (spec_keys: sources, in-module dependencies'
+  lib hashes, local replaces, go.mod/go.sum/VERSION/tags/config/binary), the hashes of the files build
+  constraints leave out, `built_env_key` (the go command's environment, its go env file, the flags,
+  vendor/modules.txt), the walk's names of the folder's other files (`load.Dir.other`), its assembly's
+  text (`dir_listing`) and what its `//go:embed` patterns can match (`embed_listing`). A failure there
+  runs the strict compile as below.
+- Setup failures (main): the build-context probe (`go list ... runtime`, now through `go_stdout` for
+  its status) failing means the go command can't load anything: `go_setup_fail` re-runs go/packages'
+  first queries (types: `go list -f "{{context.GOARCH}} {{context.Compiler}}" -- unsafe`, whose error
+  wins; syntax-only: the GO111MODULE=off version query, then the list itself) and prints golangci-lint's
+  `Running error: context loading failed: ...` (exit 3), after `goenv_failed`'s three lines when `go
+  env` fails too. An unknown GOARCH: go/packages' sizes error. GOMOD is asked (`module_mode_plain`
+  false: no go.mod above, GO111MODULE off/auto/odd, or a go env file setting it); empty means GOPATH
+  mode: gci's and gomod_salt's warnings. compiled_issues: the go command failing with no package
+  listed is fatal only for syntax-only linters (go/packages tolerates it with export data: no package,
+  exit 5). `cfg.check_go_version`: goutil.CheckGoVersion (run.go or go.mod above go1.27).
+- Syntax-only runs, and the cgo, cycle and missing-import checks: `go_probe` (a task started with the
+  workers, waited for before `report`) asks the go command only when a package could fail to build: it reads the linted files' import clauses (from
   main's sources in a cached run) and those of the module's packages they import, then decides: an
   import cycle (`has_cycle`, `test_cycle` for a package's own tests), an import of the module or the
   standard library with no folder, an imported package nothing builds in; the other modules'
@@ -226,7 +248,7 @@ settings.
   (`tc.in_cycle`, answered once in pfacts): working its facts out would ask the Memo for its own.
 - load.vu's `good_constraints` drops a file importing "C" when cgo is off (`@cgo=0`), as go/build.
 - `tools/gocases.sh VGOLINT` runs `tools/gocases/` (each folder a module, `.go.in` files, `args`,
-  `env`), plain and with CI=true, against `out.want` from `tools/gowant.sh GOLANGCI_LINT`; keep only
+  `env`, `_prime/`), plain, with CI=true and with the result cache (cold, then warm), against `out.want` from `tools/gowant.sh GOLANGCI_LINT`; keep only
   cases golangci-lint answers the same way on every run (one failing package, or one clearly first).
 
 ## Helpers in sc.vu
@@ -259,7 +281,7 @@ These read the session's scratch folder (`tools/env.sh` sets `$S` and Go's envir
 | `bench2.sh DIR...`, `bench_edit.sh` | wall time, cold and cached; after editing one file |
 | `gen_lintersdb.py`, `gen_misspell.py`, `gen_ssadata.py`, `gen_zx.py` | generated tables (`gen_zx.py ZXCVBN_DIR OUT.vu`: zxcvbn-go v1.0.4's word lists and keyboards for gosec's G101) |
 | `parity.sh DIR ARGS...` | `GCL=` golangci-lint, `VGL=` vgolint: both in DIR with ARGS, text then JSON, stdout, stderr and exit code compared (`OUT=` keeps the outputs) |
-| `gocases.sh VGOLINT`, `gowant.sh GOLANGCI_LINT` | `tools/gocases/`: packages the go command can't build (cgo, cycles, missing imports), plain and CI=true, against golangci-lint's output |
+| `gocases.sh VGOLINT`, `gowant.sh GOLANGCI_LINT` | `tools/gocases/`: packages the go command can't build (cgo, cycles, missing imports, compile errors), the go command failing (go.mod/go.work, GOFLAGS, GOTOOLCHAIN, ...), no module, GOPATH mode; plain, CI=true and cached (cold, warm; `_prime/`: an edit after a clean run), against golangci-lint's output |
 | `variants.sh VGOLINT` | `tools/variants/` (an external test importing a package that imports the tested one) with -j 1 to 4: must find nothing |
 
 The x/ modules comparison (`gox/cmp.py`) is in the scratch folder too.
