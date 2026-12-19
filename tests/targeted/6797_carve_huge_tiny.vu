@@ -1,0 +1,42 @@
+# attack: phases of one-element lists and one-byte strings (the smallest classes), then 3 MB lists (big buffers), then 20 KB ones (past the medium classes), then 16 KB strings, and back; survivors of each kept and read at the end
+# expect: output 33792432927 5847945
+fn main():
+  var keep_l: [[Int]] = []
+  var keep_s: [Str] = []
+  var total = 0
+  for round in 0..3:
+    var tiny: [[Int]] = []
+    var tstr: [Str] = []
+    for i in 0..150000:
+      tiny.push([i + round])
+      tstr.push(chr(97 + i % 26))
+    for l in tiny: total += l[0]
+    for s in tstr: total += s.len
+    keep_l.push([round, 7])
+    var big: [[Int]] = []
+    for i in 0..6:
+      var l: [Int] = []
+      for k in 0..400000: l.push(k + i)
+      big.push(l)
+    for l in big: total += l[l.len - 1]
+    var mid: [[Int]] = []
+    for i in 0..600:
+      var l: [Int] = []
+      l.reserve(2500)
+      for k in 0..2500: l.push(k * i)
+      mid.push(l)
+    for l in mid: total += l[l.len - 1] % 1000
+    var ms: [Str] = []
+    for i in 0..700:
+      var s = ""
+      s.reserve(16000)
+      for k in 0..16000: s += "x"
+      ms.push(s)
+    for s in ms: total += s.len
+    keep_s.push(ms[round] + "!")
+    keep_l.push([tiny[round * 3][0]])
+  var k = 0
+  for l in keep_l:
+    for x in l: k = k * 7 + x
+  for s in keep_s: k += s.len
+  print("{total} {k}")
