@@ -12570,7 +12570,7 @@ struct T_GlueTok { int64_t f_k; vu_str f_t; };
 struct T_GObjOut { vu_str f_cwhy; vu_str f_xwhy; L_Str f_unknown; L_Str f_unknownc; L_Str f_xvals; L_Str f_gdefs; L_Str f_gfns; L_Str f_gpure; vu_str f_note; bool f_ok; };
 struct T_GlueScan { L_Str f_deps; T_GObjOut f_obj; bool f_ran; bool f_x28; bool f_carve; bool f_malloc_h; };
 struct T_GlueSet { L_Str f_flags; vu_str f_wrap; };
-struct T_GObjSym { int64_t f_addr; vu_str f_name; vu_str f_sec; bool f_isfn; bool f_glob; bool f_und; };
+struct T_GObjSym { int64_t f_addr; vu_str f_name; vu_str f_sec; int64_t f_size; bool f_isfn; bool f_glob; bool f_und; };
 struct T_GObjRel { vu_str f_sec; int64_t f_off; vu_str f_kind; vu_str f_target; bool f_ext; };
 struct T_SpJob { vu_str f_obj; int64_t f_lines; vu_str f_err; vu_str f_c; };
 struct T_Need { vu_str f_source; vu_str f_version; vu_str f_name; L_Str f_caps; int64_t f_line; };
@@ -14926,6 +14926,7 @@ VU_FN bool fn_gs_init_sec(vu_str *restrict v_sec);
 VU_FN bool fn_gs_meta_sec(vu_str *restrict v_sec);
 VU_FN VU_CLONE M3_StrInt fn_gs_rtdefs(L_S_GlueTok *restrict v_toks);
 VU_FN int64_t fn_gs_sym_at(L_S_GObjSym *restrict v_syms, M3_StrL_Int *restrict v_idx, vu_str *restrict v_sec, int64_t v_addr);
+VU_FN int64_t fn_gs_src_at(L_S_GObjSym *restrict v_syms, M3_StrL_Int *restrict v_idx, T_GObjRel *restrict v_r, bool v_macho, M3_StrInt *restrict v_byname);
 VU_FN vu_str fn_gs_near(L_S_GObjSym *restrict v_syms, M3_StrL_Int *restrict v_idx, vu_str *restrict v_sec, int64_t v_addr);
 VU_FN VU_CLONE M3_StrL_Int fn_gs_sym_index(L_S_GObjSym *restrict v_syms);
 VU_FN bool fn_gs_anon(vu_str *restrict v_n);
@@ -180077,4 +180078,4 @@ VU_FN void fn_fj_begin(T_G *restrict v_g, T_Node *restrict v_s1, T_Node *restric
     #line 17806 "vuc.vu"
     drop_Str(&_t1);
 }
-#include "vuc_seed_tail.h" /* 1973182028 */
+#include "vuc_seed_tail.h" /* 3184416999 */

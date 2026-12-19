@@ -340,15 +340,27 @@ else:
 # and code in a section of its own turn carving off; plain calls keep it, and so does a relocation to a
 # section with no symbol at its start and no offset (.rodata.str1.1: once read past the target's end).
 E = os.path.join(D, 'elf')
-for name, want in [('symver_a64', 'carve off: free'), ('symver_x64', 'carve off: free'), ('plain_a64', 'carve kept'),
+for case in [('symver_a64', 'carve off: free'), ('symver_x64', 'carve off: free'), ('plain_a64', 'carve kept'),
                    ('usable_a64', 'carve off: malloc_usable_size'), ('getline_x64', 'carve off: getline'),
                    ('section_x64', 'carve off: code in a section of its own, vucode'),
-                   ('bare_x64', 'carve kept')]:
+                   ('bare_x64', 'carve kept'),
+                   # (the runtime's definitions named (glue-judge's fifth argument), the rest the glue's: a
+                   # relocation in data with no symbol after a runtime table is the glue's (a switch table,
+                   # a local array's initializer, holding free); a weak definition of free is one; LLVM's
+                   # split cold part `.text.unlikely.f.cold.1` is f's; jump tables in `.rodata.f` into f's
+                   # own code are f's, the runtime's and the glue's alike)
+                   ('runtab_x64', 'carve off: free', 'vu_drop_a,vu_drop_b,vu_drops,vu_drop'),
+                   ('localarr_a64', 'carve off: free', 'vu_kind_names,vu_kind_name'),
+                   ('weak_x64', 'carve off: a definition of free'),
+                   ('coldsplit_a64', 'carve kept'),
+                   ('jumptab_x64', 'carve kept', 'g,vu_sw')]:
+    name, want = case[0], case[1]
+    rt = [] if len(case) == 2 else [case[2]]
     for h in ['.h', '.gnu.h']:
         hp = os.path.join(E, name + h)
         if not os.path.exists(hp):
             continue
-        rc, out, err = run(VU + ['glue-judge', os.path.join(E, name + '.t'), os.path.join(E, name + '.r'), hp])
+        rc, out, err = run(VU + ['glue-judge', os.path.join(E, name + '.t'), os.path.join(E, name + '.r'), hp] + rt)
         check(f'ELF object {name} ({h}): {want}', rc == 0 and out.startswith(want + ';'), f'{rc} {out} {err}')
 print(f'{passed} passed, {failed} failed')
 sys.exit(1 if failed else 0)

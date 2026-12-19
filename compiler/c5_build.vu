@@ -11107,6 +11107,8 @@ type GObjSym:
   name: Str
   sec: Str
   isfn, glob, und: Bool
+  # (ELF's size column; 0 where there's none (Mach-O))
+  size: Int
 
 type GObjRel:
   sec: Str
@@ -11288,6 +11290,19 @@ fn gs_sym_at(syms: [GObjSym], idx: {Str: [Int]}, sec: Str, addr: Int) -> Int:
     k -= 1
   return best
 
+# (the symbol a relocation is in. On ELF only within the symbol's size (or the section's only symbol):
+# a constant with no symbol (clang's switch tables, a local array's initializer) after a runtime
+# table is the glue's, -1, but for a jump table in `.rodata.F` into F's own code, F's)
+fn gs_src_at(syms: [GObjSym], idx: {Str: [Int]}, r: GObjRel, macho: Bool, byname: {Str: Int}) -> Int:
+  let i = gs_sym_at(syms, idx, r.sec, r.off)
+  if macho: return i
+  if i >= 0:
+    let x = syms[i]
+    if x.size > 0 and r.off < x.addr + x.size: return i
+    if x.size == 0 and idx[r.sec].len == 1: return i
+  if not r.ext and r.sec.startswith(".rodata.") and r.target == ".text." + r.sec[8..r.sec.len]: return byname.get(r.sec[8..r.sec.len], -1)
+  return -1
+
 # (for VU_GLUE_WHY=2: the symbols nearest below and above addr in sec, or the sections that have any)
 fn gs_near(syms: [GObjSym], idx: {Str: [Int]}, sec: Str, addr: Int) -> Str:
   if not (sec in idx):
@@ -11448,7 +11463,10 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
     let und = sec == "*UND*"
     if sec == "*ABS*" or flags[5] == 'd' or flags[5] == 'f': continue
     # (a common symbol, *COM*: a global variable's definition)
-    syms.push(GObjSym(gs_hex(ln[0..sp]), nm + "", sec + "", sec in code or flags[6] == 'F', flags[0] == 'g' or flags[0] == 'u' or sec == "*COM*", und))
+    # (a weak definition is global too: ` w    F`, flags[1])
+    var size = 0
+    if not macho and rest.len >= 3 and is_hex(rest[1][0]): size = gs_hex(rest[1])
+    syms.push(GObjSym(gs_hex(ln[0..sp]), nm + "", sec + "", sec in code or flags[6] == 'F', flags[0] == 'g' or flags[0] == 'u' or (flags[1] == 'w' and not und) or sec == "*COM*", und, size))
   if syms.len >= 1048576: return out
   let sidx = gs_sym_index(syms)
   # (each function's own section on ELF, from -ffunction-sections (`.text.NAME`, `.text.unlikely.NAME`
@@ -11471,7 +11489,12 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
     else:
       mine = mine or s in [".text.unlikely", ".text.hot", ".text.startup", ".text.exit", ".text.unlikely.", ".text.hot.", ".text.startup.", ".text.exit.", ".text.split."]
       for pre in [".text.unlikely.", ".text.hot.", ".text.startup.", ".text.exit.", ".text.split.", ".text."]:
-        if not mine and s.startswith(pre) and s.len > pre.len and fsec.get(s, "\n") == s[pre.len..s.len]: mine = true
+        # (LLVM's split cold part: `.text.unlikely.f.cold.1`, f's)
+        if not mine and s.startswith(pre) and s.len > pre.len:
+          var x = s[pre.len..s.len]
+          let xd = x.find(".", 0)
+          if xd > 0: x = x[0..xd]
+          if fsec.get(s, "\n") == x: mine = true
     if not mine:
       if cwhy == "": cwhy = "code in a section of its own, " + s
       if xwhy == "": xwhy = "code in a section of its own, " + s
@@ -11523,14 +11546,27 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
         var add = 0
         if e + 1 < tg.len:
           add = gs_hex(tg[e + 1..tg.len].replace("0x", ""))
-          if tg[e] == '-': add = 0
-        var si = gs_sym_at(syms, sidx, name, add)
-        # (x86's PC-relative ones are written as the place minus 4: `.text+0x1c` for 0x20)
-        let plus = e < tg.len and tg[e] == '+'
-        if (si < 0 or syms[si].addr != add) and plus and (f[1].find("PC32", 0) >= 0 or f[1].find("PLT32", 0) >= 0):
-          let s4 = gs_sym_at(syms, sidx, name, add + 4)
-          if s4 >= 0 and syms[s4].addr == add + 4: si = s4
-        if si >= 0 and (syms[si].addr == add or (syms[si].addr == add + 4 and plus)) and not gs_anon(syms[si].name):
+          if tg[e] == '-': add = 0 - add
+        var si = -1
+        if f[1].startswith("R_X86_64") and (f[1].find("PC32", 0) >= 0 or f[1].find("PLT32", 0) >= 0):
+          # (x86's PC-relative ones are written as the place minus 4 to 8 (the displacement, then an
+          # immediate of up to 4 bytes): `.bss` for `total` at 8 in `addq $1000, total(%rip)`. The
+          # symbol there only if exactly one starts in that window, else a place without a name)
+          var n = 0
+          var last = -1
+          if name in sidx:
+            for v in sidx[name]:
+              let a = v >> 20
+              let c = v & 1048575
+              if a < add + 4 or a > add + 8 or gs_anon(syms[c].name): continue
+              if a != last: n += 1
+              last = a
+              si = c
+          if n != 1: si = -1
+        else:
+          let c = gs_sym_at(syms, sidx, name, add)
+          if c >= 0 and syms[c].addr == add: si = c
+        if si >= 0 and not gs_anon(syms[si].name):
           rl.push(GObjRel(cur + "", gs_hex(f[0]), f[1] + "", syms[si].name + "", true))
         else:
           rl.push(GObjRel(cur + "", gs_hex(f[0]), f[1] + "", name, false))
@@ -11555,7 +11591,7 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
     if gs_meta_sec(r.sec):
       src_of.push(-2)
       continue
-    src_of.push(gs_sym_at(syms, sidx, r.sec, r.off))
+    src_of.push(gs_src_at(syms, sidx, r, macho, byname))
     if r.sec.endswith("vukp" + tag) and gs_cname(r.target, macho) in keepset: nkeep += 1
   # (the object must show the kept functions it was given: else it wasn't read right)
   var nkeep_def = 0
@@ -11713,8 +11749,20 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
       if not gs_carve_ok(tc) and byname.get(r.target, -1) < 0 and not (tc.startswith("vu_") or tc.startswith("drop_")) and cwhy == "": cwhy = tc
       continue
     if not r.ext:
-      # (a target given by its section and place: unless that's data, it can't be told from a function)
-      if r.target in code and not gs_branch(r.kind) and xwhy == "": xwhy = "a relocation into code without a symbol"
+      # (a target given by its section and place: unless that's data, it can't be told from a function.
+      # A place in the code of the function the relocation is in (its jump table, its cold part) is
+      # its own; any other turns both modes off)
+      if r.target in code:
+        var sb = "\n"
+        if si >= 0:
+          sb = syms[si].name + ""
+          let sd = sb.find(".", 0)
+          if sd > 0: sb = sb[0..sd]
+        if fsec.get(r.target, "") != sb:
+          if xwhy == "": xwhy = "a relocation into code without a symbol"
+          if cwhy == "":
+            cwhy = "a relocation into code without a symbol"
+            out.note = r.target + " from " + (syms[si].name if si >= 0 else "no symbol") + ", relocation at " + r.sec + "+{r.off}"
       continue
     let ti = byname.get(r.target, -1)
     if ti < 0:
@@ -12993,15 +13041,20 @@ fn main(fs: Fs, os: Os):
     var tpaths: [Str] = []
     for k in 3..argv.len + 1: tpaths.push(argv[k - 1])
     exit(run_tests_cmd(fs, os, argv[0], tpaths))
-  if argv.len == 5 and argv[1] == "glue-judge":
-    # vu glue-judge TAB RELS HEADS: the glue scan's judging of an object (gs_judge) on objdump's saved
+  if (argv.len == 5 or argv.len == 6) and argv[1] == "glue-judge":
+    # vu glue-judge TAB RELS HEADS [RT]: the glue scan's judging of an object (gs_judge) on objdump's saved
     # output (-t, -r -w, -h or Mach-O's private headers), for carving only, the whole object as glue
     # (tests/run_ffi.py's checks of ELF objects, with no Linux toolchain at hand)
     let jt = fs.read(argv[2]) else ""
     let jr = fs.read(argv[3]) else ""
     let jh = fs.read(argv[4]) else ""
     let jnone: {Str: Int} = {}
-    let jo = gs_judge(jt, jr, jh, "", false, jnone, "", [], "t", jnone, false)
+    # (RT, a fifth argument: the runtime's definitions, comma-separated, the rest being the glue's)
+    var jrt: {Str: Int} = {}
+    if argv.len == 6:
+      for w in argv[5].split(","):
+        if w.strip() != "": jrt[w.strip()] = 1
+    let jo = gs_judge(jt, jr, jh, "", false, jrt, "", [], "t", jnone, false)
     var jw = jo.cwhy + ""
     if jw == "" and jo.unknownc.len > 0: jw = jo.unknownc[0] + " (not known never to free what it's given)"
     print("carve " + ("kept" if jw == "" and jo.ok else "off: " + jw) + "; defines " + join(jo.gfns, " "))

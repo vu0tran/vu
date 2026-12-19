@@ -483,6 +483,29 @@ The Linux gate (PR #213 at ab935077d, parts 11, 13, 14):
   99 off by free as a value. The aarch64 ELF emulation couldn't compile the runtime's Apple-path asm.
 - The zone check: 61's glue frees its own buffer with free off macOS (there are no zones), which keeps
   carving there, rightly; run_ffi now expects carving kept for 61 off macOS and off on macOS.
+- An independent review of the ELF changes (samples built with clang for x86-64 and aarch64 Linux)
+  found two fail-open bugs, a false "off" and two weak spots; all fixed:
+  - A relocation in data with no symbol was credited to the symbol before it, a runtime table (clang's
+    switch tables and a local array's initializer have no symbol on ELF), so glue holding free there
+    kept carving. Now on ELF a relocation belongs to a symbol only within its size (ELF's -t column),
+    or to the section's only symbol; else it's the glue's. A jump table in `.rodata.F` whose entries
+    point into F's own code is F's (clang and gcc put each function's tables there under
+    -ffunction-sections), the runtime's and the glue's alike.
+  - A weak definition (` w    F`) didn't count as global, so a weak `free` in the glue kept carving,
+    and weak glue functions were left out of what a part defines. Now global, on Mach-O too.
+  - LLVM's split cold part, `.text.unlikely.f.cold.1`, was a section of its own (a false off at
+    -O1 and up): a function section's name is now cut at its first dot before it's compared.
+  - x86's PC-relative addend is the place minus 4 to 8 (an immediate can follow the displacement):
+    `addq $1000, total(%rip)` read as the symbol before total. Now the symbol there only if exactly
+    one starts in that window, else a place without a name.
+  - A relocation into code with no symbol turned only x28 off: now carving too, but for a place in
+    the code of the function it's in (its jump table, its cold part).
+  - glue-judge takes a fifth argument, the runtime's definitions, and tests/ffi/elf has five new
+    samples: runtab_x64 and localarr_a64 (free in unnamed data: off), weak_x64 (a weak free: off),
+    coldsplit_a64 (kept), jumptab_x64 (jump tables, the runtime's and the glue's: kept). Against
+    62afc0274's compiler: the weak free kept carving and the cold split turned it off. With the
+    scan's objects built as ELF x86-64 (the emulation above), 48 and 01 keep carving, 110 turns it
+    off, and vknip keeps it.
 - Attack round 13 (the new rules against the four tools): found `;` comments in objdump's
   instructions (`mov w2, #0x3 ; =3`) read as operands, and a call's own branch (`bl`) counted as a
   branch into the stretch before it: both fixed; vlint and vtsc then kept x28. A second pass found
