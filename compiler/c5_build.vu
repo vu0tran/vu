@@ -4170,6 +4170,10 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if pn in w.lam_nodes: g.lam_nodes[gn] = copy_node(w.lam_nodes[pn])
     if pn in w.lam_ptys: g.lam_ptys[gn] = copy_strs(w.lam_ptys[pn])
     if pn in w.lam_rets: g.lam_rets[gn] = w.lam_rets[pn] + ""
+    if pn in w.lam_cnames: g.lam_cnames[gn] = copy_strs(w.lam_cnames[pn])
+    if pn in w.lam_ctys: g.lam_ctys[gn] = copy_strs(w.lam_ctys[pn])
+    if pn in w.lam_cptr: g.lam_cptr[gn] = w.lam_cptr[pn]
+    if pn in w.lam_cenv: g.lam_cenv[gn] = w.lam_cenv[pn] + ""
   for k in a[16] - r.ln[0][16]..b[16] - r.ln[0][16]:
     let sym = r.ks[3][k]
     g.lam_syms[sym] = nums[w.lam_syms[sym]]

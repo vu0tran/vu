@@ -7,6 +7,144 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Closures with scalar captures computed in place in tried loops; folds summed as sums (bench/design hof -20% instructions, -21% cycles)
+
+**Survey.** Every benchmark in the repository with a reference in another language, plus fourteen new
+probes of everyday patterns (`/usr/bin/time -l`, instructions and cycles best of 3, one thread, outputs
+identical by md5, on an M1 Max shared with two other agents: cycles move 5-15% from run to run here,
+instructions about 1%). Ratios are Vu / the fastest other program; below 1 Vu is ahead.
+
+bench/llm (each task's six Vu programs, written by three models in two rounds, against the fastest of the
+three models' Rust, on agent_q's scaled inputs: calc 3 MB, brackets 6 MB, roman 4 MB, wordfreq 8 MB,
+csvsum 300,000 rows, the rest the largest generated input):
+
+| task | Vu programs | fastest Rust (instr / cycles) | Vu instructions | Vu cycles | slowest Vu |
+|---|---|---|---|---|---|
+| brackets | 6 | 334 M / 98 M | 0.39-0.60x | 0.67-0.88x | vu_haiku |
+| bst | 6 | 568 M / 133 M | 3.40-6.72x | 13.6-15.1x | vu_haiku |
+| calc | 6 | 317 M / 101 M | 0.56-0.98x | 0.75-1.21x | vu_haiku |
+| csvsum | 6 | 1370 M / 259 M | 0.31-0.40x | 0.35-0.46x | vu |
+| dijkstra | 5 (v2_vu_haiku's doesn't build) | 27 M / 10 M | 0.91-1.03x | 0.91-1.00x | vu_haiku |
+| life | 6 | 28 M / 8 M | 0.69-0.73x | 0.79-1.10x | v2_vu_sonnet |
+| lru | 6 | 156 M / 53 M | 0.45-0.55x | 0.40-0.50x | vu_sonnet |
+| roman | 6 | 601 M / 187 M | 0.71-0.98x | 1.02-1.22x | vu_sonnet |
+| topo | 5 (v2_vu_haiku's doesn't build) | 228 M / 66 M | 0.78-0.91x | 0.84-0.96x | vu_sonnet |
+| wordfreq | 6 | 2085 M / 422 M | 0.33-0.38x | 0.42-0.50x | vu |
+
+bst is the one far gap, and it is the algorithm: Opus's Rust keeps each node's height in the node, every
+Vu program (and Haiku's and Sonnet's Rust) walks the whole tree for each `height` command. Against
+Haiku's Rust, which walks it too: 0.82-1.62x instructions, 0.88-0.96x cycles.
+
+bench/lib (`bench.py -n 3`, medians, against Rust with SipHash and with FxHash): every program ahead,
+from numfmt 0.23x to revcomp 0.86x instructions (fasta 0.70x; intmap 0.80x and idmap 0.61x of the FxHash builds').
+The classic programs against C (clang -O3 -mcpu=native) and Rust: nsieve 0.98x C's cycles, fannkuch
+0.94x, binarytrees 0.15x C's (malloc), nbody 0.84x Rust's.
+
+bench/design and bench/mem, the rows at or above 1.0x in cycles (the other 27 are 0.10-0.99x):
+
+| program | instructions before | cycles before | after | cause |
+|---|---|---|---|---|
+| design/soa_all | 1.22x | 1.16x | the same C | the same loop as the Rust (every field of 8 Floats a pass, memory-bound); clang's code against rustc's |
+| design/tmplist | 0.96x | 1.16x | the same C | a [0] * 8 per pass, already on the stack; fewer instructions than Rust, more cycles |
+| mem/memo | 1.12x | 1.10x | the same C | `3 * x + 1` checked (Rust wraps), a [Int?] read per step |
+| **design/hof** | **1.36x** | **1.09x** | **1.09x, 0.87x** | `fold`'s `acc = f(acc, x)`: each add checked, so never vectorized (this round) |
+| design/hof2 | 1.02x | 1.03x | 1.02x, 1.02x | `best_by`'s branches; its closures now computed in place too (the C differs, the counts don't) |
+| mem/rows | 1.13x | 1.01x | the same C | memory-bound |
+| mem/rays, mem/bt | 0.93x, 0.97x | 1.00x, 1.00x | the same C | |
+
+Fourteen new probes (in the scratchpad, not committed: everyday code written as a model would, each
+against plain Rust with std): a {Str: Struct} group-by, structs of Floats passed to small functions,
+comprehensions and closures over records, `throws`/`?`/`match` per line, Float and Int formatting, JSON
+(`to_json`/`from_json` against serde_json), a 2D edit-distance table, BFS over a {Int: [Int]}, a recursive
+memo in a {Int: Int}, palindromes, chars() and a Set[Str], tuples sorted with `by:`, records sorted with
+`by:` and `key:`, sums, and user-written fold/count/map helpers given capturing closures. All but two were
+0.18-0.83x Rust's instructions; the structs of Floats were 1.16x instructions and 1.05x cycles (the same
+loop), and the user-written fold helpers 1.32x instructions (0.52x cycles).
+
+So the common patterns were already at or ahead of Rust, and the gaps left were the closure fold and
+three loops whose C matches Rust's. The fold's cause is general: any helper that takes a closure and
+adds its result (a fold or reduce, `sum_by`, `count_if` with a captured bound) lost the tried copy
+the moment the closure captured a local.
+
+**What changed:**
+
+- **Closures with captures computed in place** (lam_inline, c3_expr.vu). A tried loop (vcopies: run first
+  with its checks deferred, so it can be vectorized) computes a known closure's body in place instead of
+  calling it, and a copy for a known closure (kspec) does too; that was only for closures that capture
+  nothing. A closure whose captures are all Ints, Floats or Bools now qualifies: each capture is read
+  through the function value's env, `((vu_envN *)(f).env)->cI` (a pointer for a borrowing closure, the
+  value for an `own fn`), as the closure's own body reads it. A capture named like a constant isn't
+  (the range proofs would read the constant), nor one named like a variable where the call is. And a
+  closure's parameter may now be named like a variable there (`fn(a, x)` in a fold whose loop variable
+  is `x`): the body is computed in a scope of its own (scope_set, not declare, which refuses to hide a
+  name). spec_clean accepts the env's cast (`vu_env...`).
+- **Folds are sums** (fold_term, fold_assign, c4_stmt.vu). In a tried loop, `acc = f(acc, x)` with `f`
+  such a closure whose body is `a + E`, `E + a` or `a - E` (`a` its first parameter, `E` not naming it)
+  is the sum `acc += f(0, x)`: `f(0, x)` computes E (or 0 - E) with the closure's own deferred checks,
+  the add is unchecked and its term's size kept, and after the loop |start| + passes * largest term must
+  fit (vcopies' mags; otherwise the loop runs again checked from the start). The checked copy calls the
+  closure as written, so a panic is the closure's, at its line.
+- **A sum named `ok` in a match arm `ok(v):`** (unord_decls, c1_front.vu; found by the survey's `errs`
+  probe). The names collected as declared by a loop's body included every match arm's variant name, so
+  in `match f(i): ok(v): ok += v` the sum `ok` counted as the body's own; with another sum next to it
+  the loop became a parallel reduction of the other one only, and `vu build` refused the program ("'ok'
+  can't be modified inside the par loop") that `vu check` accepted. A name before parentheses is a
+  variant's now, not a variable.
+
+**Measured** (the same machine and method; every program of the survey was compiled by both compilers
+and its C compared: only bench/design hof, hof2, hof3 and the two closure probes changed, so every
+other row above is unchanged by construction, and their re-measured counts were within 1.2% instructions):
+
+| program | before | after | Rust |
+|---|---|---|---|
+| bench/design hof | 1476 M / 302 M cycles | 1176 M / 240 M (-20.3%, -21%) | 1084 M / 276 M |
+| bench/design hof2 | 1480 M / 1017 M | 1479 M / 1000 M | 1456 M / 991 M |
+| bench/design hof3 | 1722 M / 356 M | 1722 M / 345 M | 1730 M / 402 M |
+| probe: fold, count and map helpers with capturing closures | 1420 M / 372 M | 1157 M / 325 M (-18.5%, -13%) | 1076 M / 715 M |
+| probe: comprehensions and a `total_of` helper with a captured bound | 141 M | 138 M (-2%) | 319 M |
+
+**Attack rounds** (tests/targeted/6670-6680 and tests/run_split.sh, expected values from Python, each through tests/try.sh:
+ASan/UBSan, the C audit; split and whole builds of each compared, debug and `--release`; 6677 also
+under TSan):
+
+1. Folds with captures changing every pass, count_if with a captured bound, E + a and a - E, an empty
+   list (6670); an overflow partway through a tried fold, and a term that divides by a captured zero
+   on the 500th element: the checked rerun stops at the closure's line, with what was printed before it
+   (6671, 6672); names: closure parameters named as the fold's locals, a capture named as the fold's
+   accumulator, a capture that is a local hiding a top-level constant (6673: the last two correctly not
+   inlined); own closures, let-bound ones passed twice, one returned by a function (6674); shapes that
+   aren't folds: the accumulator read in the loop, passed second, inside the term, two accumulators, a
+   product (6675); the `ok` sum (6676, refused before); folds on par for threads capturing the counter
+   and in spawned tasks (6677). Found nothing.
+2. Int limits: terms of +-2^62 alternating (the bound fails with no real overflow: the rerun gives 0),
+   a sum ending exactly at the largest Int, a start at the largest Int with no terms and with zeros, a
+   - E fold whose term is the smallest Int (6678); a capturing closure handed through two functions,
+   folds over structs, a closure whose body folds with its own capturing closure, closures rebuilt per
+   pass (6679). Found nothing.
+3. Float and Bool captures, a capture used four times, a list capture next to an Int one (not inlined)
+   (6680). Found nothing.
+4. tests/run_split.sh's pbuild check (every program's C built in parts, VU_PBUILD=all, must be the C
+   built in order) **found** 15 programs whose C differed: a part's closure tables are merged into the
+   whole program's (c5_build.vu), and the four new ones (captures' names, types, pointer flag, env
+   type) weren't, so a part generating a copy for a closure made in another part didn't compute it in
+   place. Merged like the others; the 15 now give the same C both ways. (Rounds 1-3 compared VU_SPLIT
+   builds, which didn't cover the parts' queue.)
+
+**Not done / didn't pay:**
+
+- bst: the algorithm (above); nothing a compiler should do.
+- roman (1.02-1.22x cycles at 0.71-0.98x instructions): `to_roman`'s `while left >= vals[i]: out +=
+  syms[i]` is branch-bound in the Rust too; the C is the loop as written.
+- soa_all and tmplist: the C loops are what the Rust does; the cycles are clang's code against rustc's.
+- memo: the multiply's overflow check is the language's (Rust's release build wraps).
+
+Suites on this Mac: tests/run_targeted.sh 2,364 passed, `CC=clang tests/run_mt.sh` 146 passed,
+tests/run_memory.sh 15 passed (before the pbuild fix, which changes only builds in parts);
+tests/run_split.sh after it 2,478 passed (its first section 1,814 programs) and 1 failed:
+5450_solo_overflow_flush's whole build timed out at 120 s while the suite loaded every core; its C is
+the same as before this change, and alone it runs both ways in 1 s with the same output. The gate
+was not run.
+
 ## vu-qs: vu-agent-q and vu-agent-s combined, two fixes
 
 The two sections below, merged (tools/combine.sh), with two fixes found in review:

@@ -545,6 +545,11 @@ fn main():
   directly, so the C compiler can inline it (as Rust copies a generic function for each closure's
   type). The copy passes the parameter on the same way to the functions it calls. Nothing you can
   observe changes: the value is still passed, and a panic's trace names the function as written.
+  A closure whose body is one expression and whose captures are Ints, Floats or Bools can be computed
+  in place in the copy's loops, its captures read where the closure keeps them, so a loop that adds
+  its result to an Int is summed as `s += x` is (checked once, after the loop, when its terms allow):
+  `s += f(x)`, and a fold, `acc = f(acc, x)` with `f` adding to its first parameter
+  (`fn(a, x) => a + (x ^ k)`).
 
 ## Methods
 
