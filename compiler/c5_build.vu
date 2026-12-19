@@ -1311,11 +1311,17 @@ fn vr_wrap_ok(g: G, x: Node, ps: {Str: Bool}, f: Node) -> Bool:
     elif not vr_syn_place(a.kids[0]) or not (root_name_node(a.kids[0]) in ps): return false
   return true
 
+# return s[a..b] of a string inside a parameter (s a variable, or a field or element of one): its lending
+# copy returns a view of those bytes (vr_lend_slice), as it does s itself
+fn vr_slice_ret(x: Node) -> Bool:
+  return x.k == "slice" and x.kids.len == 3 and vr_syn_place(x.kids[0])
+
 fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false
   if e.k == "return" and e.kids.len == 1:
     var x = e.kids[0].k == "bin" and e.kids[0].op == "+" and e.kids[0].kids[1].k == "str" and all_text(e.kids[0].kids[1]) and text_of(e.kids[0].kids[1]) == ""
     if x: x = vr_syn_place(e.kids[0].kids[0]) and root_name_node(e.kids[0].kids[0]) in ps
+    elif vr_slice_ret(e.kids[0]): x = root_name_node(e.kids[0].kids[0]) in ps
     else: x = vr_syn_place(e.kids[0]) and root_name_node(e.kids[0]) in ps
     if x: return true
   for c in e.kids:
@@ -1332,6 +1338,7 @@ fn vr_lend_paths(g: G, e: Node, ps: {Str: Bool}, names: [Str], var paths: [Str])
   if e.k == "return" and e.kids.len == 1:
     var x = copy_node(e.kids[0])
     if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": x = copy_node(x.kids[0])
+    elif vr_slice_ret(x): x = copy_node(x.kids[0])
     if vr_syn_place(x) and root_name_node(x) in ps:
       let rn = root_name_node(x)
       # (the node kinds and names from x down to its variable, then read from the variable up)
