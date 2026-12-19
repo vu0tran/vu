@@ -1,0 +1,32 @@
+# attack: a tokenizer lending its pieces (a parser struct over its parameter, the calc pattern) called with a Str at its last use, which also qualifies for the own-argument copy (fn_f__O1), and from an own parameter: the lending copy must get its argument by pointer (ea1112d4c emitted __vp(VU_MV(v_line)), C that didn't compile)
+# expect: output alpha0/gamma!,beta,alpha1/gamma!,beta,alpha2/gamma!,beta,
+type P:
+  s: Str
+  pos: Int
+
+fn tok(s: Str) -> [Str]:
+  var p = P(s, 0)
+  var out: [Str] = []
+  while p.pos < p.s.len:
+    var j = p.pos
+    while j < p.s.len and p.s[j] != ' ': j += 1
+    out.push(s[p.pos..j])
+    p.pos = j + 1
+  return out
+
+fn tok2(own s: Str) -> [Str]:
+  let t = tok(s)
+  var r: [Str] = []
+  for x in t: r.push(x + "")
+  return r
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var res = ""
+  for i in 0..3:
+    let line = "alpha{i} beta gamma" + e
+    let t = tok(line)
+    res += t[0] + "/" + t[2] + ","
+    let u = tok2(line + "")
+    res += u[1] + ","
+  print(res)

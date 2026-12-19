@@ -47,9 +47,13 @@ struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; };
    first key that would come before one it holds, or below dbase (vu_mvtoord). Codegen reaches values
    through vu_mfindv and vu_mentkv, which serve every layout.
 
-   Both dense layouts keep the place of bucket 0's value in dval and the bytes from one bucket's to
-   the next in dstep (vu_mdset), so a lookup in either is one test of dmode (odd: dense) and the same
-   arithmetic. */
+   Both dense layouts keep bucket o's value at ents viewed as an array of values (vu_mdv), so a lookup
+   in either is one test of dmode (odd: dense) and the same arithmetic.
+
+   The header (c5_build.vu) is 104 bytes: the fields one layout never reads share their place with
+   another's. ctrl (hashed) is bits (dense), and grow and dnext (hashed) are dlo, dhi and dpeak
+   (dense). So a change of layout writes the new layout's fields after it has read the old one's, and
+   never one of the old layout's after (vu_mtodense, vu_mdpre, vu_mundense). */
 #ifndef VU_DMIN
 #define VU_DMIN 8
 #endif
@@ -96,9 +100,7 @@ static inline bool vu_mdhas_@@M@@(const @@M@@ *m, uint64_t o) { return (m->bits[
 /* (dense, either layout: the values) */
 static inline @@VC@@ *vu_mvals_@@M@@(const @@M@@ *m) { return (@@VC@@ *)(void *)m->ents; }
 /* (dense, either layout: the place of bucket o's value) */
-static inline @@VC@@ *vu_mdv_@@M@@(const @@M@@ *m, uint64_t o) { return (@@VC@@ *)(void *)(m->dval + o * (uint64_t)m->dstep); }
-/* (dense: dval and dstep, after ents or dmode changed) */
-static inline void vu_mdset_@@M@@(@@M@@ *m) { m->dval = (uint8_t *)(void *)m->ents; m->dstep = (int64_t)sizeof(@@VC@@); }
+static inline @@VC@@ *vu_mdv_@@M@@(const @@M@@ *m, uint64_t o) { return (@@VC@@ *)(void *)m->ents + o; }
 /* (values only: dpeak and dhi made exact. A new key's insert leaves them to this, since until a key
    is removed the most keys held is at least live, and the largest key at least the one in bucket
    nents - 1) */
@@ -212,15 +214,16 @@ static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) { return VU_PF_ON && (uint64
 static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int64_t n) {
     uint8_t dm = m->dmode;
     bool sip = m->sip;
-    int64_t nidx = m->nidx, dbase = m->dbase, dstep = m->dstep;
-    const uint8_t *ctrl = m->ctrl, *dval = m->dval;
+    int64_t nidx = m->nidx, dbase = m->dbase;
+    const uint8_t *ctrl = m->ctrl;
+    const @@VC@@ *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
     @@KC@@ k = ks[j];
     if (dm & 1) {
         uint64_t o = (uint64_t)(int64_t)k - (uint64_t)dbase;
-        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o * (uint64_t)dstep); }
+        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o); }
         return;
     }
     if (!nidx) return;
@@ -234,8 +237,9 @@ static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int
 static inline void vu_mpff_@@M@@(const @@M@@ *m, const void *base, size_t stride, size_t off, int64_t j, int64_t n) {
     uint8_t dm = m->dmode;
     bool sip = m->sip;
-    int64_t nidx = m->nidx, dbase = m->dbase, dstep = m->dstep;
-    const uint8_t *ctrl = m->ctrl, *dval = m->dval;
+    int64_t nidx = m->nidx, dbase = m->dbase;
+    const uint8_t *ctrl = m->ctrl;
+    const @@VC@@ *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
@@ -243,7 +247,7 @@ static inline void vu_mpff_@@M@@(const @@M@@ *m, const void *base, size_t stride
     memcpy(&k, (const char *)base + (size_t)j * stride + off, sizeof k);
     if (dm & 1) {
         uint64_t o = (uint64_t)(int64_t)k - (uint64_t)dbase;
-        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o * (uint64_t)dstep); }
+        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o); }
         return;
     }
     if (!nidx) return;
@@ -256,15 +260,16 @@ static inline void vu_mpff_@@M@@(const @@M@@ *m, const void *base, size_t stride
 static inline void vu_mpfn_@@M@@(const @@M@@ *m, const void *ks, unsigned w, int64_t j, int64_t n) {
     uint8_t dm = m->dmode;
     bool sip = m->sip;
-    int64_t nidx = m->nidx, dbase = m->dbase, dstep = m->dstep;
-    const uint8_t *ctrl = m->ctrl, *dval = m->dval;
+    int64_t nidx = m->nidx, dbase = m->dbase;
+    const uint8_t *ctrl = m->ctrl;
+    const @@VC@@ *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
     @@KC@@ k = (@@KC@@)vu_nat(ks, w, j);
     if (dm & 1) {
         uint64_t o = (uint64_t)(int64_t)k - (uint64_t)dbase;
-        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o * (uint64_t)dstep); }
+        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o); }
         return;
     }
     if (!nidx) return;
@@ -451,7 +456,7 @@ static void vu_mdfree_@@M@@(@@M@@ *m) {
     vu_lfree(m->ents, (size_t)m->nidx * vu_mdbs_@@M@@(m));
     vu_lfree(m->bits, vu_mdbits_@@M@@(m->nidx));
     if (m->idx) vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));
-    m->ents = NULL; m->bits = NULL; m->idx = NULL;
+    m->ents = NULL; m->bits = NULL; m->idx = NULL;   /* (bits is ctrl's place) */
 }
 /* Values only to dense, for good: an order list, which is the buckets in order (each has at most one
    entry, so the second bit words are the first); the buckets stay as they are */
@@ -467,7 +472,6 @@ __attribute__((noinline)) VU_ONCE void vu_mvtoord_@@M@@(@@M@@ *m) {
     for (int64_t w = 0; w < (n + 63) >> 6; w++) m->bits[2 * w + 1] = m->bits[2 * w];
     m->ord = ord; m->cap = c; m->nents = j; m->idx = NULL;
     m->dmode = 1;
-    vu_mdset_@@M@@(m);
 }
 #endif
 /* Hashed to dense, for the keys in [dlo, dhi]: the order list keeps its buffer, without the removed
@@ -504,13 +508,11 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
         }
         vu_lfree(m->ctrl, vu_mtbytes_@@M@@(m->nidx));
         vu_lfree(m->ord, (size_t)m->cap * sizeof(uint32_t));
-        m->ents = (ME_@@M@@ *)(void *)vals; m->ctrl = NULL; m->bits = vbits; m->idx = NULL; m->ord = NULL; m->cap = 0;
-        m->nidx = n; m->nents = top; m->grow = 0;
+        m->ents = (ME_@@M@@ *)(void *)vals; m->bits = vbits; m->idx = NULL; m->ord = NULL; m->cap = 0;   /* (bits is ctrl's place) */
+        m->nidx = n; m->nents = top;
         m->dbase = base;
         m->dmode = 3;
-        m->dnext = INT64_MAX;
-        vu_mdset_@@M@@(m);
-        return;
+            return;
     }
     @@VC@@ *bk = (@@VC@@ *)vu_lalloc((size_t)n * sizeof(@@VC@@));
     uint64_t *bits = (uint64_t *)vu_lalloc(vu_mdbits_@@M@@(n));
@@ -526,12 +528,10 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
         m->ord[j++] = (uint32_t)o;
     }
     vu_lfree(m->ctrl, vu_mtbytes_@@M@@(m->nidx));
-    m->ents = (ME_@@M@@ *)(void *)bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
-    m->nidx = n; m->nents = j; m->grow = 0;
+    m->ents = (ME_@@M@@ *)(void *)bk; m->bits = bits; m->idx = NULL;   /* (bits is ctrl's place) */
+    m->nidx = n; m->nents = j;
     m->dbase = base;
     m->dmode = 1;
-    m->dnext = INT64_MAX;
-    vu_mdset_@@M@@(m);
 }
 #endif
 /* An empty map a loop is about to fill, made dense now when ins_prefetch's sample of the loop's keys
@@ -593,12 +593,10 @@ __attribute__((noinline)) VU_ONCE void vu_mdpre_@@M@@(@@M@@ *m, int64_t lo, int6
     memset(m->bits, 0, vu_mdbits_@@M@@(nb));
     m->ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
     m->cap = c;
-    m->ctrl = NULL; m->idx = NULL;
-    m->nidx = nb; m->nents = 0; m->grow = 0;
+    m->idx = NULL;
+    m->nidx = nb; m->nents = 0;
     m->dbase = base; m->dlo = lo; m->dhi = hi; m->dpeak = (int64_t)est;
     m->dmode = 1;
-    m->dnext = INT64_MAX;
-    vu_mdset_@@M@@(m);
 }
 #endif
 /* Dense to hashed, for good: a table for the live entries, in their order (the order list keeps its
@@ -616,8 +614,8 @@ __attribute__((noinline)) VU_ONCE void vu_mundense_@@M@@(@@M@@ *m) {
     uint64_t *obits = m->bits;
     uint32_t *oidx = m->idx;
     m->dmode = 2;
-    m->dnext = INT64_MAX;
-    m->ents = bk; m->ctrl = ctrl; m->nidx = n; m->bits = NULL; m->idx = NULL;
+    m->dnext = INT64_MAX;   /* (after obits, dlo, dhi and dpeak are read: they share places) */
+    m->ents = bk; m->ctrl = ctrl; m->nidx = n; m->idx = NULL;
     int64_t j = 0;
     for (int64_t ix = 0; ix < m->nents; ix++) {
         uint32_t b = m->ord[ix];
@@ -700,8 +698,7 @@ __attribute__((noinline)) VU_ONCE bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
             memset(m->idx + on, 0, (n - on) * sizeof(uint32_t));
         }
         m->nidx = (int64_t)n;
-        vu_mdset_@@M@@(m);
-        return true;
+            return true;
     }
     /* (downward: dbase moves down by a multiple of 64, at least to kv less the slack) */
     if (m->dmode == 3) vu_mvtoord_@@M@@(m);
@@ -728,7 +725,6 @@ __attribute__((noinline)) VU_ONCE bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
     for (int64_t ix = 0; ix < m->nents; ix++) m->ord[ix] += (uint32_t)delta;
     m->dbase = (int64_t)((uint64_t)m->dbase - delta);
     m->nidx = (int64_t)n;
-    vu_mdset_@@M@@(m);
     return true;
 }
 #endif

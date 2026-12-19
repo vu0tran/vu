@@ -1,0 +1,78 @@
+# attack: a struct built from a view bound with a declared optional or interface type, put in an enum variant, shared, passed through a generic function: no field is held through the box (the C didn't compile in ac8d461d8), and each copy outlives the text
+# expect: output aaa,aaa,bbb,bbb,ccc!,ccc!,aaabbbccc!aaa2bbb2ccc!2aaabbbccc!aaabbbccc!
+type P:
+  s: Str
+  n: Int
+
+type R:
+  s: Str
+
+interface Named:
+  fn nm(x: Self) -> Str
+
+impl Named for P:
+  fn nm(x: P) -> Str:
+    return x.s
+
+impl Named for R:
+  fn nm(x: R) -> Str:
+    return x.s
+
+type Box:
+  Has(p: P)
+  Empty
+
+fn opt(s: Str) -> P?:
+  let p: P? = P(s, 0)
+  return p
+
+fn named(s: Str) -> Named:
+  let p: Named = P(s, 0)
+  return p
+
+fn boxed(s: Str) -> Box:
+  let p = P(s, 2)
+  return Has(p)
+
+fn shared(s: Str) -> Shared[P]:
+  let p = P(s, 3)
+  return share(p)
+
+fn ident[T](own x: T) -> T:
+  return x
+
+fn generic(s: Str) -> P:
+  let p = P(s, 4)
+  return ident(p)
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var res = ""
+  var text = "aaa\nbbb\nccc" + e
+  let lines = text.split("\n")
+  var i = 0
+  var keep: [Named] = []
+  var bx: [Box] = []
+  var sh: [Shared[P]] = []
+  var gs: [P] = []
+  for line in lines:
+    let p: P? = P(line, 0)
+    keep.push(named(line))
+    bx.push(boxed(line))
+    sh.push(shared(line))
+    gs.push(generic(line))
+    let o = opt(line) else P("none", 9)
+    text = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq{i}" + e
+    if q = p: res += q.s + ","
+    res += o.s + ","
+    i += 1
+  var junk: [Str] = []
+  for k in 0..200: junk.push("jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj{k}")
+  for k in keep: res += nm(k)
+  for b in bx:
+    match b:
+      Has(p): res += p.s + "{p.n}"
+      Empty: res += "-"
+  for s in sh: res += s.value.s
+  for g in gs: res += g.s
+  print(res)

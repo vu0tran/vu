@@ -531,6 +531,255 @@ std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%).
 tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
 whose only file is a `_test.go`.
 - A relocation to a bare section with no symbol at its start (`.rodata.str1.1`, as `-ffunction-sections -fdata-sections` objects have on Linux) panicked the scan: it read the sign after the target's name past its end (CI part 7, vgolint's split build). The sign is read only when there is one; tests/ffi/elf/bare_x64 is the saved object.
+## vu-qs: vu-agent-q and vu-agent-s combined, two fixes
+
+The two sections below, merged (tools/combine.sh), with two fixes found in review:
+
+- **A call cycle keeps a recursion's small stack budget** (stack_rec_prepare, c5_build.vu). Only a
+  function that named itself got the 256-byte budget for stack lists; two that call each other kept
+  1 KB a frame, so with list literals lent on the stack, `pa` lending a 120-element literal to `pb`,
+  which calls `pa`, overflowed main's 256 MB stack at about 800 K levels (a sanitizer build at 500 K)
+  (with the fix, 3.2 M levels run). Now every function in a cycle of the call graph gets it (Tarjan's
+  strongly connected components over the functions each names, called or as a value, an interface's
+  function reaching its impls). Calls the graph can't follow (through a local or a parameter, a
+  function-valued field, an index) go to one node that reaches every function named as a value and
+  every closure, and a function whose closures are in a cycle gets the small budget too (they share
+  its accounting); operators reach the operator functions. An impl function that calls itself through
+  the interface's name (`sz(a, d - 1)` in `impl Sz for A`) wasn't seen before either: its literal is
+  now on the heap. 6606 (500 K levels: release, sanitizer and split builds pass; the sanitizer build
+  overflows without the fix). Attack round: a three-function cycle, a cycle through a function value
+  passed to a parameter, a closure calling its function, an impl calling itself, and a non-recursive
+  caller (still on the stack), checked in the emitted C: found the impl case (fixed by the same
+  graph), nothing else. bench/llm calc and bench/lib idmap/intmap: within 0.06% of the merge without
+  the fix.
+- **tests/run_split.sh checked no program on macOS.** Its `xargs -I{}` put the program into a script
+  of more than 255 bytes, which BSD xargs refuses, so the first section ran 0 programs. The program is
+  now the script's last argument (`xargs -n 1 bash -c '... "$2" ...' _ DIR`). tools/combine.sh's
+  `--prs` loop failed under bash 3.2's `set -u` with no `--prs`, before printing the PR command.
+
+Measured against origin/main (instructions, best of 3, outputs identical): bench/llm vu_haiku/calc
+579.2 M -> 518.9 M (-10.4%), vu_sonnet/calc 331.8 M -> 308.3 M (-7.1%) (300,000 lines from the task's
+generator, depth 6), bench/lib idmap 2M 365.0 M -> 354.3 M (-2.9%), intmap 2M 281.0 M -> 275.1 M (-2.1%).
+On this Mac after the merge: run_targeted 2,353 passed, `CC=clang` run_mt 145, run_split 2,468 (its
+first section 1,804 programs, against 0 before the fix), run_memory 15; none failed.
+
+## Pieces of text kept as views: held views, lent pieces, pure drops (branch vu-agent-q)
+
+A census of bench/llm's tokenizing programs (calc in all six versions, csvsum, wordfreq, roman,
+brackets; macOS `sample` and `--emit-c` on inputs made by the bench's own generators, scaled up)
+found which pieces of text were still copied, and why:
+
+- **Could be views, not proven (now views).** Three calc parsers build `var p = P(line, 0)` per
+  line: the struct took its own copy of every line (about 15% of their time). Haiku's calc pushes
+  `s[i..j]` into a list in `tokenize(s)` and moves the list into a struct: every token was a copy,
+  and dropping the list scanned it item by item. csvsum's `out.push(cur)` followed by `cur = ""`
+  copied each field though `cur`'s old value was dead.
+- **Must be copies (unchanged).** wordfreq's `text[i..j].lower()` (new bytes) and its map keys
+  (the map owns them); vu/csvsum's `strip`/slices of `var` strings that change after. roman,
+  brackets and the `lines_of` helpers were already views; v2_vu and v2_vu_haiku's calc index
+  the line and make no pieces.
+
+What changed:
+
+- **Held views.** `let`/`var p = S(..., x, ...)` where `x` is a Str parameter the function only
+  reads, or a for loop's element (not consumed), keeps the field as a view (`vu_str_lend`). The
+  field is copied first wherever it could outlive or see a change of its source: the holder moved,
+  returned, pushed, passed to an `own` parameter, captured, spawned or shared; the field moved out,
+  written, or written by a callee that gets `&p` (the callee's write paths); a list field of views
+  the same. A loop element's bytes may belong to another variable (a line of `text.split("\n")`
+  while `text` is reassigned in the loop): views of it are also registered under that variable
+  (`loop_roots`, `soft_chain`).
+- **Lent pieces.** A function returning a `[Str]` it fills only with `push(s[i..j])` of a Str
+  parameter it reads (and literal text) gets a second copy, `fn_f__vp`, whose pieces are views;
+  `let t = f(x)` of a syntactic place calls it, and `t` is a list of views of `x` (soft entry with
+  a flag: the first write or move of `x`, or a move of `t`, copies the pieces).
+- **Pure drop.** A list of views that was never written frees only its buffer (no per-item scan).
+- **Move before overwrite.** A Str local mentioned once in a statement that the next statement
+  overwrites (`out.push(cur)`, `cur = ""`, with no `?`, `else`, closure or break in either) is moved
+  instead of copied.
+
+bench/llm, instructions best of 3 (`/usr/bin/time -l`, one thread), outputs identical (md5), max
+RSS unchanged (the 1 MB moves seen on topo were the same binary run again):
+
+| program | before | after |
+|---|---|---|
+| vu/calc | 268 M | 251 M (-6.2%) |
+| vu_haiku/calc | 345 M | 311 M (-9.6%) |
+| vu_sonnet/calc | 218 M | 199 M (-8.6%) |
+| v2_vu_sonnet/calc | 195 M | 176 M (-9.5%) |
+| vu/csvsum | 557 M | 537 M (-3.5%) |
+| vu_sonnet/csvsum | 444 M | 425 M (-4.3%) |
+| v2_vu_haiku/csvsum | 468 M | 452 M (-3.5%) |
+| v2_vu_sonnet/csvsum | 446 M | 427 M (-4.3%) |
+| lru (five versions) | | -1.9% to -4.5% |
+
+Cycles moved with them (calc -6% to -15%) but this machine was shared, so cycles are only a
+direction. Every other bench/llm program is within 1%. bench/lib and bench/workloads generate the
+same C as before. vlint, vtsc, vknip and vgolint (ts/probes, ts/vtests, golint's impcases) generate
+different C but measured within run-to-run noise (about 1-2% here, multithreaded), outputs identical.
+
+Attack rounds (tests/targeted/6500-6529, expected values from Python, all under ASan with
+tests/try.sh):
+1. Holders returned, pushed, field moved out, callees stealing/appending/replacing the field: clean.
+   A split of a loop element while the text it came from is reassigned in the loop, and a consumed
+   element moved out while a split of it lives: **use after free in the compiler before this
+   change** (6505, 6507). Fixed (loop roots; `soft_copy` on the consumed element's moves).
+2. Closures, spawn with own parameters, channels, Shared, Memo keys, map keys, swap into var
+   lists, sort, var and own parameters as sources: clean.
+3. Move before overwrite: views, splits and fields of the moved variable clean. `cur = f() else
+   continue` (and `else break`) **left `cur` empty** for the next pass, in the compiler before this
+   change: the assignment freed the old value before the call (6514). Fixed: that early free is
+   skipped when the value can break or continue.
+4. Aliasing a held source through a `&` argument (`f(&a, a)`, `g(&b, b.t)`) is already rejected;
+   writes to a held field, holders nested in structs or assigned in loops: nothing found.
+
+5. An independent review of the first commit found two bugs it made and one older one, all fixed:
+   - Views of a held field (a slice, lent pieces, a split, a strip, a lent call's result) were rooted
+     at the holder only. When the text the loop's line came from was reassigned, the field took its
+     own copy but its views still pointed into the old text: use after free (6517). Now copying a
+     held field first copies the views under its path (`hold_emit`), and the roots a view is
+     registered under follow holders to what they hold (`lr_walk`), through chains of holders (6520).
+   - A lent-pieces function that also returned another list (`return [s + "!", s + "?"]`) was taken
+     as pure, so the caller freed only that list's buffer and leaked its strings: 1M calls held
+     64 MB, now 1.5 MB (tests/memory/lent_pieces_other_return.vu, 6519). Pure now also needs every
+     return to be the one list.
+   - Older, in the base compiler too: `for w in text.split(" ")` where `text` is a view of `big` (or
+     a held field, or a loop's line) and `big` is reassigned in the body: the loop froze `text`,
+     not `big`, and the current piece `w` pointed into the freed old `big` (6518). The piece is now a
+     view of those variables, copied before one changes.
+
+6. A second review found three more, all fixed:
+   - A lent-pieces call that another copy of the function took over (the copy specialized for a
+     closure argument, or one for a narrow list, a region, a tried loop) still had its result dropped
+     as views, so its own pieces leaked: 1M calls held 514 MB, now 1.6 MB
+     (tests/memory/lent_pieces_specialized.vu, 6521). vp_let now treats the result as views only
+     when the `__vp` call was really emitted (`vp_hit`), and such a call isn't cached by once or cse.
+   - `for var` over a split or `chars` skipped round 5's piece registration: a use after free when
+     the text was reassigned in the body, for a held field's split (new) and for a strip view's or a
+     loop line's split (in main too). The pieces of `for var` loops are registered the same way (6522).
+   - A holder sent through a select arm: vu_select copies the struct into the channel before the
+     taken arm ran the move's copies, so receivers got views of the old text (6523). The copies now
+     come before vu_select for every send arm; a list of views the same (6524, which held already).
+
+7. A third review found three more, all fixed:
+   - Moving a list of views into a held struct on one path (an `if` branch, before an early return)
+     cleared the list's view entries for every path after it, at compile time: on the other branch,
+     reassigning the text no longer copied the pieces (wrong output, a use after free; 6525). The
+     entries now stay. Where the list moved it is empty, and its copy (`if (fl && t.data)`) leaves
+     the shared flag to the field's. 6525 tests if/else, an early return, a match arm, a loop that
+     breaks, and the list moved in an `and` operand, an if expression and an `else` fallback.
+   - A view with two roots (built from `pick(a, b)`, a lent call's result that can point into either)
+     was protected only under the first (`soft_root`): writing b left lent pieces, splits, slices and
+     split-loop pieces dangling (6526; the split cases fail on main too). The roots a derived view is
+     registered under now come from walking every soft entry of its source (`lr_walk`), and
+     `soft_chain` takes the source variable, not its first root.
+   - `let p: P? = P(s, 0)` and `let p: Named = P(s, 0)` were held, and the copy code wrote `.f_s` on
+     the box: C that didn't compile. A let with a declared type other than the struct isn't held
+     (6527, with enum payloads, Shared and a generic function, which move and so copy).
+   Not reviewed again: other compile-time state the change mutates (holds, pdrop, copy slots, the
+   overwrite markers) is created per scope or per variable and isn't changed inside branches; the
+   moved state of a variable is the existing per-path snapshot.
+
+8. A fourth review (2,600+ mutated variants of the view tests under the sanitizers held) found two:
+   - A lent-pieces call that also qualified for the own-argument copy (`fn_f__O1`: the argument at
+     its last use) had its arguments coded by value for that copy, then called `__vp`, which takes
+     a pointer: C that didn't compile (6528, the calc pattern of a parser struct over the parameter).
+     The own-argument copy and the region branch now skip a lent-pieces call. On 300k such calls
+     `__vp` runs 243M instructions against `__O1`'s 494M (main's choice).
+   - The walk to a view's roots stopped at depth 8: split loops nested deeper over each other's
+     pieces registered nothing for the innermost piece, a use after free when the text was
+     reassigned there (6529, twelve deep; main too). The walk has no limit now: it visits each
+     variable once, so it ends.
+
+After round 8's fixes and the merge of main's Str-key map change, against main's compiler: calc
+-6.1% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.4% to -4.4% (vu_haiku and
+v2_vu unchanged), lru -2.0% to -5.0%, wordfreq within 1%; outputs identical, RSS unchanged.
+
+Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
+the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line
+(the programs build them byte by byte, so they would need the parser rewritten).
+
+## Int-key map header 152 -> 104 bytes, list literals lent to a call on the stack (vtsc -2% memory, bench/lib idmap -3.2% instructions)
+
+A look at where vtsc (the TypeScript checker in ts/, the heaviest Vu program) spends its time and
+memory, for fixes in the compiler and runtime that every program gets. vtsc's own source is
+unchanged.
+
+**Where it goes.** All 1,425 files of ts/vtests in one run (`--jobs 1`): 5.9 G instructions, 300 MB
+peak. macOS `sample` gives a flat profile: about 80% in vtsc's own functions and its C tables
+(ctab.h), Int-key map lookups 5-7%, opening and reading files a noticeable share, malloc about 2.4%.
+No Vu construct dominates: struct copies, enum and optional boxes, closure calls, bounds checks and
+drops are each under 1%. An instrumented build counted 1.07 M list literals made on the heap, 398 K
+list buffers allocated, 4.7 M Int-map finds, 279 K list grows and 346 K string grows. The 300 MB:
+two 42 MB node arrays vtsc reserves itself, its C tables (31 MB), a `{Int: {Int: Int}}` of scope
+names (10 MB, 2^16 buckets of a key and a 152-byte map header) and 25 K small Int-key maps, copies of
+the files' text (about 20 MB), and about 35 MB of large blocks macOS malloc keeps after they're freed
+(see below). Page faults are a real cost: each takes about 7 K kernel instructions, so the 19 K of a
+run are about 2% of its instructions, and 8% of one small file's.
+
+**Int-key map header, 152 -> 104 bytes** (rt/map_ic.c, map_io.c, c5_build.vu). The header of a
+`{Int: V}` map (and Byte, Bool keys, and sets of them) had fields that only one of its layouts ever
+reads. Now the dense layouts' bits share their place with the hashed table's control bytes, and the
+dense range and peak (dlo, dhi, dpeak) with the hashed countdowns (grow, dnext); dval and dstep,
+which always held ents and the size of a value, are gone, so a dense lookup indexes the values array
+with a constant stride. Every change of layout reads what it needs of the old layout before it
+writes the new one's fields (vu_mtodense, vu_mdpre, vu_mundense), and no longer writes grow or dnext
+into a dense map. The same size as the Str-key header.
+
+**List literals lent to a call** (call_args, c3b_calls.vu; lit_arg_et, c4_stmt.vu). `f([a, b, 7])`
+to a parameter f only borrows built the list on the heap (vu_litres), passed it, and freed it after
+the call. Now, when the elements are plain data (Int, Float, Bool, Byte, plain structs) or Str
+literals, 1 to 128 of them and within the function's stack budget, they go in a C array in the
+call's own block and the list's header points at it: nothing to allocate or free, as for a literal a
+function returns (rs_count). Elements are evaluated in order, before the call, as before. Lists
+passed to `own` parameters (and so `spawn`), `var` parameters, and literals of anything else are
+unchanged. vtsc makes 45% fewer heap literals (1.07 M -> 0.62 M); the rest are `var xs: [Int] = [x]`
+lists that grow, and lists pushed into other lists.
+
+Instructions and peak memory, min of 5 runs (min of 3 for bench/), same outputs (md5) everywhere:
+
+| program | before | after | change |
+|---|---:|---:|---:|
+| vtsc, ts/vtests (1,425 files, 1 job; 7 runs) | 6,124 M, 304 MB, 19.7 K faults | 6,104 M, 298 MB, 19.3 K faults | -0.3%, -2% memory |
+| vtsc, one file (accessor-variance) | 572.0 M, 96 MB | 571.8 M, 93 MB | -0.03%, -3% memory |
+| vlint -D all, ts/vtests + probes, 1 thread | 3,076 M, 91.4 MB | 3,062 M, 89.4 MB | -0.45%, -2% memory |
+| vknip (ts/vtests + probes copied into a project) | 535 M, 21.7 MB | 529 M, 21.9 MB | -1.2% (its runs vary) |
+| vgolint run --default=all, golint/tools/synth | 825.3 M, 72.3 MB | 824.9 M, 72.4 MB | -0.04% |
+| vuc check compiler/vuc.vu | 2,135.5 M | 2,136.2 M | +0.03% (noise) |
+| bench/lib idmap 2M | 366.0 M | 354.2 M | -3.2% (cycles -6%) |
+| bench/lib intmap 2M | 283.6 M | 277.5 M | -2.2% |
+| bench/lib, the other 10 | | | -0.37% to +0.05% |
+| bench/workloads (13 programs) | | | -0.33% to +0.42% (log_size; the same C but for the map header) |
+| bench/llm v2_vu (10 tasks, their largest generated input; wordfreq also on words.txt) | | | -0.8% to +0.35% (one +3.6% was noise: the C is the same, 9 runs give +0.04%) |
+
+**Attack rounds.** 1: map transitions with an order checksum, removes and put-backs, growth up and
+down, too sparse (6600), owned values, sets and copies (6601), list literal arguments of every plain
+element type, Str literals, structs, generics, interfaces, function values, recursion, a loop, a par
+loop and a 130-element literal (6602): found only a mistake of mine (Vu's `%` of a negative number is
+negative, Python's isn't). 2: element conversions, calls that print in order, a variable another
+argument changes (6603), maps made dense before a loop fills them, grown past the sample, a semi-join
+filter, colliding keys after a dense spell (6604), each layout change checked to happen with
+fprintf in the emitted C; type errors in literal arguments (12 programs) give the same messages as
+before: nothing. 3: a literal kept by a callee's copy, `while` conditions, if expressions, lambdas,
+`spawn` with a borrowed list (still rejected): nothing. 4 (tests/run_targeted.sh): one failure,
+834_opt_plain_struct_inline: a literal of plain structs lent to a function whose `[P]` parameter the
+struct-of-arrays rewrite splits. The rewrite reads each expression's type from the first pass, and
+the stack path skipped the literal's gen(), so the rewrite didn't see it and split the parameter but
+not the literal ("expected P_soa, found [P]"). The stack path now records the type as gen() does
+(ety_put, as stack_list_ok already did); 6605. Then run_targeted (2,322), run_split (2,436) and
+`CC=clang` run_mt (143) passed. Every program under ASan/UBSan with
+tests/try.sh, and its C audited with the gate's warnings.
+
+**Ideas that didn't pay, or were left.**
+- macOS malloc keeps freed large blocks resident ("MALLOC_LARGE (empty)" in vmmap): with
+  `MallocLargeCache=0` vtsc's peak fell 313 -> 283 MB. madvise(MADV_FREE) before free and
+  malloc_zone_pressure_relief changed nothing in a C test, and a zone of our own caches the same
+  way. vtsc, vlint and vknip build without carving, so their big buffers are malloc's; changing
+  that is the carving decision, which isn't this round's.
+- Int-map probing: Round 23B measured it on vtsc and kept nothing; the profile here agrees.
+- `var xs: [Int] = [x]` on the stack until it grows needs a list that knows its buffer isn't the
+  heap's (as strings do with a negative capacity); not done (vtsc's 600 K left are about 0.1%).
+- Freeing nothing at exit: vtsc's munmap of its tables is its own extern drop.
 ## vlint: no-unnecessary-condition and prefer-optional-chain (every tsgolint 7.0.2008 rule ported)
 
 The last two type-aware rules oxlint 1.94.0 hands tsgolint 7.0.2008 now run in vlint, on vtsc's types
@@ -758,6 +1007,7 @@ Ideas that didn't pay:
 - Not tried: SIMD/SWAR groups of tags (SwissTable). With removed slots gone a hit reads about 1.5 slots
   (1.47 measured in a 1,000-key map), so a group compare has little to skip; the cost left is the hash, the compare and
   (in big maps) the cache misses the fetch-ahead loops already address.
+
 ## vgolint: the last three gocases, and a corpus comparison against golangci-lint 2.14.0 (branch vgolint-want)
 
 Three gocases differed from golangci-lint 2.14.0. Each cause and fix:
