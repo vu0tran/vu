@@ -531,6 +531,44 @@ std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%).
 tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
 whose only file is a `_test.go`.
 - A relocation to a bare section with no symbol at its start (`.rodata.str1.1`, as `-ffunction-sections -fdata-sections` objects have on Linux) panicked the scan: it read the sign after the target's name past its end (CI part 7, vgolint's split build). The sign is read only when there is one; tests/ffi/elf/bare_x64 is the saved object.
+## vlint: no-unnecessary-condition and prefer-optional-chain (every tsgolint 7.0.2008 rule ported)
+
+The last two type-aware rules oxlint 1.94.0 hands tsgolint 7.0.2008 now run in vlint, on vtsc's types
+(`ts/trules3.vu`); neither is named on stderr as not implemented any more. tsgolint's source isn't
+available, so both were fitted to its output, black box: small TypeScript projects written for each
+case, linted by oxlint 1.94.0 with tsgolint 7.0.2008 and by vlint, compared diagnostic by diagnostic
+(message, help, range, count). `react/preserve-manual-memoization` was already native (rc_vpmm.vu);
+ts/README.md's lines saying otherwise were stale and now say so.
+
+- **no-unnecessary-condition**: about 1,960 lines with diagnostics in 19 folders, all the same: a
+  1,885-line matrix of conditions over 60 types, a 1,225-line matrix of property, optional-chain and
+  call contexts, `??`/`??=`, loops under each `allowConstantLoopConditions`, `checkTypePredicates`,
+  `noUncheckedIndexedAccess`, `strictNullChecks` off. Two folders of generic `T & {}` cases vtsc
+  doesn't type are named on stderr as before ("couldn't fully type").
+- **prefer-optional-chain**: all 1,800 two-operand combinations of 15 operand forms over four base
+  types, 480 over member bases, and 430 lines of real-world shapes, options and `requireNullish` (931
+  diagnostics) are the same. Three-operand chains of contradictory checks differ on 92 of 432 lines.
+  tsgolint differs from typescript-eslint here: it reports the whole logical expression, once per
+  chain for `&&` and once for `||`; `o && o.n === 1`, `o && o.n + 1` and `(o || {}).a` are reported,
+  `o && o.n !== 1` is not; a first operand whose type has a falsy literal or void isn't.
+- **Attack rounds** (each a new folder of cases against the reference): round 1 (the matrices) found
+  vtsc typing template literals of constants as `string` (tsc: a literal), `+1` of a non-literal, the
+  range of `.0` and `1e+3` numbers, help text past 120 characters (tsgolint cuts at 117 + "..."), regex
+  literals' help; round 2 (`??` and chains) found `rec["x"] ?? y` and element-access chains judged by
+  typescript-eslint's rule rather than tsgolint's, optional-call links printing the first member of a
+  union, `unknown!` (tsc: `{}`), parenthesized ranges, `let y = null; y ??= 1`; round 3 (loops) found
+  a variable a `do ... while (true)` checks not `never` after it, and `{} | null` narrowed to falsy
+  losing `{}` (a vtsc bug outside this rule); prefer-optional-chain's rounds (operand forms, member
+  bases, `?.` in operands, whitespace in indexes, `this`, `||` with two chains, the options) each
+  found model errors, fixed until the round after found none. A vtsc panic on `${o.s}` inside `&&`
+  (a template's constant evaluation reaching an enum-only path) was found and fixed in round 4.
+- Checks: `vtest.sh` 815 ok; `oxprobe.sh --saved probes/*` all 155 the same (15 new probes:
+  `nuc-*`, `poc-*`). Not run: the corpus regression scripts NOTES names (another session's scratch).
+  `VLINT_VTSC_SERIAL=1` panics in tsprog.vu:929 on probes/ (before this change too).
+- Cost (instructions retired of vlint's process, caches off, `vtests/` as one type-aware run with
+  three other rules on): both rules off 3.35 G median of six against 3.34 G before (the runs vary by
+  2%; best of six 3.33 against 3.27); both on +0.6%. On probes/, where these rules have 4,000
+  diagnostics, both on +6%.
 ## vtsc: fewer files left untyped (globalThis.N, enum + namespace, generic mapped and indexed types, const rest parameters) (branch vu-vtsc-cover)
 
 A file vtsc can't fully type skips vlint's type check and its type-aware rules, the main gap against

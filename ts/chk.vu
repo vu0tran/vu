@@ -2512,7 +2512,23 @@ fn falsy_part(var c: C, t: Int) -> Int:
     elif k == TK_NUMLIT and types.nval(c, types.ct4_at(c.ffi, c.hta, m)) == 0.0: keep.push(m)
     elif k == TK_BIGLIT and types.name_text(c, types.ct4_at(c.ffi, c.hta, m)) == "0": keep.push(m)
     elif k == TK_STRING or k == TK_NUMBER or k == TK_BIGINT or k == TK_ANY or k == TK_UNKNOWN or k == TK_ERROR or k == TK_TPARAM: keep.push(m)
+    # ({} may be anything but null and undefined)
+    elif k == TK_OBJ and types.empty_object(c, m): keep.push(m)
+    # (an intersection with primitives: theirs decide, the object members are tags,
+    # getIntersectionTypeFacts)
+    elif k == TK_INTER and inter_may_be_falsy(&c, m): keep.push(m)
   return types.union_of(&c, keep)
+
+fn inter_may_be_falsy(var c: C, m: Int) -> Bool:
+  var prims: [Int] = []
+  for x in types.members_inter(c, m):
+    let xk = types.ct4_at(c.ffi, c.htk, x)
+    if xk != TK_OBJ and xk != TK_NONPRIM and xk != TK_INTER: prims.push(x)
+  if prims.len == 0: return false
+  for x in prims:
+    let fp = falsy_part(&c, x)
+    if types.ct4_at(c.ffi, c.htk, fp) == TK_NEVER: return false
+  return true
 
 # getDefinitelyFalsyPartOfType: what of t is surely falsy.
 fn definitely_falsy(var c: C, t: Int) -> Int:
@@ -5012,6 +5028,11 @@ fn expr_type(var c: C, n: Int, ctx: Int) -> Int:
     # (in a template literal context, a string literal or template type: a template literal type,
     # isTemplateLiteralContext)
     if (ctx >= 0 and template_ctx(&c, ctx)) or elem_arg_ctx(c, n): return expr_template(&c, n, sts, tails)
+    # (substitutions that are all constant: the text as a fresh string literal, evaluate)
+    let pn = c.bd.value.parent[n]
+    if pn < 0 or c.t.value.nd[pn].k != ast.N_TAGGED:
+      let ev = template_value(&c, n)
+      if ev.len == 1: return types.str_lit_s(&c, ev[0], true)
     return c.string_t
   if k == ast.N_TRUE: return c.ftrue
   if k == ast.N_FALSE: return c.ffalse
@@ -5176,6 +5197,8 @@ fn expr_type(var c: C, n: Int, ctx: Int) -> Int:
           if s0 >= 0: dt = bind.type_of_sym(&c, s0)
         else: dt = key_declared(&c, rk)
         if dt >= 0 and dt != c.auto_t and types.ct4_at(c.ffi, c.htk, dt) != TK_UNSUP: t = dt
+    # (unknown!: unknown & {}, which is {}, getNonNullableType)
+    if t >= 0 and types.ct4_at(c.ffi, c.htk, t) == TK_UNKNOWN and not c.snc_off: return c.empty_obj
     return non_null_generic(&c, n, t)
   if k == ast.N_TYPEOF:
     # the operand's type doesn't matter (an unknown flow type is fine)
@@ -16171,8 +16194,11 @@ fn prefix(var c: C, n: Int) -> Int:
     let nnt = nn_operand(&c, a, t)
     arith_operand(&c, a, nnt, 2356)
     return c.number_t
-  if op == scan.T_MINUS and types.ct4_at(c.ffi, c.htk, t) == TK_NUMLIT:
+  # (-1, +1: a numeric literal operand gives the literal, checkPrefixUnaryExpression)
+  if op == scan.T_MINUS and types.ct4_at(c.ffi, c.htk, t) == TK_NUMLIT and c.t.value.nd[a].k == ast.N_NUM:
     return types.num_lit(&c, 0.0 - types.nval(c, types.ct4_at(c.ffi, c.hta, t)), true)
+  if op == scan.T_PLUS and types.ct4_at(c.ffi, c.htk, t) == TK_NUMLIT and c.t.value.nd[a].k == ast.N_NUM:
+    return types.num_lit(&c, types.nval(c, types.ct4_at(c.ffi, c.hta, t)), true)
   # (-1n: a literal operand gives the negative literal, checkPrefixUnaryExpression)
   if op == scan.T_MINUS and types.ct4_at(c.ffi, c.htk, t) == types.TK_BIGLIT and c.t.value.nd[skip_parens(c, a)].k == ast.N_BIGINT:
     let bv = types.name_text(c, types.ct4_at(c.ffi, c.hta, t))
@@ -19470,6 +19496,31 @@ fn const_type_ctx(var c: C, e: Int, ctx0: Int) -> Int:
   if types.is_literal(c, et) or types.cx_has(c.ffi, c.ht_freg, et): return types.regular(c, et)
   return et
 
+# A template's text when every substitution is a constant (a number or string, an enum member, a
+# const with a constant initializer, arithmetic on them, another such template): [text], else [].
+fn template_value(var c: C, n: Int) -> [Str]:
+  var out = c.t.value.names[c.t.value.nd[n].s] + ""
+  for sp in kids(c, c.t.value.nd[n].a):
+    let e = c.t.value.nd[sp].a
+    var x = e
+    while c.t.value.nd[x].k == ast.N_PAREN: x = c.t.value.nd[x].a
+    if c.t.value.nd[x].k == ast.N_TEMPL:
+      let inner = template_value(&c, x)
+      if inner.len != 1: return []
+      out += inner[0]
+    else:
+      # (bind.enum_const's cases that don't need an enum: a member access does)
+      let xk = c.t.value.nd[x].k
+      if xk != ast.N_NUM and xk != ast.N_STR and xk != ast.N_NOSUBTEMPL and xk != ast.N_ID and xk != ast.N_PREFIX: return []
+      let v = bind.enum_const(&c, x, {}, -1)
+      if v < 0: return []
+      let vk = types.ct4_at(c.ffi, c.htk, v)
+      if vk == TK_STRLIT: out += types.name_text(c, types.ct4_at(c.ffi, c.hta, v))
+      elif vk == TK_NUMLIT: out += types.ntext(c, types.ct4_at(c.ffi, c.hta, v))
+      else: return []
+    out += c.t.value.names[c.t.value.nd[sp].s]
+  return [out]
+
 fn check_type_alias(var c: C, n: Int):
   bind.type_from(&c, c.t.value.nd[n].b)
   # a generic alias's body (and deferred parts) isn't resolved until used: its names are checked here
@@ -21549,6 +21600,7 @@ fn check_loop0(var c: C, n: Int):
   if k == ast.N_FOR and c.t.value.nd[n].b < 0: head_exit = false
   var plain_props: [Str] = []
   var loose_props: [Str] = []
+  var never_cands: [Str] = []
   for key in assigned:
     if key in head: continue
     # (a variable declared inside the loop, a nested function's parameter, or a property of one:
@@ -21574,7 +21626,9 @@ fn check_loop0(var c: C, n: Int):
       var assigned_here = false
       for x in really:
         if x == key: assigned_here = true
-      if not assigned_here and not needs_flow(&c, key): continue
+      if not assigned_here and not needs_flow(&c, key):
+        if key.find(".") < 0: never_cands.push(key + "")
+        continue
       # (a property not narrowed before the loop: in it, its declared type at the head (what the
       # loop assigns it is part of that); after it, not known)
       if key.find(".") >= 0 and assigned_here:
@@ -21668,6 +21722,18 @@ fn check_loop0(var c: C, n: Int):
     forget(&c, key)
     if et == dt: set_narrow(&c, key, -9)
     else: set_narrow(&c, key, et)
+  # (a variable the loop leaves alone and only its condition reads, of a type that isn't a union:
+  # after a loop left only through its condition, never where the condition can't be false)
+  if cond0 >= 0 and never_cands.len > 0 and not has_break(c, body0):
+    for key in never_cands:
+      if key_type(&c, key) < 0: continue
+      c.narrow.push({})
+      push_facts(&c, cond0, false)
+      var ft = key_type(&c, key)
+      if "!u" in c.narrow[c.narrow.len - 1]: ft = c.never_t
+      c.narrow.pop()
+      c.narrow.pop()
+      if ft >= 0 and types.ct4_at(c.ffi, c.htk, ft) == TK_NEVER: set_narrow(&c, key, c.never_t)
   if scoped:
     # (the loop's own frame: what's known after it moves out)
     let fr = c.narrow.pop()
