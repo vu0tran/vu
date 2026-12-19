@@ -124,7 +124,16 @@ on Linux, and on macOS it reads 0 and prints ok. Its thresholds were checked her
 separate programs under `/usr/bin/time`: the rounds 38 MB in order against 111 MB for three rounds'
 lists (the old compiler: 356 MB on 10 threads), the split filter 8 MB over its text (the old: 60).
 
-Suites: SUITES_PLACEHOLDER
+Suites, once at the end (this Mac): run_targeted.sh 2405 passed, 0 failed; `CC=clang run_mt.sh` 146
+passed, 0 failed; run_memory.sh 17 passed (par_peak measuring nothing here, as above). run_split.sh:
+1854 programs split and whole, 2514 checks passed, 6 failed. Three were this round's: a build in
+parts made the batch loop's variables in another order (`splb__P0` against `splb__P1`: they were
+numbered by a counter), so 6734's C, the compiler's and golint's differed from the build in order; now
+named by the split's node, and run_pbuild.py passes (2486 programs). Two failed under load and passed
+when run again alone: the every-program check (5450 and 730 timed out) and the optimized one (1075's
+two builds agreed 4 times of 4). The last, programs calling C, fails the same with the compiler before
+this round: ffi 102 and 106 (the x28 choice differs split) and 115 (a segmentation fault both ways, on
+macOS).
 
 ## Sorts with half the scratch: sort(by:) of big lists, sort(key:) of wide records (mem/points -22% resident memory, lib/sort -9%)
 

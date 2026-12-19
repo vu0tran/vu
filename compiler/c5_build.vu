@@ -6103,8 +6103,8 @@ fn spl_batch_core(var g: G, st: Node, tr: [Node], body: [Node], line: Int) -> No
   let t = e.kids[0].kids[0].name + ""
   var seplen = 0
   if e.kids.len == 2: seplen = text_of(e.kids[1].kids[0]).len
-  let n = g.lfl_n
-  g.lfl_n += 1
+  # (named by the split's own node, not a counter: a build in parts makes these in another order)
+  let n = "{st.id}" if st.id >= 0 else "n{-st.id}"
   let pn = "splb__P{n}"
   let mn = "splb__M{n}"
   let en = "splb__E{n}"
