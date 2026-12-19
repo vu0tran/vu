@@ -1,0 +1,17 @@
+# Resident memory in KB for the tests in this folder (not a test itself: run_memory.sh skips it).
+# Linux reads VmRSS from /proc. Where /proc is missing (macOS) it asks ps for the parent of the
+# `sh` that os.output starts, which is this program (os.output spawns the shell directly). It
+# returns 0 only if neither works, and then a test can't measure anything.
+fn rss_kb(fs: Fs, os: Os) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  let out = os.output(["sh", "-c", "ps -o rss= -p $PPID"]) else ""
+  return int(out.strip()) else 0
+
+# Whether this is a platform without /proc (macOS), where a test may need its own allowance (each
+# use says why, next to its bound). Linux gets exactly the bounds and sample points written in the tests.
+fn no_proc(fs: Fs) -> Bool:
+  return not fs.exists("/proc/self/status")
