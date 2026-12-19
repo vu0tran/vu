@@ -1,0 +1,31 @@
+# attack: glue that #undefs free: the C after it (the drops of lists and nodes) would free carved buffers with the C library's: the runtime's macros are said again after the glue, and the scan turns carving off, every result right
+# expect: output 25634
+extern "../glue/macroundef.c":
+  fn mu_seven(ffi: Ffi) -> Int
+
+type MuNode:
+  items: [Str]
+  next: MuNode?
+
+fn mu_chain(n: Int) -> MuNode?:
+  var head: MuNode? = nil
+  for i in 0..n:
+    var xs: [Str] = []
+    xs.push("item-number-{i}-with-some-padding")
+    head = MuNode(xs, head)
+  return head
+
+fn mu_build(n: Int) -> Int:
+  var xs: [Str] = []
+  for i in 0..n: xs.push("item-number-{i}-with-some-padding")
+  var s = ""
+  for i in 0..n: s += "{i},"
+  return xs.len + s.len
+
+fn main(ffi: Ffi):
+  var t = mu_seven(ffi)
+  for r in 0..50: t += mu_build(100 + r)
+  for r in 0..2:
+    let c = mu_chain(200000)
+    if h = c: t += h.items.len
+  print("{t}")

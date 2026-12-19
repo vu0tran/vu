@@ -2070,6 +2070,8 @@ static void *vu_realloc_any(void *p, size_t n);
 #endif
 #define free(p) vu_free_any(p)
 #define realloc(p, n) vu_realloc_any((p), (n))
+/* (said again after C glue, which could have changed them: c5_build.vu, after the glue's #includes) */
+#define VU_FREE_MACROS 1
 #endif
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
 /* string list k is empty: a buffer from the spare batch, or one from the shared stack, or malloc's (out
@@ -12296,7 +12298,6 @@ typedef struct T_GlueScan T_GlueScan;
 typedef struct T_GlueSet T_GlueSet;
 typedef struct T_GObjSym T_GObjSym;
 typedef struct T_GObjRel T_GObjRel;
-typedef struct T_GLines T_GLines;
 typedef struct T_SpJob T_SpJob;
 typedef struct T_Need T_Need;
 typedef struct T_Manifest T_Manifest;
@@ -12536,7 +12537,6 @@ struct T_GlueScan { L_Str f_deps; T_GObjOut f_obj; bool f_ran; bool f_x28; bool 
 struct T_GlueSet { L_Str f_flags; vu_str f_wrap; };
 struct T_GObjSym { int64_t f_addr; vu_str f_name; vu_str f_sec; bool f_isfn; bool f_glob; bool f_und; };
 struct T_GObjRel { vu_str f_sec; int64_t f_off; vu_str f_kind; vu_str f_target; bool f_ext; };
-struct T_GLines { L_Int f_addr; L_Bool f_rt; L_Int f_lo; L_Int f_hi; L_Int f_end; };
 struct T_SpJob { vu_str f_obj; int64_t f_lines; vu_str f_err; vu_str f_c; };
 struct T_Need { vu_str f_source; vu_str f_version; vu_str f_name; L_Str f_caps; int64_t f_line; };
 struct T_Manifest { vu_str f_path; L_S_Need f_needs; };
@@ -12680,7 +12680,6 @@ static void drop_S_GlueScan(T_GlueScan *p);
 static void drop_S_GlueSet(T_GlueSet *p);
 static void drop_S_GObjSym(T_GObjSym *p);
 static void drop_S_GObjRel(T_GObjRel *p);
-static void drop_S_GLines(T_GLines *p);
 static void drop_S_SpJob(T_SpJob *p);
 static void drop_S_Need(T_Need *p);
 static void drop_S_Manifest(T_Manifest *p);
@@ -14562,9 +14561,9 @@ VU_FN VU_CLONE int64_t fn_pbuild(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN VU_CLONE void fn_pb_take(T_G *restrict v_g, T_PBRes *restrict v_r, int64_t v_j, M3_IntInt *restrict v_nums, M3_StrBool *restrict v_sos);
 VU_FN VU_CLONE void fn_gen_entry(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name);
 VU_FN L_Str fn_build(T_G *restrict v_g, L_S_Node *restrict v_items);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1200, bool _t1205, uint64_t _t1207, uint64_t _t1208);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1201, bool _t1206, uint64_t _t1208, uint64_t _t1209);
 VU_FN void fn_vu_par_build_c_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1216, bool _t1221, uint64_t _t1223, uint64_t _t1224);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1217, bool _t1222, uint64_t _t1224, uint64_t _t1225);
 VU_FN void fn_vu_par_build_c_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_build_c(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str *restrict v_consts);
 VU_FN vu_str fn_dir_of(vu_str *restrict v_path);
@@ -14869,6 +14868,8 @@ VU_FN vu_str fn_sp_nolines(vu_str *restrict v_t);
 VU_FN T_SpScan fn_sp_scan(vu_str *restrict v_t, M3_StrInt *restrict v_idx, bool v_decl, int64_t v_copy_lines, int64_t v_ai_lines);
 VU_FN VU_CLONE vu_str fn_sp_part(int64_t v_c0, int64_t v_c1, L_Str *restrict v_texts, L_Str *restrict v_nms, L_L_Int *restrict v_refs, L_L_Int *restrict v_calls, L_Str *restrict v_proto, L_Bool *restrict v_href, L_Bool *restrict v_shared, L_Bool *restrict v_small, L_Bool *restrict v_tiny, L_Bool *restrict v_fni);
 VU_FN T_GlueScan fn_glue_scan(vu_cap v_fs, vu_cap v_os, T_GlueSet *restrict v_set, L_Str *restrict v_xf, vu_str *restrict v_tu, vu_str *restrict v_work, vu_str *restrict v_cfile, bool v_want_x28, L_Str *restrict v_sysd, vu_str *restrict v_cwd, L_Str *restrict v_keep, vu_str *restrict v_tag);
+VU_FN vu_str fn_gs_noinline_tu(vu_str *restrict v_tu);
+VU_FN vu_str fn_gs_macro_change(vu_str *restrict v_pp, vu_str *restrict v_ftag, M3_StrInt *restrict v_rtd);
 VU_FN T_GObjOut fn_gs_obj_both(T_GObjOut *restrict v_a, T_GObjOut *restrict v_b);
 VU_FN L_Str fn_gs_opt_fix(vu_cap v_os, L_Str *restrict v_flags, L_Str *restrict v_to);
 VU_FN vu_str fn_gs_norm(vu_str *restrict v_p, vu_str *restrict v_cwd);
@@ -14880,7 +14881,6 @@ VU_FN bool fn_gs_linedir(vu_str *restrict v_raw);
 VU_FN L_S_GlueTok fn_gs_tokens(vu_str *restrict v_pp, L_Str *restrict v_skip, L_Str *restrict v_sysd, vu_str *restrict v_cwd, L_S_GlueTok *restrict v_pre, L_Str *restrict v_deps, bool *restrict v_malloc_h, bool *restrict v_omp, vu_str *restrict v_odd);
 VU_FN void fn_gs_tok_line(vu_str *restrict v_pp, int64_t v_j0, int64_t v_e, L_S_GlueTok *restrict v_out, vu_str *restrict v_odd);
 VU_FN int64_t fn_gs_hex(vu_str *restrict v_s);
-VU_FN int64_t fn_gs_dec(vu_str *restrict v_s);
 VU_FN L_Str fn_gs_fields(vu_str *restrict v_s);
 VU_FN vu_str fn_gs_cname(vu_str *restrict v_n, bool v_macho);
 VU_FN bool fn_gs_carve_sym(vu_str *restrict v_n);
@@ -14893,13 +14893,13 @@ VU_FN VU_CLONE M3_StrInt fn_gs_rtdefs(L_S_GlueTok *restrict v_toks);
 VU_FN int64_t fn_gs_sym_at(L_S_GObjSym *restrict v_syms, M3_StrL_Int *restrict v_idx, vu_str *restrict v_sec, int64_t v_addr);
 VU_FN VU_CLONE M3_StrL_Int fn_gs_sym_index(L_S_GObjSym *restrict v_syms);
 VU_FN bool fn_gs_anon(vu_str *restrict v_n);
-VU_FN T_GObjOut fn_gs_object(vu_cap v_fs, vu_cap v_os, L_Str *restrict v_argv0, vu_str *restrict v_src, vu_str *restrict v_work, bool v_want_x28, M3_StrInt *restrict v_rtdefs, vu_str *restrict v_rt, L_Str *restrict v_keep, vu_str *restrict v_tag, M3_StrInt *restrict v_asmfns, bool v_asmtop, vu_str *restrict v_rtfile);
+VU_FN T_GObjOut fn_gs_object(vu_cap v_fs, vu_cap v_os, L_Str *restrict v_argv0, vu_str *restrict v_src, vu_str *restrict v_work, bool v_want_x28, M3_StrInt *restrict v_rtdefs, vu_str *restrict v_rt, L_Str *restrict v_keep, vu_str *restrict v_tag, M3_StrInt *restrict v_asmfns, bool v_asmtop);
 VU_FN M3_StrInt fn_gs_code_secs(vu_str *restrict v_heads, bool v_macho, M3_StrInt *restrict v_secs);
 VU_FN bool fn_is_hex_word(vu_str *restrict v_w);
-VU_FN VU_CLONE T_GObjOut fn_gs_judge(vu_str *restrict v_tab, vu_str *restrict v_rels, vu_str *restrict v_heads, vu_str *restrict v_dis, bool v_want_x28, M3_StrInt *restrict v_rtdefs, vu_str *restrict v_rt, L_Str *restrict v_keep, vu_str *restrict v_tag, M3_StrInt *restrict v_asmfns, bool v_asmtop, T_GLines *restrict v_lt);
-VU_FN T_GLines fn_gs_line_table(vu_str *restrict v_dump, vu_str *restrict v_rtfile);
-VU_FN VU_CLONE bool fn_gs_line_rt(T_GLines *restrict v_lt, int64_t v_a);
-VU_FN bool fn_gs_x28_frame(L_Str *restrict v_ins);
+VU_FN VU_CLONE T_GObjOut fn_gs_judge(vu_str *restrict v_tab, vu_str *restrict v_rels, vu_str *restrict v_heads, vu_str *restrict v_dis, bool v_want_x28, M3_StrInt *restrict v_rtdefs, vu_str *restrict v_rt, L_Str *restrict v_keep, vu_str *restrict v_tag, M3_StrInt *restrict v_asmfns, bool v_asmtop);
+VU_FN VU_CLONE bool fn_gs_x28_frame(L_Str *restrict v_ins);
+VU_FN bool fn_gs_glue_api(vu_str *restrict v_n);
+VU_FN vu_str fn_gs_glue_base(vu_str *restrict v_n);
 VU_FN bool fn_gs_carve_ok(vu_str *restrict v_n);
 VU_FN VU_CLONE M3_StrInt fn_gs_asm_fns(L_S_GlueTok *restrict v_toks, bool *restrict v_top);
 VU_FN VU_CLONE bool fn_gs_obj_pure(L_S_GObjSym *restrict v_syms, L_S_GObjRel *restrict v_rl, M3_IntL_Int *restrict v_rels_of, M3_IntInt *restrict v_badfn, L_Int *restrict v_own, M3_StrInt *restrict v_byname, bool v_macho, int64_t v_fi, M3_StrInt *restrict v_memo);
@@ -14911,6 +14911,7 @@ VU_FN bool fn_gs_x28_name(vu_str *restrict v_w);
 VU_FN L_Str fn_gs_words(vu_str *restrict v_s);
 VU_FN VU_CLONE vu_str fn_gs_x28(L_S_GlueTok *restrict v_toks, bool v_omp, vu_str *restrict v_rt);
 VU_FN int64_t fn_gs_declarator(L_S_GlueTok *restrict v_toks, int64_t v_p);
+VU_FN L_Int fn_gs_cb_args(vu_str *restrict v_n);
 VU_FN int64_t fn_gs_close(L_S_GlueTok *restrict v_toks, int64_t v_o);
 VU_FN bool fn_gs_rt_fn(vu_str *restrict v_rt, vu_str *restrict v_nm);
 VU_FN bool fn_gs_value_pos(L_S_GlueTok *restrict v_toks, int64_t v_j);
@@ -45054,7 +45055,6 @@ static void drop_S_GlueScan(T_GlueScan *p) { drop_L_Str(&p->f_deps); drop_S_GObj
 static void drop_S_GlueSet(T_GlueSet *p) { drop_L_Str(&p->f_flags); drop_Str(&p->f_wrap); }
 static void drop_S_GObjSym(T_GObjSym *p) { drop_Str(&p->f_name); drop_Str(&p->f_sec); }
 static void drop_S_GObjRel(T_GObjRel *p) { drop_Str(&p->f_sec); drop_Str(&p->f_kind); drop_Str(&p->f_target); }
-static void drop_S_GLines(T_GLines *p) { drop_L_Int(&p->f_addr); drop_L_Bool(&p->f_rt); drop_L_Int(&p->f_lo); drop_L_Int(&p->f_hi); drop_L_Int(&p->f_end); }
 static void drop_S_SpJob(T_SpJob *p) { drop_Str(&p->f_obj); drop_Str(&p->f_err); drop_Str(&p->f_c); }
 static void drop_S_Need(T_Need *p) { drop_Str(&p->f_source); drop_Str(&p->f_version); drop_Str(&p->f_name); drop_L_Str(&p->f_caps); }
 static void drop_S_Manifest(T_Manifest *p) { drop_Str(&p->f_path); drop_L_S_Need(&p->f_needs); }
@@ -180729,4 +180729,4 @@ VU_FN VU_CLONE vu_str fn_ap_walk(T_G *restrict v_g, T_Node *restrict v_e, M3_Str
     #line 18017 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 224461439 */
+#include "vuc_seed_tail.h" /* 943868240 */

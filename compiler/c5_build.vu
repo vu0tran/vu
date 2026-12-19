@@ -4290,6 +4290,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     for n, d in g.exttypes: out.push("VU_XDROP void drop_X_" + n + "(void **p) {{ if (*p) {{ " + d + "(*p); *p = NULL; }} }}")
     out.push("#endif")
     out.push("#ifdef VU_X28_GLUE\n#undef pthread_create\n#undef atexit\n#endif")
+    # (the runtime's macros for free and realloc, said again for the C after the glue: glue that changed
+    # them (`#undef free`) would have that C free carved buffers with the C library's free. The glue
+    # scan also turns carving off for such glue, gs_macro_change)
+    out.push("#ifdef VU_FREE_MACROS\n#undef free\n#undef realloc\n#define free(p) vu_free_any(p)\n#define realloc(p, n) vu_realloc_any((p), (n))\n#endif")
   for c in consts: out.push(c)
   for n in g.struct_order: out.push("typedef struct T_" + n + " T_" + n + ";")
   for t in g.types:
@@ -10677,6 +10681,7 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
   rargv.push("-DVU_SCAN_OBJ")
   argv.push("-w")
   argv.push("-E")
+  argv.push("-dD")
   argv.push(src + "")
   argv.push("-o")
   argv.push(of + "")
@@ -10698,9 +10703,16 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
     var asmtop = false
     let asmfns = gs_asm_fns(toks, &asmtop)
     let rtd = gs_rtdefs(pre)
-    ob = gs_object(fs, os, oargv, src, work, want_x28, rtd, tu, keep, tag, asmfns, asmtop, "")
+    # (the C after the glue is the runtime's and the generated code's: a macro of theirs the glue
+    # changes or takes away (`#undef free`), or a name of theirs it makes a macro, changes that C)
+    let mc = gs_macro_change(pp, ftag, rtd)
+    if mc != "" and odd == "": odd = mc
+    # (the objects from the C with the runtime's functions kept out of line: the glue's calls of them
+    # are then calls, judged by name, and no code of the runtime's is inside the glue's functions)
+    fs.write(tf, gs_noinline_tu(tu)) else 0
+    ob = gs_object(fs, os, oargv, src, work, want_x28, rtd, tu, keep, tag, asmfns, asmtop)
     if ob.ok:
-      let ob2 = gs_object(fs, os, rargv, src, work, want_x28, rtd, tu, keep, tag, asmfns, asmtop, ftag)
+      let ob2 = gs_object(fs, os, rargv, src, work, want_x28, rtd, tu, keep, tag, asmfns, asmtop)
       ob = gs_obj_both(ob, ob2)
     made = ob.ok
     ocw = ob.cwhy + ""
@@ -10727,6 +10739,55 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
   let x28 = want_x28 and xwhy == ""
   if why: eprint("vu: glue scan: carve " + ("kept" if carve else "off: " + cwhy) + ", x28 " + ("kept" if x28 else "off: " + xwhy))
   return GlueScan(true, x28, carve, malloc_h, deps, ob)
+
+# (the scan's C for its objects: the functions defined up to the glue (the runtime's and the generated
+# code's) never inlined, so the glue's calls of them are calls, judged by name, and no code of theirs is
+# inside the glue's functions. clang's attribute pragma does it; gcc's inline keywords become noinline,
+# and what gcc inlines of the rest is judged as the glue's own code, which is stricter. The headers
+# included there are left as they are (their inline functions may have no definition out of line))
+fn gs_noinline_tu(tu: Str) -> Str:
+  let m = tu.find("\nint vu_glue_scan_begin_;", 0)
+  if m < 0: return tu
+  let on = "#if defined(__clang__)\n#pragma clang attribute push (__attribute__((noinline)), apply_to = function)\n#else\n#define inline __attribute__((noinline))\n#define __inline __attribute__((noinline))\n#define __inline__ __attribute__((noinline))\n#define always_inline noinline\n#define __always_inline__ __noinline__\n#endif\n"
+  let off = "#if defined(__clang__)\n#pragma clang attribute pop\n#else\n#undef inline\n#undef __inline\n#undef __inline__\n#undef always_inline\n#undef __always_inline__\n#endif\n"
+  var o = on
+  for ln in tu[0..m + 1].split("\n"):
+    let t = ln.strip()
+    if t.startswith("#") and t[1..t.len].strip().startswith("include"):
+      o += off + ln + "\n" + on
+    else: o += ln + "\n"
+  return o + off + tu[m + 1..tu.len]
+
+# (from `cc -E -dD`: a macro the scan's own C (the runtime, the generated code) defines before the glue
+# that the glue (or a header it includes) defines differently or undefines, or a function of theirs the
+# glue defines as a macro)
+fn gs_macro_change(pp: Str, ftag: Str, rtd: {Str: Int}) -> Str:
+  var mine: {Str: Str} = {}
+  var begun = false
+  var in_tu = false
+  for ln in pp.split("\n"):
+    let t = ln.strip()
+    if not t.startswith("#"):
+      if not begun and t.find("vu_glue_scan_begin_", 0) >= 0: begun = true
+      continue
+    let f = gs_fields(t[1..t.len])
+    if f.len >= 2 and is_digit(f[0][0]):
+      in_tu = f[1].find(ftag, 0) >= 0
+      continue
+    if f.len < 2 or not (f[0] == "define" or f[0] == "undef"): continue
+    var nm = f[1] + ""
+    let par = nm.find("(", 0)
+    if par > 0: nm = nm[0..par]
+    let dp = t.find(nm, 0)
+    let body = t[dp + nm.len..t.len].strip() if dp >= 0 else ""
+    if not begun:
+      if f[0] == "define" and in_tu: mine[nm] = body
+      elif f[0] == "undef" and nm in mine: mine.remove(nm)
+      continue
+    if nm in mine:
+      if f[0] == "undef" or mine[nm] != body: return "a change to the runtime's macro " + nm
+    elif f[0] == "define" and nm in rtd: return "a macro for the runtime's " + nm
+  return ""
 
 # (two objects' findings together: a mode kept only if both keep it; what one part reports to another,
 # from both, and a function pure only if pure in both)
@@ -11045,13 +11106,6 @@ fn gs_hex(s: Str) -> Int:
     else: return v
   return v
 
-fn gs_dec(s: Str) -> Int:
-  var v = 0
-  for c in bytes(s.strip()):
-    if c >= '0' and c <= '9': v = v * 10 + int(c - '0')
-    else: return v
-  return v
-
 fn gs_fields(s: Str) -> [Str]:
   var out: [Str] = []
   for f in s.replace("\t", " ").split(" "):
@@ -11096,7 +11150,7 @@ fn gs_x28_sym(n: Str) -> Bool:
     for c in bytes(s):
       if not ((c >= 'a' and c <= 'z') or is_digit(c) or c == '_'): ok = false
     if ok: return true
-  return s in ["bzero", "__bzero", "bcopy", "bcmp", "explicit_bzero", "index", "rindex", "ffs", "ffsl", "ffsll", "fls", "flsl", "flsll", "tolower", "toupper", "__tolower", "__toupper", "__maskrune", "__istype", "__isctype", "_DefaultRuneLocale", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "__mb_cur_max", "___mb_cur_max", "__mb_cur_max_func", "digittoint", "mblen", "mbtowc", "wctomb", "mbrtowc", "wcrtomb", "mbrlen", "btowc", "wctob", "towlower", "towupper", "wcwidth", "wcswidth", "atoi", "atol", "atoll", "atof", "abs", "labs", "llabs", "div", "ldiv", "lldiv", "imaxabs", "malloc", "calloc", "valloc", "aligned_alloc", "posix_memalign", "free", "realloc", "reallocf", "reallocarray", "malloc_size", "malloc_usable_size", "malloc_good_size", "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf", "asprintf", "vasprintf", "dprintf", "vdprintf", "puts", "fputs", "fputc", "putc", "putchar", "fgets", "fgetc", "getc", "getchar", "ungetc", "fread", "fwrite", "fopen", "fdopen", "freopen", "fclose", "fflush", "fseek", "fseeko", "ftell", "ftello", "rewind", "fileno", "feof", "ferror", "clearerr", "setvbuf", "setbuf", "setlinebuf", "perror", "sscanf", "fscanf", "scanf", "vsscanf", "vfscanf", "tmpfile", "mkstemp", "mkstemps", "mkdtemp", "mktemp", "remove", "rename", "renameat", "popen", "pclose", "fmemopen", "open_memstream", "flockfile", "funlockfile", "getc_unlocked", "putc_unlocked", "fgetln", "getline", "getdelim", "__stderrp", "__stdoutp", "__stdinp", "stderr", "stdout", "stdin", "__sF", "__swbuf", "__srget", "__stack_chk_fail", "__stack_chk_guard", "__chkstk_darwin", "__error", "__errno_location", "errno", "__assert_rtn", "__assert_fail", "__assert", "abort", "exit", "_exit", "_Exit", "open", "openat", "close", "read", "write", "pread", "pwrite", "readv", "writev", "lseek", "fstat", "stat", "lstat", "fstatat", "stat64", "fstat64", "lstat64", "access", "faccessat", "unlink", "unlinkat", "mkdir", "mkdirat", "rmdir", "chdir", "fchdir", "getcwd", "realpath", "readlink", "readlinkat", "symlink", "symlinkat", "link", "linkat", "truncate", "ftruncate", "fsync", "fdatasync", "dup", "dup2", "dup3", "pipe", "pipe2", "fcntl", "ioctl", "isatty", "ttyname", "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "getpgrp", "setsid", "setpgid", "getpgid", "sysconf", "pathconf", "fpathconf", "getpagesize", "sleep", "usleep", "nanosleep", "chmod", "fchmod", "chown", "fchown", "lchown", "utimes", "futimes", "utimensat", "futimens", "umask", "opendir", "fdopendir", "readdir", "readdir_r", "closedir", "rewinddir", "dirfd", "telldir", "seekdir", "mmap", "munmap", "mprotect", "madvise", "posix_madvise", "msync", "mlock", "munlock", "getrlimit", "setrlimit", "getrusage", "uname", "gethostname", "sysctl", "sysctlbyname", "sysctlnametomib", "statfs", "fstatfs", "statvfs", "fstatvfs", "getmntinfo", "getenv", "secure_getenv", "setenv", "unsetenv", "putenv", "environ", "_NSGetEnviron", "_NSGetExecutablePath", "_NSGetArgc", "_NSGetArgv", "getprogname", "__progname", "fnmatch", "wordexp", "wordfree", "glob", "globfree", "confstr", "kill", "killpg", "raise", "select", "pselect", "poll", "kqueue", "kevent", "kevent64", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "eventfd", "socket", "bind", "listen", "accept", "accept4", "connect", "send", "sendto", "sendmsg", "recv", "recvfrom", "recvmsg", "shutdown", "setsockopt", "getsockopt", "getsockname", "getpeername", "socketpair", "getaddrinfo", "freeaddrinfo", "gai_strerror", "getnameinfo", "htons", "htonl", "ntohs", "ntohl", "if_nametoindex", "if_indextoname", "getifaddrs", "freeifaddrs", "waitpid", "wait", "wait3", "wait4", "execve", "execvp", "execv", "execl", "execlp", "fork", "time", "clock_gettime", "clock_gettime_nsec_np", "clock_getres", "gettimeofday", "localtime", "localtime_r", "gmtime", "gmtime_r", "mktime", "timegm", "strftime", "strptime", "difftime", "clock", "asctime", "asctime_r", "ctime", "ctime_r", "tzset", "rand", "srand", "rand_r", "random", "srandom", "arc4random", "arc4random_buf", "arc4random_uniform", "getentropy", "getrandom", "drand48", "erand48", "lrand48", "srand48", "qsort", "qsort_r", "bsearch", "heapsort", "mergesort", "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigismember", "sigprocmask", "pthread_sigmask", "pthread_self", "pthread_equal", "pthread_join", "pthread_detach", "pthread_kill", "pthread_getspecific", "pthread_setspecific", "pthread_setname_np", "pthread_getname_np", "pthread_threadid_np", "pthread_main_np", "pthread_get_stacksize_np", "pthread_get_stackaddr_np", "pthread_yield_np", "pthread_getattr_np", "sched_yield", "setlocale", "localeconv", "newlocale", "freelocale", "uselocale", "duplocale", "nl_langinfo", "iconv_open", "iconv", "iconv_close", "regcomp", "regexec", "regfree", "regerror", "openpty", "posix_openpt", "grantpt", "unlockpt", "ptsname", "getpwuid", "getpwuid_r", "getpwnam", "getpwnam_r", "getgrgid", "getgrgid_r", "getlogin", "getlogin_r", "proc_pidpath", "proc_pidinfo", "proc_name", "task_info", "host_statistics", "host_statistics64", "vm_page_size", "vm_kernel_page_size", "getloadavg", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "pow", "sqrt", "cbrt", "hypot", "floor", "ceil", "round", "lround", "llround", "trunc", "rint", "lrint", "llrint", "nearbyint", "fabs", "fmod", "remainder", "fmin", "fmax", "fdim", "fma", "frexp", "ldexp", "modf", "scalbn", "ilogb", "logb", "copysign", "nextafter", "erf", "erfc", "lgamma", "tgamma", "sinf", "cosf", "tanf", "expf", "logf", "powf", "sqrtf", "floorf", "ceilf", "roundf", "truncf", "fabsf", "fmodf", "fminf", "fmaxf", "__sincos_stret", "__sincosf_stret", "__exp10", "__exp10f", "nan", "nanf", "_tlv_bootstrap", "__tlv_bootstrap", "__tls_get_addr", "__emutls_get_address", "getopt", "optarg", "optind", "opterr", "optopt", "strtonum", "tcgetattr", "tcsetattr", "cfmakeraw", "ttyslot", "getdtablesize", "flock", "lockf", "fts_open", "fts_read", "fts_close", "fts_set", "fts_children", "dirname", "basename", "dirname_r", "basename_r", "fpclassify", "__fpclassifyd", "__fpclassifyf", "__isnand", "__isinfd", "__isfinited", "__signbitd", "__inline_isnand", "sigwait", "sigpending", "mincore", "vm_deallocate", "task_threads", "malloc_zone_pressure_relief", "malloc_zone_statistics", "_dyld_get_image_header", "proc_pid_rusage", "thread_selfcounts", "sys_icache_invalidate", "sys_dcache_flush", "pthread_jit_write_protect_np", "pthread_jit_write_protect_supported_np", "renameatx_np", "renamex_np", "clonefile", "copyfile", "fcopyfile", "getattrlistbulk", "getattrlist", "fgetattrlist", "getdirentries", "getdirentries64", "__getdirentries64"]
+  return s in ["bzero", "__bzero", "bcopy", "bcmp", "explicit_bzero", "index", "rindex", "ffs", "ffsl", "ffsll", "fls", "flsl", "flsll", "tolower", "toupper", "__tolower", "__toupper", "__maskrune", "__istype", "__isctype", "_DefaultRuneLocale", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "__mb_cur_max", "___mb_cur_max", "__mb_cur_max_func", "digittoint", "mblen", "mbtowc", "wctomb", "mbrtowc", "wcrtomb", "mbrlen", "btowc", "wctob", "towlower", "towupper", "wcwidth", "wcswidth", "atoi", "atol", "atoll", "atof", "abs", "labs", "llabs", "div", "ldiv", "lldiv", "imaxabs", "malloc", "calloc", "valloc", "aligned_alloc", "posix_memalign", "free", "realloc", "reallocf", "reallocarray", "malloc_size", "malloc_usable_size", "malloc_good_size", "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf", "asprintf", "vasprintf", "dprintf", "vdprintf", "puts", "fputs", "fputc", "putc", "putchar", "fgets", "fgetc", "getc", "getchar", "ungetc", "fread", "fwrite", "fopen", "fdopen", "freopen", "fclose", "fflush", "fseek", "fseeko", "ftell", "ftello", "rewind", "fileno", "feof", "ferror", "clearerr", "setvbuf", "setbuf", "setlinebuf", "perror", "sscanf", "fscanf", "scanf", "vsscanf", "vfscanf", "tmpfile", "mkstemp", "mkstemps", "mkdtemp", "mktemp", "remove", "rename", "renameat", "popen", "pclose", "fmemopen", "open_memstream", "flockfile", "funlockfile", "getc_unlocked", "putc_unlocked", "fgetln", "getline", "getdelim", "__stderrp", "__stdoutp", "__stdinp", "stderr", "stdout", "stdin", "__sF", "__swbuf", "__srget", "__stack_chk_fail", "__stack_chk_guard", "__chkstk_darwin", "__error", "__errno_location", "errno", "__assert_rtn", "__assert_fail", "__assert", "abort", "exit", "_exit", "_Exit", "open", "openat", "close", "read", "write", "pread", "pwrite", "readv", "writev", "lseek", "fstat", "stat", "lstat", "fstatat", "stat64", "fstat64", "lstat64", "access", "faccessat", "unlink", "unlinkat", "mkdir", "mkdirat", "rmdir", "chdir", "fchdir", "getcwd", "realpath", "readlink", "readlinkat", "symlink", "symlinkat", "link", "linkat", "truncate", "ftruncate", "fsync", "fdatasync", "dup", "dup2", "dup3", "pipe", "pipe2", "fcntl", "ioctl", "isatty", "ttyname", "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "getpgrp", "setsid", "setpgid", "getpgid", "sysconf", "pathconf", "fpathconf", "getpagesize", "sleep", "usleep", "nanosleep", "chmod", "fchmod", "chown", "fchown", "lchown", "utimes", "futimes", "utimensat", "futimens", "umask", "opendir", "fdopendir", "readdir", "readdir_r", "closedir", "rewinddir", "dirfd", "telldir", "seekdir", "mmap", "munmap", "madvise", "posix_madvise", "msync", "mlock", "munlock", "getrlimit", "setrlimit", "getrusage", "uname", "gethostname", "sysctl", "sysctlbyname", "sysctlnametomib", "statfs", "fstatfs", "statvfs", "fstatvfs", "getmntinfo", "getenv", "secure_getenv", "setenv", "unsetenv", "putenv", "environ", "_NSGetEnviron", "_NSGetExecutablePath", "_NSGetArgc", "_NSGetArgv", "getprogname", "__progname", "fnmatch", "wordexp", "wordfree", "glob", "globfree", "confstr", "kill", "killpg", "raise", "select", "pselect", "poll", "kqueue", "kevent", "kevent64", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "eventfd", "socket", "bind", "listen", "accept", "accept4", "connect", "send", "sendto", "sendmsg", "recv", "recvfrom", "recvmsg", "shutdown", "setsockopt", "getsockopt", "getsockname", "getpeername", "socketpair", "getaddrinfo", "freeaddrinfo", "gai_strerror", "getnameinfo", "htons", "htonl", "ntohs", "ntohl", "if_nametoindex", "if_indextoname", "getifaddrs", "freeifaddrs", "waitpid", "wait", "wait3", "wait4", "execve", "execvp", "execv", "execl", "execlp", "fork", "time", "clock_gettime", "clock_gettime_nsec_np", "clock_getres", "gettimeofday", "localtime", "localtime_r", "gmtime", "gmtime_r", "mktime", "timegm", "strftime", "strptime", "difftime", "clock", "asctime", "asctime_r", "ctime", "ctime_r", "tzset", "rand", "srand", "rand_r", "random", "srandom", "arc4random", "arc4random_buf", "arc4random_uniform", "getentropy", "getrandom", "drand48", "erand48", "lrand48", "srand48", "qsort", "qsort_r", "bsearch", "heapsort", "mergesort", "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigismember", "sigprocmask", "pthread_sigmask", "pthread_self", "pthread_equal", "pthread_join", "pthread_detach", "pthread_kill", "pthread_getspecific", "pthread_setspecific", "pthread_setname_np", "pthread_getname_np", "pthread_threadid_np", "pthread_main_np", "pthread_get_stacksize_np", "pthread_get_stackaddr_np", "pthread_yield_np", "pthread_getattr_np", "sched_yield", "setlocale", "localeconv", "newlocale", "freelocale", "uselocale", "duplocale", "nl_langinfo", "iconv_open", "iconv", "iconv_close", "regcomp", "regexec", "regfree", "regerror", "openpty", "posix_openpt", "grantpt", "unlockpt", "ptsname", "getpwuid", "getpwuid_r", "getpwnam", "getpwnam_r", "getgrgid", "getgrgid_r", "getlogin", "getlogin_r", "proc_pidpath", "proc_pidinfo", "proc_name", "task_info", "host_statistics", "host_statistics64", "vm_page_size", "vm_kernel_page_size", "getloadavg", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "pow", "sqrt", "cbrt", "hypot", "floor", "ceil", "round", "lround", "llround", "trunc", "rint", "lrint", "llrint", "nearbyint", "fabs", "fmod", "remainder", "fmin", "fmax", "fdim", "fma", "frexp", "ldexp", "modf", "scalbn", "ilogb", "logb", "copysign", "nextafter", "erf", "erfc", "lgamma", "tgamma", "sinf", "cosf", "tanf", "expf", "logf", "powf", "sqrtf", "floorf", "ceilf", "roundf", "truncf", "fabsf", "fmodf", "fminf", "fmaxf", "__sincos_stret", "__sincosf_stret", "__exp10", "__exp10f", "nan", "nanf", "_tlv_bootstrap", "__tlv_bootstrap", "__tls_get_addr", "__emutls_get_address", "getopt", "optarg", "optind", "opterr", "optopt", "strtonum", "tcgetattr", "tcsetattr", "cfmakeraw", "ttyslot", "getdtablesize", "flock", "lockf", "fts_open", "fts_read", "fts_close", "fts_set", "fts_children", "dirname", "basename", "dirname_r", "basename_r", "fpclassify", "__fpclassifyd", "__fpclassifyf", "__isnand", "__isinfd", "__isfinited", "__signbitd", "__inline_isnand", "sigwait", "sigpending", "mincore", "vm_deallocate", "task_threads", "malloc_zone_pressure_relief", "malloc_zone_statistics", "_dyld_get_image_header", "proc_pid_rusage", "thread_selfcounts", "renameatx_np", "renamex_np", "clonefile", "copyfile", "fcopyfile", "getattrlistbulk", "getattrlist", "fgetattrlist", "getdirentries", "getdirentries64", "__getdirentries64"]
 
 fn gs_branch(kind: Str) -> Bool:
   return kind == "BR26" or kind == "R_AARCH64_CALL26" or kind == "R_AARCH64_JUMP26" or kind == "ARM64_RELOC_BRANCH26"
@@ -11242,15 +11296,11 @@ type GObjOut:
   unknown, unknownc, xvals, gdefs, gfns, gpure: [Str]
 
 # (the object of the scan's C (src) compiled as argv0 does, read with objdump, judged by gs_judge)
-# (rtfile: when not "", the object is built with line tables, and code whose lines are in a file whose
-# name has rtfile in it (the scan's own C: the runtime) is the runtime's, wherever it was inlined: its
-# relocations aren't the glue's)
-fn gs_object(fs: Fs, os: Os, argv0: [Str], src: Str, work: Str, want_x28: Bool, rtdefs: {Str: Int}, rt: Str, keep: [Str], tag: Str, asmfns: {Str: Int}, asmtop: Bool, rtfile: Str) -> GObjOut:
+fn gs_object(fs: Fs, os: Os, argv0: [Str], src: Str, work: Str, want_x28: Bool, rtdefs: {Str: Int}, rt: Str, keep: [Str], tag: Str, asmfns: {Str: Int}, asmtop: Bool) -> GObjOut:
   var out = GObjOut(false, "", "", [], [], [], [], [], [])
   let obj = work + "/glue_scan.o"
   var argv: [Str] = []
   for a in argv0: argv.push(a + "")
-  if rtfile != "": argv.push("-g1")
   for a in ["-w", "-c", src, "-o", obj]: argv.push(a + "")
   fs.remove(obj) else 0
   let msg = os.output(argv) else "failed"
@@ -11269,15 +11319,9 @@ fn gs_object(fs: Fs, os: Os, argv0: [Str], src: Str, work: Str, want_x28: Bool, 
     heads = os.output(["objdump", "-h", obj]) else ""
   var dis = ""
   if want_x28: dis = os.output(["objdump", "-d", "--no-show-raw-insn", obj]) else ""
-  var lines = ""
-  if rtfile != "":
-    if macho:
-      lines = os.output(["dwarfdump", "--debug-line", obj]) else ""
-      if lines == "": lines = os.output(["llvm-dwarfdump", "--debug-line", obj]) else ""
-    else: lines = os.output(["objdump", "--dwarf=decodedline", "--wide", obj]) else ""
   fs.remove(obj) else 0
   if want_x28 and dis == "": return out
-  return gs_judge(tab, rels, heads, dis, want_x28, rtdefs, rt, keep, tag, asmfns, asmtop, gs_line_table(lines, rtfile))
+  return gs_judge(tab, rels, heads, dis, want_x28, rtdefs, rt, keep, tag, asmfns, asmtop)
 
 # (the sections holding code: by their flags, Mach-O's S_ATTR_PURE_INSTRUCTIONS or
 # S_ATTR_SOME_INSTRUCTIONS (as a number, or named on an attributes line), ELF's CODE (GNU objdump -h) or TEXT (llvm-objdump -h))
@@ -11323,7 +11367,7 @@ fn is_hex_word(w: Str) -> Bool:
 
 # (the judging, on objdump's output: tab (-t), rels (-r), heads (Mach-O's private headers or -h), dis
 # (-d, for x28). asmfns: the glue's functions with asm in their bodies; asmtop: asm outside any)
-fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {Str: Int}, rt: Str, keep: [Str], tag: Str, asmfns: {Str: Int}, asmtop: Bool, lt: GLines) -> GObjOut:
+fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {Str: Int}, rt: Str, keep: [Str], tag: Str, asmfns: {Str: Int}, asmtop: Bool) -> GObjOut:
   var out = GObjOut(false, "", "", [], [], [], [], [], [])
   let macho = tab.find("mach-o", 0) >= 0 or heads.find("sectname", 0) >= 0
   var cwhy = ""
@@ -11379,9 +11423,20 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
       cur = ln[25..e] if e > 25 else ""
       continue
     if cur == "": continue
-    let f = gs_fields(ln)
+    var f = gs_fields(ln)
     if f.len < 3 or not is_hex(f[0][0]): continue
     if macho:
+      # (a long type runs into the next column: `TLVLDPOFFalse`)
+      var g: [Str] = []
+      for w in f:
+        if w.len > 5 and w.endswith("False") and w != "False": 
+          g.push(w[0..w.len - 5])
+          g.push("False")
+        elif w.len > 4 and w.endswith("True") and w != "True":
+          g.push(w[0..w.len - 4])
+          g.push("True")
+        else: g.push(w + "")
+      f = g
       # (address, pcrel, length (maybe two words), extern, type, scattered, then the target)
       var tf: [Int] = []
       for i in 1..f.len:
@@ -11475,6 +11530,19 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
   var badfn: {Int: Int} = {}
   var x28fn: {Int: Int} = {}
   var cs = ""
+  # (each relocation's target by its place, for the stack probe's call: `adrp x16, ___chkstk_darwin@GOTPAGE;
+  # ldr x16, [x16, ...]; blr x16`, which the C compiler writes in a function with a large frame)
+  var rel_at: {Str: Str} = {}
+  var kind_at: {Str: Str} = {}
+  if want_x28:
+    for r in rl:
+      rel_at[r.sec + "|{r.off}"] = gs_cname(r.target, macho)
+      kind_at[r.sec + "|{r.off}"] = r.kind + ""
+  var prev1 = ""
+  var prev2 = ""
+  var prev3 = ""
+  var prev2_at = -1
+  var prev1_at = -1
   for ln in dl:
     var ci = -1
     if ln.startswith("Disassembly of section "):
@@ -11483,8 +11551,31 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
       let co = ln.find(":", 0)
       # (an instruction's line, not a function's heading, `000000000000039c <_gl_replace>:`)
       if co > 0 and is_hex(ln.strip()[0]) and not ln.strip().endswith(">:") and ln[co + 1..ln.len].strip() != "":
-        ci = gs_sym_at(syms, sidx, cs, gs_hex(ln[0..co]))
+        let here = gs_hex(ln[0..co])
+        ci = gs_sym_at(syms, sidx, cs, here)
         let ins = gs_fields(ln[co + 1..ln.len])
+        # (an indirect call or jump in the glue's code: what it reaches can't be told, and could be code
+        # the object doesn't show (bytes in a constant, a page made executable). Not in the runtime's
+        # functions nor in VU_CALLBACK's wrappers, and not the stack probe's call)
+        if want_x28 and ins.len > 0 and (ins[0] == "blr" or ins[0].startswith("blra") or ins[0] == "br" or ins[0].startswith("braa") or ins[0].startswith("brab")) and xwhy == "":
+          let mine = ci < 0 or (own[ci] == 0 and not syms[ci].sec.endswith("vucb" + tag))
+          let probe = ins[0] == "blr" and ins.len == 2 and ins[1] == "x16" and prev1.startswith("ldr\tx16, [x16") and prev2.startswith("adrp\tx16,") and rel_at.get(cs + "|{prev2_at}", "") == "__chkstk_darwin"
+          # (and a thread-local's address: `ldr x0, [x0, _v@TLVPPAGEOFF]; ldr x8, [x0]; blr x8`, the
+          # thunk dyld put in the variable's descriptor)
+          let tlv = ins[0] == "blr" and ins.len == 2 and prev1 == "ldr\t" + ins[1] + ", [x0]" and prev2.startswith("ldr\tx0, [x0") and kind_at.get(cs + "|{prev2_at}", "").startswith("TLV")
+          # (and a switch's jump table: `adr xR, L; ldrb wT, [table, idx]; add xR, xR, xT, lsl #2; br xR`,
+          # in a function with no asm, where a C compiler wrote it (computed gotos, `goto *p`, are
+          # turned away by the token scan))
+          var jt = false
+          if ins[0] == "br" and ins.len == 2 and ci >= 0 and not asmtop and not (gs_cname(syms[ci].name, macho) in asmfns):
+            let r = ins[1]
+            jt = prev1.startswith("add\t" + r + ", " + r + ", ") and (prev2.startswith("adr\t" + r + ",") or prev3.startswith("adr\t" + r + ","))
+          if mine and not probe and not tlv and not jt: xwhy = "an indirect " + ("call" if ins[0].startswith("bl") else "jump") + ", in " + (syms[ci].name if ci >= 0 else cs)
+        prev3 = prev2
+        prev2 = prev1
+        prev2_at = prev1_at
+        prev1 = ln[co + 1..ln.len].strip()
+        prev1_at = here
         if ci >= 0 and ins.len > 0:
           if ins[0] == "blr" or ins[0].startswith("blra"): badfn[ci] = 1
           if gs_x28_op(ln[co + 1..ln.len]) != 0:
@@ -11499,8 +11590,6 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
     if si == -2: continue
     let from_glue = si < 0 or own[si] == 0
     if not from_glue or r.sec.endswith("vukp" + tag): continue
-    # (the runtime's code inlined into the glue's)
-    if gs_line_rt(lt, r.off): continue
     let tc = gs_cname(r.target, macho)
     # (a function given to the wrappers: run with x28 set, whatever it is)
     if r.sec.endswith("vuwr" + tag):
@@ -11517,6 +11606,10 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
         if xwhy == "": xwhy = tc
       if tc.startswith("vu_") or tc.startswith("drop_") or tc in keepset:
         if not gs_branch(r.kind) and gs_rt_fn(rt, tc) and xwhy == "": xwhy = tc + " as a value, in " + (syms[si].name if si >= 0 else r.sec)
+        # (another part's: the runtime's functions the glue may use are its interface's)
+        if gs_rt_fn(rt, tc) and not (tc in keepset) and not gs_glue_api(tc) and not r.sec.endswith("vucb" + tag):
+          if cwhy == "": cwhy = "the runtime's " + tc + ", not for glue"
+          if xwhy == "": xwhy = "the runtime's " + tc + ", not for glue"
         continue
       if gs_carve_sym(tc) and cwhy == "": cwhy = tc
       if not gs_carve_ok(tc) and not (tc in out.unknownc): out.unknownc.push(tc + "")
@@ -11528,6 +11621,13 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
         if xwhy == "": xwhy = "a constructor, " + tc
         if r.sec.find("interpose", 0) >= 0 and cwhy == "": cwhy = "an interposed function"
       continue
+    # (a call of something that isn't code: bytes in a constant)
+    if gs_branch(r.kind) and not (syms[ti].sec in code) and xwhy == "": xwhy = "a call of " + tc + ", not code"
+    # (the runtime's functions the glue may call are its interface's: the rest may take what the glue
+    # hands them for their own (vu_cold_unbox frees with the C library's free))
+    if own[ti] != 0 and syms[ti].isfn and not syms[ti].sec.endswith("vucb" + tag) and not (si >= 0 and syms[si].sec.endswith("vucb" + tag)) and not gs_glue_api(gs_glue_base(tc)) and not (tc in keepset):
+      if cwhy == "": cwhy = "the runtime's " + tc + ", not for glue"
+      if xwhy == "": xwhy = "the runtime's " + tc + ", not for glue"
     if not syms[ti].isfn or gs_branch(r.kind): continue
     # (a function's address taken)
     if syms[ti].sec.endswith("vucb" + tag): continue
@@ -11562,73 +11662,6 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
   out.xwhy = xwhy
   return out
 
-# (an object's line table, from `dwarfdump --debug-line` (llvm's) or `objdump --dwarf=decodedline`
-# (GNU's): each run of rows (a sequence) as its rows' addresses, whether each row's line is a line
-# of the runtime's (in a file whose name has rtfile in it, and not line 0), and where the run ends)
-type GLines:
-  addr: [Int]
-  rt: [Bool]
-  lo, hi, end: [Int]
-
-fn gs_line_table(dump: Str, rtfile: Str) -> GLines:
-  var o = GLines([], [], [], [], [])
-  if dump == "" or rtfile == "": return o
-  var files: {Int: Bool} = {}
-  var fi = -1
-  var start = 0
-  for ln in dump.split("\n"):
-    let f = gs_fields(ln)
-    if f.len == 0: continue
-    # (llvm: `file_names[  3]:` then `name: "kn.c"`, and rows `0x...  line  column  file ...`)
-    if f[0].startswith("file_names["):
-      let b = ln.find("[", 0)
-      let e = ln.find("]", 0)
-      fi = gs_dec(ln[b + 1..e].strip()) if e > b else -1
-      continue
-    if f[0] == "name:" and fi >= 0:
-      files[fi] = ln.find(rtfile, 0) >= 0
-      fi = -1
-      continue
-    var addr = -1
-    var isrt = false
-    var stop = false
-    if f[0].startswith("0x") and f.len >= 4 and is_digit(f[1][0]) and is_digit(f[3][0]):
-      addr = gs_hex(f[0])
-      isrt = files.get(gs_dec(f[3]), false) and gs_dec(f[1]) != 0
-      stop = ln.find("end_sequence", 0) >= 0
-    elif f.len >= 3 and (is_digit(f[1][0]) or f[1] == "-") and is_digit(f[2][0]):
-      # (GNU: `name  line  address ...`, `-` for the line where a sequence ends)
-      addr = gs_hex(f[2]) if f[2].startswith("0x") else gs_dec(f[2])
-      stop = f[1] == "-"
-      isrt = not stop and f[0].find(rtfile, 0) >= 0 and gs_dec(f[1]) != 0
-    if addr < 0: continue
-    if stop:
-      if o.addr.len > start:
-        o.lo.push(start)
-        o.hi.push(o.addr.len)
-        o.end.push(addr)
-      start = o.addr.len
-      continue
-    o.addr.push(addr)
-    o.rt.push(isrt)
-  return o
-
-# (whether the code at address a is the runtime's: some run of rows covers it, and in every run that
-# does (an ELF object's sections each start at 0), its row is the runtime's)
-fn gs_line_rt(lt: GLines, a: Int) -> Bool:
-  var seen = false
-  for q in 0..lt.lo.len:
-    if a < lt.addr[lt.lo[q]] or a >= lt.end[q]: continue
-    var l = lt.lo[q]
-    var h = lt.hi[q] - 1
-    while l < h:
-      let m = (l + h + 1) / 2
-      if lt.addr[m] <= a: l = m
-      else: h = m - 1
-    if not lt.rt[l]: return false
-    seen = true
-  return seen
-
 # (a function's instructions name x28 only as the C compiler saves a callee-saved register: at entry, a
 # pre-indexed stp at the stack's top (`stp x28, x27, [sp, #-0x20]!`), or a frame made with `sub sp`
 # and an stp into it (`stp x28, x27, [sp, #0x1c0]`); every other use the matching ldp
@@ -11636,13 +11669,21 @@ fn gs_line_rt(lt: GLines, a: Int) -> Bool:
 # frame's removal and a return)
 fn gs_x28_frame(ins: [Str]) -> Bool:
   if ins.len < 2: return false
-  var at = 0
-  let s0 = gs_fields(ins[0].replace(",", " "))
-  if s0.len == 4 and s0[0] == "sub" and s0[1] == "sp" and s0[2] == "sp": at = 1
+  # (the save: the first instruction that names x28, not always the function's first: a path that
+  # returns early may come before it (shrink-wrapping))
+  var at = -1
+  for i in 0..ins.len:
+    if at < 0 and gs_x28_op(ins[i]) != 0: at = i
+  if at < 0: return false
   let f0 = gs_fields(ins[at].replace(",", " "))
   if f0.len != 5 or f0[0] != "stp" or f0[1] != "x28" or f0[3] != "[sp": return false
+  var pre_idx = f0[4].endswith("]!")
+  if not pre_idx:
+    if at == 0: return false
+    let s0 = gs_fields(ins[at - 1].replace(",", " "))
+    if not (s0.len == 4 and s0[0] == "sub" and s0[1] == "sp" and s0[2] == "sp"): return false
   var want = ""
-  if at == 0:
+  if pre_idx:
     if not f0[4].startswith("#-") or not f0[4].endswith("]!"): return false
     want = "[sp] #" + f0[4][2..f0[4].len - 2]
   else:
@@ -11662,6 +11703,19 @@ fn gs_x28_frame(ins: [Str]) -> Bool:
     if not (t.len >= 1 and (t[0] == "ret" or t[0] == "retaa" or t[0] == "retab" or t[0] == "b" or t[0] == "br")): return false
   return true
 
+# (the runtime's functions C glue may use: SPEC.md's "Calling C" (strings, errors, panics, threads and
+# exit functions through the wrappers, the drops of Vu's types) and what the standard library's glue
+# uses (vu_malloc, a task's yield, stdout's flush). The others may do anything with what they're
+# handed. A name the C compiler made from one (`vu_str_from.cold.1`, a clone) is that function's)
+fn gs_glue_api(n: Str) -> Bool:
+  if n.startswith("drop_"): return true
+  if n.startswith("vu_") and n.endswith("_p") and n[3..n.len - 2] in ["ps", "bm", "sp", "lp", "th", "sch", "tl", "my"]: return true
+  return n in ["vu_free_any", "vu_realloc_any", "vu_str_from", "vu_str_from_c", "vu_cstr", "vu_str_cat_bytes", "vu_str_reserve", "vu_errf", "vu_err", "vu_panic", "vu_malloc", "vu_thread_create", "vu_atexit", "vu_task_yield", "vu_oflush"]
+
+fn gs_glue_base(n: Str) -> Str:
+  let d = n.find(".", 0)
+  return n[0..d] if d > 0 else n
+
 # (C library and system functions known never to free, reallocate or keep a pointer they're given: the
 # x28 list but those that do (getline reallocates the line it's handed, setvbuf keeps the buffer, glob
 # and wordexp may grow a list, the *free functions free what they're given, malloc_size reads a
@@ -11669,7 +11723,7 @@ fn gs_x28_frame(ins: [Str]) -> Bool:
 fn gs_carve_ok(n: Str) -> Bool:
   # (and the ways to start code later, which free nothing: x28's checks are what they take; and setjmp
   # and longjmp, which free nothing but load x28 from memory, so x28's list leaves them out)
-  if n in ["malloc", "calloc", "valloc", "aligned_alloc", "posix_memalign", "malloc_zone_statistics", "malloc_zone_pressure_relief", "atexit", "pthread_create", "pthread_key_create", "pthread_once", "pthread_atfork", "signal", "sigaction", "sigaltstack", "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "longjmp", "_longjmp", "siglongjmp"]: return true
+  if n in ["malloc", "calloc", "valloc", "aligned_alloc", "posix_memalign", "malloc_zone_statistics", "malloc_zone_pressure_relief", "atexit", "pthread_create", "pthread_key_create", "pthread_once", "pthread_atfork", "signal", "sigaction", "sigaltstack", "mprotect", "sys_icache_invalidate", "sys_dcache_flush", "pthread_jit_write_protect_np", "setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "longjmp", "_longjmp", "siglongjmp"]: return true
   if gs_carve_sym(n) or not gs_x28_sym(n): return false
   if n.startswith("malloc_") or n.endswith("free") or n.find("free_", 0) >= 0: return false
   return not (n in ["getline", "getdelim", "__getdelim", "fgetln", "setvbuf", "setbuf", "setbuffer", "setlinebuf", "putenv", "glob", "globfree", "wordexp", "wordfree", "regfree", "freeaddrinfo", "freeifaddrs", "freelocale", "fmemopen", "open_memstream", "open_wmemstream", "malloc_size", "malloc_usable_size", "malloc_good_size"])
@@ -11807,6 +11861,8 @@ fn gs_x28(toks: [GlueTok], omp: Bool, rt: Str) -> Str:
         if tk.t.find(sec, 0) >= 0: return sec
       for w in gs_words(tk.t):
         if gs_x28_name(w): return w + " in a string"
+    # (a computed goto, `goto *p`: a jump to anywhere)
+    if tk.t == "goto" and i + 1 < toks.len and toks[i + 1].t != ";" and toks[i + 1].k != 0: return "a computed goto"
     # (a block literal: ^ where an expression starts, then its parameters or body)
     if tk.t == "^" and i > 0 and i + 1 < toks.len and (toks[i + 1].t == "(" or toks[i + 1].t == "{{") and toks[i - 1].t in ["(", ",", "=", "return", "?", ":", "{{", ";"]: return "a block"
   # the glue's functions: those it defines (with the body each starts at) and every name it declares
@@ -11842,6 +11898,37 @@ fn gs_x28(toks: [GlueTok], omp: Bool, rt: Str) -> Str:
       else:
         let pv = toks[j - 1]
         if pv.t in [".", "->", "*"] or (pv.k == 0 and not (pv.t in ["return", "else", "do"])): wrap_ok = false
+  # (a function pointer handed to a C library function that calls it back on this thread: one of the
+  # glue's own functions by name (judged in the object as any function whose address is taken), or
+  # none. Anything else (a cast, a variable, a pointer into memory made executable or into a constant)
+  # may be code the object doesn't show)
+  for j in 0..toks.len:
+    if toks[j].k != 0 or j + 1 >= toks.len or toks[j + 1].t != "(": continue
+    if j > 0 and toks[j - 1].t in [".", "->"]: continue
+    let at = gs_cb_args(toks[j].t)
+    if at.len == 0 and toks[j].t != "mmap": continue
+    let close = gs_close(toks, j + 1)
+    var args: [[Int]] = [[]]
+    var d = 0
+    for k in j + 2..close:
+      let t = toks[k].t
+      if toks[k].k == 2 and t in ["(", "[", "{{"]: d += 1
+      elif toks[k].k == 2 and t in [")", "]", "}}"]: d -= 1
+      if d == 0 and toks[k].k == 2 and t == ",":
+        args.push([])
+        continue
+      args[args.len - 1].push(k)
+    # (mmap only for data: its protection plain read and write bits, never PROT_EXEC)
+    if toks[j].t == "mmap":
+      if args.len < 3: return "mmap"
+      for k in args[2]:
+        if not (toks[k].t in ["0x01", "0x02", "0x00", "0x1", "0x2", "0x0", "1", "2", "0", "|", "(", ")"]): return "mmap that may make code"
+    for ai in at:
+      if ai >= args.len: continue
+      var ws = ""
+      for k in args[ai]: ws += toks[k].t + " "
+      let ok = ws in ["0 ", "( ( void * ) 0 ) ", "( void * ) 0 "] or (args[ai].len == 1 and toks[args[ai][0]].k == 0 and toks[args[ai][0]].t in decl) or (args[ai].len == 2 and toks[args[ai][0]].t == "&" and toks[args[ai][1]].k == 0 and toks[args[ai][1]].t in decl)
+      if not ok: return "a function pointer handed to " + toks[j].t + " that isn't one of the glue's functions"
   var memo: {Str: Int} = {}
   var rtfn: {Str: Int} = {}
   depth = 0
@@ -11878,6 +11965,18 @@ fn gs_declarator(toks: [GlueTok], p: Int) -> Int:
   return q
 
 # (the index of the ) that closes the ( at o; the last token if none does)
+# (the C library functions on x28's list that call a function they're handed on the calling thread,
+# and which of their arguments (from 0) are such functions: macOS's signatures, where x28 is kept)
+fn gs_cb_args(n: Str) -> [Int]:
+  if n in ["qsort", "heapsort", "mergesort", "psort"]: return [3]
+  if n in ["qsort_r", "psort_r", "bsearch", "lfind", "lsearch"]: return [4]
+  if n in ["fts_open", "tsearch", "tfind", "tdelete"]: return [2]
+  if n in ["pthread_once", "pthread_key_create", "twalk", "ftw", "nftw", "signal", "tdestroy"]: return [1]
+  if n == "scandir": return [2, 3]
+  if n == "glob": return [2]
+  if n == "pthread_atfork": return [0, 1, 2]
+  return []
+
 fn gs_close(toks: [GlueTok], o: Int) -> Int:
   var d = 0
   var k = o
@@ -12766,7 +12865,7 @@ fn main(fs: Fs, os: Os):
     let jr = fs.read(argv[3]) else ""
     let jh = fs.read(argv[4]) else ""
     let jnone: {Str: Int} = {}
-    let jo = gs_judge(jt, jr, jh, "", false, jnone, "", [], "t", jnone, false, gs_line_table("", ""))
+    let jo = gs_judge(jt, jr, jh, "", false, jnone, "", [], "t", jnone, false)
     var jw = jo.cwhy + ""
     if jw == "" and jo.unknownc.len > 0: jw = jo.unknownc[0] + " (not known never to free what it's given)"
     print("carve " + ("kept" if jw == "" and jo.ok else "off: " + jw) + "; defines " + join(jo.gfns, " "))

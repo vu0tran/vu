@@ -112,6 +112,15 @@ check('glue with the allocator\'s header, a free after #endif and an optional in
       ok56 and carved56 and mh56 and ok61 and not carved61, f'{ok56} {carved56} {mh56} {ok61} {carved61} {d56[:200]} {d61[:200]}')
 # Glue that decides the x28 mode or carving (the glue scan in c5_build.vu, glue_choose) runs as a
 # release build too: its wrong mode crashes there, where the sanitizer builds above malloc each buffer.
+# ffi 52's code compiled apart that calls back with its own value in x28: a bsearch put in its release
+# build's place by the dynamic linker (macOS arm64)
+import platform
+xenv = {}
+if platform.system() == 'Darwin' and platform.machine() == 'arm64':
+    vxf = os.path.join(work, 'libvxforeign.dylib')
+    rc, _, err = run(['cc', '-O1', '-dynamiclib', os.path.join(D, 'glue', 'vxforeign.c'), '-o', vxf])
+    check('the stand-in for code compiled apart builds', rc == 0, err)
+    xenv = {'DYLD_INSERT_LIBRARIES': vxf}
 for case in sorted(os.listdir(D)):
     if not ('_x28_' in case or '_carve' in case):
         continue
@@ -123,7 +132,7 @@ for case in sorted(os.listdir(D)):
     exe = os.path.join(work, case + '_release')
     rc, out, err = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=d)
     if rc == 0:
-        rc, out, err = run([exe], cwd=d)
+        rc, out, err = run([exe], cwd=d, env=xenv if case.startswith('52_') else None)
     check(f'{case}: the same in a release build', rc == 0 and out.rstrip('\n') == want, f'exit {rc}, output [{out.rstrip()}], {err[:300]}')
 # The build cache (VU_CACHE) keeps programs that call C too, keyed by their C files as well: the
 # same build again is a copy, and an edit to the glue is built again.

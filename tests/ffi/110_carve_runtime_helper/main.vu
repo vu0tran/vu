@@ -1,0 +1,12 @@
+# attack: glue that hands Vu strings' buffers to the runtime's vu_cold_unbox, which frees them with the C library's free: a runtime function outside the glue's interface turns carving off, every string right
+# expect: output 36000 2000 16890
+extern "../glue/coldfree.c":
+  fn cf_take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  var xs: [Str] = []
+  for i in 0..2000: xs.push("item-{i}")
+  let n = cf_take(ffi)
+  var t = 0
+  for i in 0..2000: t += xs[i].len
+  print("{n} {xs.len} {t}")

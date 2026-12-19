@@ -53,44 +53,21 @@ static int64_t thread_sum(int64_t n) {
     for (int64_t i = 0; i < n; i++) { pthread_join(t[i], NULL); s = (s + jobs[i].out) % 1000000007; }
     return s;
 }
-/* Code that wasn't built with the program's flags: it puts its own value in the register the
-   program keeps its table in, as any C library may, while it calls fn back (macOS arm64; elsewhere a
-   plain call). It stands for code compiled apart, so it is made at run time, its instructions copied
-   into a page of their own (the glue scan judges the glue's compiled object, where no instruction may
-   name that register but the C compiler's own save and restore). */
-#if defined(__APPLE__) && defined(__aarch64__)
-#include <sys/mman.h>
-#include <libkern/OSCacheControl.h>
-static const uint32_t vx_code[] = {
-    0xa9be7bfd, /* stp x29, x30, [sp, #-32]! */
-    0xf9000bfc, /* (that register stored at [sp, #16]) */
-    0xaa0003f0, /* mov x16, x0 */
-    0xaa0103e0, /* mov x0, x1 */
-    0xd280081c, /* (64 put in it) */
-    0xd63f0200, /* blr x16 */
-    0xf9400bfc, /* (and loaded back) */
-    0xa8c27bfd, /* ldp x29, x30, [sp], #32 */
-    0xd65f03c0, /* ret */
-};
-static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) {
-    void *p = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    if (p == MAP_FAILED) return -1;
-    pthread_jit_write_protect_np(0);
-    memcpy(p, vx_code, sizeof vx_code);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(p, sizeof vx_code);
-    int64_t r = ((int64_t (*)(int64_t (*)(int64_t), int64_t))p)(fn, arg);
-    munmap(p, 16384);
-    return r;
-}
-#else
-__attribute__((noinline)) static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) { return fn(arg); }
-#endif
-VU_CALLBACK(static, int64_t, vx_cb, (int64_t k), (k)) {
-    return vx_work(k);
+/* Code that wasn't built with the program's flags, calling back: libc's bsearch, which run_ffi.py
+   replaces (DYLD_INSERT_LIBRARIES, tests/ffi/glue/vxforeign.c) with one that puts its own value in
+   the register the program keeps its table in, as any C library may, before it calls the comparator
+   (macOS arm64; elsewhere, and in other suites, libc's own) */
+static int64_t vx_res;
+VU_CALLBACK(static, int, vx_cb, (const void *key, const void *e), (key, e)) {
+    (void)e;
+    vx_res = vx_work(*(const int64_t *)key);
+    return 0;
 }
 static int64_t foreign_call(int64_t k) {
-    return vx_foreign(vx_cb, k);
+    int64_t one = 0;
+    vx_res = -1;
+    if (!bsearch(&k, &one, 1, sizeof one, vx_cb)) return -1;
+    return vx_res;
 }
 /* the bytes of s sorted by libc's qsort, whose comparator makes Vu strings */
 VU_CALLBACK(static, int, vx_cmp, (const void *a, const void *b), (a, b)) {

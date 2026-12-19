@@ -1002,6 +1002,9 @@ static inline char *vu_cold_box(size_t n) {
     if (!p) vu_oom();
     return p;
 }
+/* (the C library's free, before the runtime's macro for it: p is vu_cold_box's own malloc. Every free and
+   realloc above that macro is of a buffer the runtime got from the C library's malloc itself; C glue
+   can't reach them, as the glue scan allows it only the runtime's functions for glue, gs_glue_api) */
 static inline void vu_cold_unbox(char *p) { if (p != vu_cold_buf) free(p); }
 /* An unordered loop's chunks' results added in its fixed tree (SPEC.md, "Unordered sums"): adjacent
    pairs, level by level, an odd one out moving up a level as it is; in place, n >= 1. (Out of line:
@@ -2069,6 +2072,8 @@ static void *vu_realloc_any(void *p, size_t n);
 #endif
 #define free(p) vu_free_any(p)
 #define realloc(p, n) vu_realloc_any((p), (n))
+/* (said again after C glue, which could have changed them: c5_build.vu, after the glue's #includes) */
+#define VU_FREE_MACROS 1
 #endif
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
 /* string list k is empty: a buffer from the spare batch, or one from the shared stack, or malloc's (out
