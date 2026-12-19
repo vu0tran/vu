@@ -1627,10 +1627,10 @@ fn dfa_end(r: Regex, d: Dfa, s: Str, from: Int, skip_first: Bool, stop: Int) -> 
         sym = class_of(r, decode_at(s, i))
         clen = char_len_at(s, i)
     let skip = skip_first and i == from
-    if d.accept[st * nsym + sym] and not skip: last = i
+    if d.accept[st *% nsym +% sym] and not skip: last = i
     if sym == end or d.dead[st]: break
     if skip: st = d.first_uncut[ctx_row * nsym + sym]
-    else: st = d.trans[st * nsym + sym]
+    else: st = d.trans[st *% nsym +% sym]
     i += clen
     if d.bt.len > 0:
       # the fast path: ASCII bytes from states that are neither idle nor dead
@@ -1638,7 +1638,7 @@ fn dfa_end(r: Regex, d: Dfa, s: Str, from: Int, skip_first: Bool, stop: Int) -> 
       while i < n:
         let b = int(s[i])
         if b >= 128: break
-        let x = d.bt[st * 128 + b]
+        let x = d.bt[st *% 128 +% b]
         if x < 0: break
         if (x & 1) == 1: last = i
         st = x >> 2
@@ -1682,16 +1682,16 @@ fn rev_start(r: Regex, d: Dfa, s: Str, from: Int, end: Int) -> Int:
       else:
         p = char_start_before(s, j)
         sym = class_of(r, decode_at(s, p))
-    if d.accept[st * nsym + sym]: best = j
+    if d.accept[st *% nsym +% sym]: best = j
     if j <= from or d.dead[st]: break
-    st = d.trans[st * nsym + sym]
+    st = d.trans[st *% nsym +% sym]
     j = p
     if d.bt.len > 0:
       # the fast path (as in dfa_end), backwards
       while j > from:
         let b = int(s[j - 1])
         if b >= 128: break
-        let x = d.bt[st * 128 + b]
+        let x = d.bt[st *% 128 +% b]
         if x < 0: break
         if (x & 1) == 1: best = j
         st = x >> 2
@@ -1708,13 +1708,10 @@ fn groups_of(r: Regex, s: Str, start: Int, end: Int, no_empty_at: Int, full: Boo
   let span = end - start + 1
   if r.prog.len * span > 262144 or r.entry.len != r.prog.len or r.star.len != r.prog.len:
     return vm_search(r, s, start, no_empty_at, true, full)
-  var visited = [false] * (r.nentry * span)
-  var caps = [-1] * r.nslots
-  var jobs: [Int] = []
-  jobs.reserve(64)
-  if bt_run(r, s, start, end, true, start, span, &visited, &caps, &jobs):
+  var w = bt_work(r, span)
+  if bt_run(r, s, start, end, true, start, span, &w):
     var groups: [Int] = []
-    for k in 2..2 * r.ngroups + 2: groups.push(caps[k])
+    for k in 2..2 * r.ngroups + 2: groups.push(w[k])
     return Match(start, end, groups)
   return vm_search(r, s, start, no_empty_at, true, full)
 
@@ -1724,23 +1721,29 @@ fn groups_of(r: Regex, s: Str, start: Int, end: Int, no_empty_at: Int, full: Boo
 # nil when there's no match; the caller checks it's short (r.nentry * (s.len - from + 1) marks).
 fn bt_search(r: Regex, s: Str, from: Int, anchored: Bool) -> Match?:
   let span = s.len - from + 1
-  var visited = [false] * (r.nentry * span)
-  var caps = [-1] * r.nslots
-  var jobs: [Int] = []
-  jobs.reserve(64)
+  var w = bt_work(r, span)
   var st = from
   while true:
     if not anchored:
       # (to the next byte a match can start at: never a UTF-8 continuation byte, unless every byte is
       # one, so always where a character starts, as dfa_end skips)
       while st < s.len and not r.first[int(s[st])]: st += 1
-    if bt_run(r, s, st, s.len, false, from, span, &visited, &caps, &jobs):
+    if bt_run(r, s, st, s.len, false, from, span, &w):
       var groups: [Int] = []
-      for k in 2..2 * r.ngroups + 2: groups.push(caps[k])
-      return Match(caps[0], caps[1], groups)
+      for k in 2..2 * r.ngroups + 2: groups.push(w[k])
+      return Match(w[0], w[1], groups)
     if anchored or st >= s.len: return nil
-    jobs.truncate(0)
     st += char_len_at(s, st)
+
+# The backtracking's one buffer (one allocation): the capture slots (all -1), then the marks, a bit per
+# (entry, position) for span positions, then room for its stack of jobs.
+fn bt_work(r: Regex, span: Int) -> [Int]:
+  let nw = (r.nentry * span + 63) >> 6
+  var w: [Int] = []
+  w.reserve(r.nslots + nw + 64)
+  for k in 0..r.nslots: w.push(-1)
+  for k in 0..nw: w.push(0)
+  return w
 
 # The backtracking ("bit state") from pc 0 at start, in the VM's priority order, consuming nothing at or
 # past end: true when it reaches MATCH (at end, if at_end), the match's slots then in caps. visited
@@ -1748,22 +1751,27 @@ fn bt_search(r: Regex, s: Str, from: Int, anchored: Bool) -> Match?:
 # fails; jobs is empty.
 # (Only the places other instructions jump to are marked: the way to any other one is the same
 # straight line from the last of those before it, so a second visit is caught there.)
-fn bt_run(r: Regex, s: Str, start: Int, end: Int, at_end: Bool, base: Int, span: Int, var visited: [Bool], var caps: [Int], var jobs: [Int]) -> Bool:
-  # jobs, in pairs: (pc, pos) to try, or (-1 - slot, old value) to put a capture back when backtracking
-  jobs.push(0)
-  jobs.push(start)
-  while jobs.len > 0:
-    var pos = jobs.pop()
-    var pc = jobs.pop()
+fn bt_run(r: Regex, s: Str, start: Int, end: Int, at_end: Bool, base: Int, span: Int, var w: [Int]) -> Bool:
+  # w: bt_work's buffer; jobs on top of it, in pairs: (pc, pos) to try, or (-1 - slot, old value) to put
+  # a capture back when backtracking
+  let vb = r.nslots
+  let jb = w.len
+  w.push(0)
+  w.push(start)
+  while w.len > jb:
+    var pos = w.pop()
+    var pc = w.pop()
     if pc < 0:
-      caps[-1 - pc] = pos
+      w[-1 - pc] = pos
       continue
     while true:
       let e = r.entry[pc]
       if e >= 0:
         let v = e *% span +% (pos -% base)
-        if visited[v]: break
-        visited[v] = true
+        let wi = vb +% (v >> 6)
+        let bit = 1 << (v & 63)
+        if (w[wi] & bit) != 0: break
+        w[wi] |= bit
       let ins = r.prog[pc]
       let op = ins.op
       if op == CHAR or op == ANY or op == CLASS:
@@ -1801,11 +1809,13 @@ fn bt_run(r: Regex, s: Str, start: Int, end: Int, at_end: Bool, base: Int, span:
           let x = r.prog[pc + 1]
           let ex = r.entry[pc + 1]
           while true:
-            jobs.push(ins.b)
-            jobs.push(pos)
+            w.push(ins.b)
+            w.push(pos)
             let v = ex *% span +% (pos -% base)
-            if visited[v]: break
-            visited[v] = true
+            let wi = vb +% (v >> 6)
+            let bit = 1 << (v & 63)
+            if (w[wi] & bit) != 0: break
+            w[wi] |= bit
             if pos >= end: break
             let b = int(s[pos])
             if b < 128 and r.amask.len > 0:
@@ -1815,16 +1825,18 @@ fn bt_run(r: Regex, s: Str, start: Int, end: Int, at_end: Bool, base: Int, span:
               if not accepts(r, x, decode_at(s, pos)): break
               pos +%= char_len_at(s, pos)
             let v2 = e *% span +% (pos -% base)
-            if visited[v2]: break
-            visited[v2] = true
+            let wi2 = vb +% (v2 >> 6)
+            let bit2 = 1 << (v2 & 63)
+            if (w[wi2] & bit2) != 0: break
+            w[wi2] |= bit2
           break   # (this way ends: the last way out left is tried next)
-        jobs.push(ins.b)
-        jobs.push(pos)
+        w.push(ins.b)
+        w.push(pos)
         pc = ins.a
       elif op == SAVE:
-        jobs.push(-1 - ins.a)
-        jobs.push(caps[ins.a])
-        caps[ins.a] = pos
+        w.push(-1 - ins.a)
+        w.push(w[ins.a])
+        w[ins.a] = pos
         pc += 1
       elif op == BOL:
         if pos != 0: break
