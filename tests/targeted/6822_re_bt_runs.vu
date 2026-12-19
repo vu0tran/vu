@@ -1,0 +1,75 @@
+# attack: the backtracker's fused one-character loops and its run through instructions nothing jumps to: a loop that must give back characters, loops of classes, dots and non-ASCII, a literal run that fails part way, optional runs, a nested star, a run that meets a non-ASCII byte
+# expect: output 0:4,0:2,2:4 0:4,0:2,2:4 0:4,0:2,2:4 [aa/ab] <aa> |aa|ab| {aa/ab} ## 0:6,1:5 0:6,1:5 0:6,1:5 [abcb] <abcb> |abcb| {abcb} ## 0:4,0:3,3:4 0:4,0:3,3:4 0:4,0:3,3:4 [ab1/2] <ab1> |ab1|2| {ab1/2} ## 1:5,4:5 - - [b] a<b> a|b| {b} ## 2:6,2:5 - - [abc] ab<abc> ab|abc| {abc} ## 0:6,0:4,4:6 0:6,0:4,4:6 0:6,0:4,4:6 [éé/é] <éé> |éé|é| {éé/é} ## 0:3,0:2,2:3 0:3,0:2,2:3 - [ab/~,cd/,/] <ab><cd><> |ab|~||cd||||| {ab/~} ## 0:2,0:1 0:2,0:1 - [a,b,c] <a><b><c> |a||b||c| {a} ## 0:3,2:2,2:3 0:3,2:2,2:3 0:3,2:2,2:3 [/b] <> ||b| {/b} ## 0:1,0:1 0:1,0:1 0:1,0:1 [c] <c> |c| {c} ## 0:6,3:5,5:6 0:6,3:5,5:6 0:6,3:5,5:6 [ab/c] <ab> |ab|c| {ab/c} ## 0:4,0:3,3:4 0:4,0:3,3:4 0:4,0:3,3:4 [  /x] <  > |  |x| {  /x} ## 0:3,0:2,2:3 0:3,0:2,2:3 0:3,0:2,2:3 [bb/c] <bb> |bb|c| {bb/c} ## 0:5,0:4,4:5 0:5,0:4,4:5 0:5,0:4,4:5 [éé/a] <éé> |éé|a| {éé/a} ## 5:11,5:11 - - [abcdef] abcde<abcdef> abcde|abcdef| {abcdef} ## 0:6,0:2,2:6 0:6,0:2,2:6 0:6,0:2,2:6 [ab/cdé] <ab> |ab|cdé| {ab/cdé} ## - - - [] abcde abcde {} ## - - - [] abce abce {} ## 0:5,1:4 0:5,1:4 0:5,1:4 [bcd] <bcd> |bcd| {bcd} ## 4:9,4:9 - - [x1234] x123<x1234>5 x123|x1234|5 {x1234} ## 3:7,3:4,4:6 - - [b/é] aé<b> aé|b|é| {b/é} ## 0:5,0:2,3:5 0:5,0:2,3:5 - [ab/cd] <ab> ef |ab|cd| ef {ab/cd} ## 3:6,3:6 - - [abc] a~c<abc> a~c|abc| {abc} ## 5:10,5:8,9:10 - - [123/4] 12,3,<123> 12,3,|123|4| {123/4} ## 5:9,5:6 - - [x] xabd <x> xabd |x| {x} ## 6:11,7:10 - - [bcd] abcxe <bcd> abcxe |bcd| {bcd} ## 5:9,5:6 - - [q] q1Az <q> q1Az |q| {q} ## 5:10,5:6 - - [1] 1234 <1> 1234 |1| {1} ## 5:9,5:6 - - [x] xabd <x> xabd |x| {x} ## 6:11,7:10 - - [bcd] abcxe <bcd> abcxe |bcd| {bcd} ## 5:9,5:6 - - [q] q1Az <q> q1Az |q| {q} ## 5:10,5:6 - - [1] 1234 <1> 1234 |1| {1}
+import re
+
+fn spans(m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  var k = 0
+  while k < m.groups.len:
+    parts.push("{m.groups[k]}:{m.groups[k + 1]}")
+    k += 2
+  return ",".join(parts)
+
+fn one(pat: Str, s: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var a = "-"
+  if m = re.search(r, s): a = spans(m)
+  var b = "-"
+  if m = re.prefix(r, s): b = spans(m)
+  var c = "-"
+  if m = re.fullmatch(r, s): c = spans(m)
+  var repl = "<>"
+  if r.ngroups >= 1: repl = "<\\1>"
+  var fa: [Str] = []
+  for x in re.findall(r, s): fa.push(x.replace("\t", "/"))
+  var gt: [Str] = []
+  if m = re.search(r, s):
+    for k in 1..r.ngroups + 1: gt.push(re.group_text(m, s, k))
+  let fields = [a, b, c, "[" + ",".join(fa) + "]", re.sub(r, s, repl), "|".join(re.split(r, s)), "{{" + "/".join(gt) + "}}"]
+  var sh: [Str] = []
+  for f in fields: sh.push(f if f.len <= 100 else "#{f.len}")
+  return " ".join(sh).replace("\n", "~")
+
+# (the text: each piece in parts repeated ns times)
+fn mk(parts: [Str], ns: [Int]) -> Str throws:
+  var s = ""
+  for i in 0..parts.len:
+    let p = from_hex(parts[i])?
+    for k in 0..ns[i]: s += p
+  return s
+
+fn main() throws:
+  var out: [Str] = []
+  out.push(one(from_hex("28612a2928616229")?, mk(["61616162"], [1])?))
+  out.push(one(from_hex("78285b612d635d2a2963")?, mk(["786162636263"], [1])?))
+  out.push(one(from_hex("285c772a29285c6429")?, mk(["61623132"], [1])?))
+  out.push(one(from_hex("617b337d286229")?, mk(["6161616162"], [1])?))
+  out.push(one(from_hex("286162632964")?, mk(["616261626364"], [1])?))
+  out.push(one(from_hex("28c3a92b2928c3a929")?, mk(["c3a9c3a9c3a9"], [1])?))
+  out.push(one(from_hex("282e2a29280a293f")?, mk(["61620a6364"], [1])?))
+  out.push(one(from_hex("285b5e2c5d2a292c")?, mk(["612c622c632c"], [1])?))
+  out.push(one(from_hex("28612a292a286229")?, mk(["616162"], [1])?))
+  out.push(one(from_hex("283f3a612a292b286329")?, mk(["63"], [1])?))
+  out.push(one(from_hex("2861622a292a286329")?, mk(["616262616263"], [1])?))
+  out.push(one(from_hex("285c732a29285c532b29")?, mk(["200b2078"], [1])?))
+  out.push(one(from_hex("28617c622a29286329")?, mk(["626263"], [1])?))
+  out.push(one(from_hex("28c3a92a29286129")?, mk(["c3a9c3a961"], [1])?))
+  out.push(one(from_hex("2861626364656629")?, mk(["6162636465616263646566"], [1])?))
+  out.push(one(from_hex("28616229286364c3a929")?, mk(["61626364c3a9"], [1])?))
+  out.push(one(from_hex("28616229286364c3a929")?, mk(["6162636465"], [1])?))
+  out.push(one(from_hex("6128626364293f65")?, mk(["61626365"], [1])?))
+  out.push(one(from_hex("6128626364293f65")?, mk(["6162636465"], [1])?))
+  out.push(one(from_hex("28785b302d395d7b347d29")?, mk(["78313233783132333435"], [1])?))
+  out.push(one(from_hex("282e2928c3a92963")?, mk(["61c3a962c3a963"], [1])?))
+  out.push(one(from_hex("285b612d7a5d2b2920285b612d7a5d2b29")?, mk(["6162206364206566"], [1])?))
+  out.push(one(from_hex("28612e6329")?, mk(["610a63616263"], [1])?))
+  out.push(one(from_hex("285c647b337d292c285c6429")?, mk(["31322c332c3132332c34"], [1])?))
+  out.push(one(from_hex("287829616263")?, mk(["786162642078616263"], [1])?))
+  out.push(one(from_hex("61286263642965")?, mk(["6162637865206162636465"], [1])?))
+  out.push(one(from_hex("2871295b302d395d5b612d7a5d7a")?, mk(["7131417a207131617a"], [1])?))
+  out.push(one(from_hex("28312932333435")?, mk(["31323334203132333435"], [1])?))
+  out.push(one(from_hex("28782b29616263")?, mk(["786162642078616263"], [1])?))
+  out.push(one(from_hex("612862636429652a")?, mk(["6162637865206162636465"], [1])?))
+  out.push(one(from_hex("28712b295b302d395d5b612d7a5d7a")?, mk(["7131417a207131617a"], [1])?))
+  out.push(one(from_hex("28312b2932333435")?, mk(["31323334203132333435"], [1])?))
+  print(" ## ".join(out))
