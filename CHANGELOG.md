@@ -92,6 +92,10 @@ tests/try.sh):
      not `big`, and the current piece `w` pointed into the freed old `big` (6518). The piece is now a
      view of those variables, copied before one changes.
 
+After round 5's fixes and the merge of main's Str-key map change, against main's compiler: calc
+-6.1% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.4% to -4.4% (vu_haiku and
+v2_vu unchanged), lru -1.8% to -5.0%, wordfreq within 1%; outputs identical, RSS unchanged.
+
 Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
 the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line
 (the programs build them byte by byte, so they would need the parser rewritten).
