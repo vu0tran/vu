@@ -1751,8 +1751,11 @@ VU_G void *vu_cv_pool[3][1024 / 8 + 1];   /* (several threads) carved buffers no
    buffers on the lists it can reach (this thread's own, its spare batches, the shared stacks and
    lists; the part of the slabs this thread is carving not carved yet counts too) and takes every slab
    whose buffers are all there off them: such a slab becomes a spare, carved for any size or pool
-   next, before a new slab is. The walk's cost is a load per listed buffer (several lists walked a step
-   each in turn, so their cache misses overlap), paid for by the slabs taken since the last one. A
+   next, before a new slab is. The walk's cost is a load per listed buffer (several lists, and up to
+   VU_CV_BW batches of each shared stack, walked a step each in turn, so their cache misses overlap:
+   other threads wait on the lock meanwhile, and with a stack's batches walked one after another the
+   size-phases probe on 10 threads took 0.22 s against 0.16), paid for by the slabs taken since the
+   last one. A
    slab some other thread's own list still has a buffer of simply stays. Spares no carving took
    by the next walk, and those of one walk past VU_CV_WARM bytes or an eighth of the carved memory in
    use, whichever is more, give their pages back to the system (macOS counts pages advised free as
@@ -2377,10 +2380,13 @@ __attribute__((noinline)) VU_ONCE void vu_lfree_full(void *p, size_t b) {
    uint32_t when 1; NULL when none is kept), the pool, class and size of its buffers, and its kind: 0 a
    list, 1 a thread's spare batch (which must stay full), 2 a shared stack of batches (vu_xs[x], each
    batch's first buffer linking the next batch in its second word). While walking: the next buffer, the
-   next batch and the last one reached, how many buffers it has, and how many of them are in slabs of
-   its own class. */
-typedef struct { void **head; void *num; int wide, kind, x; uint32_t pool, k; size_t size; void *at, *nb, *lastb; size_t n, mine; } vu_cv_ls;
+   next batch and the last one started, how many buffers it has, how many of them are in slabs of its
+   own class, and how many walks of it (of its batches, for a stack) are under way. */
+typedef struct { void **head; void *num; int wide, kind, x; uint32_t pool, k; size_t size; void *at, *nb, *lastb; size_t n, mine; int open; } vu_cv_ls;
 #define VU_CV_NLS ((5 + 1024 / 8 + 1) * 4 + 24 * 2)
+#ifndef VU_CV_BW
+#define VU_CV_BW 16
+#endif
 static vu_cv_ls vu_cv_l[VU_CV_NLS];
 static int vu_cv_nl;
 /* (a batch's second word: the next batch) */
@@ -2395,7 +2401,7 @@ static void vu_cv_add(void **head, void *num, int wide, int kind, int x, uint32_
     if (!*head) return;
     vu_cv_ls *l = &vu_cv_l[vu_cv_nl++];
     l->head = head; l->num = num; l->wide = wide; l->kind = kind; l->x = x; l->pool = pool; l->k = k; l->size = size;
-    l->at = *head; l->nb = kind == 2 ? vu_cv_nextb(*head) : NULL; l->lastb = *head; l->n = 0; l->mine = 0;
+    l->at = *head; l->nb = kind == 2 ? vu_cv_nextb(*head) : NULL; l->lastb = *head; l->n = 0; l->mine = 0; l->open = 0;
 }
 /* (a class's index: pools 0, 1 and 2 one after the other) */
 #define VU_CV_CI(pool, k) ((pool) * (1024 / 8 + 1) + (k))
@@ -2498,13 +2504,23 @@ VU_ONCE void vu_cv_scav(void) {
     /* Each slab's listed buffers of its own class counted (a list buffer freed with less than its size
        is on another class's list, and its slab stays). The lists are walked a step each in turn: every
        step is a load that may miss the cache, and the walks of several lists then wait together. */
-    int act[VU_CV_NLS], na = 0;
-    for (int i = 0; i < vu_cv_nl; i++) act[na++] = i;
+    /* (a walk under way: its next buffer and its list; a stack's batches are walked VU_CV_BW at a time,
+       each one a walk of its own, so a stack's misses overlap too) */
+    static struct { void *at; int l; } w[VU_CV_NLS + VU_CV_BW * (5 + 1024 / 8 + 1)];
+    int na = 0;
+    for (int i = 0; i < vu_cv_nl; i++) {
+        vu_cv_ls *l = &vu_cv_l[i];
+        w[na].at = l->at; w[na].l = i; na++; l->open = 1;
+        for (int b = 1; b < VU_CV_BW && l->nb; b++) {
+            w[na].at = l->lastb = l->nb; w[na].l = i; na++; l->open++;
+            l->nb = vu_cv_nextb(l->nb);
+        }
+    }
     size_t walked = 0;
     while (na) {
         for (int j = 0; j < na;) {
-            vu_cv_ls *l = &vu_cv_l[act[j]];
-            void *p = l->at, *nx;
+            vu_cv_ls *l = &vu_cv_l[w[j].l];
+            void *p = w[j].at, *nx;
             VU_UNPOISON(p, sizeof(void *));
             memcpy(&nx, p, sizeof(void *));
             VU_POISON(p, sizeof(void *));
@@ -2515,9 +2531,12 @@ VU_ONCE void vu_cv_scav(void) {
                 if (h->pool == l->pool && h->k == l->k && h->size == l->size) { cnt[i]++; l->mine++; }
             }
             if (!nx && l->nb) { nx = l->lastb = l->nb; l->nb = vu_cv_nextb(nx); }
-            l->at = nx;
+            w[j].at = nx;
             if (nx) j++;
-            else { walked += l->n * l->size; act[j] = act[--na]; }
+            else {
+                if (!--l->open) walked += l->n * l->size;
+                w[j] = w[--na];
+            }
         }
     }
     /* (the slabs this thread is carving: their buffers not carved yet count as listed, so the last slab

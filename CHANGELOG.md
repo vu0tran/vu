@@ -27,8 +27,8 @@ slabs this thread is carving counts as free. A slab whose every buffer was count
 lists and becomes a spare, carved for any size or pool before a new slab is. A class's lists are
 emptied with no second walk when they held no more buffers than its slabs taken had (the usual case:
 a size dropped whole); shared batches that lost nothing go back as they were, the rest are cut into
-full batches again, the remainder on the shared list. The lists are walked a step each in turn, so
-their cache misses overlap. Spares no carving took by the next walk, and those of one walk past 8 MB
+full batches again, the remainder on the shared list. The lists, and up to 16 batches of each shared
+stack, are walked a step each in turn, so their cache misses overlap. Spares no carving took by the next walk, and those of one walk past 8 MB
 or an eighth of the carved memory in use, give their pages back: `madvise(MADV_DONTNEED)` on Linux,
 a new mapping over them on macOS (there `MADV_FREE`, `MADV_DONTNEED` and `MADV_FREE_REUSABLE` left
 the pages counted in the resident size; only the new mapping lowered it, measured on a 512 MB block).
@@ -39,7 +39,7 @@ alternating runs, the steadier number at that load):
 | program | resident peak before -> after | instructions |
 |---|---|---|
 | the probe, one thread | 1,269 -> 29 MB (Rust 132) | 2,080 -> 1,852 M (Rust 3,132) |
-| the probe, 10 threads | 1,341 -> 141 MB | 2,363 -> 2,055 M; wall 0.16 -> 0.21 s, CPU 0.63 -> 0.56 s |
+| the probe, 10 threads | 1,280 -> 156 MB | 2,498 -> 2,292 M; wall 0.16 -> 0.15 s, CPU 0.62 -> 0.47 s (best of 11, load 21-24) |
 | tests/memory/carve_phases (60 list sizes) | grew 36 -> 292 MB | bounded: 14 -> 24 MB |
 | tests/memory/carve_phases_str (17 lengths) | grew 74 -> 176 MB | bounded: 35 -> 39 MB |
 | tests/memory/carve_phases_par (par workers, 40 sizes) | grew 28 -> 336 MB, 344 MB peak | bounded: 17 -> 31 MB, 35 MB peak |
@@ -55,11 +55,16 @@ run, which reruns put at +0.0-0.3% (noise), and mem/recs above. Resident peaks m
 memory of one size and asks for another: lib sort, lib json, csvroll, graph, hof, sortrecs, mem recs,
 mem grid, examples/json and the probe; elsewhere the only new work is a counter in the slab path.
 
-The one slower wall time: the probe on 10 threads (0.16 -> 0.21 s, best of 3), though its CPU time
-fell. Its outer loop is a parallel reduction, so ten threads take slabs at once and wait on the lock
-while one walks; its walks gave back what they walked (1.27 GB walked over 162 walks, 1.27 GB of slabs
-freed). Not resolved: walks every 32 or 128 MB instead of 8 changed nothing, and nor did keeping the
-pages (so it isn't the remapping).
+**The 10-thread probe's wall time.** The walk holds the slab lock, and threads that need a slab
+meanwhile wait. With a shared stack's batches walked one after another, the probe on 10 threads (its
+outer loop a parallel reduction: ten sizes in flight, their freed buffers mostly in the shared stacks)
+took 0.21-0.22 s against 0.16, though its CPU time fell: its 158 walks took 140-165 ms in all
+(measured with a clock around each), and they gave back what they walked (1.27 GB walked, 1.27 GB of
+slabs freed). Walking up to 16 batches of each stack at once, each a walk of its own, brought it to
+0.15 s (2, 4, 8, 16 and 32 at once: 0.18, 0.17, 0.16, 0.16, 0.16 s best of 5). At the default
+threads (load average 21-32), best of 5 against the compiler before this round, wall time within 0.01
+s on every bench/mem, bench/llm (vu, v2_vu) and bench/workloads program; mem/recs on 10 threads 0.07 s
+both (best of 11).
 
 **Not covered.** A walk sees one thread's own lists and the shared ones: buffers on another thread's
 own (bounded) list keep their slab, which a later walk on that thread can free. Tree nodes (box.c's
@@ -80,13 +85,19 @@ warm spares):
    findings (up to 165,000 walks in one run). Split builds and --malloc: 0.
 3. A size used in short bursts between others (6802: its half-carved slab taken by the walk); every
    targeted output test (734) built with walks every 64 KB and no warm spares: 0 findings.
+4. After the stacks' batches were walked at once: 6790-6802 under TSan and ASan/UBSan with carving
+   forced and a walk every 64 KB (up to 165,627 walks a run), run_mt (clang) 151 passed, run_memory 20,
+   the carve targeted tests: 0 findings.
 
 **What didn't pay.** Walking the lists one after another and giving pages back at once: the probe's
 user time 0.16 -> 0.48 s (the interleaved walk, the skipped second walk for sizes dropped whole, and
 counting the uncarved end of this thread's slabs brought it to 0.13). Flattening the shared batches
 into one list to walk them: quadratic joins, then a walk too many; batches are walked in place.
 `MADV_FREE` on macOS: the resident size doesn't drop. Counting live buffers per slab on each
-allocation: rejected for the hot path's cost without being built.
+allocation: rejected for the hot path's cost without being built. A walk without the lock (the
+shared lists and stacks taken whole, walked unlocked, put back after; other threads carving new slabs
+meanwhile): the 10-thread probe went back to 0.96-1.12 GB and 0.24-0.25 s, with 0.37 s of user time,
+since the other threads, finding the shared lists empty, carved new slabs all through each walk.
 
 **Suites** (once, at the end, load average 25-95): run_targeted 2420 passed, 0 failed; run_mt (TSan,
 clang) 151 passed, 0 failed; run_memory 20 passed, 0 failed; run_ffi (with `detect_leaks=0`, which
