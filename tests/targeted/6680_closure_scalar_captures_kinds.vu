@@ -1,0 +1,29 @@
+# attack: the other scalar captures computed in place in tried loops: a Float (a Float sum of scaled terms, in the closure's order of operations), a Bool flag choosing the term, a capture used twice in one body, and an Int capture next to a list capture (not a scalar: that closure is called as written)
+# expect: output 1248750 499500 0 2997000 499500
+fn sum_f(xs: [Int], f: fn(Int) -> Float) -> Float:
+  var s = 0.0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn sum_i(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push(i)
+  let scale = 2.5
+  let a = sum_f(xs, fn(x) => float(x) * scale)
+  let on = true
+  let off = false
+  let b = sum_i(xs, fn(x) => x * int(float(1) if on else 0.0))
+  let c = sum_i(xs, fn(x) => (x if off else 0))
+  let k = 3
+  let d = sum_i(xs, fn(x) => x * k + x * (k - k) + 0 * k) * 2
+  let ys = [1, 2]
+  let e = sum_i(xs, fn(x) => x * ys[0] * k / k)
+  print("{a} {b} {c} {d} {e}")

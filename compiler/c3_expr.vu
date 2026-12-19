@@ -3474,7 +3474,17 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.lam_sigs[num] = "static " + ct(g, rett) + " vu_lam" + ls + "(void *vu_envp" + cps + ")"
   # (and only one whose names are all top-level where it's written: a closure parameter known there
   # (kspec) isn't a capture, but the body can't be pasted where that name means something else)
-  var inl = not e.is_par and not lfails and caps.len == 0 and ret != "~void"
+  # (captures only of Int, Float and Bool, read through the env where the closure is computed in place:
+  # a fold's `fn(a, x) => a + (x ^ k)` with k from the caller; their names mustn't be a constant's, which
+  # the range proofs would read instead)
+  var inl = not e.is_par and not lfails and ret != "~void"
+  var cnames: [Str] = []
+  var ctys: [Str] = []
+  for cv in caps:
+    let cty = g.vars[cv].ty
+    if not vf_scalar(cty) or g.vars[cv].name in g.consts or g.vars[cv].name in g.agg_consts: inl = false
+    cnames.push(g.vars[cv].name + "")
+    ctys.push(cty + "")
   if inl:
     var free: {Str: Bool} = {}
     collect_names(e.kids[1], &free)
@@ -3482,12 +3492,16 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
       var is_param = false
       for p in e.kids[0].kids:
         if p.name == nm: is_param = true
-      if not is_param and lookup(g, nm) >= 0: inl = false
+      if not is_param and not has_str(cnames, nm) and lookup(g, nm) >= 0: inl = false
   if inl:
     g.lam_nodes[num] = copy_node(e)
     g.lam_ptys[num] = copy_strs(ptys)
     g.lam_rets[num] = ret + ""
     g.lam_syms["vu_lam" + ls] = num
+    g.lam_cnames[num] = cnames
+    g.lam_ctys[num] = ctys
+    g.lam_cptr[num] = not e.flag2
+    g.lam_cenv[num] = "vu_env" + ls
   for pc in pcopies: head += "\n" + pc
   g.lam_bodies[num] = head + "\n" + join(lines, "\n")
   let ft = fn_type(&g, ptys, ret, lfails)
@@ -3599,9 +3613,11 @@ fn lam_inline(g: G, e: Node) -> Int:
   let ln = g.lam_nodes[num]
   let np = ln.kids[0].kids.len
   if np != e.kids.len - 1 or g.lam_ptys[num].len != np: return -1
+  # (a parameter may have the name of a variable here: the body is computed in a scope of its own,
+  # where the parameters and captures hide it)
   for i in 0..np:
     let pk = ln.kids[0].kids[i]
-    if pk.flag or pk.flag2 or lookup(g, pk.name) >= 0: return -1
+    if pk.flag or pk.flag2: return -1
     let a = e.kids[i + 1]
     if a.flag or a.ival > 0 or a.kids.len != 1: return -1   # (named out of order: call_args keeps the written order)
     let t = g.lam_ptys[num][i]
@@ -3612,12 +3628,22 @@ fn lam_inline(g: G, e: Node) -> Int:
   # (the body's other names are top-level ones where it was written: here a local could hide one)
   var names: {Str: Bool} = {}
   collect_names(ln.kids[1], &names)
+  let cn = lam_capn(g, num)
   for nm, _ in names:
     var is_param = false
     for i in 0..np:
       if ln.kids[0].kids[i].name == nm: is_param = true
-    if not is_param and lookup(g, nm) >= 0: return -1
+    if is_param: continue
+    # (a capture is read through the env, so a variable of its name here would only be hidden; but the
+    # range proofs (vrange) read the body's names here, so none may be visible)
+    if lookup(g, nm) >= 0: return -1
+    if has_str(cn, nm) and (nm in g.consts or nm in g.agg_consts): return -1
   return num
+
+# The names of the variables closure num (lam_inline) captures.
+fn lam_capn(g: G, num: Int) -> [Str]:
+  if num in g.lam_cnames: return copy_strs(g.lam_cnames[num])
+  return []
 
 fn vf_plain(g: G, t: Str) -> Bool:
   return t in g.structs and tkind(g, t) == "struct" and is_copy(g, t) and g.structs[t].fields.len <= 8
@@ -3635,13 +3661,25 @@ fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
       if r.ty != t: err(g, e.line, "internal: an inlined closure's argument is a " + tn(r.ty))
       vals.push(r.code + "")
     else: vals.push(value(&g, a, t).code)
+  # (the captures: read through the function value's env, as the closure's own body reads them)
+  let cnames = lam_capn(g, num)
+  var envc = ""
+  if cnames.len > 0:
+    let fv = gen(&g, e.kids[0], "")
+    envc = "((" + g.lam_cenv[num] + " *)(" + fv.code + ").env)"
   push_scope(&g, false)
+  for i in 0..cnames.len:
+    let cv = new_var(&g, cnames[i] + "", g.lam_ctys[num][i] + "", envc + "->c{i}", "capture", false, g.lam_cptr[num], ln.line)
+    scope_set(&g, cnames[i], cv)
+    g.scopes[g.scopes.len - 1].order.push(cv)
   for i in 0..ln.kids[0].kids.len:
     let t = g.lam_ptys[num][i]
     let cn = tmp(&g)
     decls += "const " + ct(g, t) + " " + cn + " = " + vals[i] + "; "
     let pv = new_var(&g, ln.kids[0].kids[i].name + "", t, cn, "param", false, false, ln.line)
-    declare(&g, pv)
+    # (not declare: a parameter may hide a variable of the same name here, lam_inline)
+    scope_set(&g, ln.kids[0].kids[i].name, pv)
+    g.scopes[g.scopes.len - 1].order.push(pv)
   let ret = g.lam_rets[num] + ""
   let b = value(&g, ln.kids[1], ret)
   pop_scope(&g)

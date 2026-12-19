@@ -1,0 +1,64 @@
+# attack: sort(key:) of records too wide for half of them to fit in the keys' block (64, 96, 184 and 256 bytes): as many as fit put in place first, the rest moved to the back and their order renumbered, round after round; Int keys (4-byte order indexes) and Str keys (8-byte ones), reverse, few distinct keys, n at 4096 and the bitmap's word edges
+# expect: output 0
+type W64:
+  k: Int
+  i: Int
+  a, b, c: Int
+  s: Str
+
+type W96:
+  k: Int
+  i: Int
+  a, b, c, d, e, f, g: Int
+  s: Str
+
+type W184:
+  k: Int
+  i: Int
+  xs: [Int]
+  s1, s2, s3, s4, s5: Str
+  t: Str
+
+type W256:
+  k: Int
+  i: Int
+  s1, s2, s3, s4, s5, s6, s7, s8, s9, s10: Str
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  var bad = 0
+  for n in [4096, 4097, 4161, 9000, 50001]:
+    for m in [3, 1000000]:
+      var x = n + m
+      var a: [W64] = []
+      var b: [W96] = []
+      var c: [W184] = []
+      var d: [W256] = []
+      for i in 0..n:
+        x = lcg(x)
+        let k = (x >>> 33) % m
+        a.push(W64(k, i, i + 1, i + 2, i + 3, "a{i}"))
+        b.push(W96(k, i, i, i, i, i, i, i, -i, "b{i}"))
+        c.push(W184(k, i, [i], "1", "2", "3", "4", "5", "c{i}"))
+        d.push(W256(k, i, "", "", "", "", "", "", "", "", "", "d{i}"))
+      a.sort(key: fn(r) => r.k)
+      b.sort(key: fn(r) => "{r.k}", reverse: true)
+      c.sort(key: fn(r) => r.k)
+      d.sort(key: fn(r) => "{r.k}")
+      for j in 0..n:
+        if a[j].a != a[j].i + 1 or a[j].c != a[j].i + 3 or a[j].s != "a{a[j].i}": bad += 1
+        if b[j].g != -b[j].i or b[j].s != "b{b[j].i}": bad += 1
+        if c[j].xs[0] != c[j].i or c[j].t != "c{c[j].i}" or c[j].s5 != "5": bad += 1
+        if d[j].s10 != "d{d[j].i}": bad += 1
+        if j > 0:
+          if a[j - 1].k > a[j].k or (a[j - 1].k == a[j].k and a[j - 1].i > a[j].i): bad += 1
+          let u = "{b[j - 1].k}"
+          let v = "{b[j].k}"
+          if u < v or (u == v and b[j - 1].i > b[j].i): bad += 1
+          if c[j - 1].k > c[j].k or (c[j - 1].k == c[j].k and c[j - 1].i > c[j].i): bad += 1
+          let p = "{d[j - 1].k}"
+          let q = "{d[j].k}"
+          if p > q or (p == q and d[j - 1].i > d[j].i): bad += 1
+  print("{bad}")

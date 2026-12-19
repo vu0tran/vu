@@ -1,0 +1,32 @@
+# attack: folds through capturing closures on threads: inside a par for (the closure captures the loop's counter and a local of the pass), and in spawned tasks (the closure captures the task's own parameter); each thread's copy of the fold reads its own closure's env
+# expect: output 1358768000 36300000
+fn fold(xs: [Int], init: Int, f: fn(Int, Int) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn worker(own xs: [Int], m: Int, own out: Chan[Int]):
+  out.send(fold(xs, 0, fn(a, x) => a + x * m))
+
+fn main() throws:
+  var xs: [Int] = []
+  for i in 0..20000:
+    xs.push(i % 1000)
+  var res = [0] * 16
+  par for i in 0..16:
+    let w = i + 1
+    res[i] = fold(xs, 0, fn(a, x) => a + (x ^ i) * w)
+  var t = 0
+  for r in res:
+    t += r
+  let out: Chan[Int] = chan(16)
+  for m in 0..8:
+    var ys: [Int] = []
+    for i in 0..2000:
+      ys.push(i % 1000 + m)
+    spawn worker(ys, m + 1, out)
+  var u = 0
+  for m in 0..8:
+    u += out.recv()?
+  print("{t} {u}")

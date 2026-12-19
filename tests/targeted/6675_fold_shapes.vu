@@ -1,0 +1,48 @@
+# attack: shapes that look like a fold and aren't, next to ones that are: the accumulator also read in the loop (a running maximum of it), passed second (f(x, acc)), passed to the term too (f(acc, acc + x)), two folds of two accumulators in one loop, a body a * x (not an add), a - E, E + a, and a closure that ignores a; every value as the plain loop computes it
+# expect: output 499500 499500 0 30 503 -499500 999000 999000 999 2097151
+fn fold2(xs: [Int], f: fn(Int, Int) -> Int, g: fn(Int, Int) -> Int) -> Int:
+  var a = 0
+  var b = 0
+  var top = 0
+  for x in xs:
+    a = f(a, x)
+    b = g(b, x)
+    if a > top: top = a
+  return a + b + top
+
+fn rev(xs: [Int], f: fn(Int, Int) -> Int) -> Int:
+  var acc = 0
+  for x in xs:
+    acc = f(x, acc)
+  return acc
+
+fn twice(xs: [Int], f: fn(Int, Int) -> Int) -> Int:
+  var acc = 1
+  for x in xs:
+    acc = f(acc, acc % 7 + x)
+  return acc
+
+fn fold(xs: [Int], init: Int, f: fn(Int, Int) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push(i)
+  let k = 1
+  let s1 = fold(xs, 0, fn(a, x) => a + x * k)
+  let s2 = rev(xs, fn(x, a) => a + x * k)
+  let p = fold(xs, 1, fn(a, x) => a * (x % 1 + k - 1))
+  let h5 = xs[0..5]
+  let t = twice(h5, fn(a, y) => a + y * k) % 1000
+  let ig = fold(xs, 5, fn(a, x) => x - 496 * k)
+  let neg = fold(xs, 0, fn(a, x) => a - x * k)
+  let both = fold2(xs, fn(a, x) => a + x * k, fn(b, x) => x * k + b) - 499500
+  let dbl = fold(xs, 0, fn(a, x) => (x + x) * k + a)
+  let last = fold(xs, 0, fn(a, x) => x * k)
+  let h21 = xs[0..21]
+  let pw = fold(h21, 0, fn(a, x) => a + (1 << x) * k)
+  print("{s1} {s2} {p} {t} {ig} {neg} {both} {dbl} {last} {pw}")
