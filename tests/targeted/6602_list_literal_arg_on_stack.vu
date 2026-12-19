@@ -1,0 +1,85 @@
+# attack: list literals lent to a call on the stack: nested literal calls, every plain element type, Str literals, structs, methods, generics, function values, a recursive caller, a loop, and literals too big for the stack
+# expect: output 3010 6007 4.75 3 1266 x+yy+zzz 4.25 4 4013 2015 11 s 61260 17033 106 7 2006 335833500 138515
+type P:
+  x: Int
+  y: Float
+
+interface Sum:
+  fn sum(s: Self, xs: [Int]) -> Int
+
+type Acc:
+  base: Int
+
+impl Sum for Acc:
+  fn sum(c: Acc, xs: [Int]) -> Int:
+    var t = c.base
+    for v in xs: t += v
+    return t
+
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for v in xs: t += v
+  return t + xs.len * 1000
+
+fn ftot(xs: [Float]) -> Float:
+  var t = 0.0
+  for v in xs: t += v
+  return t
+
+fn count_true(xs: [Bool]) -> Int:
+  var n = 0
+  for b in xs:
+    if b: n += 1
+  return n
+
+fn bsum(xs: [Byte]) -> Int:
+  var n = 0
+  for b in xs: n = n * 3 + int(b)
+  return n
+
+fn names(xs: [Str]) -> Str:
+  return "+".join(xs)
+
+fn pts(xs: [P]) -> Float:
+  var t = 0.0
+  for p in xs: t += float(p.x) * p.y
+  return t
+
+fn grown(xs: [Int]) -> [Int]:
+  var c = copy(xs)
+  c.push(xs.len)
+  return c
+
+fn mid(xs: [Int]) -> Int:
+  let s = xs[1..xs.len - 1]
+  return total(s)
+
+fn first[T](xs: [T]) -> T:
+  return xs[0]
+
+fn rec(n: Int) -> Int:
+  if n == 0: return 0
+  return total([n, n * 2, n * 3]) + rec(n - 1)
+
+fn twice(a: [Int], b: [Int]) -> Int:
+  return total(a) * 7 + total(b)
+
+fn main():
+  let a = args().len
+  var out = "{total([a, a + 1, 7])} {total([total([1, 2]), total([a]), 3])}"
+  out += " {ftot([1.5, 2.25, float(a)])} {count_true([true, a > 0, false, a == 1])} {bsum(['a', 'b', 'c'])}"
+  out += " {names(["x", "yy", "zzz"])} {pts([P(1, 0.5), P(a + 2, 1.25)])}"
+  let g = grown([4, 5, a])
+  out += " {g.len} {total(g)} {mid([9, 8, 7, 6])} {first([11, 12])} {first(["s", "t"])}"
+  out += " {rec(20)} {twice([1, 2], [3, 4, 5])}"
+  let acc = Acc(100)
+  out += " {sum(acc, [1, 2, 3])}"
+  let ss: [Sum] = [Acc(5)]
+  for s in ss: out += " {sum(s, [a, a])}"
+  let f = fn(xs: [Int]) => total(xs) + 1
+  out += " {f([2, 3])}"
+  var t = 0
+  for i in 0..1000: t += total([i, i * i, -i])
+  out += " {t}"
+  out += " {total([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130])}"
+  print(out)
