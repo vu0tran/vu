@@ -62,7 +62,7 @@ direction. Every other bench/llm program is within 1%. bench/lib and bench/workl
 same C as before. vlint, vtsc, vknip and vgolint (ts/probes, ts/vtests, golint's impcases) generate
 different C but measured within run-to-run noise (about 1-2% here, multithreaded), outputs identical.
 
-Attack rounds (tests/targeted/6500-6527, expected values from Python, all under ASan with
+Attack rounds (tests/targeted/6500-6529, expected values from Python, all under ASan with
 tests/try.sh):
 1. Holders returned, pushed, field moved out, callees stealing/appending/replacing the field: clean.
    A split of a loop element while the text it came from is reassigned in the loop, and a consumed
@@ -124,9 +124,20 @@ tests/try.sh):
    overwrite markers) is created per scope or per variable and isn't changed inside branches; the
    moved state of a variable is the existing per-path snapshot.
 
-After round 7's fixes and the merge of main's Str-key map change, against main's compiler: calc
+8. A fourth review (2,600+ mutated variants of the view tests under the sanitizers held) found two:
+   - A lent-pieces call that also qualified for the own-argument copy (`fn_f__O1`: the argument at
+     its last use) had its arguments coded by value for that copy, then called `__vp`, which takes
+     a pointer: C that didn't compile (6528, the calc pattern of a parser struct over the parameter).
+     The own-argument copy and the region branch now skip a lent-pieces call. On 300k such calls
+     `__vp` runs 243M instructions against `__O1`'s 494M (main's choice).
+   - The walk to a view's roots stopped at depth 8: split loops nested deeper over each other's
+     pieces registered nothing for the innermost piece, a use after free when the text was
+     reassigned there (6529, twelve deep; main too). The walk has no limit now: it visits each
+     variable once, so it ends.
+
+After round 8's fixes and the merge of main's Str-key map change, against main's compiler: calc
 -6.1% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.4% to -4.4% (vu_haiku and
-v2_vu unchanged), lru -1.8% to -4.9%, wordfreq within 1%; outputs identical, RSS unchanged.
+v2_vu unchanged), lru -2.0% to -5.0%, wordfreq within 1%; outputs identical, RSS unchanged.
 
 Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
 the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line

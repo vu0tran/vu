@@ -7659,25 +7659,28 @@ fn soft_root(g: G, v: Int) -> Int:
 # [v] when v isn't such an element.
 fn loop_roots(g: G, v: Int) -> [Int]:
   var out: [Int] = []
-  lr_walk(g, v, 0, &out)
+  var seen: [Int] = []
+  lr_walk(g, v, &out, &seen)
   return out
 
-fn lr_walk(g: G, v: Int, d: Int, var out: [Int]):
-  if v < 0 or d > 8: return
+# (no depth limit: every variable is visited once (seen), so the walk ends however deep loops over
+# each other's pieces nest; a limit of 8 registered nothing for the ninth and lost its copy)
+fn lr_walk(g: G, v: Int, var out: [Int], var seen: [Int]):
+  if v < 0 or has_int(seen, v): return
+  seen.push(v)
   if g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
-    lr_walk(g, g.vars[v].lsrc, d + 1, &out)
+    lr_walk(g, g.vars[v].lsrc, &out, &seen)
     return
-  if has_int(out, v): return
   out.push(v)
   # (a view: every variable it is registered under, not only the first, soft_root's: a lent call's
   # result, pick(a, b), points into a or b)
   for sc in g.scopes:
     for k in 0..sc.softs.len:
-      if sc.softs[k] == v and sc.soft_roots[k] >= 0 and sc.soft_roots[k] != v: lr_walk(g, sc.soft_roots[k], d + 1, &out)
+      if sc.softs[k] == v and sc.soft_roots[k] >= 0 and sc.soft_roots[k] != v: lr_walk(g, sc.soft_roots[k], &out, &seen)
   # (a struct holding views, hold_let: its fields point into the variables it holds them from)
   for sc in g.scopes:
     for k in 0..sc.holds.len:
-      if sc.holds[k] == v and sc.hold_roots[k] >= 0 and sc.hold_roots[k] != v: lr_walk(g, sc.hold_roots[k], d + 1, &out)
+      if sc.holds[k] == v and sc.hold_roots[k] >= 0 and sc.hold_roots[k] != v: lr_walk(g, sc.hold_roots[k], &out, &seen)
 
 # The soft entry just pushed in scope si, a view made from variable src: when src is a for loop's
 # element, another view, or a holder, more entries for the
@@ -13592,7 +13595,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
   if spawn_line == 0 and not (name in g.extern_fns): g.args_fn = name + ""
   # (arguments that move into parameters the function keeps: its copy taking them 'own', oc_prepare)
   var cn = name + ""
-  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
+  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.vp_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
     let om = oc_args(&g, e, name)
     if om != 0:
       let oc = oc_copy(&g, name, om)
@@ -13601,7 +13604,8 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         params = copy_params(g.fns[oc].params)
   # (a call to build in a region, rgn_pick: on after its arguments are made, off before they're dropped)
   var rg = ""
-  if g.rgn_at == e.id and e.id != 0 and spawn_line == 0:
+  # (not a lent-pieces call, vp_let: its __vp copy is called below with the arguments coded here)
+  if g.rgn_at == e.id and e.id != 0 and spawn_line == 0 and not g.vp_ids.get(e.id, false):
     rg = g.rgn_spec + ""
     g.rgn_at = 0
     g.rgn_args = e.id

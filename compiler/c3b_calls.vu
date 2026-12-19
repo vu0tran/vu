@@ -1375,7 +1375,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
   if spawn_line == 0 and not (name in g.extern_fns): g.args_fn = name + ""
   # (arguments that move into parameters the function keeps: its copy taking them 'own', oc_prepare)
   var cn = name + ""
-  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
+  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.vp_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
     let om = oc_args(&g, e, name)
     if om != 0:
       let oc = oc_copy(&g, name, om)
@@ -1384,7 +1384,8 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         params = copy_params(g.fns[oc].params)
   # (a call to build in a region, rgn_pick: on after its arguments are made, off before they're dropped)
   var rg = ""
-  if g.rgn_at == e.id and e.id != 0 and spawn_line == 0:
+  # (not a lent-pieces call, vp_let: its __vp copy is called below with the arguments coded here)
+  if g.rgn_at == e.id and e.id != 0 and spawn_line == 0 and not g.vp_ids.get(e.id, false):
     rg = g.rgn_spec + ""
     g.rgn_at = 0
     g.rgn_args = e.id
