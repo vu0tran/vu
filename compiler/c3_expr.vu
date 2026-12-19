@@ -3831,13 +3831,14 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
         rc = move_place(&g, r.p, e.line)
         g.hold_skip = -1
         if rc.startswith("VU_MV("):
-          # (the views go on in the field: the list's own entries, moved, no longer copy them)
+          # (the views go on in the field, under the same flag. The list's own entries stay: this may be
+          # one branch of several, and on the others the list is still there to copy. Where it moved,
+          # it's empty, and its copy (own_views_code) does nothing and leaves the flag for the field's)
           var q = 0
           while q < at.len:
             g.hold_got_f.push("." + cf(fname))
             g.hold_got_r.push(g.scopes[at[q]].soft_roots[at[q + 1]])
             g.hold_got_o.push(g.scopes[at[q]].soft_owns[at[q + 1]] + "")
-            g.scopes[at[q]].soft_roots[at[q + 1]] = -1
             q += 2
           let pd = g.vars[lv].pdrop
           if pd != "" and g.hold_got_p == "": g.hold_got_p = pd[0..find_byte(pd, '|', 0)] + "|." + cf(fname)

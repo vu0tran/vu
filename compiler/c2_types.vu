@@ -2464,25 +2464,34 @@ fn loop_roots(g: G, v: Int) -> [Int]:
 fn lr_walk(g: G, v: Int, d: Int, var out: [Int]):
   if v < 0 or d > 8: return
   if g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
-    lr_walk(g, soft_root(g, g.vars[v].lsrc), d + 1, &out)
+    lr_walk(g, g.vars[v].lsrc, d + 1, &out)
     return
   if has_int(out, v): return
   out.push(v)
+  # (a view: every variable it is registered under, not only the first, soft_root's: a lent call's
+  # result, pick(a, b), points into a or b)
+  for sc in g.scopes:
+    for k in 0..sc.softs.len:
+      if sc.softs[k] == v and sc.soft_roots[k] >= 0 and sc.soft_roots[k] != v: lr_walk(g, sc.soft_roots[k], d + 1, &out)
   # (a struct holding views, hold_let: its fields point into the variables it holds them from)
   for sc in g.scopes:
     for k in 0..sc.holds.len:
       if sc.holds[k] == v and sc.hold_roots[k] >= 0 and sc.hold_roots[k] != v: lr_walk(g, sc.hold_roots[k], d + 1, &out)
 
-# The soft entry just pushed in scope si: when its root is a for loop's element, more entries for the
+# The soft entry just pushed in scope si, a view made from variable src: when src is a for loop's
+# element, another view, or a holder, more entries for the
 # same view under the variables that element's bytes may belong to (loop_roots), which may change
 # while the loop runs (`text = ...` in a loop over text.split("\n")'s lines: a view of a line copied
 # nothing, then pointed into the old text, freed)
-fn soft_chain(var g: G, si: Int):
+fn soft_chain(var g: G, si: Int, src: Int):
   let k = g.scopes[si].softs.len - 1
   if k < 0: return
   let r = g.scopes[si].soft_roots[k]
-  if r < 0: return
-  for lr in loop_roots(g, r):
+  if r < 0 or src < 0: return
+  var lrs = loop_roots(g, src)
+  for x in loop_roots(g, r):
+    if not has_int(lrs, x): lrs.push(x)
+  for lr in lrs:
     if lr != r:
       while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
       g.scopes[si].softs.push(g.scopes[si].softs[k])
@@ -2674,7 +2683,8 @@ fn soft_copy_code(vc: Str, own: Str, hv: Str) -> Str:
 # A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
 fn own_views_code(lc: Str, own: Str) -> Str:
   let fl = own[1..own.len]
-  return "if (" + fl + ") {{ vu_own_strs(" + lc + ".data, " + lc + ".len); " + fl + " = false; }}"
+  # (a list moved into a held field, hold_let, is left empty: its copy leaves the flag to the field's)
+  return "if (" + fl + " && " + lc + ".data) {{ vu_own_strs(" + lc + ".data, " + lc + ".len); " + fl + " = false; }}"
 
 # List v (a list of views) is about to be moved: its pieces are copied first
 fn own_list_views(var g: G, v: Int):

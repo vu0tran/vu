@@ -62,7 +62,7 @@ direction. Every other bench/llm program is within 1%. bench/lib and bench/workl
 same C as before. vlint, vtsc, vknip and vgolint (ts/probes, ts/vtests, golint's impcases) generate
 different C but measured within run-to-run noise (about 1-2% here, multithreaded), outputs identical.
 
-Attack rounds (tests/targeted/6500-6524, expected values from Python, all under ASan with
+Attack rounds (tests/targeted/6500-6527, expected values from Python, all under ASan with
 tests/try.sh):
 1. Holders returned, pushed, field moved out, callees stealing/appending/replacing the field: clean.
    A split of a loop element while the text it came from is reassigned in the loop, and a consumed
@@ -105,9 +105,28 @@ tests/try.sh):
      taken arm ran the move's copies, so receivers got views of the old text (6523). The copies now
      come before vu_select for every send arm; a list of views the same (6524, which held already).
 
-After round 6's fixes and the merge of main's Str-key map change, against main's compiler: calc
--5.9% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.3% to -4.3% (vu_haiku and
-v2_vu unchanged), lru -1.9% to -4.7%, wordfreq within 1%; outputs identical, RSS unchanged.
+7. A third review found three more, all fixed:
+   - Moving a list of views into a held struct on one path (an `if` branch, before an early return)
+     cleared the list's view entries for every path after it, at compile time: on the other branch,
+     reassigning the text no longer copied the pieces (wrong output, a use after free; 6525). The
+     entries now stay. Where the list moved it is empty, and its copy (`if (fl && t.data)`) leaves
+     the shared flag to the field's. 6525 tests if/else, an early return, a match arm, a loop that
+     breaks, and the list moved in an `and` operand, an if expression and an `else` fallback.
+   - A view with two roots (built from `pick(a, b)`, a lent call's result that can point into either)
+     was protected only under the first (`soft_root`): writing b left lent pieces, splits, slices and
+     split-loop pieces dangling (6526; the split cases fail on main too). The roots a derived view is
+     registered under now come from walking every soft entry of its source (`lr_walk`), and
+     `soft_chain` takes the source variable, not its first root.
+   - `let p: P? = P(s, 0)` and `let p: Named = P(s, 0)` were held, and the copy code wrote `.f_s` on
+     the box: C that didn't compile. A let with a declared type other than the struct isn't held
+     (6527, with enum payloads, Shared and a generic function, which move and so copy).
+   Not reviewed again: other compile-time state the change mutates (holds, pdrop, copy slots, the
+   overwrite markers) is created per scope or per variable and isn't changed inside branches; the
+   moved state of a variable is the existing per-path snapshot.
+
+After round 7's fixes and the merge of main's Str-key map change, against main's compiler: calc
+-6.1% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.4% to -4.4% (vu_haiku and
+v2_vu unchanged), lru -1.8% to -4.9%, wordfreq within 1%; outputs identical, RSS unchanged.
 
 Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
 the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line

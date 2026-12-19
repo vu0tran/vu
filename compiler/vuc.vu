@@ -7665,25 +7665,34 @@ fn loop_roots(g: G, v: Int) -> [Int]:
 fn lr_walk(g: G, v: Int, d: Int, var out: [Int]):
   if v < 0 or d > 8: return
   if g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
-    lr_walk(g, soft_root(g, g.vars[v].lsrc), d + 1, &out)
+    lr_walk(g, g.vars[v].lsrc, d + 1, &out)
     return
   if has_int(out, v): return
   out.push(v)
+  # (a view: every variable it is registered under, not only the first, soft_root's: a lent call's
+  # result, pick(a, b), points into a or b)
+  for sc in g.scopes:
+    for k in 0..sc.softs.len:
+      if sc.softs[k] == v and sc.soft_roots[k] >= 0 and sc.soft_roots[k] != v: lr_walk(g, sc.soft_roots[k], d + 1, &out)
   # (a struct holding views, hold_let: its fields point into the variables it holds them from)
   for sc in g.scopes:
     for k in 0..sc.holds.len:
       if sc.holds[k] == v and sc.hold_roots[k] >= 0 and sc.hold_roots[k] != v: lr_walk(g, sc.hold_roots[k], d + 1, &out)
 
-# The soft entry just pushed in scope si: when its root is a for loop's element, more entries for the
+# The soft entry just pushed in scope si, a view made from variable src: when src is a for loop's
+# element, another view, or a holder, more entries for the
 # same view under the variables that element's bytes may belong to (loop_roots), which may change
 # while the loop runs (`text = ...` in a loop over text.split("\n")'s lines: a view of a line copied
 # nothing, then pointed into the old text, freed)
-fn soft_chain(var g: G, si: Int):
+fn soft_chain(var g: G, si: Int, src: Int):
   let k = g.scopes[si].softs.len - 1
   if k < 0: return
   let r = g.scopes[si].soft_roots[k]
-  if r < 0: return
-  for lr in loop_roots(g, r):
+  if r < 0 or src < 0: return
+  var lrs = loop_roots(g, src)
+  for x in loop_roots(g, r):
+    if not has_int(lrs, x): lrs.push(x)
+  for lr in lrs:
     if lr != r:
       while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
       g.scopes[si].softs.push(g.scopes[si].softs[k])
@@ -7875,7 +7884,8 @@ fn soft_copy_code(vc: Str, own: Str, hv: Str) -> Str:
 # A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
 fn own_views_code(lc: Str, own: Str) -> Str:
   let fl = own[1..own.len]
-  return "if (" + fl + ") {{ vu_own_strs(" + lc + ".data, " + lc + ".len); " + fl + " = false; }}"
+  # (a list moved into a held field, hold_let, is left empty: its copy leaves the flag to the field's)
+  return "if (" + fl + " && " + lc + ".data) {{ vu_own_strs(" + lc + ".data, " + lc + ".len); " + fl + " = false; }}"
 
 # List v (a list of views) is about to be moved: its pieces are copied first
 fn own_list_views(var g: G, v: Int):
@@ -11990,13 +12000,14 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
         rc = move_place(&g, r.p, e.line)
         g.hold_skip = -1
         if rc.startswith("VU_MV("):
-          # (the views go on in the field: the list's own entries, moved, no longer copy them)
+          # (the views go on in the field, under the same flag. The list's own entries stay: this may be
+          # one branch of several, and on the others the list is still there to copy. Where it moved,
+          # it's empty, and its copy (own_views_code) does nothing and leaves the flag for the field's)
           var q = 0
           while q < at.len:
             g.hold_got_f.push("." + cf(fname))
             g.hold_got_r.push(g.scopes[at[q]].soft_roots[at[q + 1]])
             g.hold_got_o.push(g.scopes[at[q]].soft_owns[at[q + 1]] + "")
-            g.scopes[at[q]].soft_roots[at[q + 1]] = -1
             q += 2
           let pd = g.vars[lv].pdrop
           if pd != "" and g.hold_got_p == "": g.hold_got_p = pd[0..find_byte(pd, '|', 0)] + "|." + cf(fname)
@@ -19891,7 +19902,7 @@ fn s_let(var g: G, n: Node) -> Bool:
       soft_path_push(&g, si, r.p)
       let k = g.scopes[si].soft_paths.len - 1
       if g.scopes[si].soft_paths[k] != "?": g.scopes[si].soft_paths[k] = "@" + g.scopes[si].soft_paths[k]
-      soft_chain(&g, si)
+      soft_chain(&g, si, r.p.root)
       return false
     if r.p.ok and not is_copy(g, r.ty) and r.ty != "Str" and (not r.p.is_name or g.vars[r.p.root].kind != "local" or g.vars[r.p.root].frozen.len > 0):
       # The value can't be moved (it's part of something, or borrowed), so `let` names it instead:
@@ -19977,6 +19988,8 @@ fn hold_ok(g: G, b: Node, i: Int) -> Bool:
   if st.op == "take" or st.kids.len != 1 or st.name == "_": return false
   let e = st.kids[0]
   if e.k != "call" or e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.structs) or lookup(g, e.kids[0].name) >= 0: return false
+  # (a declared type other than the struct's, P? or an interface, boxes it: its fields aren't the place's)
+  if st.ty != "" and st.ty != e.kids[0].name: return false
   for j in i + 1..b.kids.len:
     if hold_captured(b.kids[j], st.name): return false
   return true
@@ -20055,7 +20068,7 @@ fn vp_let(var g: G, n: Node, ty: Str, j: Int) -> Bool:
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push("!" + fl)
   soft_path_push(&g, si, b)
-  soft_chain(&g, si)
+  soft_chain(&g, si, b.root)
   return false
 
 # var xs: [T] = [] (an empty list a function fills): a static of the site holding the capacity its
@@ -20236,7 +20249,7 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push(ot)
   soft_path_push(&g, si, b)
-  soft_chain(&g, si)
+  soft_chain(&g, si, b.root)
   return false
 
 # A string view's source path (soft_path), kept beside it in scope si: a view of a view counts as "?"
@@ -20279,7 +20292,7 @@ fn vr_let(var g: G, n: Node, roots: [Int]) -> Bool:
     g.scopes[si].soft_roots.push(soft_root(g, r))
     g.scopes[si].soft_owns.push(ot)
     g.scopes[si].soft_paths.push(sps[j] + "")
-    soft_chain(&g, si)
+    soft_chain(&g, si, r)
   return false
 
 # For each of vr_roots(e)'s roots in order, the path under it the lent string may point into: where
@@ -20422,7 +20435,7 @@ fn split_let(var g: G, n: Node) -> Bool:
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push("!" + fl)
   soft_path_push(&g, si, b)
-  soft_chain(&g, si)
+  soft_chain(&g, si, b.root)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
@@ -21145,7 +21158,7 @@ fn vl_hold(var g: G, e: Node, t: Str, roots: [VlRoot], name: Str, line: Int) -> 
     g.scopes[si].soft_roots.push(r.root)
     g.scopes[si].soft_owns.push("#" + ot + "|" + mg(g, t))
     g.scopes[si].soft_paths.push("@" + r.path)
-    soft_chain(&g, si)
+    soft_chain(&g, si, r.root)
   return vc
 
 # let x = f(...) with a lending copy, the rest of the block only reading x (vl_lets): x is a lent view.
@@ -28023,7 +28036,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   # own copy, which the same write makes)
   # (a for var piece too: the body may put a string of its own there, which the copy takes as it is)
   if root >= 0 and kind != "codes":
-    let lrs = loop_roots(g, soft_root(g, root))
+    let lrs = loop_roots(g, root)
     var need = false
     for r in lrs:
       if r != root: need = true

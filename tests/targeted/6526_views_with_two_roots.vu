@@ -1,0 +1,45 @@
+# attack: views made from a lent call's result that may point into either argument (pick(a, b)): lent pieces, a split, a slice, and a split loop's pieces, with b and then a reassigned: each must be copied when either changes (only the first root was followed before)
+# expect: output aacccccccccccccccccccccc!bbaaa|aaa,bbb,ccc!,;xxzzzzzzzzzzzzzzzzzzzzzz!yyxxx|xxx,yyy,zzz!,
+type H:
+  s: Str
+  n: Int
+
+fn pick(a: Str, b: Str, c: Bool) -> Str:
+  if c: return a
+  return b
+
+fn toks(s: Str) -> [Str]:
+  var out: [Str] = []
+  var st = 0
+  for i in 0..s.len:
+    if s[i] == ',':
+      out.push(s[st..i])
+      st = i + 1
+  out.push(s[st..s.len])
+  return out
+
+fn run(e: Str, c: Bool) -> Str:
+  var a = "aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbb,cccccccccccccccccccccc" + e
+  var b = "xxxxxxxxxxxxxxxx,yyyyyyyyyyyyyyyyyyyyyy,zzzzzzzzzzzzzzzzzzzzzz" + e
+  var res = ""
+  let x = pick(a, b, c)
+  let t = toks(x)
+  let parts = x.split(",")
+  let w = x[0..3]
+  b = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ" + e
+  a = "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR" + e
+  res += t[0][0..2] + t[2] + parts[1][0..2] + w + "|"
+  var a2 = "aaa,bbb,ccc" + e
+  var b2 = "xxx,yyy,zzz" + e
+  let y = pick(a2, b2, c)
+  var n = 0
+  for v in y.split(","):
+    b2 = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq{n}" + e
+    a2 = "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr{n}" + e
+    res += v + ","
+    n += 1
+  return res
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  print(run(e, true) + ";" + run(e, false))
