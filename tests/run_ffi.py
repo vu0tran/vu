@@ -337,11 +337,13 @@ else:
 # objects made by clang for aarch64 and x86-64 Linux from the .c files there, read with llvm-objdump,
 # whose ELF output has GNU objdump's form; the .gnu.h files are GNU objdump -h's form): a C library
 # function under a symbol version (free@GLIBC_2.17), one that reallocates or reads a buffer it's given,
-# and code in a section of its own turn carving off; plain calls keep it.
+# and code in a section of its own turn carving off; plain calls keep it, and so does a relocation to a
+# section with no symbol at its start and no offset (.rodata.str1.1: once read past the target's end).
 E = os.path.join(D, 'elf')
 for name, want in [('symver_a64', 'carve off: free'), ('symver_x64', 'carve off: free'), ('plain_a64', 'carve kept'),
                    ('usable_a64', 'carve off: malloc_usable_size'), ('getline_x64', 'carve off: getline'),
-                   ('section_x64', 'carve off: code in a section of its own, vucode')]:
+                   ('section_x64', 'carve off: code in a section of its own, vucode'),
+                   ('bare_x64', 'carve kept')]:
     for h in ['.h', '.gnu.h']:
         hp = os.path.join(E, name + h)
         if not os.path.exists(hp):

@@ -507,6 +507,8 @@ maps (152 bytes each; a layout change too large for 2.9%); the auto-parallel pip
 std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%). Found on the way, a
 tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
 whose only file is a `_test.go`.
+- A relocation to a bare section with no symbol at its start (`.rodata.str1.1`, as `-ffunction-sections -fdata-sections` objects have on Linux) panicked the scan: it read the sign after the target's name past its end (CI part 7, vgolint's split build). The sign is read only when there is one; tests/ffi/elf/bare_x64 is the saved object.
+
 ## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
 
 A profile of bench/workloads/lru (a 5,000-key `{Str: Int}` cache that removes one key and adds one on

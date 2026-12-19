@@ -11526,10 +11526,11 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
           if tg[e] == '-': add = 0
         var si = gs_sym_at(syms, sidx, name, add)
         # (x86's PC-relative ones are written as the place minus 4: `.text+0x1c` for 0x20)
-        if (si < 0 or syms[si].addr != add) and tg[e] == '+' and (f[1].find("PC32", 0) >= 0 or f[1].find("PLT32", 0) >= 0):
+        let plus = e < tg.len and tg[e] == '+'
+        if (si < 0 or syms[si].addr != add) and plus and (f[1].find("PC32", 0) >= 0 or f[1].find("PLT32", 0) >= 0):
           let s4 = gs_sym_at(syms, sidx, name, add + 4)
           if s4 >= 0 and syms[s4].addr == add + 4: si = s4
-        if si >= 0 and (syms[si].addr == add or (syms[si].addr == add + 4 and tg[e] == '+')) and not gs_anon(syms[si].name):
+        if si >= 0 and (syms[si].addr == add or (syms[si].addr == add + 4 and plus)) and not gs_anon(syms[si].name):
           rl.push(GObjRel(cur + "", gs_hex(f[0]), f[1] + "", syms[si].name + "", true))
         else:
           rl.push(GObjRel(cur + "", gs_hex(f[0]), f[1] + "", name, false))
