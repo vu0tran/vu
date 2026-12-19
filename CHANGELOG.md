@@ -108,6 +108,30 @@ run_memory 15 passed; run_ffi (LSan off: it doesn't work on macOS arm64) 62 pass
 passed, 1 failed: 5450_solo_overflow_flush timed out (rc 124) in its split build at a load average
 of ~28; it has no enums, and built split again afterwards it panics as expected in 0.16-0.28 s
 ("split and whole the same: 1832 programs").
+## The pipeline benchmark: one realistic program as the headline number
+
+`bench/pipeline/` is an order-processing batch job, written to exercise many kinds of work in one
+ordinary program. It generates a day of shop data from a seed (a 50,000-product CSV catalog, 1M JSON-line
+orders, a warehouse graph, 300 rules in a small expression language), then runs ten stages: parse, validate,
+join and group, sort and rank, graph routing, statistics, text with regexes, a rules engine, a JSON report
+with hashing and dedupe, and per-region parallel loops for two of the stages. It prints one checksum line.
+
+- **The spec:** `SPEC.md` (773 lines) defines it completely. A Python version written from the spec alone
+  matched every stage at N=1000 on its first run.
+- **The reference:** `rust/` (std only).
+- **The Vu version:** `vu/pipeline.vu` was written by a separate agent that saw only SPEC.md and Vu's public
+  docs, so it is code the optimizer hasn't been shaped around. It matched both expected checksums and every
+  stage line at 1 thread and at all threads.
+- **The score:** `run.sh` builds both, checks the line, and reports instructions retired (the score), wall
+  time and peak memory.
+
+First numbers (M1 Max, load average ~50, best of 2): **Vu 45.4G instructions, 5.1 s, 670 MB; Rust 27.0G, 3.1 s,
+794 MB.** Vu runs 1.68x Rust's instructions on it.
+
+Also: run_targeted.sh's build timeout goes from 60 s to 180 s. A sanitizer build of a program using std/re takes
+8–9 s here (12 runs each of 1053 and 6435, no outliers). It passed 60 s on busy CI machines twice (#213 and
+#224), where it was reported as a compiler hang.
+
 ## Carved buffers and the x28 register decided on the glue as compiled
 
 Where the time went in the four large Vu programs (macOS `sample` on bigger copies of their workloads,
