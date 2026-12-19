@@ -1,0 +1,36 @@
+# attack: 48 tasks at once, each building and dropping lists and strings of its own sizes phase after phase (each thread's walk sees only its own lists), with a par loop inside every phase of the main thread
+# expect: output 115184000
+fn worker(id: Int, own done: Chan[Int]):
+  var t = 0
+  for ph in 0..12:
+    let n = 1 + (id * 5 + ph * 11) % 90
+    var b: [[Int]] = []
+    var ss: [Str] = []
+    for i in 0..500:
+      var l: [Int] = []
+      for k in 0..n: l.push(id + i + k)
+      b.push(l)
+      var s = ""
+      for k in 0..n % 40 + 1: s += chr(97 + (id + k) % 26)
+      ss.push(s)
+    for l in b: t = (t + l[l.len - 1]) % 1000000007
+    for s in ss: t = (t + s.len) % 1000000007
+  done.send(t)
+
+fn main() throws:
+  let done: Chan[Int] = chan(48)
+  for id in 0..48:
+    spawn worker(id, done.share())
+  var total = 0
+  for ph in 1..9:
+    var rows: [[[Int]]] = []
+    for i in 0..40: rows.push([])
+    par for i in 0..40:
+      for j in 0..300:
+        var l: [Int] = []
+        for k in 0..ph * 9 + i % 5: l.push(j + k)
+        rows[i].push(l)
+    for r in rows:
+      for l in r: total = (total + l[l.len - 1]) % 1000000007
+  for id in 0..48: total = (total + done.recv()?) % 1000000007
+  print("{total}")
