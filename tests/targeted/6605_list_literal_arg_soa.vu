@@ -1,0 +1,18 @@
+# attack: a list literal of plain structs lent to a function whose [P] parameter the struct-of-arrays rewrite splits: the literal must be split too, not put on the stack as a [P]
+# expect: output 2 15 3
+type P:
+  x, y: Int
+
+fn find(xs: [P], x: Int) -> Int:
+  for p in xs:
+    if p.x == x: return p.y
+  return 0
+
+fn sumy(xs: [P]) -> Int:
+  var t = 0
+  for p in xs: t += p.y
+  return t
+
+fn main():
+  let a = args().len
+  print("{find([P(1, 1), P(2, 2)], 2)} {sumy([P(0, 4), P(1, 5), P(2, 6)])} {sumy([P(a, 1), P(0, 2)])}")

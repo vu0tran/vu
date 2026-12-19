@@ -1,0 +1,33 @@
+# attack: chains of holders over a loop's line (a struct of lent pieces of a held field, a holder of a held field, a holder of each piece and a chars loop over it) while the text the line came from is reassigned in the innermost loop
+# expect: output aaaab,bbbab,ccccd,dddcd,eeeef!,fffef!,!!!ef!,
+type P:
+  s: Str
+  i: Int
+
+type C:
+  toks: [Str]
+  pos: Int
+
+fn tok(s: Str) -> [Str]:
+  var out: [Str] = []
+  for i in 0..s.len: out.push(s[i..i + 1])
+  return out
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var res = ""
+  var text = "ab,cd,ef" + e
+  let lines = text.split(",")
+  var n = 0
+  for x in lines:
+    let p = P(x, 0)
+    if p.i == 9: break
+    let c = C(tok(p.s), 0)
+    let q = P(p.s, 1)
+    for t in c.toks:
+      let r = P(t, 2)
+      for u in r.s.chars():
+        text = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{n}" + e
+        n += 1
+        res += u + t + r.s + q.s + ","
+  print(res)

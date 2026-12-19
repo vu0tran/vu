@@ -1,0 +1,21 @@
+# attack: a list of split pieces sent through a select arm, then the text reassigned: the pieces copied before the channel holds them
+# expect: output al be,ga de,ep ze!|zz0,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy1!|zz1,yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy2!|
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var text = "al be,ga de,ep ze" + e
+  let ch: Chan[[Str]] = chan(10)
+  var n = 0
+  for k in 0..3:
+    let parts = text.split(",")
+    if n == 99: break
+    select:
+      ch.send(parts):
+        n += 1
+      timeout 1.0:
+        n += 100
+    text = "zz{k},yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy{n}" + e
+  var res = ""
+  for i in 0..n:
+    let q = ch.recv() else []
+    res += ",".join(q) + "|"
+  print(res)

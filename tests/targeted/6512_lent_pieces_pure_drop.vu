@@ -1,0 +1,54 @@
+# attack: pure drop (only the buffer freed while every piece is a view): a tokenizer that also pushes built text is never pure; pieces popped and pushed back, moved into another list, a throwing tokenizer failing midway
+# expect: output hashb29 c3 hashb0,dd,bang at 12,hashb1,dd,12,hashb2,dd,12,hashb3,dd,bang at 12,hashb4,dd,12,hashb5,dd,12,hashb6,dd,bang at 12,hashb7,dd,12,hashb8,dd,12,hashb9,dd,bang at 12,hashb10,dd,15,hashb11,dd,15,hashb12,dd,bang at 15,hashb13,dd,15,hashb14,dd,15,hashb15,dd,bang at 15,hashb16,dd,15,hashb17,dd,15,hashb18,dd,bang at 15,hashb19,dd,15,hashb20,dd,15,hashb21,dd,bang at 15,hashb22,dd,15,hashb23,dd,15,hashb24,dd,bang at 15,hashb25,dd,15,hashb26,dd,15,hashb27,dd,bang at 15,hashb28,dd,15,hashb29,dd,15,
+fn tok(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    if s[i] == ' ':
+      i += 1
+      continue
+    var j = i
+    while j < s.len and s[j] != ' ': j += 1
+    if s[i] == '#': out.push("hash" + s[i + 1..j])
+    else: out.push(s[i..j])
+    i = j
+  return out
+
+fn tok2(s: Str) -> [Str] throws:
+  var out: [Str] = []
+  for i in 0..s.len:
+    if s[i] == '!': fail "bang at {i}"
+    out.push(s[i..i + 1])
+  return out
+
+fn first_owned(s: Str) -> Str:
+  var t = tok(s)
+  let x = t.pop()
+  t.push(x + "")
+  return t[t.len - 1]
+
+fn moved(s: Str) -> [Str]:
+  let t = tok(s)
+  var out: [Str] = []
+  for x in t: out.push(x)
+  return out
+
+fn count(s: Str) -> Int throws:
+  let t = tok2(s)?
+  return t.len
+
+fn main():
+  var res = ""
+  var keep: [[Str]] = []
+  for i in 0..30:
+    let s = "a{i} #b{i} c{i}" + " dd"
+    let t = tok(s)
+    res += t[1] + ","
+    res += first_owned(s) + ","
+    keep.push(moved(s))
+    match count(s + "!x" if i % 3 == 0 else s):
+      ok(n): res += "{n},"
+      err(m): res += m + ","
+  var junk: [Str] = []
+  for i in 0..300: junk.push("jjjjjjjjjjjjjjjjjjjjjjjjjjjjj{i}")
+  print("{keep[29][1]} {keep[3][2]} {res}")

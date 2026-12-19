@@ -1,0 +1,15 @@
+# attack: a whitespace-free split of a lent field view looped over while the field is reassigned in the loop
+# expect: output alpha|beta|gamma|delta|more|
+type O:
+  s: Str
+fn main():
+  var outs = ""
+  var o = O("alpha,beta,gamma,delta" + "")
+  o.s += ",more"
+  let t = o.s
+  var k = 0
+  for w in t.split(","):
+    o.s = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{k}"
+    k += 1
+    outs += w + "|"
+  print(outs)

@@ -1,0 +1,47 @@
+# attack: a struct holding a view of its function's Str parameter is returned, pushed through a var list, its field returned, read-only-viewed and returned, and passed to an own parameter: each takes its own copy before the parameter's caller frees the text
+# expect: output abc2def-14 abc5def-35 8 abc2def-14 abc2def-14! abc49def-343! 200
+type P:
+  s: Str
+  i: Int
+
+fn mk(line: Str) -> P:
+  var p = P(line, 0)
+  p.i += 1
+  return p
+
+fn mk2(line: Str, var keep: [P]):
+  var p = P(line, 7)
+  p.i += 1
+  keep.push(p)
+
+fn take_s(line: Str) -> Str:
+  var p = P(line, 0)
+  p.i += 2
+  return p.s
+
+fn take_s2(line: Str) -> Str:
+  let p = P(line, 0)
+  let x = p.s
+  return x
+
+fn eat(own s: Str) -> Str:
+  return s + "!"
+
+fn take_s3(line: Str) -> Str:
+  var p = P(line, 0)
+  p.i += 1
+  return eat(p.s)
+
+fn main():
+  var keep: [P] = []
+  var outs: [Str] = []
+  for i in 0..50:
+    let s = "abc{i}def" + "-" + "{i * 7}"
+    keep.push(mk(s))
+    mk2(s, &keep)
+    outs.push(take_s(s))
+    outs.push(take_s2(s))
+    outs.push(take_s3(s))
+  var junk: [Str] = []
+  for i in 0..200: junk.push("zzzzzzzzzzzzzzzz{i}")
+  print("{keep[5].s} {keep[11].s} {keep[11].i} {outs[7]} {outs[8]} {outs[149]} {junk.len}")

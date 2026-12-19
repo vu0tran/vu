@@ -1,0 +1,45 @@
+# attack: a holder captured by a closure, spawned to a task with an own parameter, shared, and moved to another let: copies where it leaves
+# expect: output 292 t0-0/4 t9-81/4 t7-49 10 t0-05,t0-0,t1-15,t1-1,t2-45,t2-4,t3-95,t3-9,t4-165,t4-16,t5-255,t5-25,t6-365,t6-36,t7-495,t7-49,t8-645,t8-64,t9-815,t9-81,t10-1005,t10-100,t11-1215,t11-121,t12-1445,t12-144,t13-1695,t13-169,t14-1965,t14-196,t15-2255,t15-225,t16-2565,t16-256,t17-2895,t17-289,t18-3245,t18-324,t19-3615,t19-361,
+type P:
+  s: Str
+  i: Int
+
+fn w(own p: P, own out: Chan[Str]):
+  out.send(p.s + "/{p.i}")
+
+fn viaclos(line: Str) -> Str:
+  var p = P(line, 2)
+  let f = fn(k: Int) => p.s + "{k}"
+  return f(5)
+
+fn viachan(line: Str, ch: Chan[Str]):
+  var p = P(line, 3)
+  p.i += 1
+  spawn w(p, ch.share())
+
+fn viashare(line: Str) -> Shared[P]:
+  var p = P(line, 9)
+  p.i += 1
+  return share(p)
+
+fn viaown(line: Str) -> Str:
+  var p = P(line, 1)
+  let q = p
+  return q.s
+
+fn main():
+  var res = ""
+  var shs: [Shared[P]] = []
+  let ch: Chan[Str] = chan(100)
+  for i in 0..20:
+    let s = "t{i}-" + "{i * i}"
+    res += viaclos(s) + ","
+    viachan(s, ch)
+    shs.push(viashare(s))
+    res += viaown(s) + ","
+  var got: [Str] = []
+  for i in 0..20: got.push(ch.recv() else "?")
+  got.sort()
+  var junk: [Str] = []
+  for i in 0..300: junk.push("jjjjjjjjjjjjjjjjjjjjjjjjjjjjj{i}")
+  print("{res.len} {got[0]} {got[19]} {shs[7].value.s} {shs[7].value.i} {res}")
