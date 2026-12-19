@@ -44606,6 +44606,22 @@ fn gs_sym_at(syms: [GObjSym], idx: {Str: [Int]}, sec: Str, addr: Int) -> Int:
     k -= 1
   return best
 
+# (for VU_GLUE_WHY=2: the symbols nearest below and above addr in sec, or the sections that have any)
+fn gs_near(syms: [GObjSym], idx: {Str: [Int]}, sec: Str, addr: Int) -> Str:
+  if not (sec in idx):
+    var ss: [Str] = []
+    for k, _ in idx:
+      if ss.len < 12: ss.push(k + "")
+    return "no symbols in " + sec + "; sections with symbols: " + join(ss, " ")
+  var below = ""
+  var above = ""
+  for v in idx[sec]:
+    let a = v >> 20
+    let i = v & 1048575
+    if a <= addr: below = syms[i].name + " at {a}"
+    elif above == "": above = syms[i].name + " at {a}"
+  return "below: " + (below if below != "" else "none") + ", above: " + (above if above != "" else "none")
+
 # (the defined symbols of each section, sorted by address, for gs_sym_at)
 fn gs_sym_index(syms: [GObjSym]) -> {Str: [Int]}:
   var idx: {Str: [Int]} = {}
@@ -44738,8 +44754,9 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
   # neither mode)
   let main_text = "__TEXT,__text" if macho else ".text"
   for s, _ in code:
-    # (and gcc's own parts of the text when it optimizes: cold paths, startup code)
-    if s != main_text and not s.endswith("vucb" + tag) and not (not macho and s in [".text.unlikely", ".text.hot", ".text.startup", ".text.exit"]) and not (macho and s in ["__TEXT,__text_cold", "__TEXT,__text_hot", "__TEXT,__text_startup", "__TEXT,__text_exit"]):
+    # (and gcc's own parts of the text when it optimizes: cold paths, startup code; LLVM's on ELF end
+    # with a dot, `.text.unlikely.` for a cold function)
+    if s != main_text and not s.endswith("vucb" + tag) and not (not macho and s in [".text.unlikely", ".text.hot", ".text.startup", ".text.exit", ".text.unlikely.", ".text.hot.", ".text.startup.", ".text.exit.", ".text.split."]) and not (macho and s in ["__TEXT,__text_cold", "__TEXT,__text_hot", "__TEXT,__text_startup", "__TEXT,__text_exit"]):
       if cwhy == "": cwhy = "code in a section of its own, " + s
       if xwhy == "": xwhy = "code in a section of its own, " + s
   # (the symbols)
@@ -44767,8 +44784,10 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
       cur = ln[24..e] if e > 24 else ""
       continue
     if not macho and ln.startswith("RELOCATION RECORDS FOR ["):
+      # (the section's whole name, `[.text]`: its first character once fell off, and no relocation
+      # matched a symbol's section, so on ELF the runtime's code all counted as the glue's)
       let e = find_last(ln, "]")
-      cur = ln[25..e] if e > 25 else ""
+      cur = ln[24..e] if e > 24 else ""
       continue
     if cur == "": continue
     var f = gs_fields(ln)
@@ -45007,7 +45026,7 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
       if tc == "mmap" and not gs_branch(r.kind) and xwhy == "": xwhy = "mmap as a value"
       if gs_carve_sym(tc) and cwhy == "":
         cwhy = tc
-        out.note = tc + " from " + (syms[si].name + " (" + syms[si].sec + ", own {own[si]}, at {syms[si].addr})" if si >= 0 else "no symbol") + ", relocation at " + r.sec + "+{r.off}"
+        out.note = tc + " from " + (syms[si].name + " (" + syms[si].sec + ", own {own[si]}, at {syms[si].addr})" if si >= 0 else "no symbol (" + gs_near(syms, sidx, r.sec, r.off) + ")") + ", relocation at " + r.sec + "+{r.off}"
       if not gs_carve_ok(tc) and not (tc in out.unknownc): out.unknownc.push(tc + "")
       if not gs_x28_sym(tc) and not (tc in out.unknown): out.unknown.push(tc + "")
       if not gs_branch(r.kind) and not (tc in out.xvals): out.xvals.push(tc + "")

@@ -454,6 +454,17 @@ The Linux gate (PR #213 at ab935077d, parts 11, 13, 14):
     ELF), and VU_GLUE_WHY=2 says which relocation turned carving off, from which symbol and whose; a
     scan that couldn't compile says its first error with VU_GLUE_WHY=1. run_ffi's release builds run
     with VU_GLUE_WHY=2, so the next Linux run shows it.
+- The run after that (clang on Linux, read with GNU objdump) showed 48's carving turned off by "realloc
+  from no symbol, relocation at text+1433". The ELF relocation parser took a section's name one
+  character late (`[.text]` read as `text`), so no relocation matched a symbol's section and all the
+  runtime's code counted as the glue's: carving off for any glue on ELF, 56 included (its scan with
+  VU_MALLOC_H then failed the same way). Fixed, and LLVM's names for its cold and hot parts on ELF
+  (`.text.unlikely.`, with a dot) count as code, as gcc's do. VU_GLUE_WHY=2's "no symbol" now names
+  the nearest symbols, or the sections that have any. Reproduced and checked on macOS with clang
+  building the scan's objects as ELF x86-64 (the runtime compiled as Apple's, the scan's sections as
+  ELF's, read with llvm-objdump): before, 48 "realloc from no symbol"; after, carving kept. With a
+  glibc-like malloc.h as well, 56's glue: before, its VU_MALLOC_H scan "free from no symbol" and
+  carving off; after, carving kept with VU_MALLOC_H. GNU objdump itself and glibc weren't run here.
 - Attack round 13 (the new rules against the four tools): found `;` comments in objdump's
   instructions (`mov w2, #0x3 ; =3`) read as operands, and a call's own branch (`bl`) counted as a
   branch into the stretch before it: both fixed; vlint and vtsc then kept x28. A second pass found

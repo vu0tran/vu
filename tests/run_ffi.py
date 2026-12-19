@@ -112,7 +112,7 @@ ok56, carved56, d56 = release_c('56_glue_carve_kept', '2000 words 17780 bytes 99
 mh56 = '#define VU_MALLOC_H 1' in open(os.path.join(work, '56_glue_carve_kept_rel.c')).read()
 ok61, carved61, d61 = release_c('61_glue_zone_free', '1000 copies 6890 bytes')
 check('glue with the allocator\'s header, a free after #endif and an optional include keeps carved buffers; a zone function handed a buffer turns them off',
-      ok56 and carved56 and mh56 and ok61 and not carved61, f'{ok56} {carved56} {mh56} {ok61} {carved61} {d56[:600]} {d61[:200]}')
+      ok56 and carved56 and mh56 and ok61 and not carved61, f'{ok56} {carved56} {mh56} {ok61} {carved61} {d56[:2500]} {d61[:300]}')
 # Glue that decides the x28 mode or carving (the glue scan in c5_build.vu, glue_choose) runs as a
 # release build too: its wrong mode crashes there, where the sanitizer builds above malloc each buffer.
 # ffi 52's code compiled apart that calls back with its own value in x28: a bsearch put in its release
