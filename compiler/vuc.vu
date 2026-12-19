@@ -21128,6 +21128,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.vr_on and ret == "Str" and not g.fails and g.boxret == "":
     let x = n.kids[0]
     if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": lent = vr_lend(&g, x.kids[0])
+    elif x.k == "slice": lent = vr_lend_slice(&g, x)
     else: lent = vr_lend(&g, x)
     if lent == "" and vr_wrap_ok(g, x, g.vr_params, blank_node()):
       # (another lending function's call on parts of the parameters: its lending copy, whose result is a
@@ -21392,6 +21393,23 @@ fn vr_lend(var g: G, e: Node) -> Str:
   if not p.ok or p.ty != "Str" or p.bits != "" or p.nlw != "": return ""
   read_check(g, p, e.line)
   return "vu_str_lend(&" + p.code + ")"
+
+# The C of a view of s[a..b], s a string inside a parameter (not own) of the lending copy being
+# generated (vr_slice_ret), or "": the same check as the slice's copy, and its bytes not copied (cap -1).
+# Nothing can change the parameter while the caller reads the view (vr_call_ok), as for vr_lend's.
+fn vr_lend_slice(var g: G, x: Node) -> Str:
+  if not vr_slice_ret(x) or x.id in g.slice_views: return ""
+  let rn = root_name_node(x.kids[0])
+  if not (rn in g.vr_params): return ""
+  let v = lookup(g, rn)
+  if v < 0 or g.vars[v].kind != "param" or g.vars[v].mutable: return ""
+  let p = place(&g, x.kids[0])
+  if not p.ok or p.ty != "Str" or p.bits != "" or p.nlw != "": return ""
+  g.slice_views[x.id] = true
+  let c = value(&g, x, "Str")
+  g.slice_views.remove(x.id)
+  if c.code.find("vu_str_slice_view(", 0) < 0: return ""
+  return c.code
 
 # A variable, or a field or element of one (by syntax)
 fn vr_syn_place(e: Node) -> Bool:
@@ -34674,6 +34692,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   if g.main_fn and g.const_decls.len > 0: emit(&g, "vu_consts_init();")
   for pa in params:
     if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
+  if not g.lean and not g.c_off: param_hdrs(&g, node, params)
   if not g.lean: tree_sum_unchecked(&g, node, name)
   fj_find(&g, node, name)
   # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
@@ -34718,6 +34737,42 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
         body[bi] = body[bi][0..at] + "VU_ENTER_LEAF(" + body[bi][at + 9..body[bi].len]
         break
   g.bodies.push(join(body, "\n"))
+
+# A list parameter the function only reads (not own, not var) and indexes, held for the whole function
+# in a local copy of its header (data, length, capacity), as hdr_hold does for a loop: nothing can
+# change a borrowed list while the function runs (its caller lends it, and no one may change it then),
+# but the C compiler, reading it through its pointer, reads the header again after every call it can't
+# see into (the pointer went to the callee) and after every store it can't tell apart from it. A
+# recursive tree walk over a list of nodes, ev(nodes, nodes[i].l, o), checked nodes[i] against a length
+# read again after each child's call: bench/pipeline's rules stage 3.83 G -> 3.58 G instructions.
+# (Not a [Bool], which may be kept as bits; an [Int] kept narrow is a vu_nl, never held.)
+fn param_hdrs(var g: G, node: Node, params: [Param]):
+  # (Not a function with a par loop: its step function takes the parameter as the variable says, and
+  # by value the whole header went to every pass: bench/workloads/life ran 2% more instructions.)
+  if g.is_main or node.kids.len < 2 or has_par_loop(node.kids[1]): return
+  for pa in params:
+    if pa.is_own or pa.is_var or tkind(g, pa.ty) != "list" or pa.ty == "[Bool]": continue
+    let v = lookup(g, pa.name)
+    if v < 0 or g.vars[v].kind != "param" or not g.vars[v].ptr or g.vars[v].nlw != "" or g.vars[v].bits: continue
+    if not indexes_name(node.kids[1], pa.name): continue
+    let hn = "vp_" + pa.name
+    emit(&g, ct(g, pa.ty) + " " + hn + " = *" + g.vars[v].cname + ";")
+    g.vars[v].cname = hn
+    g.vars[v].ptr = false
+
+# Whether e indexes the list named name (name[i]), outside closures and nested functions
+fn has_par_loop(e: Node) -> Bool:
+  if e.is_par: return true
+  for c in e.kids:
+    if has_par_loop(c): return true
+  return false
+
+fn indexes_name(e: Node, name: Str) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  if (e.k == "index" or e.k == "uindex") and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for c in e.kids:
+    if indexes_name(c, name): return true
+  return false
 
 # The par-loop check of extern calls only where a par loop can reach (VU_FFI_OFF elsewhere: no check).
 # A function can run on a par loop's thread only if a par loop's function reaches it through the
@@ -35277,11 +35332,17 @@ fn vr_wrap_ok(g: G, x: Node, ps: {Str: Bool}, f: Node) -> Bool:
     elif not vr_syn_place(a.kids[0]) or not (root_name_node(a.kids[0]) in ps): return false
   return true
 
+# return s[a..b] of a string inside a parameter (s a variable, or a field or element of one): its lending
+# copy returns a view of those bytes (vr_lend_slice), as it does s itself
+fn vr_slice_ret(x: Node) -> Bool:
+  return x.k == "slice" and x.kids.len == 3 and vr_syn_place(x.kids[0])
+
 fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false
   if e.k == "return" and e.kids.len == 1:
     var x = e.kids[0].k == "bin" and e.kids[0].op == "+" and e.kids[0].kids[1].k == "str" and all_text(e.kids[0].kids[1]) and text_of(e.kids[0].kids[1]) == ""
     if x: x = vr_syn_place(e.kids[0].kids[0]) and root_name_node(e.kids[0].kids[0]) in ps
+    elif vr_slice_ret(e.kids[0]): x = root_name_node(e.kids[0].kids[0]) in ps
     else: x = vr_syn_place(e.kids[0]) and root_name_node(e.kids[0]) in ps
     if x: return true
   for c in e.kids:
@@ -35298,6 +35359,7 @@ fn vr_lend_paths(g: G, e: Node, ps: {Str: Bool}, names: [Str], var paths: [Str])
   if e.k == "return" and e.kids.len == 1:
     var x = copy_node(e.kids[0])
     if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": x = copy_node(x.kids[0])
+    elif vr_slice_ret(x): x = copy_node(x.kids[0])
     if vr_syn_place(x) and root_name_node(x) in ps:
       let rn = root_name_node(x)
       # (the node kinds and names from x down to its variable, then read from the variable up)

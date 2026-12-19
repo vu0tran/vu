@@ -1,0 +1,32 @@
+# attack: pieces s[a..b] returned from a parameter crossing threads: sent on a channel to a task while the source string is replaced, written into a par loop's results from a source the loop's passes share, and kept from a source rebuilt on every pass of a loop
+# expect: output 2197 alpha |lpha b|pha be|ha bet|a beta| beta |beta g|eta ga|ta gam|a gamm| gamma|gamma |amma d|mma de|ma del|a delt| delta|delta |elta e|lta ep row29 row3 30
+fn mid(s: Str, a: Int, b: Int) -> Str:
+  return s[a..b]
+
+fn worker(own c: Chan[Str], own out: Chan[Int]):
+  var n = 0
+  while true:
+    let s = c.recv() else break
+    n += s.len * 10 + s.count("b")
+  out.send(n)
+
+fn main() throws:
+  let c: Chan[Str] = chan(4)
+  let out: Chan[Int] = chan(1)
+  spawn worker(c, out)
+  var src = "abcabcabcabc"
+  for i in 0..50:
+    c.send(mid(src, i % 5, i % 5 + 4))
+    src = "".ljust(i % 7 + 9).replace(" ", "b")
+  c.close()
+  let total = out.recv()?
+  let words = "alpha beta gamma delta epsilon"
+  var res: [Str] = []
+  for i in 0..20: res.push("")
+  par for i in 0..20:
+    res[i] = mid(words, i, i + 6)
+  var kept: [Str] = []
+  for i in 0..30:
+    let line = "row{i}:" + "".ljust(i % 4).replace(" ", "x") + "end"
+    kept.push(mid(line, 0, line.find(":", 0)))
+  print("{total} {"|".join(res)} {kept[29]} {kept[3]} {kept.len}")

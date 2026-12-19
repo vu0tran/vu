@@ -1,0 +1,36 @@
+# attack: sort(by:) comparators that capture a list, a map and a Str, call a recursive function, compare by several keys with ties (stable), sort inside a generic function given the comparator, and sort a list of strings and a list of lists
+# expect: output 46 5 10 33 38 2 25 30 53 58 46 50 10 54 22 58 34 2 38 14 55 91 28 45 9 70 3 12 fig,plum,pear,kiwi,date,apple 3 2 2 1 0
+type Ord:
+  id: Int
+  region: Str
+  qty: Int
+
+fn digsum(n: Int) -> Int:
+  if n < 10: return n
+  return n % 10 + digsum(n / 10)
+
+fn sort_with[T](var xs: [T], f: fn(T, T) -> Bool):
+  xs.sort(by: f)
+
+fn main():
+  var os: [Ord] = []
+  let regions = ["n", "s", "e", "w"]
+  for i in 0..60: os.push(Ord(i, regions[i * 7 % 4], i * 37 % 23))
+  let weight = [3, 1, 4, 1]
+  var rank: {Str: Int} = {"n": 2, "s": 0, "e": 1, "w": 3}
+  let pref = "e"
+  os.sort(by: fn(a, b) => weight[rank[a.region]] * 100 + a.qty < weight[rank[b.region]] * 100 + b.qty)
+  var out: [Str] = []
+  for o in os[0..10]: out.push("{o.id}")
+  os.sort(by: fn(a, b) => (a.region == pref and b.region != pref) or ((a.region == pref) == (b.region == pref) and digsum(a.qty * 13) < digsum(b.qty * 13)))
+  for o in os[0..10]: out.push("{o.id}")
+  var ns = [55, 3, 91, 12, 45, 9, 70, 28]
+  sort_with(&ns, fn(a, b) => digsum(a) > digsum(b))
+  for n in ns: out.push("{n}")
+  var ss = ["pear", "fig", "apple", "kiwi", "date", "plum"]
+  ss.sort(by: fn(a, b) => a.len < b.len or (a.len == b.len and a > b))
+  out.push(",".join(ss))
+  var ls = [[3, 1], [1], [2, 2, 2], [], [0, 9]]
+  ls.sort(by: fn(a, b) => a.len > b.len)
+  for l in ls: out.push("{l.len}")
+  print(" ".join(out))
