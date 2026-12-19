@@ -1,0 +1,7 @@
+fn main(fs: Fs):
+  let path = arg(1, "")
+  var total = 0
+  for i in 0..8:
+    let f = fs.read(path) else ""
+    total += f.len
+  print("{total}")

@@ -244,7 +244,7 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
     __attribute__((constructor)) static void name##_ctor(void) { \
         pthread_key_t k; \
         if (vu_ftl_n >= 16 || pthread_key_create(&k, vu_tsd_noop) != 0) return; \
-        int probe; \
+        int probe = 0; \
         bool ok = pthread_setspecific(k, &probe) == 0 && vu_tsd_read((uintptr_t)k) == (void *)&probe; \
         pthread_setspecific(k, NULL); \
         if (!ok || vu_tsd_read((uintptr_t)k) != NULL) return; \
@@ -8786,6 +8786,26 @@ static bool vu_join_ready(vu_lix *ix, const int64_t *a, int64_t n) {
     }
     return true;
 }
+/* A join can share a record's first-hit index. Take the links from
+   the selected column, which may be the secondary index. */
+static vu_lix *vu_join_field(vu_lix *ix, const void *rows, int64_t n, size_t stride, size_t off) {
+    if (!ix->on || !n || (uint64_t)n > SIZE_MAX / sizeof(int64_t)) return NULL;
+    vu_lix *col = ix;
+    if (ix->keys && ix->field != off) col = ix->other;
+    if (!col || !col->keys) {
+        col = vu_lix_field_budget(ix, n, n);
+        if (!col) return NULL;
+        int64_t *keys = malloc((size_t)n * sizeof *keys);
+        if (!keys) { col->on = false; return NULL; }
+        const unsigned char *p = (const unsigned char *)rows + off;
+        for (int64_t i = 0; i < n; i++) memcpy(keys + i, p + stride * i, sizeof *keys);
+        col->keys = keys;
+        col->field = off;
+        vu_lix_build_i64(col, keys, n);
+    }
+    if (col->field != off || !col->slot || !vu_join_ready(col, col->keys, n)) return NULL;
+    return col;
+}
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
    bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live
@@ -9076,7 +9096,18 @@ VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out,
            reads. No extra syscall for the usual small source file. */
         if (want >= 1024*1024) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
-/* Batch the payload and EOF probe in one regular-file read.
+        /* Schedule the first window on an already-open regular file.
+           The hint can overlap allocation/page faults. Never open the
+           next path early (it could be a FIFO or depend on this read). */
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+        if (want >= 4*1024*1024) (void)posix_fadvise(fd, 0, 2*1024*1024, POSIX_FADV_WILLNEED);
+#elif defined(__APPLE__) && defined(F_RDADVISE)
+        if (want >= 4*1024*1024) {
+            struct radvisory advice = { .ra_offset = 0, .ra_count = 2*1024*1024 };
+            (void)fcntl(fd, F_RDADVISE, &advice);
+        }
+#endif
+        /* Batch the payload and EOF probe in one regular-file read.
            If more data arrives or a short read precedes the known end,
            continue the normal loop. Limit extra capacity on Linux to small files. */
 #if defined(__APPLE__)

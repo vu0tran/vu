@@ -1,4 +1,4 @@
-# attack: main, alone on its thread, spawns the FIFO's writer (the first new task goes to main's own thread) and then reads the FIFO: a call made in place would hold the writer, queued behind it and never started, forever
+# attack: main spawns a FIFO writer before reading. On a single task thread a blocking read in place would leave the writer queued forever.
 # expect: output got:from writer
 fn writer(fs: Fs, own p: Str):
   fs.write(p, "from writer") else print("write failed")

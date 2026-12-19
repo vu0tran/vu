@@ -4100,6 +4100,9 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for word, _ in w.jwords:
       if g.jwords.len < 256: g.jwords[word] = true
     for f, _ in w.fread: g.fread[f] = true
+    # Field indexes address the original rows by stride and offset.
+    # Keep each worker's layout exclusions for the later SoA pass.
+    for row, _ in w.lix_rows: g.lix_rows[row] = true
     # (what generating a function decided about its nodes, which the copies made of it afterwards
     # (__O, __v, ...) generate again: kept, as in order; the narrow lists' part last, as its functions'
     # C is the one taken)
@@ -4308,6 +4311,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     memo_first_prepare(&g, items)
     rl_prepare(&g, items)
     lix_prepare(&g, items)
+    stream_prepare(&g, items)
     ph_prepare(&g, items)
     len_prepare(&g, items)
     nl_prepare(&g, items)
@@ -8665,11 +8669,50 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
     out[name] = why
   return out
 
+# For a pure call, a plain record passed by value can have fewer key words
+# than fields. Follow positional forwarding through checked pure functions.
+# A whole-value use, including a copy, or an unproved call needs every word.
+fn memo_record_reads(g: G, items: [Node], mw: {Str: Str}, e: Node, param: Str, ty: Str, depth: Int, var used: {Str: Bool}) -> Bool:
+  if e.k == "name": return e.name != param
+  if e.k == "field" and e.kids.len == 1 and lix_is(e.kids[0], param):
+    if struct_field(g, ty, e.name) == "": return false
+    used[e.name] = true
+    return true
+  # A method can read its whole receiver, even when named like a field.
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and mentions_name(e.kids[0], param): return false
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and depth < 4:
+    let callee = e.kids[0].name
+    if callee != param and callee in mw and mw[callee] == "" and not (callee in g.fn_inst):
+      let f = g.fns[callee]
+      if f.params.len + 1 == e.kids.len and f.item >= 0 and items[f.item].kids.len == 2:
+        for i in 1..e.kids.len:
+          let a = e.kids[i]
+          if a.k != "arg" or a.flag or a.name != "" or a.kids.len != 1: return false
+          let p = f.params[i - 1]
+          if p.ty == ty and lix_is(a.kids[0], param):
+            if not memo_record_reads(g, items, mw, items[f.item].kids[1], p.name, ty, depth + 1, &used): return false
+          elif not memo_record_reads(g, items, mw, a, param, ty, depth, &used): return false
+        return true
+  for c in e.kids:
+    if not memo_record_reads(g, items, mw, c, param, ty, depth, &used): return false
+  return true
+
+fn memo_key_words(g: G, items: [Node], mw: {Str: Str}, name: Str, pa: Param) -> [Str]:
+  let all = memo_words(g, pa.ty)
+  if g.memo != "auto" or all.len < 2 or not (pa.ty in g.structs) or name in g.memo_inv: return all
+  var used: {Str: Bool} = {}
+  let body = items[g.fns[name].item].kids[1]
+  if not memo_record_reads(g, items, mw, body, pa.name, pa.ty, 0, &used) or used.len == 0: return all
+  var words: [Str] = []
+  for i in 0..all.len:
+    if g.structs[pa.ty].fields[i].name in used: words.push(all[i] + "")
+  if words.len == 0: return all
+  return words
+
 # One argument's part of the key: how it's hashed, compared with an entry, passed to the insert, its
 # bytes, the entry's field, the insert's parameter, how the insert keeps it and how it's freed.
-fn memo_arg_c(g: G, pa: Param, k: Int) -> [Str]:
+fn memo_arg_c(g: G, pa: Param, k: Int, ws: [Str]) -> [Str]:
   let v = "v_" + pa.name
-  let ws = memo_words(g, pa.ty)
   if ws.len > 0:
     # (a word per field, k{k}_{j}, as a number argument's k{k}: the struct or enum comes by pointer)
     var h: [Str] = []
@@ -8730,6 +8773,26 @@ fn memo_arg_c(g: G, pa: Param, k: Int) -> [Str]:
 
 # Rewrites the cached (or, for training, instrumented) functions; the declarations they need go in
 # g.memo_decls.
+# The launcher's second level only handles slow integer leaf loops.
+# No calls, recursion, floating inputs, indirect or variable-sized keys.
+fn memo_run_leaf(e: Node) -> Bool:
+  if e.k == "call" or e.k == "float" or e.k == "lambda" or e.k == "fnstmt": return false
+  for c in e.kids:
+    if not memo_run_leaf(c): return false
+  return true
+
+# A disk entry must never retain arbitrary run-time data. Only arguments
+# already written as integer literals in the program are eligible. Bound
+# the generated test even for a long list of distinct calls.
+fn memo_run_inputs(e: Node, name: Str, var literals: [Str]):
+  if literals.len >= 16: return
+  if e.k == "call" and e.kids.len == 2 and lix_is(e.kids[0], name):
+    let a = e.kids[1]
+    if a.k == "arg" and a.kids.len == 1 and a.kids[0].k == "int" and not a.kids[0].big:
+      let value0 = "{a.kids[0].ival}LL"
+      if not has_str(literals, value0): literals.push(value0)
+  for c in e.kids: memo_run_inputs(c, name, &literals)
+
 fn memo_pass(var g: G, items: [Node]):
   let train = g.memo == "train"
   let mw = memo_why(g, items)
@@ -8798,7 +8861,7 @@ fn memo_pass(var g: G, items: [Node]):
     for k in 0..params.len:
       args.push("v_" + params[k].name)
       if scoped and memo_is_inv(g, name, k): continue
-      let a = memo_arg_c(g, params[k], k)
+      let a = memo_arg_c(g, params[k], k, memo_key_words(g, items, mw, name, params[k]))
       for wd in a[8].split(" "):
         if wd != "": kwords.push(wd + "")
       hash.push(a[0] + "")
@@ -8938,7 +9001,22 @@ fn memo_pass(var g: G, items: [Node]):
       if shared: mm += "#if VU_AMS_ON\n    {{ " + rc + " vu_s; if (vu_amsl_" + name + "(vu_h" + ka + ", &vu_s)) {{ vu_c->hd.hit++; vu_ami_" + name + "(vu_c, vu_h" + ka + ", vu_s); return vu_s; }} }}\n#endif\n"
       mm += "    vu_c->hd.look++;\n"
       mm += "    if (__builtin_expect(vu_c->hd.look + vu_c->hd.hit >= vu_c->hd.win, 0) && vu_am_window(&vu_c->hd)) {{ vu_amoff_" + name + "(); return " + call + "; }}\n"
+      var cases: [Str] = []
+      if g.memo == "auto" and not scoped and ret == "Int" and params.len == 1 and params[0].ty == "Int" and not g.uses_tasks and not g.uses_par and not g.has_extern:
+        let body = items[g.fns[name].item].kids[1]
+        if memo_work(body) >= 1000000 and memo_run_leaf(body) and "main" in g.fns:
+          var literals: [Str] = []
+          let mi = g.fns["main"].item
+          if mi >= 0: memo_run_inputs(items[mi], name, &literals)
+          for lit in literals: cases.push(args[0] + " == " + lit)
+      if cases.len > 0:
+        mm += "#ifdef VU_RUN_VALUES\n    vu_run_entry *vu_saved = NULL; double vu_start = 0;\n"
+        mm += "    if (" + join(cases, " || ") + ") {{\n        vu_saved = vu_run_probe({si + 1}, " + args[0] + ");\n"
+        mm += "        if (vu_saved->fn == {si + 1} && vu_saved->arg == " + args[0] + ") {{ vu_ami_" + name + "(vu_c, vu_h" + ka + ", vu_saved->result); return vu_saved->result; }}\n"
+        mm += "        vu_start = vu_run_seconds();\n    }}\n#endif\n"
       mm += "    " + rc + " vu_r = " + call + ";\n"
+      if cases.len > 0:
+        mm += "#ifdef VU_RUN_VALUES\n    if (vu_start > 0 && vu_run_seconds() - vu_start >= 0.005) {{ *vu_saved = (vu_run_entry){{{si + 1}, " + args[0] + ", vu_r}}; vu_run_dirty = true; }}\n#endif\n"
       # (the cache again: the call may have turned it off)
       mm += "    if ((vu_c = vu_amt_" + name + ")) {{\n        vu_ami_" + name + "(vu_c, vu_h" + ka + ", " + ra + ");\n"
       if shared: mm += "#if VU_AMS_ON\n        vu_amss_" + name + "(vu_h" + ka + ", vu_r);\n#endif\n"
@@ -13545,6 +13623,7 @@ fn prune_run_cache(fs: Fs, rdir: Str):
     if lines.len < 3 or not fs.exists(lines[1]):
       fs.remove(slot) else 0
       fs.remove(slot + ".hot") else 0
+      fs.remove(slot + ".values") else 0
       fs.remove(slot + ".key") else 0
       continue
     slots.push(slot)
@@ -13556,6 +13635,7 @@ fn prune_run_cache(fs: Fs, rdir: Str):
       if slots[i] != "" and (k < 0 or times[i] < times[k]): k = i
     fs.remove(slots[k]) else 0
     fs.remove(slots[k] + ".hot") else 0
+    fs.remove(slots[k] + ".values") else 0
     fs.remove(slots[k] + ".key") else 0
     slots[k] = ""
     left -= 1
@@ -14256,7 +14336,14 @@ fn main(fs: Fs, os: Os):
       if a != cfile and a != out: parts.push(a + "")
     var slot = rdir + "/" + sha256(abs + "\n" + join(parts, "\n")).hex()[0..32]
     if quick and hot_slot != "": slot = hot_slot + ""
+    # Only the executable owned by this run cache gets a sidecar.
+    # Keep a different build key when -o asks for a standalone binary.
+    let private_run = one_thr and not split and not quick and not san and not debug and not profile and out.startswith(work + "/")
+    let values = private_run and slot.startswith("/") and csrc.find("vu_saved = vu_run_probe(", 0) >= 0
+    if values: argl.push("-DVU_RUN_VALUES=" + cstr(slot + ".values"))
+    if values: parts.push("values-v1")
     let want = sha256(join(parts, "\n") + "\n" + os.env("CC") + "\n" + cpu_key(fs, os, parts) + csrc).hex()
+    if values: argl.push("-DVU_RUN_BUILD=" + cstr(want))
     let have = fs.read(slot + ".key") else ""
     var code = -1
     if have.split("\n")[0] == want and fs.exists(slot):

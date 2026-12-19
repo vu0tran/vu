@@ -1,0 +1,28 @@
+# attack: preserve empty fields and Unicode, snapshot a changed source, stop early and retain pieces
+# expect: output [0a][1][2é][3] 678 x y a:
+fn fields(s: Str) -> [Str]:
+  return s.split("::")
+fn words(s: Str) -> [Str]:
+  return s.split()
+fn letters(s: Str) -> [Str]:
+  return s.chars()
+fn codes_of(s: Str) -> [Int]:
+  return s.codes()
+
+fn main():
+  var source = "a::::é::"
+  let original = source + ""
+  var out = ""
+  for i, field in fields(source):
+    source = "changed"
+    out += "[{i}{field}]"
+  var sum = 0
+  for cp in codes_of(original): sum += cp
+  let ws = " x  y "
+  var kept: [Str] = []
+  for word in words(ws): kept.push(word)
+  var first = ""
+  for c in letters(original):
+    first += c
+    if first.len == 2: break
+  print("{out} {sum} {" ".join(kept)} {first}")

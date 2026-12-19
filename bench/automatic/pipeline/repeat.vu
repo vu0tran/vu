@@ -1,0 +1,7 @@
+fn mix(seed: Int) -> Int:
+  var h = seed
+  for i in 0..350000000: h = (h * 31 + i) % 1000003
+  return h
+
+fn main():
+  print("{mix(19)}")
