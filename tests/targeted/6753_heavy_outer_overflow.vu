@@ -1,0 +1,41 @@
+# attack: rounds with much new memory whose sum of round totals overflows at round 5 (each round's total times 2^59): the outer sum's chunks can't add their sums, so the loop as written runs again from its start and stops at round 5 with integer overflow, as in order
+# expect: panic integer overflow
+type Rec:
+  id: Int
+  score: Int
+  tags: [Int]
+
+fn make(n: Int, seed: Int) -> [Rec]:
+  var out: [Rec] = []
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    var tags: [Int] = []
+    for t in 0..(x >>> 60) + 1: tags.push((x >>> (t * 3)) & 1023)
+    out.push(Rec(i, (x >>> 40) % 1000, tags))
+  return out
+
+# a map: every tag doubled
+fn bump(rs: [Rec]) -> [Rec]:
+  var out: [Rec] = []
+  for r in rs:
+    var tags: [Int] = []
+    for t in r.tags: tags.push(t * 2 + 0)
+    out.push(Rec(r.id, r.score * 3, tags))
+  return out
+
+# a sum
+fn total(rs: [Rec]) -> Int:
+  var s = 0
+  for r in rs:
+    s += r.id + r.score
+    for t in r.tags: s += t
+  return s
+
+fn main():
+  var s = 0
+  for k in 0..8:
+    let a = make(100000, k)
+    let c = bump(a)
+    s += (total(c) % 16 + 1) * 288230376151711744
+  print("{s}")

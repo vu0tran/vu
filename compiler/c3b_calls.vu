@@ -1973,6 +1973,18 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   # statement it's for; parpipe__forget then frees V's buffer and none of its elements)
   if n == "parmap__lib": return CT("vu_in_lib()", "Bool")
   if n == "parmap__solo": return CT("vu_par_solo()", "Bool")
+  # (a split's batch for a parallel loop, spl_batch in c5_build.vu: where its pieces from POS end,
+  # SPL_B of them at most; vu_split_bend)
+  if n == "parmap__splitend":
+    let tp = place(&g, e.kids[1].kids[0])
+    if tp.ty != "Str": return die_ct(g, e.line, "internal error: a split's batch of a " + tn(tp.ty))
+    read_check(g, tp, e.line)
+    let pv = value(&g, e.kids[2].kids[0], "Int")
+    if e.kids.len > 3:
+      let sv = value(&g, e.kids[3].kids[0], "Str")
+      let sn = tmp(&g)
+      return CT("({{ vu_str " + sn + " = " + sv.code + "; int64_t " + sn + "e = vu_split_bend(&(" + tp.code + "), &" + sn + ", " + pv.code + ", {SPL_B}, {lnc(e.line)}); drop_Str(&" + sn + "); " + sn + "e; }})", "Int")
+    return CT("vu_split_bend(&(" + tp.code + "), NULL, " + pv.code + ", {SPL_B}, {lnc(e.line)})", "Int")
   if n == "parpipe__passes":
     let k = value(&g, e.kids[1].kids[0], "Int")
     return CT("(vu_pipe_n = " + k.code + ")", "~void")
