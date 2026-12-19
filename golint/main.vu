@@ -3227,6 +3227,7 @@ fn fake_undefs(fs: Fs, c: cfg.Cfg, g: Graph, id: Str, var kw: {Str: Int}, var ou
   for fi in 0..p.roots.len:
     let root = p.roots[fi]
     var names: {Str: Bool} = {}
+    var fnames: {Str: Bool} = {}
     var fake = false
     var dot = false
     var dot_ok = false
@@ -3245,11 +3246,13 @@ fn fake_undefs(fs: Fs, c: cfg.Cfg, g: Graph, id: Str, var kw: {Str: Int}, var ou
       if sl >= 0: last = last[sl + 1..last.len]
       if g.failed.get(ip, false):
         names[last + ""] = true
+        fnames[last + ""] = true
         fake = true
       else: names[g.names.get(ip, last) + ""] = true
     if dot_ok or not (fake or dot): continue
     var r = resolve.new_res(p.t.k.len)
     resolve.resolve_file(p.t, &r, root)
+    var undef: {Int: Bool} = {}
     if dot:
       # (every dot import fails: the fake packages declare nothing, so every name go/parser leaves
       # unresolved that the package, the universe and the imports don't declare is undefined)
@@ -3260,7 +3263,9 @@ fn fake_undefs(fs: Fs, c: cfg.Cfg, g: Graph, id: Str, var kw: {Str: Int}, var ou
         if nm in names or nm in declared or universe_name(nm) or nm == "_": continue
         let k = ((rank.get(x, 0) >> 50) << 58) + (fi << 48) + (rank.get(x, 0) & ((1 << 48) - 1))
         keys.push(k)
-        found[k] = [fi, x]
+        found[k] = [fi, x, 0]
+        undef[x] = true
+      missing_types(p.t, root, r, fnames, undef, rank, fi, &keys, &found)
       continue
     var nodes: [Int] = []
     vet_walk_file(p.t, root, &nodes)
@@ -3273,7 +3278,9 @@ fn fake_undefs(fs: Fs, c: cfg.Cfg, g: Graph, id: Str, var kw: {Str: Int}, var ou
       if nm in names or nm in declared or universe_name(nm) or nm == "_" or nm == "C": continue
       let k = ((rank.get(x, 0) >> 50) << 58) + (fi << 48) + (rank.get(x, 0) & ((1 << 48) - 1))
       keys.push(k)
-      found[k] = [fi, x]
+      found[k] = [fi, x, 0]
+      undef[x] = true
+    missing_types(p.t, root, r, fnames, undef, rank, fi, &keys, &found)
   # (in go/types' order, near enough: the type declarations, then the other package-level
   # declarations, then function bodies and literals level by level, each in source order; the
   # first on a line is the one uniq-by-line keeps, the first three the ones max-same-issues keeps)
@@ -3285,7 +3292,8 @@ fn fake_undefs(fs: Fs, c: cfg.Cfg, g: Graph, id: Str, var kw: {Str: Int}, var ou
     let ls = p.lines[fi]
     var li = 0
     while li + 1 < ls.len and ls[li + 1] <= off: li += 1
-    out.push(typecheck_at(fs, c, rels[fi], li + 1, off - ls[li] + 1, "undefined: " + p.t.names[p.t.s[fx[1]]]))
+    let msg = "missing type in composite literal" if fx[2] == 1 else "undefined: " + p.t.names[p.t.s[fx[1]]]
+    out.push(typecheck_at(fs, c, rels[fi], li + 1, off - ls[li] + 1, msg))
     opk.push(id + "")
   # (extractErrors: an error whose message ends in a parenthesized error of a file position, as
   # "could not import P (f.go:3:8: ...)", is stackCrusher's and goes after the others; among
@@ -3304,6 +3312,37 @@ fn fake_undefs(fs: Fs, c: cfg.Cfg, g: Graph, id: Str, var kw: {Str: Int}, var ou
     k2.push(opk[i] + "")
   out = o2
   opk = k2
+
+# A composite literal of an invalid type (a fake package's, an undefined name's) has its elements
+# "used" without a type (go/types' compositeLit): each element literal with its type elided is
+# "missing type in composite literal", and its own elements the same way.
+fn missing_types(t: ast.Ast, root: Int, r: resolve.Res, fnames: {Str: Bool}, undef: {Int: Bool}, rank: {Int: Int}, fi: Int, var keys: [Int], var found: {Int: [Int]}):
+  var nodes: [Int] = []
+  vet_walk_file(t, root, &nodes)
+  for x in nodes:
+    if t.k[x] != ast.N_COMPOSITE or t.f[x] == 1 or not invalid_type(t, t.a[x], r, fnames, undef): continue
+    mt_elems(t, x, rank, fi, &keys, &found)
+
+fn mt_elems(t: ast.Ast, x: Int, rank: {Int: Int}, fi: Int, var keys: [Int], var found: {Int: [Int]}):
+  for e0 in ast.items(t, t.b[x]):
+    var e = e0
+    if t.k[e] == ast.N_KEYVALUE: e = t.b[e]
+    if e <= 0 or t.k[e] != ast.N_COMPOSITE or t.f[e] != 1: continue
+    let k = ((rank.get(e, 0) >> 50) << 58) + (fi << 48) + (rank.get(e, 0) & ((1 << 48) - 1))
+    keys.push(k)
+    found[k] = [fi, e, 1]
+    mt_elems(t, e, rank, fi, &keys, &found)
+
+fn invalid_type(t: ast.Ast, x: Int, r: resolve.Res, fnames: {Str: Bool}, undef: {Int: Bool}) -> Bool:
+  if x <= 0: return false
+  let k = t.k[x]
+  if k == ast.N_IDENT: return undef.get(x, false)
+  if k == ast.N_INDEX or k == ast.N_PAREN: return invalid_type(t, t.a[x], r, fnames, undef)
+  if k == ast.N_SELECTOR:
+    let a = t.a[x]
+    if t.k[a] != ast.N_IDENT: return false
+    return undef.get(a, false) or (r.obj[a] < 0 and fnames.get(t.names[t.s[a]], false))
+  return false
 
 fn universe_name(s: Str) -> Bool:
   return s in ["any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "true", "false", "iota", "nil", "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "min", "max", "new", "panic", "print", "println", "real", "recover"]
@@ -3363,7 +3402,7 @@ fn rank_expr(t: ast.Ast, x: Int, ph: Int, var out: {Int: Int}, var n: Int, var l
     rank_expr(t, t.a[x], ph, &out, &n, &lits)
     lits.push(t.b[x])
     return
-  if t.k[x] == ast.N_IDENT:
+  if t.k[x] == ast.N_IDENT or t.k[x] == ast.N_COMPOSITE:
     out[x] = (ph << 50) + n
     n += 1
   for i in 0..resolve.nkids(t, x): rank_expr(t, resolve.kid(t, x, i), ph, &out, &n, &lits)
@@ -3386,7 +3425,7 @@ fn rank_in_stmt(t: ast.Ast, x: Int, ph: Int, var out: {Int: Int}, var n: Int, va
     rank_expr(t, t.a[x], ph, &out, &n, &lits)
     lits.push(t.b[x])
     return
-  if k == ast.N_IDENT:
+  if k == ast.N_IDENT or k == ast.N_COMPOSITE:
     out[x] = (ph << 50) + n
     n += 1
   for i in 0..resolve.nkids(t, x):

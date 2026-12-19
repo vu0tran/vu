@@ -269,7 +269,14 @@ settings.
   declarations, method bodies, other bodies; in a body each statement before its function
   literals), and the package's "could not import P (f.go:L:C: ...)" errors after them
   (extractErrors' stackCrusher): the first on a line is what uniq-by-line keeps, the first three
-  what max-same-issues keeps.
+  what max-same-issues keeps. A composite literal of such an invalid type has its elements checked
+  without one: each element literal with its type elided is "missing type in composite literal"
+  (`missing_types`).
+- Not reproduced: when a package is ill-typed, golangci-lint's runner cancels the run's context
+  (runner_loadingpackage.go, `analyze`: `cancel()` after an action fails), so the packages not yet
+  started report nothing, typecheck errors included (read from the source, not traced). Which
+  ill-typed packages show is scheduling: noinlineerr v1.0.6 printed 2, 4 or 6 issues over 6 runs;
+  cyclop v1.2.3 printed only cmd/cyclop's 2 in 8 runs where vgolint prints all 4.
 - copyloopvar and intrange below Go 1.22 are Noop linters in golangci-lint: each logs "this linter
   is disabled because the Go version (V) of your project is lower than Go 1.22" when the runner
   runs it, in linter name order around goanalysis_metalinter's warnings, typecheck failures or not
