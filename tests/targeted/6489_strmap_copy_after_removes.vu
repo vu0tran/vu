@@ -1,0 +1,37 @@
+# attack: maps copied after removes (entry by entry, and with the index when nothing was removed), copy() and to_json of maps with removed entries
+# expect: output -1765598463212998140
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn summary(m: {Str: Int}) -> Int:
+  var h = mix(0, m.len)
+  for k, v in m: h = mix(mix(h, k.len), v)
+  for i in 0..400: h = mix(h, m.get("c{i}", -1))
+  return h
+
+# maps copied entry by entry (for k, v in src: dst[k] = v, which copies the index too when src has
+# no removed entries), copy(), and to_json, from maps with and without removes
+fn main():
+  var h = 0
+  for size in [5, 9, 30, 300]:
+    var src: {Str: Int} = {}
+    for i in 0..size: src["c{i}"] = i
+    var a: {Str: Int} = {}
+    for k, v in src: a[k] = v
+    h = mix(h, summary(a))
+    for i in 0..size:
+      if i % 4 == 1: src.remove("c{i}")
+    var b: {Str: Int} = {}
+    for k, v in src: b[k] = v
+    h = mix(h, summary(b))
+    b.remove("c0")
+    b["c0"] = 99
+    h = mix(h, summary(b))
+    var d = copy(src)
+    d["new"] = 1
+    for i in 0..size:
+      if i % 4 == 2: d.remove("c{i}")
+    h = mix(h, summary(d))
+    h = mix(h, summary(src))
+    h = mix(h, to_json(src).len)
+  print("{h}")

@@ -1,0 +1,53 @@
+# attack: Str-key maps built with removes on task threads, a Memo's frozen map read by six tasks at once, maps moved between threads by channel and changed there
+# expect: output 48 5624003635569870781
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn build(id: Int) -> {Str: Int}:
+  var m: {Str: Int} = {}
+  for i in 0..2000:
+    let k = "t{id}-{i % 700}"
+    m[k] = m.get(k, 0) + i
+  for i in 0..300: m.remove("t{id}-{i * 2}")
+  for i in 0..100: m["t{id}-{i * 2}"] = -i
+  return m
+
+# Str-key maps built with removes on task threads, read by every task at once (a Memo's frozen map),
+# and moved between threads through channels
+fn worker(own inp: Chan[Int], own out: Chan[{Str: Int}], own memo: Memo[Str, {Str: Int}]):
+  while true:
+    let id = inp.recv() else return
+    var m = build(id)
+    let base = memo.get("base") else build(1000)
+    var h = 0
+    for i in 0..700:
+      h = mix(h, base.value.get("t1000-{i}", -1))
+      let k = "t{id}-{i}"
+      if k in m: m[k] += h % 5
+    m["h{id}"] = h
+    out.send(m)
+
+fn main():
+  let inp: Chan[Int] = chan(4)
+  let out: Chan[{Str: Int}] = chan(4)
+  let memo: Memo[Str, {Str: Int}] = memo()
+  for w in 0..6:
+    spawn worker(inp, out, memo)
+  let n = 48
+  var total = 0
+  var sent = 0
+  var got = 0
+  while got < n:
+    if sent < n and sent - got < 4:
+      inp.send(sent)
+      sent += 1
+    else:
+      var m = out.recv() else break
+      var h = 0
+      for k, v in m: h = mix(mix(h, k.len), v)
+      m.remove("t0-1")
+      h = mix(h, m.len)
+      total = total +% h
+      got += 1
+  inp.close()
+  print("{got} {total}")

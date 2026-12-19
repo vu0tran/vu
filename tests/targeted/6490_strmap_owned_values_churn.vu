@@ -1,0 +1,38 @@
+# attack: maps with owned values (maps of maps as scope tables, Str and list values): removes free values and take slots out, values replaced, keys re-added, whole inner maps removed
+# expect: output -5408182834871134078
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+# maps whose values are owned (Str, lists, maps of maps, as a scope table keeps names per scope):
+# removes free the values and take the slots out, replaced values are freed, keys re-added
+fn main():
+  var scopes: {Str: {Str: Int}} = {}
+  var names: {Str: Str} = {}
+  var lists: {Str: [Int]} = {}
+  var h = 0
+  for r in 0..6000:
+    let s = "scope{r % 37}"
+    let n = "name{(r * 7) % 101}"
+    if s not in scopes: scopes[s] = {}
+    scopes[s][n] = r
+    names[n] = "v{r}-" + s
+    if r % 3 == 0:
+      let k = "l{r % 53}"
+      if k in lists: lists[k].push(r)
+      else: lists[k] = [r]
+    if r % 11 == 0:
+      let d = "scope{(r / 11) % 37}"
+      if d in scopes:
+        for k, v in scopes[d]: h = mix(mix(h, k.len), v)
+        scopes.remove(d)
+    if r % 13 == 0:
+      names.remove("name{r % 101}")
+      lists.remove("l{r % 53}")
+  for s, m in scopes:
+    h = mix(h, s.len)
+    for k, v in m: h = mix(mix(h, k.len), v)
+  for k, v in names: h = mix(mix(h, k.len), v.len)
+  for k, l in lists:
+    h = mix(h, l.len)
+    for x in l: h = mix(h, x)
+  print("{h}")

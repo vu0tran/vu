@@ -1,0 +1,7 @@
+# attack: adding to a Str-key map while a loop over it runs stays refused (no growth during iteration)
+# expect: reject 'm' can't be modified while the loop/binding on line 5 is borrowing it
+fn main():
+  var m: {Str: Int} = {"a": 1, "b": 2}
+  for k, v in m:
+    m[k + "x"] = v
+  print("{m.len}")
