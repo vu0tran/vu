@@ -36,6 +36,8 @@ The two sections below, merged (tools/combine.sh), with two fixes found in revie
 Measured against origin/main (instructions, best of 3, outputs identical): bench/llm vu_haiku/calc
 579.2 M -> 518.9 M (-10.4%), vu_sonnet/calc 331.8 M -> 308.3 M (-7.1%) (300,000 lines from the task's
 generator, depth 6), bench/lib idmap 2M 365.0 M -> 354.3 M (-2.9%), intmap 2M 281.0 M -> 275.1 M (-2.1%).
+On this Mac after the merge: run_targeted 2,353 passed, `CC=clang` run_mt 145, run_split 2,468 (its
+first section 1,804 programs, against 0 before the fix), run_memory 15; none failed.
 
 ## Pieces of text kept as views: held views, lent pieces, pure drops (branch vu-agent-q)
 
