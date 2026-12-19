@@ -455,6 +455,8 @@ type G:
   ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
   split_views: {Int: Bool} = {}
   lfl_n: Int = 0   # the drop-last flags lfl_inline made (lines__D0, ...)
+  splb_n: Int = 0   # a function's split batches (spl_batch_core: splb__PL0, ...), counted from 0 in each function
+  splb_k: Str = ""   # and which pass made them (L lfl_inline, S sps_inline, G s_parmap)
   lsh_ids: {Int: Bool} = {}     # the s.split() calls of split helpers written in place (lsh_inline): an argument not a Str is reported as at the call
   hold_lets: {Int: Bool} = {}   # let/var x = T(...) whose fields may hold views (hold_ok)
   hold_lit: Int = 0          # the struct literal being made for such a let (field_inits)
@@ -1275,7 +1277,7 @@ fn is_builtin(n: Str) -> Bool:
 
 # (a parallel map's pieces: parmap_wrap in c1_front.vu, pm_builtin in c3b_calls.vu)
 fn is_pm_builtin(n: Str) -> Bool:
-  return n == "spans__make" or n == "spans__pack" or n == "spans__at" or n == "spans__n" or n == "spans__lo" or n == "spans__hi" or n == "parpipe__empty" or n == "parmap__lib" or n == "parmap__solo" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
+  return n == "spans__make" or n == "spans__pack" or n == "spans__at" or n == "spans__n" or n == "spans__lo" or n == "spans__hi" or n == "parpipe__empty" or n == "parmap__lib" or n == "parmap__solo" or n == "parmap__splitend" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"

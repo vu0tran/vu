@@ -108,6 +108,392 @@ run_memory 15 passed; run_ffi (LSan off: it doesn't work on macOS arm64) 62 pass
 passed, 1 failed: 5450_solo_overflow_flush timed out (rc 124) in its split build at a load average
 of ~28; it has no enums, and built split again afterwards it panics as expected in 0.16-0.28 s
 ("split and whole the same: 1832 programs").
+## Parallel loops' peak memory: splits in batches, smaller medium lists (llm brackets 26 -> 18 MB, the line probe 730 -> 641 MB, wl_calc 14 -> 9 MB on 10 threads)
+
+**Survey.** Resident peak (`/usr/bin/time -l`) at 1, 2, 4 and 10 threads (`VU_THREADS`), and for the
+programs that grew, allocations under a malloc interposer (a `--malloc` build), on bench/mem, every
+bench/llm and bench/workloads program with a parallel loop or a task, root binarytrees, bench/lib
+lines, the line-reading probe and tests/memo. On an M1 Max (10 cores) shared with other agents, load
+average 17-33 throughout: wall times below are best of 3 at that load, and CPU time and instructions
+are the steadier numbers. What grew with threads fell in three kinds:
+
+1. **Concurrent heavy passes.** An outer loop made parallel whose passes each build a large working
+   set holds one set per thread: mem/recs (each round builds and maps 200,000 records: 64 MB on one
+   thread, 122 on 2, 208 on 4, 414 on 10), mem/bt and root binarytrees (18 -> 88-91 MB), mem/bst
+   (6 -> 18), memo_18 (7.5 -> 39). The interposer's live peak matched the resident one (recs 58 / 115 /
+   199 / 509 MB): memory the program held, not memory the allocator kept.
+2. **The parallel path's own structures.** A parallel loop over `text.split(SEP)` made the list of
+   all the pieces (24 bytes each) before its chunks ran, where the loop as written walks the split with
+   no list: llm brackets 9 -> 22 MB on 2 threads, haiku topo 17 -> 27, the line-reading probe (2M
+   lines of a 72 MB CSV) 727 MB on every count of threads (the list is made on one thread too: the
+   check that picks the parallel path comes first). wl_graph's pipeline holds a few BFS results at
+   once by design (70 -> 89 MB, not changed).
+3. **Per-thread allocator lists.** Medium buffers (320 B - 16 KB) freed on a thread stay on its own
+   list, 64 of a class at least: wl_calc 2 -> 14 MB on 10 threads, though its live peak was 3 MB.
+
+**Splits in batches** (spl_batch in c5_build.vu, `vu_split_bend` in rt/runtime.c). A parallel map,
+filter, sum or pipeline over a split (`for line in text.split("\n")`, a list split just before it and
+only looped over, or lines_of's split with its truncate of a last empty line) now takes the pieces
+65,536 at a time: the batch's end is found first (the 65,536th piece's end, counted 1 KB at a time
+with vector compares for a one-byte separator or whitespace), the batch's text split into a list as
+before, and the parallel form run on it; the next batch starts past the separator. On one thread, in
+a library or in a `par` chunk the loop as written runs, walking the split with no list. Results are
+in order across batches; a panic stops at the first failing pass; a body that names the text, a
+`break`, or a search keep the old path. The first version found a batch's end with a call a piece:
+the line probe took 0.15 s instead of 0.13 on 10 threads (20 ms on the loop's thread); counted 1 KB at
+a time, 0.13 s, CPU 0.43 -> 0.37 s.
+
+**Heavy passes in order: tried, then dropped** (`vu_par_run_auto_t`). When an automatic parallel
+loop's first chunk ran parallel loops of its own and raised the resident peak by 16 MB or more
+(`getrusage`), the second chunk ran on the same thread too, with its own loops on the pool, timed; if it
+took at most 70% of the first chunk's time, the rest ran that way, one at a time. mem/recs went from
+414 MB to 65 on 10 threads, but from 0.06 s to 0.09 (the same CPU time) and on 4 threads from 0.07 s to
+0.12 (CPU 0.18 -> 0.29 s): its rounds build their lists on one thread (an LCG, a pop loop), so its own
+loops cut a round only to 59% of its time, while ten rounds at once run ten times as fast. Faster and
+leaner both being the goal, the rule was then made to run in order only when that couldn't be slower
+(the r chunks left at the open chunk's time against the pool's ceil(r / n) rounds at the first
+chunk's): mem/recs then went to the pool (0.06 s, 353 MB), and none of the 16 heavy-round tests ran in
+order on 10 threads. The trial chunk itself still costs: it runs alone before the pool starts. So the
+rule is gone; what stays of it is the race it found (below) and the tests.
+
+**Medium lists.** A thread keeps at most max(64 KB / size, 16) buffers of a medium class (it was
+max(.., 64)) and refills half that from the shared lists (it was 31): wl_calc 14 -> 9 MB on 10 threads,
+instructions +0.4%.
+
+Before and after (resident MB at 1 / 2 / 4 / 10 threads; wall and CPU at 10 threads, best of 3, load
+20-24; mem/recs and the line probe best of 5 at load 14-16, the final compiler):
+
+| program | before | after | 10 threads: wall, CPU before -> after |
+|---|---|---|---|
+| mem/recs | 64 / 120 / 209 / 407 | 64 / 121 / 197 / 412 | 0.06 s, 0.31 s -> 0.06 s, 0.31 s (and 0.07 s, 0.18-0.20 s on 4) |
+| **llm brackets (vu)** | 9 / 22 / 23 / 26 | 9 / 14 / 17 / 18 | 0.01, 0.02 -> 0.01, 0.02 |
+| llm brackets (haiku, sonnet) | 9 / 21 / 23 / 26, 9 / 20 / 21 / 22 | 9 / 14 / 16 / 18, 9 / 13 / 13 / 13 | the same; instructions -8%, -10% |
+| **llm haiku topo** | 17 / 27 / 30 / 31 | 16 / 17 / 19 / 20 | 0.020 s either way (15 runs: medians 20.6 and 21.6 ms) |
+| **line probe** (2M lines, 72 MB) | 727 / 728 / - / 730 | 636 / 639 / - / 642 | 0.13 s, 0.38 s -> 0.13 s, 0.37 s |
+| **wl_calc** | 2 / 7 / 8 / 14 | 2 / 6 / 6 / 9 | 0.40, 0.57 -> 0.40, 0.57 |
+| mem/shapes | 8 / 8 / 11 / 13 | 8 / 8 / 10 / 12 | the same |
+| mem/bt, root binarytrees | 19 / 30 / 57 / 88, 19 / 38 / 50 / 91 | 19 / 29 / 49 / 91, 19 / 38 / 53 / 94 | 0.04, 0.28 either way |
+| mem/bst | 6 / 10 / 18 / 18 | the same | 0.14, 0.36 -> 0.13, 0.35 |
+| wl_graph | 70 / 89 / 89 / 89 | 70 / 89 / 89 / 90 | 0.46, 0.64 -> 0.45, 0.62 |
+| memo_18 | 7.5 / 12 / 20 / 39 | 7.5 / 12 / 19 / 38 | the same |
+
+92 programs (bench/llm's brackets, csvsum, dijkstra, topo and wordfreq in all six versions,
+bench/workloads, bench/mem, root binarytrees, bench/lib lines, tests/memo) at 1, 2, 4 and 10 threads:
+the same output (md5) everywhere; on one thread every program's instructions within 1% (memo_19, 4 MB, +0.9%; three wordfreqs -0.7 to -0.9%), and
+resident sizes the same but for mem/bt's and mem/btp's 19 or 23 MB, which both binaries give from run
+to run (5 runs of each: 18.6 MB four times and 23.0 once for the old, 18.6 every time for the new).
+
+**What isn't fixed.** The concurrent heavy passes: mem/recs (407 MB on 10 threads), mem/bt and
+binarytrees (88-94), mem/bst (18), memo_18 (39) hold a working set a thread, as before. Running them in
+order loses most of their speed (above); a cap on how many run at once would too (mem/recs on 3 threads:
+0.08 s, 178 MB, against 0.06 s on 10).
+
+**Ideas that didn't pay or weren't tried.** Heavy passes in order (above). Capping a heavy loop's
+threads by a memory budget: slower too. Opening every loop's first chunk to the pool: the first chunk's
+time is what picks the pool, and it would measure the inner loops' speed instead of the pass's. A
+smaller medium-list floor (8): wl_calc 8 MB, instructions +1%. Batches of 262,144 pieces: the line
+probe no faster, 11-14 MB more.
+
+**Attack rounds** (tests/targeted/6730-6759; each through `tests/try.sh` and a ThreadSanitizer build run
+twice at 4 threads and once at 10, exit codes and output checked):
+- Round 1 (6730-6749: split batches at the batch edges, empty texts, a two-byte separator, panics in a
+  later batch, pieces kept past the batch, a par for and a partition around them; heavy rounds with
+  panics, overflow, pipelines, element loops, sorts with closures, tasks; medium buffers across threads)
+  found one: a race in `vu_rt_one`. Two of a sum's chunks failing at once on the pool both wrote the
+  job's failing-chunk index plainly (6741 under ThreadSanitizer at 4 threads, 5 runs of 6). The code
+  was older, but the old timing never ran the two together in 6 runs; the heavy rule's trial (since
+  dropped) started the rest after chunk 1, so chunks 3 and 5 (both panicking) ran at once. Now an
+  atomic store and load, kept.
+  My own mistakes, not counted: a Str times an Int, an exit-code test the harness can't express, and a
+  test whose rounds were under 16 MB (so the rule never ran: made larger, then checked with a debug
+  build that it ran).
+- Round 2 (6750-6756: a continue and a truncate on the last batch, a search that stops at its first
+  heavy hit, 0 to 11 uneven rounds, an outer sum that overflows, heavy rounds nested in heavy rounds, a
+  Memo shared by a par for's chunks, a search inside heavy rounds): nothing.
+- Round 3 (6757-6759: a panic in the trial chunk itself (the first after the timed one), `\r\n` with pieces ending in `\r` at exact
+  multiples of a batch, closures beside the batched form): nothing. Then the vector counts of a batch's
+  end: 6732 gained words of 1,500 bytes and whitespace runs of 1,100 across the 1 KB blocks; nothing.
+
+With the heavy rule dropped, 6730-6759 ran again (try.sh and ThreadSanitizer, exit codes checked: 30
+of 30, the five panic tests stopping with their messages), and `run_quick.sh par split parmap heavy pipe
+fold` passed (410 tests). The heavy-round tests stay: they check rounds with new memory and parallel
+loops inside on the pool, two of them failing at once.
+
+tests/memory/par_peak.vu checks the batches by the resident peak (`VmHWM` from /proc): it measures only
+on Linux, and on macOS it reads 0 and prints ok. Its threshold was checked here with the same code as
+separate programs under `/usr/bin/time`: the split filter 8 MB over its text (the old compiler: 60).
+
+Suites, before the heavy rule was dropped (this Mac): run_targeted.sh 2405 passed, 0 failed; `CC=clang run_mt.sh` 146
+passed, 0 failed; run_memory.sh 17 passed (par_peak measuring nothing here, as above). run_split.sh:
+1854 programs split and whole, 2514 checks passed, 6 failed. Three were this round's: a build in
+parts made the batch loop's variables in another order (`splb__P0` against `splb__P1`: they were
+numbered by a counter for the whole program), so 6734's C, the compiler's and golint's differed from
+the build in order. Named next by the split's node, they passed that, but CI's optimized incremental
+rebuilds of the compiler then compiled 5, 2 and 5 parts where at most 4, 1 and 4 may (node ids follow
+the file, so an edit near the start renamed the batches of every function after it): reproduced here,
+5 / 2 / 5. Now numbered within each function and pass, in source order (`splb__PG0`; G, L or S for
+s_parmap, lfl_inline, sps_inline), as temporaries are: 4 / 1 / 3 parts, and run_pbuild.py passes
+(2488 programs; the compiler and golint, optimized and --debug, the same C split and whole). Two failed under load and passed
+when run again alone: the every-program check (5450 and 730 timed out) and the optimized one (1075's
+two builds agreed 4 times of 4). The last, programs calling C, fails the same with the compiler before
+this round: ffi 102 and 106 (the x28 choice differs split) and 115 (a segmentation fault both ways, on
+macOS).
+
+## Sorts with half the scratch: sort(by:) of big lists, sort(key:) of wide records (mem/points -22% resident memory, lib/sort -9%)
+
+**Survey.** Resident peak (`/usr/bin/time -l`, the most of 3 runs), instructions (best of 3) and, for
+Vu built with `--malloc` under a malloc interposer, allocation calls, bytes and the live peak, against
+the lowest-memory program in another language with the same output (md5): bench/llm (60 programs, on
+agent_q's scaled inputs), bench/workloads, bench/lib, bench/design, bench/mem, the root pairs, and 22
+probes of everyday code (14 from the previous round, 8 new: a map of records, a list of strings
+sorted, an adjacency list, a group-by, records with a Str field, word counts, enums with payloads,
+lines split and kept, phases that build and drop). One thread (`VU_THREADS=1`), on an M1 Max shared
+with other agents: resident sizes of a few MB move by 1-3 MB from run to run here.
+
+Of the 133 programs with a reference, 100 were at or under it before this round; 26 were over 1.1x,
+23 after. The rows over 1.1x, and those this round changed:
+
+| program | before | after | reference | cause |
+|---|---|---|---|---|
+| llm lru (6 programs) | 1.7-3.1x | the same | Rust 1.9 MB | the programs' own unbounded queues, and a 24-byte view of each input line; 3-6 MB in all |
+| root binarytrees | 1.53x (26.7 MB) | 1.06x (18.6 MB) | C 17.5 MB | noise: 19.5 MB on a repeat of the old binary |
+| mem/shapes | 1.45x | the same (7.7 MB both, `cmp`) | Rust 5.4 MB | small: the carving reservation's first slabs |
+| **mem/points** | **1.40x (100.6 MB)** | **1.09x (78.0 MB)** | Rust 71.9 MB | sort(key:)'s scratch: this round |
+| mprobe strlist | 1.35x | the same | Rust 102.5 MB | a sort of 2M Strs: the radix keys' block, 32 bytes a string (tried below) |
+| **probe sortby** | **1.35x (116.2 MB)** | **1.18x (101.1 MB)** | Rust 86.0 MB | sort(by:)'s buffer of the whole list: this round |
+| llm bst (6) | 1.09-1.31x | the same | Rust 4.3 MB | 1-2 MB |
+| mprobe enums | 1.24x | the same | Rust 59.2 MB | an enum is a tag and a union (32 bytes), Rust's niche makes it 24 |
+| mem/bt | 1.21x | the same | Rust's arena 15.7 MB | a box a node against an arena |
+| llm dijkstra (5) | 1.13-1.20x | the same | Rust 2.7 MB | under 1 MB |
+| **lib/sort** | **1.15x (161.9 MB)** | **1.04x (146.8 MB)** | Rust 140.5 MB | sort(key:)'s scratch: this round |
+| mprobe lines | 1.14x | the same | Rust 640 MB | the parallel loop's list of line views, built even on one thread |
+| **probe tuples** | **1.13x (32.0 MB)** | **1.01x (28.6 MB)** | Rust 28.2 MB | sort(by:): this round |
+| **workloads sortrecs** | 0.56x (111.4 MB) | **0.47x (93.3 MB)** | Rust 199 MB | sort(by:): this round |
+
+Everything else stayed where it was: 147 Vu programs measured before and after, outputs identical, no
+program's instructions more than 1.5% higher (the ones at 1-1.5% and soa_branchy's 6.7% in the
+survey were the same binaries' noise: soa_branchy, chain, shapes and bst rebuilt with both compilers
+and run side by side measured within 0.1%).
+
+With default threads (not changed here, noted for a later round): automatic parallel loops raise the
+resident peak of some programs a lot, against one thread: mem/recs 64 -> 415 MB (its outer loop runs
+in parallel, each thread with its own working set), mem/bt 18 -> 91 MB, root binarytrees 26 -> 87 MB,
+llm brackets 9 -> 26 MB (the parallel path's list of 24-byte line views: 2 threads already add 12.6 MB).
+**Later**: the round above brought llm brackets to 18 MB on 10 threads; mem/recs, mem/bt and binarytrees
+stay (running their passes in order was tried and lost speed).
+
+A probe found one gap far beyond the others, in no benchmark: lists of 128 different sizes, each size's
+batch built and dropped in turn (20,000 lists a batch), held 1.33 GB against Rust's 132 MB. Carved
+buffers are kept on free lists by their exact size and never given back (rt/runtime.c, "Carving"), so a
+program's memory is the sum of each size's peak, not the peak of them all. Not fixed: giving a slab back
+needs a count of its live buffers, kept on every allocation and free.
+
+**sort(by:)** (VU_SORT_RUNS) merged through a buffer as big as the list. A list of more than 4096
+elements is now sorted as two halves, each through a buffer of half the list (its blocks of 2048 merged
+back and forth between the half and the buffer), the first half ending in the list and the second in
+the buffer, then the two merged from the back into the list. The scratch is half the elements:
+
+| program | resident before | after | instructions |
+|---|---|---|---|
+| probe sortby | 116.2 MB | 101.0 MB | 1122.5 -> 1117.9 M |
+| probe tuples | 32.6 MB | 28.6 MB | 455.8 -> 456.3 M |
+| workloads sortrecs | 111.3 MB | 93.3 MB | -0.5% |
+| sort of 1M Ints, by: (t/sortb) | 154.7 MB | 116.6 MB | 902 -> 879 M |
+| sort of 1M 40-byte records, by: (sortbs) | 62.4 MB | 51.0 MB | 973.7 -> 976.7 M |
+
+**sort(key:) of records wider than 24 bytes.** The keys' radix block takes 32 bytes an element; the
+records were then copied into their order through a copy of all of them, in the room past the order
+(when they fit, up to 24 bytes) or in a block of their own: a key sort of 1M 48-byte records held
+max(32n, n x (48 + 8)) = 56 MB. Now the order is kept in 4-byte indexes (where n fits), leaving 28 bytes
+an element of room, and where all the records don't fit there, half do: the first half of the order is
+copied out, the rest moved to the front of the list (in their places' order), copied into the second
+half in their order (each found by its place's rank among those left: a bitmap of the places copied out,
+counted by words), and the first half copied back. Each record is still copied twice, the scratch for
+records up to 56 bytes is the keys' block alone, and over that half of them. `sort(key:)` with a Str key
+frees the keys before the records move. A key sort of 1M 56-byte records held 64 MB of scratch, now 32.
+
+| program | resident before | after | instructions |
+|---|---|---|---|
+| mem/points | 100.5 MB | 77.9 MB | 758.5 -> 763.3 M (+0.6%) |
+| lib/sort | 161.8 MB | 146.8 MB | 1988.2 -> 1989.5 M |
+| key sorts of 1M 40-byte records (t/sortk, sorts only) | 85.3 MB | 70.3 MB | 161.7 -> 174.1 M (+7.7%) |
+
+The cost shows only in a program that does nothing but key-sort records: the compaction copies them
+one by one where the full copy was one memcpy.
+
+**Attack rounds** (tests/targeted/6700-6707, each through tests/try.sh: run, ASan/UBSan/LSan, C audited):
+
+1. sort(by:) at 4095-4097 elements and past the two halves' block edges, odd and even, with runs of
+   equal keys (stability), by a comparison that panics midway (6701: the list must stay whole for its
+   drop), records of 72 bytes, Str fields, on par threads, and of split views (6700-6704). Nothing found.
+2. The same with reverse comparisons, nearly sorted inputs, and the half and the buffer left in either
+   place by an odd number of passes. Nothing found.
+3. sort(key:) with the half path: 32-, 56- and 72-byte records, numeric and Str keys, reverse,
+   duplicates, already sorted input; computed (owned) Str keys freed before the records move; keys with
+   1-3 distinct values (6705, 6706). One mistake of mine in a test (stability checked against an order
+   the previous sort had changed), none in the compiler.
+4. The 4-byte order and the rank lookup: 56- and 64-byte records (half of them fit beside the order, or
+   not), n at the bitmap's word edges (4096, 4097, 4159-4161, 8191), on par threads (6707). Nothing found.
+
+Suites at the end: run_targeted 2372 passed; `CC=clang run_mt.sh` 146 passed; run_memory 16 passed;
+run_split 2486 passed, 1 failed (5450_solo_overflow_flush timed out at 120 s with the machine at load 26;
+run alone, split and whole both panic as expected in 0.6 s); split and whole the same on 1822 programs.
+
+tests/memory/sort_scratch.vu bounds the growth of the resident peak (VmHWM, reset with clear_refs before
+each sort) for both sorts of 1M 56-byte records. It reads /proc, so it checks only on Linux: on this Mac
+it builds and prints ok without measuring, and it wasn't run on Linux here.
+
+**Tried, didn't pay:**
+- Putting key-sorted records in order by following the permutation's cycles (no scratch): 22% less
+  resident memory on mem/points, 30% more cycles (each step a dependent cache miss).
+- A half-size buffer for sort(by:) merged in place at every pass: 7% more instructions; the two halves
+  above cost none.
+- The first half-path of the key sort noted each moved record's new place (4 bytes, over the used half
+  of the order): +11.5M instructions on t/sortk; copying records by words inline, then compacting to the
+  front and gathering straight into the second half, brought that to about +6M, and the rank lookup let
+  the order itself shrink to 4 bytes.
+- Sorting a big list of Strs as two halves, then merging, to halve the radix keys' block: strlist 139 ->
+  108 MB but 20% more instructions and 38% more cycles (the merge compares strings). Reverted.
+- Packed spans for the parallel loops' lists of line views, and a niche for enums: both deep changes,
+  left for a round of their own.
+
+## Closures with scalar captures computed in place in tried loops; folds summed as sums (bench/design hof -20% instructions, -21% cycles)
+
+**Survey.** Every benchmark in the repository with a reference in another language, plus fourteen new
+probes of everyday patterns (`/usr/bin/time -l`, instructions and cycles best of 3, one thread, outputs
+identical by md5, on an M1 Max shared with two other agents: cycles move 5-15% from run to run here,
+instructions about 1%). Ratios are Vu / the fastest other program; below 1 Vu is ahead.
+
+bench/llm (each task's six Vu programs, written by three models in two rounds, against the fastest of the
+three models' Rust, on agent_q's scaled inputs: calc 3 MB, brackets 6 MB, roman 4 MB, wordfreq 8 MB,
+csvsum 300,000 rows, the rest the largest generated input):
+
+| task | Vu programs | fastest Rust (instr / cycles) | Vu instructions | Vu cycles | slowest Vu |
+|---|---|---|---|---|---|
+| brackets | 6 | 334 M / 98 M | 0.39-0.60x | 0.67-0.88x | vu_haiku |
+| bst | 6 | 568 M / 133 M | 3.40-6.72x | 13.6-15.1x | vu_haiku |
+| calc | 6 | 317 M / 101 M | 0.56-0.98x | 0.75-1.21x | vu_haiku |
+| csvsum | 6 | 1370 M / 259 M | 0.31-0.40x | 0.35-0.46x | vu |
+| dijkstra | 5 (v2_vu_haiku's doesn't build) | 27 M / 10 M | 0.91-1.03x | 0.91-1.00x | vu_haiku |
+| life | 6 | 28 M / 8 M | 0.69-0.73x | 0.79-1.10x | v2_vu_sonnet |
+| lru | 6 | 156 M / 53 M | 0.45-0.55x | 0.40-0.50x | vu_sonnet |
+| roman | 6 | 601 M / 187 M | 0.71-0.98x | 1.02-1.22x | vu_sonnet |
+| topo | 5 (v2_vu_haiku's doesn't build) | 228 M / 66 M | 0.78-0.91x | 0.84-0.96x | vu_sonnet |
+| wordfreq | 6 | 2085 M / 422 M | 0.33-0.38x | 0.42-0.50x | vu |
+
+bst is the one far gap, and it is the algorithm: Opus's Rust keeps each node's height in the node, every
+Vu program (and Haiku's and Sonnet's Rust) walks the whole tree for each `height` command. Against
+Haiku's Rust, which walks it too: 0.82-1.62x instructions, 0.88-0.96x cycles.
+
+bench/lib (`bench.py -n 3`, medians, against Rust with SipHash and with FxHash): every program ahead,
+from numfmt 0.23x to revcomp 0.86x instructions (fasta 0.70x; intmap 0.80x and idmap 0.61x of the FxHash builds').
+The classic programs against C (clang -O3 -mcpu=native) and Rust: nsieve 0.98x C's cycles, fannkuch
+0.94x, binarytrees 0.15x C's (malloc), nbody 0.84x Rust's.
+
+bench/design and bench/mem, the rows at or above 1.0x in cycles (the other 27 are 0.10-0.99x):
+
+| program | instructions before | cycles before | after | cause |
+|---|---|---|---|---|
+| design/soa_all | 1.22x | 1.16x | the same C | the same loop as the Rust (every field of 8 Floats a pass, memory-bound); clang's code against rustc's |
+| design/tmplist | 0.96x | 1.16x | the same C | a [0] * 8 per pass, already on the stack; fewer instructions than Rust, more cycles |
+| mem/memo | 1.12x | 1.10x | the same C | `3 * x + 1` checked (Rust wraps), a [Int?] read per step |
+| **design/hof** | **1.36x** | **1.09x** | **1.09x, 0.87x** | `fold`'s `acc = f(acc, x)`: each add checked, so never vectorized (this round) |
+| design/hof2 | 1.02x | 1.03x | 1.02x, 1.02x | `best_by`'s branches; its closures now computed in place too (the C differs, the counts don't) |
+| mem/rows | 1.13x | 1.01x | the same C | memory-bound |
+| mem/rays, mem/bt | 0.93x, 0.97x | 1.00x, 1.00x | the same C | |
+
+Fourteen new probes (in the scratchpad, not committed: everyday code written as a model would, each
+against plain Rust with std): a {Str: Struct} group-by, structs of Floats passed to small functions,
+comprehensions and closures over records, `throws`/`?`/`match` per line, Float and Int formatting, JSON
+(`to_json`/`from_json` against serde_json), a 2D edit-distance table, BFS over a {Int: [Int]}, a recursive
+memo in a {Int: Int}, palindromes, chars() and a Set[Str], tuples sorted with `by:`, records sorted with
+`by:` and `key:`, sums, and user-written fold/count/map helpers given capturing closures. All but two were
+0.18-0.83x Rust's instructions; the structs of Floats were 1.16x instructions and 1.05x cycles (the same
+loop), and the user-written fold helpers 1.32x instructions (0.52x cycles).
+
+So the common patterns were already at or ahead of Rust, and the gaps left were the closure fold and
+three loops whose C matches Rust's. The fold's cause is general: any helper that takes a closure and
+adds its result (a fold or reduce, `sum_by`, `count_if` with a captured bound) lost the tried copy
+the moment the closure captured a local.
+
+**What changed:**
+
+- **Closures with captures computed in place** (lam_inline, c3_expr.vu). A tried loop (vcopies: run first
+  with its checks deferred, so it can be vectorized) computes a known closure's body in place instead of
+  calling it, and a copy for a known closure (kspec) does too; that was only for closures that capture
+  nothing. A closure whose captures are all Ints, Floats or Bools now qualifies: each capture is read
+  through the function value's env, `((vu_envN *)(f).env)->cI` (a pointer for a borrowing closure, the
+  value for an `own fn`), as the closure's own body reads it. A capture named like a constant isn't
+  (the range proofs would read the constant), nor one named like a variable where the call is. And a
+  closure's parameter may now be named like a variable there (`fn(a, x)` in a fold whose loop variable
+  is `x`): the body is computed in a scope of its own (scope_set, not declare, which refuses to hide a
+  name). spec_clean accepts the env's cast (`vu_env...`).
+- **Folds are sums** (fold_term, fold_assign, c4_stmt.vu). In a tried loop, `acc = f(acc, x)` with `f`
+  such a closure whose body is `a + E`, `E + a` or `a - E` (`a` its first parameter, `E` not naming it)
+  is the sum `acc += f(0, x)`: `f(0, x)` computes E (or 0 - E) with the closure's own deferred checks,
+  the add is unchecked and its term's size kept, and after the loop |start| + passes * largest term must
+  fit (vcopies' mags; otherwise the loop runs again checked from the start). The checked copy calls the
+  closure as written, so a panic is the closure's, at its line.
+- **A sum named `ok` in a match arm `ok(v):`** (unord_decls, c1_front.vu; found by the survey's `errs`
+  probe). The names collected as declared by a loop's body included every match arm's variant name, so
+  in `match f(i): ok(v): ok += v` the sum `ok` counted as the body's own; with another sum next to it
+  the loop became a parallel reduction of the other one only, and `vu build` refused the program ("'ok'
+  can't be modified inside the par loop") that `vu check` accepted. A name before parentheses is a
+  variant's now, not a variable.
+
+**Measured** (the same machine and method; every program of the survey was compiled by both compilers
+and its C compared: only bench/design hof, hof2, hof3 and the two closure probes changed, so every
+other row above is unchanged by construction, and their re-measured counts were within 1.2% instructions):
+
+| program | before | after | Rust |
+|---|---|---|---|
+| bench/design hof | 1476 M / 302 M cycles | 1176 M / 240 M (-20.3%, -21%) | 1084 M / 276 M |
+| bench/design hof2 | 1480 M / 1017 M | 1479 M / 1000 M | 1456 M / 991 M |
+| bench/design hof3 | 1722 M / 356 M | 1722 M / 345 M | 1730 M / 402 M |
+| probe: fold, count and map helpers with capturing closures | 1420 M / 372 M | 1157 M / 325 M (-18.5%, -13%) | 1076 M / 715 M |
+| probe: comprehensions and a `total_of` helper with a captured bound | 141 M | 138 M (-2%) | 319 M |
+
+**Attack rounds** (tests/targeted/6670-6680 and tests/run_split.sh, expected values from Python, each through tests/try.sh:
+ASan/UBSan, the C audit; split and whole builds of each compared, debug and `--release`; 6677 also
+under TSan):
+
+1. Folds with captures changing every pass, count_if with a captured bound, E + a and a - E, an empty
+   list (6670); an overflow partway through a tried fold, and a term that divides by a captured zero
+   on the 500th element: the checked rerun stops at the closure's line, with what was printed before it
+   (6671, 6672); names: closure parameters named as the fold's locals, a capture named as the fold's
+   accumulator, a capture that is a local hiding a top-level constant (6673: the last two correctly not
+   inlined); own closures, let-bound ones passed twice, one returned by a function (6674); shapes that
+   aren't folds: the accumulator read in the loop, passed second, inside the term, two accumulators, a
+   product (6675); the `ok` sum (6676, refused before); folds on par for threads capturing the counter
+   and in spawned tasks (6677). Found nothing.
+2. Int limits: terms of +-2^62 alternating (the bound fails with no real overflow: the rerun gives 0),
+   a sum ending exactly at the largest Int, a start at the largest Int with no terms and with zeros, a
+   - E fold whose term is the smallest Int (6678); a capturing closure handed through two functions,
+   folds over structs, a closure whose body folds with its own capturing closure, closures rebuilt per
+   pass (6679). Found nothing.
+3. Float and Bool captures, a capture used four times, a list capture next to an Int one (not inlined)
+   (6680). Found nothing.
+4. tests/run_split.sh's pbuild check (every program's C built in parts, VU_PBUILD=all, must be the C
+   built in order) **found** 15 programs whose C differed: a part's closure tables are merged into the
+   whole program's (c5_build.vu), and the four new ones (captures' names, types, pointer flag, env
+   type) weren't, so a part generating a copy for a closure made in another part didn't compute it in
+   place. Merged like the others; the 15 now give the same C both ways. (Rounds 1-3 compared VU_SPLIT
+   builds, which didn't cover the parts' queue.)
+
+**Not done / didn't pay:**
+
+- bst: the algorithm (above); nothing a compiler should do.
+- roman (1.02-1.22x cycles at 0.71-0.98x instructions): `to_roman`'s `while left >= vals[i]: out +=
+  syms[i]` is branch-bound in the Rust too; the C is the loop as written.
+- soa_all and tmplist: the C loops are what the Rust does; the cycles are clang's code against rustc's.
+- memo: the multiply's overflow check is the language's (Rust's release build wraps).
+
+Suites on this Mac: tests/run_targeted.sh 2,364 passed, `CC=clang tests/run_mt.sh` 146 passed,
+tests/run_memory.sh 15 passed (before the pbuild fix, which changes only builds in parts);
+tests/run_split.sh after it 2,478 passed (its first section 1,814 programs) and 1 failed:
+5450_solo_overflow_flush's whole build timed out at 120 s while the suite loaded every core; its C is
+the same as before this change, and alone it runs both ways in 1 s with the same output. The gate
+was not run.
 ## The pipeline benchmark: one realistic program as the headline number
 
 `bench/pipeline/` is an order-processing batch job, written to exercise many kinds of work in one

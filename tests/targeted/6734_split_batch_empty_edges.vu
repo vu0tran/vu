@@ -1,0 +1,40 @@
+# attack: parallel maps through splits at their edges, a batch at a time: an empty text (one empty piece; no words), only separators (140,001 empty pieces), one piece with no separator, whitespace only, a last word with no whitespace after it
+# expect: output 410173983
+fn fold(s: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  return h
+
+fn wrap(s: Str) -> Str:
+  return "<{s}>"
+
+fn lines(text: Str) -> [Int]:
+  var out: [Str] = []
+  for l in text.split("\n"): out.push(wrap(l))
+  return [out.len, fold("".join(out), 0)]
+
+fn words(text: Str) -> [Int]:
+  var out: [Str] = []
+  for l in text.split(): out.push(wrap(l))
+  return [out.len, fold("".join(out), 0)]
+
+fn main():
+  var res: [Int] = []
+  var nl = ""
+  for i in 0..140000: nl += "\n"
+  var an = ""
+  for i in 0..70000: an += "a\n"
+  var ws = ""
+  for i in 0..90000: ws += " \t\n"
+  var we = ""
+  for i in 0..70000: we += "w "
+  we += "end"
+  var xs = ""
+  for i in 0..100: xs += "x"
+  for t in ["", "\n", nl, "solo", an, xs]:
+    for v in lines(t): res.push(v)
+  for t in ["", "   ", ws, we]:
+    for v in words(t): res.push(v)
+  var h = 0
+  for x in res: h = (h * 1000003 + x) % 1000000007
+  print("{h}")
