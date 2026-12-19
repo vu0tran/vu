@@ -1593,8 +1593,6 @@ static void vu_rgn_check(const void *p) {
 #define VU_RGN_NOTE(c, on) ((void)0)
 #define VU_RGN_CHECK(p) ((void)0)
 #endif
-/* (the bytes of the blocks nodes are carved from: vu_fresh in the par loops) */
-VU_G size_t vu_bump_bytes;
 /* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */
 static void *vu_bump(size_t n, size_t al) {
     n = (n + al - 1) & ~(al - 1);
@@ -1609,7 +1607,6 @@ static void *vu_bump(size_t n, size_t al) {
             vu_end = s + VU_RCHUNK;
         } else {
             size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);
-            __atomic_add_fetch(&vu_bump_bytes, c, __ATOMIC_RELAXED);
             vu_cur = (char *)vu_malloc(c);
             vu_end = vu_cur + c;
         }
@@ -7159,9 +7156,9 @@ VU_ONCE void vu_ck_one(void *p, uint64_t c0, uint64_t c1);
 /* Heavy passes with parallel loops of their own. A loop whose passes each take much new memory runs on
    the pool with that much more on every thread at once: bench/mem/recs' 10 rounds (a list of 200,000
    records built, mapped, filtered and summed each) peaked at 415 MB on 10 threads against 64 MB on one,
-   every round's lists alive together. When the first chunk took VU_PAR_HEAVY bytes or more from the
-   system (carved slabs, big buffers, node blocks: vu_fresh) and gave the pool jobs of its own (its
-   passes' maps), the second chunk runs in place too, timed, its own loops free to use the pool (sums
+   every round's lists alive together. When the first chunk gave the pool jobs of its own (its passes'
+   maps) and the resident peak grew by VU_PAR_HEAVY bytes or more since it was last looked at (before
+   it, or at an earlier such chunk: vu_peak_grew), the second chunk runs in place too, timed, its own loops free to use the pool (sums
    and pipelines too: vu_rt_one's open). If it took under 0.7 of the first's time, the passes use the
    cores themselves, and the rest runs so, in order: one pass's memory alive at a time (recs: 64 MB on
    10 threads, the same CPU time). Else the pool takes the chunks after it, as before. The answer is kept
@@ -7170,15 +7167,17 @@ VU_ONCE void vu_ck_one(void *p, uint64_t c0, uint64_t c1);
 #ifndef VU_PAR_HEAVY
 #define VU_PAR_HEAVY ((size_t)16 << 20)
 #endif
-static inline size_t vu_fresh(void) {
-    size_t t = __atomic_load_n(&vu_bump_bytes, __ATOMIC_RELAXED);
-#ifdef VU_CARVE
-    t += __atomic_load_n(&vu_cv_used, __ATOMIC_RELAXED);
+/* how much the resident peak grew since the last call (getrusage: the first call, before any loop's
+   first chunk, only notes it) */
+VU_G int64_t vu_pk_last;
+static int64_t vu_peak_grew(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+    int64_t b = (int64_t)ru.ru_maxrss;
+#ifndef __APPLE__
+    b *= 1024;   /* (KB on Linux, bytes on macOS) */
 #endif
-#ifdef VU_BG
-    t += __atomic_load_n(&vu_bg_peak, __ATOMIC_RELAXED);
-#endif
-    return t;
+    return b - __atomic_exchange_n(&vu_pk_last, b, __ATOMIC_RELAXED);
 }
 #define VU_HV_N 64
 VU_G const void *vu_hv_key[VU_HV_N];   /* sites whose passes run in order, */
@@ -7232,7 +7231,7 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
         else fn(ctx, 0, cnt);
         return 0;
     }
-    size_t f0 = vu_fresh();
+    if (__builtin_expect(!__atomic_load_n(&vu_pk_last, __ATOMIC_RELAXED), 0)) (void)vu_peak_grew();
     int64_t s0 = vu_ps_p()->subs;
     uint64_t t0 = vu_ap_now();
     fn(ctx, 0, 1);
@@ -7250,7 +7249,7 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     if (cnt >= 3 && vu_ps_p()->subs != s0) {
         const void *site = vu_hv_site(fn, ctx);
         bool heavy = vu_hv_has(vu_hv_key, site);
-        if (!heavy && !vu_hv_has(vu_hv_no, site) && vu_fresh() - f0 >= VU_PAR_HEAVY) {
+        if (!heavy && !vu_hv_has(vu_hv_no, site) && vu_peak_grew() >= (int64_t)VU_PAR_HEAVY) {
             uint64_t t1 = vu_ap_now();
             vu_ps_p()->rt_open = rt;
             fn(ctx, 1, 2);
@@ -182000,4 +181999,4 @@ VU_FN VU_CLONE bool fn_stmts(T_G *restrict v_g, T_Node *restrict v_b) {
     #line 17797 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2186765170 */
+#include "vuc_seed_tail.h" /* 2361970691 */
