@@ -3105,21 +3105,35 @@ static inline int vu_ndigits(unsigned long long u) {
     if (top >= 10000) { top /= 10000; n += 4; }
     return n + (top >= 10) + (top >= 100) + (top >= 1000);
 }
+/* 0 to 9999 (counts, quantities, a year, cents' whole part: most Ints put in text), written inline:
+   up to two pairs of digits from the table, written from the end */
+static const char vu_d2i[201] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+static VU_AINL int64_t vu_ilen4(uint32_t u) { return 1 + (u >= 10) + (u >= 100) + (u >= 1000); }
+static VU_AINL void vu_put4(char *end, uint32_t u) {
+    if (u >= 100) { end -= 2; memcpy(end, vu_d2i + 2 * (u % 100), 2); u /= 100; }
+    if (u >= 10) memcpy(end - 2, vu_d2i + 2 * u, 2);
+    else end[-1] = (char)('0' + u);
+}
 /* An interpolation measured before it's written (str_build_to's sized form): an Int's length in
-   decimal, then its digits put where room was already made (n: that length; w: the padded width, at
-   least n, filled with zeros after any sign, or with spaces) */
-static inline int64_t vu_ilen(long long v) {
+   decimal, then its digits put where room was already made (n: that length) */
+static VU_AINL int64_t vu_ilen(long long v) {
+    if ((unsigned long long)v < 10000) return vu_ilen4((uint32_t)v);
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
     return vu_ndigits(u) + (v < 0);
 }
-static inline void vu_str_put_int(vu_str *s, long long v, int64_t n) {
-    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
-    char *p = vu_utoa((char *)s->data + s->len + n, u);
-    if (v < 0) *--p = '-';
+static VU_AINL void vu_str_put_int(vu_str *s, long long v, int64_t n) {
+    char *end = (char *)s->data + s->len + n;
     s->len += n;
+    if ((unsigned long long)v < 10000) { vu_put4(end, (uint32_t)v); return; }
+    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
+    char *p = vu_utoa(end, u);
+    if (v < 0) *--p = '-';
 }
 /* An integer in decimal, as "%lld" would write it: its digits written straight into s's buffer. */
-static void vu_str_cat_int(vu_str *s, long long v) {
+static void vu_str_cat_int_any(vu_str *s, long long v) {
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
     int64_t n = vu_ndigits(u) + (v < 0);
     vu_str_reserve(s, n);
@@ -3127,6 +3141,16 @@ static void vu_str_cat_int(vu_str *s, long long v) {
     char *p = vu_utoa(end, u);
     if (v < 0) *--p = '-';
     s->len += n;
+}
+static VU_AINL void vu_str_cat_int(vu_str *s, long long v) {
+    if ((unsigned long long)v < 10000) {
+        int64_t n = vu_ilen4((uint32_t)v);
+        vu_str_reserve(s, n);
+        vu_put4((char *)s->data + s->len + n, (uint32_t)v);
+        s->len += n;
+        return;
+    }
+    vu_str_cat_int_any(s, v);
 }
 VU_ONCE char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
 /* A Float as vu_shortest writes it: straight into s's buffer when it has room for 40 bytes (a normal
