@@ -1,0 +1,17 @@
+
+g3_x86_64-O2.o:	file format elf64-x86-64
+
+Sections:
+Idx Name            Size     VMA              Type
+  0                 00000000 0000000000000000 
+  1 .strtab         0000007a 0000000000000000 
+  2 .text           00000000 0000000000000000 TEXT
+  3 .text.xrealloc  00000004 0000000000000000 TEXT
+  4 .text.free      00000001 0000000000000000 TEXT
+  5 .text.glue_ok   00000004 0000000000000000 TEXT
+  6 .comment        0000002f 0000000000000000 
+  7 .note.GNU-stack 00000000 0000000000000000 
+  8 .eh_frame       00000058 0000000000000000 DATA
+  9 .rela.eh_frame  00000048 0000000000000000 
+ 10 .llvm_addrsig   00000000 0000000000000000 
+ 11 .symtab         000000c0 0000000000000000 

@@ -1,0 +1,12 @@
+# attack: code standing for a foreign library (x28 saved, set and restored, as .inst encodings) only under __has_feature(address_sanitizer) or thread_sanitizer, calling a string-making helper: a sanitizer build has no VU_FTL_X28 with glue, and the sums are right in every build
+# expect: output 10926
+extern "../glue/sanfeature.c":
+  fn xw_mode(ffi: Ffi) -> Int
+  fn xw_call(ffi: Ffi, k: Int) -> Int
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  var t = 0
+  for k in 0..100: t += xw_call(ffi, k)
+  print("{t}")

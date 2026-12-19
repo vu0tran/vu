@@ -1,0 +1,31 @@
+# attack: glue that #undefs realloc: the C after it would grow carved buffers with the C library's realloc: the runtime's macros are said again after the glue, and the scan turns carving off, every result right
+# expect: output 25634
+extern "../glue/macroundefr.c":
+  fn mr_seven(ffi: Ffi) -> Int
+
+type MrNode:
+  items: [Str]
+  next: MrNode?
+
+fn mr_chain(n: Int) -> MrNode?:
+  var head: MrNode? = nil
+  for i in 0..n:
+    var xs: [Str] = []
+    xs.push("item-number-{i}-with-some-padding")
+    head = MrNode(xs, head)
+  return head
+
+fn mr_build(n: Int) -> Int:
+  var xs: [Str] = []
+  for i in 0..n: xs.push("item-number-{i}-with-some-padding")
+  var s = ""
+  for i in 0..n: s += "{i},"
+  return xs.len + s.len
+
+fn main(ffi: Ffi):
+  var t = mr_seven(ffi)
+  for r in 0..50: t += mr_build(100 + r)
+  for r in 0..2:
+    let c = mr_chain(200000)
+    if h = c: t += h.items.len
+  print("{t}")

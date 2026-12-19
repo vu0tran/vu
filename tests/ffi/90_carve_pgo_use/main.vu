@@ -1,0 +1,7 @@
+# attack: glue that frees a string's buffer through a pointer set to free only when compiled with a profile (clang's __LLVM_INSTR_PROFILE_USE in a --pgo build's last compile): the scan reads it with that define too, so carving turns off (run_ffi.py builds it with --pgo)
+# expect: output 36
+extern "../glue/pgouse.c":
+  fn pg_take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{pg_take(ffi)}")

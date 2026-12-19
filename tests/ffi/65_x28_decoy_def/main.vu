@@ -1,0 +1,18 @@
+# attack: glue with a byte-comparing qsort comparator under an #ifdef that is off and, in the #else the compiler sees, one that makes Vu strings: no VU_FTL_X28 (mode 0), every sort right
+# expect: output 0 bcefhiknooqrtuwx 8
+extern "../glue/decoycmp.c":
+  fn mode(ffi: Ffi) -> Int
+  fn gsort(ffi: Ffi, s: Str) -> Str
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  var ok = 1
+  for i in 0..50:
+    if gsort(ffi, "thequickbrownfox") != "bcefhiknooqrtuwx": ok = 0
+  out.send(ok)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  print("{mode(ffi)} {gsort(ffi, "thequickbrownfox")} {t}")

@@ -1,0 +1,12 @@
+# attack: code that loads x28 from a stack slot it has just written 64 to (the encodings of a store, then a load of x28 from another slot), calling a string-making helper: no VU_FTL_X28 (mode 0), the sums right
+# expect: output 0 10926
+extern "../glue/stackslot.c":
+  fn lw_mode(ffi: Ffi) -> Int
+  fn lw_call(ffi: Ffi, k: Int) -> Int
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  var t = 0
+  for k in 0..100: t += lw_call(ffi, k)
+  print("{lw_mode(ffi)} {t}")

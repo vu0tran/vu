@@ -1,0 +1,25 @@
+
+g2_aarch64-O2.o:	file format elf64-littleaarch64
+
+RELOCATION RECORDS FOR [.text.glue_join]:
+OFFSET           TYPE                     VALUE
+000000000000001c R_AARCH64_CALL26         strlen
+0000000000000028 R_AARCH64_CALL26         strlen
+0000000000000034 R_AARCH64_CALL26         malloc
+0000000000000048 R_AARCH64_CALL26         memcpy
+0000000000000058 R_AARCH64_CALL26         memcpy
+0000000000000078 R_AARCH64_CALL26         .text.unlikely.glue_join.cold.1
+
+RELOCATION RECORDS FOR [.text.unlikely.glue_join.cold.1]:
+OFFSET           TYPE                     VALUE
+0000000000000008 R_AARCH64_ADR_GOT_PAGE   stderr
+0000000000000010 R_AARCH64_ADR_PREL_PG_HI21 .rodata.str1.1
+0000000000000014 R_AARCH64_ADD_ABS_LO12_NC .rodata.str1.1
+0000000000000018 R_AARCH64_LD64_GOT_LO12_NC stderr
+0000000000000024 R_AARCH64_CALL26         fprintf
+0000000000000028 R_AARCH64_CALL26         abort
+
+RELOCATION RECORDS FOR [.eh_frame]:
+OFFSET           TYPE                     VALUE
+000000000000001c R_AARCH64_PREL32         .text.glue_join
+0000000000000054 R_AARCH64_PREL32         .text.unlikely.glue_join.cold.1

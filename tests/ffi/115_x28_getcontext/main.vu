@@ -1,0 +1,18 @@
+# attack: glue that calls getcontext (the ucontext functions load registers, x28 among them): no VU_FTL_X28 (mode 0)
+# expect: output mode 0 3 4360
+extern "../glue/getctx.c":
+  fn gc_mode(ffi: Ffi) -> Int
+  fn gc_run(ffi: Ffi, k: Int) -> Int
+
+fn gc_job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn gc_job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  let r = gc_run(ffi, 3)
+  print("mode {gc_mode(ffi)} {r} {t}")

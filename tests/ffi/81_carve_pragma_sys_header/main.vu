@@ -1,0 +1,7 @@
+# attack: a vendored header that marks itself a system header (#pragma GCC system_header) and frees a string's buffer through a function pointer it was given as free: carving turns off and the buffer is freed right
+# expect: output 36
+extern "../glue/pragmafree.c":
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{take(ffi)}")

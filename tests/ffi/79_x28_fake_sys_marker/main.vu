@@ -1,0 +1,17 @@
+# attack: glue with a hand-written linemarker that names a system header (flag 3) before it starts a string-making thread through pthread_create taken as a value: the lines after it are still the glue's, so no VU_FTL_X28 (mode 0)
+# expect: output 0 true 11700
+extern "../glue/fakesys.c":
+  fn mode(ffi: Ffi) -> Int
+  fn run_thread(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  print("{mode(ffi)} {t > 0} {run_thread(ffi)}")
