@@ -7,6 +7,56 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The pipeline benchmark: the rules and sort stages (held list headers, lent slices)
+
+`bench/pipeline` at 1M orders, against origin/vu-agent-p (a9161a684) as built by its own compiler:
+**27.46G -> 27.13G instructions**, the rules stage **3.83G -> 3.56G** (Rust 3.54G), stages 0-3 17.57G
+-> 17.50G; sort and rank 0.92G before, 0.96G after, within this machine's noise for that stage (it is
+the difference of two cumulative runs, about +-50M; five runs of it ranged 0.96G-1.00G). Same checksum.
+pipeline.vu unchanged. (Cumulative stop points in a scratch copy, best of 3; load average 14-65.)
+
+**Read-only list parameters indexed in a function: the header held in a local.** A borrowed `[T]`
+parameter that the body indexes (not `var`, `own`, a `[Bool]` that may be bits, or a narrow `[Int]`)
+is copied once into a local at the function's start, and the body reads that. The C compiler read
+the header through the pointer again after every call (the pointer escaped to the callee) and every
+store it couldn't tell apart from it; a recursive tree walk over a list of nodes now keeps length and
+data in registers. Rules stage 3.83G -> 3.59G; a standalone tree walk (`ev(nodes, i, x)` over a list
+of structs) 530M -> 497M. Not in a function with a par loop: its step function takes the parameter as
+the variable says, so the header went by value to every pass (bench/workloads/life +2%, found by
+the benchmark check below).
+
+**Lending copies return `s[a..b]` of a parameter as a view.** A function returning Str whose returns
+give a slice of a read-only parameter (or of a field or element of one) now gets a lending copy, as
+`return s` did: where the caller only reads the result, the copy returns `vu_str_slice_view` of those
+bytes instead of a new string. std/re's `group_text`, called twice per order by the validate stage:
+stages 0-3 -52M; a standalone `field(line, k)` reader 593M -> 561M.
+
+**Other benchmarks.** bench/llm (vu), bench/workloads and bench/mem, built with both compilers: the C
+differs only for workloads calc, graph, log_size, sortrecs and vm, all within +-0.3% (best of 5);
+every other program's C is the same, so its differences were noise (up to +-5% on this machine for
+single runs of the threaded ones).
+
+**What didn't pay.**
+- Sorting: `sort(by:)` is a macro expanded where it's called, and clang already inlines the
+  comparator (no call through a pointer in release builds). An outlined sort per comparator, with the
+  captured lists' headers copied in, measured the same (a standalone sort of rows 701M/686M before,
+  694M/687M after; the pipeline's sort 587M -> 574M, within noise). The pipeline's sort is about 30
+  instructions per comparison, 20.2M comparisons; Rust sorts key tuples with sort_unstable. About
+  0.26G of the stage is the digest's integer formatting. Reverted.
+- Leaf peeling: a self-recursive function whose leading lets and `if c: return e` cases don't call it
+  got an inlined entry f__peel that answers those cases before calling f, so a leaf call skips f's
+  frame. The pipeline's evaluator: -0.25G. But a tree evaluator of the same shape with a smaller frame
+  ran 1.3% to 3.5% more instructions, and one whose leading let built a string 18% more; no rule
+  visible in the Vu source (body size, string locals) told them apart. Not shipped.
+
+**Attack rounds.** Targeted tests 6900-6906.
+- Round 1 (held headers, lent slices, sort comparators: recursion, closures, par loops, views,
+  panics, a lent slice beside a `var` argument changed by the callee, stored, changed after,
+  outliving the source, sent on a channel, written by a par loop; comparators that capture a list, a
+  map and a Str, recurse, are generic, panic): no wrong output. The benchmark check found
+  bench/workloads/life +2% from held headers in a function with a par loop: fixed.
+- Round 2 (more of the same under TSan: tasks and par loops with lent slices): nothing.
+
 ## The pipeline benchmark, first round: regexes and small JSON objects
 
 `bench/pipeline/run.sh` at 1M orders went from **Vu 45.4G instructions to 27.85G** (Rust 26.85G, so from
