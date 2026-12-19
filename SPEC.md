@@ -758,7 +758,8 @@ let counts = from_json(text, {Str: [Int]}) else {}
   that many elements.
 - A struct is an object with its fields in order. A field that is missing is an error unless
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
-  twice must be valid both times, and the last one is kept.
+  twice must be valid both times, and the last one is kept. The decoder can predict the next
+  field even in indented input. It checks the complete name and colon before taking that path.
 - An enum variant without fields is a string (`"Dot"`); one with fields is an object with one
   key: `{"Rect": {"w": 2, "h": 3}}`. Variants are named without their module.
 - `nil` is `null`. A Float that is infinite or NaN is written as `null`; reading a number too
@@ -963,6 +964,9 @@ fn main(fs: Fs) throws:
   let back = fs.read("out.txt") else ""
 ```
 
+On Linux and macOS, `fs.read` may request kernel read-ahead on an already-open
+regular file of at least 4 MiB. It opens paths in program order.
+
 `fs.read` and `fs.write` can fail (missing file, no permission, a zero byte in the path), so
 they are handled like calls to a `throws` function: with `?`, `else` or `match`. So can
 `fs.list(dir)` (the names in a folder, sorted, each folder's ending in `/`), `fs.mkdir(path)` (with
@@ -1064,9 +1068,11 @@ let l = net.tls_listen(8443, cert: cert_pem, key: key_pem)?
 
 `spawn f(args)` runs `f` as a new task: a lightweight thread. Tasks run on every core: there is
 one task thread per core the program may use (`VU_THREADS=n` sets the number), new tasks go to
-the threads in turn, and each task stays on its thread. A task runs until it waits for the network,
-a channel, a timer or a call that can block (below); then another task that's ready on that thread
-runs. Tasks share nothing but
+the threads in turn, counting main as the first task. With multiple threads, the first
+spawn is assigned to the next thread so it can run alongside main. An idle thread can
+take a task that hasn't started. Once running, a task stays on its thread. A task runs
+until it waits for the network, a channel, a timer or a call that can block (below).
+Then another task that's ready on that thread runs. Tasks share nothing but
 channels: the arguments move into the new task, so every
 parameter of `f` that isn't plain data or a capability must be `own`. (On macOS, at most 2 threads open a file or folder for `fs.read`
 or `fs.list` at once, since its kernel serializes `open`: `VU_OPEN_GATE=n` changes the number, 0 lifts it.) `f` returns nothing and
@@ -1517,6 +1523,21 @@ function whose keys don't repeat pays a load and a branch a call from then on. `
 without. A loop on threads summing such a function over 400,000 keys, 20,000 distinct: 0.59 s and
 5.4 cpu-s uncached, 0.05 s and 0.28 cpu-s cached.
 
+For a small numeric record, Vu can use just the fields a pure function reads as
+its automatic cache key, including through simple calls to other pure functions.
+A changed field that the calculation ignores can then reuse the result. Passing
+the whole record to an unknown reader keeps all its fields in the key.
+
+The optimized `vu run` cache can remember a slow pure integer loop across runs.
+For example, `mix(19)` in `main` can reuse its answer if `mix` takes and returns
+one Int, makes no calls and takes at least 5 ms. Vu considers up to 16 literal
+inputs per eligible function. A dynamic argument outside that set is never stored
+on disk. This applies to single-threaded programs without foreign code using
+the launcher's own cached executable. The 128 slots are shared by all such
+functions. A changed build, missing entry or damaged cache causes recomputation.
+`VU_RUN_CACHE=off` disables the run cache, including this file. Standalone
+`vu build` binaries only use the in-memory cache.
+
 `--memo-train ARGS` builds the program with every function that can be cached counted, runs it with
 those arguments, and builds it again with a cache in front of the functions where the training run's
 repeated calls cost clearly more than looking them up: the calls that would have hit, times what they
@@ -1915,6 +1936,19 @@ before using these paths. See `bench/automatic/rows.vu` for examples.
 Both `vu build` and `vu run` consider them. Use `vu build --explain` to
 see what the compiler recognized. A runtime guard may still choose the
 original loop.
+
+```
+for user in users:
+  for order in orders:
+    if order.uid == user.id: total += order.cost
+```
+
+For repeated scans like this one, Vu can index an Int field and visit every
+matching row in its original order. A mutable search key keeps the ordinary scan.
+A loop such as `for word in words(text)` can stream a helper's result when its
+only statement returns `s.split()`, `s.split("::")`, `s.chars()` or `s.codes()`
+on a borrowed string parameter. The separator must be a nonempty literal when
+present. Early exits then skip creating the remaining pieces.
 
 On a native Linux build with a supported accelerator, Vu may try an
 independent wrapping integer loop on the GPU. The compiler times its own

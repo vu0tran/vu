@@ -1,0 +1,7 @@
+# attack: an empty delimiter in a helper must still panic at the original split
+# expect: panic split() separator can't be empty
+fn words(s: Str) -> [Str]:
+  return s.split("")
+fn main():
+  let text = "abc"
+  for w in words(text): print(w)

@@ -1,0 +1,16 @@
+# attack: the query changes inside the scan, so a fixed join key would skip later rows
+# expect: output 4485000
+type Record:
+  id: Int
+  other: Int
+fn main():
+  var a: [Record] = []
+  for i in 0..300: a.push(Record(i % 5, i))
+  var x = Record(1, 0)
+  var n = 0
+  for k in 0..100:
+    for r in a:
+      if r.id == x.id:
+        x.id = (x.id + 1) % 5
+        n += r.other
+  print("{n}")

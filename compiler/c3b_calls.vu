@@ -3207,7 +3207,8 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
   # Thread-local transitions predict which key follows the last one. Store
   # only ordinals. Recursion and different input orders can hurt prediction
   # but never correctness: a hit must match the complete encoded key and
-  # its punctuation before advancing the parser. All misses reparse normally.
+  # its punctuation before advancing the parser. Probe past indentation
+  # with a local cursor. A miss leaves separators and offsets untouched.
   let fallback = "int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = " + find + "(key.data, key.len, nx);"
   var dispatch = "int field; " + fallback
   if fs.len >= 3 and fs.len <= 64:
@@ -3216,7 +3217,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       let token = "\"" + fs[i].name + "\":"
       paths.push("case {i}: if (left >= {token.len} && !memcmp(p, " + cstr(token) + ", {token.len})) {{ field = {i}; j->p = p + {token.len}; }} break;")
     decl.push("unsigned char *pred = " + find + "_pred;")
-    dispatch = "int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (first || (p < j->end && *p == ',')) {{ if (!first) p++; int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + " if (field >= 0) pred[nx] = (unsigned char)(field+1); }}"
+    dispatch = "int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (first || (p < j->end && *p == ',')) {{ if (!first) p++; if (p < j->end && *p <= ' ') {{ while (p < j->end && vu_jisws(*p)) p++; }} int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + " if (field >= 0) pred[nx] = (unsigned char)(field+1); }}"
   return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 # ---------------------------------------------------------------------------- from_json's strings as views

@@ -1,0 +1,1193 @@
+# pipeline: the order-processing batch job of bench/pipeline/SPEC.md.
+#   pipeline [N] [--stages]
+
+import re
+
+const REGIONS: [Str] = ["NA", "EU", "APAC", "LATAM", "MEA", "OCE"]
+const STATUSES: [Str] = ["pending", "paid", "shipped", "delivered", "cancelled", "refunded"]
+const PAYMENTS: [Str] = ["card", "paypal", "bank", "cod", "giftcard"]
+const CATEGORIES: [Str] = ["books", "music", "video", "games", "toys", "garden", "tools", "kitchen", "bath", "bedding", "office", "pets", "sports", "outdoor", "auto", "beauty", "health", "grocery", "baby", "electronics"]
+const CITIES: [Str] = ["Springfield", "Riverside", "Fairview", "Georgetown", "Salem", "Madison", "Clinton", "Franklin", "Greenville", "Bristol", "Oxford", "Arlington", "Ashland", "Burlington", "Manchester", "Milton", "Newport", "Dover", "Lake Forest", "San Marco", "Port Royal", "New Haven", "Glen Ellyn", "El Paso"]
+const STREETS: [Str] = ["Oak", "Maple", "Pine", "Cedar", "Elm", "Washington", "Lake", "Hill", "Park", "Main", "Church", "River", "Sunset", "Highland", "Mill", "Spring"]
+const SUFFIXES: [Str] = ["St", "Ave", "Rd", "Blvd", "Ln"]
+const COUPONS: [Str] = ["SAVE5", "SAVE10", "SAVE20", "FREESHIP", "VIP", "WELCOME"]
+const OPS: [Str] = ["<", "<=", ">", ">=", "==", "!="]
+const REJECTS: [Str] = ["bad_json", "bad_date", "bad_field", "bad_sku", "unknown_sku", "bad_qty", "bad_address"]
+const STAGE_NAMES: [Str] = ["generate", "parse", "validate", "group", "rank", "graph", "stats", "text", "rules", "output"]
+
+const NUM_PRODUCTS = 50000
+const NUM_NODES = 300
+const NUM_HUBS = 10
+const NUM_RULES = 300
+const FIRST_DAY = 19723
+const NUM_DAYS = 731
+const NUM_CATS = 20
+const WEEK0 = 2818          # week(FIRST_DAY) = (19723 + 3) / 7
+const NUM_WEEKS = 108       # enough for week(FIRST_DAY + 730) - WEEK0 + 1
+const HEX = "0123456789abcdef"
+
+# ---------------------------------------------------------------- random numbers and hashing
+
+type Rng:
+  state: Int
+
+fn next(var r: Rng) -> Int:
+  r.state = r.state +% -7046029254386353131
+  var z = r.state
+  z = (z ^ (z >>> 30)) *% -4658895280553007687
+  z = (z ^ (z >>> 27)) *% -7723592293110705685
+  return z ^ (z >>> 31)
+
+fn below(var r: Rng, n: Int) -> Int:
+  return (next(&r) >>> 1) % n
+
+fn pick(var r: Rng, xs: [Str]) -> Str:
+  let i = below(&r, xs.len)
+  return xs[i]
+
+const FNV_BASIS = -3750763034362895579
+const FNV_PRIME = 1099511628211
+
+fn fnv(s: Str) -> Int:
+  var h = FNV_BASIS
+  for i in 0..s.len:
+    h = (h ^ int(s[i])) *% FNV_PRIME
+  return h
+
+fn hex16(h: Int) -> Str:
+  var s = ""
+  for i in 0..16:
+    let nib = (h >>> (60 - 4 * i)) & 15
+    s += HEX[nib..nib + 1]
+  return s
+
+# A digest: FNV-1a over everything fed to it.
+type Digest:
+  h: Int
+
+fn new_digest() -> Digest:
+  return Digest(FNV_BASIS)
+
+fn feed_bytes(var d: Digest, s: Str):
+  var h = d.h
+  for i in 0..s.len:
+    h = (h ^ int(s[i])) *% FNV_PRIME
+  d.h = h
+
+fn feed(var d: Digest, x: Int):
+  feed_bytes(&d, "{x};")
+
+fn feed_str(var d: Digest, s: Str):
+  feed_bytes(&d, s)
+  feed_bytes(&d, ";")
+
+# ---------------------------------------------------------------- calendar
+
+fn days_from_civil(y0: Int, m: Int, d: Int) -> Int:
+  var y = y0
+  if m <= 2: y -= 1
+  let era = y / 400
+  let yoe = y - era * 400
+  let mp = m - 3 if m > 2 else m + 9
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  return era * 146097 + doe - 719468
+
+fn civil_from_days(z0: Int) -> (Int, Int, Int):
+  let z = z0 + 719468
+  let era = z / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = mp + 3 if mp < 10 else mp - 9
+  return (y + 1 if m <= 2 else y, m, d)
+
+fn is_leap(y: Int) -> Bool:
+  return (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+
+fn days_in_month(y: Int, m: Int) -> Int:
+  if m == 2: return 29 if is_leap(y) else 28
+  if m == 4 or m == 6 or m == 9 or m == 11: return 30
+  return 31
+
+fn week(d: Int) -> Int:
+  return (d + 3) / 7
+
+fn dow(d: Int) -> Int:
+  return (d + 3) % 7
+
+fn date(d: Int) -> Str:
+  let (y, m, dd) = civil_from_days(d)
+  return "{y:04}-{m:02}-{dd:02}"
+
+fn index_of(xs: [Str], s: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == s: return i
+  return -1
+
+# ---------------------------------------------------------------- stage 0: generate
+
+fn gen_catalog() -> (Str, [Str]):
+  var r = Rng(101)
+  var text = "sku,category,price_cents,weight_g,warehouse\n"
+  var skus: [Str] = []
+  var seen: Set[Str] = {}
+  for p in 0..NUM_PRODUCTS:
+    var sku = ""
+    while true:
+      let a = below(&r, 25)
+      let b = below(&r, 26)
+      let num = below(&r, 100000)
+      sku = "{chr(65 + a)}{chr(65 + b)}-{num:05}"
+      if seen.add(sku): break
+    let category = below(&r, 20)
+    let weight = 50 + below(&r, 20000)
+    let price = 199 + weight / 4 + below(&r, 5000)
+    let warehouse = 10 + below(&r, 290)
+    text += "{sku},{CATEGORIES[category]},{price},{weight},{warehouse}\n"
+    skus.push(sku)
+  return (text, skus)
+
+fn gen_graph() -> Str:
+  var r = Rng(202)
+  var text = ""
+  for v in 1..NUM_NODES:
+    let u = below(&r, v)
+    let c = 1 + below(&r, 100)
+    text += "road {u} {v} {c}\n"
+  for k in 0..900:
+    let u = below(&r, NUM_NODES)
+    var v = below(&r, NUM_NODES)
+    if u == v: v = (v + 1) % NUM_NODES
+    let c = 1 + below(&r, 100)
+    text += "road {u} {v} {c}\n"
+  var perm: [Int] = []
+  for i in 0..NUM_NODES: perm.push(i)
+  for i in NUM_NODES - 1..0 by -1:
+    let j = below(&r, i + 1)
+    perm.swap(i, j)
+  for k in 0..600:
+    var a = below(&r, NUM_NODES)
+    var b = below(&r, NUM_NODES)
+    if a == b: b = (b + 1) % NUM_NODES
+    text += "dep {perm[min(a, b)]} {perm[max(a, b)]}\n"
+  return text
+
+fn gen_leaf(var r: Rng) -> Str:
+  let t = below(&r, 11)
+  if t == 0:
+    let op = pick(&r, OPS)
+    let n = 100 * (5 + below(&r, 300))
+    return "total {op} {n}"
+  if t == 1:
+    let op = pick(&r, OPS)
+    let n = 1 + below(&r, 12)
+    return "qty {op} {n}"
+  if t == 2:
+    let op = pick(&r, OPS)
+    let n = below(&r, 60)
+    return "weight / 1000 {op} {n}"
+  if t == 3:
+    let op = pick(&r, OPS)
+    let n = below(&r, 4000)
+    return "ship * 2 + items {op} {n}"
+  if t == 4:
+    let n = below(&r, 7)
+    return "dow == {n}"
+  if t == 5:
+    let c = below(&r, 7)
+    if c < 6: return "coupon == \"{COUPONS[c]}\""
+    return "coupon != \"\""
+  if t == 6:
+    let op = pick(&r, OPS)
+    let n = below(&r, 24)
+    return "hour {op} {n}"
+  if t == 7:
+    let n = below(&r, 7)
+    return "(total - maxline) % 7 == {n}"
+  if t == 8:
+    let s = pick(&r, STATUSES)
+    return "status != \"{s}\""
+  if t == 9:
+    let n = 100 * below(&r, 300)
+    let op = pick(&r, OPS)
+    return "-total + {n} {op} customer % 1000"
+  let city = pick(&r, CITIES)
+  return "city == \"{city}\""
+
+fn gen_cond(var r: Rng, depth: Int) -> Str:
+  if depth >= 2: return gen_leaf(&r)
+  let k = below(&r, 10)
+  if k <= 2:
+    let a = gen_cond(&r, depth + 1)
+    let b = gen_cond(&r, depth + 1)
+    return "(" + a + " and " + b + ")"
+  if k <= 4:
+    let a = gen_cond(&r, depth + 1)
+    let b = gen_cond(&r, depth + 1)
+    return "(" + a + " or " + b + ")"
+  if k == 5:
+    let a = gen_cond(&r, depth + 1)
+    return "not " + a
+  return gen_leaf(&r)
+
+fn gen_rules() -> Str:
+  var r = Rng(303)
+  var text = ""
+  for id in 1..NUM_RULES + 1:
+    let region = pick(&r, REGIONS)
+    let payment = pick(&r, PAYMENTS)
+    let k = below(&r, 10)
+    var kind = "discount"
+    var amount = 0
+    if k < 7:
+      amount = 5 * (1 + below(&r, 20))
+    else:
+      kind = "fraud"
+      amount = 5 * (1 + below(&r, 10))
+    let leaf = gen_leaf(&r)
+    let cond = gen_cond(&r, 0)
+    text += "rule {id} {region} {payment} {kind} {amount}: {leaf} and {cond}\n"
+  return text
+
+# What one order draws from its body generator (section 4.5).
+type Body:
+  customer, day, sec: Int
+  region: Str
+  house: Int
+  street, suffix: Str
+  apt: Int              # -1: none
+  city: Str
+  zip5: Int
+  plus4: Int            # -1: none
+  status, payment: Str
+  products, qtys: [Int]
+  coupon: Str           # "": none
+
+fn gen_body(var g: Rng, customers: Int) -> Body:
+  let customer = 1 + below(&g, customers)
+  let day = FIRST_DAY + below(&g, NUM_DAYS)
+  let sec = below(&g, 86400)
+  let region = pick(&g, REGIONS)
+  let house = 1 + below(&g, 9999)
+  let street = pick(&g, STREETS)
+  let suffix = pick(&g, SUFFIXES)
+  var apt = -1
+  if below(&g, 100) < 20: apt = 1 + below(&g, 500)
+  let city = pick(&g, CITIES)
+  let zip5 = below(&g, 100000)
+  var plus4 = -1
+  if below(&g, 100) < 25: plus4 = below(&g, 10000)
+  let s = below(&g, 100)
+  var status = "refunded"
+  if s < 10: status = "pending"
+  elif s < 25: status = "paid"
+  elif s < 55: status = "shipped"
+  elif s < 85: status = "delivered"
+  elif s < 93: status = "cancelled"
+  let payment = pick(&g, PAYMENTS)
+  let count = 1 + below(&g, 5)
+  var products: [Int] = []
+  var qtys: [Int] = []
+  for k in 0..count:
+    let h = below(&g, 2)
+    var p = 0
+    if h == 0: p = below(&g, 1000)
+    else: p = below(&g, NUM_PRODUCTS)
+    var q = 0
+    if below(&g, 20) == 0: q = 5 + below(&g, 46)
+    else: q = 1 + below(&g, 4)
+    products.push(p)
+    qtys.push(q)
+  var coupon = ""
+  if below(&g, 100) < 30: coupon = pick(&g, COUPONS)
+  return Body(customer, day, sec, region, house, street, suffix, apt, city, zip5, plus4, status, payment, products, qtys, coupon)
+
+fn gen_order(i: Int, customers: Int, skus: [Str]) -> Str:
+  var a = Rng(10000000 + 2 * i)
+  var src = i
+  if below(&a, 1000) < 8 and i > 0:
+    src = i - 1 - below(&a, min(i, 1000))
+  var m = -1
+  if below(&a, 1000) < 12: m = below(&a, 8)
+  var g = Rng(10000001 + 2 * src)
+  let b = gen_body(&g, customers)
+
+  var hour = b.sec / 3600
+  var minute = b.sec / 60 % 60
+  var second = b.sec % 60
+  var ts = "{date(b.day)}T{hour:02}:{minute:02}:{second:02}Z"
+  var region = b.region + ""
+  var status = b.status + ""
+  var payment = b.payment + ""
+  var item_skus: [Str] = []
+  for p in b.products: item_skus.push(skus[p])
+  var qtys: [Int] = []
+  for q in b.qtys: qtys.push(q)
+  var addr_head = "{b.house} {b.street} {b.suffix}"
+  if b.apt >= 0: addr_head += ", Apt {b.apt}"
+  addr_head += ", {b.city}"
+  var addr_tail = " {b.zip5:05}"
+  if b.plus4 >= 0: addr_tail += "-{b.plus4:04}"
+
+  if m == 2:
+    let v = below(&a, 4)
+    if v == 0: ts = ts[..5] + "13" + ts[7..]
+    elif v == 1: ts = ts[..8] + "32" + ts[10..]
+    elif v == 2: ts = "2025-02-29" + ts[10..]
+    else: ts = ts[..10] + " " + ts[11..]
+  elif m == 3:
+    let v = below(&a, 3)
+    if v == 0: region = "XX"
+    elif v == 1: status = "lost"
+    else: payment = "barter"
+  elif m == 4:
+    let k = below(&a, item_skus.len)
+    item_skus[k] = item_skus[k].lower()
+  elif m == 5:
+    let k = below(&a, item_skus.len)
+    item_skus[k] = "Z" + item_skus[k][1..]
+  elif m == 6:
+    let k = below(&a, qtys.len)
+    let q = below(&a, 5)
+    qtys[k] = -q
+  elif m == 7:
+    let v = below(&a, 2)
+    if v == 0: addr_tail = ""
+    else: addr_tail = " {b.zip5 / 10:04}"
+
+  var items = ""
+  for k in 0..item_skus.len:
+    if k > 0: items += ","
+    items += "{{\"sku\":\"{item_skus[k]}\",\"qty\":{qtys[k]}}}"
+  var line = "{{\"id\":{i + 1},\"customer\":{b.customer},\"ts\":\"{ts}\",\"region\":\"{region}\",\"address\":\"{addr_head}{addr_tail}\",\"status\":\"{status}\",\"payment\":\"{payment}\",\"items\":[{items}]"
+  if b.coupon != "": line += ",\"coupon\":\"{b.coupon}\""
+  line += "}}"
+  if m == 0: line = line[..line.len / 2]
+  elif m == 1: line += "}}"
+  return line
+
+# ---------------------------------------------------------------- stage 1 and 2: parse and validate
+
+type Product:
+  sku: Str
+  cat, price, weight, wh: Int
+
+type JItem:
+  sku: Str
+  qty: Int
+
+type JOrder:
+  id, customer: Int
+  ts, region, address, status, payment: Str
+  items: [JItem]
+  coupon: Str?
+
+type Line:
+  p, q, total: Int
+
+type Ord:
+  id, customer, day, sec: Int
+  region, status, payment, city: Int
+  postal: Str
+  coupon: Str
+  lines: [Line]
+  subtotal, weight, qty, maxline, ship: Int
+
+# nil when the line is not an order object, or has no items
+fn parse_line(line: Str) -> JOrder?:
+  let j = from_json(line, JOrder) else return nil
+  if j.items.len == 0: return nil
+  return j
+
+fn billable(o: Ord) -> Bool:
+  return o.status >= 1 and o.status <= 3
+
+fn parse_catalog(text: Str) -> [Product]:
+  var products: [Product] = []
+  var first = true
+  for line in text.split("\n"):
+    if first:
+      first = false
+      continue
+    if line.len == 0: continue
+    let f = line.split(",")
+    products.push(Product(f[0] + "", index_of(CATEGORIES, f[1]), int(f[2]) else 0, int(f[3]) else 0, int(f[4]) else 0))
+  return products
+
+# digits of s[a..b] as a number, or -1 if any of them is not a digit
+fn digits(s: Str, a: Int, b: Int) -> Int:
+  var n = 0
+  for i in a..b:
+    let c = s[i]
+    if c < '0' or c > '9': return -1
+    n = n * 10 + int(c) - 48
+  return n
+
+# (day, sec) of a timestamp, or nil when it is not a valid one
+fn parse_ts(ts: Str) -> (Int, Int)?:
+  if ts.len != 20: return nil
+  if ts[4] != '-' or ts[7] != '-' or ts[10] != 'T' or ts[13] != ':' or ts[16] != ':' or ts[19] != 'Z': return nil
+  let y = digits(ts, 0, 4)
+  let mo = digits(ts, 5, 7)
+  let d = digits(ts, 8, 10)
+  let h = digits(ts, 11, 13)
+  let mi = digits(ts, 14, 16)
+  let s = digits(ts, 17, 19)
+  if y < 0 or mo < 0 or d < 0 or h < 0 or mi < 0 or s < 0: return nil
+  if mo < 1 or mo > 12: return nil
+  if d < 1 or d > days_in_month(y, mo): return nil
+  if h > 23 or mi > 59 or s > 59: return nil
+  return (days_from_civil(y, mo, d), h * 3600 + mi * 60 + s)
+
+fn matches(r: re.Regex, s: Str) -> Bool:
+  if m = re.fullmatch(r, s): return true
+  return false
+
+# Checks a parsed order. A valid one is pushed onto `out` and -1 returned; otherwise the index
+# of the reject kind.
+fn validate(j: JOrder, sku_index: {Str: Int}, products: [Product], sku_re: re.Regex, addr_re: re.Regex, var out: [Ord]) -> Int:
+  let when = parse_ts(j.ts) else return 1
+  let region = index_of(REGIONS, j.region)
+  let status = index_of(STATUSES, j.status)
+  let payment = index_of(PAYMENTS, j.payment)
+  if region < 0 or status < 0 or payment < 0: return 2
+  for it in j.items:
+    if not matches(sku_re, it.sku): return 3
+  var lines: [Line] = []
+  for it in j.items:
+    if it.sku not in sku_index: return 4
+    let p = sku_index[it.sku]
+    lines.push(Line(p, it.qty, products[p].price * it.qty))
+  for it in j.items:
+    if it.qty < 1: return 5
+  var city = -1
+  var postal = ""
+  if m = re.search(addr_re, j.address):
+    city = index_of(CITIES, re.group_text(m, j.address, 1))
+    postal = re.group_text(m, j.address, 2)
+  else:
+    return 6
+  var subtotal = 0
+  var weight = 0
+  var qty = 0
+  var maxline = 0
+  for l in lines:
+    subtotal += l.total
+    weight += products[l.p].weight * l.q
+    qty += l.q
+    maxline = max(maxline, l.total)
+  var coupon = ""
+  if c = j.coupon: coupon = c + ""
+  out.push(Ord(id: j.id, customer: j.customer, day: when.0, sec: when.1, region: region, status: status, payment: payment, city: city, postal: postal, coupon: coupon, lines: lines, subtotal: subtotal, weight: weight, qty: qty, maxline: maxline, ship: 0))
+  return -1
+
+# ---------------------------------------------------------------- stage 3: group
+
+type Group:
+  count, revenue: Int
+  cust: [Int]       # revenue by customer id
+  days: [Int]       # revenue by day number - FIRST_DAY
+  cw: [Int]         # line totals by category * NUM_WEEKS + week - WEEK0
+
+fn group_region(orders: [Ord], products: [Product], r: Int, customers: Int) -> Group:
+  var g = Group(0, 0, [0] * (customers + 1), [0] * NUM_DAYS, [0] * (NUM_CATS * NUM_WEEKS))
+  for o in orders:
+    if o.region != r or not billable(o): continue
+    g.count += 1
+    g.revenue += o.subtotal
+    g.cust[o.customer] += o.subtotal
+    g.days[o.day - FIRST_DAY] += o.subtotal
+    let w = week(o.day) - WEEK0
+    for l in o.lines:
+      g.cw[products[l.p].cat * NUM_WEEKS + w] += l.total
+  return g
+
+# ---------------------------------------------------------------- stage 5: graph
+
+type Graph:
+  adj: [[Int]]        # neighbours by road
+  cost: [[Int]]       # the road costs, in the same order
+  out: [[Int]]        # dependency edges U -> V, by U
+  indeg: [Int]
+
+fn parse_graph(text: Str) -> Graph:
+  var g = Graph([], [], [], [0] * NUM_NODES)
+  for i in 0..NUM_NODES:
+    g.adj.push([])
+    g.cost.push([])
+    g.out.push([])
+  for line in text.split("\n"):
+    if line.len == 0: continue
+    let f = line.split(" ")
+    let u = int(f[1]) else 0
+    let v = int(f[2]) else 0
+    if f[0] == "road":
+      let c = int(f[3]) else 0
+      g.adj[u].push(v)
+      g.cost[u].push(c)
+      g.adj[v].push(u)
+      g.cost[v].push(c)
+    else:
+      g.out[u].push(v)
+      g.indeg[v] += 1
+  return g
+
+fn topo_order(g: Graph) -> [Int]:
+  var indeg: [Int] = []
+  for d in g.indeg: indeg.push(d)
+  var done = [false] * NUM_NODES
+  var order: [Int] = []
+  for step in 0..NUM_NODES:
+    var v = 0
+    while done[v] or indeg[v] > 0: v += 1
+    done[v] = true
+    order.push(v)
+    for w in g.out[v]: indeg[w] -= 1
+  return order
+
+fn dijkstra(g: Graph, src: Int) -> [Int]:
+  let inf = 1000000000
+  var dist = [inf] * NUM_NODES
+  var done = [false] * NUM_NODES
+  dist[src] = 0
+  for step in 0..NUM_NODES:
+    var u = -1
+    for v in 0..NUM_NODES:
+      if not done[v] and (u < 0 or dist[v] < dist[u]): u = v
+    done[u] = true
+    for k in 0..g.adj[u].len:
+      let v = g.adj[u][k]
+      let nd = dist[u] + g.cost[u][k]
+      if nd < dist[v]: dist[v] = nd
+  return dist
+
+# ---------------------------------------------------------------- stage 6: stats
+
+type CatStat:
+  cat, n, sum, mean, variance, std, median: Int
+
+fn stats_region(orders: [Ord], products: [Product], r: Int) -> [CatStat]:
+  var vals: [[Int]] = []
+  for c in 0..NUM_CATS: vals.push([])
+  for o in orders:
+    if o.region != r or not billable(o): continue
+    for l in o.lines: vals[products[l.p].cat].push(l.total)
+  var out: [CatStat] = []
+  for c in 0..NUM_CATS:
+    let n = vals[c].len
+    if n == 0: continue
+    vals[c].sort()
+    var sum = 0
+    var sumsq = 0
+    for v in vals[c]:
+      sum += v
+      sumsq += v * v
+    let a = float(sum)
+    let b = float(sumsq)
+    let cn = float(n)
+    let t1 = a * a
+    let t2 = t1 / cn
+    let t3 = b - t2
+    let var_ = t3 / cn
+    var median = 0
+    if n % 2 == 1: median = vals[c][n / 2]
+    else: median = (vals[c][n / 2 - 1] + vals[c][n / 2]) / 2
+    out.push(CatStat(c, n, sum, sum * 1000000 / n, int(var_), int(sqrt(max(var_, 0.0)) * 1000.0), median))
+  return out
+
+# ---------------------------------------------------------------- stage 8: rules
+
+# A rule's condition is a tree kept in one list: nodes refer to each other by index.
+const K_NUM = 0
+const K_STR = 1
+const K_FIELD = 2
+const K_NEG = 3
+const K_NOT = 4
+const K_AND = 5
+const K_OR = 6
+const K_ADD = 7
+const K_SUB = 8
+const K_MUL = 9
+const K_DIV = 10
+const K_MOD = 11
+const K_CMP = 12
+
+const FIELDS: [Str] = ["total", "items", "qty", "weight", "ship", "hour", "dow", "customer", "maxline", "region", "status", "payment", "coupon", "city"]
+const FIRST_STR_FIELD = 9
+
+type Ex:
+  kind, l, r, n: Int
+  s: Str
+
+type Rule:
+  id, region, payment, kind, amount, root: Int
+
+type Tok:
+  kind: Int       # 0 integer, 1 string, 2 word, 3 symbol
+  n: Int
+  s: Str
+
+type Parser:
+  toks: [Tok]
+  pos: Int
+  nodes: [Ex]
+
+fn tokenize(s: Str) -> [Tok]:
+  var toks: [Tok] = []
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c == ' ':
+      i += 1
+    elif c >= '0' and c <= '9':
+      var j = i
+      while j < s.len and s[j] >= '0' and s[j] <= '9': j += 1
+      toks.push(Tok(0, int(s[i..j]) else 0, ""))
+      i = j
+    elif c == '"':
+      let j = s.find("\"", i + 1)
+      toks.push(Tok(1, 0, s[i + 1..j]))
+      i = j + 1
+    elif (c >= 'a' and c <= 'z') or c == '_':
+      var j = i
+      while j < s.len and ((s[j] >= 'a' and s[j] <= 'z') or s[j] == '_'): j += 1
+      toks.push(Tok(2, 0, s[i..j]))
+      i = j
+    else:
+      var len = 1
+      if i + 1 < s.len:
+        let two = s[i..i + 2]
+        if two == "==" or two == "!=" or two == "<=" or two == ">=": len = 2
+      toks.push(Tok(3, 0, s[i..i + len]))
+      i += len
+  return toks
+
+fn at_sym(p: Parser, s: Str) -> Bool:
+  return p.pos < p.toks.len and p.toks[p.pos].kind == 3 and p.toks[p.pos].s == s
+
+fn at_word(p: Parser, s: Str) -> Bool:
+  return p.pos < p.toks.len and p.toks[p.pos].kind == 2 and p.toks[p.pos].s == s
+
+fn add_node(var p: Parser, kind: Int, l: Int, r: Int, n: Int, s: Str) -> Int:
+  p.nodes.push(Ex(kind, l, r, n, s))
+  return p.nodes.len - 1
+
+fn parse_or(var p: Parser) -> Int:
+  var left = parse_and(&p)
+  while at_word(p, "or"):
+    p.pos += 1
+    let right = parse_and(&p)
+    left = add_node(&p, K_OR, left, right, 0, "")
+  return left
+
+fn parse_and(var p: Parser) -> Int:
+  var left = parse_not(&p)
+  while at_word(p, "and"):
+    p.pos += 1
+    let right = parse_not(&p)
+    left = add_node(&p, K_AND, left, right, 0, "")
+  return left
+
+fn parse_not(var p: Parser) -> Int:
+  if at_word(p, "not"):
+    p.pos += 1
+    let e = parse_not(&p)
+    return add_node(&p, K_NOT, e, 0, 0, "")
+  return parse_cmp(&p)
+
+fn parse_cmp(var p: Parser) -> Int:
+  let left = parse_sum(&p)
+  if p.pos < p.toks.len and p.toks[p.pos].kind == 3:
+    let op = index_of(OPS, p.toks[p.pos].s)
+    if op >= 0:
+      p.pos += 1
+      let right = parse_sum(&p)
+      return add_node(&p, K_CMP, left, right, op, "")
+  return left
+
+fn parse_sum(var p: Parser) -> Int:
+  var left = parse_term(&p)
+  while at_sym(p, "+") or at_sym(p, "-"):
+    let kind = K_ADD if at_sym(p, "+") else K_SUB
+    p.pos += 1
+    let right = parse_term(&p)
+    left = add_node(&p, kind, left, right, 0, "")
+  return left
+
+fn parse_term(var p: Parser) -> Int:
+  var left = parse_unary(&p)
+  while at_sym(p, "*") or at_sym(p, "/") or at_sym(p, "%"):
+    var kind = K_MOD
+    if at_sym(p, "*"): kind = K_MUL
+    elif at_sym(p, "/"): kind = K_DIV
+    p.pos += 1
+    let right = parse_unary(&p)
+    left = add_node(&p, kind, left, right, 0, "")
+  return left
+
+fn parse_unary(var p: Parser) -> Int:
+  if at_sym(p, "-"):
+    p.pos += 1
+    let e = parse_unary(&p)
+    return add_node(&p, K_NEG, e, 0, 0, "")
+  return parse_atom(&p)
+
+fn parse_atom(var p: Parser) -> Int:
+  let kind = p.toks[p.pos].kind
+  let n = p.toks[p.pos].n
+  let s = p.toks[p.pos].s + ""
+  if kind == 3:
+    p.pos += 1           # "("
+    let e = parse_or(&p)
+    p.pos += 1           # ")"
+    return e
+  p.pos += 1
+  if kind == 0: return add_node(&p, K_NUM, 0, 0, n, "")
+  if kind == 1: return add_node(&p, K_STR, 0, 0, 0, s)
+  return add_node(&p, K_FIELD, 0, 0, index_of(FIELDS, s), "")
+
+fn parse_rules(text: Str, var nodes: [Ex]) -> [Rule]:
+  var rules: [Rule] = []
+  var p = Parser([], 0, [])
+  for line in text.split("\n"):
+    if line.len == 0: continue
+    let colon = line.find(": ")
+    let head = line[..colon].split(" ")
+    p.toks = tokenize(line[colon + 2..])
+    p.pos = 0
+    let root = parse_or(&p)
+    let kind = 0 if head[4] == "discount" else 1
+    rules.push(Rule(int(head[1]) else 0, index_of(REGIONS, head[2]), index_of(PAYMENTS, head[3]), kind, int(head[5]) else 0, root))
+  swap(&nodes, &p.nodes)
+  return rules
+
+fn is_str(nodes: [Ex], i: Int) -> Bool:
+  return nodes[i].kind == K_STR or (nodes[i].kind == K_FIELD and nodes[i].n >= FIRST_STR_FIELD)
+
+fn field_int(f: Int, o: Ord) -> Int:
+  if f == 0: return o.subtotal
+  if f == 1: return o.lines.len
+  if f == 2: return o.qty
+  if f == 3: return o.weight
+  if f == 4: return o.ship
+  if f == 5: return o.sec / 3600
+  if f == 6: return dow(o.day)
+  if f == 7: return o.customer
+  return o.maxline
+
+fn field_str(f: Int, o: Ord) -> Str:
+  if f == 9: return REGIONS[o.region]
+  if f == 10: return STATUSES[o.status]
+  if f == 11: return PAYMENTS[o.payment]
+  if f == 12: return o.coupon + ""
+  return CITIES[o.city]
+
+fn ev_str(nodes: [Ex], i: Int, o: Ord) -> Str:
+  if nodes[i].kind == K_STR: return nodes[i].s + ""
+  return field_str(nodes[i].n, o)
+
+# Evaluates an Int or Bool expression (a Bool is 0 or 1).
+fn ev(nodes: [Ex], i: Int, o: Ord) -> Int:
+  let kind = nodes[i].kind
+  if kind == K_NUM: return nodes[i].n
+  if kind == K_FIELD: return field_int(nodes[i].n, o)
+  if kind == K_AND: return 1 if ev(nodes, nodes[i].l, o) != 0 and ev(nodes, nodes[i].r, o) != 0 else 0
+  if kind == K_OR: return 1 if ev(nodes, nodes[i].l, o) != 0 or ev(nodes, nodes[i].r, o) != 0 else 0
+  if kind == K_NOT: return 1 if ev(nodes, nodes[i].l, o) == 0 else 0
+  if kind == K_NEG: return -ev(nodes, nodes[i].l, o)
+  if kind == K_CMP:
+    let op = nodes[i].n
+    var c = 0
+    if is_str(nodes, nodes[i].l):
+      let a = ev_str(nodes, nodes[i].l, o)
+      let b = ev_str(nodes, nodes[i].r, o)
+      if a < b: c = -1
+      elif a > b: c = 1
+    else:
+      let a = ev(nodes, nodes[i].l, o)
+      let b = ev(nodes, nodes[i].r, o)
+      if a < b: c = -1
+      elif a > b: c = 1
+    var ok = false
+    if op == 0: ok = c < 0
+    elif op == 1: ok = c <= 0
+    elif op == 2: ok = c > 0
+    elif op == 3: ok = c >= 0
+    elif op == 4: ok = c == 0
+    else: ok = c != 0
+    return 1 if ok else 0
+  let a = ev(nodes, nodes[i].l, o)
+  let b = ev(nodes, nodes[i].r, o)
+  if kind == K_ADD: return a + b
+  if kind == K_SUB: return a - b
+  if kind == K_MUL: return a * b
+  if b == 0: return 0
+  if kind == K_DIV: return a / b
+  return a % b
+
+# ---------------------------------------------------------------- stage 7 and 9: text
+
+fn money(c: Int) -> Str:
+  return "{c / 100}.{c % 100:02}"
+
+fn invoice(o: Ord, products: [Product]) -> Str:
+  var s = "INVOICE\ncustomer: C{o.customer:07}\ndate: {date(o.day)}\nship to: {CITIES[o.city]} {o.postal}\nregion: {REGIONS[o.region]}\npayment: {PAYMENTS[o.payment]}\n"
+  for l in o.lines:
+    s += "{products[l.p].sku} x{l.q} @ {money(products[l.p].price)} = {money(l.total)}\n"
+  s += "subtotal: {money(o.subtotal)}\nshipping: {money(o.ship)}\ntotal: {money(o.subtotal + o.ship)}\n"
+  return s
+
+# ---------------------------------------------------------------- main
+
+fn main() throws:
+  var n = 1000000
+  var show_stages = false
+  let argv = args()
+  for k in 1..argv.len:
+    let a = argv[k]
+    if a == "--stages": show_stages = true
+    else:
+      n = int(a) else -1
+  if n < 1 or n > 4000000:
+    eprint("N must be from 1 to 4000000")
+    exit(2)
+  let customers = 100 + n / 10
+  var digests: [Int] = []
+
+  # stage 0: generate
+  let (catalog_text, skus) = gen_catalog()
+  let graph_text = gen_graph()
+  let rules_text = gen_rules()
+  var orders_text = ""
+  var samples: [Str] = []
+  for i in 0..n:
+    let line = gen_order(i, customers, skus)
+    if i % 1000 == 0: samples.push(line + "")
+    orders_text += line
+    orders_text += "\n"
+  var d0 = new_digest()
+  feed_str(&d0, catalog_text)
+  feed_str(&d0, graph_text)
+  feed_str(&d0, rules_text)
+  feed(&d0, orders_text.len)
+  for s in samples: feed_str(&d0, s)
+  digests.push(d0.h)
+
+  # stage 1: parse the catalog and the order lines; stage 2: validate them
+  let products = parse_catalog(catalog_text)
+  var sku_index: {Str: Int} = {}
+  for p in 0..products.len: sku_index[products[p].sku] = p
+  let sku_re = re.compile("[A-Z]{{2}}-[0-9]{{5}}")?
+  let addr_re = re.compile(", ([A-Z][a-z]+(?: [A-Z][a-z]+)*) ([0-9]{{5}}(?:-[0-9]{{4}})?)$")?
+
+  var price_sum = 0
+  var weight_sum = 0
+  var wh_sum = 0
+  for p in products:
+    price_sum += p.price
+    weight_sum += p.weight
+    wh_sum += p.wh
+
+  var lines = 0
+  var json_ok = 0
+  var id_sum = 0
+  var customer_sum = 0
+  var item_count = 0
+  var qty_sum = 0
+  var addr_len = 0
+  var coupons = 0
+  var rejects = [0] * REJECTS.len
+  var orders: [Ord] = []
+  orders.reserve(n)
+  for line in orders_text.split("\n"):
+    if line.len == 0: continue
+    lines += 1
+    if j = parse_line(line):
+      json_ok += 1
+      id_sum += j.id
+      customer_sum += j.customer
+      item_count += j.items.len
+      for it in j.items: qty_sum += it.qty
+      addr_len += j.address.len
+      if j.coupon != nil: coupons += 1
+      let bad = validate(j, sku_index, products, sku_re, addr_re, &orders)
+      if bad >= 0: rejects[bad] += 1
+    else:
+      rejects[0] += 1
+
+  var d1 = new_digest()
+  feed(&d1, products.len)
+  feed(&d1, price_sum)
+  feed(&d1, weight_sum)
+  feed(&d1, wh_sum)
+  feed(&d1, lines)
+  feed(&d1, json_ok)
+  feed(&d1, id_sum)
+  feed(&d1, customer_sum)
+  feed(&d1, item_count)
+  feed(&d1, qty_sum)
+  feed(&d1, addr_len)
+  feed(&d1, coupons)
+  digests.push(d1.h)
+
+  var day_sum = 0
+  var week_sum = 0
+  var sec_sum = 0
+  var by_region = [0] * REGIONS.len
+  var by_status = [0] * STATUSES.len
+  var by_payment = [0] * PAYMENTS.len
+  for o in orders:
+    day_sum += o.day
+    week_sum += week(o.day)
+    sec_sum += o.sec
+    by_region[o.region] += 1
+    by_status[o.status] += 1
+    by_payment[o.payment] += 1
+  var d2 = new_digest()
+  feed(&d2, orders.len)
+  for k in rejects: feed(&d2, k)
+  feed(&d2, day_sum)
+  feed(&d2, week_sum)
+  feed(&d2, sec_sum)
+  for k in by_region: feed(&d2, k)
+  for k in by_status: feed(&d2, k)
+  for k in by_payment: feed(&d2, k)
+  digests.push(d2.h)
+
+  # the graph (stage 5), whose distances give every order's shipping cost
+  let graph = parse_graph(graph_text)
+  let topo = topo_order(graph)
+  var dists: [[Int]] = []
+  for h in 0..NUM_HUBS: dists.push(dijkstra(graph, h))
+  var region_ship = [0] * REGIONS.len
+  var max_ship = 0
+  var max_ship_id = 0
+  for var o in orders:
+    var ship = 0
+    for l in o.lines:
+      let kg = (products[l.p].weight * l.q + 999) / 1000
+      ship += dists[o.region][products[l.p].wh] * kg
+    o.ship = ship
+    region_ship[o.region] += ship
+    if ship > max_ship or (ship == max_ship and o.id < max_ship_id):
+      max_ship = ship
+      max_ship_id = o.id
+  var delivery_total = 0
+  for s in region_ship: delivery_total += s
+
+  # stage 3: group, one pass per region in parallel
+  var groups: [Group] = []
+  for r in 0..REGIONS.len: groups.push(Group(0, 0, [], [], []))
+  par for r in 0..REGIONS.len:
+    groups[r] = group_region(orders, products, r, customers)
+  var cust_rev = [0] * (customers + 1)
+  var day_rev = [0] * NUM_DAYS
+  var cw = [0] * (NUM_CATS * NUM_WEEKS)
+  var billable_count = 0
+  var d3 = new_digest()
+  for r in 0..REGIONS.len:
+    feed(&d3, groups[r].count)
+    feed(&d3, groups[r].revenue)
+    billable_count += groups[r].count
+    for c in 0..cust_rev.len: cust_rev[c] += groups[r].cust[c]
+    for k in 0..NUM_DAYS: day_rev[k] += groups[r].days[k]
+    for k in 0..cw.len: cw[k] += groups[r].cw[k]
+  for c in 0..cust_rev.len:
+    if cust_rev[c] > 0:
+      feed(&d3, c)
+      feed(&d3, cust_rev[c])
+  for k in 0..NUM_DAYS:
+    if day_rev[k] > 0:
+      feed(&d3, FIRST_DAY + k)
+      feed(&d3, day_rev[k])
+  for c in 0..NUM_CATS:
+    for w in 0..NUM_WEEKS:
+      if cw[c * NUM_WEEKS + w] > 0:
+        feed(&d3, c)
+        feed(&d3, WEEK0 + w)
+        feed(&d3, cw[c * NUM_WEEKS + w])
+  digests.push(d3.h)
+
+  # stage 4: rank
+  var top_customers: [(Int, Int)] = []
+  for c in 0..cust_rev.len:
+    if cust_rev[c] > 0: top_customers.push((c, cust_rev[c]))
+  top_customers.sort(by: fn(a, b) => a.1 > b.1 or (a.1 == b.1 and a.0 < b.0))
+  if top_customers.len > 100: top_customers.truncate(100)
+
+  var units = [0] * products.len
+  for o in orders:
+    if billable(o):
+      for l in o.lines: units[l.p] += l.q
+  var top_products: [Int] = []
+  for p in 0..products.len:
+    if units[p] > 0: top_products.push(p)
+  top_products.sort(by: fn(a, b) => units[a] > units[b] or (units[a] == units[b] and products[a].sku < products[b].sku))
+  if top_products.len > 100: top_products.truncate(100)
+
+  var sorted_orders: [Int] = []
+  for i in 0..orders.len: sorted_orders.push(i)
+  sorted_orders.sort(by: fn(a, b) => order_before(orders[a], orders[b]))
+
+  var d4 = new_digest()
+  for t in top_customers:
+    feed(&d4, t.0)
+    feed(&d4, t.1)
+  for p in top_products:
+    feed_str(&d4, products[p].sku)
+    feed(&d4, units[p])
+  for i in sorted_orders: feed(&d4, orders[i].id)
+  digests.push(d4.h)
+
+  # stage 5 digest
+  var d5 = new_digest()
+  for v in topo: feed(&d5, v)
+  for h in 0..NUM_HUBS:
+    for v in 0..NUM_NODES: feed(&d5, dists[h][v])
+  for s in region_ship: feed(&d5, s)
+  feed(&d5, max_ship)
+  feed(&d5, max_ship_id)
+  digests.push(d5.h)
+
+  # stage 6: stats, one pass per region in parallel
+  var stats: [[CatStat]] = []
+  for r in 0..REGIONS.len: stats.push([])
+  par for r in 0..REGIONS.len:
+    stats[r] = stats_region(orders, products, r)
+  var sx = 0
+  var sy = 0
+  var sxx = 0
+  var sxy = 0
+  for p in products:
+    sx += p.weight
+    sy += p.price
+    sxx += p.weight * p.weight
+    sxy += p.weight * p.price
+  let fn_ = float(products.len)
+  let fx = float(sx)
+  let fy = float(sy)
+  let fxx = float(sxx)
+  let fxy = float(sxy)
+  let slope = (fn_ * fxy - fx * fy) / (fn_ * fxx - fx * fx)
+  let intercept = (fy - slope * fx) / fn_
+  let slope_micro = int(slope * 1000000.0)
+  let intercept_micro = int(intercept * 1000000.0)
+  var d6 = new_digest()
+  for r in 0..REGIONS.len:
+    for s in stats[r]:
+      feed(&d6, r)
+      feed(&d6, s.cat)
+      feed(&d6, s.n)
+      feed(&d6, s.sum)
+      feed(&d6, s.mean)
+      feed(&d6, s.variance)
+      feed(&d6, s.std)
+      feed(&d6, s.median)
+  feed(&d6, slope_micro)
+  feed(&d6, intercept_micro)
+  digests.push(d6.h)
+
+  # stage 7: text
+  var city_counts = [0] * CITIES.len
+  var plus4_count = 0
+  for o in orders:
+    city_counts[o.city] += 1
+    if o.postal.len == 10: plus4_count += 1
+  var invoice_count = 0
+  var invoice_bytes = 0
+  var hash_sum = 0
+  var unique: Set[Int] = {}
+  for o in orders:
+    if not billable(o): continue
+    let text = invoice(o, products)
+    let h = fnv(text)
+    invoice_count += 1
+    invoice_bytes += text.len
+    hash_sum = hash_sum +% h
+    unique.add(h)
+  var d7 = new_digest()
+  for c in city_counts: feed(&d7, c)
+  feed(&d7, plus4_count)
+  feed(&d7, invoice_count)
+  feed(&d7, invoice_bytes)
+  digests.push(d7.h)
+
+  # stage 8: rules
+  var nodes: [Ex] = []
+  let rules = parse_rules(rules_text, &nodes)
+  var buckets: [[Int]] = []
+  for k in 0..REGIONS.len * PAYMENTS.len: buckets.push([])
+  for i in 0..rules.len: buckets[rules[i].region * PAYMENTS.len + rules[i].payment].push(i)
+  var hits = [0] * rules.len
+  var discount_total = 0
+  var flagged = 0
+  var fraud_total = 0
+  for o in orders:
+    var raw = 0
+    var fraud = 0
+    for ri in buckets[o.region * PAYMENTS.len + o.payment]:
+      if ev(nodes, rules[ri].root, o) == 0: continue
+      hits[ri] += 1
+      if rules[ri].kind == 0: raw += o.subtotal * rules[ri].amount / 10000
+      else: fraud += rules[ri].amount
+    discount_total += min(raw, o.subtotal / 2)
+    if fraud >= 100: flagged += 1
+    fraud_total += fraud
+  var d8 = new_digest()
+  feed(&d8, rules.len)
+  for i in 0..rules.len:
+    feed(&d8, rules[i].id)
+    feed(&d8, hits[i])
+  feed(&d8, discount_total)
+  feed(&d8, flagged)
+  feed(&d8, fraud_total)
+  digests.push(d8.h)
+
+  # stage 9: output
+  let unique_count = unique.len
+  var report = "{{\"orders\":{n},\"valid\":{orders.len},\"billable\":{billable_count},\"rejected\":{{"
+  for k in 0..REJECTS.len:
+    if k > 0: report += ","
+    report += "\"{REJECTS[k]}\":{rejects[k]}"
+  report += "}},\"revenue\":{{"
+  for r in 0..REGIONS.len:
+    if r > 0: report += ","
+    report += "\"{REGIONS[r]}\":{groups[r].revenue}"
+  report += "}},\"top_customers\":["
+  for k in 0..min(10, top_customers.len):
+    if k > 0: report += ","
+    report += "[{top_customers[k].0},{top_customers[k].1}]"
+  report += "],\"top_products\":["
+  for k in 0..min(10, top_products.len):
+    if k > 0: report += ","
+    report += "[\"{products[top_products[k]].sku}\",{units[top_products[k]]}]"
+  report += "],\"topo_first\":["
+  for k in 0..10:
+    if k > 0: report += ","
+    report += "{topo[k]}"
+  report += "],\"delivery_total\":{delivery_total},\"fit\":{{\"slope_micro\":{slope_micro},\"intercept_micro\":{intercept_micro}}},"
+  report += "\"discount_total\":{discount_total},\"fraud_flags\":{flagged},"
+  report += "\"invoices\":{invoice_count},\"unique_invoices\":{unique_count},\"duplicate_invoices\":{invoice_count - unique_count}}}"
+  var d9 = new_digest()
+  feed_str(&d9, report)
+  feed_str(&d9, hex16(hash_sum))
+  feed(&d9, unique_count)
+  digests.push(d9.h)
+
+  # the checksum: the hash of the ten stage lines
+  var stage_text = ""
+  for k in 0..10:
+    stage_text += "stage {k} {STAGE_NAMES[k]} {hex16(digests[k])}\n"
+  if show_stages: write(stage_text)
+  print("pipeline N={n} checksum={hex16(fnv(stage_text))}")
+
+# region, then day, then subtotal descending, then id
+fn order_before(a: Ord, b: Ord) -> Bool:
+  if a.region != b.region: return a.region < b.region
+  if a.day != b.day: return a.day < b.day
+  if a.subtotal != b.subtotal: return a.subtotal > b.subtotal
+  return a.id < b.id
