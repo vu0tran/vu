@@ -1210,6 +1210,99 @@ ts/README.md's lines saying otherwise were stale and now say so.
   three other rules on): both rules off 3.35 G median of six against 3.34 G before (the runs vary by
   2%; best of six 3.33 against 3.27); both on +0.6%. On probes/, where these rules have 4,000
   diagnostics, both on +6%.
+## Overlap the first spawned task with main and decode typed JSON faster
+
+A profile of vknip showed its first task waiting for Node on the same thread
+as the directory walk. Count main as the first task when assigning threads
+in round-robin order. The first spawn now targets a different thread if one
+is available. An idle thread can still take work that has yet to start.
+A single task thread still runs both tasks.
+
+Typed JSON field prediction now looks past indentation after an opening brace
+or comma. Only a complete match including the colon advances the parser. The
+general reader handles escaped names, other field orders and diagnostics.
+Positive integers of up to 18 digits can be accumulated while scanning them.
+The scanner checks the delimiter before committing. Fractions, exponents and
+longer numbers use the general path. Truncated input no longer makes the key
+reader form a pointer past the end of the input.
+
+The first trial moved whitespace scanning into the common field reader.
+It saved CPU on indented orders but cost about 7% on compact orders, so the
+probe now leaves the compact path intact. Two vknip experiments, enabling
+Node's compile cache and grouping configs by basename, failed to lower median
+wall time in their comparisons. Neither is included.
+
+In eight alternating pairs on a large TypeScript workspace on an M1 Max
+during tuning, median time from startup through the directory walk fell
+from 1.737 to 0.307 s. Whole-process time was 4.220 vs 3.957 s, with
+variation between runs. The JavaScript configs still have to finish loading.
+All outputs matched the reference. The benchmark programs and vknip source
+are unchanged.
+
+Checks in this round:
+
+- Test 6508 covers whitespace, escaped, unknown and repeated fields, integer
+  limits, malformed separators and truncated input. The typed JSON model
+  matched 10,007 cases. Both optimized and sanitized builds gave the same
+  output and errors as the old decoder. The targeted case also passed on WASI.
+- A strict GCC audit caught a pre-existing redefinition of MSG_NOSIGNAL on
+  macOS. A private send flag constant now preserves the platform settings.
+  Tests 5805 and 6508 passed with both sanitizer allocators and GCC 14 with
+  warnings treated as errors. The work-stealing check passed at two and four
+  threads. The threaded suite also runs the FIFO case on a single task thread
+  to exercise the writer queued behind main.
+
+## Automatic reuse, indexed record joins and streaming helper results
+
+A pure function that reads part of a small numeric record now keys its automatic cache
+on the fields it reads. The compiler follows positional forwarding through up to four
+calls checked for purity. A copy or an unproved use keeps the full key. Argument
+evaluation stays in the caller.
+
+The optimized single-threaded executable in the `vu run` cache can also reuse an
+expensive integer calculation across launches. For now this covers pure, call-free
+Int-to-Int functions with a large loop and inputs appearing as integer literals in
+direct calls from `main`. The 128-slot file beside the binary is private to its owner.
+It checks the whole build key and entry table before use, compares the full key at
+lookup and replaces the file atomically. An input outside that finite set stays in
+memory. An edited program starts fresh.
+
+A nested loop comparing immutable integer keys can build an index on a record field
+after several scans. Duplicate links preserve the source order, including when a
+different column already has an index. A direct call to a simple helper returning
+`split`, `chars` or `codes` can feed the consuming loop a piece at a time. Large
+regular-file reads ask the kernel to schedule the first 2 MiB on Linux and macOS.
+
+On an M1 Max, seven alternating runs of each executable after warmup, including
+process startup, gave these medians against 95a65b0de. Outputs matched.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| 40,000 records with nine distinct IDs and changing timestamps | 113.79 ms | 13.24 ms |
+| 10,000 users joined with 30,000 orders | 31.29 ms | 5.86 ms |
+| Early exits from four string iterators | 17.10 ms | 5.55 ms |
+| Eight reads of a warm 16 MiB file | 17.24 ms | 16.91 ms |
+
+The read difference was within the noise. Cold disk latency was not measured.
+For `bench/automatic/pipeline/repeat.vu`, plain `vu run` promoted the script after
+its second run and first reused the result on the fourth. In five alternating pairs
+with the same optimized binary, a fresh calculation took a median 1.616 s and reuse
+0.086 s. This is a repeated synthetic calculation. The compiler still checks and
+generates the program on every launch.
+
+The first test round checked field dependencies, multiple columns, ordered duplicates,
+early exits, source mutation, UTF-8 and file lengths around 4 MiB. A strict Clang audit
+flagged an existing uninitialized local whose address probes thread-local storage.
+It is now initialized. The second round checked a mutable query, an empty separator,
+changed arguments and source, and truncated and damaged cache entries. The Linux
+gate found that the read test required `fs.temp_dir`, unavailable under WASI. The
+fixture now uses a unique filename in the preopened directory there. All seven new
+fixtures passed under Wasmtime after that change. The split suite then found a
+serial/parallel C difference for the three-column join. Parallel workers recorded
+the row types that must retain their layout, but the merge had dropped that set.
+After merging it, both compilation modes emitted identical C for all seven cases
+and three earlier field-search and join tests.
+
 ## vtsc: fewer files left untyped (globalThis.N, enum + namespace, generic mapped and indexed types, const rest parameters) (branch vu-vtsc-cover)
 
 A file vtsc can't fully type skips vlint's type check and its type-aware rules, the main gap against

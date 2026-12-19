@@ -128,4 +128,69 @@ def check_pool(fail):
 
 check_pool(False)
 check_pool(True)
-print('10 passed, 0 failed')
+
+
+# Check actual call sites. A fallback to the original loops also produces
+# the right output, so the targeted fixtures alone cannot show activation.
+def generated(name):
+    fixture = src.parent / 'targeted' / (name + '.vu')
+    emitted = Path(work) / (name + '.c')
+    subprocess.run(VU + ['build', str(fixture), '--emit-c', str(emitted), '-o', str(emitted) + '.bin'],
+                   env=dict(os.environ, CC='true', VU_CACHE=''), check=True)
+    return emitted.read_text()
+
+
+cost = generated('6501_record_dependency')
+mix = [line for line in cost.splitlines() if 'vu_am_mix(vu_h,' in line and 'v_r->' in line]
+assert mix and all('f_id' in line and 'f_stamp' not in line for line in mix), mix
+assert 'vu_join_field(&' in generated('6503_record_join')
+assert 'vu_join_field(&' not in generated('6506_join_changes')
+stream = generated('6504_stream_helpers')
+for helper in ['words', 'fields', 'letters', 'codes_of']:
+    assert ' = fn_' + helper + '(' not in stream, helper
+for op in ['vu_ws_next', 'vu_split_view', 'vu_char_view', 'vu_code_next']:
+    assert 'if (!' + op + '(&' in stream, op
+
+
+# One slow literal call and one dynamic input. The second run reuses
+# the literal result. The dynamic argument never becomes a disk key.
+def check_values():
+    folder = Path(work) / 'values'
+    folder.mkdir()
+    env = dict(os.environ, XDG_CACHE_HOME=str(folder), VU_CACHE='', VU_RUN_CACHE='',
+               VU_SPLIT='off', VU_MEMO='')
+    script = folder / 'loop.vu'
+    code = """fn calc(k: Int) -> Int:
+  var h = k
+  for i in 0..20000000: h = (h * 31 + i) % 1000003
+  return h
+fn main():
+  let n = arg(1, 17)
+  print("{calc(n)} {calc(19)}")
+"""
+    script.write_text(code)
+
+    def run(n, expected):
+        out = subprocess.check_output(VU + ['run', '--release', str(script), str(n)], env=env, timeout=90)
+        assert out.strip() == expected, out
+
+    run(17, b'917133 856080')
+    entry, = (folder / 'vu/run').glob('*.values')
+    assert not (entry.stat().st_mode & 0o077)
+    data = entry.read_bytes()
+    before = entry.stat().st_ino
+    run(21, b'795027 856080')
+    assert entry.stat().st_ino == before and entry.read_bytes() == data
+    entry.write_bytes(data[:-1])
+    run(17, b'917133 856080')
+    assert entry.read_bytes() == data
+    entry.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    run(21, b'795027 856080')
+    assert entry.read_bytes() == data
+    script.write_text(code.replace('return h', 'return h + 1'))
+    run(17, b'917134 856081')
+    assert entry.read_bytes() != data
+
+
+check_values()
+print('14 passed, 0 failed')
