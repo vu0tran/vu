@@ -14,20 +14,34 @@ static inline uint32_t vu_mslot_bits_@@M@@(const @@M@@ *m, uint64_t h, int64_t e
     return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
 }
 static inline uint64_t vu_mhash_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
-/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
 /* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
    below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
-static inline __attribute__((always_inline)) int64_t vu_mfindh0_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) {
+static inline __attribute__((always_inline)) int64_t vu_mprobe_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint32_t s = m->idx[i];
-        if (s == 0) { *at = i; return -1; }
+        if (s == 0) return -(int64_t)i - 1;
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_@@M@@ *en = &m->ents[e];
-        if (vu_mlive_@@M@@(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
     }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_@@M@@(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
 }
 static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) { return vu_mfindh0_@@M@@(m, k, h, at); }
 static inline int64_t vu_msmall_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
@@ -40,11 +54,43 @@ static inline int64_t vu_msmall_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     }
     return -1;
 }
-static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
-    if (!m->nidx) return vu_msmall_@@M@@(m, k);
-    uint64_t at;
-    return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(m, k), &at);
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) static int64_t vu_msmalln_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_msmall_@@M@@(m, k); }
+__attribute__((noinline)) static int64_t vu_mfinds_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    int64_t r = vu_mprobe_@@M@@(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
 }
+static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    if (!m->nidx) return vu_msmalln_@@M@@(m, k);
+    if (m->sip) return vu_mfinds_@@M@@(m, k);
+    int64_t r = vu_mprobe_@@M@@(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_@@M@@(@@M@@ *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_@@M@@(@@M@@ *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
 static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfind_@@M@@(m, k);
@@ -67,9 +113,11 @@ static inline void vu_mpfs_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, in
 VU_ONCE void vu_mindex_@@M@@(@@M@@ *m, int64_t want);
 #ifndef VU_PART
 VU_ONCE void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
-    int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];
-    m->nents = j;
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
     if (m->adead > 4096 && m->adead * 2 > m->aused) {
         /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
         void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
@@ -142,7 +190,13 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_@@M@@(@@M@@ *m, @@
     return e;
 }
 static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_@@M@@(m, k, h, at, take); }
-static void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) static void vu_mput2_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_@@M@@ *en = &m->ents[r]; drop_@@VM@@(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_@@M@@(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+__attribute__((noinline)) static void vu_mput1_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_@@M@@(m, k); e = vu_mfindh_@@M@@(m, k, h, &at); }
@@ -150,6 +204,16 @@ static void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     if (e >= 0) { ME_@@M@@ *en = &m->ents[e]; drop_@@VM@@(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd_@@M@@(m, k, h, at, take);
     m->ents[e].val = v;
+}
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_@@M@@(m, k, h);
+        if (r >= 0 && !take) { ME_@@M@@ *en = &m->ents[r]; drop_@@VM@@(&en->val);en->val = v; return; }
+        return vu_mput2_@@M@@(m, k, v, take, h, r);
+    }
+    return vu_mput1_@@M@@(m, k, v, take);
 }
 VU_ONCE void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line);
 #ifndef VU_PART
@@ -166,6 +230,7 @@ static bool vu_mhas_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_mfind_@@M
 static bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfind_@@M@@(m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_@@M@@(m, e);
     ME_@@M@@ *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_@@VM@@(&en->val);
@@ -357,6 +422,7 @@ static inline VU_MAI bool vu_mhasc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ 
 static bool vu_mremovec_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfindc0_@@M@@(c, m, k);
     if (e < 0) return false;
+    if (m->nidx) vu_munslot_@@M@@(m, e);
     ME_@@M@@ *en = &m->ents[e];
     if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_@@VM@@(&en->val);

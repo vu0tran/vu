@@ -1,0 +1,41 @@
+# attack: the probe's word-at-a-time key compares: keys of every length 0 to 80 (empty included) that differ from all-a or all-NUL keys in one byte at each position, hits and misses, then removes
+# expect: output 5447648051671440651
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn rep(c: Str, n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+# keys of every length 0..80 that differ from the all-"a" key (or the all-NUL key) in one byte, at
+# every position: the probe's word compares must look at every byte, and NUL bytes are bytes
+fn main():
+  var m: {Str: Int} = {}
+  var id = 0
+  for n in 0..81:
+    m[rep("a", n)] = id
+    id += 1
+    m[rep("\0", n)] = id
+    id += 1
+    for p in 0..n:
+      m[rep("a", p) + "b" + rep("a", n - p - 1)] = id
+      id += 1
+      m[rep("\0", p) + chr(1) + rep("\0", n - p - 1)] = id
+      id += 1
+  var h = mix(0, m.len)
+  for n in 0..81:
+    h = mix(h, m.get(rep("a", n), -1))
+    h = mix(h, m.get(rep("\0", n), -1))
+    for p in 0..n:
+      h = mix(h, m.get(rep("a", p) + "b" + rep("a", n - p - 1), -1))
+      h = mix(h, m.get(rep("a", p) + "c" + rep("a", n - p - 1), -1))
+      h = mix(h, m.get(rep("\0", p) + chr(1) + rep("\0", n - p - 1), -1))
+      h = mix(h, m.get(rep("\0", p) + chr(2) + rep("\0", n - p - 1), -1))
+  for n in 0..81:
+    if n % 2 == 0: m.remove(rep("a", n))
+    for p in 0..n:
+      if (n + p) % 3 == 0: m.remove(rep("a", p) + "b" + rep("a", n - p - 1))
+  for k, v in m: h = mix(mix(h, k.len), v)
+  for n in 0..81: h = mix(h, m.get(rep("a", n), -1))
+  print("{h}")
