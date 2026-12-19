@@ -1,0 +1,35 @@
+# attack: the closure in other forms: an own closure (its captures copied into its env, not pointed at), one bound with let and passed twice, an own closure written in the call (computed in place, its capture a value in the env), one returned by a function (unknown, so the fold calls it), and a Float capture in a count; values must match the plain loop's
+# expect: output 693999894 984 984 4574 173499973 512 1016509
+fn fold(xs: [Int], init: Int, f: fn(Int, Int) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn count(xs: [Int], p: fn(Int) -> Bool) -> Int:
+  var n = 0
+  for x in xs:
+    if p(x): n += 1
+  return n
+
+fn scaler(m: Int) -> fn(Int, Int) -> Int:
+  return own fn(a, x) => a + x * m
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push(i * i % 1009)
+  let m = 2
+  let own_f = own fn(a: Int, x: Int) -> Int => a + x * x * m
+  let ra = fold(xs, 0, own_f)
+  let w = 3
+  let g = fn(a: Int, x: Int) -> Int => a - (x % w)
+  let rb = 0 - fold(xs, 0, g)
+  let rb2 = 0 - fold(xs, 0, g)
+  let sc = scaler(9)
+  let rc = fold(xs, 0, sc) / 1000
+  let half = 1.5
+  let rd = fold(xs, 0, fn(a, x) => x * x + a) / 2
+  let re = count(xs, fn(x) => float(x) * half > 750.0)
+  let rf = fold(xs, 7, own fn(a: Int, x: Int) -> Int => a + x * m)
+  print("{ra} {rb} {rb2} {rc} {rd} {re} {rf}")

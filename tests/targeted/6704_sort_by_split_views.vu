@@ -1,0 +1,29 @@
+# attack: sort(by:) of a split's pieces (views of the text) past 4096 elements, in a function whose result a caller keeps, then the text built again and the pieces read
+# expect: output 9000 12 7 a jjjfggg 54 416058
+fn words(n: Int) -> Str:
+  var t = ""
+  var x = 17
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let len = 1 + (x >>> 33) % 7
+    var w = ""
+    for j in 0..len: w += "abcdefghij"[(x >>> (j * 4 + 1)) % 10..(x >>> (j * 4 + 1)) % 10 + 1]
+    if i > 0: t += " "
+    t += w
+  return t
+
+fn order(text: Str) -> [Str]:
+  var ws = text.split(" ")
+  ws.sort(by: fn(a, b) => a.len < b.len or (a.len == b.len and a < b))
+  return ws
+
+fn main():
+  var text = words(9000)
+  let ws = order(text)
+  text = "gone"
+  var h = 0
+  var same = 0
+  for i in 0..ws.len:
+    h = (h * 31 + ws[i].len * 7 + int(ws[i][0])) % 4000037
+    if i > 0 and ws[i] == ws[i - 1]: same += 1
+  print("{ws.len} {ws[0].len + ws[ws.len - 1].len + 4} {ws[ws.len - 1].len} {ws[0]} {ws[ws.len - 1]} {same % 97} {h}")

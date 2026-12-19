@@ -3961,6 +3961,7 @@ fn steal_ok(g: G, e: Node, root: Int) -> Bool:
 fn s_assign(var g: G, n: Node) -> Bool:
   let target = n.kids[0]
   let rhs = n.kids[1]
+  if n.op == "=" and g.spec and n.id in g.mag_acc and target.k == "name" and fold_term(g, target.name, rhs) >= 0: return fold_assign(&g, n)
   if n.op == "=" and rhs.k == "slice": g.slice_owned[rhs.id] = true
   if g.opfns.len > 0 and n.op.len == 2 and op_word(n.op[0..1]) != "":
     # v += w on a struct or enum with fn +: v = v + w (the place is read, then written)
@@ -8702,6 +8703,7 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
       for a in s.accs:
         if a.name == name:
           if (a.op == "+=" or a.op == "-=") and a.depth == 0: k += 1
+          elif a.op == "=" and a.depth == 0 and fold_term(g, a.name, a.rhs) >= 0: k += 1
           else: k = 1000
       if inner or k == 0 or k > 8 or name in s.refd or name in s.decl or name == n.name: spec = false
       else: mags[name] = k
@@ -8803,6 +8805,46 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
   g.vdepth -= 1
   return div
 
+# acc = f(acc, ...) with f a known closure computed in place (lam_inline) whose body adds to its first
+# parameter (a + E, E + a or a - E, E not naming a): a fold. It is the sum acc += f(0, ...) (f(0, ...)
+# computes E, or 0 - E, with the same checks), so a tried copy of the loop adds it as it adds a sum
+# (vcopies, fold_assign); the checked copy calls f as written, so a panic is the closure's own.
+# The closure's number, or -1.
+fn fold_term(g: G, name: Str, rhs: Node) -> Int:
+  if rhs.k != "call" or rhs.kids.len < 2 or rhs.kids[0].k != "name": return -1
+  let a0 = rhs.kids[1]
+  if a0.flag or a0.ival > 0 or a0.kids.len != 1 or a0.kids[0].k != "name" or a0.kids[0].name != name: return -1
+  for i in 2..rhs.kids.len:
+    if mentions_name(rhs.kids[i], name): return -1
+  let num = lam_inline(g, rhs)
+  if num < 0 or g.lam_rets[num] != "Int" or g.lam_ptys[num].len < 1 or g.lam_ptys[num][0] != "Int": return -1
+  let ln = g.lam_nodes[num]
+  let p0 = ln.kids[0].kids[0].name
+  let b = ln.kids[1]
+  if b.k != "bin" or b.kids.len != 2: return -1
+  if (b.op == "+" or b.op == "-") and b.kids[0].k == "name" and b.kids[0].name == p0 and not mentions_name(b.kids[1], p0): return num
+  if b.op == "+" and b.kids[1].k == "name" and b.kids[1].name == p0 and not mentions_name(b.kids[0], p0): return num
+  return -1
+
+# A fold (fold_term) in a tried loop: acc plus f(0, ...), added without a check and its size kept, as a
+# sum's term is (the mag_acc branch of s_assign).
+fn fold_assign(var g: G, n: Node) -> Bool:
+  let v = lookup(g, n.kids[0].name)
+  let rhs = n.kids[1]
+  var c = copy_node(rhs)
+  c.id = synth_node(&g, "call", n.line).id
+  var z = synth_node(&g, "int", n.line)
+  z.ival = 0
+  c.kids[1].kids[0] = z
+  c.kids[1].id = synth_node(&g, "arg", n.line).id
+  let t = value(&g, c, "Int")
+  let lv = var_lv(g, v)
+  let mx = g.mag_acc[n.id] + ""
+  let tv = tmp(&g)
+  let av = tmp(&g)
+  emit(&g, "{{ int64_t " + tv + " = " + t.code + "; " + lv + " = (int64_t)((uint64_t)" + lv + " + (uint64_t)" + tv + "); uint64_t " + av + " = " + tv + " < 0 ? 0 - (uint64_t)" + tv + " : (uint64_t)" + tv + "; " + mx + " = " + av + " > " + mx + " ? " + av + " : " + mx + "; }}")
+  return false
+
 # Whether e divides by something other than an Int literal (/ or %).
 fn var_div(e: Node) -> Bool:
   if e.k == "bin" and (e.op == "/" or e.op == "%") and e.kids.len == 2 and e.kids[1].k != "int": return true
@@ -8854,6 +8896,8 @@ fn spec_name_ok(tok: Str) -> Bool:
   # hoisted index. Without it a summing loop over a narrowed list's 8-byte copy was never tried:
   # `for x in xs: s += x` checked each addition, 2.06G instructions to 1.04G)
   if tok == "vu_nat": return true
+  # (a known closure's capture read in place through its env, lam_inline_code: a cast and a load)
+  if tok.startswith("vu_env"): return true
   return tok.startswith("fn_") and tok.endswith("__vf")
 
 fn spec_call_ok(tok: Str) -> Bool:
@@ -9020,6 +9064,8 @@ fn vf_call(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
         if at == "" or not vf_fits(at, g.lam_ptys[num][i], e.kids[i + 1].kids[0]): return ""
       let ln = g.lam_nodes[num]
       var inner: {Str: Str} = {}
+      let cnames = lam_capn(g, num)
+      for i in 0..cnames.len: inner[cnames[i]] = g.lam_ctys[num][i] + ""
       for i in 0..ln.kids[0].kids.len: inner[ln.kids[0].kids[i].name] = g.lam_ptys[num][i] + ""
       let rt = vf_ty(g, ln.kids[1], inner, false)
       if rt == "" or not vf_fits(rt, g.lam_rets[num], ln.kids[1]): return ""

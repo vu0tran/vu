@@ -1,0 +1,28 @@
+# attack: sort(by:) of records of 128 bytes and more (sorted through their indices, then moved by cycles) past 4096 elements, with string and list fields, comparing strings
+# expect: output 0
+type W:
+  a, b, c, d, e, f, g, h, i, j, k, l, m: Int
+  name: Str
+  tags: [Int]
+
+fn main():
+  var total = 0
+  for n in [4097, 9000, 12289]:
+    var ws: [W] = []
+    var x = n
+    for i in 0..n:
+      x = x *% 6364136223846793005 +% 1442695040888963407
+      let r = (x >>> 33) % 500
+      ws.push(W(i, r, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i * 2, "n{r % 37}", [i, r]))
+    ws.sort(by: fn(p, q) => p.name < q.name)
+    for t in 1..ws.len:
+      let p = ws[t - 1]
+      let q = ws[t]
+      if p.name > q.name: total += 1
+      if p.name == q.name and p.a > q.a: total += 1
+      if q.tags[0] != q.a or q.tags[1] != q.b or q.m != 2 * q.a: total += 1
+    ws.sort(by: fn(p, q) => p.b < q.b, reverse: true)
+    for t in 1..ws.len:
+      if ws[t - 1].b < ws[t].b: total += 1
+      if ws[t - 1].b == ws[t].b and ws[t - 1].name == ws[t].name and ws[t - 1].a > ws[t].a: total += 1
+  print("{total}")

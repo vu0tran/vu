@@ -1,0 +1,29 @@
+# attack: a sum named ok changed inside a match arm ok(v): next to another sum changed in err(e): (and a variant arm Num(n): next to a sum named Num's field name n) in a loop the compiler runs as a parallel reduction: the arms' variant names aren't variables the body declares, so the sums stay sums (before this change an optimized build refused the program, which vu check accepted)
+# expect: output 3333266667 33334 816666 50000
+type Tok:
+  Num(n: Int)
+  Op(c: Int)
+
+fn f(i: Int) -> Int throws:
+  if i % 3 == 0: fail "x"
+  return i
+
+fn main():
+  var ok = 0
+  var bad = 0
+  for i in 0..100000:
+    match f(i):
+      ok(v):
+        ok += v
+      err(e):
+        bad += 1
+  var n = 0
+  var c = 0
+  for i in 0..100000:
+    let t = Num(i) if i % 2 == 0 else Op(i)
+    match t:
+      Num(k):
+        n += k % 100
+      Op(k):
+        c += 1
+  print("{ok} {bad} {n / 3} {c}")
