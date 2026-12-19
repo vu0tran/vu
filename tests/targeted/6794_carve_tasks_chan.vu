@@ -1,0 +1,47 @@
+# attack: a task sends lists and strings of a new size each phase over a channel and another task drops them (made on one thread, freed on another), while a third builds and drops its own of other sizes
+# expect: output 663950024
+fn producer(own out: Chan[[Int]], own sout: Chan[Str]):
+  for ph in 1..31:
+    for i in 0..4000:
+      var xs: [Int] = []
+      for k in 0..ph * 4: xs.push(ph * 100000 + i + k)
+      out.send(xs)
+      var s = ""
+      for k in 0..ph * 5: s += chr(97 + (i + k) % 26)
+      sout.send(s)
+  out.close()
+  sout.close()
+
+fn consumer(own inp: Chan[[Int]], own sin: Chan[Str], own done: Chan[Int]):
+  var t = 0
+  var kept: [[Int]] = []
+  while true:
+    let xs = inp.recv() else break
+    let s = sin.recv() else break
+    t = (t + xs[xs.len - 1] + s.len + int(s[0])) % 1000000007
+    if xs.len % 7 == 0 and kept.len < 50: kept.push(xs)
+  for l in kept:
+    for x in l: t = (t * 31 + x) % 1000000007
+  done.send(t)
+
+fn churn(own done: Chan[Int]):
+  var t = 0
+  for ph in 0..30:
+    var b: [[Str]] = []
+    for i in 0..300:
+      var l: [Str] = []
+      for j in 0..(30 - ph): l.push("c{i}.{j}")
+      b.push(l)
+    for l in b: t += l.len
+  done.send(t)
+
+fn main() throws:
+  let ch: Chan[[Int]] = chan(64)
+  let sc: Chan[Str] = chan(64)
+  let done: Chan[Int] = chan(2)
+  spawn consumer(ch.share(), sc.share(), done.share())
+  spawn producer(ch.share(), sc.share())
+  spawn churn(done.share())
+  let a = done.recv()?
+  let b = done.recv()?
+  print("{a + b}")
