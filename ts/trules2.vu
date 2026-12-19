@@ -68,14 +68,21 @@ fn flag_nullable(c: C, t: Int) -> Bool:
 
 # ---- no-mixed-enums
 
-fn enum_member_kind(var c: C, m: Int) -> Int:
+fn enum_member_kind(var c: C, es: Int, m: Int) -> Int:
   # (0 unknown, 1 number, 2 string: allowedType)
   let init = c.t.value.nd[m].b
   if init < 0: return 1
   let ik = c.t.value.nd[init].k
   if ik == ast.N_NUM: return 1
   if ik == ast.N_STR: return 2
-  let t = trules.type_at(&c, init)
+  # (another expression: the member's own type, a literal of the initializer's kind; checking the
+  # initializer as an expression would look its bare member names up outside the enum)
+  var t = -1
+  let nn = c.t.value.nd[m].a
+  if es >= 0 and (c.t.value.nd[nn].k == ast.N_ID or c.t.value.nd[nn].k == ast.N_STR):
+    let ms = bind.enum_member(&c, es, c.t.value.nd[nn].s)
+    if ms >= 0: t = types.sty(c, ms)
+  if t < 0: t = trules.type_at(&c, init)
   if flag_string_like(c, t): return 2
   if flag_number_like(c, t): return 1
   return 0
@@ -89,10 +96,10 @@ fn no_mixed_enums(var c: C, var r: Run, n: Int):
   if s >= 0 and types.ct4_at(c.ffi, c.hsdecl, s) >= 0 and c.t.value.nd[types.ct4_at(c.ffi, c.hsdecl, s)].k == ast.N_ENUM:
     let fm = ast.items(c.t.value, c.t.value.nd[types.ct4_at(c.ffi, c.hsdecl, s)].a)
     if fm.len > 0: first = fm[0]
-  let want = enum_member_kind(&c, first)
+  let want = enum_member_kind(&c, s, first)
   if want == 0: return
   for m in members:
-    let k = enum_member_kind(&c, m)
+    let k = enum_member_kind(&c, s, m)
     if k == 0: return
     if k != want:
       var at = c.t.value.nd[m].b

@@ -45,6 +45,87 @@ ts/README.md's lines saying otherwise were stale and now say so.
   three other rules on): both rules off 3.35 G median of six against 3.34 G before (the runs vary by
   2%; best of six 3.33 against 3.27); both on +0.6%. On probes/, where these rules have 4,000
   diagnostics, both on +6%.
+## vtsc: fewer files left untyped (globalThis.N, enum + namespace, generic mapped and indexed types, const rest parameters) (branch vu-vtsc-cover)
+
+A file vtsc can't fully type skips vlint's type check and its type-aware rules, the main gap against
+oxlint 1.94.0 + tsgolint 7.0.2008. Where "unsupported" came from, measured first (`VLINT_VTSC_DEBUG=2`,
+`VTSC_RULE_WHY=1`): the 815 vtests leave 14 cases unchecked (printing a type tsc prints otherwise 8,
+`export =` / `import = require` 2, one each of four others); the 140 saved probes, none. Neither said
+much about real code, so nine small projects were written for it (49 files: React generic hooks with
+a hand-written `@types/react` and its jsx-runtime, decorators and class hierarchies, overloads,
+mapped, conditional and template literal types, `satisfies`, const type parameters, enums and
+namespaces, declaration merging, module augmentation, hand-written `.d.ts` packages in node_modules),
+each compared with the reference (`oxlint --type-aware --type-check`, the 61 type-aware rules vlint
+runs by default). vlint left 8 of the 49 files unchecked and 4 more without their type-aware rules,
+and wrote 20 diagnostics the reference doesn't. Each cause, modeled one at a time, a file let out of
+the unsupported set only where vtsc's types match tsc's:
+
+- **`globalThis.N.T`**: a qualified name through `globalThis` reached the global namespace N only by
+  its first level; `globalThis.JSX.Element` (React's jsx-runtime declares `JSX.Element` so) was
+  TS2503, which made every component's return type an error. Now the global namespace (a type or a
+  namespace value named `globalThis` of the program's own still shadows it), and a missing member is
+  TS2694 at the level tsc names it (`Namespace 'global.Outer'`, not the file's module, for a
+  namespace in `declare global`).
+- **An enum merged with a namespace**: the namespace replaced the enum's value, so `Color.Red` was
+  TS2339 and the file "exported and local declarations"; now one value, the enum's members with the
+  namespace's exports, either order. `export function f` + `export namespace f` (and class, enum) are
+  no longer taken for mixed exported and local declarations (mixed ones stay unsupported: TS2395).
+- **`Capitalize<string & K>`** (Uppercase, Lowercase, Uncapitalize) of a mapped type's key in an `as`
+  clause: deferred, as for a type parameter, instead of "a string mapping of a non-literal" and a
+  false TS2339 on every getter.
+- **`await` of an indexed access** `Api[K]["result"]`: itself when its constraint isn't thenable, else
+  `Awaited<T[K]>`, as tsc; a union constraint with a thenable member stays unsupported (tsc reads a
+  reference to it as the members' awaited union).
+- **`typeof x === "function"`** on `Partial<S> | ((s: S) => Partial<S>)`, React's setState argument: a
+  generic mapped type has an object's type facts (no call signatures, never empty), so typeof keeps
+  it only for "object"; was "a variable whose flow type isn't known here".
+- **A property of a generic mapped type** over `keyof T`: `x.a` on `Required<T>`, `Partial<T>`,
+  `Readonly<T>`, `{ [K in keyof T]: T[K][] }` with `T extends { a: number }` was a false TS2339 in a
+  typed file (vtsc0 wrote it on every such read); now the template with the name for the key (`T["a"]`,
+  `T["a"] | undefined` with `?`), resolveMappedTypeMembers. Writes, optional properties and index
+  signatures are left unsupported.
+- **`x ??= y`** has the type `x ?? y` has (a generic `x` kept its undefined).
+- **Rest parameters typed as a const type parameter**, `tuple<const T extends readonly unknown[]>(...xs: T)`:
+  the arguments as a readonly tuple of const types (mutable when the constraint is a mutable array),
+  `readonly [1, readonly [2], { readonly x: readonly [3]; }]`; a spread, a function or a template
+  literal argument stays unsupported.
+- **`keyof X` named by an alias** printed as the alias (`K<{ a: 1; b: 2 }>`); tsc prints the union of
+  the keys.
+- **no-mixed-enums** read a member's initializer `A | B` (members of the same enum) as an expression,
+  so vlint's `--type-check` wrote TS2304 "Cannot find name 'A'": it now takes the member's own type
+  (probe `mixed-enums-member-ref`).
+- **A property of a type parameter constrained to a deferred type**, `P extends PathKeys<T>`, was a
+  false TS2339 (`path.split`); it is now unsupported (tsc reads it through the conditional type's
+  constraint, not modeled).
+
+On the nine projects, against the reference: files left unchecked 8 -> 5 (four now typed and
+matching: React's memo, a store with setState, the merging file, the awaited indexed access; one,
+`P extends PathKeys<T>`, newly unchecked instead of its false error), files without their rules 4 ->
+3; diagnostics vlint writes that the reference doesn't 20 -> 6, matching ones 219 -> 237 of 293. What's left: TS2550/TS2584's lib
+suggestions (vtsc says TS2339/TS2304), TS2540 for a getter-only property, TS2673, `x ?? []` on a
+generic indexed access printed `never[] | T[K][]`, mixins (the static side of an intersection),
+switch narrowing over `Extract<Shape, { kind: K }>`.
+
+Attack rounds (each against the reference, by the types vtsc prints):
+1. globalThis, enum + namespace, string mappings (24 cases): `globalThis.Nope.X` and
+   `globalThis.Outer.Missing` were TS2503 and named the file's module; a `globalThis` parameter
+   shadowed the global namespace (it doesn't: a value without a namespace meaning is passed over);
+   `keyof G<P>` printed by its alias. All fixed.
+2. typeof, await, `??=`, const rest (25 cases): `Awaited<P2[K]>` over a union constraint with a
+   Promise member printed differently (now unsupported); `Pick<T, K> | (() => void)` and mapped
+   types with other templates were still "flow type not known" (now any generic mapped type); `x.a`
+   on `Required<T>` was a false TS2339, preexisting (fixed above); the vtest
+   generic-mapped-non-null caught `dis?.toString()` on `Partial<Record<T, string>>` going unsupported
+   (keys that aren't `keyof X` go the old way). `x ?? []` with `never[]` beside a generic mapped
+   type's array is still printed with the `never[]` (preexisting; `??=` now does the same).
+3. Exports and no-mixed-enums (9 cases): nothing.
+
+Checks: vtest 825 ok (10 new `cover-*` cases, expected outputs compared with the reference first;
+vtsc0 fails all 10), the 141 saved probes the same (one new), the 49 project files as above.
+Speed (instructions retired, best of 3, M1 Max, the machine loaded by other work, so no wall times):
+vtsc on the 815 vtests that were there before, 180.14 G -> 180.02 G (-0.07%); on the nine projects,
+1.880 G -> 1.871 G (-0.5%, with more of their files typed). The corpus benchmark (`parity/bench.sh`)
+wasn't run: its corpus isn't on this machine.
 
 ## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
 
@@ -21930,6 +22011,24 @@ A function with no parameters (its miss takes only the hash) was checked by hand
 and forced, the same value. The memo suite 30 of 30 (each test plain, cached, under ASan/UBSan and the
 C check; TSan for the threaded ones), the targeted tests matching memo, fj, fork, recur, pure, once
 and comptime 110 of 110. `memo_ccheck.py` now expects three parts for each cached function.
+
+## vknip package lookup and config loading
+
+vknip now remembers which ancestor to start searching for packages in each folder and scope.
+It skips empty listings, checks extension candidates against the directory listing, and applies
+path mappings without copying each map. In 11 alternating runs of a synthetic 120,000-lookup
+test across 3,000 folders, the median fell from 123.0 ms to 21.8 ms with the same checksum.
+On a large workspace the full scan showed no consistent speedup from this change.
+
+The first comparison exposed two differences from Knip 6.16. An older jiti in a parent
+folder could break TypeScript config loading, and a gitignore pattern ending in `/*` hid
+unresolved imports below its direct children. vknip now prefers Knip's own jiti and handles
+that pattern at one level in 6.16 mode. Regenerating the loader preserves config dependency
+tracking and produces identical source on a second run.
+
+The next round matched the installed Knip's report and exit code on the same workspace.
+The resolver passed normal and sanitizer checks. All 15 config cache checks passed and
+271 generated cases matched a build with the same compatibility fixes and the old resolver.
 
 ## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
 

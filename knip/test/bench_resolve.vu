@@ -1,0 +1,20 @@
+# Package lookup only. Use an in-memory listing so timing excludes the disk.
+import resolve
+
+fn synthetic(d: Str) -> [Str]:
+  var names: [Str] = []
+  if d == "node_modules" or d == "node_modules/@s":
+    for j in 0..400: names.push("p{j}/")
+  return names
+
+fn main(fs: Fs):
+  var r = resolve.new_resolver("")
+  r.lister = own fn(d: Str) => synthetic(d)
+  var sum = 0
+  for folder in 0..3000:
+    let d = "packages/p{folder / 30}/src/f{folder / 10}/g{folder}"
+    for j in 0..40:
+      var name = "p{(folder + j) % 400}"
+      if j % 3 == 0: name = "@s/" + name
+      sum += resolve.find_package(&r, fs, name, d).len
+  print("{sum}")

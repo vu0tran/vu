@@ -754,6 +754,8 @@ fn declare_in(var c: C, var vals: {Int: Int}, var tys: {Int: Int}, stmt: Int):
       types.nsym_put(&c, stmt, vals[name])
     else:
       let s = types.new_sym(&c, S_ENUM, name, stmt)
+      # (after a namespace of its name: the enum, the namespace found through it)
+      if name in vals and (types.ct4_at(c.ffi, c.hsk, vals[name]) & S_NAMESPACE) != 0: types.cx_put(c.ffi, c.hy_mns, s, vals[name])
       vals[name] = s
       tys[name] = s
       types.nsym_put(&c, stmt, s)
@@ -803,7 +805,7 @@ fn declare_in(var c: C, var vals: {Int: Int}, var tys: {Int: Int}, stmt: Int):
       types.nsym_put(&c, stmt, s)
       # (a function, class or variable merged with a namespace: the value stays, the namespace is
       # found through it)
-      if name in vals and (types.ct4_at(c.ffi, c.hsk, vals[name]) & (S_FUNC | S_CLASS | S_VAR | S_CONST | S_LET)) != 0: types.cx_put(c.ffi, c.hy_mns, vals[name], s)
+      if name in vals and (types.ct4_at(c.ffi, c.hsk, vals[name]) & (S_FUNC | S_CLASS | S_VAR | S_CONST | S_LET | S_ENUM)) != 0: types.cx_put(c.ffi, c.hy_mns, vals[name], s)
       else: vals[name] = s
       if not (name in tys): tys[name] = s
       types.nsym_put(&c, stmt, s)
@@ -1566,11 +1568,14 @@ fn ns_full_name(var c: C, ns: Int) -> Str:
       out = nm(c, types.ct4_at(c.ffi, c.hsname, ch[i])) + "." + out
       i -= 1
   var p = up(c, d)
+  # (inside declare global: a global, global.N, not the file's module's member)
+  var in_global = false
   while p >= 0:
     if c.t.value.nd[p].k == ast.N_MODULE and c.t.value.nd[c.t.value.nd[p].a].k == ast.N_ID: out = nm(c, c.t.value.nd[c.t.value.nd[p].a].s) + "." + out
+    if c.t.value.nd[p].k == ast.N_MODULE and (c.t.value.nd[p].f & ast.MOD_GLOBAL) != 0: in_global = true
     p = up(c, p)
   let f = c.t.value.nd[d].file
-  if f >= 1 and f < c.bd.value.roots.len and is_module(c, c.bd.value.roots[f]): out = "\"" + module_abs(c, f) + "\"." + out
+  if not in_global and f >= 1 and f < c.bd.value.roots.len and is_module(c, c.bd.value.roots[f]): out = "\"" + module_abs(c, f) + "\"." + out
   return out
 
 # A module's absolute path without its extension, as TypeScript names a file's module symbol.
@@ -2968,7 +2973,7 @@ fn type_ref(var c: C, n: Int) -> Int:
     name = c.t.value.nd[nn].s
     # (globalThis.T: the global type T)
     let gl = c.t.value.nd[nn].a
-    if ns < 0 and c.t.value.nd[gl].k == ast.N_ID and nm(c, c.t.value.nd[gl].s) == "globalThis" and lookup_type(&c, n, c.t.value.nd[gl].s) < 0 and name in c.bd.value.gtypes:
+    if ns < 0 and c.t.value.nd[gl].k == ast.N_ID and nm(c, c.t.value.nd[gl].s) == "globalThis" and not global_this_shadowed(&c, n, c.t.value.nd[gl].s) and name in c.bd.value.gtypes:
       return type_ref_sym(&c, n, c.bd.value.gtypes[name], name)
     if ns < 0:
       # (the leftmost name an import from a module that isn't found: any, silently)
@@ -2979,9 +2984,22 @@ fn type_ref(var c: C, n: Int) -> Int:
         if ls < 0: ls = lookup_value(&c, n, c.t.value.nd[lm].s)
         if ls >= 0 and ls < types.ct_len(c.ffi, c.hsdtype) and types.dty(c, ls) == c.error_t: return unres_ref(&c, n, nn)
       # (globalThis.T, T no global type: TS2694, the error type)
-      if c.t.value.nd[gl].k == ast.N_ID and nm(c, c.t.value.nd[gl].s) == "globalThis" and lookup_type(&c, n, c.t.value.nd[gl].s) < 0 and lookup_value(&c, n, c.t.value.nd[gl].s) < 0:
+      if c.t.value.nd[gl].k == ast.N_ID and nm(c, c.t.value.nd[gl].s) == "globalThis" and not global_this_shadowed(&c, n, c.t.value.nd[gl].s):
         err_at(&c, n, c.t.value.nd[nn].pos + 11, 2694, "Namespace 'globalThis' has no exported member '" + nm(c, name) + "'.")
         return unres_ref(&c, n, nn)
+      # (globalThis.N.T, N no global namespace: TS2694 at N; a missing level deeper not modeled)
+      if c.t.value.nd[lm].k == ast.N_ID and nm(c, c.t.value.nd[lm].s) == "globalThis" and not global_this_shadowed(&c, n, c.t.value.nd[lm].s):
+        if c.t.value.nd[gl].k == ast.N_QNAME and c.t.value.nd[gl].a == lm:
+          err_at(&c, n, c.t.value.nd[gl].f, 2694, "Namespace 'globalThis' has no exported member '" + nm(c, c.t.value.nd[gl].s) + "'.")
+          return unres_ref(&c, n, nn)
+        if c.t.value.nd[gl].k == ast.N_QNAME:
+          let gleft = qualified_left(&c, n, c.t.value.nd[gl].a)
+          if gleft >= 0:
+            let gfn = ns_full_name(&c, gleft)
+            let gat = c.t.value.nd[gl].f
+            err_at(&c, n, gat, 2694, "Namespace '" + gfn + "' has no exported member '" + nm(c, c.t.value.nd[gl].s) + "'.")
+            return unres_ref(&c, n, nn)
+        return unsupported(&c, n, "a qualified name through globalThis")
       # ns.T with import * as ns: the module's exported type
       let mf = ns_import_file(&c, n, c.t.value.nd[nn].a)
       # (a leftmost name that's nothing at all: TS2503, the error type)
@@ -3136,6 +3154,10 @@ fn intrinsic_alias(var c: C, n: Int, name: Str, a: Int) -> Int:
     # (string & {}, string & Record<never, never>: a pattern placeholder, the mapping of
     # `${string & {}}`, isPatternLiteralPlaceholderType; only with objects any string is
     # assignable to)
+    # (a generic intersection, string & K of a key remapping: deferred, as a type parameter is)
+    if k == TK_INTER and tyops.is_generic(&c, m):
+      ts.push(types.gen_mapping_of(&c, name, m))
+      continue
     if k == TK_INTER and placeholder_inter(&c, m):
       let pt1 = types.template_of(&c, ["", ""], [m])
       ts.push(types.gen_mapping_of(&c, name, pt1))
@@ -3550,6 +3572,8 @@ fn alias_tag(var c: C, t: Int, a: Int, args: [Int]) -> Int:
     # (a template literal type has no alias: getTemplateLiteralType; nor a tuple a variadic
     # element made again, createNormalizedTupleType)
     if body >= 0 and c.t.value.nd[body].k == ast.N_TTEMPLATE: return t
+    # (nor keyof X: getIndexType's union of the keys, instantiated or not)
+    if body >= 0 and c.t.value.nd[body].k == ast.N_TOP and c.t.value.nd[body].f == scan.W_KEYOF and k == TK_UNION: return t
     if body >= 0 and c.t.value.nd[body].k == ast.N_TTUPLE and types.dty(c, a) >= 0 and variadic_tuple(c, types.dty(c, a)): return t
     # (so does an indexed access that resolved: { ... }[K] is the property's type)
     # (an index of several keys, T[keyof T], makes a new union, which keeps the name)
@@ -3959,9 +3983,23 @@ fn qualified_left(var c: C, at: Int, e: Int) -> Int:
         if s < 0 or (types.ct4_at(c.ffi, c.hsk, s) & S_NAMESPACE) == 0:
           let e1 = exp_of(&c, mf, c.t.value.nd[e].s)
           if e1 >= 0: s = resolve_alias(&c, e1)
+      else:
+        # (globalThis.N, no globalThis of the program's own: the global namespace N)
+        let gl = c.t.value.nd[e].a
+        if c.t.value.nd[gl].k == ast.N_ID and nm(c, c.t.value.nd[gl].s) == "globalThis" and not global_this_shadowed(&c, at, c.t.value.nd[gl].s):
+          let gn = c.t.value.nd[e].s
+          if gn in c.bd.value.gtypes: s = c.bd.value.gtypes[gn]
+          if (s < 0 or (types.ct4_at(c.ffi, c.hsk, s) & S_NAMESPACE) == 0) and gn in c.globals: s = c.globals[gn]
     if s >= 0 and types.cx_has(c.ffi, c.hy_mns, s): s = types.cx_at(c.ffi, c.hy_mns, s)
   if s < 0 or (types.ct4_at(c.ffi, c.hsk, s) & S_NAMESPACE) == 0: return -1
   return s
+
+# Whether globalThis names a declaration of the program's own where a namespace is looked for: a
+# type, or a value with namespace meaning (resolveEntityName passes over other values).
+fn global_this_shadowed(var c: C, at: Int, name: Int) -> Bool:
+  if lookup_type(&c, at, name) >= 0: return true
+  let v = lookup_value(&c, at, name)
+  return v >= 0 and ((types.ct4_at(c.ffi, c.hsk, v) & S_NAMESPACE) != 0 or types.cx_has(c.ffi, c.hy_mns, v))
 
 # The nearest scope that declares name (as a type or a value), -1 if none does.
 fn scope_with_name(var c: C, at: Int, name: Int) -> Int:
@@ -5845,6 +5883,17 @@ fn type_of_sym_b(var c: C, s: Int) -> Int:
           if not (types.ph_get(c.ffi, c.hph, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, st)), k) >= 0): types.add_prop(&c, st, k, types.ph_get(c.ffi, c.hph, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, nt)), k))
         return types.sty_put(&c, s, st)
       types.sty_tmp(&c, s, -1)
+    if types.cl_len(c.ffi, c.ho_order, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, nt))) > 0 and (types.ct4_at(c.ffi, c.hsk, s) & S_ENUM) != 0:
+      # an enum merged with a namespace: its members, then the namespace's values
+      types.sty_tmp(&c, s, -2)
+      let ev = enum_value(&c, s)
+      if types.ct4_at(c.ffi, c.htk, ev) == TK_OBJ:
+        var pn: [Int] = []
+        for k in types.cl_ints(c.ffi, c.ho_order, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, nt))): pn.push(k)
+        pn.sort()
+        for k in pn:
+          if not (types.ph_get(c.ffi, c.hph, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, ev)), k) >= 0): types.add_prop(&c, ev, k, types.ph_get(c.ffi, c.hph, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, nt)), k))
+      return types.sty_put(&c, s, ev)
     # (a variable merged with a namespace: the variable's own type, getTypeOfVariableOrParameterOrProperty;
     # the namespace's values are reached as the namespace)
     if types.cl_len(c.ffi, c.ho_order, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, nt))) > 0 and (types.ct4_at(c.ffi, c.hsk, s) & (S_VAR | S_LET | S_CONST)) == 0:
