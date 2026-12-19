@@ -4491,12 +4491,12 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
         # (the tag in variant D's capacity: niche_at in c2_types.vu)
         out.push("struct T_" + n + " {{ " + u + "}};")
         let d = niche_d(g, n)
-        let at = "offsetof(T_" + n + ", " + niche_cap(g, n)[1..niche_cap(g, n).len] + ")"
+        let at = "__builtin_offsetof(T_" + n + ", " + niche_cap(g, n)[1..niche_cap(g, n).len] + ")"
         for k in 0..nv:
           if k == d or g.enums[n].variants[k].fields.len == 0: continue
           var m = "u.v{k}"
           if boxed_key(n, k) in g.boxed: m = "u.b{k}"
-          out.push("_Static_assert(offsetof(T_" + n + ", " + m + ") + sizeof(((T_" + n + " *)0)->" + m + ") <= " + at + ", \"a variant overlaps the niche\");")
+          out.push("_Static_assert(__builtin_offsetof(T_" + n + ", " + m + ") + sizeof(((T_" + n + " *)0)->" + m + ") <= " + at + ", \"a variant overlaps the niche\");")
         out.push("_Static_assert(sizeof(T_" + n + ") == sizeof(((T_" + n + " *)0)->u.v{d}), \"the niche's variant is the largest\");")
         out.push("static inline int vu_etag_" + n + "(const T_" + n + " *p) {{ uint32_t x = 0xFFFFFFFEu - (uint32_t)((uint64_t)p->" + niche_cap(g, n)[1..niche_cap(g, n).len] + " >> 32); return x < {nv}u ? (int)x : {d}; }}")
       else: out.push("struct T_" + n + " {{ " + etag_ty(g, n) + " tag; " + u + "}};")
