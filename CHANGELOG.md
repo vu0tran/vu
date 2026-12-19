@@ -63,6 +63,16 @@ table), and every struct's decoder takes a `}` right after a value itself instea
 `vu_jobj_key`. Micro program (1M order lines like the pipeline's, items as two-field objects): 2.96G ->
 2.47G (-16.5%); the pipeline -0.4G.
 
+**std/re: one buffer for the backtracker, wrapping index arithmetic in the DFA loops** (a second push).
+The backtracker's capture slots, marks (now bits in Ints) and job stack share one list, made with its
+room in one allocation, instead of three lists; the DFA loops index their tables with `*%` and `+%`
+(the index is in range or the list access stops the program anyway, so the overflow checks bought
+nothing). Micro programs: address search 2.99G -> 2.82G, SKU fullmatch 1.26G -> 1.15G, rev_start alone
+0.85G -> 0.76G; pipeline stage 1 10.61G -> 10.36G. Didn't pay: for patterns ending in `$`, the reversed
+DFA run back from the end to find the start and one backtracking run from there (2.82G -> 2.86G: the
+reversed DFA over the address costs more than the failed candidates it saves). Checked: run_re.py
+seeds 2 and 3 (3000 each), `--san` seed 5 (600), targeted 6820-6822 and 1051-1053.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19
