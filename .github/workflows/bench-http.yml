@@ -1,16 +1,7 @@
-# The HTTP benchmarks (bench/http/run.sh) on Linux runners, the servers and wrk on cores of their own:
-# each server with 1 thread and then 2 (cores 0 and 1), wrk with 2 threads on cores 2 and 3, for the
-# hello and json tests. Shows whether a server gets faster with more threads. Run by hand
-# (Actions > bench-http > Run workflow).
 name: bench-http
 on:
-  # (and a push to a bench-http-* branch: a new workflow can't be run by hand before it's on main)
   push:
-    branches: ["bench-http-*"]
-  workflow_dispatch:
-    inputs:
-      servers: { description: "servers (bench/http/run.sh names)", default: "vu vustd go goraw" }
-      dur: { description: "seconds per run", default: "10s" }
+    branches: ["bench-http-paired-dfa65010c"]
 permissions:
   contents: read
 jobs:
@@ -22,20 +13,24 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        with: { go-version: "1.22" }
-      - name: wrk
-        run: sudo apt-get install -y -q wrk >/dev/null
-      - name: Build the compiler from the seed
-        run: ./vu version
-      - name: Measure
-        env:
-          DUR: ${{ inputs.dur || '10s' }}
+      - uses: actions/checkout@v5
+        with:
+          ref: 5d56fbc1323de04807e0c5775f3360d5763e6a39
+          path: before
+      - uses: actions/checkout@v5
+        with:
+          ref: dfa65010cd51b3d2cea84b8909b8e784ead5fc11
+          path: after
+      - name: Compare the same JSON workload on this runner
         run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model
-          for test in hello json; do
-            for t in 1 2; do
-              cpus=0; [ $t = 2 ] && cpus=0,1
-              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh ${{ inputs.servers || 'vu vustd go goraw' }} | tee -a "$GITHUB_STEP_SUMMARY"
-            done
+          sudo apt-get install -y -q wrk >/dev/null
+          nproc
+          lscpu | grep -m1 Model
+          for rev in before after; do
+            (cd "$rev" && git rev-parse HEAD && ./vu version &&
+              ./vu build bench/http/server.vu -o raw &&
+              ./vu build bench/http/server_std.vu -o standard)
           done
+          cd bench/http
+          python3 -u paired.py | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
