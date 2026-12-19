@@ -1,0 +1,34 @@
+# attack: maps holding niche and byte-tag enums as values: inserted, overwritten (old value freed), removed, read with get-or and iterated in insertion order
+# expect: output 27 677920733 69 1
+type Name:
+  Named(s: Str)
+  Anon
+
+type Lvl:
+  Lo
+  Hi
+
+fn w(n: Name) -> Int:
+  match n:
+    Named(s): return s.len
+    Anon: return 50
+
+fn main():
+  var m: {Str: Name} = {}
+  var l: {Int: Lvl} = {}
+  for i in 0..300:
+    let k = "k{i % 37}"
+    if i % 3 == 0: m[k] = Anon
+    else: m[k] = Named("value{i}")
+    if i % 2 == 0: l[i % 17] = Lo
+    else: l[i % 17] = Hi
+  for i in 0..10: m.remove("k{i * 3}")
+  var t = 0
+  for k, v in m: t = (t * 7 + w(v) + k.len) % 1000000007
+  var h = 0
+  for k, v in l:
+    if v == Hi: h += k
+  let lo = l.get(5, Hi)
+  var x = 0
+  if lo == Lo: x = 1
+  print("{m.len} {t} {h} {x}")

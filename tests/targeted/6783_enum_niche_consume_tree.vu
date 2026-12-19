@@ -1,0 +1,29 @@
+# attack: an enum tree with Str leaves consumed by an own function (the match on a dead local takes the leaves' strings out), with lists of children: words collected in order, the tree freed as it goes
+# expect: output 243 804097821 *w485
+type T:
+  Leaf(w: Str)
+  Kids(ks: [T])
+  Mark
+
+fn build(d: Int, i: Int) -> T:
+  if d == 0:
+    if i % 4 == 3: return Mark
+    return Leaf("w{i}")
+  var ks: [T] = []
+  for j in 0..3: ks.push(build(d - 1, i * 3 + j))
+  return Kids(ks)
+
+fn flat(own t: T, var out: [Str]):
+  match t:
+    Leaf(w): out.push(w)
+    Kids(ks):
+      for k in ks: flat(copy(k), &out)
+    Mark: out.push("*")
+
+fn main():
+  let t = build(5, 1)
+  var out: [Str] = []
+  flat(t, &out)
+  var h = 0
+  for s in out: h = (h * 131 + s.len * 7 + int(s[0])) % 1000000007
+  print("{out.len} {h} " + out[0] + out[out.len - 1])

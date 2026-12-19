@@ -1,0 +1,31 @@
+# attack: a par loop that makes niche enums on its workers (Strs and lists allocated there) into a list the caller reads and frees, and one that reads a shared list of them in place
+# expect: output 148888
+type Cell:
+  Word(s: Str)
+  Blank
+  Run(xs: [Int])
+
+fn mk(i: Int) -> Cell:
+  if i % 3 == 0: return Word("c{i}")
+  if i % 3 == 1: return Blank
+  return Blank
+
+fn val(c: Cell) -> Int:
+  match c:
+    Word(s): return s.len
+    Blank: return 1
+    Run(xs): return xs.len * 100
+
+fn main():
+  let n = 20000
+  var cells: [Cell] = []
+  for i in 0..n: cells.push(Blank)
+  par for i in 0..n:
+    cells[i] = mk(i)
+  var sums: [Int] = []
+  for i in 0..n: sums.push(0)
+  par for i in 0..n:
+    sums[i] = val(cells[i]) * (i % 7)
+  var t = 0
+  for s in sums: t += s
+  print("{t}")
