@@ -49,6 +49,16 @@ type Regex:
   # all): those texts, in the pattern's order, found with memmem (else []). No DFA is built then:
   # search, prefix and fullmatch compare the texts themselves
   lits: [Str]
+  # with the DFAs: for each instruction, which ASCII characters it accepts (bit b of amask[2 * pc + b / 64]
+  # for character b; none for an instruction that doesn't consume), for groups_of's fast path
+  amask: [Int]
+  # with the DFAs: for each instruction, its number among the places a jump, a split or the start leads
+  # to (-1 for the others, which only the instruction before them leads to); nentry: how many
+  entry: [Int]
+  nentry: Int
+  # with the DFAs: for each instruction, whether it's a SPLIT that starts a greedy loop over one character
+  # (x*: SPLIT to x or out, x, JMP back to the SPLIT), which groups_of runs in one go
+  star: [Bool]
 
 # A DFA whose states stand for the VM's ordered thread lists, together with what's on the side of the
 # position already read (for assertions: the start of the text, a word character or not; reading
@@ -98,6 +108,7 @@ const NWORDB = 12
 const MARK = 13
 const CHKE = 14
 const MAX_PROG = 20000
+const BT_SEARCH_MAX = 4096   # the most marks bt_search keeps (search_from): a short text's
 
 # ---- parsing: a recursive-descent parser building a small tree, then code from the tree
 
@@ -144,7 +155,7 @@ fn compile(pattern: Str) -> Regex throws:
       k += 3
     most = max(most, e.len)
     enc.push(e)
-  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa(), [])
+  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa(), [], [], [], 0, [])
   r.first = first_bytes(r)
   # groups wrapped around the whole pattern, and none inside: (x), ((x))
   let g = wrapping_groups(tree)
@@ -651,6 +662,7 @@ fn set_split(var prog: [Inst], at: Int, body: Int, out: Int, greedy: Bool):
 
 fn char_len_at(s: Str, i: Int) -> Int:
   let b = s[i]
+  if b < 0x80: return 1
   var n = 1
   if b >= 0xF0 and b <= 0xF4: n = 4
   elif b >= 0xE0: n = 3
@@ -751,6 +763,10 @@ fn search_from(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, fu
     return nil
   if r.dfa and not full:
     if r.bol_only and from > 0: return nil
+    if no_empty_at < 0 and r.ngroups > 0 and r.fixed.len == 0 and not r.whole and r.nentry * (s.len - from + 1) <= BT_SEARCH_MAX:
+      # groups wanted, of a short text: one backtracking pass finds the match and its groups, where the
+      # DFAs would read it twice (its end, then its start) before the groups could be found
+      return bt_search(r, s, from, anchored)
     var end = -1
     var start = from
     if anchored: end = dfa_end(r, r.anch, s, from, no_empty_at == from, -1)
@@ -775,29 +791,40 @@ fn search_from(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, fu
       if end >= 0: start = dfa_start(r, s, from, end)
     if end < 0: return nil
     if start < 0: return vm_search(r, s, from, no_empty_at, anchored, full)   # (never expected)
-    if r.ngroups == 0: return Match(start, end, [])
-    if r.fixed.len > 0:
-      # the groups' places in characters from the start, turned into byte offsets
-      var at: [Int] = [start]
-      var q = start
-      while q < end:
-        q += char_len_at(s, q)
-        at.push(q)
-      var gs: [Int] = []
-      for k in r.fixed:
-        if k >= at.len: return groups_of(r, s, start, end, -1)   # (never expected)
-        gs.push(at[k])
-      return Match(start, end, gs)
-    if r.whole:
-      var gs: [Int] = []
-      for k in 0..r.ngroups:
-        gs.push(start)
-        gs.push(end)
-      return Match(start, end, gs)
     var ne = -1
     if no_empty_at == start: ne = start
-    return groups_of(r, s, start, end, ne)
+    return with_groups(r, s, start, end, ne, false)
+  if r.dfa and no_empty_at < 0:
+    # full (and anchored): a match of all of s[from..] exists when the reversed DFA, run back from the
+    # end, finds one starting at from (it reads every way through, none cut off by an earlier one)
+    if r.bol_only and from > 0: return nil
+    if rev_start(r, r.rev, s, from, s.len) != from: return nil
+    return with_groups(r, s, from, s.len, -1, true)
   return vm_search(r, s, from, no_empty_at, anchored, full)
+
+# The match from start to end that the DFAs found, with its groups. full: the match had to end at
+# end (fullmatch), rather than being the one the VM prefers from start.
+fn with_groups(r: Regex, s: Str, start: Int, end: Int, ne: Int, full: Bool) -> Match?:
+  if r.ngroups == 0: return Match(start, end, [])
+  if r.fixed.len > 0:
+    # the groups' places in characters from the start, turned into byte offsets
+    var at: [Int] = [start]
+    var q = start
+    while q < end:
+      q += char_len_at(s, q)
+      at.push(q)
+    var gs: [Int] = []
+    for k in r.fixed:
+      if k >= at.len: return groups_of(r, s, start, end, -1, full)   # (never expected)
+      gs.push(at[k])
+    return Match(start, end, gs)
+  if r.whole:
+    var gs: [Int] = []
+    for k in 0..r.ngroups:
+      gs.push(start)
+      gs.push(end)
+    return Match(start, end, gs)
+  return groups_of(r, s, start, end, ne, full)
 
 # The Pike VM.
 fn vm_search(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, full: Bool) -> Match?:
@@ -878,8 +905,12 @@ fn group(m: Match, s: Str, k: Int) -> Str?:
 
 # A group's text, or "" when it didn't take part in the match.
 fn group_text(m: Match, s: Str, k: Int) -> Str:
-  if g = group(m, s, k): return g + ""
-  return ""
+  if k == 0: return s[m.start..m.end]
+  if k < 1 or 2 * k > m.groups.len: return ""
+  let a = m.groups[2 * k - 2]
+  let b = m.groups[2 * k - 1]
+  if a < 0 or b < 0: return ""
+  return s[a..b]
 
 # Every match, left to right, not overlapping (Python's re.finditer).
 fn finditer(r: Regex, s: Str) -> [Match]:
@@ -1023,7 +1054,53 @@ fn build_dfas(var r: Regex, tree: Node) throws:
   r.anch = anch
   r.rev = rev
   r.dfa = true
+  r.amask = ascii_masks(r)
+  var entry = [-1] * r.prog.len
+  entry[0] = 0
+  for ins in r.prog:
+    if ins.op == JMP or ins.op == SPLIT: entry[ins.a] = 0
+    if ins.op == SPLIT: entry[ins.b] = 0
+  var ne = 0
+  for pc in 0..entry.len:
+    if entry[pc] == 0:
+      entry[pc] = ne
+      ne += 1
+  var star = [false] * r.prog.len
+  for pc in 0..r.prog.len - 2:
+    let ins = r.prog[pc]
+    let x = r.prog[pc + 1].op
+    if ins.op == SPLIT and ins.a == pc + 1 and (x == CHAR or x == ANY or x == CLASS) and r.prog[pc + 2].op == JMP and r.prog[pc + 2].a == pc and entry[pc + 2] < 0:
+      star[pc] = true
+  r.entry = entry
+  r.nentry = ne
+  r.star = star
   inner_literal(&r, tree, al)?
+
+# amask (see Regex): each consuming instruction's ASCII characters, as bits.
+fn ascii_masks(r: Regex) -> [Int]:
+  var cls: [Int] = []
+  for c in r.classes:
+    var lo = 0
+    var hi = 0
+    for b in 0..128:
+      if in_class(c, b):
+        if b < 64: lo |= 1 << b
+        else: hi |= 1 << (b - 64)
+    cls.push(lo)
+    cls.push(hi)
+  var out = [0] * (2 * r.prog.len)
+  for pc in 0..r.prog.len:
+    let ins = r.prog[pc]
+    if ins.op == CHAR and ins.a < 128:
+      if ins.a < 64: out[2 * pc] = 1 << ins.a
+      else: out[2 * pc + 1] = 1 << (ins.a - 64)
+    elif ins.op == ANY:
+      out[2 * pc] = -1 ^ (1 << 10)
+      out[2 * pc + 1] = -1
+    elif ins.op == CLASS:
+      out[2 * pc] = cls[2 * ins.a]
+      out[2 * pc + 1] = cls[2 * ins.a + 1]
+  return out
 
 # The alphabet the DFAs read: the code points in classes that every instruction treats alike.
 type Alpha:
@@ -1619,46 +1696,117 @@ fn rev_start(r: Regex, d: Dfa, s: Str, from: Int, end: Int) -> Int:
 # priority order that never visits the same (instruction, position) twice (RE2's "bit state"): the
 # first way through it finds is the VM's, and it's linear in prog.len * the match's length. Over a
 # long one, the VM.
-# no_empty_at: as for vm_search (the VM run over a long match must find the same one).
-fn groups_of(r: Regex, s: Str, start: Int, end: Int, no_empty_at: Int) -> Match?:
+# no_empty_at, full: as for vm_search (the VM run over a long match must find the same one; full: the
+# first way through that ends at end, as fullmatch wants).
+fn groups_of(r: Regex, s: Str, start: Int, end: Int, no_empty_at: Int, full: Bool) -> Match?:
   let span = end - start + 1
-  if r.prog.len * span > 262144: return vm_search(r, s, start, no_empty_at, true, false)
-  var visited = [false] * (r.prog.len * span)
+  if r.prog.len * span > 262144 or r.entry.len != r.prog.len or r.star.len != r.prog.len:
+    return vm_search(r, s, start, no_empty_at, true, full)
+  var visited = [false] * (r.nentry * span)
   var caps = [-1] * r.nslots
-  # jobs: (pc, pos) to try, or (-1 - slot, old value) to put a capture back when backtracking
-  var job_a: [Int] = [0]
-  var job_b: [Int] = [start]
-  while job_a.len > 0:
-    var pc = job_a.pop()
-    var pos = job_b.pop()
+  var jobs: [Int] = []
+  jobs.reserve(64)
+  if bt_run(r, s, start, end, true, start, span, &visited, &caps, &jobs):
+    var groups: [Int] = []
+    for k in 2..2 * r.ngroups + 2: groups.push(caps[k])
+    return Match(start, end, groups)
+  return vm_search(r, s, start, no_empty_at, true, full)
+
+# search_from's way for a short text when the groups are wanted (what the DFAs can't give): the
+# backtracking of groups_of tried at each place a match can start, from `from` on (only there when
+# anchored), its marks kept from one place to the next (a way that failed from one fails from all).
+# nil when there's no match; the caller checks it's short (r.nentry * (s.len - from + 1) marks).
+fn bt_search(r: Regex, s: Str, from: Int, anchored: Bool) -> Match?:
+  let span = s.len - from + 1
+  var visited = [false] * (r.nentry * span)
+  var caps = [-1] * r.nslots
+  var jobs: [Int] = []
+  jobs.reserve(64)
+  var st = from
+  while true:
+    if not anchored:
+      # (to the next byte a match can start at: never a UTF-8 continuation byte, unless every byte is
+      # one, so always where a character starts, as dfa_end skips)
+      while st < s.len and not r.first[int(s[st])]: st += 1
+    if bt_run(r, s, st, s.len, false, from, span, &visited, &caps, &jobs):
+      var groups: [Int] = []
+      for k in 2..2 * r.ngroups + 2: groups.push(caps[k])
+      return Match(caps[0], caps[1], groups)
+    if anchored or st >= s.len: return nil
+    jobs.truncate(0)
+    st += char_len_at(s, st)
+
+# The backtracking ("bit state") from pc 0 at start, in the VM's priority order, consuming nothing at or
+# past end: true when it reaches MATCH (at end, if at_end), the match's slots then in caps. visited
+# has a mark per (entry, position - base) (span positions); caps is all -1, and is left so when it
+# fails; jobs is empty.
+# (Only the places other instructions jump to are marked: the way to any other one is the same
+# straight line from the last of those before it, so a second visit is caught there.)
+fn bt_run(r: Regex, s: Str, start: Int, end: Int, at_end: Bool, base: Int, span: Int, var visited: [Bool], var caps: [Int], var jobs: [Int]) -> Bool:
+  # jobs, in pairs: (pc, pos) to try, or (-1 - slot, old value) to put a capture back when backtracking
+  jobs.push(0)
+  jobs.push(start)
+  while jobs.len > 0:
+    var pos = jobs.pop()
+    var pc = jobs.pop()
     if pc < 0:
       caps[-1 - pc] = pos
       continue
     while true:
-      let v = pc * span + pos - start
-      if visited[v]: break
-      visited[v] = true
+      let e = r.entry[pc]
+      if e >= 0:
+        let v = e *% span +% (pos -% base)
+        if visited[v]: break
+        visited[v] = true
       let ins = r.prog[pc]
       let op = ins.op
+      if op == CHAR or op == ANY or op == CLASS:
+        if pos >= end: break
+        let b = int(s[pos])
+        if b < 128 and r.amask.len > 0:
+          # (an ASCII character: one byte, looked up in the instruction's mask)
+          if ((r.amask[2 *% pc +% (b >> 6)] >> (b & 63)) & 1) == 0: break
+          pos +%= 1
+        else:
+          if not accepts(r, ins, decode_at(s, pos)): break
+          pos +%= char_len_at(s, pos)
+        pc +%= 1
+        continue
       if op == MATCH:
-        if pos != end: break
-        var groups: [Int] = []
-        for k in 2..2 * r.ngroups + 2: groups.push(caps[k])
-        return Match(start, end, groups)
+        if at_end and pos != end: break
+        return true
       if op == JMP: pc = ins.a
       elif op == SPLIT:
-        job_a.push(ins.b)
-        job_b.push(pos)
+        if r.star[pc]:
+          # a greedy loop over one character x: here a character at a time, the way out left to try
+          # at each place (what stepping through SPLIT, x, JMP would do, with the same marks)
+          let x = r.prog[pc + 1]
+          let ex = r.entry[pc + 1]
+          while true:
+            jobs.push(ins.b)
+            jobs.push(pos)
+            let v = ex *% span +% (pos -% base)
+            if visited[v]: break
+            visited[v] = true
+            if pos >= end: break
+            let b = int(s[pos])
+            if b < 128 and r.amask.len > 0:
+              if ((r.amask[2 *% (pc +% 1) +% (b >> 6)] >> (b & 63)) & 1) == 0: break
+              pos +%= 1
+            else:
+              if not accepts(r, x, decode_at(s, pos)): break
+              pos +%= char_len_at(s, pos)
+            let v2 = e *% span +% (pos -% base)
+            if visited[v2]: break
+            visited[v2] = true
+          break   # (this way ends: the last way out left is tried next)
+        jobs.push(ins.b)
+        jobs.push(pos)
         pc = ins.a
       elif op == SAVE:
-        job_a.push(-1 - ins.a)
-        job_b.push(caps[ins.a])
+        jobs.push(-1 - ins.a)
+        jobs.push(caps[ins.a])
         caps[ins.a] = pos
-        pc += 1
-      elif op == CHAR or op == ANY or op == CLASS:
-        if pos >= end: break
-        if not accepts(r, ins, decode_at(s, pos)): break
-        pos += char_len_at(s, pos)
         pc += 1
       elif op == BOL:
         if pos != 0: break
@@ -1673,7 +1821,7 @@ fn groups_of(r: Regex, s: Str, start: Int, end: Int, no_empty_at: Int) -> Match?
         if (is_word(s, pos - 1) != is_word(s, pos)) != (op == WORDB): break
         pc += 1
       else: break   # (patterns with MARK don't come here)
-  return vm_search(r, s, start, no_empty_at, true, false)
+  return false
 
 # How many capturing groups wrap the whole pattern, one inside the other: 2 for ((x)).
 fn wrapping_groups(n: Node) -> Int:
