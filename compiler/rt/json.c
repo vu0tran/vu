@@ -177,7 +177,7 @@ static __attribute__((noinline)) bool vu_jdec_int_slow(vu_jp *j, int64_t *out) {
     *out = neg ? (int64_t)(0 - v) : (int64_t)v;
     return true;
 }
-static inline bool vu_jdec_Int(vu_jp *j, int64_t *out) {
+static VU_AINL bool vu_jdec_Int(vu_jp *j, int64_t *out) {
     /* Common positive integers need one pass. Leave the cursor on
        the token for the general scanner on fractions, exponents and long
        values so their range checks and diagnostic offsets stay identical. */
@@ -305,7 +305,7 @@ static __attribute__((noinline)) bool vu_jdec_str_slow(vu_jp *j, vu_str *out) {
 }
 /* Most keys and values are single runs of printable ASCII. A short copy
    may read a whole block only when it is still within this input. */
-static inline bool vu_jdec_Str(vu_jp *j, vu_str *out) {
+static VU_AINL bool vu_jdec_Str(vu_jp *j, vu_str *out) {
     const uint8_t *p = j->p, *end = j->end;
     if (p < end && *p++ == '"') {
         const uint8_t *q = vu_jplain(p, end);

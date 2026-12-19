@@ -1161,7 +1161,13 @@ fn gen_tf_copies(var g: G, items: [Node], var ti: Int):
     let ps = sig[at + head.len..sig.len - 1]
     var np = "vu_str *vu_out"
     if ps != "void": np = np + ", " + ps
-    g.sigs.push("static void fn_" + name + "__tf(" + np + ")")
+    # A small leaf template can write straight into the caller's buffer
+    # without a call boundary between the pieces. Leave recursive and
+    # nested templates to ordinary inlining.
+    var decl = "static "
+    if not g.lean and not (name in g.stack_rec) and body.len <= 1400 and "fn_" not in body and "jmp" not in body:
+      decl = "static inline __attribute__((always_inline)) "
+    g.sigs.push(decl + "void fn_" + name + "__tf(" + np + ")")
     g.bodies.push(body)
 
 # fn_f__rs(T *vu_o, f's parameters): f with its returns writing into vu_o (rs_out: s_return)
@@ -4397,6 +4403,89 @@ fn gen_entry(var g: G, items: [Node], name: Str):
     if name in g.fj_fns: gen_fjs_fn(&g, items, name)
     if name in g.len_spec: gen_len_fn(&g, items, name)
 
+# Recognize the ordinary first-index search, with a -1 miss. Requiring the
+# exact range, comparison and returns excludes side effects, alternate miss
+# conventions and searches that favor the last occurrence.
+fn text_index_prepare(var g: G, items: [Node]):
+  if g.bulk_off or g.c_off or g.agg_nodes.len == 0: return
+  var found: {Str: Int} = {}
+  for it in items:
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name not in g.fns: continue
+    let f = g.fns[it.name]
+    if f.fails or f.ret != "Int" or f.params.len != 2: continue
+    let j = 0 if f.params[0].ty == "[Str]" else 1
+    let xs = f.params[j]
+    let key = f.params[1 - j]
+    if xs.ty != "[Str]" or key.ty != "Str" or xs.is_var or xs.is_own or key.is_var or key.is_own: continue
+    let b = it.kids[1]
+    if b.kids.len != 2: continue
+    let loop = b.kids[0]
+    let miss = b.kids[1]
+    if not bulk_range(loop) or loop.kids[2].kids.len != 1 or miss.k != "return" or miss.kids.len != 1: continue
+    let m = miss.kids[0]
+    if m.k != "un" or m.op != "-" or not bulk_num(m.kids[0], 1): continue
+    let hi = loop.kids[1]
+    if hi.k != "field" or hi.name != "len" or not nl_is(hi.kids[0], xs.name): continue
+    let test = loop.kids[2].kids[0]
+    if test.k != "if" or test.op != "" or test.flag2 or test.kids.len != 2 or test.kids[1].kids.len != 1: continue
+    let hit = test.kids[1].kids[0]
+    if hit.k != "return" or hit.kids.len != 1 or not nl_is(hit.kids[0], loop.name): continue
+    let cmp = test.kids[0]
+    if cmp.k != "bin" or cmp.op != "==": continue
+    let side = 0 if cmp.kids[0].k == "index" else 1
+    let read = cmp.kids[side]
+    if not bulk_at(read, loop.name) or not nl_is(read.kids[0], xs.name) or not nl_is(cmp.kids[1 - side], key.name): continue
+    found[it.name] = j
+  g.text_index = found
+
+# Strict lexicographic comparisons of up to four signed Int fields.
+# Each early return must compare exactly the field tested for inequality.
+fn sort_field_pair(e: Node, a: Str, b: Str) -> Str:
+  if e.k != "bin" or e.kids.len != 2: return ""
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if l.k != "field" or r.k != "field" or l.name != r.name: return ""
+  if not nl_is(l.kids[0], a) or not nl_is(r.kids[0], b): return ""
+  return l.name + ""
+
+fn sort_return(g: G, t: Str, a: Str, b: Str, ret: Node) -> Str:
+  if ret.k != "return" or ret.kids.len != 1: return ""
+  let cmp = ret.kids[0]
+  if cmp.op != "<" and cmp.op != ">": return ""
+  let field = sort_field_pair(cmp, a, b)
+  if field == "" or struct_field(g, t, field) != "Int" or is_n32(g, t, field): return ""
+  return cmp.op + field
+
+fn sort_order(g: G, t: Str, a: Str, b: Str, block: Node) -> [Str]:
+  var fields: [Str] = []
+  if block.kids.len == 0 or block.kids.len > 4: return []
+  for i in 0..block.kids.len:
+    let s = block.kids[i]
+    let last = i == block.kids.len - 1
+    if not last:
+      if s.k != "if" or s.op != "" or s.flag2 or s.kids.len != 2 or s.kids[1].kids.len != 1: return []
+      if s.kids[0].op != "!=": return []
+    let f = sort_return(g, t, a, b, s) if last else sort_return(g, t, a, b, s.kids[1].kids[0])
+    if f == "": return []
+    if not last and f[1..f.len] != sort_field_pair(s.kids[0], a, b): return []
+    fields.push(f)
+  return fields
+
+fn sort_order_prepare(var g: G, items: [Node]):
+  if g.bulk_off or g.c_off: return
+  var orders: {Str: [Str]} = {}
+  for i in 0..items.len:
+    let it = items[i]
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name not in g.fns: continue
+    let f = g.fns[it.name]
+    if f.item != i or f.fails or f.ret != "Bool" or f.params.len != 2: continue
+    let a = f.params[0]
+    let b = f.params[1]
+    if a.ty != b.ty or a.ty not in g.structs or a.is_var or b.is_var or a.is_own or b.is_own: continue
+    let fields = sort_order(g, a.ty, a.name, b.name, it.kids[1])
+    if fields.len > 0: orders[it.name] = fields
+  g.sort_orders = orders
+
 fn build(var g: G, items: [Node]) -> [Str]:
   # (the analyses only optimizations read: none in a lean build, whose C is plain; each map they fill
   # left empty means the plain form everywhere, and a function with no entry in g.small isn't small)
@@ -4411,6 +4500,8 @@ fn build(var g: G, items: [Node]) -> [Str]:
     lix_prepare(&g, items)
     stream_prepare(&g, items)
     ph_prepare(&g, items)
+    text_index_prepare(&g, items)
+    sort_order_prepare(&g, items)
     len_prepare(&g, items)
     nl_prepare(&g, items)
     rs_prepare(&g, items)
@@ -4540,6 +4631,86 @@ fn byte_span_calls(n: Node, var candidates: {Str: Int}, var sigs: [Str]):
   for k in n.kids:
     if candidates.len == 0: break
     if k.kids.len > 0: byte_span_calls(k, &candidates, &sigs)
+
+# In a recursive tree walk, test the cheap leaf cases before paying for
+# another call frame. The first statement reads a tag from an immutable
+# list. The first few branches each return immediately. Split the already
+# checked code there, so the tag (and its bounds check) runs once and the
+# remaining body, including all recursive calls, stays out of line.
+fn tree_leaves(g: G, node: Node, name: Str) -> Int:
+  if node.k != "fn" or node.name != name or node.op != "" or node.kids.len < 2: return 0
+  let f = g.fns[name]
+  if f.ret != "Int" or f.fails or f.params.len < 2 or f.params.len > 5: return 0
+  let b = node.kids[1]
+  if b.kids.len < 4: return 0
+  let st = b.kids[0]
+  if st.k != "let" or st.flag or st.op != "" or st.kids.len != 1 or st.name == "_": return 0
+  let read = st.kids[0]
+  if read.k != "field" or read.kids[0].k != "index": return 0
+  let at = read.kids[0]
+  var list = false
+  var index = false
+  for p in f.params:
+    if p.is_own or p.is_var or p.is_const or p.name == st.name: return 0
+    if nl_is(at.kids[1], p.name) and p.ty == "Int": index = true
+    if nl_is(at.kids[0], p.name) and tkind(g, p.ty) == "list":
+      let row = inner_of(p.ty)
+      if row in g.structs and struct_field(g, row, read.name) == "Int": list = true
+  if not list or not index: return 0
+  var n = 0
+  for j in 1..min(5, b.kids.len):
+    let test = b.kids[j]
+    if test.k != "if" or test.flag or test.flag2 or test.op != "" or test.kids.len != 2: break
+    let cmp = test.kids[0]
+    if cmp.k != "bin" or cmp.op != "==" or not nl_is(cmp.kids[0], st.name): break
+    if cmp.kids[1].k != "name" and cmp.kids[1].k != "int": break
+    if test.kids[1].kids.len != 1 or test.kids[1].kids[0].k != "return": break
+    if mentions_name(test, name) or node_count(test, 0) > 24: break
+    n += 1
+  return n
+
+fn tree_entries(var g: G, items: [Node]):
+  if g.lean or g.bulk_off or (g.memo != "" and g.memo != "auto") or g.stack_rec.len == 0: return
+  let count = g.sigs.len
+  for i in 0..count:
+    if not g.sigs[i].startswith("static int64_t fn_"): continue
+    let cname = c_fn_name(g.sigs[i])
+    if not cname.startswith("fn_"): continue
+    let name = cname[3..cname.len]
+    if name not in g.stack_rec or name not in g.fns: continue
+    let k = g.fns[name].item
+    if k < 0: continue
+    let n = tree_leaves(g, items[k], name)
+    if n < 2 or g.bodies[i].count(cname + "(") < 3: continue
+    let tag = "v_" + items[k].kids[1].kids[0].name
+    let lines = g.bodies[i].split("\n")
+    var decl = -1
+    var cut = 0
+    var seen = 0
+    for j in 0..min(100, lines.len):
+      if lines[j].startswith("    int64_t " + tag + " = "): decl = j
+      if lines[j] == "    }}":
+        seen += 1
+        if seen == n:
+          cut = j + 1
+          break
+    if decl < 0 or cut <= decl or cut >= lines.len: continue
+    let prefix = lines[..cut]
+    let head = "\n".join(prefix)
+    if head.len > 3600 or cname + "(" in head or "goto " in head or "jmp" in head or "VU_FFI_" in g.bodies[i]: continue
+    let sig = g.sigs[i] + ""
+    let branch = "vu_branch_" + name
+    let ps = sig[sig.find("(") + 1..sig.len - 1]
+    var args: [Str] = []
+    for p in g.fns[name].params: args.push("v_" + p.name)
+    # End the leaf's trace frame before entering the branch. The latter
+    # retains the original prologue and receives the tag as a parameter.
+    g.sigs[i] = "static inline __attribute__((always_inline)) " + sig[7..sig.len]
+    g.bodies[i] = "    int64_t vu_tag;\n    {{\n" + head + "\n    vu_tag = " + tag + ";\n    }}\n    return " + branch + "(" + join(args, ", ") + ", vu_tag);"
+    g.sigs.push("static __attribute__((noinline)) int64_t " + branch + "(" + ps + ", int64_t " + tag + ")")
+    let pre = lines[..decl]
+    let tail = lines[cut..]
+    g.bodies.push("\n".join(pre) + "\n" + "\n".join(tail))
 
 # The C file from what build generated (its functions, types, constants: consts).
 fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
@@ -4763,6 +4934,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("/* -- Adaptive memoization: the caches of struct and enum results */")
     for d in g.memo_decls_t: out.push(d)
     out.push("/* end of the caches of struct and enum results */")
+  tree_entries(&g, items)
   # (each function's declaration, as its definition below starts too: worked out once, on the pool's
   # threads past PAR_MIN, since vis_clone searches the whole body (twice per function, 12 ms of vlint's
   # build). ffi_reach, between the two, only turns a VU_FFI_ENTRY; line into VU_FFI_OFF;)

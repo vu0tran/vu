@@ -2923,8 +2923,10 @@ static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, 
    allocation, growing, a borrowed buffer, a bad count) in vu_str_grow. */
 VU_ONCE void vu_str_grow(vu_str *s, int64_t extra);
 static inline void vu_str_reserve(vu_str *s, int64_t extra) {
-    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
-    if (s->cap < -1 && extra >= 0 && s->len <= -s->cap - 1 - extra) return;
+    /* Stack buffers store the complement of their capacity. Literals
+       and borrowed strings both have zero writable capacity. */
+    int64_t cap = s->cap < 0 ? ~s->cap : s->cap;
+    if (__builtin_expect(extra >= 0 && s->len <= cap - extra, 1)) return;
     vu_str_grow(s, extra);
 }
 VU_ONCE void vu_str_grow(vu_str *s, int64_t extra);
@@ -5810,6 +5812,70 @@ VU_ONCE void vu_nsort(vu_nl *l, unsigned w, bool rev) {
 typedef struct { uint64_t k; int64_t i; } vu_kix;
 static inline uint64_t vu_kix_key(vu_kix x) { return x.k; }
 VU_RADIX_FN(vu_radix_kix, vu_kix, vu_kix_key, 8)
+/* Sorting indexes by a lexicographic sequence of signed Int fields. Only
+   for a pure field comparator and a validated list of indexes. Use the
+   observed ranges to pack up to four fields into one stable radix key.
+   Invalid indexes and wide keys take the original comparison path. */
+static VU_AINL bool vu_sort_index_fields(int64_t *ix, int64_t n, const void *rows, int64_t nr,
+                                         size_t stride, const size_t *offs, unsigned nk, unsigned desc, bool rev) {
+    if (nk == 0 || nk > 4 || n < 2048 || (uint64_t)n > PTRDIFF_MAX / (2 * sizeof(vu_kix))) return false;
+    /* A monotone prefix suggests a run the comparison sort can handle
+       using its smaller buffer. Avoid the radix allocation in that case. */
+    unsigned directions = 0;
+    for (int j = 1; j < 32 && directions != 3; j++) {
+        if ((uint64_t)ix[j-1] >= (uint64_t)nr || (uint64_t)ix[j] >= (uint64_t)nr) return false;
+        const char *a = (const char *)rows + (size_t)ix[j-1] * stride;
+        const char *b = (const char *)rows + (size_t)ix[j] * stride;
+        for (unsigned k = 0; k < nk; k++) {
+            int64_t x, y;
+            memcpy(&x, a + offs[k], sizeof x);
+            memcpy(&y, b + offs[k], sizeof y);
+            if (x == y) continue;
+            directions |= 1u << ((x < y) ^ ((desc >> k) & 1u));
+            break;
+        }
+    }
+    if (directions != 3) return false;
+    int64_t lo[4] = {INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX};
+    int64_t hi[4] = {INT64_MIN, INT64_MIN, INT64_MIN, INT64_MIN};
+    for (int64_t j = 0; j < n; j++) {
+        if ((uint64_t)ix[j] >= (uint64_t)nr) return false;
+        const char *row = (const char *)rows + (size_t)ix[j] * stride;
+        for (unsigned k = 0; k < nk; k++) {
+            int64_t x;
+            memcpy(&x, row + offs[k], sizeof x);
+            if (x < lo[k]) lo[k] = x;
+            if (x > hi[k]) hi[k] = x;
+        }
+    }
+    /* Unsigned subtraction represents even INT64_MAX - INT64_MIN.
+       If the suffix already uses 64 bits, any further field must be
+       constant. Shift its zero by zero instead of shifting by 64. */
+    unsigned shift[4], width = 0;
+    for (unsigned k = nk; k-- > 0;) {
+        uint64_t span = (uint64_t)hi[k] - (uint64_t)lo[k];
+        shift[k] = width & 63;
+        if (span) width += 64 - __builtin_clzll(span);
+    }
+    if (width > 64) return false;
+    if (!width) return true;
+    vu_kix *p = (vu_kix *)vu_scratch((size_t)n * 2 * sizeof *p);
+    for (int64_t j = 0; j < n; j++) {
+        const char *row = (const char *)rows + (size_t)ix[j] * stride;
+        uint64_t key = 0;
+        for (unsigned k = 0; k < nk; k++) {
+            int64_t x;
+            memcpy(&x, row + offs[k], sizeof x);
+            uint64_t delta = (desc >> k) & 1 ? (uint64_t)hi[k] - (uint64_t)x : (uint64_t)x - (uint64_t)lo[k];
+            key |= delta << shift[k];
+        }
+        p[j] = (vu_kix){key, ix[j]};
+    }
+    vu_radix_kix(p, p + n, n, rev);
+    for (int64_t j = 0; j < n; j++) ix[j] = p[j].i;
+    free(p);
+    return true;
+}
 /* Bytes [d, d+8) of s as a big-endian number, zero past its end. */
 static inline uint64_t vu_chunk8(const vu_str *s, int64_t d) {
     uint64_t v = 0;

@@ -1,0 +1,14 @@
+# attack: a negative index late in an otherwise valid list takes the normal path and panics at the comparator's source line
+# expect: panic 6937_sort_index_panic.vu:13
+type Row:
+  id: Int
+
+fn compare(a: Row, b: Row) -> Bool:
+  return a.id < b.id
+
+fn main():
+  let rows = [Row(123), Row(1), Row(4)]
+  var ix: [Int] = []
+  for i in 0..4096: ix.push(-1 if i == 3299 else i % 3)
+  ix.sort(by: fn(a, b) => compare(rows[a], rows[b]))
+  print("{ix[0]}")

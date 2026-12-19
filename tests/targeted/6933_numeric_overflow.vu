@@ -1,0 +1,15 @@
+# attack: an unselected overflow must stay dormant and the selected overflow must panic at the original line
+# expect: panic 6933_numeric_overflow.vu:9
+type State:
+  x, y: Int
+
+fn step(mode: Int, var s: State, n: Int):
+  for i in 0..n:
+    if mode == 1: s.y += 2
+    if mode == 2: s.x += s.y
+    s.y += 1
+
+fn main():
+  var s = State(9223372036854775807, 2)
+  step(1, &s, 4)
+  step(2, &s, 1)
