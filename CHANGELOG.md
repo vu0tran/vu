@@ -16,15 +16,16 @@ The machine was busy, so use the instruction counts for comparisons.
 | Build | Instructions | Wall | Peak |
 |---|---:|---:|---:|
 | Previous Vu build | 19.73 G | 3.26 s | 659 MB |
-| Vu | 16.62 G | 1.96 s | 668 MB |
-| Rust | 26.88 G | 3.05 s | 794 MB |
+| Vu | 16.35 G | 1.80 s | 664 MB |
+| Rust | 26.88 G | 2.89 s | 794 MB |
 
 All ten stage digests matched the Rust reference at both 1,000 and 1,000,000
 orders. The full checksums remain `337da67ffae0a033` and `129e86930f1b427f`.
 Neither implementation nor the driver changed.
-In a separate instrumented run, generation took about 4.43 G, parsing
-and validation 5.18 G, text 2.23 G and rules 3.38 G. The gap to 13 G
-is larger than the entire remaining rules stage.
+
+Before the flat JSON change, Vu measured 16.62 G. A separate instrumented
+run of that build put generation at about 4.43 G, parsing and validation at
+5.18 G, text at 2.23 G and rules at 3.38 G.
 
 **Strings and JSON.** A local string used only for building and reading text
 can start in 128 bytes of stack space and grow onto the heap. The compiler
@@ -33,6 +34,10 @@ names from an immutable string list parameter can borrow bytes until the end
 of the block when none escape. A first-index search in a small constant string
 list can dispatch by length, still comparing all the bytes in source order.
 Small formatting functions and common typed JSON reads inline at the caller.
+A decoder allowed to borrow its input can try reading a flat object of up
+to six Str or Int fields with a local cursor. Only a complete match advances
+the real cursor. Escapes, unknown or repeated fields, unusual spacing and
+long or negative numbers use the regular decoder at the original position.
 Sized interpolations now sum lengths in a wide integer and check the range
 before reserving space.
 
@@ -66,6 +71,13 @@ compiled the 16 new cases without warnings. The regex suites and another
 seed agreed with Python on all 11,415 checks. The 109 JSON checks passed
 with both allocators. Local sanitizers on macOS ran with leak detection off.
 Leak checking remains part of the Linux gate.
+
+With the flat object probe, a third round passed all 49 targeted programs
+and 109 JSON checks. Outputs on 14,000 generated inputs matched the prior
+decoder in release builds and under sanitizers with both allocators. The
+inputs included truncated values, invalid delimiters, escapes and signed
+integer limits. GCC 14 compiled the added test and the full pipeline
+without warnings.
 
 ## Automatic optimizations for a million orders
 

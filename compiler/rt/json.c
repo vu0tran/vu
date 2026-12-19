@@ -177,21 +177,45 @@ static __attribute__((noinline)) bool vu_jdec_int_slow(vu_jp *j, int64_t *out) {
     *out = neg ? (int64_t)(0 - v) : (int64_t)v;
     return true;
 }
+/* A flat object's speculative decoder checks the delimiter itself. Leave
+   the parser and output untouched until the whole object is recognized.
+   At most 18 digits fit unconditionally. A nineteenth fails the following
+   delimiter check and is parsed with the usual signed range checks. */
+static VU_AINL bool vu_jflat_int(const uint8_t **cursor, const uint8_t *end, int64_t *out) {
+    const uint8_t *p = *cursor;
+    if (p == end || (unsigned)*p - '0' > 9) return false;
+    int64_t n = *p++ - '0';
+    if (n) {
+        const uint8_t *a = p;
+        while (p < end && (unsigned)*p - '0' < 10 && p - a < 17)
+            n = n * 10 + (*p++ - '0');
+    }
+    *cursor = p;
+    *out = n;
+    return true;
+}
+/* Opening quote included in the field prefix. No allocation is needed
+   even when a later field forces the entire probe to be discarded. */
+static VU_AINL bool vu_jflat_str(const uint8_t **cursor, const uint8_t *end, vu_str *out) {
+    const uint8_t *p = *cursor, *q = vu_jplain(p, end);
+    if (q == end || *q != '"') return false;
+    *out = q == p ? (vu_str){0} : (vu_str){(uint8_t *)p, q - p, -1};
+    *cursor = q + 1;
+    return true;
+}
+
 static VU_AINL bool vu_jdec_Int(vu_jp *j, int64_t *out) {
     /* Common positive integers need one pass. Leave the cursor on
        the token for the general scanner on fractions, exponents and long
        values so their range checks and diagnostic offsets stay identical. */
     vu_jws(j);
     const uint8_t *p = j->p, *end = j->end;
-    if (p < end && *p >= '1' && *p <= '9') {
-        int64_t small = *p++ - '0';
-        while (p < end && *p >= '0' && *p <= '9' && p - j->p < 18)
-            small = small * 10 + (*p++ - '0');
-        if (p == end || *p == ',' || *p == '}' || *p == ']' || vu_jisws(*p)) {
-            *out = small;
-            j->p = p;
-            return true;
-        }
+    int64_t small;
+    if (vu_jflat_int(&p, end, &small) &&
+        (p == end || *p == ',' || *p == '}' || *p == ']' || vu_jisws(*p))) {
+        *out = small;
+        j->p = p;
+        return true;
     }
     return vu_jdec_int_slow(j, out);
 }

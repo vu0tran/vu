@@ -3146,6 +3146,24 @@ fn vlist_used(g: G, t: Str, fs: [Fld]) -> Str:
   if xs.len == 0: return "0"
   return join(xs, ", ")
 
+# Flat objects with short, unescaped values often come in arrays. Compare
+# the punctuation along with each name and borrow the strings only when
+# the caller has already proved they cannot escape. The local cursor can
+# be abandoned at any point without changing errors or duplicate handling.
+fn jcompact(g: G, t: Str, fs: [Fld]) -> Str:
+  if fs.len == 0 or fs.len > 6: return ""
+  var body = "const uint8_t *p = j->p, *end = j->end; if (p == end || !j->views || j->depth >= VU_JSON_DEPTH) goto slow; "
+  for i in 0..fs.len:
+    let f = fs[i].name
+    let ty = fs[i].ty
+    if ty != "Str" and ty != "Int": return ""
+    if not jused(g, t, f) or is_n32(g, t, f): return ""
+    let key = ("{{" if i == 0 else ",") + "\"" + f + "\":" + ("\"" if ty == "Str" else "")
+    let read = "vu_jflat_str" if ty == "Str" else "vu_jflat_int"
+    body += "if (end - p < {key.len} || memcmp(p, " + cstr(key) + ", {key.len})) goto slow; p += {key.len}; "
+    body += ct(g, ty) + " v{i}; if (!" + read + "(&p, end, &v{i})) goto slow; "
+  return body + "if (p == end || *p != '}}') goto slow; *out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}}; j->p = p + 1; return true; slow: "
+
 fn jdec(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let c = ct(g, t)
@@ -3177,7 +3195,10 @@ fn jdec(g: G, t: Str) -> Str:
     return head + body + "return false; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
+    let body = jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
+    let probe = jcompact(g, t, fs)
+    if probe == "": return head + body
+    return "static bool vu_jother_" + m + "(vu_jp *j, " + c + " *out) {{ " + body + "\nstatic VU_AINL bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out) {{ " + probe + "return vu_jother_" + m + "(j, out); }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
