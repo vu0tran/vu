@@ -74,9 +74,14 @@ max(32n, n x (48 + 8)) = 56 MB. Now the order is kept in 4-byte indexes (where n
 an element of room, and where all the records don't fit there, half do: the first half of the order is
 copied out, the rest moved to the front of the list (in their places' order), copied into the second
 half in their order (each found by its place's rank among those left: a bitmap of the places copied out,
-counted by words), and the first half copied back. Each record is still copied twice, the scratch for
-records up to 56 bytes is the keys' block alone, and over that half of them. `sort(key:)` with a Str key
-frees the keys before the records move. A key sort of 1M 56-byte records held 64 MB of scratch, now 32.
+counted by words), and the first half copied back. Wider records go in rounds: as many as fit are copied
+out, the rest moved to the back and their order renumbered by the same ranks, the ones copied out put
+first, and the rest of the list done the same way until half of it fits (records over 224 bytes, where a
+round would hold less than an eighth, take a buffer of half of them). Each record is copied twice where
+half fit, about 2.6 times for 64-byte ones, and the scratch is the keys' block alone. `sort(key:)` with a
+Str key frees the keys before the records move. A key sort of 1M 56-byte records held 64 MB of scratch,
+1M 64-byte records 72 MB; now 32 MB for both (1M 64-byte records alone, macOS: 132.5 -> 94.4 MB peak,
+the same with the big-buffer slots off, the C library's malloc and free as on Linux; +5% instructions).
 
 | program | resident before | after | instructions |
 |---|---|---|---|
@@ -87,7 +92,7 @@ frees the keys before the records move. A key sort of 1M 56-byte records held 64
 The cost shows only in a program that does nothing but key-sort records: the compaction copies them
 one by one where the full copy was one memcpy.
 
-**Attack rounds** (tests/targeted/6700-6707, each through tests/try.sh: run, ASan/UBSan/LSan, C audited):
+**Attack rounds** (tests/targeted/6700-6708, each through tests/try.sh: run, ASan/UBSan/LSan, C audited):
 
 1. sort(by:) at 4095-4097 elements and past the two halves' block edges, odd and even, with runs of
    equal keys (stability), by a comparison that panics midway (6701: the list must stay whole for its
@@ -105,8 +110,16 @@ Suites at the end: run_targeted 2372 passed; `CC=clang run_mt.sh` 146 passed; ru
 run_split 2486 passed, 1 failed (5450_solo_overflow_flush timed out at 120 s with the machine at load 26;
 run alone, split and whole both panic as expected in 0.6 s); split and whole the same on 1822 programs.
 
+5. Linux CI (run_memory) failed sort_scratch.vu: the key sort's peak grew 62.5 MB, not 32. Its records
+   were 64 bytes, not the 56 I had written (a Str is 24 bytes), and past 56 bytes the first version took
+   a buffer of half the records besides the keys' block: on macOS too (the test reads /proc, so it
+   measured nothing here). The rounds above fix it. 6708: 64-, 96-, 184- and 256-byte records, Int keys
+   (4-byte order) and Str keys (8-byte), reverse, 3 distinct keys, n at 4096 and the word edges; every
+   path (rounds with either index width, the half path with either, its own buffer) checked taken with
+   an instrumented build. Nothing else found.
+
 tests/memory/sort_scratch.vu bounds the growth of the resident peak (VmHWM, reset with clear_refs before
-each sort) for both sorts of 1M 56-byte records. It reads /proc, so it checks only on Linux: on this Mac
+each sort) for both sorts of 1M 64-byte records. It reads /proc, so it checks only on Linux: on this Mac
 it builds and prints ok without measuring, and it wasn't run on Linux here.
 
 **Tried, didn't pay:**

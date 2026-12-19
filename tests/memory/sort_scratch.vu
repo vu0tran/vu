@@ -1,8 +1,9 @@
 # Sort scratch (rt/runtime.c VU_SORT_RUNS, vu_apply_order): sort(by:) of a big list merges through a
-# buffer of half its elements, and sort(key:) of records wider than its 32-byte key entries puts them in
-# order through room for half of them. 1M 56-byte records (56 MB): by: held 56 MB more, now 28; key:
-# held 64 MB more, now 32 (the keys' block). Measured as the growth of the resident peak (VmHWM),
-# reset to the resident memory before each sort (clear_refs 5).
+# buffer of half its elements, and sort(key:) puts records wider than its 32-byte key entries in order
+# through the room left in the keys' block (half of them, or rounds of as many as fit). 1M 64-byte
+# records (64 MB; a Str is 24 bytes): by: held 64 MB more, now 32; key: held 72 MB more, now 32 (the keys'
+# block). Measured as the growth of the resident peak (VmHWM), reset to the resident memory before each
+# sort (clear_refs 5), so a buffer the C library gives back when freed counts too.
 type R:
   k: Int
   a, b, c, d: Int
