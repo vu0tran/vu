@@ -1,0 +1,17 @@
+# attack: a sort(by:) comparison that stops the program in the last merge of the two halves, while elements with strings are both in the list and in the half buffer
+# expect: panic overflow
+type P:
+  k: Int
+  s: Str
+
+fn main():
+  let n = 10000
+  var xs: [P] = []
+  var x = 3
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    var k = (x >>> 33) % 1000000 + 1
+    if i == 0 or i == n - 1: k = 1099511627776 + i
+    xs.push(P(k, "item number {i}"))
+  xs.sort(by: fn(a, b) => a.k * b.k > 0 and a.k < b.k)
+  print("{xs[0].k} {xs[n - 1].s}")

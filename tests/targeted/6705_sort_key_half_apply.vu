@@ -1,0 +1,59 @@
+# attack: sort(key:) of records wider than 24 bytes (32, 56 and 72) past 4096 elements, put in order through room for half of them (the others moved to the front, then copied into the second half): numeric and Str keys, reverse, duplicates, already sorted input, records holding strings and lists
+# expect: output 3081bd4b
+type R:
+  k: Int
+  i: Int
+  name: Str
+  tags: [Int]
+  f: Float
+
+type S:
+  a, b, c: Int
+  flag: Bool
+  t: Str
+
+fn h1(rs: [R]) -> Int:
+  var h = 0
+  for r in rs:
+    if r.name != "n{r.i}" or r.tags[0] != r.i: return -1
+    h = (h * 31 + r.i) % 1000000007
+  return h
+
+fn main():
+  var h = 0
+  for n in [4095, 4096, 4097, 5000, 10001, 65536, 100003]:
+    for m in [1, 7, 100000]:
+      var rs: [R] = []
+      var x = n * 13 + m
+      for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        rs.push(R((x >>> 33) % m, i, "n{i}", [i, i + 1], float(i)))
+      rs.sort(key: fn(r) => r.k)
+      h = (h * 1000003 + h1(rs)) % 4294967291
+      rs.sort(key: fn(r) => r.k, reverse: true)
+      h = (h * 1000003 + h1(rs)) % 4294967291
+      rs.sort(key: fn(r) => r.name)
+      h = (h * 1000003 + h1(rs)) % 4294967291
+      rs.sort(key: fn(r) => r.i)
+      h = (h * 1000003 + h1(rs)) % 4294967291
+      var ss: [S] = []
+      for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        ss.push(S((x >>> 33) % m, i, -i, i % 2 == 0, "t{(x >>> 40) % 50}"))
+      ss.sort(key: fn(s) => s.t)
+      var g = 0
+      for s in ss:
+        if s.c != -s.b or s.flag != (s.b % 2 == 0): g = -1
+        if g >= 0: g = (g * 31 + s.b) % 1000000007
+      h = (h * 1000003 + g) % 4294967291
+      var ts: [(Int, Int, Int, Int)] = []
+      for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        ts.push(((x >>> 33) % m, i, 2 * i, 3 * i))
+      ts.sort(key: fn(t) => t.0, reverse: true)
+      var q = 0
+      for t in ts:
+        if t.2 != 2 * t.1 or t.3 != 3 * t.1: q = -1
+        if q >= 0: q = (q * 31 + t.1) % 1000000007
+      h = (h * 1000003 + q) % 4294967291
+  print("{h:x}")

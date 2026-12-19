@@ -5831,15 +5831,61 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev, size_t *r
     }
     return ix;
 }
-/* Moves the elements (sz bytes each) into the order ix gives. The copy goes in the room left in ix's
-   block past its end when it fits (the radix keys' block, 32 bytes an element where ix takes 8): a
-   sort of 1M strings held 56 MB of scratch at once with a block of its own, 32 MB without. */
-static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix, size_t room) {
+/* Moves the elements (sz bytes each) into the order ix gives (ix's second half is written over). The
+   copy goes in the room left in ix's block past its end when it fits (the radix keys' block, 32 bytes
+   an element where ix takes 8): a sort of 1M strings held 56 MB of scratch at once with a block of its
+   own, 32 MB without. Where all of them don't fit, half do: the first half of the order is copied out,
+   the elements left (the second half's) are moved to the list's front, then copied in order into its
+   second half, and the first half copied back. Each element is still copied twice, and the scratch is
+   half the elements, not all of them: a key sort of 1M 48-byte records held 56 MB of scratch, now the
+   keys' block of 32 MB. */
+/* one element of sz bytes copied: by 8-byte words inline where sz is a multiple of 8 up to 64 (a
+   record's usual size), as a call of memcpy for each took about 25 instructions */
+static inline __attribute__((always_inline)) void vu_cp1(char *d, const char *s, size_t sz) {
+    if ((sz & 7) == 0 && sz <= 64) {
+        for (size_t o = 0; o < sz; o += 8) { uint64_t w; memcpy(&w, s + o, 8); memcpy(d + o, &w, 8); }
+    } else memcpy(d, s, sz);
+}
+static void vu_apply_order(void *base, int64_t n, size_t sz, int64_t *ix, size_t room) {
     char *a = (char *)base;
-    bool own = room < (size_t)n * sz;
-    char *buf = own ? (char *)vu_scratch((size_t)n * sz) : (char *)(void *)(ix + n);
-    for (int64_t i = 0; i < n; i++) memcpy(buf + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
-    memcpy(a, buf, (size_t)n * sz);
+    if (room >= (size_t)n * sz || n < 4096 || n > (int64_t)UINT32_MAX) {
+        bool own = room < (size_t)n * sz;
+        char *buf = own ? (char *)vu_scratch((size_t)n * sz) : (char *)(void *)(ix + n);
+        for (int64_t i = 0; i < n; i++) vu_cp1(buf + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
+        memcpy(a, buf, (size_t)n * sz);
+        if (own) free(buf);
+        return;
+    }
+    int64_t h = (n + 1) / 2, m = n - h, nw = (n + 63) / 64;
+    bool own = room < (size_t)h * sz;
+    char *buf = own ? (char *)vu_scratch((size_t)h * sz) : (char *)(void *)(ix + n);
+    /* (taken: the elements copied out) */
+    uint64_t *taken = (uint64_t *)calloc((size_t)nw, sizeof(uint64_t));
+    if (!taken) vu_oom();
+    for (int64_t i = 0; i < h; i++) {
+        int64_t s = ix[i];
+        vu_cp1(buf + (size_t)i * sz, a + (size_t)s * sz, sz);
+        taken[s >> 6] |= (uint64_t)1 << (s & 63);
+    }
+    /* (the others moved to the front, in their places' order, where each went noted over the order's
+       first half, done with: 4 bytes an element there fit in its 8 bytes for half of them. Then put in
+       order straight into the second half, which no source reaches: there are no more of them than h) */
+    uint32_t *to = (uint32_t *)(void *)ix;
+    int64_t w = 0;
+    for (int64_t k = 0; k < nw; k++) {
+        uint64_t left = ~taken[k];
+        if (k == nw - 1 && (n & 63)) left &= ((uint64_t)1 << (n & 63)) - 1;
+        while (left) {
+            int64_t s = k * 64 + __builtin_ctzll(left);
+            left &= left - 1;
+            if (w != s) vu_cp1(a + (size_t)w * sz, a + (size_t)s * sz, sz);
+            to[s] = (uint32_t)w;
+            w++;
+        }
+    }
+    free(taken);
+    for (int64_t r = 0; r < m; r++) vu_cp1(a + (size_t)(h + r) * sz, a + (size_t)to[ix[h + r]] * sz, sz);
+    memcpy(a, buf, (size_t)h * sz);
     if (own) free(buf);
 }
 /* One sorted batch followed by another needs only a stable merge. Keys
@@ -5905,12 +5951,12 @@ static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
 static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev) {
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
-    /* (records of 16 bytes and more: one block holds the keys (2n entries, for the radix passes), then
-       the order at its end and the elements' copy at its start, where a block for each held both
-       at once: a key sort of 1M 48-byte records took 80 MB of scratch, now 56) */
-    bool one = sz >= 16 && n <= (int64_t)((PTRDIFF_MAX / 2) / (sz + sizeof(int64_t)));
-    size_t kb = (size_t)n * 2 * sizeof(vu_kix), ab = one ? (size_t)n * (sz + sizeof(int64_t)) : 0;
-    char *blk = (char *)vu_scratch(ab > kb ? ab : kb);
+    /* (one block holds the keys, 2n entries for the radix passes, then the order at its start and the
+       elements' copy after it: all of them up to 24 bytes an element, half of them up to 48, see
+       vu_apply_order. A key sort of 1M 48-byte records took 80 MB of scratch with a block for each, 56
+       with the copy beside the order in one, now 32) */
+    size_t kb = (size_t)n * 2 * sizeof(vu_kix);
+    char *blk = (char *)vu_scratch(kb);
     vu_kix *p = (vu_kix *)(void *)blk;
     char *a = (char *)base;
     bool sorted = true;
@@ -5921,18 +5967,9 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
     }
     if (!sorted && !vu_merge_runs(base, n, sz, p, sizeof(*p), false, false)) {
         vu_radix_kix(p, p + n, n, false);
-        if (one) {
-            /* (ix[i], at n*sz + 8i >= 16n + 8i, is past every entry p[j] (16j..16j+16) still to be read;
-               the copy then fills the block's start, which the keys no longer need) */
-            int64_t *ix = (int64_t *)(void *)(blk + (size_t)n * sz);
-            for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
-            for (int64_t i = 0; i < n; i++) memcpy(blk + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
-            memcpy(a, blk, (size_t)n * sz);
-        } else {
-            int64_t *ix = (int64_t *)p;
-            for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
-            vu_apply_order(base, n, sz, ix, kb - (size_t)n * sizeof(int64_t));
-        }
+        int64_t *ix = (int64_t *)p;
+        for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
+        vu_apply_order(base, n, sz, ix, kb - (size_t)n * sizeof(int64_t));
     }
     free(blk);
 }
@@ -5985,11 +6022,15 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
     vu_str *keys = (vu_str *)vu_scratch((size_t)n * sizeof(vu_str));
     char *a = (char *)base;
     for (int64_t i = 0; i < n; i++) keys[i] = key(ctx, a + (size_t)i * sz);
+    /* (the keys go before the elements move: only the order is needed then) */
     if (!vu_merge_runs(base, n, sz, keys, sizeof(*keys), true, rev)) {
         size_t room;
         int64_t *ix = vu_order_strs(keys, n, rev, &room);
+        for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
+        free(keys);
         vu_apply_order(base, n, sz, ix, room);
         free(ix);
+        return;
     }
     for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
     free(keys);
@@ -6105,22 +6146,43 @@ static void vu_sort_cycles(void *base, int64_t n, size_t sz, int64_t *ix) {
         } \
     } \
     if (vu_n > 16) { \
-        T *vu_buf = (T *)vu_scratch((size_t)vu_n * sizeof(T)); \
-        T *vu_src = vu_a, *vu_dst = vu_buf, *vu_t; \
-        /* (7 passes in each block, the same for a short last one, so every block ends in vu_buf) */ \
-        for (int64_t vu_bl = 0; vu_bl < vu_n; vu_bl += 2048) { \
-            int64_t vu_bh = vu_bl + 2048 < vu_n ? vu_bl + 2048 : vu_n; \
-            vu_src = vu_a; vu_dst = vu_buf; \
-            for (int64_t vu_w = 16; vu_w < 2048; vu_w *= 2) { \
-                VU_SMERGE(CALL, F, DEREF, AT, T, vu_bl, vu_bh, vu_w) \
+        /* (a list past 4096 elements is sorted as two halves, each through the same buffer, which then \
+           holds one of them for their merge: room for half the list, not all of it) */ \
+        int64_t vu_h = vu_n <= 4096 ? vu_n : ((vu_n + 1) / 2 + 2047) & ~(int64_t)2047; \
+        T *vu_buf = (T *)vu_scratch((size_t)vu_h * sizeof(T)); \
+        T *vu_src = vu_a, *vu_dst, *vu_t; \
+        for (int vu_part = 0; vu_part < 1 + (vu_h < vu_n); vu_part++) { \
+            T *vu_base = vu_part ? vu_a + vu_h : vu_a; \
+            int64_t vu_len = vu_part ? vu_n - vu_h : vu_h; \
+            /* (7 passes in each block, the same for a short last one, so every block ends in vu_buf) */ \
+            for (int64_t vu_bl = 0; vu_bl < vu_len; vu_bl += 2048) { \
+                int64_t vu_bh = vu_bl + 2048 < vu_len ? vu_bl + 2048 : vu_len; \
+                vu_src = vu_base; vu_dst = vu_buf; \
+                for (int64_t vu_w = 16; vu_w < 2048; vu_w *= 2) { \
+                    VU_SMERGE(CALL, F, DEREF, AT, T, vu_bl, vu_bh, vu_w) \
+                    vu_t = vu_src; vu_src = vu_dst; vu_dst = vu_t; \
+                } \
+            } \
+            for (int64_t vu_w = 2048; vu_w < vu_len; vu_w *= 2) { \
+                VU_SMERGE(CALL, F, DEREF, AT, T, 0, vu_len, vu_w) \
                 vu_t = vu_src; vu_src = vu_dst; vu_dst = vu_t; \
             } \
+            /* (the left half back in the list, the right one in vu_buf, for the merge below) */ \
+            if (vu_part ? vu_src == vu_base : vu_src != vu_base) \
+                memcpy(vu_part ? vu_buf : vu_base, vu_src, (size_t)vu_len * sizeof(T)); \
         } \
-        for (int64_t vu_w = 2048; vu_w < vu_n; vu_w *= 2) { \
-            VU_SMERGE(CALL, F, DEREF, AT, T, 0, vu_n, vu_w) \
-            vu_t = vu_src; vu_src = vu_dst; vu_dst = vu_t; \
+        if (vu_h < vu_n) { \
+            /* (the two halves merged from the back, into the list: a left element goes last unless the \
+               right one goes before it, so equal ones keep their order) */ \
+            int64_t vu_i = vu_n - vu_h - 1, vu_j = vu_h - 1, vu_k = vu_n - 1; \
+            while (vu_i >= 0 && vu_j >= 0) { \
+                bool vu_t2 = VU_SBEFORE(CALL, F, DEREF, AT, &vu_buf[vu_i], &vu_a[vu_j]); \
+                vu_a[vu_k--] = *(vu_t2 ? &vu_a[vu_j] : &vu_buf[vu_i]); \
+                vu_j -= vu_t2; \
+                vu_i -= !vu_t2; \
+            } \
+            if (vu_i >= 0) memcpy(vu_a, vu_buf, (size_t)(vu_i + 1) * sizeof(T)); \
         } \
-        if (vu_src != vu_a) memcpy(vu_a, vu_src, (size_t)vu_n * sizeof(T)); \
         free(vu_buf); \
     } \
 } while (0)
@@ -180887,4 +180949,4 @@ VU_FN VU_CLONE bool fn_stmts(T_G *restrict v_g, T_Node *restrict v_b) {
     #line 17785 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 136825818 */
+#include "vuc_seed_tail.h" /* 1978973512 */
