@@ -3145,13 +3145,35 @@ static void vu_str_cat_pad(vu_str *s, const char *t, int64_t n, int64_t w, bool 
 }
 static void vu_str_cat_padded(vu_str *s, const char *t, int64_t w) { vu_str_cat_pad(s, t, (int64_t)strlen(t), w, false); }
 /* "%*lld" / "%0*lld" */
-static void vu_str_cat_intw(vu_str *s, long long v, int64_t w, bool zero) {
+static void vu_str_cat_intw_any(vu_str *s, long long v, int64_t w, bool zero) {
     char b[24];
     char *p = b + sizeof b;
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
     p = vu_utoa(p, u);
     if (v < 0) *--p = '-';
     vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
+}
+/* {n:02}, {n:05}: the width is the compiler's constant, so here, inlined, a value of at most w digits
+   zero-padded to w (a date's parts, cents, a fixed-width id: the usual case) is w digits written
+   straight into s, two at a time from the end; anything else (wider, negative, padded with spaces,
+   w past 8) the general writer's */
+static VU_AINL void vu_str_cat_intw(vu_str *s, long long v, int64_t w, bool zero) {
+    static const char d2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    static const uint32_t lim[9] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000};
+    if (zero && w >= 1 && w <= 8 && (unsigned long long)v < lim[w]) {
+        vu_str_reserve(s, w);
+        char *o = (char *)s->data + s->len + w;
+        uint32_t x = (uint32_t)v;
+        int64_t k = w;
+        while (k >= 2) { o -= 2; memcpy(o, d2 + 2 * (x % 100), 2); x /= 100; k -= 2; }
+        if (k) *--o = (char)('0' + x);
+        s->len += w;
+        return;
+    }
+    vu_str_cat_intw_any(s, v, w, zero);
 }
 /* "%*llx" / "%0*llx" (a negative Int as its 64 bits) */
 static void vu_str_cat_hexw(vu_str *s, unsigned long long u, int64_t w, bool zero) {
@@ -180033,4 +180055,4 @@ VU_FN bool fn_may_leave(T_Node *restrict v_e) {
     #line 17832 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 4135679499 */
+#include "vuc_seed_tail.h" /* 3202877661 */
