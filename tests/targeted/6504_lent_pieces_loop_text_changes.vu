@@ -1,0 +1,41 @@
+# attack: lent pieces of a split's line in a struct, while the text the lines point into is reassigned inside the loop, then views of the pieces pushed in structs into an outer list
+# expect: output b1 0|b2 0|b3 0|b4 0|a1 c4 12|
+fn tok(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    if s[i] == ',':
+      i += 1
+      continue
+    var j = i
+    while j < s.len and s[j] != ',': j += 1
+    out.push(s[i..j])
+    i = j
+  return out
+
+type C:
+  toks: [Str]
+  pos: Int
+
+type Q:
+  s: Str
+
+fn main():
+  var res = ""
+  var text = "a1,b1,c1\na2,b2,c2\na3,b3,c3"
+  text += "\na4,b4,c4"
+  let lines = text.split("\n")
+  var n = 0
+  var qs: [Q] = []
+  for line in lines:
+    let t = tok(line)
+    var c = C(t, 0)
+    text = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy{n}"
+    n += 1
+    for x in c.toks:
+      let q = Q(x)
+      if x.len > 0: qs.push(q)
+    res += "{c.toks[1]} {c.pos}" + "|"
+  res += "{qs[0].s} {qs[11].s} {qs.len}" + "|"
+
+  print(res)

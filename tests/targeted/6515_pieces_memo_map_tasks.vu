@@ -1,0 +1,48 @@
+# attack: lent pieces of a line as Memo keys, map keys and own task arguments, with a holder of the line beside them
+# expect: output 1800 9 80 a0=5,a1=5,a2=5,a3=5,bb0=7,bb1=7,bb2=6,ccc=20,d=20
+type P:
+  s: Str
+  n: Int
+
+fn tok(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    var j = i
+    while j < s.len and s[j] != ';': j += 1
+    out.push(s[i..j])
+    i = j + 1
+  return out
+
+fn worker(own m: Memo[Str, Int], own k: Str, own out: Chan[Int]):
+  let v = m.get(k, fn(x) => x.len * 10)
+  out.send(v.value)
+
+fn load(m: Memo[Str, Int], line: Str, out: Chan[Int]) -> Int:
+  let t = tok(line)
+  var p = P(line, 0)
+  p.n = t.len
+  for k in t: spawn worker(m.share(), k, out.share())
+  return p.n
+
+fn counts(line: Str, var seen: {Str: Int}):
+  let t = tok(line)
+  for k in t: seen[k] = seen.get(k, 0) + 1
+
+fn main():
+  let m: Memo[Str, Int] = memo()
+  let out: Chan[Int] = chan(1000)
+  var seen: {Str: Int} = {}
+  var total = 0
+  var spawned = 0
+  for i in 0..20:
+    let line = "a{i % 4};bb{i % 3};ccc" + ";d"
+    spawned += load(m, line, out)
+    counts(line, &seen)
+  for i in 0..spawned: total += out.recv() else 0
+  var junk: [Str] = []
+  for i in 0..300: junk.push("jjjjjjjjjjjjjjjjjjjjjjjjjjjjj{i}")
+  var ks: [Str] = []
+  for k, v in seen: ks.push("{k}={v}")
+  ks.sort()
+  print("{total} {m.len()} {spawned} " + ",".join(ks))

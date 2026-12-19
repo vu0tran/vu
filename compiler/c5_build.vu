@@ -1325,11 +1325,25 @@ fn vr_lend_paths(g: G, e: Node, ps: {Str: Bool}, names: [Str], var paths: [Str])
     if not vr_lend_paths(g, k, ps, names, &paths): return false
   return true
 
-# fn_f__v: f with its returns of a parameter's string lending it (vr_on: s_return)
+# fn_f__v: f with its returns of a parameter's string lending it (vr_on: s_return); and fn_f__vp (asked
+# for as f#vp): f with the slices vp_prepare found giving views
 fn gen_vr_copies(var g: G, items: [Node], var wi: Int):
   while wi < g.vr_want.len:
     let name = g.vr_want[wi] + ""
     wi += 1
+    if name.endswith("#vp"):
+      let base = name[0..name.len - 3]
+      g.vp_on = true
+      gen_fn(&g, items, base)
+      g.vp_on = false
+      var vsig = g.sigs.pop()
+      let vbody = g.bodies.pop()
+      let vhead = " fn_" + base + "("
+      let vat = vsig.find(vhead)
+      vsig = vsig[0..vat] + " fn_" + base + "__vp(" + vsig[vat + vhead.len..vsig.len]
+      g.sigs.push(vsig)
+      g.bodies.push(vbody)
+      continue
     var ps: {Str: Bool} = {}
     for pa in g.fns[name].params:
       if not pa.is_own: ps[pa.name] = true
@@ -1345,6 +1359,113 @@ fn gen_vr_copies(var g: G, items: [Node], var wi: Int):
     sig = sig[0..at] + " fn_" + name + "__v(" + sig[at + head.len..sig.len]
     g.sigs.push(sig)
     g.bodies.push(body)
+
+# ---- Lent pieces (vp_let in c4_stmt.vu)
+# A function returning [Str] (failing or not; not generic), whose other parameters that aren't plain
+# values are read-only, that fills a list declared once in its body (var out: [Str] = []) and returns
+# it by name, where the body names the list only as out.push(x), out.truncate(n), out.reserve(n),
+# out.len, out[i], for x in out and return out (never passed, moved, sliced or popped, nor inside a
+# closure, nested function or task). Its pushes of s[a..b], s one read-only Str parameter the body
+# doesn't declare again, are views in its lending copy fn_f__vp (vp_slices): nothing in f can change s,
+# and nothing hands a piece out of the list but a copy, so they stay good until the list is returned.
+# A caller's let of it holds a list of views of its argument (vp_let), as a split's are.
+fn vp_prepare(var g: G, items: [Node]):
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii or g.fns[it.name].ret != "[Str]": continue
+    let ps = copy_params(g.fns[it.name].params)
+    var strp: {Str: Int} = {}
+    var ok = true
+    for j in 0..ps.len:
+      if ps[j].is_var or ps[j].is_own:
+        if not is_scalar(ps[j].ty): ok = false
+      elif ps[j].ty == "Str" and not node_declares(it.kids[1], ps[j].name): strp[ps[j].name] = j
+    if not ok or strp.len == 0: continue
+    let body = it.kids[1]
+    var lists: [Str] = []
+    vp_lists(body, &lists)
+    var found = -1
+    var ids: [Int] = []
+    for w in lists:
+      if w in strp or vp_decls(body, w) != 1 or not vp_uses(body, w): continue
+      var pj: {Int: Bool} = {}
+      var wids: [Int] = []
+      vp_pieces(body, w, strp, &pj, &wids)
+      if pj.len != 1: continue
+      for j, _ in pj:
+        if found < 0 or found == j:
+          found = j
+          for id in wids: ids.push(id)
+    if found >= 0:
+      g.vp_ok[it.name] = found
+      var idm: {Int: Bool} = {}
+      for id in ids:
+        g.vp_slices[id] = true
+        idm[id] = true
+      # (pure: its one list gets only those pieces and literal text, and no element is replaced)
+      if lists.len == 1 and vp_pure_ok(body, lists[0], idm): g.vp_pure[it.name] = true
+
+# The names of the body's `var w: [Str] = []` / `var w = [Str]()` lets (lists it may fill)
+fn vp_lists(e: Node, var out: [Str]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "let" and e.flag and e.op != "take" and e.kids.len == 1 and e.kids[0].k == "list" and e.kids[0].kids.len == 0 and e.ty == "[Str]": out.push(e.name + "")
+  for k in e.kids: vp_lists(k, &out)
+
+# How many times e declares w (lets, loop variables, bindings, closures' parameters)
+fn vp_decls(e: Node, w: Str) -> Int:
+  var n = 0
+  if e.k != "call" and e.k != "name" and e.k != "field" and (e.name == w or e.name2 == w): n += 1
+  for nm in e.names:
+    if nm == w: n += 1
+  for k in e.kids: n += vp_decls(k, w)
+  return n
+
+fn vp_is(e: Node, w: Str) -> Bool:
+  return e.k == "name" and e.name == w
+
+# Whether e names list w only in the ways vp_prepare allows
+fn vp_uses(e: Node, w: Str) -> Bool:
+  if vp_is(e, w): return false
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "ref": return not mentions_name(e, w)
+  if e.k == "return" and e.kids.len == 1 and vp_is(e.kids[0], w): return true
+  if e.k == "field" and e.kids.len == 1 and vp_is(e.kids[0], w): return e.name == "len"
+  if e.k == "index" and e.kids.len == 2 and vp_is(e.kids[0], w): return vp_uses(e.kids[1], w)
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and vp_is(e.kids[0].kids[0], w):
+    let m = e.kids[0].name
+    if m != "push" and m != "truncate" and m != "reserve": return false
+    for k in 1..e.kids.len:
+      if e.kids[k].name != "" or not vp_uses(e.kids[k], w): return false
+    return true
+  if e.k == "each" and e.kids.len > 0 and vp_is(e.kids[0], w):
+    for k in 1..e.kids.len:
+      if not vp_uses(e.kids[k], w): return false
+    return true
+  for k in e.kids:
+    if not vp_uses(k, w): return false
+  return true
+
+fn vp_pure_ok(e: Node, w: Str, ids: {Int: Bool}) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and vp_is(e.kids[0].kids[0], w):
+    if e.kids.len != 2 or e.kids[1].kids.len != 1: return false
+    let x = e.kids[1].kids[0]
+    if not (x.id in ids) and not (x.k == "str" and all_text(x)): return false
+  if e.k == "assign" and e.kids.len > 0 and mentions_name(e.kids[0], w): return false
+  if e.k == "each" and e.flag and e.kids.len > 0 and vp_is(e.kids[0], w): return false
+  for k in e.kids:
+    if not vp_pure_ok(k, w, ids): return false
+  return true
+
+# The pushes w.push(s[a..b]) of e, s a parameter of strp: their slices' ids, and the parameters' indexes
+fn vp_pieces(e: Node, w: Str, strp: {Str: Int}, var pj: {Int: Bool}, var ids: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and vp_is(e.kids[0].kids[0], w) and e.kids[1].kids.len == 1:
+    let x = e.kids[1].kids[0]
+    if x.k == "slice" and x.kids.len == 3 and x.kids[0].k == "name" and x.kids[0].name in strp:
+      pj[strp[x.kids[0].name]] = true
+      ids.push(x.id)
+  for k in e.kids: vp_pieces(k, w, strp, &pj, &ids)
 
 # ---- Lent lists (see c4_stmt.vu)
 # A function returning a list of plain values (not failing, not generic) with a return of a slice of a
@@ -4177,6 +4298,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     vr_prepare(&g, items)
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
     vl_prepare(&g, items)
+    vp_prepare(&g, items)
     wp_prepare(&g, items)
     if g.wp_dump != "":
       for k, ws in g.wp:

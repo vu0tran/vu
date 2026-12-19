@@ -2405,6 +2405,8 @@ fn g_slice(var g: G, e: Node) -> CT:
   let hc = lt_hi(&g, e, b.code, hi.code)
   var f = "vu_str_slice"
   if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
+  # (a lending copy's piece of its read-only parameter, pushed onto the list it returns: vp_prepare)
+  elif g.vp_on and e.id in g.vp_slices and b.p.ok and b.p.is_name and g.vars[b.p.root].kind == "param" and not g.vars[b.p.root].mutable: f = "vu_str_slice_view"
   elif e.id in g.slice_owned: f = "vu_str_slice_own"
   let lc = lt_lo(&g, e, lo.code, hi.code)
   return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})", "Str")
@@ -3803,10 +3805,45 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
   # (a literal only lent to a call: its Str fields read from variables lend their bytes, lend_fields_ok)
   let lend = g.lend_lit != 0 and g.lend_lit == e.id
   g.lend_lit = 0
+  # (a let's struct whose fields may hold views: hold_ok in c4_stmt.vu)
+  let hold = g.hold_lit != 0 and g.hold_lit == e.id
+  g.hold_lit = 0
   for j in 0..oidx.len:
     let fname = onames[j]
     var c = CT("", "")
-    if oidx[j] >= 0 and lend and ftypes[fname] == "Str":
+    var ha = blank_node()
+    if hold and oidx[j] >= 0: ha = copy_node(e.kids[oidx[j]].kids[0])
+    if hold and oidx[j] >= 0 and ftypes[fname] == "Str" and ha.k == "name" and hold_root_ok(g, lookup(g, ha.name)):
+      let r = gen(&g, ha, "Str")
+      if not r.p.ok or not r.p.is_name or r.ty != "Str": err(g, e.line, "internal: a held field's string isn't a variable")
+      c = CT("vu_str_lend(&" + r.p.code + ")", "Str")
+      for lr in loop_roots(g, r.p.root):
+        g.hold_got_f.push("." + cf(fname))
+        g.hold_got_r.push(lr)
+        g.hold_got_o.push("s")
+    elif hold and oidx[j] >= 0 and ftypes[fname] == "[Str]" and ha.k == "name" and lookup(g, ha.name) >= 0 and list_views_at(g, lookup(g, ha.name)).len > 0:
+      let lv = lookup(g, ha.name)
+      let at = list_views_at(g, lv)
+      let r = gen(&g, ha, "[Str]")
+      var rc = r.code + ""
+      if r.p.ok and r.p.is_name and r.p.root == lv and g.vars[lv].kind == "local":
+        g.hold_skip = lv
+        rc = move_place(&g, r.p, e.line)
+        g.hold_skip = -1
+        if rc.startswith("VU_MV("):
+          # (the views go on in the field: the list's own entries, moved, no longer copy them)
+          var q = 0
+          while q < at.len:
+            g.hold_got_f.push("." + cf(fname))
+            g.hold_got_r.push(g.scopes[at[q]].soft_roots[at[q + 1]])
+            g.hold_got_o.push(g.scopes[at[q]].soft_owns[at[q + 1]] + "")
+            g.scopes[at[q]].soft_roots[at[q + 1]] = -1
+            q += 2
+          let pd = g.vars[lv].pdrop
+          if pd != "" and g.hold_got_p == "": g.hold_got_p = pd[0..find_byte(pd, '|', 0)] + "|." + cf(fname)
+      elif r.p.ok: rc = move_place(&g, r.p, e.line)
+      c = coerce(g, rc, r.ty, "[Str]", e.line)
+    elif oidx[j] >= 0 and lend and ftypes[fname] == "Str":
       let r = gen(&g, e.kids[oidx[j]].kids[0], "Str")
       if r.p.ok and r.ty == "Str": c = CT("vu_str_lend(&" + r.p.code + ")", "Str")
       else:

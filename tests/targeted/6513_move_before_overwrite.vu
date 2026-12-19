@@ -1,0 +1,49 @@
+# attack: out.push(cur) then cur = ...: cur is moved, not copied; views into it, a split of it, a struct field and a loop over its split all see the right text
+# expect: output 6156,6174,6192,6210,f|rst|first|x|x|xix|yy|yy|yyiyy|zzzizzz
+type R:
+  a: Str
+
+fn f(own s: Str) -> Int:
+  return s.len
+
+fn g(s: Str) -> Int throws:
+  if s.len > 5: fail "long {s}"
+  return s.len
+
+fn h(n: Int) -> Int throws:
+  var cur = "abc" + "{n}"
+  var out: [Str] = []
+  let v = cur[0..2]
+  out.push(cur)
+  cur = "zz{n}"
+  out.push(v)
+  let ws = cur.split("z")
+  out.push(cur)
+  cur = "q"
+  out.push(ws[ws.len - 1])
+  var r = R(cur)
+  let k = f(r.a)
+  r.a = "x"
+  let t = cur + "-"
+  out.push(cur)
+  cur = t + t
+  let m = g(cur)?
+  out.push(cur)
+  cur = "w"
+  return out.len * 1000 + k * 100 + m + out[0].len * 10 + out[1].len + out[3].len * 7 + out[2].len
+
+fn main():
+  var res = ""
+  for n in [1, 22, 333, 4444]:
+    match h(n):
+      ok(v): res += "{v},"
+      err(e): res += e + ","
+  var cur = "first" + ""
+  var all: [Str] = []
+  for c in "x,yy,zzz".split(","):
+    for w in cur.split("i"):
+      all.push(w)
+    all.push(cur)
+    cur = c + "i" + c
+  all.push(cur)
+  print(res + "|".join(all))

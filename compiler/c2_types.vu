@@ -27,6 +27,11 @@ type Var:
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
   lh: Str = ""   # var xs: [T] = [] filled by pushes: the C static holding its site's capacity hint (lh_site)
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
+  pdrop: Str = ""   # a [Str] of views, or a struct holding one in a field: "flag|path" (the field's C path,
+                    # "" the list itself); while the flag is set its pieces are all views, and its drop
+                    # only frees the list's buffer (local_drop)
+  lsrc: Int = -1   # (a for loop's element: the variable the loop reads, frozen while it runs; -1 a list of the loop's own)
+  loopel: Bool = false   # a for loop's element over a list, frozen while the loop runs (hold_root_ok)
   take: Int = 0   # a for loop's element whose list the loop consumes (each_take): moved out by a move
                   # in the loop's own body (g.loops.len + 1 equal to this), the list's slot left empty; or
                   # a binding of a match giving its value up (s_match); 0 for none (not -1: a negative default is a negation, whose overflow check
@@ -56,6 +61,13 @@ type Scope:
   soft_roots: [Int]
   soft_owns: [Str]
   soft_paths: [Str] = []   # the fields the view's string is under in its variable (".f_a.f_b"), or "?" (soft_path)
+  # struct locals declared here holding views in a field (hold_let): the struct, the variable the views
+  # point into, the field's C path under the struct (".f_toks"), and how it takes its own copies ("s"
+  # a Str field, "!" + flag a [Str] field of views)
+  holds: [Int] = []
+  hold_roots: [Int] = []
+  hold_paths: [Str] = []
+  hold_owns: [Str] = []
   # the names declared here, in order, and what g.live held for each before (-1: nothing), put back
   # when the scope ends (pop_scope)
   undo_k: [Str] = []
@@ -186,6 +198,7 @@ type Rest:
   pw: Bool = false  # the current statement is an auto-parallel wrapper (if op parmap): its other mentions of
                     # a name are the loop's chunked copy, which runs before the loop as written or instead
   fpok: {Str: Bool} = {}  # names the current statement mentions more than once, each time a different Str field or other part (fp_ok)
+  ovw: {Int: Str} = {}   # statement i -> the Str variable it mentions once and statement i + 1 overwrites (dead_before_ovw)
   flast: {Str: Int} = {}  # each name's last statement mentioning it whole, and each "r.f" its last mentioning r.f (count_names_f)
   # the locals of the blocks around this one (not in want), followed the same way for dead_after alone:
   # a loop in an if's block, or in a parallel map's form of itself, consuming a list declared outside
@@ -434,6 +447,18 @@ type G:
   split_views: {Int: Bool} = {}
   lfl_n: Int = 0   # the drop-last flags lfl_inline made (lines__D0, ...)
   lsh_ids: {Int: Bool} = {}     # the s.split() calls of split helpers written in place (lsh_inline): an argument not a Str is reported as at the call
+  hold_lets: {Int: Bool} = {}   # let/var x = T(...) whose fields may hold views (hold_ok)
+  hold_lit: Int = 0          # the struct literal being made for such a let (field_inits)
+  hold_got_f: [Str] = []     # (its fields that got views: C path, the variable they point into, own kind)
+  hold_got_r: [Int] = []
+  hold_got_o: [Str] = []
+  hold_skip: Int = -1        # a [Str] of views being moved into such a field: own_list_views leaves it
+  vp_ok: {Str: Int} = {}     # a function returning [Str] that pushes slices of read-only parameter j (vp_prepare)
+  vp_slices: {Int: Bool} = {}   # (those slices' node ids: views in its lending copy, fn_f__vp)
+  vp_on: Bool = false        # making such a copy
+  vp_pure: {Str: Bool} = {}  # (its list gets nothing but those views and static text: no piece to free)
+  hold_got_p: Str = ""       # (a held [Str] field of nothing but views: pdrop)
+  vp_ids: {Int: Bool} = {}   # call node ids whose result's pieces may be views (vp_let)
   split_vars: {Int: Bool} = {}   # var parts = s.split(...) whose block never passes &parts: views as for a let (split_var_ok)
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
   stack_vars: {Int: Bool} = {}
@@ -2349,7 +2374,14 @@ fn local_drop(g: G, v: Int) -> Str:
     return "vu_spare_put_" + mg(g, g.vars[v].ty) + "(&" + sp + ", &" + lv + ");"
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
   if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + nl_sz(g.vars[v].nlw) + ");"
-  let dc = drop_code(g, g.vars[v].ty, lv)
+  var dc = drop_code(g, g.vars[v].ty, lv)
+  let pd = g.vars[v].pdrop
+  if pd != "":
+    # (a list of views not yet copied: its buffer freed, nothing in it to free, then the rest dropped)
+    let bar = find_byte(pd, '|', 0)
+    let fl = pd[0..bar]
+    let x = "(" + lv + pd[bar + 1..pd.len] + ")"
+    dc = "if (" + fl + ") {{ if (" + x + ".data) vu_lfi_" + mg(g, "[Str]") + "(" + x + ".data, (size_t)" + x + ".cap * sizeof(vu_str)); " + x + ".data = NULL; " + x + ".len = 0; " + x + ".cap = 0; }} " + dc
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + rgn_root(g, g.vars[v].ty, lv) + ", " + dc[0..dc.len - 1] + ");"
   return dc
 
@@ -2418,6 +2450,46 @@ fn soft_root(g: G, v: Int) -> Int:
     for k in 0..sc.softs.len:
       if sc.softs[k] == v: return sc.soft_roots[k]
   return v
+
+# The variables whose change could free the bytes a for loop's element v points into: v's loop reads a
+# variable frozen while it runs, but a list of views (a split's) points into another, which may change
+# (and copy the list first) while the loop runs, and a struct holding views (hold_let) into others.
+# [v] when v isn't such an element.
+fn loop_roots(g: G, v: Int) -> [Int]:
+  var out: [Int] = []
+  lr_walk(g, v, 0, &out)
+  return out
+
+fn lr_walk(g: G, v: Int, d: Int, var out: [Int]):
+  if v < 0: return
+  if d < 8 and g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
+    let r = soft_root(g, g.vars[v].lsrc)
+    var held = false
+    for sc in g.scopes:
+      for k in 0..sc.holds.len:
+        if sc.holds[k] == r and sc.hold_roots[k] >= 0:
+          held = true
+          lr_walk(g, sc.hold_roots[k], d + 1, &out)
+    if not held: lr_walk(g, r, d + 1, &out)
+    return
+  if not has_int(out, v): out.push(v)
+
+# The soft entry just pushed in scope si: when its root is a for loop's element, more entries for the
+# same view under the variables that element's bytes may belong to (loop_roots), which may change
+# while the loop runs (`text = ...` in a loop over text.split("\n")'s lines: a view of a line copied
+# nothing, then pointed into the old text, freed)
+fn soft_chain(var g: G, si: Int):
+  let k = g.scopes[si].softs.len - 1
+  if k < 0: return
+  let r = g.scopes[si].soft_roots[k]
+  if r < 0: return
+  for lr in loop_roots(g, r):
+    if lr != r:
+      while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
+      g.scopes[si].softs.push(g.scopes[si].softs[k])
+      g.scopes[si].soft_roots.push(lr)
+      g.scopes[si].soft_owns.push(g.scopes[si].soft_owns[k] + "")
+      g.scopes[si].soft_paths.push("?")
 
 # Variable root is about to change (written, passed to a var parameter, moved): each string view into
 # it that is still in scope takes its own copy first (once: then it points to the copy). A copy made
@@ -2607,10 +2679,55 @@ fn own_views_code(lc: Str, own: Str) -> Str:
 
 # List v (a list of views) is about to be moved: its pieces are copied first
 fn own_list_views(var g: G, v: Int):
+  if v != g.hold_skip:
+    for si in 0..g.scopes.len:
+      for k in 0..g.scopes[si].softs.len:
+        if g.scopes[si].softs[k] == v and g.scopes[si].soft_owns[k].startswith("!"):
+          emit(&g, own_views_code(g.vars[v].cname, g.scopes[si].soft_owns[k]))
+  hold_own_var(&g, v)
+
+# ---- Held views (hold_let in c4_stmt.vu): a struct local with a field of views into another variable.
+# The views stay only while the struct and that variable stay as they are: anything about to change or
+# move the field (a write under its path, a callee's write paths, the struct moved or replaced) or the
+# variable gives the field its own copies first, as soft_copy does for a view.
+
+# The C that gives held field k of scope si its own copies (once for a list: a flag)
+fn hold_code(g: G, si: Int, k: Int) -> Str:
+  let lv = var_lv(g, g.scopes[si].holds[k]) + g.scopes[si].hold_paths[k]
+  let own = g.scopes[si].hold_owns[k]
+  if own.startswith("!"):
+    let fl = own[1..own.len]
+    return "if (" + fl + ") {{ vu_own_strs((" + lv + ").data, (" + lv + ").len); " + fl + " = false; }}"
+  return "if ((" + lv + ").cap < 0) " + lv + " = vu_str_dup(&" + lv + ");"
+
+# Variable v is about to be moved, replaced or changed anywhere: every field held in it, or holding
+# views into it, takes its own copies
+fn hold_own_var(var g: G, v: Int):
   for si in 0..g.scopes.len:
-    for k in 0..g.scopes[si].softs.len:
-      if g.scopes[si].softs[k] == v and g.scopes[si].soft_owns[k].startswith("!"):
-        emit(&g, own_views_code(g.vars[v].cname, g.scopes[si].soft_owns[k]))
+    for k in 0..g.scopes[si].holds.len:
+      if g.scopes[si].holds[k] == v or g.scopes[si].hold_roots[k] == v: emit(&g, hold_code(g, si, k))
+
+# A write to variable v under field path w (soft_path; ws: a callee's write paths under it, when
+# use_ws): the fields held in v that it may reach take their own copies, and so does every field
+# holding views into v
+fn hold_own_write(var g: G, v: Int, w: Str, ws: [Str], use_ws: Bool):
+  for si in 0..g.scopes.len:
+    for k in 0..g.scopes[si].holds.len:
+      var hit = g.scopes[si].hold_roots[k] == v
+      if not hit and g.scopes[si].holds[k] == v:
+        let hp = g.scopes[si].hold_paths[k]
+        if use_ws:
+          for x in ws:
+            if not hit and soft_overlap(hp, w + x): hit = true
+        else: hit = soft_overlap(hp, w)
+      if hit: emit(&g, hold_code(g, si, k))
+
+# Whether a field under path w of v may hold views (a Str moved out of it would take them along)
+fn hold_under(g: G, v: Int, w: Str) -> Bool:
+  for sc in g.scopes:
+    for k in 0..sc.holds.len:
+      if sc.holds[k] == v and soft_overlap(sc.hold_paths[k], w): return true
+  return false
 
 # String view v takes its own copy now, if it hasn't yet (a closure that borrows it keeps its pointer,
 # which must not point into something that may change)
@@ -2631,8 +2748,11 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
     var ws: [Str] = []
     swap(&ws, &g.wsub)
     soft_copy_paths(&g, v, wpath, ws)
+    hold_own_write(&g, v, wpath, ws, true)
     swap(&ws, &g.wsub)
-  else: soft_copy_at(&g, v, wpath)
+  else:
+    soft_copy_at(&g, v, wpath)
+    hold_own_write(&g, v, wpath, [], false)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
   if not g.vars[v].mutable:
@@ -2663,6 +2783,9 @@ fn str_last_use_f(g: G, v: Int, fld: Bool) -> Bool:
   if g.rest.len == 0 or g.scopes.len == 0: return false
   let name = g.vars[v].name
   let r = g.rest[g.rest.len - 1]
+  # (a local the next statement overwrites, `out.push(cur)` then `cur = ""`: its value is dead after this
+  # one, wherever it was declared, so it moves; the assignment then finds it moved and drops nothing)
+  if not fld and r.ovw.len > 0 and r.ovw.get(r.idx, "") == name and g.vars[v].kind == "local" and g.vars[v].frozen.len == 0 and g.vars[v].rgn == "": return true
   if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
   if r.cur.get(name, 0) > 1 and not (fld and name in r.fpok): return false
   # (not in a while's condition, which runs again, nor any statement that may: a field left empty has
@@ -2759,7 +2882,7 @@ fn str_copies(g: G, p: Place) -> Bool:
 # (Not while a string view may point into it: the view would need its own copy, no cheaper.)
 fn fld_moves(g: G, p: Place) -> Bool:
   let v = p.root
-  return p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and fld_last_use(g, p) and not soft_under(g, v, soft_path(g, v, p.code))
+  return p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and fld_last_use(g, p) and not soft_under(g, v, soft_path(g, v, p.code)) and not hold_under(g, v, soft_path(g, v, p.code))
 
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
@@ -2767,6 +2890,9 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   # (a Str field (t.a, t.a.b) of an element its for loop consumes, at the element's last use: moved
   # out, the element's drop, the list's, freeing the rest; each_take in c4_stmt.vu)
   if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and g.vars[v].kind == "ref" and g.vars[v].take > 0 and take_fld(g, p) and take_last(g, v, g.vars[v].name):
+    # (views of the element, a split of its field, take their own copies first: the string moves on
+    # and may be freed while they live)
+    soft_copy(&g, v)
     g.vars[v].state = "yes"
     g.vars[v].moved_line = line
     return "VU_MV(" + p.code + ")"
@@ -2775,6 +2901,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   # piece of a split made as views (split_let) is lent, cap -1: copied, as `+ ""` would, or it
   # outlives the text it points into: vgolint's YAML lines, from y_init's split, did)
   if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "ref" and take_last(g, v, g.vars[v].name):
+    soft_copy(&g, v)
     g.vars[v].state = "yes"
     g.vars[v].moved_line = line
     return "vu_own_result(VU_MV(" + p.code + "))"

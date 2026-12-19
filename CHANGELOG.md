@@ -7,6 +7,80 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Pieces of text kept as views: held views, lent pieces, pure drops (branch vu-agent-q)
+
+A census of bench/llm's tokenizing programs (calc in all six versions, csvsum, wordfreq, roman,
+brackets; macOS `sample` and `--emit-c` on inputs made by the bench's own generators, scaled up)
+found which pieces of text were still copied, and why:
+
+- **Could be views, not proven (now views).** Three calc parsers build `var p = P(line, 0)` per
+  line: the struct took its own copy of every line (about 15% of their time). Haiku's calc pushes
+  `s[i..j]` into a list in `tokenize(s)` and moves the list into a struct: every token was a copy,
+  and dropping the list scanned it item by item. csvsum's `out.push(cur)` followed by `cur = ""`
+  copied each field though `cur`'s old value was dead.
+- **Must be copies (unchanged).** wordfreq's `text[i..j].lower()` (new bytes) and its map keys
+  (the map owns them); vu/csvsum's `strip`/slices of `var` strings that change after. roman,
+  brackets and the `lines_of` helpers were already views; v2_vu and v2_vu_haiku's calc index
+  the line and make no pieces.
+
+What changed:
+
+- **Held views.** `let`/`var p = S(..., x, ...)` where `x` is a Str parameter the function only
+  reads, or a for loop's element (not consumed), keeps the field as a view (`vu_str_lend`). The
+  field is copied first wherever it could outlive or see a change of its source: the holder moved,
+  returned, pushed, passed to an `own` parameter, captured, spawned or shared; the field moved out,
+  written, or written by a callee that gets `&p` (the callee's write paths); a list field of views
+  the same. A loop element's bytes may belong to another variable (a line of `text.split("\n")`
+  while `text` is reassigned in the loop): views of it are also registered under that variable
+  (`loop_roots`, `soft_chain`).
+- **Lent pieces.** A function returning a `[Str]` it fills only with `push(s[i..j])` of a Str
+  parameter it reads (and literal text) gets a second copy, `fn_f__vp`, whose pieces are views;
+  `let t = f(x)` of a syntactic place calls it, and `t` is a list of views of `x` (soft entry with
+  a flag: the first write or move of `x`, or a move of `t`, copies the pieces).
+- **Pure drop.** A list of views that was never written frees only its buffer (no per-item scan).
+- **Move before overwrite.** A Str local mentioned once in a statement that the next statement
+  overwrites (`out.push(cur)`, `cur = ""`, with no `?`, `else`, closure or break in either) is moved
+  instead of copied.
+
+bench/llm, instructions best of 3 (`/usr/bin/time -l`, one thread), outputs identical (md5), max
+RSS unchanged (the 1 MB moves seen on topo were the same binary run again):
+
+| program | before | after |
+|---|---|---|
+| vu/calc | 268 M | 251 M (-6.2%) |
+| vu_haiku/calc | 345 M | 311 M (-9.6%) |
+| vu_sonnet/calc | 218 M | 199 M (-8.6%) |
+| v2_vu_sonnet/calc | 195 M | 176 M (-9.5%) |
+| vu/csvsum | 557 M | 537 M (-3.5%) |
+| vu_sonnet/csvsum | 444 M | 425 M (-4.3%) |
+| v2_vu_haiku/csvsum | 468 M | 452 M (-3.5%) |
+| v2_vu_sonnet/csvsum | 446 M | 427 M (-4.3%) |
+| lru (five versions) | | -1.9% to -4.5% |
+
+Cycles moved with them (calc -6% to -15%) but this machine was shared, so cycles are only a
+direction. Every other bench/llm program is within 1%. bench/lib and bench/workloads generate the
+same C as before. vlint, vtsc, vknip and vgolint (ts/probes, ts/vtests, golint's impcases) generate
+different C but measured within run-to-run noise (about 1-2% here, multithreaded), outputs identical.
+
+Attack rounds (tests/targeted/6500-6516, expected values from Python, all under ASan with
+tests/try.sh):
+1. Holders returned, pushed, field moved out, callees stealing/appending/replacing the field: clean.
+   A split of a loop element while the text it came from is reassigned in the loop, and a consumed
+   element moved out while a split of it lives: **use after free in the compiler before this
+   change** (6505, 6507). Fixed (loop roots; `soft_copy` on the consumed element's moves).
+2. Closures, spawn with own parameters, channels, Shared, Memo keys, map keys, swap into var
+   lists, sort, var and own parameters as sources: clean.
+3. Move before overwrite: views, splits and fields of the moved variable clean. `cur = f() else
+   continue` (and `else break`) **left `cur` empty** for the next pass, in the compiler before this
+   change: the assignment freed the old value before the call (6514). Fixed: that early free is
+   skipped when the value can break or continue.
+4. Aliasing a held source through a `&` argument (`f(&a, a)`, `g(&b, b.t)`) is already rejected;
+   writes to a held field, holders nested in structs or assigned in loops: nothing found.
+
+Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
+the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line
+(the programs build them byte by byte, so they would need the parser rewritten).
+
 ## vgolint: every golangci-lint linter, ruleguard with rules files (branch vgolint-linters)
 
 vgolint now has all of golangci-lint 2.14.0's linters. The last ones added are exhaustruct (v4),
