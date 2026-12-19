@@ -168,6 +168,20 @@ dropped in main and 1000000 deep in a task (an 8 MB stack). Taking the check out
 drop in the C makes the task's drop overflow the stack ("panic: stack overflow"), so the test sees a
 type wrongly called flat. Nothing found.
 
+**std/re: search and fullmatch go straight to their usual way.** `re.search` and `re.fullmatch` called
+search_from, a 700-node function that tests a dozen cases before it picks one; its prologue alone saved 12
+registers. Now they check the common cases first: fullmatch with the DFAs runs rev_start itself
+(then the Match, or with_groups), and search of a short text with groups calls bt_search itself, the
+same tests search_from makes in the same order. Anything else still goes through search_from. A micro
+program of 3M fullmatch calls (`[A-Z]{2}-[0-9]{5}`): 1.020G -> 0.880G; 1M address searches 3.05G ->
+3.02G; the pipeline 26.73G -> 26.60G. Attack: targeted 6947, 12 patterns (groups that are fixed, whole,
+nested, optional or alternatives; ^, $ and \b) on texts of 0 to 6000 bytes in 5 alphabets (one
+non-ASCII), every search and fullmatch span and group hashed against Python's re (re.ASCII, as the spec
+says); run_re and run_re_inner against Python. Breaking the new paths (bt_search anchored, rev_start's
+answer taken as found when it is past 0) fails 6947. Passing with_groups `full` false instead of true
+was not caught: it only matters for a match too long for the backtracker (the VM's fallback), which
+6947 doesn't reach.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19

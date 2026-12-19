@@ -887,6 +887,8 @@ fn vm_search(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, full
 
 # The first match anywhere in s (Python's re.search).
 fn search(r: Regex, s: Str) -> Match?:
+  if r.lits.len == 0 and r.dfa and r.ngroups > 0 and r.fixed.len == 0 and not r.whole and r.nentry * (s.len + 1) <= BT_SEARCH_MAX:
+    return bt_search(r, s, 0, false)   # (search_from's way for a short text, without its other cases)
   return search_from(r, s, 0, -1, false, false)
 
 # A match that starts at the beginning of s (Python's re.match; match is a Vu keyword).
@@ -895,6 +897,11 @@ fn prefix(r: Regex, s: Str) -> Match?:
 
 # A match of all of s (Python's re.fullmatch).
 fn fullmatch(r: Regex, s: Str) -> Match?:
+  if r.lits.len == 0 and r.dfa:
+    # (search_from's way, without its other cases)
+    if rev_start(r, r.rev, s, 0, s.len) != 0: return nil
+    if r.ngroups == 0: return Match(0, s.len, [])
+    return with_groups(r, s, 0, s.len, -1, true)
   return search_from(r, s, 0, -1, true, true)
 
 # Group k of m (0: the whole match) as text, or nil if it didn't take part.
