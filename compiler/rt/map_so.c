@@ -55,11 +55,17 @@ static inline int64_t vu_msmall_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_msmall_@@M@@(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_@@M@@(const @@M@@ *m, const @@KC@@ *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_msmall_@@M@@(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_@@M@@(const @@M@@ *m, const @@KC@@ *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     int64_t r = vu_mprobe_@@M@@(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     if (!m->nidx) return vu_msmalln_@@M@@(m, k);
     if (m->sip) return vu_mfinds_@@M@@(m, k);
@@ -191,12 +197,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_@@M@@(@@M@@ *m, @@
 }
 static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_@@M@@(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_@@M@@ *en = &m->ents[r]; drop_@@VM@@(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_@@M@@(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_@@M@@(m, k); e = vu_mfindh_@@M@@(m, k, h, &at); }
@@ -205,6 +216,7 @@ __attribute__((noinline)) static void vu_mput1_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@
     e = vu_madd_@@M@@(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     if (m->nidx && !m->sip) {

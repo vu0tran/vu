@@ -2053,7 +2053,7 @@ __attribute__((noinline)) VU_ONCE void vu_bg_free(void *p) {
 #endif
 #endif
 static void vu_free_any(void *p);
-static void *vu_realloc_any(void *p, size_t n);
+VU_ONCE void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
@@ -2406,7 +2406,9 @@ static void vu_free_any(void *p) {
     (free)(p);
 }
 /* realloc for any buffer: a carved one is moved to a malloc'd one, a big one (VU_BG) to another */
-static void *vu_realloc_any(void *p, size_t n) {
+VU_ONCE void *vu_realloc_any(void *p, size_t n);
+#ifndef VU_PART
+VU_ONCE void *vu_realloc_any(void *p, size_t n) {
 #ifdef VU_BG
     if (__builtin_expect(p != NULL && vu_bg_in(p), 0)) {
         if (vu_bg_extend(p, n)) return p;
@@ -2427,6 +2429,7 @@ static void *vu_realloc_any(void *p, size_t n) {
     }
     return (realloc)(p, n);
 }
+#endif
 #endif
 /* vu_lalloc and vu_lfree with their usual case (a buffer on, or room on, this thread's list) inlined,
    for the sites that run most: a list literal's buffer, a closure's environment and a list type's drop
@@ -3097,7 +3100,7 @@ static void vu_str_cat_int(vu_str *s, long long v) {
     if (v < 0) *--p = '-';
     s->len += n;
 }
-static char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
+VU_ONCE char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
 /* A Float as vu_shortest writes it: straight into s's buffer when it has room for 40 bytes (a normal
    number), else through a buffer here (so that a new string's first allocation stays its size) */
 static void vu_str_cat_float(vu_str *s, double v) {
@@ -4663,12 +4666,15 @@ static bool vu_endswith(const vu_str *s, const vu_str *p) {
    substring search, which switches filters on repeated false matches.
    (That part out of line: with it inline, clang stopped inlining the whole helper, and a CSV split
    on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) */
-__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
+__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
     if (vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
     int64_t i = hit - s->data + 1;
     hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
     return hit ? (int64_t)(hit - s->data) : s->len;
 }
+#endif
 static inline __attribute__((always_inline)) int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
     if (sep->len > s->len - i) return s->len;
     const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
@@ -5713,7 +5719,9 @@ static inline int vu_str_cmp_from(const vu_str *a, const vu_str *b, int64_t d) {
 }
 /* p[0..n) (their .i index keys) put in the stable order of those strings, whose first d bytes are
    the same; t: room for n. */
-static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth) {
+VU_ONCE void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth);
+#ifndef VU_PART
+VU_ONCE void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth) {
     if (n <= 16 || depth > 32) {
         /* insertion, or a merge sort for a big group of long strings alike for 256+ bytes */
         if (n > 16) {
@@ -5757,6 +5765,7 @@ static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, in
         a = b;
     }
 }
+#endif
 /* Stable counting sort for large, low-cardinality string columns. One byte
    per row instead of two arrays of vu_kix. Borrow keys, never retain them
    across a move. A failed probe budget or a 65th key abandons the encoding
@@ -8830,8 +8839,10 @@ static void vu_open_leave(bool held) {
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
 #endif
-static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
-static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
+VU_ONCE bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err);
+#ifndef VU_PART
+VU_ONCE bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -8845,8 +8856,11 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     bool known = fstat(fd, &st) == 0;
     return vu_fs_read_fd(fd, p, known ? &st : NULL, out, err);
 }
+#endif
 /* The read itself, of fd opened from p (both given up here); st is fd's, or NULL */
-static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err) {
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
+#ifndef VU_PART
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err) {
     vu_str s = {0};
     struct stat st;
     if (pst) st = *pst;
@@ -8895,6 +8909,7 @@ static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, 
     *out = s;
     return true;
 }
+#endif
 #ifdef VU_MT
 typedef struct { vu_cap fs; const vu_str *path; vu_str *out; vu_str *err; bool r; int fd; char *p; } vu_fs_read_job;
 #ifndef VU_READ_HERE
@@ -11485,7 +11500,9 @@ static char *vu_put_g(char *o, bool neg, uint64_t digits, int p, int x) {
    candidate C reads back as v is whether it is nearer v than half the gap to the next double on
    its side: |C - V| < V / (2m) (V / (4m) below a power of two), tested as |C - V| * 2m < V in
    64.64 fixed point; when the two sides are too near to tell, Eisel-Lemire decides, as before. */
-static char *vu_shortest_to(double v, char *o) {
+VU_ONCE char *vu_shortest_to(double v, char *o);
+#ifndef VU_PART
+VU_ONCE char *vu_shortest_to(double v, char *o) {
     bool neg = v < 0;
     double a = neg ? -v : v;
     if (!(a >= 2.2250738585072014e-308 && a <= 1.7976931348623157e308)) return NULL;
@@ -11541,6 +11558,7 @@ static char *vu_shortest_to(double v, char *o) {
     }
     return NULL;
 }
+#endif
 /* vu_shortest's text for a normal v (in buf, 40 bytes), or NULL to leave it to printf */
 static const char *vu_shortest_fast(double v, char *buf) {
     char *e = vu_shortest_to(v, buf);
@@ -17150,11 +17168,17 @@ static inline int64_t vu_msmall_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrInt(const M3_StrInt *m, const vu_str *k) { return vu_msmall_M3_StrInt(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrInt(const M3_StrInt *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrInt(const M3_StrInt *m, const vu_str *k) { return vu_msmall_M3_StrInt(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrInt(const M3_StrInt *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrInt(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrInt(m, k);
     if (m->sip) return vu_mfinds_M3_StrInt(m, k);
@@ -17286,12 +17310,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrInt(M3_StrIn
 }
 static int64_t vu_madd_M3_StrInt(M3_StrInt *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrInt(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrInt *en = &m->ents[r]; en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrInt(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrInt(m, k); e = vu_mfindh_M3_StrInt(m, k, h, &at); }
@@ -17300,6 +17329,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrInt(M3_StrInt *m, vu_str *k
     e = vu_madd_M3_StrInt(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t v, bool take) {
     if (m->nidx && !m->sip) {
@@ -17339,13 +17369,18 @@ static int64_t vu_mgetor_M3_StrInt(const M3_StrInt *m, const vu_str *k, int64_t 
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
    it's missing (its key copied, or taken: then freed if the key was already there). */
-__attribute__((noinline)) static int64_t *vu_mslot2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE int64_t *vu_mslot2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t *vu_mslot2_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[r].val; }
     int64_t e = vu_madd0_M3_StrInt(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = d;
     return &m->ents[e].val;
 }
-__attribute__((noinline)) static int64_t *vu_mslot1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE int64_t *vu_mslot1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t *vu_mslot1_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrInt(m, k); e = vu_mfindh_M3_StrInt(m, k, h, &at); }
@@ -17355,6 +17390,7 @@ __attribute__((noinline)) static int64_t *vu_mslot1_M3_StrInt(M3_StrInt *m, vu_s
     m->ents[e].val = d;
     return &m->ents[e].val;
 }
+#endif
 static int64_t *vu_mslot_M3_StrInt(M3_StrInt *m, vu_str *k, int64_t d, bool take) {
     if (m->nidx && !m->sip) {
         uint64_t h = vu_fhash(k->data, (size_t)k->len);
@@ -18209,11 +18245,17 @@ static inline int64_t vu_msmall_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k)
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) { return vu_msmall_M3_StrS_CV(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) { return vu_msmall_M3_StrS_CV(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_CV(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_CV(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_CV(m, k);
@@ -18345,12 +18387,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_CV(M3_StrS
 }
 static int64_t vu_madd_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_CV(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_CV *en = &m->ents[r]; en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_CV(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_CV(m, k); e = vu_mfindh_M3_StrS_CV(m, k, h, &at); }
@@ -18359,6 +18406,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_CV(M3_StrS_CV *m, vu_str 
     e = vu_madd_M3_StrS_CV(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV v, bool take) {
     if (m->nidx && !m->sip) {
@@ -18398,13 +18446,18 @@ static T_CV vu_mgetor_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k, T_CV d) {
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
    it's missing (its key copied, or taken: then freed if the key was already there). */
-__attribute__((noinline)) static T_CV *vu_mslot2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE T_CV *vu_mslot2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE T_CV *vu_mslot2_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[r].val; }
     int64_t e = vu_madd0_M3_StrS_CV(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = d;
     return &m->ents[e].val;
 }
-__attribute__((noinline)) static T_CV *vu_mslot1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE T_CV *vu_mslot1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE T_CV *vu_mslot1_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_CV(m, k); e = vu_mfindh_M3_StrS_CV(m, k, h, &at); }
@@ -18414,6 +18467,7 @@ __attribute__((noinline)) static T_CV *vu_mslot1_M3_StrS_CV(M3_StrS_CV *m, vu_st
     m->ents[e].val = d;
     return &m->ents[e].val;
 }
+#endif
 static T_CV *vu_mslot_M3_StrS_CV(M3_StrS_CV *m, vu_str *k, T_CV d, bool take) {
     if (m->nidx && !m->sip) {
         uint64_t h = vu_fhash(k->data, (size_t)k->len);
@@ -18761,11 +18815,17 @@ static inline int64_t vu_msmall_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrStr(const M3_StrStr *m, const vu_str *k) { return vu_msmall_M3_StrStr(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrStr(const M3_StrStr *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrStr(const M3_StrStr *m, const vu_str *k) { return vu_msmall_M3_StrStr(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrStr(const M3_StrStr *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrStr(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrStr(m, k);
     if (m->sip) return vu_mfinds_M3_StrStr(m, k);
@@ -18897,12 +18957,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrStr(M3_StrSt
 }
 static int64_t vu_madd_M3_StrStr(M3_StrStr *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrStr(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrStr *en = &m->ents[r]; drop_Str(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrStr(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrStr(m, k); e = vu_mfindh_M3_StrStr(m, k, h, &at); }
@@ -18911,6 +18976,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrStr(M3_StrStr *m, vu_str *k
     e = vu_madd_M3_StrStr(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrStr(M3_StrStr *m, vu_str *k, vu_str v, bool take) {
     if (m->nidx && !m->sip) {
@@ -19375,11 +19441,17 @@ static inline int64_t vu_msmall_M3_StrBool(const M3_StrBool *m, const vu_str *k)
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrBool(const M3_StrBool *m, const vu_str *k) { return vu_msmall_M3_StrBool(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrBool(const M3_StrBool *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrBool(const M3_StrBool *m, const vu_str *k) { return vu_msmall_M3_StrBool(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrBool(const M3_StrBool *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrBool(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrBool(m, k);
     if (m->sip) return vu_mfinds_M3_StrBool(m, k);
@@ -19511,12 +19583,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrBool(M3_StrB
 }
 static int64_t vu_madd_M3_StrBool(M3_StrBool *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrBool(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrBool *en = &m->ents[r]; en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrBool(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrBool(m, k); e = vu_mfindh_M3_StrBool(m, k, h, &at); }
@@ -19525,6 +19602,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrBool(M3_StrBool *m, vu_str 
     e = vu_madd_M3_StrBool(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrBool(M3_StrBool *m, vu_str *k, bool v, bool take) {
     if (m->nidx && !m->sip) {
@@ -19564,13 +19642,18 @@ static bool vu_mgetor_M3_StrBool(const M3_StrBool *m, const vu_str *k, bool d) {
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
    it's missing (its key copied, or taken: then freed if the key was already there). */
-__attribute__((noinline)) static bool *vu_mslot2_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE bool *vu_mslot2_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE bool *vu_mslot2_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[r].val; }
     int64_t e = vu_madd0_M3_StrBool(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = d;
     return &m->ents[e].val;
 }
-__attribute__((noinline)) static bool *vu_mslot1_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE bool *vu_mslot1_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE bool *vu_mslot1_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrBool(m, k); e = vu_mfindh_M3_StrBool(m, k, h, &at); }
@@ -19580,6 +19663,7 @@ __attribute__((noinline)) static bool *vu_mslot1_M3_StrBool(M3_StrBool *m, vu_st
     m->ents[e].val = d;
     return &m->ents[e].val;
 }
+#endif
 static bool *vu_mslot_M3_StrBool(M3_StrBool *m, vu_str *k, bool d, bool take) {
     if (m->nidx && !m->sip) {
         uint64_t h = vu_fhash(k->data, (size_t)k->len);
@@ -19927,11 +20011,17 @@ static inline int64_t vu_msmall_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) { return vu_msmall_M3_StrL_Str(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) { return vu_msmall_M3_StrL_Str(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrL_Str(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrL_Str(m, k);
     if (m->sip) return vu_mfinds_M3_StrL_Str(m, k);
@@ -20063,12 +20153,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Str(M3_Str
 }
 static int64_t vu_madd_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrL_Str(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrL_Str *en = &m->ents[r]; drop_L_Str(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrL_Str(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrL_Str(m, k); e = vu_mfindh_M3_StrL_Str(m, k, h, &at); }
@@ -20077,6 +20172,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrL_Str(M3_StrL_Str *m, vu_st
     e = vu_madd_M3_StrL_Str(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrL_Str(M3_StrL_Str *m, vu_str *k, L_Str v, bool take) {
     if (m->nidx && !m->sip) {
@@ -20541,11 +20637,17 @@ static inline int64_t vu_msmall_M3_StrS_Node(const M3_StrS_Node *m, const vu_str
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) { return vu_msmall_M3_StrS_Node(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) { return vu_msmall_M3_StrS_Node(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_Node(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_Node(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_Node(m, k);
@@ -20677,12 +20779,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Node(M3_St
 }
 static int64_t vu_madd_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_Node(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_Node *en = &m->ents[r]; drop_S_Node(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_Node(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_Node(m, k); e = vu_mfindh_M3_StrS_Node(m, k, h, &at); }
@@ -20691,6 +20798,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_Node(M3_StrS_Node *m, vu_
     e = vu_madd_M3_StrS_Node(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_Node(M3_StrS_Node *m, vu_str *k, T_Node v, bool take) {
     if (m->nidx && !m->sip) {
@@ -23461,11 +23569,17 @@ static inline int64_t vu_msmall_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) { return vu_msmall_M3_StrL_Int(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) { return vu_msmall_M3_StrL_Int(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrL_Int(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrL_Int(m, k);
     if (m->sip) return vu_mfinds_M3_StrL_Int(m, k);
@@ -23597,12 +23711,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_Int(M3_Str
 }
 static int64_t vu_madd_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrL_Int(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrL_Int *en = &m->ents[r]; drop_L_Int(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrL_Int(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrL_Int(m, k); e = vu_mfindh_M3_StrL_Int(m, k, h, &at); }
@@ -23611,6 +23730,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrL_Int(M3_StrL_Int *m, vu_st
     e = vu_madd_M3_StrL_Int(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrL_Int(M3_StrL_Int *m, vu_str *k, L_Int v, bool take) {
     if (m->nidx && !m->sip) {
@@ -23906,11 +24026,17 @@ static inline int64_t vu_msmall_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_s
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_SInfo(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_SInfo(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_SInfo(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_SInfo(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_SInfo(m, k);
@@ -24042,12 +24168,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_SInfo(M3_S
 }
 static int64_t vu_madd_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_SInfo(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_SInfo *en = &m->ents[r]; drop_S_SInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_SInfo(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_SInfo(m, k); e = vu_mfindh_M3_StrS_SInfo(m, k, h, &at); }
@@ -24056,6 +24187,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_SInfo(M3_StrS_SInfo *m, v
     e = vu_madd_M3_StrS_SInfo(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_SInfo(M3_StrS_SInfo *m, vu_str *k, T_SInfo v, bool take) {
     if (m->nidx && !m->sip) {
@@ -24351,11 +24483,17 @@ static inline int64_t vu_msmall_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_s
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_EInfo(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_EInfo(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_EInfo(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_EInfo(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_EInfo(m, k);
@@ -24487,12 +24625,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_EInfo(M3_S
 }
 static int64_t vu_madd_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_EInfo(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_EInfo *en = &m->ents[r]; drop_S_EInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_EInfo(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_EInfo(m, k); e = vu_mfindh_M3_StrS_EInfo(m, k, h, &at); }
@@ -24501,6 +24644,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_EInfo(M3_StrS_EInfo *m, v
     e = vu_madd_M3_StrS_EInfo(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_EInfo(M3_StrS_EInfo *m, vu_str *k, T_EInfo v, bool take) {
     if (m->nidx && !m->sip) {
@@ -24796,11 +24940,17 @@ static inline int64_t vu_msmall_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_FnInfo(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_FnInfo(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_FnInfo(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_FnInfo(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_FnInfo(m, k);
@@ -24932,12 +25082,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnInfo(M3_
 }
 static int64_t vu_madd_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_FnInfo(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_FnInfo *en = &m->ents[r]; drop_S_FnInfo(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_FnInfo(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_FnInfo(m, k); e = vu_mfindh_M3_StrS_FnInfo(m, k, h, &at); }
@@ -24946,6 +25101,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_FnInfo(M3_StrS_FnInfo *m,
     e = vu_madd_M3_StrS_FnInfo(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_FnInfo(M3_StrS_FnInfo *m, vu_str *k, T_FnInfo v, bool take) {
     if (m->nidx && !m->sip) {
@@ -26086,11 +26242,17 @@ static inline int64_t vu_msmall_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) { return vu_msmall_M3_StrS_Inst(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) { return vu_msmall_M3_StrS_Inst(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_Inst(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_Inst(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_Inst(m, k);
@@ -26222,12 +26384,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_Inst(M3_St
 }
 static int64_t vu_madd_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_Inst(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_Inst *en = &m->ents[r]; drop_S_Inst(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_Inst(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_Inst(m, k); e = vu_mfindh_M3_StrS_Inst(m, k, h, &at); }
@@ -26236,6 +26403,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_Inst(M3_StrS_Inst *m, vu_
     e = vu_madd_M3_StrS_Inst(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_Inst(M3_StrS_Inst *m, vu_str *k, T_Inst v, bool take) {
     if (m->nidx && !m->sip) {
@@ -29720,11 +29888,17 @@ static inline int64_t vu_msmall_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) { return vu_msmall_M3_StrS_IFn(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) { return vu_msmall_M3_StrS_IFn(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_IFn(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_IFn(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_IFn(m, k);
@@ -29856,12 +30030,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IFn(M3_Str
 }
 static int64_t vu_madd_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_IFn(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_IFn *en = &m->ents[r]; drop_S_IFn(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_IFn(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_IFn(m, k); e = vu_mfindh_M3_StrS_IFn(m, k, h, &at); }
@@ -29870,6 +30049,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_IFn(M3_StrS_IFn *m, vu_st
     e = vu_madd_M3_StrS_IFn(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_IFn(M3_StrS_IFn *m, vu_str *k, T_IFn v, bool take) {
     if (m->nidx && !m->sip) {
@@ -31397,11 +31577,17 @@ static inline int64_t vu_msmall_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k)
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) { return vu_msmall_M3_StrS_IV(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) { return vu_msmall_M3_StrS_IV(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_IV(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_IV(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_IV(m, k);
@@ -31533,12 +31719,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_IV(M3_StrS
 }
 static int64_t vu_madd_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_IV(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_IV *en = &m->ents[r]; drop_S_IV(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_IV(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_IV(m, k); e = vu_mfindh_M3_StrS_IV(m, k, h, &at); }
@@ -31547,6 +31738,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_IV(M3_StrS_IV *m, vu_str 
     e = vu_madd_M3_StrS_IV(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_IV(M3_StrS_IV *m, vu_str *k, T_IV v, bool take) {
     if (m->nidx && !m->sip) {
@@ -34257,11 +34449,17 @@ static inline int64_t vu_msmall_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) { return vu_msmall_M3_StrS_RIdx(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) { return vu_msmall_M3_StrS_RIdx(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_RIdx(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_RIdx(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_RIdx(m, k);
@@ -34393,12 +34591,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_RIdx(M3_St
 }
 static int64_t vu_madd_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_RIdx(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_RIdx *en = &m->ents[r]; drop_S_RIdx(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_RIdx(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_RIdx(m, k); e = vu_mfindh_M3_StrS_RIdx(m, k, h, &at); }
@@ -34407,6 +34610,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_
     e = vu_madd_M3_StrS_RIdx(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_RIdx(M3_StrS_RIdx *m, vu_str *k, T_RIdx v, bool take) {
     if (m->nidx && !m->sip) {
@@ -38499,11 +38703,17 @@ static inline int64_t vu_msmall_M3_StrS_VRange(const M3_StrS_VRange *m, const vu
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) { return vu_msmall_M3_StrS_VRange(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) { return vu_msmall_M3_StrS_VRange(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_VRange(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_VRange(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_VRange(m, k);
@@ -38635,12 +38845,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_VRange(M3_
 }
 static int64_t vu_madd_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_VRange(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_VRange *en = &m->ents[r]; drop_S_VRange(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_VRange(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_VRange(m, k); e = vu_mfindh_M3_StrS_VRange(m, k, h, &at); }
@@ -38649,6 +38864,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_VRange(M3_StrS_VRange *m,
     e = vu_madd_M3_StrS_VRange(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_VRange(M3_StrS_VRange *m, vu_str *k, T_VRange v, bool take) {
     if (m->nidx && !m->sip) {
@@ -39282,11 +39498,17 @@ static inline int64_t vu_msmall_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const 
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) { return vu_msmall_M3_StrS_SplNeed(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) { return vu_msmall_M3_StrS_SplNeed(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_SplNeed(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_SplNeed(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_SplNeed(m, k);
@@ -39418,12 +39640,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_SplNeed(M3
 }
 static int64_t vu_madd_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_SplNeed(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_SplNeed *en = &m->ents[r]; drop_S_SplNeed(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_SplNeed(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_SplNeed(m, k); e = vu_mfindh_M3_StrS_SplNeed(m, k, h, &at); }
@@ -39432,6 +39659,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_SplNeed(M3_StrS_SplNeed *
     e = vu_madd_M3_StrS_SplNeed(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_SplNeed(M3_StrS_SplNeed *m, vu_str *k, T_SplNeed v, bool take) {
     if (m->nidx && !m->sip) {
@@ -41586,11 +41814,17 @@ static inline int64_t vu_msmall_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry 
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) { return vu_msmall_M3_StrL_S_IndexEntry(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) { return vu_msmall_M3_StrL_S_IndexEntry(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrL_S_IndexEntry(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrL_S_IndexEntry(m, k);
     if (m->sip) return vu_mfinds_M3_StrL_S_IndexEntry(m, k);
@@ -41722,12 +41956,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_S_IndexEnt
 }
 static int64_t vu_madd_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrL_S_IndexEntry(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrL_S_IndexEntry *en = &m->ents[r]; drop_L_S_IndexEntry(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrL_S_IndexEntry(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrL_S_IndexEntry(m, k); e = vu_mfindh_M3_StrL_S_IndexEntry(m, k, h, &at); }
@@ -41736,6 +41975,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrL_S_IndexEntry(M3_StrL_S_In
     e = vu_madd_M3_StrL_S_IndexEntry(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrL_S_IndexEntry(M3_StrL_S_IndexEntry *m, vu_str *k, L_S_IndexEntry v, bool take) {
     if (m->nidx && !m->sip) {
@@ -44397,11 +44637,17 @@ static inline int64_t vu_msmall_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_s
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) static int64_t vu_msmalln_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) { return vu_msmall_M3_StrS_FnReg(m, k); }
-__attribute__((noinline)) static int64_t vu_mfinds_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) { return vu_msmall_M3_StrS_FnReg(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_FnReg(m, k, vu_siphash(k->data, (size_t)k->len));
     return r < 0 ? -1 : r;
 }
+#endif
 static int64_t vu_mfind_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
     if (!m->nidx) return vu_msmalln_M3_StrS_FnReg(m, k);
     if (m->sip) return vu_mfinds_M3_StrS_FnReg(m, k);
@@ -44533,12 +44779,17 @@ static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrS_FnReg(M3_S
 }
 static int64_t vu_madd_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrS_FnReg(m, k, h, at, take); }
 /* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
-__attribute__((noinline)) static void vu_mput2_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take, uint64_t h, int64_t r) {
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take, uint64_t h, int64_t r) {
     if (r >= 0) { ME_M3_StrS_FnReg *en = &m->ents[r]; drop_S_FnReg(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
     int64_t e = vu_madd0_M3_StrS_FnReg(m, k, h, (uint64_t)(-r - 1), take);
     m->ents[e].val = v;
 }
-__attribute__((noinline)) static void vu_mput1_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
     if (m->nidx) { h = vu_mhash_M3_StrS_FnReg(m, k); e = vu_mfindh_M3_StrS_FnReg(m, k, h, &at); }
@@ -44547,6 +44798,7 @@ __attribute__((noinline)) static void vu_mput1_M3_StrS_FnReg(M3_StrS_FnReg *m, v
     e = vu_madd_M3_StrS_FnReg(m, k, h, at, take);
     m->ents[e].val = v;
 }
+#endif
 /* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
 static void vu_mput_M3_StrS_FnReg(M3_StrS_FnReg *m, vu_str *k, T_FnReg v, bool take) {
     if (m->nidx && !m->sip) {
@@ -179766,255 +180018,4 @@ VU_FN VU_CLONE void fn_unord_int_starts(T_Node *restrict v_b, L_Str *restrict v_
     #line 17938 "vuc.vu"
     }
 }
-/* vu-part */
-VU_FN void fn_autopar_pick(T_G *restrict v_g, T_Node *restrict v_m) {
-    #line 17953 "vuc.vu"
-    VU_ENTER("autopar_pick");
-    #line 17954 "vuc.vu"
-    VU_AT(VU_L(17954));
-    #line 17954 "vuc.vu"
-    int64_t v_last = vu_sub(vu_len(((*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17954))).f_kids).len), 1, VU_L(17954));
-    #line 17955 "vuc.vu"
-    VU_AT(VU_L(17955));
-    #line 17955 "vuc.vu"
-    if (((v_last < 0) || (vu_len(((*vu_at_L_S_Node(&(*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17955))).f_kids, v_last, VU_L(17955))).f_kids).len) < 3))) {
-        #line 17955 "vuc.vu"
-        VU_AT(VU_L(17955));
-        #line 17955 "vuc.vu"
-        return;
-    #line 17955 "vuc.vu"
-    }
-    #line 17956 "vuc.vu"
-    VU_AT(VU_L(17956));
-    #line 17956 "vuc.vu"
-    int64_t v_ne = vu_len(((*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&(*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17956))).f_kids, v_last, VU_L(17956))).f_kids, 2, VU_L(17956))).f_kids).len);
-    #line 17957 "vuc.vu"
-    VU_AT(VU_L(17957));
-    #line 17957 "vuc.vu"
-    {
-        #line 17957 "vuc.vu"
-        int64_t _t1 = 0; int64_t _t2 = v_ne;
-        #line 17957 "vuc.vu"
-        for (int64_t v_i = _t1; v_i < _t2; v_i++) {
-            #line 17958 "vuc.vu"
-            VU_AT(VU_L(17958));
-            #line 17958 "vuc.vu"
-            if (((vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&(*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17958))).f_kids, v_last, VU_L(17958))).f_kids, 2, VU_L(17958))).f_kids, v_i, VU_L(17958))).f_k, "range", 5)) && ({ vu_str _t3 = vu_str_lit("unordered__c", 12); bool _t4 = vu_startswith(&((*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&(*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17958))).f_kids, v_last, VU_L(17958))).f_kids, 2, VU_L(17958))).f_kids, v_i, VU_L(17958))).f_name), &(_t3)); drop_Str(&_t3); _t4; }))) {
-                #line 17959 "vuc.vu"
-                VU_AT(VU_L(17959));
-                #line 17959 "vuc.vu"
-                vu_str v_why = ({ T_G* _t5 = &(*v_g); T_Node* _t6 = &(*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&(*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17959))).f_kids, v_last, VU_L(17959))).f_kids, 2, VU_L(17959))).f_kids, v_i, VU_L(17959))); vu_str _t7 = fn_autopar_why(_t5, _t6);  _t7; });
-                #line 17960 "vuc.vu"
-                VU_AT(VU_L(17960));
-                #line 17960 "vuc.vu"
-                if (({ vu_str *_t8 = &v_why; bool _t9 = (!vu_str_eq_lit(&(*_t8), "", 0)); _t9; })) {
-                    #line 17961 "vuc.vu"
-                    VU_AT(VU_L(17961));
-                    #line 17961 "vuc.vu"
-                    (*vu_atn_L_S_Node(&(*vu_atn_L_S_Node(&(*vu_at_L_S_Node(&(*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17961))).f_kids, v_last, VU_L(17961))).f_kids, 2, VU_L(17961))).f_kids, v_i, VU_L(17961))).f_is_par = false;
-                    #line 17962 "vuc.vu"
-                    VU_AT(VU_L(17962));
-                    #line 17962 "vuc.vu"
-                    { vu_str _t12 = vu_str_lit("in place", 8); vu_str *_t13 = &(*vu_at_L_S_Node(&(*vu_atn_L_S_Node(&(*v_m).f_kids, 1, VU_L(17962))).f_kids, v_last, VU_L(17962))).f_v; drop_Str(_t13); *_t13 = _t12; }
-                    #line 17963 "vuc.vu"
-                    VU_AT(VU_L(17963));
-                    #line 17963 "vuc.vu"
-                    ({ T_G* _t14 = &(*v_g); int64_t _t15 = (*v_m).f_line; vu_str _t20 = ({ vu_str _t16 = vu_str_lit("runs in order on one thread: ", 29); vu_str _t19 = ({ vu_str *_t17 = &v_why; vu_str _t18 = vu_str_concat(&_t16, &(*_t17)); _t18; }); drop_Str(&_t16); _t19; }); fn_rep_ap__O4(_t14, _t15, _t20);  });
-                #line 17960 "vuc.vu"
-                }
-                #line 17960 "vuc.vu"
-                else {
-                    #line 17964 "vuc.vu"
-                    VU_AT(VU_L(17964));
-                    #line 17964 "vuc.vu"
-                    ({ vu_str _t21 = vu_str_lit("its chunks run on threads when the first shows the rest would take over 0.2 ms: its body can't conflict with anything", 117); fn_rep_ap(&(*v_g), (*v_m).f_line, &_t21); drop_Str(&_t21); });
-                #line 17960 "vuc.vu"
-                }
-                #line 17958 "vuc.vu"
-                drop_Str(&v_why);
-            #line 17958 "vuc.vu"
-            }
-        #line 17957 "vuc.vu"
-        }
-    #line 17957 "vuc.vu"
-    }
-}
-/* vu-part */
-VU_FN void fn_rep_ap(T_G *restrict v_g, int64_t v_line, vu_str *restrict v_note) {
-    #line 17969 "vuc.vu"
-    VU_ENTER_LEAF("rep_ap");
-    #line 17970 "vuc.vu"
-    VU_AT(VU_L(17970));
-    #line 17970 "vuc.vu"
-    if ((!(*v_g).f_rep_on)) {
-        #line 17970 "vuc.vu"
-        VU_AT(VU_L(17970));
-        #line 17970 "vuc.vu"
-        return;
-    #line 17970 "vuc.vu"
-    }
-    #line 17971 "vuc.vu"
-    VU_AT(VU_L(17971));
-    #line 17971 "vuc.vu"
-    vu_str v_inner = vu_str_lit("inside a par loop", 17);
-    #line 17972 "vuc.vu"
-    VU_AT(VU_L(17972));
-    #line 17972 "vuc.vu"
-    vu_str *_t1 = (vu_str *)1;
-    #line 17972 "vuc.vu"
-    if ((({ (uintptr_t)_t1 > 1 || (_t1 = vu_mfindv_M3_IntStr(&(*v_g).f_ap_notes, &v_line)) != NULL; }) && ({ vu_str *_t2 = &(*v_note); bool _t3 = (!vu_str_eq(&(*({ if ((uintptr_t)_t1 <= 1) _t1 = vu_mget_M3_IntStr(&(*v_g).f_ap_notes, &(int64_t){v_line}, VU_L(17972)); _t1; })), &(*_t2))); _t3; }))) {
-        #line 17973 "vuc.vu"
-        VU_AT(VU_L(17973));
-        #line 17973 "vuc.vu"
-        vu_str v_keep = ({ vu_str *_t4 = &(*v_note); vu_str _t5 = vu_str_copy(&(*_t4)); _t5; });
-        #line 17974 "vuc.vu"
-        VU_AT(VU_L(17974));
-        #line 17974 "vuc.vu"
-        if (({ vu_str *_t6 = &(*v_note); bool _t9 = ({ vu_str *_t7 = &v_inner; bool _t8 = vu_endswith(&((*_t6)), &((*_t7))); _t8; }); _t9; })) {
-            #line 17974 "vuc.vu"
-            VU_AT(VU_L(17974));
-            #line 17974 "vuc.vu"
-            { vu_str *_t11 = &v_keep; drop_Str(_t11); memset(_t11, 0, sizeof *_t11); *_t11 = vu_str_copy(&(*({ if ((uintptr_t)_t1 <= 1) _t1 = vu_mget_M3_IntStr(&(*v_g).f_ap_notes, &(int64_t){v_line}, VU_L(17974)); _t1; }))); }
-        #line 17974 "vuc.vu"
-        }
-        #line 17975 "vuc.vu"
-        VU_AT(VU_L(17975));
-        #line 17975 "vuc.vu"
-        if ((({ vu_str *_t12 = &v_keep; bool _t15 = ({ vu_str *_t13 = &v_inner; bool _t14 = vu_endswith(&((*_t12)), &((*_t13))); _t14; }); _t15; }) || ({ vu_str *_t16 = &v_keep; bool _t19 = ({ vu_str _t17 = vu_str_lit("runs on threads", 15); bool _t18 = vu_endswith(&((*_t16)), &(_t17)); drop_Str(&_t17); _t18; }); _t19; }))) {
-            #line 17975 "vuc.vu"
-            VU_AT(VU_L(17975));
-            #line 17975 "vuc.vu"
-            drop_Str(&v_keep);
-            #line 17975 "vuc.vu"
-            drop_Str(&v_inner);
-            #line 17975 "vuc.vu"
-            return;
-        #line 17975 "vuc.vu"
-        }
-        #line 17976 "vuc.vu"
-        VU_AT(VU_L(17976));
-        #line 17976 "vuc.vu"
-        { vu_str _t24 = ({ vu_str *_t20 = &v_keep; vu_str _t23 = ({ vu_str _t21 = vu_str_lit("; in order on one thread inside the chunks of a loop that runs on threads", 73); vu_str _t22 = vu_str_concat(&(*_t20), &_t21); drop_Str(&_t21); _t22; }); _t23; }); vu_mset_M3_IntStr(&(*v_g).f_ap_notes, &(int64_t){v_line}, _t24, VU_L(17976)); }
-        #line 17977 "vuc.vu"
-        VU_AT(VU_L(17977));
-        #line 17977 "vuc.vu"
-        drop_Str(&v_keep);
-        #line 17977 "vuc.vu"
-        drop_Str(&v_inner);
-        #line 17977 "vuc.vu"
-        return;
-    #line 17972 "vuc.vu"
-    }
-    #line 17978 "vuc.vu"
-    VU_AT(VU_L(17978));
-    #line 17978 "vuc.vu"
-    { vu_str _t27 = ({ vu_str *_t25 = &(*v_note); vu_str _t26 = vu_str_copy(&(*_t25)); _t26; }); vu_mset_M3_IntStr(&(*v_g).f_ap_notes, &(int64_t){v_line}, _t27, VU_L(17978)); }
-    #line 17969 "vuc.vu"
-    drop_Str(&v_inner);
-}
-/* vu-part */
-VU_FN vu_str fn_autopar_why(T_G *restrict v_g, T_Node *restrict v_pl) {
-    #line 17980 "vuc.vu"
-    VU_ENTER("autopar_why");
-    #line 17981 "vuc.vu"
-    VU_AT(VU_L(17981));
-    #line 17981 "vuc.vu"
-    if ((*v_g).f_par_on) {
-        #line 17981 "vuc.vu"
-        VU_AT(VU_L(17981));
-        #line 17981 "vuc.vu"
-        {
-            #line 17981 "vuc.vu"
-            vu_str _t1 = vu_str_lit("inside a par loop", 17);
-            #line 17981 "vuc.vu"
-            return _t1;
-        #line 17981 "vuc.vu"
-        }
-    #line 17981 "vuc.vu"
-    }
-    #line 17982 "vuc.vu"
-    VU_AT(VU_L(17982));
-    #line 17982 "vuc.vu"
-    if ((*v_g).f_par_omp) {
-        #line 17982 "vuc.vu"
-        VU_AT(VU_L(17982));
-        #line 17982 "vuc.vu"
-        {
-            #line 17982 "vuc.vu"
-            vu_str _t2 = vu_str_lit("par loops are OpenMP's here", 27);
-            #line 17982 "vuc.vu"
-            return _t2;
-        #line 17982 "vuc.vu"
-        }
-    #line 17982 "vuc.vu"
-    }
-    #line 17983 "vuc.vu"
-    VU_AT(VU_L(17983));
-    #line 17983 "vuc.vu"
-    T_Node *v_body = &(*vu_at_L_S_Node(&(*v_pl).f_kids, vu_sub(vu_len(((*v_pl).f_kids).len), 1, VU_L(17983)), VU_L(17983)));
-    #line 17984 "vuc.vu"
-    VU_AT(VU_L(17984));
-    #line 17984 "vuc.vu"
-    M3_StrBool v_decls = ({ M3_StrBool _t3 = {0};  _t3; });
-    #line 17985 "vuc.vu"
-    VU_AT(VU_L(17985));
-    #line 17985 "vuc.vu"
-    ({ T_Node* _t4 = &(*v_body); M3_StrBool* _t5 = &v_decls; fn_unord_decls(_t4, _t5);  });
-    #line 17986 "vuc.vu"
-    VU_AT(VU_L(17986));
-    #line 17986 "vuc.vu"
-    vu_str v_w = ({ T_G* _t6 = &(*v_g); T_Node* _t7 = &(*v_body); M3_StrBool* _t8 = &v_decls; vu_str _t9 = fn_ap_walk(_t6, _t7, _t8);  _t9; });
-    #line 17989 "vuc.vu"
-    VU_AT(VU_L(17989));
-    #line 17989 "vuc.vu"
-    if (({ vu_str *_t10 = &v_w; bool _t11 = (vu_str_eq_lit(&(*_t10), "", 0)); _t11; })) {
-        #line 17990 "vuc.vu"
-        VU_AT(VU_L(17990));
-        #line 17990 "vuc.vu"
-        T_Node v_q = fn_copy_node(&(*v_pl));
-        #line 17991 "vuc.vu"
-        VU_AT(VU_L(17991));
-        #line 17991 "vuc.vu"
-        v_q.f_is_par = false;
-        #line 17992 "vuc.vu"
-        VU_AT(VU_L(17992));
-        #line 17992 "vuc.vu"
-        if (({ T_G* _t14 = &(*v_g); T_Node* _t15 = &v_q; bool _t16 = fn_ph_hoists(_t14, _t15);  _t16; })) {
-            #line 17992 "vuc.vu"
-            VU_AT(VU_L(17992));
-            #line 17992 "vuc.vu"
-            {
-                #line 17992 "vuc.vu"
-                vu_str _t17 = vu_str_lit("a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it", 109);
-                #line 17992 "vuc.vu"
-                drop_S_Node(&v_q);
-                #line 17992 "vuc.vu"
-                drop_Str(&v_w);
-                #line 17992 "vuc.vu"
-                drop_M3_StrBool(&v_decls);
-                #line 17992 "vuc.vu"
-                return _t17;
-            #line 17992 "vuc.vu"
-            }
-        #line 17992 "vuc.vu"
-        }
-        #line 17989 "vuc.vu"
-        drop_S_Node(&v_q);
-    #line 17989 "vuc.vu"
-    }
-    #line 17993 "vuc.vu"
-    VU_AT(VU_L(17993));
-    #line 17993 "vuc.vu"
-    {
-        #line 17993 "vuc.vu"
-        vu_str _t18 = VU_MV(v_w);
-        #line 17993 "vuc.vu"
-        drop_M3_StrBool(&v_decls);
-        #line 17993 "vuc.vu"
-        return _t18;
-    #line 17993 "vuc.vu"
-    }
-    #line 17980 "vuc.vu"
-    __builtin_unreachable();
-}
-#include "vuc_seed_tail.h" /* 1354543390 */
+#include "vuc_seed_tail.h" /* 908816219 */
