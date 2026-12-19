@@ -551,6 +551,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.hc_names = {}
   elif pi >= 0 and not g.pre[pi].jz and not g.pre_check: g.jview = {}
   else: jview_scan(&g, node, params)
+  if g.vp_on and name in g.jlend: g.jview[g.jlend[name]] = true
   g.scopes = []
   g.live = {}
   push_scope(&g, false)
@@ -1113,6 +1114,55 @@ fn rs_returns(e: Node, var n: Int, var ok: Bool):
       return
     n = e.kids[0].kids.len
   for c in e.kids: rs_returns(c, &n, &ok)
+
+# ---- Template functions
+# A function returning Str (not failing, generic, extern or main) whose every return is a string
+# literal, at least one of them with {interpolations}, and whose body has no loop, closure, nested
+# function or task (date(d) -> "{y:04}-{m:02}-{dd:02}", money(c) -> "{c / 100}.{c % 100:02}"). Where
+# a call of it is a piece of another interpolation or of s += ..., its copy fn_f__tf(vu_str *vu_out,
+# f's parameters) is called instead: its returns append their pieces to the caller's string (tf_on:
+# s_return), so no string of its own is made, copied and freed (tf_piece).
+const TF_MAX_NODES = 300
+
+fn tf_prepare(var g: G, items: [Node]):
+  if g.memo == "train": return
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii: continue
+    if g.fns[it.name].fails or g.fns[it.name].ret != "Str": continue
+    var count = 0
+    var interp = false
+    if tf_body_ok(it.kids[1], &count, &interp) and interp and count <= TF_MAX_NODES: g.tf_ok[it.name] = true
+
+fn tf_body_ok(e: Node, var count: Int, var interp: Bool) -> Bool:
+  count += 1
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "while" or k == "range" or k == "each" or k == "select" or k == "compr" or k == "try" or k == "fail" or k == "break" or k == "continue": return false
+  if k == "return":
+    if e.kids.len != 1 or e.kids[0].k != "str": return false
+    if not all_text(e.kids[0]): interp = true
+  for c in e.kids:
+    if not tf_body_ok(c, &count, &interp): return false
+  return true
+
+# fn_f__tf(vu_str *vu_out, f's parameters): f with its returns appending to *vu_out (tf_on: s_return)
+fn gen_tf_copies(var g: G, items: [Node], var ti: Int):
+  while ti < g.tf_want.len:
+    let name = g.tf_want[ti] + ""
+    ti += 1
+    g.tf_on = true
+    gen_fn(&g, items, name)
+    g.tf_on = false
+    let sig = g.sigs.pop()
+    let body = g.bodies.pop()
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    let ps = sig[at + head.len..sig.len - 1]
+    var np = "vu_str *vu_out"
+    if ps != "void": np = np + ", " + ps
+    g.sigs.push("static void fn_" + name + "__tf(" + np + ")")
+    g.bodies.push(body)
 
 # fn_f__rs(T *vu_o, f's parameters): f with its returns writing into vu_o (rs_out: s_return)
 fn gen_rs_copies(var g: G, items: [Node], var ri: Int):
@@ -3942,9 +3992,10 @@ fn pbuild_ok(g: G) -> Bool:
 # The lengths of what build's queue grows, merged by pbuild: [sigs, bodies, types, cp_types, jtypes,
 # vf_fns, rs_want, vl_want, vr_want, spawned, fn_queue, nc_keys, struct_order, lam_ids, kspecs, fgen,
 # lam_syms, thunks, eq_types, err_enums], and the program's counts of functions made from blocks
-# (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq)
+# (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq),
+# then tf_want
 fn pb_lens(g: G) -> [Int]:
-  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs]
+  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.tf_want.len]
 
 # The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
 fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
@@ -4253,6 +4304,10 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vf_fns[k] in g.vf_set):
       g.vf_set[w.vf_fns[k]] = true
       g.vf_fns.push(w.vf_fns[k] + "")
+  for k in a[24]..b[24]:
+    if not (w.tf_want[k] in g.tf_done):
+      g.tf_done[w.tf_want[k]] = true
+      g.tf_want.push(w.tf_want[k] + "")
   for k in a[6]..b[6]:
     if not (w.rs_want[k] in g.rs_done):
       g.rs_done[w.rs_want[k]] = true
@@ -4359,10 +4414,12 @@ fn build(var g: G, items: [Node]) -> [Str]:
     len_prepare(&g, items)
     nl_prepare(&g, items)
     rs_prepare(&g, items)
+    tf_prepare(&g, items)
     onecall_prepare(&g, items)
     vr_prepare(&g, items)
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
     vl_prepare(&g, items)
+    jlend_prepare(&g, items)
     vp_prepare(&g, items)
     wp_prepare(&g, items)
     if g.wp_dump != "":
@@ -4393,15 +4450,19 @@ fn build(var g: G, items: [Node]) -> [Str]:
   var ri = 0
   var wi = 0
   var li = 0
+  var ti = 0
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
   gen_tried_copies(&g, items, &vi)
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
@@ -4414,6 +4475,71 @@ fn build(var g: G, items: [Node]) -> [Str]:
     swap(&g.consts_c, &consts)
     return []
   return build_c(&g, items, consts)
+
+# A short leaf that folds bytes between two parameter bounds is often
+# called with fixed offsets into a larger string. Inlining lets the C
+# optimizer see those offsets and any preceding length check together,
+# even across parts of a split build. Keep bounds and overflow checks in
+# the generated body. The ordinary C simplifier removes only proven ones.
+fn byte_span(g: G, item: Node, name: Str, body: Str) -> Bool:
+  if item.k != "fn" or item.op != "" or item.name != name or item.kids.len < 2: return false
+  let f = g.fns[name]
+  if f.ret != "Int" or f.fails or f.params.len != 3: return false
+  for p in f.params:
+    if p.is_var or p.is_own: return false
+  let ps = f.params
+  if ps[0].ty != "Str" and ps[0].ty != "[Byte]": return false
+  if ps[1].ty != "Int" or ps[2].ty != "Int": return false
+  let b = item.kids[1]
+  if b.kids.len != 3 or not bulk_init(b.kids[0]) or b.kids[2].k != "return": return false
+  let lp = b.kids[1]
+  if lp.k != "range" or lp.flag or lp.flag2 or lp.is_par or lp.kids.len != 3: return false
+  if not nl_is(lp.kids[0], ps[1].name) or not nl_is(lp.kids[1], ps[2].name): return false
+  if node_count(b, 0) > 48 or "fn_" in body or "jmp" in body: return false
+  return byte_span_read(b, lp.name, ps[0].name) == 1
+
+# A scalar expression or statement (0), with a byte read (1), or
+# unsuitable (2). No calls other than the builtin conversion.
+fn byte_span_read(e: Node, i: Str, src: Str) -> Int:
+  if bulk_at(e, i) and nl_is(e.kids[0], src): return 1
+  if e.k == "call":
+    if e.kids.len != 2 or not nl_is(e.kids[0], "int"): return 2
+  elif not (e.k in ["name", "int", "char", "bin", "un", "let", "assign", "arg", "return", "if", "block", "range"]): return 2
+  var bits = 0
+  for k in e.kids: bits = bits | byte_span_read(k, i, src)
+  return bits
+
+# Only when some call supplies a short, fixed interval. Leave dynamic-only
+# helpers to the C compiler, and skip the call scan without candidates.
+fn byte_span_hints(g: G, items: [Node], var sigs: [Str]):
+  if g.lean or g.bulk_off: return
+  var candidates: {Str: Int} = {}
+  for i in 0..sigs.len:
+    if not sigs[i].startswith("VU_FN int64_t fn_"): continue
+    let cname = c_fn_name(sigs[i])
+    if not cname.startswith("fn_"): continue
+    let name = cname[3..cname.len]
+    if not (name in g.fns): continue
+    let ii = g.fns[name].item
+    if ii >= 0 and byte_span(g, items[ii], name, g.bodies[i]): candidates[name] = i
+  for item in items:
+    if candidates.len == 0: break
+    byte_span_calls(item, &candidates, &sigs)
+
+fn byte_span_calls(n: Node, var candidates: {Str: Int}, var sigs: [Str]):
+  if n.k == "call" and n.kids.len == 4 and n.kids[0].k == "name" and n.kids[0].name in candidates:
+    let a = n.kids[2]
+    let b = n.kids[3]
+    if a.name == "" and b.name == "" and a.kids.len == 1 and b.kids.len == 1:
+      let lo = a.kids[0]
+      let hi = b.kids[0]
+      if lo.k == "int" and hi.k == "int" and not lo.big and not hi.big and hi.ival > lo.ival and hi.ival - lo.ival <= 16:
+        let i = candidates[n.kids[0].name]
+        sigs[i] = "VU_FNI __attribute__((always_inline)) " + sigs[i][6..sigs[i].len]
+        candidates.remove(n.kids[0].name)
+  for k in n.kids:
+    if candidates.len == 0: break
+    if k.kids.len > 0: byte_span_calls(k, &candidates, &sigs)
 
 # The C file from what build generated (its functions, types, constants: consts).
 fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
@@ -4647,6 +4773,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   else:
     par for i in 0..g.sigs.len:
       vcs[i] = vis_clone(g.sigs[i], g.bodies[i])
+  byte_span_hints(g, items, &vcs)
   var lvcs: {Int: Str} = {}
   for k in 1..nlam + 1:
     if k in g.lam_sigs: lvcs[k] = vis_clone(g.lam_sigs[k], g.lam_bodies[k])

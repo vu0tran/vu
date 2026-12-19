@@ -1472,7 +1472,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vr_done[name] = true
       g.vr_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
-  if spawn_line == 0 and g.vp_ids.get(e.id, false) and name in g.vp_ok:
+  if spawn_line == 0 and ((g.vp_ids.get(e.id, false) and name in g.vp_ok) or (name in g.jlend and e.id in g.jview)):
     # (its result's pieces of a parameter may be views: the lending copy, vp_prepare; asked for through
     # vr_want, as name#vp)
     let key = name + "#vp"
@@ -3165,6 +3165,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
   var drops: [Str] = []
   var arms: [Str] = []
   var need: [Str] = []
+  var ordered: [Str] = []
   for i in 0..fs.len:
     let f = fs[i].name
     let ft = fs[i].ty
@@ -3187,6 +3188,12 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       if n32: call = "vu_jchk_I32(j)"
     var seen = ""
     if keep or not opt: seen = " s{i} = true;"
+    # Common prefix in declaration order. Compare the separator and the
+    # complete key before advancing. A different order or whitespace resumes
+    # dispatch at exactly this byte with all seen flags and owned values intact.
+    if sn != "" and not check and fs.len <= 16:
+      let key = ("" if i == 0 else ",") + "\"" + f + "\":"
+      ordered.push("if (j->end - j->p < {key.len} || memcmp(j->p, " + cstr(key) + ", {key.len})) goto scan; j->p += {key.len}; if (!" + call + ") {{ vu_jpath(j, " + jlit(f) + ", 0); goto fail; }}" + seen + " nx = {i + 1};")
     arms.push("case {i}: " + again + "if (!" + call + ") {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }}" + seen + " nx = {i + 1}; break;")
     if not opt: need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
   arms.push("default: if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
@@ -3215,7 +3222,9 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       learn = " if (field >= 0) pred[nx] = (unsigned char)(field+1);"
     # (and a '}' right after the last value ends the object here, as vu_jobj_key would)
     dispatch = "int field = -1; int guess = " + guess + "; const uint8_t *p = j->p; if (p < j->end && *p == '}}') {{ j->p = p + 1; j->depth--; break; }} if (first || (p < j->end && *p == ',')) {{ if (!first) p++; if (p < j->end && *p <= ' ') {{ while (p < j->end && vu_jisws(*p)) p++; }} int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + learn + " }}"
-  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
+  var prefix = ""
+  if ordered.len > 0: prefix = join(ordered, " ") + " scan: "
+  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; " + prefix + "for (bool first = nx == 0;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 # ---------------------------------------------------------------------------- from_json's strings as views
 # A string with no escapes can be a view of the text from_json reads (vu_jp.views: its bytes, not a
@@ -3231,6 +3240,75 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
 type Jz:
   taint: {Str: Str}   # names that may hold o's strings -> their type ("" when not known)
   ok, grew: Bool
+
+# A decoder can lend from its input through a single call boundary. Only
+# accept a direct decode of the sole borrowed parameter, optional guards
+# returning nil and a return of the decoded value. No other store or call.
+fn jlend_nil(e: Node) -> Bool:
+  return e.k == "return" and e.kids.len == 1 and e.kids[0].k == "nil"
+
+fn jlend_guard(e: Node) -> Bool:
+  if e.k != "field" and e.k != "name" and e.k != "int" and e.k != "nil" and e.k != "bin" and e.k != "bool": return false
+  for c in e.kids:
+    if not jlend_guard(c): return false
+  return true
+
+fn jlend_prepare(var g: G, items: [Node]):
+  var found: {Str: Int} = {}
+  for i in 0..items.len:
+    let f = items[i]
+    if f.k != "fn" or f.kids.len < 2 or f.op == "extern" or f.op == "sig" or f.name in g.gfn_nodes or not (f.name in g.fns): continue
+    let sig = g.fns[f.name]
+    if sig.item != i or sig.params.len != 1 or not sig.ret.endswith("?"): continue
+    let p = sig.params[0]
+    if p.ty != "Str" or p.is_own or p.is_var: continue
+    let body = f.kids[1].kids
+    if body.len < 2: continue
+    let b = body[0]
+    if b.k != "let" or b.flag or b.kids.len != 1 or b.name == p.name: continue
+    let init = b.kids[0]
+    if init.k != "orelse" or not init.flag or init.kids.len != 2 or not jlend_nil(init.kids[1]): continue
+    let call = init.kids[0]
+    if call.k != "call" or call.kids.len != 3 or not nl_is(call.kids[0], "from_json"): continue
+    if call.kids[1].kids.len != 1 or not nl_is(call.kids[1].kids[0], p.name): continue
+    let last = body[body.len - 1]
+    if last.k != "return" or last.kids.len != 1 or not nl_is(last.kids[0], b.name): continue
+    var ok = true
+    for j in 1..body.len - 1:
+      let a = body[j]
+      if a.k != "if" or a.flag2 or a.kids.len != 2 or not jlend_guard(a.kids[0]) or a.kids[1].kids.len != 1 or not jlend_nil(a.kids[1].kids[0]): ok = false
+    if ok: found[f.name] = call.id
+  g.jlend = found
+
+# if x = decode(text): ... . The caller holds a read-only reference to
+# text throughout the arm. Apply the same escape rules to the arm as to
+# a local from_json, including every name bound from x. The usual owning
+# decoder remains available at all other call sites.
+fn jlend_if(var g: G, n: Node):
+  let c = n.kids[0]
+  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "name" or c.kids[1].kids.len != 1: return
+  let f = c.kids[0].name
+  if not (f in g.jlend) or lookup(g, f) >= 0 or c.kids[1].flag: return
+  let x = c.kids[1].kids[0]
+  if x.k != "name": return
+  let v = lookup(g, x.name)
+  if v < 0 or g.vars[v].ty != "Str" or g.vars[v].mutable or not g.vars[v].ptr: return
+  if g.vars[v].kind != "param" and g.vars[v].kind != "ref": return
+  let arm = n.kids[1]
+  if mentions_name(arm, x.name): return
+  var decls: {Str: Int} = {}
+  decls[n.name] = 1
+  jz_decls(arm, &decls)
+  for _, count in decls:
+    if count > 1: return
+  var st = Jz({}, true, true)
+  st.taint[n.name] = inner_of(g.fns[f].ret)
+  var rounds = 0
+  while st.grew and st.ok and rounds < 20:
+    st.grew = false
+    rounds += 1
+    jz(g, arm, true, &st)
+  if st.ok and not st.grew: g.jview[c.id] = true
 
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}

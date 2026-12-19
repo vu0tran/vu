@@ -4362,6 +4362,18 @@ fn s_return(var g: G, n: Node) -> Bool:
     emit(&g, "return;")
     close(&g)
     return true
+  if g.tf_on and ret == "Str" and n.kids[0].k == "str":
+    # (a template function's copy, gen_tf_copies: the pieces appended to the caller's string, then the drops)
+    open(&g, "{{")
+    let x = n.kids[0]
+    if all_text(x):
+      let text = text_of(x)
+      if text.len > 0: emit(&g, "vu_str_room(vu_out, {text.len}); vu_str_put(vu_out, (const uint8_t *)" + cstr(text) + ", {text.len});")
+    else: append_interp(&g, x, "(*vu_out)")
+    emit_drops_from(&g, 0)
+    emit(&g, "return;")
+    close(&g)
+    return true
   var lent = ""
   if g.vr_on and ret == "Str" and not g.fails and g.boxret == "":
     let x = n.kids[0]
@@ -4925,7 +4937,7 @@ fn pf_ivars(c: Str) -> [Str]:
 # declared again in an inner block ("" when one isn't a variable here)
 fn pf_key_of(g: G, mc: Str, kn: Str) -> Str:
   let rv = lookup(g, pf_root(mc))
-  let kv = lookup(g, kn)
+  let kv = lookup(g, pf_root(kn))
   if rv < 0 or kv < 0: return ""
   var key = "{rv}|"
   for s in pf_steps(mc):
@@ -4934,17 +4946,20 @@ fn pf_key_of(g: G, mc: Str, kn: Str) -> Str:
       if iv < 0: return ""
       key = key + "[{iv}]"
     else: key = key + s
-  return key + "|{kv}"
+  return key + "|{kv}" + kn[pf_root(kn).len..kn.len]
 
 # The pairs e reads ("chain|key" -> uses; w: the weight of one, 2 inside a loop)
 fn pf_count(e: Node, w: Int, var out: {Str: Int}):
   if e.k == "lambda" or e.k == "fnstmt": return
-  if e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name":
+  # (the key: a variable, or a chain of fields of one, `it.sku`)
+  if e.k == "bin" and e.op == "in" and e.kids.len == 2 and key_chain(e.kids[0]) != "":
     let c = pf_chain(e.kids[1])
-    if c != "": out[c + "|" + e.kids[0].name] = out.get(c + "|" + e.kids[0].name, 0) + w
-  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name":
+    let kc = key_chain(e.kids[0])
+    if c != "": out[c + "|" + kc] = out.get(c + "|" + kc, 0) + w
+  if e.k == "index" and e.kids.len == 2 and key_chain(e.kids[1]) != "":
     let c = pf_chain(e.kids[0])
-    if c != "": out[c + "|" + e.kids[1].name] = out.get(c + "|" + e.kids[1].name, 0) + w
+    let kc = key_chain(e.kids[1])
+    if c != "": out[c + "|" + kc] = out.get(c + "|" + kc, 0) + w
   if e.k == "assign" and e.op == "=" and e.kids.len == 2 and e.kids[0].k == "index":
     # (m[k] = v: an insert does its own probe; only what's inside the target is read)
     for x in e.kids[0].kids: pf_count(x, w, &out)
@@ -4982,7 +4997,7 @@ fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
   let rn = root_name_node(t)
   if rn == "": return false
   # (the key, or a variable the chain indexes a map by)
-  if rn == k or rn in pf_ivars(mc): return true
+  if rn == pf_root(k) or rn in pf_ivars(mc): return true
   if rn != r: return false
   # (the accessors from the root: ".f" fields, "[n]" for an index by name n, "[" any other)
   var path: [Str] = []
@@ -5021,7 +5036,7 @@ fn pf_w(g: G, e: Node, r: Str, mc: Str, k: Str, kd: Str) -> Bool:
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
     let x = e.kids[0].kids[0]
     let rn = root_name_node(x)
-    if rn != "" and (rn == r or rn == k or rn in pf_ivars(mc)):
+    if rn != "" and (rn == r or rn == pf_root(k) or rn in pf_ivars(mc)):
       var ro = false
       if pf_chain(x) == mc: ro = pf_ro_call(g, e.kids[0], "map")
       elif x.k == "name" and rn == k: ro = pf_ro_call(g, e.kids[0], kd)
@@ -5072,9 +5087,12 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     let mc = p[0..bar]
     let kn = p[bar + 1..p.len]
     let rv = lookup(g, pf_root(mc))
-    let kv = lookup(g, kn)
+    let kv = lookup(g, pf_root(kn))
     if rv < 0 or kv < 0: continue
-    let kd = tkind(g, g.vars[kv].ty)
+    # (a key that is a chain of fields: its type through them; only a variable's methods may read it)
+    let kt = g.vars[kv].ty + "" if pf_root(kn) == kn else pf_type(g, kv, kn)
+    if kt == "": continue
+    let kd = tkind(g, kt) if pf_root(kn) == kn else ""
     # (not at a statement whose lookups would be plain: a later one may open it)
     if pf_stmt_w(g, st, pf_root(mc), mc, kn, kd) == 2: continue
     let key = pf_key_of(g, mc, kn)
@@ -5083,7 +5101,7 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     # while it runs) doesn't stop a fresh one for this block, whose statements come after that change)
     if pf_live(g, key): continue
     let mt = pf_type(g, rv, mc)
-    if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_key(mt) != g.vars[kv].ty: continue
+    if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_key(mt) != kt: continue
     let ev = tmp(&g)
     let vt = ct(g, map_val(mt))
     emit(&g, vt + " *" + ev + " = (" + vt + " *)1;")
@@ -5100,10 +5118,12 @@ fn pf_live(g: G, key: Str) -> Bool:
 
 # The entry pointer for m[k] (map node me, key node ke), "" when none is kept or it is off here
 fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
-  if g.pf_key.len == 0 or g.par_on or ke.k != "name": return ""
+  if g.pf_key.len == 0 or g.par_on: return ""
+  let kc = key_chain(ke)
+  if kc == "": return ""
   let mc = pf_chain(me)
   if mc == "": return ""
-  let key = pf_key_of(g, mc, ke.name)
+  let key = pf_key_of(g, mc, kc)
   if key == "": return ""
   for i in 0..g.pf_key.len:
     if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
@@ -5151,6 +5171,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   push_scope(&g, false)
   # (if v = opt and cond: kids[0] is a "letand": the optional, then the condition, read with v bound)
   let la = n.kids[0].k == "letand"
+  if not la and not n.flag and g.jlend.len > 0: jlend_if(&g, n)
   var r = GR("", "", no_place())
   if la: r = gen(&g, n.kids[0].kids[0], "")
   else: r = gen(&g, n.kids[0], "")
@@ -5946,6 +5967,7 @@ fn cpu_range(var g: G, n: Node) -> Bool:
       let lk = body.kids[body.kids.len - 1].k if body.kids.len > 0 else ""
       let once = lk == "return" or lk == "fail" or lk == "break"
       if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60 and not once: header = "VU_UNROLL16 " + header
+    elif byte_fold(g, n): header = "VU_UNROLL_LEN(8) " + header
     elif g.const_len.len > 0 and node_count(body, 0) <= 600:
       # in a copy for a list's one length L (length specialization): a loop over that list has at most
       # L passes, known to the C compiler once it propagates the constant, so unrolling it L times
@@ -11901,6 +11923,23 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
   if rhs.k == "bin" and rhs.op == "+":
     let ops = str_chain(&g, rhs)
     if ops.len < 2: return false
+    var any_tf = false
+    for x in ops:
+      if tf_call(g, x): any_tf = true
+    if any_tf:
+      # (a template function's call among them: each piece appended in turn, the call's by its copy, tf_piece)
+      var sl: [Str] = []
+      for x in ops:
+        if x.k == "str" and all_text(x):
+          let text = text_of(x)
+          if text.len > 0: sl.push("vu_str_room(&" + target + ", {text.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(text) + ", {text.len});")
+        elif tf_call(g, x): sl.push(tf_piece(&g, x, target))
+        else:
+          let b = bw_begin(&g, x, "")
+          let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
+          sl.push(r.code + ";")
+      emit(&g, "{{ " + join(sl, " ") + " }}")
+      return true
     # (a literal piece is put with its length known to the C compiler, with no temporary)
     var bs: [Bw] = []
     var lit: [Bool] = []
@@ -11943,6 +11982,11 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
   if rhs.k == "str" and not all_text(rhs):
     append_interp(&g, rhs, target)
     return true
+  if tf_call(g, rhs):
+    # (s += f(x) of a template function: its pieces appended to s, tf_piece)
+    let tc = tf_piece(&g, rhs, target)
+    emit(&g, tc)
+    return true
   return false
 
 # s += "...{x}...": each piece put into s
@@ -11954,6 +11998,8 @@ fn append_interp(var g: G, rhs: Node, target: Str):
     let sp = part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str"
     plain.push(sp)
     if part.k != "text" and not sp: all_plain = false
+    # (a template function's call appends its own pieces: tf_piece)
+    if part.k != "text" and sp and tf_call(g, part.kids[0]): all_plain = false
   # (at most APPEND_PIECES_MAX pieces that aren't text: each one's borrow wraps the call in another
   # ({ ... }), and the seed is compiled without -fbracket-depth, whose default limit is 256)
   var nvals = 0
@@ -11971,6 +12017,9 @@ fn append_interp(var g: G, rhs: Node, target: Str):
     let x = part.kids[0]
     if not plain[pi] and fmt_padded(&g, part):
       sl.push(fmt_pad_piece(&g, part, target))
+      continue
+    if plain[pi] and tf_call(g, x):
+      sl.push(tf_piece(&g, x, target))
       continue
     if plain[pi]:
       let b = bw_begin(&g, x, "")

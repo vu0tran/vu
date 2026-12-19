@@ -893,8 +893,19 @@ fn search(r: Regex, s: Str) -> Match?:
 fn prefix(r: Regex, s: Str) -> Match?:
   return search_from(r, s, 0, -1, true, false)
 
+# A straight run of consuming instructions between the two outer saves.
+# All other instructions have empty masks. A miss needs the full matcher
+# because of jumps, alternatives, assertions and non-ASCII code points.
+fn straight_match(masks: [Int], s: Str) -> Bool:
+  for i in 0..s.len:
+    let c = int(s[i])
+    if c >= 128 or ((masks[2 +% (i *% 2) +% (c >> 6)] >> (c & 63)) & 1) == 0: return false
+  return true
+
 # A match of all of s (Python's re.fullmatch).
 fn fullmatch(r: Regex, s: Str) -> Match?:
+  if r.dfa and r.ngroups == 0 and r.prog.len - 3 == s.len and straight_match(r.amask, s):
+    return Match(0, s.len, [])
   return search_from(r, s, 0, -1, true, true)
 
 # Group k of m (0: the whole match) as text, or nil if it didn't take part.
@@ -1715,14 +1726,84 @@ fn groups_of(r: Regex, s: Str, start: Int, end: Int, no_empty_at: Int, full: Boo
     return Match(start, end, groups)
   return vm_search(r, s, start, no_empty_at, true, full)
 
+# Try the first viable start without an undo stack. Take a second branch
+# only when the first provably cannot consume its first one or two bytes.
+# If this path does not match, leave the ordinary bounded search in charge.
+fn short_path(r: Regex, s: Str, start: Int) -> Match?:
+  var groups = [-1] * (r.nslots - 2)
+  var pc = 1
+  var pos = start
+  var budget = 128
+  while budget > 0:
+    budget -= 1
+    let ins = r.prog[pc]
+    if ins.op == SAVE:
+      if ins.a == 1: return Match(start, pos, groups)
+      groups[ins.a - 2] = pos
+      pc +%= 1
+    elif ins.op == SPLIT:
+      let next = ins.a
+      let op = r.prog[next].op
+      if op < CHAR or op > CLASS: return nil
+      if r.star[pc]:
+        let lo = r.amask[2 *% next]
+        let hi = r.amask[2 *% next +% 1]
+        while pos < s.len:
+          let c = int(s[pos])
+          if c >= 128: return nil
+          if (((lo if c < 64 else hi) >> (c & 63)) & 1) == 0: break
+          pos +%= 1
+        pc = ins.b
+        continue
+      pc = ins.b
+      if pos >= s.len: continue
+      let c = int(s[pos])
+      if c >= 128: return nil
+      if ((r.amask[2 *% next +% (c >> 6)] >> (c & 63)) & 1) == 0: continue
+      let op2 = r.prog[next + 1].op
+      if op2 >= CHAR and op2 <= CLASS:
+        if pos + 1 >= s.len: continue
+        let d = int(s[pos + 1])
+        if d >= 128: return nil
+        if ((r.amask[2 *% (next +% 1) +% (d >> 6)] >> (d & 63)) & 1) == 0: continue
+        pos +%= 2
+        pc = next +% 2
+      else:
+        pos +%= 1
+        pc = next +% 1
+    elif ins.op == JMP: pc = ins.a
+    elif ins.op == EOL:
+      if pos != s.len and (pos != s.len - 1 or s[pos] != '\n'): return nil
+      pc +%= 1
+    elif ins.op == BOL:
+      if pos != 0: return nil
+      pc +%= 1
+    elif ins.op >= CHAR and ins.op <= CLASS:
+      while true:
+        if pos >= s.len: return nil
+        let c = int(s[pos])
+        if c >= 128: return nil
+        if ((r.amask[2 *% pc +% (c >> 6)] >> (c & 63)) & 1) == 0: return nil
+        pc +%= 1
+        pos +%= 1
+        if r.entry[pc] != -2: break
+    else: return nil
+  return nil
+
+
 # search_from's way for a short text when the groups are wanted (what the DFAs can't give): the
 # backtracking of groups_of tried at each place a match can start, from `from` on (only there when
 # anchored), its marks kept from one place to the next (a way that failed from one fails from all).
 # nil when there's no match; the caller checks it's short (r.nentry * (s.len - from + 1) marks).
 fn bt_search(r: Regex, s: Str, from: Int, anchored: Bool) -> Match?:
   let span = s.len - from + 1
-  var w = bt_work(r, span)
   var st = from
+  if not anchored:
+    while st < s.len and not r.first[int(s[st])]: st += 1
+  if st < s.len:
+    let fast = short_path(r, s, st)
+    if fast != nil: return fast
+  var w = bt_work(r, span)
   while true:
     if not anchored:
       # (to the next byte a match can start at: never a UTF-8 continuation byte, unless every byte is
