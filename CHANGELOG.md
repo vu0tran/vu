@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Checks that only give up are unlikely (pipeline parse and validate -0.31G)
+
+`if c: return nil` and `if c: fail "..."` now compile as `if (__builtin_expect(c, 0))`. clang's static
+branch odds count each such check at a function's start as an even chance, so after a few of them the
+rest of the function looked cold, and calls there got the cold call threshold for inlining (45, not
+250). bench/pipeline's parse_ts (six `return nil` checks, then `digits(ts, 0, 4)` and five more calls)
+left all six calls out of line; they're inlined now. bench/pipeline at 1M orders: 27.15G -> 26.86G
+instructions, stages 1-2 17.04G -> 16.73G; a loop of 1M parse_ts calls 182M -> 171M. bench/llm,
+workloads and mem: the C differs for llm calc, workloads log_size and mem rays only, all within
+0.2%. (Against vu-agent-r 5bfcdca2c, best of 3; checksums the same.)
+
+Also tried: the same hint for `x else return` / `else fail` (an optional or a failing call's
+fallback that leaves): no measurable change on the pipeline or the compiler checking itself. Not kept.
+
+**Attack rounds.** Tests 6907-6908: give-up checks taken on most calls, conditions with calls that
+print (once each, in order), and/or chains, checks in loops, nested blocks, generic functions, calls
+through a function value, a recursion giving up from deep inside, failures caught by else and by
+match. Round 1 and round 2: nothing.
+
 ## Lent strings: only the parameters a lent return reads are roots (pipeline generate -1.1G)
 
 A lending function's view in its caller (`let region = pick(&rng, REGIONS)`, pick returning `xs[i]`)

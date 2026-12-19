@@ -14492,6 +14492,7 @@ VU_FN int64_t fn_pf_w_or2(T_G *restrict v_g, T_Node *restrict v_st, vu_str *rest
 VU_FN void fn_pf_open(T_G *restrict v_g, T_Node *restrict v_st, L_Str *restrict v_firsts);
 VU_FN VU_CLONE bool fn_pf_live(T_G *restrict v_g, vu_str *restrict v_key);
 VU_FN VU_CLONE vu_str fn_pf_ptr(T_G *restrict v_g, T_Node *restrict v_me, T_Node *restrict v_ke);
+VU_FN bool fn_fails_out(T_Node *restrict v_b);
 VU_FN void fn_if_chain(T_G *restrict v_g, T_Node *restrict v_n, L_S_Snap *restrict v_ends);
 VU_FN void fn_else_part(T_G *restrict v_g, T_Node *restrict v_n, L_S_Snap *restrict v_ends);
 VU_FN void fn_else_open(T_G *restrict v_g, T_Node *restrict v_n, L_S_Snap *restrict v_ends, vu_str *restrict v_head);
@@ -125685,7 +125686,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11176 "vuc.vu"
     VU_AT(VU_L(11176));
     #line 11176 "vuc.vu"
-    if (((!vu_str_eq_lit(&(*v_e).f_k, "call", 4)) || (!vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(11176))).f_k, "field", 5)))) {
+    if (__builtin_expect(!!(((!vu_str_eq_lit(&(*v_e).f_k, "call", 4)) || (!vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(11176))).f_k, "field", 5)))), 0)) {
         #line 11176 "vuc.vu"
         VU_AT(VU_L(11176));
         #line 11176 "vuc.vu"
@@ -125705,7 +125706,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11178 "vuc.vu"
     VU_AT(VU_L(11178));
     #line 11178 "vuc.vu"
-    if (((vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_f).f_kids, 0, VU_L(11178))).f_k, "name", 4)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_f).f_kids, 0, VU_L(11178))).f_name, "", 0)))) {
+    if (__builtin_expect(!!(((vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_f).f_kids, 0, VU_L(11178))).f_k, "name", 4)) && (vu_str_eq_lit(&(*vu_atn_L_S_Node(&(*v_f).f_kids, 0, VU_L(11178))).f_name, "", 0)))), 0)) {
         #line 11178 "vuc.vu"
         VU_AT(VU_L(11178));
         #line 11178 "vuc.vu"
@@ -125725,7 +125726,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11180 "vuc.vu"
     VU_AT(VU_L(11180));
     #line 11180 "vuc.vu"
-    if (({ vu_str *_t3 = &v_rt; bool _t4 = (vu_str_eq_lit(&(*_t3), "", 0)); _t4; })) {
+    if (__builtin_expect(!!(({ vu_str *_t3 = &v_rt; bool _t4 = (vu_str_eq_lit(&(*_t3), "", 0)); _t4; })), 0)) {
         #line 11180 "vuc.vu"
         VU_AT(VU_L(11180));
         #line 11180 "vuc.vu"
@@ -125747,7 +125748,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11182 "vuc.vu"
     VU_AT(VU_L(11182));
     #line 11182 "vuc.vu"
-    if ((((((((((((({ vu_str *_t9 = &v_kd; bool _t10 = (vu_str_eq_lit(&(*_t9), "cap", 3)); _t10; }) || ({ vu_str *_t11 = &v_kd; bool _t12 = (vu_str_eq_lit(&(*_t11), "chan", 4)); _t12; })) || ({ vu_str *_t13 = &v_kd; bool _t14 = (vu_str_eq_lit(&(*_t13), "shared", 6)); _t14; })) || ({ vu_str *_t15 = &v_kd; bool _t16 = (vu_str_eq_lit(&(*_t15), "memo", 4)); _t16; })) || ({ vu_str *_t17 = &v_kd; bool _t18 = (vu_str_eq_lit(&(*_t17), "smap", 4)); _t18; })) || ({ vu_str *_t19 = &v_kd; bool _t20 = (vu_str_eq_lit(&(*_t19), "ext", 3)); _t20; })) || ({ vu_str *_t21 = &v_kd; bool _t22 = (vu_str_eq_lit(&(*_t21), "fn", 2)); _t22; })) || ({ vu_str *_t23 = &v_kd; bool _t24 = (vu_str_eq_lit(&(*_t23), "lfn", 3)); _t24; })) || ({ vu_str *_t25 = &v_kd; bool _t26 = (vu_str_eq_lit(&(*_t25), "opt", 3)); _t26; })) || ({ vu_str *_t27 = &v_kd; bool _t28 = (vu_str_eq_lit(&(*_t27), "res", 3)); _t28; })) || ({ vu_str *_t29 = &v_kd; bool _t30 = (vu_str_eq_lit(&(*_t29), "void", 4)); _t30; })) || ({ vu_str *_t31 = &v_kd; bool _t32 = (vu_str_eq_lit(&(*_t31), "nil", 3)); _t32; }))) {
+    if (__builtin_expect(!!((((((((((((({ vu_str *_t9 = &v_kd; bool _t10 = (vu_str_eq_lit(&(*_t9), "cap", 3)); _t10; }) || ({ vu_str *_t11 = &v_kd; bool _t12 = (vu_str_eq_lit(&(*_t11), "chan", 4)); _t12; })) || ({ vu_str *_t13 = &v_kd; bool _t14 = (vu_str_eq_lit(&(*_t13), "shared", 6)); _t14; })) || ({ vu_str *_t15 = &v_kd; bool _t16 = (vu_str_eq_lit(&(*_t15), "memo", 4)); _t16; })) || ({ vu_str *_t17 = &v_kd; bool _t18 = (vu_str_eq_lit(&(*_t17), "smap", 4)); _t18; })) || ({ vu_str *_t19 = &v_kd; bool _t20 = (vu_str_eq_lit(&(*_t19), "ext", 3)); _t20; })) || ({ vu_str *_t21 = &v_kd; bool _t22 = (vu_str_eq_lit(&(*_t21), "fn", 2)); _t22; })) || ({ vu_str *_t23 = &v_kd; bool _t24 = (vu_str_eq_lit(&(*_t23), "lfn", 3)); _t24; })) || ({ vu_str *_t25 = &v_kd; bool _t26 = (vu_str_eq_lit(&(*_t25), "opt", 3)); _t26; })) || ({ vu_str *_t27 = &v_kd; bool _t28 = (vu_str_eq_lit(&(*_t27), "res", 3)); _t28; })) || ({ vu_str *_t29 = &v_kd; bool _t30 = (vu_str_eq_lit(&(*_t29), "void", 4)); _t30; })) || ({ vu_str *_t31 = &v_kd; bool _t32 = (vu_str_eq_lit(&(*_t31), "nil", 3)); _t32; }))), 0)) {
         #line 11182 "vuc.vu"
         VU_AT(VU_L(11182));
         #line 11182 "vuc.vu"
@@ -125767,7 +125768,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11183 "vuc.vu"
     VU_AT(VU_L(11183));
     #line 11183 "vuc.vu"
-    if ((({ vu_str* _t34 = &v_kd; vu_str* _t35 = &(*v_f).f_name; bool _t36 = fn_builtin_method(_t34, _t35);  _t36; }) || ((vu_str_eq_lit(&(*v_f).f_name, "add", 3)) && fn_is_set(&v_rt)))) {
+    if (__builtin_expect(!!((({ vu_str* _t34 = &v_kd; vu_str* _t35 = &(*v_f).f_name; bool _t36 = fn_builtin_method(_t34, _t35);  _t36; }) || ((vu_str_eq_lit(&(*v_f).f_name, "add", 3)) && fn_is_set(&v_rt)))), 0)) {
         #line 11183 "vuc.vu"
         VU_AT(VU_L(11183));
         #line 11183 "vuc.vu"
@@ -125787,7 +125788,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11184 "vuc.vu"
     VU_AT(VU_L(11184));
     #line 11184 "vuc.vu"
-    if ((({ vu_str *_t38 = &v_kd; bool _t39 = (vu_str_eq_lit(&(*_t38), "struct", 6)); _t39; }) && ({ vu_str _t44 = ({ T_G* _t40 = &(*v_g); vu_str* _t41 = &v_rt; vu_str* _t42 = &(*v_f).f_name; vu_str _t43 = fn_struct_field(_t40, _t41, _t42);  _t43; }); bool _t45 = (!vu_str_eq_lit(&_t44, "", 0)); drop_Str(&_t44); _t45; }))) {
+    if (__builtin_expect(!!((({ vu_str *_t38 = &v_kd; bool _t39 = (vu_str_eq_lit(&(*_t38), "struct", 6)); _t39; }) && ({ vu_str _t44 = ({ T_G* _t40 = &(*v_g); vu_str* _t41 = &v_rt; vu_str* _t42 = &(*v_f).f_name; vu_str _t43 = fn_struct_field(_t40, _t41, _t42);  _t43; }); bool _t45 = (!vu_str_eq_lit(&_t44, "", 0)); drop_Str(&_t44); _t45; }))), 0)) {
         #line 11184 "vuc.vu"
         VU_AT(VU_L(11184));
         #line 11184 "vuc.vu"
@@ -125817,7 +125818,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11186 "vuc.vu"
     VU_AT(VU_L(11186));
     #line 11186 "vuc.vu"
-    if (({ vu_str *_t54 = &(*v_target); bool _t55 = (vu_str_eq_lit(&(*_t54), "", 0)); _t55; })) {
+    if (__builtin_expect(!!(({ vu_str *_t54 = &(*v_target); bool _t55 = (vu_str_eq_lit(&(*_t54), "", 0)); _t55; })), 0)) {
         #line 11186 "vuc.vu"
         VU_AT(VU_L(11186));
         #line 11186 "vuc.vu"
@@ -125959,7 +125960,7 @@ VU_FN VU_CLONE T_Node* fn_method_call(T_G *restrict v_g, T_Node *restrict v_e) {
     #line 11203 "vuc.vu"
     VU_AT(VU_L(11203));
     #line 11203 "vuc.vu"
-    if ((v_nparams == 0)) {
+    if (__builtin_expect(!!((v_nparams == 0)), 0)) {
         #line 11203 "vuc.vu"
         VU_AT(VU_L(11203));
         #line 11203 "vuc.vu"
@@ -180089,4 +180090,4 @@ VU_FN bool fn_immediate_probe(T_G *restrict v_g, T_Node *restrict v_st, T_Node *
     #line 17760 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1613791728 */
+#include "vuc_seed_tail.h" /* 703303424 */

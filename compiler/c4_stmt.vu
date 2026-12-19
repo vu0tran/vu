@@ -5148,6 +5148,16 @@ fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
     if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
   return ""
 
+# Whether a block only gives up: `return nil` or `fail ...` (if_chain: the branch to it is unlikely). A
+# chain of such checks at a function's start (`if ts.len != 20: return nil`, ...) was taken by clang
+# as halving the odds at each one, so the code after them looked cold, and calls there weren't inlined
+# (bench/pipeline's parse_ts: 6 calls of digits(ts, a, b) left out of line, threshold 45 instead of 250).
+fn fails_out(b: Node) -> Bool:
+  if b.k != "block" or b.kids.len != 1: return false
+  let s = b.kids[0]
+  if s.k == "fail": return true
+  return s.k == "return" and s.kids.len == 1 and s.kids[0].k == "nil"
+
 fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if not n.flag2 and in_fusion(&g, n):
     let c = n.kids[0]
@@ -5173,6 +5183,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     # (an unordered loop of one chunk, unordered_loop in c1_front.vu: the branch to lay out first; with
     # the chunks' code beside it as an equal, clang scheduled spectral-norm's 8 lanes 12% worse)
     if n.op == "likely": open(&g, "if (__builtin_expect(" + c.code + ", 1)) {{")
+    elif not g.lean and n.kids.len == 2 and fails_out(n.kids[1]): open(&g, "if (__builtin_expect(!!(" + c.code + "), 0)) {{")
     else: open(&g, "if (" + c.code + ") {{")
     let div = block(&g, n.kids[1], false)
     if not div: ends.push(snapshot(g))
