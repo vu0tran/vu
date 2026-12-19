@@ -126,8 +126,13 @@ Suites, before the heavy rule was dropped (this Mac): run_targeted.sh 2405 passe
 passed, 0 failed; run_memory.sh 17 passed (par_peak measuring nothing here, as above). run_split.sh:
 1854 programs split and whole, 2514 checks passed, 6 failed. Three were this round's: a build in
 parts made the batch loop's variables in another order (`splb__P0` against `splb__P1`: they were
-numbered by a counter), so 6734's C, the compiler's and golint's differed from the build in order; now
-named by the split's node, and run_pbuild.py passes (2486 programs). Two failed under load and passed
+numbered by a counter for the whole program), so 6734's C, the compiler's and golint's differed from
+the build in order. Named next by the split's node, they passed that, but CI's optimized incremental
+rebuilds of the compiler then compiled 5, 2 and 5 parts where at most 4, 1 and 4 may (node ids follow
+the file, so an edit near the start renamed the batches of every function after it): reproduced here,
+5 / 2 / 5. Now numbered within each function and pass, in source order (`splb__PG0`; G, L or S for
+s_parmap, lfl_inline, sps_inline), as temporaries are: 4 / 1 / 3 parts, and run_pbuild.py passes
+(2488 programs; the compiler and golint, optimized and --debug, the same C split and whole). Two failed under load and passed
 when run again alone: the every-program check (5450 and 730 timed out) and the optimized one (1075's
 two builds agreed 4 times of 4). The last, programs calling C, fails the same with the compiler before
 this round: ffi 102 and 106 (the x28 choice differs split) and 115 (a segmentation fault both ways, on
