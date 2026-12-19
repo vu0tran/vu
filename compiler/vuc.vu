@@ -5719,7 +5719,9 @@ type G:
   lex_lt_id: Int = 0
   lex_eq_id: Int = 0
   stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
-  stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
+  stack_budget: Int = 1024      # ... at most (256 in a function in a call cycle)
+  stack_rec: {Str: Bool} = {}  # functions (by their node's name) in a call cycle, or whose closures are (stack_rec_prepare)
+  stack_known: {Str: Bool} = {} # the functions stack_rec_prepare's graph covers
   sf_check: Bool = false        # (VU_SF_CHECK=1: self_free checked against the walk, for tests)
   const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
   slice_owned: {Int: Bool} = {} # s[a..b] node id -> stored in a var, which may grow: its own buffer even for one byte (vu_str_slice_own)
@@ -34344,14 +34346,17 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var cps: [Str] = []
   g.const_vars = {}
   g.known = {}
-  # (stack lists: a frame's share; a function that calls itself keeps its frames small, since a deep
-  # recursion that fit before must still fit, on main's stack or a task's 8 MB)
+  # (stack lists: a frame's share; a function in a call cycle, calling itself or through others,
+  # keeps its frames small, since a deep recursion that fit before must still fit, on main's stack or a
+  # task's 8 MB: stack_rec_prepare's graph, and the self-reference test for a function it doesn't cover)
   g.stack_bytes = 0
   g.stack_budget = 1024
   # (a function whose body has no name spelled like its own can't name itself: not walked in a lean
   # build, where no pass makes functions or renames calls before this)
   let sf = g.lean and g.memo == "" and node.id in g.ro[0].value.self_free
-  if pi >= 0 and not g.pre_check:
+  if node.name in g.stack_known:
+    if node.name in g.stack_rec: g.stack_budget = 256
+  elif pi >= 0 and not g.pre_check:
     if g.pre[pi].self_ref: g.stack_budget = 256
   elif node.kids.len > 1 and not sf and mentions_name(node.kids[1], node.name): g.stack_budget = 256
   if sf and g.sf_check and node.kids.len > 1 and mentions_name(node.kids[1], node.name): panic("vuc: self_free wrong for " + node.name)
@@ -38082,6 +38087,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     bp_prepare(&g, items)
     field_ranges(&g, items)
   if not g.lean: pre_scan(&g, items)
+  if not g.c_off: stack_rec_prepare(&g, items)
   var qi = 0
   g.oc_live = g.oc_mask.len > 0
   # (vu check: the program's own functions checked on the par pool when there are many: pcheck)
@@ -42901,6 +42907,251 @@ fn memo_cycle(cg: {Str: [Str]}, name: Str) -> Bool:
     for d in cg[c]:
       if not (d in seen): todo.push(d + "")
   return false
+
+# Which functions are in a call cycle, for the stack lists' budget (gen_fn_node): a frame's lists may
+# take 1 KB, which a deep recursion through two functions (pa calls pb, pb calls pa, each lending a
+# 120-element literal) pays at every level, so every function of a cycle gets the small budget, not
+# only one that names itself. The graph: each function (an item, an impl's function, a generic's body)
+# has an edge to every function it names (called or as a value, which a built-in may call), matched by
+# its full name, its name before "__impl__" (an interface's function, called by the interface's name)
+# and that name without its module prefix; to its closures and nested functions (one node a function,
+# sharing its budget: a recursive closure makes the function's frames small too); to "?", the calls
+# the graph can't follow (through a local or parameter, a function-valued field, an index), which
+# reaches every function named as a value and every closure; and to "op", the operators, which reach
+# the operator functions. Names spelled like a function but meaning a local only add edges: the error
+# is on the small side, which costs a function its 1 KB of stack lists and nothing else.
+type SrPart:
+  names: [Str]   # spelled names that are functions' names (called or not)
+  vals: [Str]    # ... of those, spelled as values
+  ind: Bool      # a call the graph can't follow
+  ops: Bool      # an operator (only read when the program defines one)
+
+type SrRes:
+  f: SrPart      # the function's own body
+  l: SrPart      # its closures and nested functions
+  lam: Bool
+
+fn stack_rec_prepare(var g: G, items: [Node]):
+  g.stack_rec = {}
+  g.stack_known = {}
+  # the nodes: where each function's body is (0: items, 1: g.inst_nodes, 2: g.gfn_nodes), by name
+  var keys: [Str] = []
+  var src: [Int] = []
+  var idx: [Int] = []
+  var at: {Str: Int} = {}
+  for name, fi in g.fns:
+    var nm = ""
+    if fi.item >= 0:
+      if fi.item >= items.len or items[fi.item].k != "fn" or items[fi.item].op == "extern" or items[fi.item].kids.len < 2: continue
+      nm = items[fi.item].name + ""
+    else:
+      let k = -fi.item - 1
+      if k >= g.inst_nodes.len or g.inst_nodes[k].kids.len < 2: continue
+      nm = g.inst_nodes[k].name + ""
+    if nm == "" or nm in at: continue
+    at[nm] = keys.len
+    keys.push(nm + "")
+    src.push(0 if fi.item >= 0 else 1)
+    idx.push(fi.item if fi.item >= 0 else -fi.item - 1)
+  for name, gn in g.gfn_nodes:
+    if name in at or gn.kids.len < 2: continue
+    at[name] = keys.len
+    keys.push(name + "")
+    src.push(2)
+    idx.push(0)
+  let nf = keys.len
+  # (the names a call or a value may spell each function by)
+  var al: {Str: [Int]} = {}
+  var opk: [Int] = []
+  for i in 0..nf:
+    let k = keys[i]
+    sr_alias(&al, k, i)
+    var base = k + ""
+    let ip = find_sub(k, "__impl__", 0)
+    if ip > 0:
+      base = k[0..ip]
+      sr_alias(&al, base, i)
+    var mp = -1
+    var sp = find_sub(base, "__", 0)
+    while sp >= 0:
+      mp = sp
+      sp = find_sub(base, "__", sp + 2)
+    if mp > 0 and mp + 2 < base.len: sr_alias(&al, base[mp + 2..base.len], i)
+    if find_sub(k, "__op__", 0) >= 0 or k.startswith("__op__"): opk.push(i)
+  # (fields that may hold a function: a call x.f() through one can't be followed)
+  var ff: {Str: Bool} = {}
+  for sn, si in g.structs:
+    for fl in si.fields:
+      if find_byte(fl.ty, '<', 0) >= 0 or tkind(g, fl.ty) == "named": ff[fl.name] = true
+  var res: [SrRes] = []
+  for i in 0..nf: res.push(SrRes(SrPart([], [], false, false), SrPart([], [], false, false), false))
+  if nf < PAR_MIN:
+    for i in 0..nf: res[i] = sr_one(g, items, keys[i], src[i], idx[i], al, ff)
+  else:
+    par for i in 0..nf:
+      res[i] = sr_one(g, items, keys[i], src[i], idx[i], al, ff)
+  # the graph: function i, its closures nf + i, "?" 2 nf, "op" 2 nf + 1
+  let q = 2 * nf
+  let op = q + 1
+  var adj: [[Int]] = []
+  for i in 0..q + 2: adj.push([])
+  var esc = [false] * nf
+  for i in 0..nf:
+    sr_edges(&adj, i, res[i].f, al, &esc, q, op, opk.len > 0)
+    if res[i].lam:
+      adj[i].push(nf + i)
+      sr_edges(&adj, nf + i, res[i].l, al, &esc, q, op, opk.len > 0)
+      adj[q].push(nf + i)
+  for i in 0..nf:
+    if esc[i]: adj[q].push(i)
+  for i in opk: adj[op].push(i)
+  let comp = sr_scc(adj)
+  var size = [0] * (q + 2)
+  for c in comp: size[c] += 1
+  for i in 0..nf:
+    var rec = size[comp[i]] > 1 or sr_has(adj[i], i)
+    if res[i].lam and (size[comp[nf + i]] > 1 or sr_has(adj[nf + i], nf + i)): rec = true
+    g.stack_known[keys[i]] = true
+    if rec: g.stack_rec[keys[i]] = true
+
+fn sr_alias(var al: {Str: [Int]}, n: Str, i: Int):
+  if not (n in al): al[n] = []
+  for j in al[n]:
+    if j == i: return
+  al[n].push(i)
+
+fn sr_has(xs: [Int], v: Int) -> Bool:
+  for x in xs:
+    if x == v: return true
+  return false
+
+fn sr_edges(var adj: [[Int]], v: Int, p: SrPart, al: {Str: [Int]}, var esc: [Bool], q: Int, op: Int, ops_on: Bool):
+  for n in p.names:
+    for j in al[n]: adj[v].push(j)
+  for n in p.vals:
+    for j in al[n]: esc[j] = true
+  if p.ind: adj[v].push(q)
+  if p.ops and ops_on: adj[v].push(op)
+
+fn sr_one(g: G, items: [Node], key: Str, src: Int, idx: Int, al: {Str: [Int]}, ff: {Str: Bool}) -> SrRes:
+  var r = SrRes(SrPart([], [], false, false), SrPart([], [], false, false), false)
+  var bound: {Str: Bool} = {}
+  if src == 0:
+    sr_bound(items[idx].kids[0], &bound)
+    sr_bound(items[idx].kids[1], &bound)
+    sr_walk(items[idx].kids[1], al, ff, bound, false, &r)
+  elif src == 1:
+    sr_bound(g.inst_nodes[idx].kids[0], &bound)
+    sr_bound(g.inst_nodes[idx].kids[1], &bound)
+    sr_walk(g.inst_nodes[idx].kids[1], al, ff, bound, false, &r)
+  else:
+    sr_bound(g.gfn_nodes[key].kids[0], &bound)
+    sr_bound(g.gfn_nodes[key].kids[1], &bound)
+    sr_walk(g.gfn_nodes[key].kids[1], al, ff, bound, false, &r)
+  return r
+
+# the names a function binds (parameters, lets, loop variables, patterns, nested functions): a call
+# by one of them is a call through a value (a local shadows the function it's spelled like)
+fn sr_bound(e: Node, var b: {Str: Bool}):
+  if e.name != "" and e.k != "name" and e.k != "field" and e.k != "call": b[e.name] = true
+  for n in e.names: b[n] = true
+  for c in e.kids: sr_bound(c, &b)
+
+fn sr_add(var r: SrRes, inlam: Bool, n: Str, val: Bool, al: {Str: [Int]}):
+  if not (n in al): return
+  if inlam:
+    r.l.names.push(n + "")
+    if val: r.l.vals.push(n + "")
+  else:
+    r.f.names.push(n + "")
+    if val: r.f.vals.push(n + "")
+
+fn sr_ind(var r: SrRes, inlam: Bool):
+  if inlam: r.l.ind = true
+  else: r.f.ind = true
+
+fn sr_walk(e: Node, al: {Str: [Int]}, ff: {Str: Bool}, bound: {Str: Bool}, inlam: Bool, var r: SrRes):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt":
+    r.lam = true
+    for c in e.kids: sr_walk(c, al, ff, bound, true, &r)
+    return
+  if k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      sr_add(&r, inlam, c.name, false, al)
+      if c.name2 != "": sr_add(&r, inlam, c.name2, false, al)
+      if c.name in bound: sr_ind(&r, inlam)
+      for i in 1..e.kids.len: sr_walk(e.kids[i], al, ff, bound, inlam, &r)
+      return
+    if c.k == "field":
+      sr_add(&r, inlam, c.name, false, al)
+      if c.name2 != "": sr_add(&r, inlam, c.name2, false, al)
+      if c.name in ff: sr_ind(&r, inlam)
+      for x in c.kids: sr_walk(x, al, ff, bound, inlam, &r)
+      for i in 1..e.kids.len: sr_walk(e.kids[i], al, ff, bound, inlam, &r)
+      return
+    sr_ind(&r, inlam)
+  elif k == "name":
+    sr_add(&r, inlam, e.name, true, al)
+    if e.name2 != "": sr_add(&r, inlam, e.name2, true, al)
+  elif k == "bin" or k == "un" or k == "assign":
+    if inlam: r.l.ops = true
+    else: r.f.ops = true
+  for c in e.kids: sr_walk(c, al, ff, bound, inlam, &r)
+
+# Each node's strongly connected component (Tarjan's, with its own stack instead of recursion: a long
+# chain of calls is a deep walk)
+fn sr_scc(adj: [[Int]]) -> [Int]:
+  let n = adj.len
+  var index = [-1] * n
+  var low = [0] * n
+  var on = [false] * n
+  var comp = [-1] * n
+  var st: [Int] = []
+  var cs: [Int] = []
+  var ei: [Int] = []
+  var next = 0
+  var nc = 0
+  for s in 0..n:
+    if index[s] >= 0: continue
+    index[s] = next
+    low[s] = next
+    next += 1
+    st.push(s)
+    on[s] = true
+    cs.push(s)
+    ei.push(0)
+    while cs.len > 0:
+      let v = cs[cs.len - 1]
+      let k = ei[ei.len - 1]
+      if k < adj[v].len:
+        ei[ei.len - 1] = k + 1
+        let w = adj[v][k]
+        if index[w] < 0:
+          index[w] = next
+          low[w] = next
+          next += 1
+          st.push(w)
+          on[w] = true
+          cs.push(w)
+          ei.push(0)
+        elif on[w] and index[w] < low[v]: low[v] = index[w]
+      else:
+        cs.pop()
+        ei.pop()
+        if low[v] == index[v]:
+          var done = false
+          while not done:
+            let w = st.pop()
+            on[w] = false
+            comp[w] = nc
+            if w == v: done = true
+          nc += 1
+        if cs.len > 0:
+          let u = cs[cs.len - 1]
+          if low[v] < low[u]: low[u] = low[v]
+  return comp
 
 # Whether parameter k of name is one its recursion passes on as it is (memo_inv)
 fn memo_is_inv(g: G, name: Str, k: Int) -> Bool:

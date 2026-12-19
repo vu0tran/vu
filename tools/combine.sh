@@ -154,7 +154,7 @@ echo "Check the new tests:"
 echo "  (cd $wt && tests/run_quick.sh ${pats:-<no new targeted tests>})"
 body="Combines: $*"
 IFS=',' read -ra nums <<< "$prs"
-for p in "${nums[@]}"; do
+for p in ${nums[@]+"${nums[@]}"}; do   # (bash 3.2, as on macOS: an empty array is unbound under set -u)
   p=${p//[^0-9]/}; [ -n "$p" ] && body="$body
 Closes #$p"
 done

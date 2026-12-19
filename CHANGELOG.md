@@ -7,6 +7,36 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vu-qs: vu-agent-q and vu-agent-s combined, two fixes
+
+The two sections below, merged (tools/combine.sh), with two fixes found in review:
+
+- **A call cycle keeps a recursion's small stack budget** (stack_rec_prepare, c5_build.vu). Only a
+  function that named itself got the 256-byte budget for stack lists; two that call each other kept
+  1 KB a frame, so with list literals lent on the stack, `pa` lending a 120-element literal to `pb`,
+  which calls `pa`, overflowed main's 256 MB stack at about 800 K levels (a sanitizer build at 500 K)
+  (with the fix, 3.2 M levels run). Now every function in a cycle of the call graph gets it (Tarjan's
+  strongly connected components over the functions each names, called or as a value, an interface's
+  function reaching its impls). Calls the graph can't follow (through a local or a parameter, a
+  function-valued field, an index) go to one node that reaches every function named as a value and
+  every closure, and a function whose closures are in a cycle gets the small budget too (they share
+  its accounting); operators reach the operator functions. An impl function that calls itself through
+  the interface's name (`sz(a, d - 1)` in `impl Sz for A`) wasn't seen before either: its literal is
+  now on the heap. 6606 (500 K levels: release, sanitizer and split builds pass; the sanitizer build
+  overflows without the fix). Attack round: a three-function cycle, a cycle through a function value
+  passed to a parameter, a closure calling its function, an impl calling itself, and a non-recursive
+  caller (still on the stack), checked in the emitted C: found the impl case (fixed by the same
+  graph), nothing else. bench/llm calc and bench/lib idmap/intmap: within 0.06% of the merge without
+  the fix.
+- **tests/run_split.sh checked no program on macOS.** Its `xargs -I{}` put the program into a script
+  of more than 255 bytes, which BSD xargs refuses, so the first section ran 0 programs. The program is
+  now the script's last argument (`xargs -n 1 bash -c '... "$2" ...' _ DIR`). tools/combine.sh's
+  `--prs` loop failed under bash 3.2's `set -u` with no `--prs`, before printing the PR command.
+
+Measured against origin/main (instructions, best of 3, outputs identical): bench/llm vu_haiku/calc
+579.2 M -> 518.9 M (-10.4%), vu_sonnet/calc 331.8 M -> 308.3 M (-7.1%) (300,000 lines from the task's
+generator, depth 6), bench/lib idmap 2M 365.0 M -> 354.3 M (-2.9%), intmap 2M 281.0 M -> 275.1 M (-2.1%).
+
 ## Pieces of text kept as views: held views, lent pieces, pure drops (branch vu-agent-q)
 
 A census of bench/llm's tokenizing programs (calc in all six versions, csvsum, wordfreq, roman,
@@ -142,6 +172,7 @@ v2_vu unchanged), lru -2.0% to -5.0%, wordfreq within 1%; outputs identical, RSS
 Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
 the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line
 (the programs build them byte by byte, so they would need the parser rewritten).
+
 ## Int-key map header 152 -> 104 bytes, list literals lent to a call on the stack (vtsc -2% memory, bench/lib idmap -3.2% instructions)
 
 A look at where vtsc (the TypeScript checker in ts/, the heaviest Vu program) spends its time and
