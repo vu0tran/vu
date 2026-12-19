@@ -1,0 +1,35 @@
+# attack: a key whose hash and entry are kept between lookups (a read-only parameter): removed, re-added, with other keys removed and added around it (slots shifted, entries compacted) between its lookups
+# expect: output 2705252658401936284
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+# k can't change, so its hash (and the entry it was found at) is kept between its lookups; removes
+# of k and of keys around it shift index slots and compact entries in between
+fn churn(var m: {Str: Int}, k: Str, n: Int) -> Int:
+  var r = 0
+  if k in m: r += m[k]
+  m.remove(k)
+  if k in m: r += 1000
+  for i in 0..n:
+    m.remove("o{i}")
+  m[k] = r + 1
+  r += m[k]
+  for i in 0..n:
+    m["o{i}"] = i
+  r += m.get(k, -3)
+  m.remove(k)
+  r += m.get(k, -7)
+  m[k] = r
+  m[k] += 2
+  return r + m[k]
+
+fn main():
+  var h = 0
+  for size in [3, 8, 9, 40, 700]:
+    var m: {Str: Int} = {}
+    for i in 0..size: m["o{i}"] = i * 3
+    for i in 0..size * 3:
+      let k = "o{(i * 13) % (size + 5)}"
+      h = mix(h, churn(&m, k, i % (size + 1)))
+    for k, v in m: h = mix(mix(h, k.len), v)
+  print("{h}")

@@ -1,0 +1,37 @@
+# A {Str: Int} cache of 5,000 keys that removes one key and adds another on every pass (an LRU's
+# pattern): removed entries and their keys' bytes are reclaimed as the map compacts (rt/map_sc.c,
+# vu_mindex; removes take their index slots out, vu_munslot), so 4 million passes stay within a few
+# MB of what the first 200,000 took. The map must still be right at the end.
+fn rss_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn main(fs: Fs):
+  var bad = ""
+  var m: {Str: Int} = {}
+  var order: [Str] = []
+  for i in 0..5000:
+    m["key-{i}-with-some-length"] = i
+    order.push("key-{i}-with-some-length")
+  var a = 0
+  for r in 0..4000000:
+    let old = order[r % 5000] + ""
+    m.remove(old)
+    let k = "key-{r + 5000}-with-some-length"
+    m[k] = r
+    order[r % 5000] = k
+    if r == 200000: a = rss_kb(fs)
+  let b = rss_kb(fs)
+  if b > a + 4000: bad += "churn: grew from {a} KB to {b} KB; "
+  var s = 0
+  for k, v in m: s += v
+  var found = 0
+  for k in order:
+    if k in m: found += 1
+  if m.len != 5000 or found != 5000 or s != 19987497500: bad += "wrong map: {m.len} {found} {s}; "
+  if bad == "": print("ok")
+  else: print(bad)

@@ -1,0 +1,37 @@
+# attack: keys of 200 to 5,000 bytes (past 256 they have their own buffers) differing in one byte at the ends, the middle and around each 16-byte step; misses one byte longer; removes and adds back
+# expect: output -898577172619420674
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn rep(c: Str, n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+# keys of 200 to 5,000 bytes (past 256 a key has a buffer of its own, not the map's chunks) that
+# differ in one byte: first, middle, last, and around each 16-byte step
+fn main():
+  var m: {Str: Int} = {}
+  var keys: [Str] = []
+  for n in [200, 255, 256, 257, 1000, 1024, 5000]:
+    let base = rep("x", n)
+    keys.push(base + "")
+    for p in [0, 1, 15, 16, 17, n / 2, n - 17, n - 16, n - 15, n - 2, n - 1]:
+      keys.push(base[0..p] + "y" + base[p + 1..n])
+  for i in 0..keys.len:
+    m[keys[i]] = i
+  var h = mix(0, m.len)
+  for i in 0..keys.len:
+    h = mix(h, m.get(keys[i], -1))
+    let k2 = keys[i] + "z"
+    h = mix(h, m.get(k2, -1))
+    h = mix(h, m.get(k2[0..k2.len - 2] + "q", -1))
+  for i in 0..keys.len:
+    if i % 3 == 0: m.remove(keys[i])
+  for i in 0..keys.len:
+    if keys[i] in m: h = mix(h, m[keys[i]])
+    else: h = mix(h, -5)
+  for i in 0..keys.len:
+    if i % 3 == 0: m[keys[i]] = i * 100
+  for k, v in m: h = mix(mix(h, k.len), v)
+  print("{h}")

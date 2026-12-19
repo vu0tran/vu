@@ -1,0 +1,30 @@
+# attack: maps filled to the index's top load (the sizes just below each growth), so runs of slots are long and wrap past the end, then emptied in forward, backward and scattered order, every key and a missing one looked up between removes
+# expect: output 5105867210266303989
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn check(m: {Str: Int}, n: Int, h0: Int) -> Int:
+  var h = h0
+  for i in 0..n:
+    h = mix(h, m.get("key-{i}", -1))
+    if "miss-{i}" in m: h = mix(h, 7)
+  return h
+
+fn main():
+  var h = 0
+  for size in [9, 23, 24, 47, 48, 95, 96, 191, 192, 383, 767, 1535, 3071, 6143]:
+    for order in 0..3:
+      var m: {Str: Int} = {}
+      for i in 0..size: m["key-{i}"] = i * 10 + order
+      h = check(m, size, h)
+      for j in 0..size:
+        var i = j
+        if order == 1: i = size - 1 - j
+        elif order == 2: i = (j * 7 + 3) % size
+        m.remove("key-{i}")
+        if j % (1 + size / 50) == 0 or size - j < 4: h = check(m, size, h)
+      h = mix(h, m.len)
+      for i in 0..size: m["key-{size - 1 - i}"] = -i
+      h = check(m, size, h)
+      for k, v in m: h = mix(mix(h, k.len), v)
+  print("{h}")
