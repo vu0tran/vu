@@ -1,0 +1,18 @@
+# attack: lists of 60 sizes built and dropped in turn (the slabs of one size given to the next), every 700th list kept alive across all the phases so its slab stays; the kept lists read back at the end
+# expect: output 3361819380 360 791502706
+fn main():
+  var kept: [[Int]] = []
+  var total = 0
+  for s in 1..61:
+    var batch: [[Int]] = []
+    for i in 0..4000:
+      var xs: [Int] = []
+      if s % 2 == 1: xs.reserve(s)
+      for j in 0..s: xs.push(i * 7 + j)
+      if i % 700 == 0: kept.push(xs)
+      else: batch.push(xs)
+    for l in batch: total += l[l.len - 1]
+  var ks = 0
+  for l in kept:
+    for x in l: ks = (ks * 31 + x) % 1000000007
+  print("{total} {kept.len} {ks}")

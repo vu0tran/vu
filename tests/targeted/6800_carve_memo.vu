@@ -1,0 +1,35 @@
+# attack: Memo values (lists and strings of a new size each phase) computed on par threads and tasks, the Memo dropped at each phase's end, so its values' buffers go back while other sizes are carved
+# expect: output 33962992
+fn make(k: Int, ph: Int) -> [Str]:
+  var out: [Str] = []
+  for i in 0..(k % 9) + ph:
+    var s = ""
+    for j in 0..(ph * 11 + i) % 200 + 1: s += chr(97 + (k + j) % 26)
+    out.push(s)
+  return out
+
+fn asker(own m: Memo[Int, [Str]], ph: Int, own done: Chan[Int]):
+  var t = 0
+  for k in 0..300:
+    let v = m.get(k, fn(x) => make(x, ph))
+    t += v.value.len
+  done.send(t)
+
+fn main() throws:
+  var total = 0
+  for ph in 1..15:
+    let m: Memo[Int, [Str]] = memo()
+    var out: [Int] = []
+    for i in 0..2000: out.push(0)
+    par for i in 0..2000:
+      let v = m.get(i % 600) else make(i % 600, ph)
+      var t = 0
+      for s in v.value: t += s.len
+      out[i] = t
+    for x in out: total += x
+    let done: Chan[Int] = chan(2)
+    spawn asker(m.share(), ph, done.share())
+    spawn asker(m.share(), ph, done.share())
+    total += done.recv()? + done.recv()?
+    total += m.len()
+  print("{total}")

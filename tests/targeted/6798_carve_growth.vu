@@ -1,0 +1,29 @@
+# attack: lists and strings grown a push at a time (each growth a new buffer of the next size, the old one freed: carved, medium, malloc'd, big) to a different length each phase, interleaved so the outgrown buffers of one phase are the walk's
+# expect: output 685426989 705842313
+fn main():
+  var total = 0
+  var keep: [[Int]] = []
+  for ph in 0..30:
+    let n = 3 + (ph * 37) % 700
+    var ls: [[Int]] = []
+    var ss: [Str] = []
+    for i in 0..400:
+      ls.push([])
+      ss.push("")
+    for k in 0..n:
+      for i in 0..400:
+        ls[i].push(k * i)
+        ss[i] += chr(65 + (k + i) % 26)
+    for l in ls: total += l[l.len - 1] + l.len
+    for s in ss: total += s.len + int(s[s.len - 1])
+    if ph % 4 == 0:
+      var c: [Int] = []
+      for x in ls[ph % 60]: c.push(x)
+      keep.push(c)
+  var g: [Int] = []
+  for k in 0..3000000: g.push(k)
+  total += g[g.len - 1]
+  var k = 0
+  for l in keep:
+    for x in l: k = (k * 31 + x) % 1000000007
+  print("{total} {k}")
