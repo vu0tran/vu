@@ -155,7 +155,6 @@ check(f'unit: {len(cases)} random cases (routes, forms, escaping, cookies, templ
 
 # ---- 1b. multipart bodies
 mp_exe = build(os.path.join(WEB, 'multipart.vu'))
-exe = mp_exe
 rng = random.Random(9)
 def q(s):  # quoted-string with \" and \\ escaped
     return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
@@ -170,11 +169,8 @@ def safe(name):
         out += c
     out = out[:200]
     return out or 'upload'
-def run(ct, body):
-    p = subprocess.run([exe], input=(ct + '\n').encode() + body, capture_output=True)
-    return p.stdout.decode()
-bad = 0; n = 0
-msgs = []
+
+forms = []
 for trial in range(400):
     b = ''.join(rng.choice('abcXYZ0123-_') for _ in range(rng.randint(1, 70)))
     parts = []
@@ -198,10 +194,7 @@ for trial in range(400):
     if not parts: body = b'--' + b.encode() + b'--\r\n'
     ct = 'multipart/form-data; boundary=' + (q(b) if rng.random() < 0.5 else b)
     want = ''.join(f"{n_.encode().hex()} {(f or '').encode().hex()} {(c or 'text/plain').encode().hex()} {d.hex()} {safe(f or '').encode().hex()}\n" for n_, f, c, d in parts)
-    got = run(ct, body); n += 1
-    if got != want:
-        bad += 1
-        msgs.append((ct, body[:200], got[:200], want[:200]))
+    forms.append((ct, body, want))
 # hostile
 hostile = [
   ('multipart/form-data; boundary=x', b'--x\r\nContent-Disposition: form-data; name="a"\r\n\r\nno end', 'error'),
@@ -214,11 +207,30 @@ hostile = [
   ('multipart/form-data; boundary=x', b'--xjunk\r\nContent-Disposition: form-data; name="a"\r\n\r\nv\r\n--x--', 'error'),
   ('multipart/form-data; boundary=x', b'--x\r\nContent-Disposition: attachment; name="a"\r\n\r\nv\r\n--x--', 'error'),
 ]
-for ct, body, want in hostile:
-    got = run(ct, body); n += 1
-    if not got.startswith('error'):
-        bad += 1; msgs.append(('HOSTILE accepted', ct, body[:60], got[:100]))
-check(f'multipart: {n - len(hostile)} random forms (quoted names, files, near-boundaries in the data, preamble, padding) and {len(hostile)} broken ones', bad == 0, msgs[:3])
+
+# One sanitizer startup per build. Lengths are in bytes, including the
+# Content-Type line. The body can contain arbitrary bytes and newlines.
+records = forms + hostile
+batch = bytearray()
+for ct, body, _ in records:
+    payload = (ct + '\n').encode() + body
+    batch.extend(f'{len(payload)}\n'.encode())
+    batch.extend(payload)
+result = subprocess.run([mp_exe], input=batch, capture_output=True)
+answers = result.stdout.split(b'\0')
+errors = []
+if result.returncode or result.stderr:
+    errors.append(('multipart process', result.returncode, result.stderr[:500]))
+if len(answers) != len(records) + 1 or answers[-1]:
+    errors.append(('incomplete or extra answers', len(answers) - 1, len(records), answers[-1][:100]))
+for i, ((ct, body, want), got) in enumerate(zip(records, answers[:-1])):
+    if want == 'error':
+        if not got.startswith(b'error '):
+            errors.append(('expected error', i, ct, body[:60], got[:100]))
+    elif got != want.encode():
+        errors.append((i, ct, body[:100], got[:100], want[:100]))
+check(f'multipart: {len(forms)} random forms (quoted names, files, near-boundaries in the data, preamble, padding) and {len(hostile)} broken ones',
+      not errors, errors[:3])
 
 # ---- 2. the app over HTTP
 

@@ -362,7 +362,9 @@ fn add_gitignore(var p: Proj, text: Str, base: Str):
     var pat = convert_gitignore(line)
     let exact = pat == "*" or pat == "**"
     if base != "": pat = glob_escape(resolve.norm(base)) + "/" + resolve.norm(pat)
-    if exact and base == "":
+    # Knip 6.16 keeps a trailing /* at one level when checking an
+    # unresolved import. Matching its parent would also hide deeper paths.
+    if (exact and base == "") or (p.knip616 and pat.endswith("/*")):
       if neg: p.unign_exact.push(glob.compile(pat))
       else: p.ign_exact.push(glob.compile(pat))
     elif neg: glob.set_add(&p.unign, pat)
