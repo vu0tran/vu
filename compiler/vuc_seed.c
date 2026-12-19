@@ -96702,7 +96702,7 @@ VU_FN vu_str fn_elit(T_G *restrict v_g, vu_str *restrict v_en, int64_t v_k, vu_s
     #line 7475 "vuc.vu"
     VU_AT(VU_L(7475));
     #line 7475 "vuc.vu"
-    vu_str v_s = ({ vu_str _t49 = vu_str_lit("({ T_", 5); vu_str _t55 = ({ vu_str *_t50 = &(*v_en); vu_str _t54 = ({ vu_str _t51 = vu_str_lit(" vu_el_ = {0}; ", 15); vu_str _t53 = ({ vu_str _t52 = {0}; vu_str_reserve(&_t52, (_t49).len + ((*_t50)).len + (_t51).len); vu_str_cat(&_t52, &_t49); vu_str_cat(&_t52, &(*_t50)); vu_str_cat(&_t52, &_t51); _t52; }); drop_Str(&_t51); _t53; }); _t54; }); drop_Str(&_t49); _t55; });
+    vu_str v_s = ({ vu_str _t49 = vu_str_lit("({ T_", 5); vu_str _t55 = ({ vu_str *_t50 = &(*v_en); vu_str _t54 = ({ vu_str _t51 = vu_str_lit(" vu_el_; __builtin_memset(&vu_el_, 0, sizeof vu_el_); ", 54); vu_str _t53 = ({ vu_str _t52 = {0}; vu_str_reserve(&_t52, (_t49).len + ((*_t50)).len + (_t51).len); vu_str_cat(&_t52, &_t49); vu_str_cat(&_t52, &(*_t50)); vu_str_cat(&_t52, &_t51); _t52; }); drop_Str(&_t51); _t53; }); _t54; }); drop_Str(&_t49); _t55; });
     #line 7476 "vuc.vu"
     VU_AT(VU_L(7476));
     #line 7476 "vuc.vu"

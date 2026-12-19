@@ -2269,7 +2269,7 @@ fn elit(g: G, en: Str, k: Int, inits: Str) -> Str:
     return "((T_" + en + "){{.tag = {k}, " + init + "}})"
   let d = niche_d(g, en)
   if k == d: return "((T_" + en + "){{" + init + "}})"
-  var s = "({{ T_" + en + " vu_el_ = {{0}}; "
+  var s = "({{ T_" + en + " vu_el_; __builtin_memset(&vu_el_, 0, sizeof vu_el_); "
   if init != "":
     if bx: s = s + "vu_el_.u.b{k} = " + inits + "; "
     else: s = s + "__typeof__(vu_el_.u.v{k}) vu_ep_ = {{" + inits + "}}; vu_el_.u.v{k} = vu_ep_; "
