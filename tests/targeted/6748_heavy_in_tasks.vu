@@ -1,0 +1,51 @@
+# attack: three tasks each running heavy rounds with parallel loops inside (the pool crowded by tasks: loops run as written there), results sent back on a channel and summed
+# expect: output 48188157039
+type Rec:
+  id: Int
+  score: Int
+  tags: [Int]
+
+fn make(n: Int, seed: Int) -> [Rec]:
+  var out: [Rec] = []
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    var tags: [Int] = []
+    for t in 0..(x >>> 60) + 1: tags.push((x >>> (t * 3)) & 1023)
+    out.push(Rec(i, (x >>> 40) % 1000, tags))
+  return out
+
+# a map: every tag doubled
+fn bump(rs: [Rec]) -> [Rec]:
+  var out: [Rec] = []
+  for r in rs:
+    var tags: [Int] = []
+    for t in r.tags: tags.push(t * 2 + 0)
+    out.push(Rec(r.id, r.score * 3, tags))
+  return out
+
+# a sum
+fn total(rs: [Rec]) -> Int:
+  var s = 0
+  for r in rs:
+    s += r.id + r.score
+    for t in r.tags: s += t
+  return s
+
+fn rounds(t: Int) -> Int:
+  var s = 0
+  for k in 0..4:
+    let a = make(80000, k + t)
+    let c = bump(a)
+    s += total(c)
+  return s
+
+fn worker(t: Int, own out: Chan[Int]):
+  out.send(rounds(t))
+
+fn main() throws:
+  let out: Chan[Int] = chan(4)
+  for t in 0..3: spawn worker(t, out)
+  var s = 0
+  for i in 0..3: s += out.recv()?
+  print("{s}")

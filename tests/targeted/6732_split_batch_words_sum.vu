@@ -1,0 +1,23 @@
+# attack: an Int sum through a whitespace split with statements between the split and the loop (sps_inline), a batch of words at a time: runs of mixed whitespace across the batch edges, leading and trailing whitespace, no words
+# expect: output 133467363
+fn score(w: Str) -> Int:
+  var s = 0
+  for i in 0..w.len: s = s * 3 + int(w[i])
+  return s
+
+fn run(n: Int) -> Int:
+  let ws = [" ", "\t", "\n  ", "   ", " \r\n"]
+  var text = "  " if n % 2 == 0 else ""
+  for i in 0..n: text += "w{i % 1000}" + ws[i % 5]
+  let toks = text.split()
+  var total = 0
+  var count = 0
+  for t in toks: total += score(t)
+  for t in text.split(): count += 1
+  return total + count
+
+fn main():
+  var h = 0
+  for n in [0, 1, 65535, 65536, 65537, 200001]:
+    h = (h * 1000003 + run(n)) % 1000000007
+  print("{h}")

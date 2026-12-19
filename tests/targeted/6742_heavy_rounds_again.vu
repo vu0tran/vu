@@ -1,0 +1,47 @@
+# attack: the same heavy loop (rounds with new memory and parallel loops inside) run three times: the second and third find their memory already taken, and must decide as the first did (the site remembered), the sums as in order
+# expect: output 3217116792 1072488588 3217116792
+type Rec:
+  id: Int
+  score: Int
+  tags: [Int]
+
+fn make(n: Int, seed: Int) -> [Rec]:
+  var out: [Rec] = []
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    var tags: [Int] = []
+    for t in 0..(x >>> 60) + 1: tags.push((x >>> (t * 3)) & 1023)
+    out.push(Rec(i, (x >>> 40) % 1000, tags))
+  return out
+
+# a map: every tag doubled
+fn bump(rs: [Rec]) -> [Rec]:
+  var out: [Rec] = []
+  for r in rs:
+    var tags: [Int] = []
+    for t in r.tags: tags.push(t * 2 + 1)
+    out.push(Rec(r.id, r.score * 3, tags))
+  return out
+
+# a sum
+fn total(rs: [Rec]) -> Int:
+  var s = 0
+  for r in rs:
+    s += r.id + r.score
+    for t in r.tags: s += t
+  return s
+
+fn run(rounds: Int) -> Int:
+  var s = 0
+  for k in 0..rounds:
+    let a = make(100000, k + rounds)
+    let c = bump(a)
+    s += total(c) - total(a)
+  return s
+
+fn main():
+  let a = run(6)
+  let b = run(2)
+  let c = run(6)
+  print("{a} {b} {c}")

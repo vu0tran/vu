@@ -7386,7 +7386,7 @@ VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
         vu_top = top;
 #endif
         __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
-        j->fc = c0;
+        __atomic_store_n(&j->fc, c0, __ATOMIC_RELAXED);   /* (two of a pool's chunks may fail at once) */
         __atomic_store_n(&j->failed, 1, __ATOMIC_RELEASE);
         vu_ps_p()->rt_caught = true;
         return;
@@ -7437,7 +7437,7 @@ VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
         /* (in order, here: chunk fc failed. The chunks up to it run again as the loop as written would
            (vu_rt_det): its panic is the loop's, and the loop as written, which may make its calls on
            the pool (a pipeline), won't wait behind a later pass that never ends) */
-        if (how < 2) { vu_ap_job a = {0}; a.rt = &j; vu_rt_det(&a, j.fc); }
+        if (how < 2) { vu_ap_job a = {0}; a.rt = &j; vu_rt_det(&a, __atomic_load_n(&j.fc, __ATOMIC_RELAXED)); }
         vu_red_failed = true;
     }
     else if (s && how) vu_rsite_note(s, how == 2, dt, cnt, np);

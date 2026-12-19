@@ -1,0 +1,49 @@
+# attack: heavy rounds whose pass runs a parallel search (an if that breaks out at its first hit) over a mapped list: open in the rounds run in order, the hit the first in order
+# expect: output 13202
+type Rec:
+  id: Int
+  score: Int
+  tags: [Int]
+
+fn make(n: Int, seed: Int) -> [Rec]:
+  var out: [Rec] = []
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    var tags: [Int] = []
+    for t in 0..(x >>> 60) + 1: tags.push((x >>> (t * 3)) & 1023)
+    out.push(Rec(i, (x >>> 40) % 1000, tags))
+  return out
+
+# a map: every tag doubled
+fn bump(rs: [Rec]) -> [Rec]:
+  var out: [Rec] = []
+  for r in rs:
+    var tags: [Int] = []
+    for t in r.tags: tags.push(t * 2 + 0)
+    out.push(Rec(r.id, r.score * 3, tags))
+  return out
+
+# a sum
+fn total(rs: [Rec]) -> Int:
+  var s = 0
+  for r in rs:
+    s += r.id + r.score
+    for t in r.tags: s += t
+  return s
+
+fn first_hit(rs: [Rec], k: Int) -> Int:
+  var hit = -1
+  for r in rs:
+    if r.score > 2900 and r.id > k * 1000:
+      hit = r.id
+      break
+  return hit
+
+fn main():
+  var s = 0
+  for k in 0..5:
+    let a = make(90000, k + 50)
+    let c = bump(a)
+    s += first_hit(c, k) + total(c) % 1000
+  print("{s}")

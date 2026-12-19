@@ -1,0 +1,72 @@
+# Peak memory of automatic parallel loops (read from /proc: VmHWM, so it measures only on Linux; on
+# other systems every reading is 0 and it prints ok).
+# 1. A sum over rounds that each build lists of their own and run parallel loops on them (heavy passes:
+#    vu_par_run_auto_t in rt/runtime.c) runs its rounds in order, so its peak grows by about one round,
+#    not one round per thread. Measured against three rounds' lists held at once, made afterwards: about a third of
+#    that in order, two thirds or more with two rounds at once.
+# 2. A parallel filter through text.split("\n") (spl_batch in c5_build.vu) makes the pieces a batch
+#    of 65,536 at a time: 2M lines don't take a 48 MB list of pieces at once.
+type Rec:
+  id: Int
+  tags: [Int]
+
+fn hwm_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmHWM:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn make(n: Int, seed: Int) -> [Rec]:
+  var out: [Rec] = []
+  for i in 0..n: out.push(Rec(i, [i + seed, i * 2, i % 7, seed]))
+  return out
+
+fn bump(rs: [Rec]) -> [Rec]:
+  var out: [Rec] = []
+  for r in rs: out.push(Rec(r.id, [r.tags[0] + 1, r.tags[1] + 1]))
+  return out
+
+fn total(rs: [Rec]) -> Int:
+  var s = 0
+  for r in rs: s += r.id + r.tags[0]
+  return s
+
+fn round(k: Int) -> Int:
+  let a = make(300000, k)
+  let c = bump(a)
+  return total(a) + total(c)
+
+fn short(l: Str) -> Bool:
+  return l.len < 3
+
+fn main(fs: Fs):
+  var bad = ""
+  let h0 = hwm_kb(fs)
+  var s = 0
+  for k in 0..12: s += round(k)
+  let h1 = hwm_kb(fs)
+  let a = make(300000, 1)
+  let b = bump(a)
+  let c = make(300000, 2)
+  let d = bump(c)
+  let e = make(300000, 3)
+  let f = bump(e)
+  let h2 = hwm_kb(fs)
+  if (h1 - h0) * 10 > (h2 - h0) * 6: bad += "rounds: peak grew {h1 - h0} KB, three rounds' lists {h2 - h0} KB; "
+  var expect = 0
+  for k in 0..12: expect += 2 * (300000 * 299999 / 2) + 300000 * k + 2 * (300000 * 299999 / 2) + 300000 * (k + 1)
+  if s != expect or a.len + b.len + c.len + d.len + e.len + f.len != 1800000: bad += "wrong sum {s}; "
+  var rows: [Str] = []
+  for i in 0..2000000: rows.push("{i % 1000}")
+  let text = "\n".join(rows)
+  let h3 = hwm_kb(fs)
+  var keep: [Str] = []
+  for line in text.split("\n"):
+    if short(line): keep.push(line)
+  let h4 = hwm_kb(fs)
+  if h4 - h3 > 24000: bad += "split filter: peak grew {h4 - h3} KB; "
+  if keep.len != 200000: bad += "kept {keep.len}; "
+  if bad == "": print("ok")
+  else: print(bad)
