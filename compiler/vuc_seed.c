@@ -14223,6 +14223,7 @@ VU_FN VU_CLONE T_Node fn_subst_args(T_Node *restrict v_e, M3_StrS_Node *restrict
 VU_FN bool fn_is_byte_read(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN L_Str fn_dedup(L_Str *restrict v_xs);
 VU_FN T_VPlan fn_while_hoist(T_G *restrict v_g, T_Node *restrict v_n);
+VU_FN bool fn_dec_after(T_VScan *restrict v_s, vu_str *restrict v_b, int64_t v_id);
 VU_FN T_IV fn_iv_top(void);
 VU_FN T_IV fn_iv_mk(int64_t v_lo, int64_t v_hi, L_Str *restrict v_a, L_Str *restrict v_b);
 VU_FN T_IV fn_iv_copy(T_IV *restrict v_a);
@@ -180286,4 +180287,4 @@ VU_FN VU_CLONE int64_t fn_prefix_enter(T_G *restrict v_g, T_Node *restrict v_loo
     #line 17716 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 895966927 */
+#include "vuc_seed_tail.h" /* 2661900659 */

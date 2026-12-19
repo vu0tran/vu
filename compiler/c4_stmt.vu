@@ -6678,7 +6678,8 @@ const VMAX_OFF = 1099511627776  # xs[i + c] is hoisted for |c| up to 2^40
 type VIdx:
   id: Int
   list: Str
-  kind: Int   # 0: xs[lv + off] (+ or - name, when name is set), 1: xs[off], 2: xs[name], 3: xs[e & off]
+  kind: Int   # 0: xs[lv + off] (+ or - name, when name is set), 1: xs[off], 2: xs[name], 3: xs[e & off],
+              # 4: xs[name - 1] in a while loop (while_hoist)
   off: Int
   name: Str
   sign: Int
@@ -6791,6 +6792,8 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
     elif ix.k == "int" and not ix.big and ix.ival <= VMAX_OFF: s.idx.push(VIdx(e.id, ln + "", 1, ix.ival, "", 0))
     elif ix.k == "name": s.idx.push(VIdx(e.id, ln + "", 2, 0, ix.name + "", 0))
     elif m >= 0: s.idx.push(VIdx(e.id, ln + "", 3, m, "", 0))
+    elif lv == "" and ix.k == "bin" and ix.op == "-" and ix.kids.len == 2 and ix.kids[0].k == "name" and lr_one(ix.kids[1]):
+      s.idx.push(VIdx(e.id, ln + "", 4, 0, ix.kids[0].name + "", 0))
     # (other indexes stay checked)
     vscan(ix, lv, depth, &s)
     return
@@ -6955,7 +6958,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
   var lnames: {Str: Str} = {}
   var consts: [Str] = []
   for x in s.idx:
-    if x.kind == 2 or not stable_list(g, s, x.list): continue
+    if x.kind == 2 or x.kind == 4 or not stable_list(g, s, x.list): continue
     # (already unchecked in every copy: for x in xs's own index, each_as_range)
     if g.plain_idx.get(x.id, "") == "*": continue
     # (a row by the counter changes every pass)
@@ -7333,9 +7336,13 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
   var a = ""
   var b = ""
   let cond = n.kids[0]
-  if cond.k == "bin" and cond.op == "<" and cond.kids[0].k == "name" and cond.kids[1].k == "name":
-    a = cond.kids[0].name + ""
-    b = cond.kids[1].name + ""
+  # (`while b > a` is `while a < b`)
+  var lo = -1
+  if cond.k == "bin" and cond.op == "<": lo = 0
+  elif cond.k == "bin" and cond.op == ">": lo = 1
+  if lo >= 0 and cond.kids[0].k == "name" and cond.kids[1].k == "name":
+    a = cond.kids[lo].name + ""
+    b = cond.kids[1 - lo].name + ""
     var ok = a != b and not (a in s.decl) and not (b in s.decl) and not (a in s.changed) and not (b in s.changed)
     ok = ok and s.inc.get(a, 0) <= 1 and s.dec.get(a, 0) == 0 and s.dec.get(b, 0) <= 1 and s.inc.get(b, 0) == 0
     let va = lookup(g, a)
@@ -7346,6 +7353,7 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
       b = ""
   var conds: [Str] = []
   var lists: [Str] = []
+  var down: [Str] = []
   for x in s.idx:
     if not stable_list(g, s, x.list): continue
     let lv = list_len(g, x.list)
@@ -7356,13 +7364,32 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
     elif x.kind == 2 and a != "" and (x.name == a or x.name == b):
       plan.ids[x.id] = var_lv(g, lookup(g, x.name))
       lists.push(x.list + "")
+    elif x.kind == 4 and a != "" and x.name == b and s.inc.get(a, 0) == 0 and dec_after(s, b, x.id):
+      # xs[b - 1] read before the pass's step of b (b goes only down, a doesn't move): at the top of
+      # each pass a < b <= b0, so b - 1 is in [a0, b0 - 1]
+      plan.ids[x.id] = "(" + var_lv(g, lookup(g, b)) + " - 1)"
+      down.push(x.list + "")
   for name in dedup(lists):
     let lv = list_len(g, name)
     let ca = var_lv(g, lookup(g, a))
     let cb = var_lv(g, lookup(g, b))
     conds.push("(" + ca + " >= " + cb + " || (" + ca + " >= 0 && " + cb + " < " + lv + "))")
+  for name in dedup(down):
+    let lv = list_len(g, name)
+    let ca = var_lv(g, lookup(g, a))
+    let cb = var_lv(g, lookup(g, b))
+    conds.push("(" + ca + " >= " + cb + " || (" + ca + " >= 0 && " + cb + " <= " + lv + "))")
   if conds.len > 0: plan.pre = join(dedup(conds), " && ")
   return plan
+
+# Whether every `b -= 1` in the loop's body (at its top level: vscan counts no other) comes after node
+# id (later in the source, so later in the pass: the body has no inner loop that steps b)
+fn dec_after(s: VScan, b: Str, id: Int) -> Bool:
+  # (nodes the compiler made itself have negative ids, out of the source's order)
+  if id < 0: return false
+  for ac in s.accs:
+    if ac.name == b and (ac.id < id or ac.id < 0): return false
+  return true
 
 # ============================================================================ range proofs
 # In a range loop, Int arithmetic whose operands' ranges are known can't overflow, and is generated

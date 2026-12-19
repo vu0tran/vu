@@ -135,6 +135,22 @@ entry removed between the test and the read must still stop the program). Nothin
 check on purpose (writes to the key's variable ignored) fails 6824, and also makes the compiler,
 which uses the fusion on its own source, build a stage that never finishes.
 
+**Loops counting down, checked once** (loop versioning, while_hoist). `while j > lo` (or `lo < j`) that
+reads `xs[j - 1]` or `s[j - 1]` before the pass's only `j -= 1`, with lo left alone and xs not resized,
+now gets the hoisted copy: one test before the loop (`lo >= j`, or `lo >= 0` and `j <= len`), then
+unchecked reads, as `while a < b` reading `xs[a]`/`xs[b]` already had. The read must come before the
+step in the source (node ids; nodes the compiler made are refused), so a read after the step, which can
+be `xs[-1]` on the last pass, stays checked. std/re's reversed-DFA loop (rev_start) is this shape: a
+micro program of 3M rev_start calls 0.77G -> 0.70G; bench/re 18 of 20 patterns 0.1-3.3% fewer
+instructions (`\w+` -3.3%), two +0.1/+0.4%; the pipeline 26.89G -> 26.80G (best of 3). Of 254 other
+programs compiled (bench/workloads, llm, mem and every other bench/*), only bench/re's C changes.
+Attack: targeted 6940 (results against Python, including a second step that is left checked), 6941
+(the step before the read: xs[-1] must stop the program), 6942 (a negative low end), 6943 (a start
+past the string's end), 6944 (a conditional step before the read), 6945 (a list shrunk through a var
+parameter, a step of 2, a reassigned counter). Breaking the pre-test (one past each end) or the order
+rule on purpose fails 6941-6943 under the sanitizer builds the targeted suite uses. Nothing found in
+the change itself.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19
