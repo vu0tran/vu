@@ -3965,6 +3965,9 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for word, _ in w.jwords:
       if g.jwords.len < 256: g.jwords[word] = true
     for f, _ in w.fread: g.fread[f] = true
+    # Field indexes address the original rows by stride and offset.
+    # Keep each worker's layout exclusions for the later SoA pass.
+    for row, _ in w.lix_rows: g.lix_rows[row] = true
     # (what generating a function decided about its nodes, which the copies made of it afterwards
     # (__O, __v, ...) generate again: kept, as in order; the narrow lists' part last, as its functions'
     # C is the one taken)

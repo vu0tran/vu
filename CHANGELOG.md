@@ -52,7 +52,11 @@ It is now initialized. The second round checked a mutable query, an empty separa
 changed arguments and source, and truncated and damaged cache entries. The Linux
 gate found that the read test required `fs.temp_dir`, unavailable under WASI. The
 fixture now uses a unique filename in the preopened directory there. All seven new
-fixtures passed under Wasmtime after that change.
+fixtures passed under Wasmtime after that change. The split suite then found a
+serial/parallel C difference for the three-column join. Parallel workers recorded
+the row types that must retain their layout, but the merge had dropped that set.
+After merging it, both compilation modes emitted identical C for all seven cases
+and three earlier field-search and join tests.
 
 ## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
 
