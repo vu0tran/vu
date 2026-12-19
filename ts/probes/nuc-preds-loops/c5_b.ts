@@ -1,0 +1,14 @@
+export {};
+declare function foo(cb: (x: string) => boolean): void;
+foo((x): x is string => true);
+declare const arr: string[];
+arr.map((x): x is string => true);
+arr.some((x): x is string => true);
+arr.every((x): x is string => x === "");
+declare const ua: string[] | number[];
+const g = (x: string): x is string => true;
+arr.filter(g);
+arr.filter((x: string | number): x is string => true);
+arr.filter((x: unknown): x is unknown => true);
+arr.filter((x: any): x is any => true);
+arr.filter((x): x is typeof x => true);

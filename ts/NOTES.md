@@ -36,6 +36,7 @@ and how well; this file says where things are. Keep it current when you move thi
 | `lout.vu` | reporters (`Diag`, `Lab`, `Rec`, `make_rec`) |
 | `lpart.vu` | `.vue`/`.astro`/`.svelte` script sections |
 | `ltsgo.vu` | type-aware rules via tsgolint |
+| `trules.vu`, `trules2.vu`, `trules3.vu` | type-aware rules on vtsc's types (`trules.rule_names` numbers them; numbers 59 and up are in `trules3`: `no-unnecessary-condition` (`nuc_*`, `check`, `check_nullish`, `check_chain`) and `prefer-optional-chain` (`poc_*`; below, "prefer-optional-chain from tsgolint's output")) |
 | `rc_*.vu` | react(...) compiler rules: oxc_react_compiler 1.94 ported (`rc_prog.lint` runs the pipeline; lowering `rc_lower`, SSA `rc_ssa`, effects `rc_imae`/`rc_imar`, reactive scopes `rc_rsv`/`rc_scopes`/`rc_psd`, the reactive function `rc_rf`/`rc_brf`/`rc_rprune`/`rc_rfin`, preserve-manual-memoization `rc_vpmm`; below, "preserve-manual-memoization natively") |
 | `ljs.vu`, `lhost.vu`, `jsplug/` | JS plugins in node processes (`jsplug/estree.js` turns vlint's tree into oxc's ESTree; `gen_host.py --snapshot` the host's startup snapshot, embedded by ljs_glue.c) |
 | `fixgen.vu` | `--fix` code printed as oxc_codegen prints it |
@@ -2842,6 +2843,27 @@ Cost (instructions retired, the fixtures, median of 3): with todo/invariant on 1
 (every function runs the scope passes); with them off 1.231 G -> 1.272 G; the react plugin's
 defaults (pmm on) 1.230 G -> 1.271 G.
 
+### prefer-optional-chain from tsgolint's output (2026-12-18)
+
+tsgolint's source isn't public and its prefer-optional-chain differs a lot from typescript-eslint's,
+so `trules3.poc_*` is a model of its output (the probes `poc-forms`, `poc-members`, `poc-cases`):
+
+- A top-level `&&`/`||` (one operator, through parentheses) is split into operands; each is a kind
+  (`PK_*`: `x`, `!x`, `x != null`, `x === undefined`, `typeof x !== "undefined"`, a comparison with
+  a value, arithmetic, other) and a compared name (identifier, member, index or call; `this` alone
+  isn't one). Names compare by text with whitespace dropped and `?.` read as `.`.
+- A run: each operand's name a member, call or index of the one before (the same name again adds
+  nothing; `x !== null && x !== undefined` is one `!= null`). In `&&`, `!x` and relational
+  comparisons end a run; in `||`, `x` ends it and only the run's first operand may accept it.
+- The run is reported (at the whole expression, once per run for `&&`, once at all for `||`) when
+  an operand that can start one (`poc_start`: its type has no void and no falsy literal, the
+  options) is followed by an operand its kind accepts last (`poc_follow`, by the first's kind and
+  whether its type holds null, undefined or both; `poc_takes` for values and arithmetic). A run
+  whose first name has `?.` isn't reported; a last operand with `?.` past its new link is dropped.
+- What doesn't fit: three-operand chains of contradictory checks (92 of 432 such probe lines);
+  `poc_follow`'s `||` sets for a member's truthiness check are copied from the output, not
+  understood.
+
 ## Keeping the caches in CI
 
 What a CI job can keep between runs is one folder: `$XDG_CACHE_HOME/vlint` (`~/.cache/vlint`
@@ -2890,7 +2912,9 @@ The run that fills an empty cache: 78.8-81.6 s.
   generic call's inferences. Against tsc on a real project: the session's scratch `cmpts.py DIR`
   (vtsc and tsc 6 with the folder's tsconfig; the errors only one reports, in the files vtsc
   checks; `-r` the reasons files aren't checked).
-- `./oxprobe.sh --saved probes/*`: every probe still matches.
+- `./oxprobe.sh --saved probes/*`: every probe still matches. A new type-aware probe's expected
+  output: `OXLINT=WRAPPER ./oxprobe.sh --save probes/NAME` with a wrapper that runs oxlint with
+  `OXLINT_TSGOLINT_PATH` set (the folder's `.oxlintrc.json` sets `options.typeAware`).
 - vlint's regression scripts against saved oxlint output (the session's scratch `prof/vreg.sh`;
   it covers lc, editor-ui, n8n, vitest, tldraw, AFFiNE and oxc's own rule test cases).
 - A parser change: vtsc's corpus regression (`prof/regress.sh`; it also covers vknip).
