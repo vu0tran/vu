@@ -10,7 +10,9 @@ static int64_t lw_key(int64_t k) {
     return r;
 }
 static uint64_t lw_saved;
+/* (arm64 only: elsewhere a plain call, and mode 0 all the same) */
 __attribute__((noinline)) static int64_t lw_foreign(int64_t k) {
+#if defined(__aarch64__)
     __asm__ volatile(
         ".inst 0xd10083ff\n" /* sub sp, sp, #32 */
         ".inst 0xf90003fc\n" /* the register stored at [sp] */
@@ -21,7 +23,9 @@ __attribute__((noinline)) static int64_t lw_foreign(int64_t k) {
         ".inst 0x910083ff\n" /* add sp, sp, #32 */
         "str x9, [%0]\n"
         : : "r"(&lw_saved) : "x9", "memory");
+#endif
     int64_t r = lw_key(k);
+#if defined(__aarch64__)
     __asm__ volatile(
         "ldr x9, [%0]\n"
         ".inst 0xd10043ff\n" /* sub sp, sp, #16 */
@@ -29,6 +33,7 @@ __attribute__((noinline)) static int64_t lw_foreign(int64_t k) {
         ".inst 0xf94003fc\n" /* the register loaded back from [sp] */
         ".inst 0x910043ff\n" /* add sp, sp, #16 */
         : : "r"(&lw_saved) : "x9", "memory");
+#endif
     return r;
 }
 static int64_t lw_call(int64_t k) { return lw_foreign(k); }

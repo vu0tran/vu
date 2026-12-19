@@ -16,7 +16,7 @@ static int64_t cq_mode(void) {
 }
 static int64_t cq_run(int64_t k) {
     int64_t xs[4] = {4, 3, 2, 1};
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     qsort(xs, 4, sizeof xs[0], (int (*)(const void *, const void *))(uintptr_t)cq_code);
 #endif
     return k + xs[0] - xs[0];

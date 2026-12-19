@@ -20,6 +20,7 @@ static void *(pw_worker)(void *p) {
     __atomic_store_n((int64_t *)p, h, __ATOMIC_RELEASE);
     return NULL;
 }
+#if defined(__APPLE__)
 #include <mach/mach.h>
 #include <sched.h>
 static int64_t run_thread(void) {
@@ -31,3 +32,14 @@ static int64_t run_thread(void) {
     while (__atomic_load_n(&out, __ATOMIC_ACQUIRE) == 0) sched_yield();
     return out;
 }
+#else
+/* (elsewhere: pthread_create_suspended_np is macOS's; plain pthread_create with the same function,
+   where no mode keeps x28 either) */
+static int64_t run_thread(void) {
+    pthread_t t;
+    int64_t out = 0;
+    if (pthread_create(&t, NULL, pw_worker, &out) != 0) return -1;
+    pthread_join(t, NULL);
+    return out;
+}
+#endif

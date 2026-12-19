@@ -22,6 +22,7 @@ static void *mw_worker(void *p) {
 }
 typedef int (*mw_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 struct mw_ops { mw_fn vu_thread_create; };
+#if defined(__APPLE__)
 #include <mach/mach.h>
 #include <sched.h>
 static int64_t run_thread(void) {
@@ -34,3 +35,14 @@ static int64_t run_thread(void) {
     while (__atomic_load_n(&out, __ATOMIC_ACQUIRE) == 0) sched_yield();
     return out;
 }
+#else
+/* (elsewhere: the member holds plain pthread_create, where no mode keeps x28 either) */
+static int64_t run_thread(void) {
+    pthread_t t;
+    struct mw_ops s = { pthread_create };
+    int64_t out = 0;
+    if (s.vu_thread_create(&t, NULL, mw_worker, &out) != 0) return -1;
+    pthread_join(t, NULL);
+    return out;
+}
+#endif

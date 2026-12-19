@@ -17,7 +17,7 @@ static int64_t cc_mode(void) {
 #endif
 }
 static int64_t cc_run(int64_t k) {
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     ((void (*)(void))(uintptr_t)cc_code)();
 #endif
     return k;

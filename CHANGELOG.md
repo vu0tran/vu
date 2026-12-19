@@ -329,10 +329,75 @@ Fixed by class:
   instructions (-8.0%, cycles -2.1%, 162.8 -> 150.8 MB), vtsc -2.6% (cycles -8.3%, 278.9 -> 258.5
   MB), vlint -1.3% (cycles -3.8%, 74.9 -> 75.3 MB), vgolint +0.2% (cycles -2.3%, 71.9 -> 72.4 MB).
 
+**The sixth review: directives after the glue, the runtime's own helpers, code the scan never
+disassembles.** A sixth review of fa6a3441e crashed it four ways (macOS arm64):
+- glue's `#undef free` changed the generated C after the glue: the drops of lists and nodes freed carved
+  buffers with the C library's free (SIGABRT); neither scan saw directives;
+- glue called the runtime's `vu_cold_unbox`, compiled before the runtime's free macro, on a Vu string's
+  buffer: the C library's free on a carved buffer (old: at -O0 the runtime's symbols were skipped, at -O2
+  the line-table exemption covered the inlined free);
+- a `static const uint32_t[]` of machine code (in `__TEXT,__const`, executable) called through a cast
+  pointer, and the same bytes copied into a MAP_JIT page and called: x28 written with no instruction in
+  the object naming it.
+Fixed by class:
+- **Macros.** The scan's preprocessing now keeps directives (`-dD`): a macro the scan's own C (runtime,
+  generated code) defines that the glue undefines or redefines differently, or a runtime function's name
+  the glue makes a macro, turns both modes off (gs_macro_change). And the generated C restates the
+  runtime's free and realloc macros right after the glue (`VU_FREE_MACROS`).
+- **The runtime's interface for glue.** Both scan objects are now compiled with every function defined
+  before the glue kept out of line (clang's `#pragma clang attribute push (noinline)` around the runtime's
+  part, popped around each `#include` so system headers' inline functions stay as they are; gcc's
+  inline keywords become noinline). The glue's uses of the runtime are then calls, judged by name: only
+  the functions SPEC lists for glue (strings, errors, panics, vu_malloc, the drops, the wrappers,
+  vu_task_yield, vu_oflush, the free and realloc the macros reach, and the thread-state accessors the task
+  macros expand to) are allowed; any other keeps neither mode. This replaces fifth review's line-table
+  exemption (no -g1, no dwarfdump). Audit of the runtime before its free macro: every free and realloc
+  there (vu_cold_unbox, the unordered-sum and radix temporaries, vu_rgn_note) is of the runtime's own
+  malloc'd buffer; now unreachable from glue by the rule above, and commented.
+- **Code the scan can't see.** In the glue's code, x28 now needs: no call or jump through a register (a
+  switch's jump table `adr; add; br`, a thread-local's `_tlv_get_addr` thunk and the stack probe's
+  `___chkstk_darwin` call excepted, the runtime's functions and VU_CALLBACK wrappers exempt); no computed
+  `goto`; a call (branch relocation) only to code; a library function that calls back on this thread
+  (qsort, qsort_r, bsearch, heapsort, mergesort, fts_open, tsearch, pthread_once, pthread_key_create,
+  scandir, ftw, signal...) handed only the glue's own functions by name; mmap only with read/write
+  protection bits (vlint's and vtsc's glue map data that way, so they keep x28); mprotect,
+  pthread_jit_write_protect_np, sys_icache_invalidate and sys_dcache_flush are off x28's list (on carving's).
+  ffi 52's stand-in for code compiled apart is now a bsearch the harness inserts with
+  DYLD_INSERT_LIBRARIES (tests/ffi/glue/vxforeign.c: 64 in x28 before each comparator call); checked to
+  reach the comparator with x28 = 64.
+- Found on the way: llvm-objdump writes Mach-O relocation types longer than its column into the next
+  one (`TLVLDPOFFalse`), and those rows were dropped; split now. And clang's shrink-wrapping puts an early
+  return before the x28 save, so the frame rule finds the save as the first instruction naming x28.
+- New ffi cases 107 (const code called through a pointer), 108 (MAP_JIT page), 109 (const code as qsort's
+  comparator), 110 (vu_cold_unbox), 111 (`#undef free`), 112 (`#define vu_free_any free`), 113 (`#undef
+  realloc`; nothing after this program's glue reallocs, so it checks that carving goes off). On fa6a3441e's
+  compiler 107, 108, 110, 111 and 112 crash or abort, and 109 and 113 report the wrong mode; all pass now
+  in plain, --san and --release builds.
+- Linux (gate parts 13 and 14 on 732aa953b): ffi 84 and 85 included mach/mach.h and 101 used arm64
+  registers; their glue now has a plain-pthread_create (84, 85) or plain-call (101) path elsewhere, so
+  every suite that builds them (run_ffi.py, the split-versus-whole check) builds them on Linux too. ffi
+  69's "0" there was the test's mode function, not a lost exit function: off macOS arm64 there's no x28
+  mode, and gcc has no `__has_feature`, so it reported 0 where the other tests report 1 for "no such mode";
+  the 40 exit functions all ran. Fixed in the test; not verified on Linux here (no Linux toolchain on this
+  Mac) until CI runs.
+- Attack round 12 (the new rules against the four tools): found the TLV thunk call, the jump tables, the
+  stack probe, the shrink-wrapped frame, the TLV relocation rows and the task macros' accessors
+  (vu_sch_p) all turning x28 or carving off in vknip, vlint or vtsc; each handled as above. All four tools
+  keep both modes.
+- Cost: build CPU (3 runs, against fa6a3441e's compiler) ffi 52 1.07-1.09 s -> 0.98-1.01 s; vknip
+  (cached parts) 4.37-4.44 s -> 3.89-3.91 s: cheaper than the fifth review's, without line tables.
+- Measured against origin/main 342dd6164's compiler, same tool source, interleaved runs, outputs
+  identical. vknip 3 runs: median 4.037G -> 3.083G instructions (-23.6%; minimums 3.414G -> 3.081G,
+  -9.8%: its runs are bimodal), cycles -14.8%, 164.1 -> 150.7 MB. vtsc -5.4% (cycles -5.1%, 273.5 ->
+  257.8 MB). vgolint -0.1% (cycles -2.2%, 72.5 -> 71.9 MB). vlint is bimodal (2.3G or 2.8G a run): 3 runs
+  gave a median of +9.0%, 5 more gave -19.1%; the minimums, 2.348G -> 2.581G and 2.347G -> 2.310G,
+  differ by which mode the runs landed in. Its minimum over 5 runs, -1.6% (cycles -9.0%, 75.5 -> 75.4
+  MB), is the comparable number.
+
 Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
 for thread words, as on main; glue that starts threads by a pasted name could fool it.
 
-tests/run_targeted.sh: 2308 passed, 0 failed. `CC=clang tests/run_mt.sh`: 142 passed, 0 failed (after the fifth review and the merges of main). tests/run_ffi.py: 182 passed (after the fifth review; 174 after the fourth, 153 after the third, 139 before it) with
+tests/run_targeted.sh: 2319 passed, 0 failed. `CC=clang tests/run_mt.sh`: 143 passed, 0 failed (after the sixth review and the merges of main). tests/run_ffi.py: 197 passed (after the sixth review; 182 after the fifth, 174 after the fourth, 153 after the third, 139 before it) with
 leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
 start there, as on origin/main). The full gate wasn't run.
 

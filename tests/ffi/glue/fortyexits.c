@@ -8,7 +8,7 @@
 #endif
 #endif
 static int64_t mode(void) {
-#if defined(VU_FTL_X28) || defined(VU_TEST_SAN)
+#if defined(VU_FTL_X28) || defined(VU_TEST_SAN) || !(defined(__APPLE__) && defined(__aarch64__))
     return 1;
 #else
     return 0;
