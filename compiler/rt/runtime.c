@@ -2066,7 +2066,7 @@ __attribute__((noinline)) VU_ONCE void vu_bg_free(void *p) {
 #endif
 #endif
 static void vu_free_any(void *p);
-static void *vu_realloc_any(void *p, size_t n);
+VU_ONCE void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
@@ -2432,7 +2432,9 @@ static void vu_free_any(void *p) {
     (free)(p);
 }
 /* realloc for any buffer: a carved one is moved to a malloc'd one, a big one (VU_BG) to another */
-static void *vu_realloc_any(void *p, size_t n) {
+VU_ONCE void *vu_realloc_any(void *p, size_t n);
+#ifndef VU_PART
+VU_ONCE void *vu_realloc_any(void *p, size_t n) {
 #ifdef VU_BG
     if (__builtin_expect(p != NULL && vu_bg_in(p), 0)) {
         if (vu_bg_extend(p, n)) return p;
@@ -2453,6 +2455,7 @@ static void *vu_realloc_any(void *p, size_t n) {
     }
     return (realloc)(p, n);
 }
+#endif
 #endif
 /* vu_lalloc and vu_lfree with their usual case (a buffer on, or room on, this thread's list) inlined,
    for the sites that run most: a list literal's buffer, a closure's environment and a list type's drop
@@ -3123,7 +3126,7 @@ static void vu_str_cat_int(vu_str *s, long long v) {
     if (v < 0) *--p = '-';
     s->len += n;
 }
-static char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
+VU_ONCE char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
 /* A Float as vu_shortest writes it: straight into s's buffer when it has room for 40 bytes (a normal
    number), else through a buffer here (so that a new string's first allocation stays its size) */
 static void vu_str_cat_float(vu_str *s, double v) {
@@ -4689,12 +4692,15 @@ static bool vu_endswith(const vu_str *s, const vu_str *p) {
    substring search, which switches filters on repeated false matches.
    (That part out of line: with it inline, clang stopped inlining the whole helper, and a CSV split
    on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) */
-__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
+__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
     if (vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
     int64_t i = hit - s->data + 1;
     hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
     return hit ? (int64_t)(hit - s->data) : s->len;
 }
+#endif
 static inline __attribute__((always_inline)) int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
     if (sep->len > s->len - i) return s->len;
     const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
@@ -5798,7 +5804,9 @@ static inline int vu_str_cmp_from(const vu_str *a, const vu_str *b, int64_t d) {
 }
 /* p[0..n) (their .i index keys) put in the stable order of those strings, whose first d bytes are
    the same; t: room for n. */
-static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth) {
+VU_ONCE void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth);
+#ifndef VU_PART
+VU_ONCE void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth) {
     if (n <= 16 || depth > 32) {
         /* insertion, or a merge sort for a big group of long strings alike for 256+ bytes */
         if (n > 16) {
@@ -5842,6 +5850,7 @@ static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, in
         a = b;
     }
 }
+#endif
 /* Stable counting sort for large, low-cardinality string columns. One byte
    per row instead of two arrays of vu_kix. Borrow keys, never retain them
    across a move. A failed probe budget or a 65th key abandons the encoding
@@ -5923,66 +5932,105 @@ static inline __attribute__((always_inline)) void vu_cp1(char *d, const char *s,
         for (size_t o = 0; o < sz; o += 8) { uint64_t w; memcpy(&w, s + o, 8); memcpy(d + o, &w, 8); }
     } else memcpy(d, s, sz);
 }
-/* Moves the elements (sz bytes each) into the order ix gives: 8-byte indexes, or 4-byte ones (w32).
-   The copy goes in the room left in the order's block past its end when it fits (the radix keys' block,
-   32 bytes an element where the order takes 8, or 4): a sort of 1M strings held 56 MB of scratch at once
-   with a block of its own, 32 MB without. Where all of them don't fit, half do: the first half of the
-   order is copied out, the elements left (the second half's) are moved to the list's front, then copied
-   in order into its second half (each one found by its place's rank among those left, counted in a
-   bitmap of the places copied out), and the first half copied back. Each element is still copied twice,
-   and the scratch is half the elements, not all of them: a key sort of 1M 56-byte records held 64 MB of
-   scratch, now the keys' block of 32 MB. */
-static inline __attribute__((always_inline)) void vu_apply_ord(void *base, int64_t n, size_t sz, const void *ixv, bool w32, size_t room) {
+/* Moves the elements (sz bytes each) into the order ix gives: 8-byte indexes, or 4-byte ones (w32);
+   the order is written over. The copy goes in the room left in the order's block past its end when it
+   fits (the radix keys' block, 32 bytes an element where the order takes 8, or 4): a sort of 1M strings
+   held 56 MB of scratch at once with a block of its own, 32 MB without. Where all of them don't fit, half
+   do: the first half of the order is copied out, the elements left (the second half's) are moved to the
+   list's front, then copied in order into its second half (each one found by its place's rank among
+   those left, counted in a bitmap of the places copied out), and the first half copied back. Where not
+   even half fit, as many as fit go to their places first, the others moved to the back and their order
+   renumbered by the same ranks, and the rest of the list done the same way. Each element is copied
+   twice where half fit, a few times more for wider ones, and the scratch is the keys' block alone: a key
+   sort of 1M 56-byte records held 64 MB of scratch, 1M 64-byte records 72 MB, now 32 MB for both. */
+static inline __attribute__((always_inline)) void vu_apply_ord(void *base, int64_t n, size_t sz, void *ixv, bool w32, size_t room) {
     char *a = (char *)base;
-    const int64_t *ix64 = (const int64_t *)ixv;
-    const uint32_t *ix32 = (const uint32_t *)ixv;
+    int64_t *ix64 = (int64_t *)ixv;
+    uint32_t *ix32 = (uint32_t *)ixv;
+    /* (the room past the whole order: the order's entries done with are never reused) */
+    char *rbuf = (char *)ixv + (size_t)n * (w32 ? 4 : 8);
 #define VU_IX(i) (w32 ? (int64_t)ix32[i] : ix64[i])
-    if (room >= (size_t)n * sz || n < 4096) {
-        bool own = room < (size_t)n * sz;
-        char *buf = own ? (char *)vu_scratch((size_t)n * sz) : (char *)ixv + (size_t)n * (w32 ? 4 : 8);
-        for (int64_t i = 0; i < n; i++) vu_cp1(buf + (size_t)i * sz, a + (size_t)VU_IX(i) * sz, sz);
-        memcpy(a, buf, (size_t)n * sz);
-        if (own) free(buf);
-        return;
-    }
-    int64_t h = (n + 1) / 2, m = n - h, nw = (n + 63) / 64;
-    bool own = room < (size_t)h * sz;
-    char *buf = own ? (char *)vu_scratch((size_t)h * sz) : (char *)ixv + (size_t)n * (w32 ? 4 : 8);
-    /* (taken: the places copied out; before: how many places left come before each word's) */
-    uint64_t *taken = (uint64_t *)calloc((size_t)nw, sizeof(uint64_t) + sizeof(int64_t));
-    if (!taken) vu_oom();
-    int64_t *before = (int64_t *)(void *)(taken + nw);
-    for (int64_t i = 0; i < h; i++) {
-        int64_t s = VU_IX(i);
-        vu_cp1(buf + (size_t)i * sz, a + (size_t)s * sz, sz);
-        taken[s >> 6] |= (uint64_t)1 << (s & 63);
-    }
-    int64_t w = 0;
-    for (int64_t k = 0; k < nw; k++) {
-        before[k] = w;
-        uint64_t left = ~taken[k];
-        if (k == nw - 1 && (n & 63)) left &= ((uint64_t)1 << (n & 63)) - 1;
-        taken[k] = left;
-        while (left) {
-            int64_t s = k * 64 + __builtin_ctzll(left);
-            left &= left - 1;
-            if (w != s) vu_cp1(a + (size_t)w * sz, a + (size_t)s * sz, sz);
-            w++;
+    for (;;) {
+        if (room >= (size_t)n * sz || n < 4096) {
+            bool own = room < (size_t)n * sz;
+            char *buf = own ? (char *)vu_scratch((size_t)n * sz) : rbuf;
+            for (int64_t i = 0; i < n; i++) vu_cp1(buf + (size_t)i * sz, a + (size_t)VU_IX(i) * sz, sz);
+            memcpy(a, buf, (size_t)n * sz);
+            if (own) free(buf);
+            break;
         }
-    }
-    /* (the second half's sources are in a[0, m), its places a[h, n): m <= h, so none is written over) */
-    for (int64_t r = 0; r < m; r++) {
-        int64_t s = VU_IX(h + r);
-        int64_t at = before[s >> 6] + __builtin_popcountll(taken[s >> 6] & (((uint64_t)1 << (s & 63)) - 1));
-        vu_cp1(a + (size_t)(h + r) * sz, a + (size_t)at * sz, sz);
+        int64_t h = (n + 1) / 2, m = n - h, nw = (n + 63) / 64, q = (int64_t)(room / sz);
+        /* (rounds of fewer than an eighth of the elements would cost too many passes: half in a buffer) */
+        bool round = q < h && q >= n / 8;
+        if (!round) q = h;
+        bool own = room < (size_t)q * sz;
+        char *buf = own ? (char *)vu_scratch((size_t)q * sz) : rbuf;
+        /* (taken: the places copied out, then those left; before: how many places left come before each word's) */
+        uint64_t *taken = (uint64_t *)calloc((size_t)nw, sizeof(uint64_t) + sizeof(int64_t));
+        if (!taken) vu_oom();
+        int64_t *before = (int64_t *)(void *)(taken + nw);
+        for (int64_t i = 0; i < q; i++) {
+            int64_t s = VU_IX(i);
+            vu_cp1(buf + (size_t)i * sz, a + (size_t)s * sz, sz);
+            taken[s >> 6] |= (uint64_t)1 << (s & 63);
+        }
+        int64_t w = 0;
+        for (int64_t k = 0; k < nw; k++) {
+            before[k] = w;
+            uint64_t left = ~taken[k];
+            if (k == nw - 1 && (n & 63)) left &= ((uint64_t)1 << (n & 63)) - 1;
+            taken[k] = left;
+            w += __builtin_popcountll(left);
+        }
+#define VU_RANK(s) (before[(s) >> 6] + __builtin_popcountll(taken[(s) >> 6] & (((uint64_t)1 << ((s) & 63)) - 1)))
+        if (!round) {
+            /* (those left moved to the front in their places' order; the second half's sources are then in
+               a[0, m), its places a[h, n): m <= h, so none is written over) */
+            for (int64_t k = 0, t = 0; k < nw; k++) {
+                uint64_t left = taken[k];
+                while (left) {
+                    int64_t s = k * 64 + __builtin_ctzll(left);
+                    left &= left - 1;
+                    if (t != s) vu_cp1(a + (size_t)t * sz, a + (size_t)s * sz, sz);
+                    t++;
+                }
+            }
+            for (int64_t r = 0; r < m; r++) {
+                int64_t s = VU_IX(h + r);
+                vu_cp1(a + (size_t)(h + r) * sz, a + (size_t)VU_RANK(s) * sz, sz);
+            }
+            free(taken);
+            memcpy(a, buf, (size_t)h * sz);
+            if (own) free(buf);
+            break;
+        }
+        /* (a round: those left moved to the back, from the back, each to its place or after it; their order
+           renumbered from there; the q copied out put first) */
+        for (int64_t k = nw - 1, t = n - 1; k >= 0; k--) {
+            uint64_t left = taken[k];
+            while (left) {
+                int64_t s = k * 64 + 63 - __builtin_clzll(left);
+                left &= ~((uint64_t)1 << (s & 63));
+                if (t != s) vu_cp1(a + (size_t)t * sz, a + (size_t)s * sz, sz);
+                t--;
+            }
+        }
+        for (int64_t r = q; r < n; r++) {
+            int64_t s = VU_IX(r), at = VU_RANK(s);
+            if (w32) ix32[r] = (uint32_t)at; else ix64[r] = at;
+        }
+#undef VU_RANK
+        free(taken);
+        memcpy(a, buf, (size_t)q * sz);
+        if (own) free(buf);
+        a += (size_t)q * sz;
+        if (w32) ix32 += q; else ix64 += q;
+        n -= q;
     }
 #undef VU_IX
-    free(taken);
-    memcpy(a, buf, (size_t)h * sz);
-    if (own) free(buf);
 }
-static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix, size_t room) { vu_apply_ord(base, n, sz, ix, false, room); }
-static void vu_apply_order32(void *base, int64_t n, size_t sz, const uint32_t *ix, size_t room) { vu_apply_ord(base, n, sz, ix, true, room); }
+static void vu_apply_order(void *base, int64_t n, size_t sz, int64_t *ix, size_t room) { vu_apply_ord(base, n, sz, ix, false, room); }
+static void vu_apply_order32(void *base, int64_t n, size_t sz, uint32_t *ix, size_t room) { vu_apply_ord(base, n, sz, ix, true, room); }
 /* One sorted batch followed by another needs only a stable merge. Keys
    are either Str headers (possibly fields of the rows) or vu_kix entries
    whose numeric keys already reflect reverse. Stop at the second descent
@@ -6047,9 +6095,9 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
     /* (one block holds the keys, 2n entries for the radix passes, then the order at its start and the
-       elements' copy after it: all of them up to 28 bytes an element, half of them up to 56, see
-       vu_apply_order. A key sort of 1M 56-byte records took 88 MB of scratch with a block for each, 64
-       with the copy beside the order in one, now 32) */
+       elements' copy after it: all of them up to 28 bytes an element, half of them up to 56, fewer for
+       wider ones, see vu_apply_order. A key sort of 1M 56-byte records took 88 MB of scratch with a
+       block for each, 64 with the copy beside the order in one, now 32) */
     size_t kb = (size_t)n * 2 * sizeof(vu_kix);
     char *blk = (char *)vu_scratch(kb);
     vu_kix *p = (vu_kix *)(void *)blk;
@@ -8995,8 +9043,10 @@ static void vu_open_leave(bool held) {
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
 #endif
-static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
-static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
+VU_ONCE bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err);
+#ifndef VU_PART
+VU_ONCE bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -9010,8 +9060,11 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     bool known = fstat(fd, &st) == 0;
     return vu_fs_read_fd(fd, p, known ? &st : NULL, out, err);
 }
+#endif
 /* The read itself, of fd opened from p (both given up here); st is fd's, or NULL */
-static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err) {
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
+#ifndef VU_PART
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err) {
     vu_str s = {0};
     struct stat st;
     if (pst) st = *pst;
@@ -9060,6 +9113,7 @@ static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, 
     *out = s;
     return true;
 }
+#endif
 #ifdef VU_MT
 typedef struct { vu_cap fs; const vu_str *path; vu_str *out; vu_str *err; bool r; int fd; char *p; } vu_fs_read_job;
 #ifndef VU_READ_HERE

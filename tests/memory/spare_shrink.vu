@@ -1,17 +1,14 @@
 # Buffers reused across a loop's passes (spare_prep, rt/runtime.c vu_spare_put): one huge pass, then
 # small ones. The huge pass's buffer may serve the next pass, but a pass that uses less than a quarter
 # of a buffer past VU_SPARE_MAX frees it, so the loop doesn't hold 64 MB for the rest of its passes.
-fn rss_kb(fs: Fs) -> Int:
-  let st = fs.read("/proc/self/status") else ""
-  for line in st.split("\n"):
-    if line.startswith("VmRSS:"):
-      let parts = line.split()
-      return int(parts[1]) else 0
-  return 0
-
-fn main(fs: Fs):
-  let first = rss_kb(fs)
+from memrss import rss_kb, no_proc
+fn main(fs: Fs, os: Os):
+  let first = rss_kb(fs, os)
   var bad = ""
+  # (macOS: a freed big buffer's slot keeps its pages for the next one, within the most the live
+  # buffers have had (rt/runtime.c VU_BG): 31 MB after the list pass, 34 MB after the Str pass. Holding
+  # the 64 MB buffer through the passes, what this guards against, would show 64 MB or more.)
+  let limit = 48000 if no_proc(fs) else 30000
   var total = 0
   var at = 0
   for i in 0..200:
@@ -23,8 +20,8 @@ fn main(fs: Fs):
       xs.push(j)
     total += xs.len
     if i == 100:
-      at = rss_kb(fs)
-  if at > first + 30000: bad += "list: grew from {first} KB to {at} KB during the small passes; "
+      at = rss_kb(fs, os)
+  if at > first + limit: bad += "list: grew from {first} KB to {at} KB during the small passes; "
   var stotal = 0
   var sat = 0
   for i in 0..200:
@@ -36,8 +33,8 @@ fn main(fs: Fs):
       s += "abcdefgh"
     stotal += s.len
     if i == 100:
-      sat = rss_kb(fs)
-  if sat > first + 30000: bad += "Str: grew from {first} KB to {sat} KB during the small passes; "
+      sat = rss_kb(fs, os)
+  if sat > first + limit: bad += "Str: grew from {first} KB to {sat} KB during the small passes; "
   if total != 8000000 + 199 * 10 or stotal != 64000000 + 199 * 40: bad += "wrong totals {total} {stotal}; "
   if bad == "": print("ok")
   else: print(bad)

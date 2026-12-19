@@ -1,8 +1,13 @@
 # Sort scratch (rt/runtime.c VU_SORT_RUNS, vu_apply_order): sort(by:) of a big list merges through a
-# buffer of half its elements, and sort(key:) of records wider than its 32-byte key entries puts them in
-# order through room for half of them. 1M 56-byte records (56 MB): by: held 56 MB more, now 28; key:
-# held 64 MB more, now 32 (the keys' block). Measured as the growth of the resident peak (VmHWM),
-# reset to the resident memory before each sort (clear_refs 5).
+# buffer of half its elements, and sort(key:) puts records wider than its 32-byte key entries in order
+# through the room left in the keys' block (half of them, or rounds of as many as fit). 1M 64-byte
+# records (64 MB; a Str is 24 bytes): by: held 64 MB more, now 32; key: held 72 MB more, now 32 (the keys'
+# block). Measured as the growth of the resident peak (VmHWM), reset to the resident memory before each
+# sort (clear_refs 5), so a buffer the C library gives back when freed counts too.
+# Without /proc (macOS) the peak can't be reset, so the program runs itself three times under
+# /usr/bin/time -l (ru_maxrss): building the records only, then with one sort, and the growth of the
+# peak over the first is the sort's, with the same bounds.
+from memrss import no_proc
 type R:
   k: Int
   a, b, c, d: Int
@@ -20,7 +25,51 @@ fn reset_peak(fs: Fs) -> Int:
   fs.write("/proc/self/clear_refs", "5") else return 0
   return 1
 
-fn main(fs: Fs):
+# (macOS: the same records with a in an order of its own, so each sort has work to do)
+fn child(mode: Str):
+  let n = 1000000
+  var rs: [R] = []
+  rs.reserve(n)
+  var x = 7
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let a = i * 7919 % n
+    rs.push(R((x >>> 33) % 1000000, a, -a, 2 * a, 3 * a, ""))
+  if mode == "by": rs.sort(by: fn(p, q) => p.k < q.k)
+  if mode == "key": rs.sort(key: fn(r) => r.a)
+  var bad = false
+  if mode == "by":
+    for i in 1..n:
+      if rs[i].k < rs[i - 1].k: bad = true
+  if mode == "key":
+    for i in 0..n:
+      if rs[i].a != i or rs[i].b != -i: bad = true
+  print("bad" if bad else "ok")
+
+fn max_rss_kb(os: Os, mode: Str) -> Int:
+  let out = os.output(["/usr/bin/time", "-l", arg(0, ""), mode]) else ""
+  if not out.startswith("ok"): return 0
+  for line in out.split("\n"):
+    if line.endswith("maximum resident set size"):
+      let parts = line.split()
+      return (int(parts[0]) else 0) / 1024
+  return 0
+
+fn main(fs: Fs, os: Os):
+  let mode = arg(1, "")
+  if mode != "":
+    child(mode)
+    return
+  if no_proc(fs):
+    let base = max_rss_kb(os, "none")
+    let aby = max_rss_kb(os, "by")
+    let key = max_rss_kb(os, "key")
+    var bad = ""
+    if base == 0 or aby == 0 or key == 0: bad = "no measurement: {base} {aby} {key}; "
+    if aby > base + 40000: bad += "sort(by:): the peak grew from {base} KB to {aby} KB; "
+    if key > base + 45000: bad += "sort(key:): the peak grew from {base} KB to {key} KB; "
+    print("ok" if bad == "" else bad)
+    return
   let n = 1000000
   var rs: [R] = []
   rs.reserve(n)

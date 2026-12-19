@@ -1,20 +1,13 @@
 # An {Int: Int} map of 1000000 ids added in increasing order keeps only its values (rt/map_ic.c,
 # dmode 3): about 8 MB resident, where keys, values and an order list would be about 20 MB. Then one
 # key out of order gives it back its order (an order list; the buckets stay values), and that map must still be right.
-fn rss_kb(fs: Fs) -> Int:
-  let st = fs.read("/proc/self/status") else ""
-  for line in st.split("\n"):
-    if line.startswith("VmRSS:"):
-      let parts = line.split()
-      return int(parts[1]) else 0
-  return 0
-
-fn main(fs: Fs):
-  let first = rss_kb(fs)
+from memrss import rss_kb
+fn main(fs: Fs, os: Os):
+  let first = rss_kb(fs, os)
   var bad = ""
   var m: {Int: Int} = {}
   for i in 0..1000000: m[i] = i * 2
-  let a = rss_kb(fs)
+  let a = rss_kb(fs, os)
   if a > first + 14000: bad += "values only: grew from {first} KB to {a} KB; "
   m.remove(10)
   m[10] = -1
