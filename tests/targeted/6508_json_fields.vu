@@ -1,0 +1,30 @@
+# attack: predicted JSON fields after indentation, reordered and escaped keys, integer limits and malformed separators
+# expect: output 1/22/333 999999999999999999/0/-9223372036854775808 9223372036854775807/2/3 10/11/9 0/1/1000000000000000000 X X X X X X X X X X X X X
+type Row:
+  a, b, c: Int
+
+fn read_row(text: Str) -> Str:
+  let row = from_json(text, Row) else return "X"
+  return "{row.a}/{row.b}/{row.c}"
+
+fn main():
+  var values: [Str] = []
+  values.push(read_row("{{\n    \"a\": 1,\n    \"b\": 22,\n    \"c\": 333}}"))
+  values.push(read_row("{{\t\"b\":0 ,\r\n\"a\":999999999999999999,\n\"c\":-9223372036854775808}}"))
+  values.push(read_row("{{\"a\":1, \"more\": [1,{{\"b\":0}}],\n  \"b\":2,\t\"c\":3,\n \"a\":9223372036854775807}}"))
+  values.push(read_row("{{\"\\u0063\":9,\"a\" : 10,\n \"b\":11}}"))
+  values.push(read_row("{{\"c\":1000000000000000000,\"b\":1,\"a\":0}}"))
+  values.push(read_row("{{\"a\":1, \"b\":2,\n \"c\":3, }}"))
+  values.push(read_row("{{\"a\":1, \"b\":2,\n \"c\" 3}}"))
+  values.push(read_row("{{\"a\":1,\n "))
+  values.push(read_row("{{\"a\":1,\0\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":1 \"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":01,\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":1.0,\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":2e4,\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":2E-,\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":9223372036854775808,\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":-9223372036854775809,\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":12345678901234567890123456789,\"b\":2,\"c\":3}}"))
+  values.push(read_row("{{\"a\":9x,\"b\":2,\"c\":3}}"))
+  print(" ".join(values))

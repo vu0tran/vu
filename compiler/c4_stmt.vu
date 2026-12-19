@@ -11368,6 +11368,61 @@ fn split_call(var g: G, e: Node) -> Bool:
   else: return false
   return probe_type(&g, e.kids[0].kids[0]) == "Str"
 
+# A helper whose entire body returns pieces of a borrowed string. Keep
+# only literal, nonempty separators so the consumer cannot move a panic
+# or a call with effects past its first iteration.
+fn stream_prepare(var g: G, items: [Node]):
+  var found: {Str: Str} = {}
+  for name, f in g.fns:
+    if f.item < 0 or f.fails or f.params.len != 1 or name in g.extern_fns or name in g.fn_inst: continue
+    let pa = f.params[0]
+    if pa.ty != "Str" or pa.is_own or pa.is_var or pa.is_const: continue
+    let it = items[f.item]
+    if it.k != "fn" or it.kids.len != 2 or it.names.len != 0 or it.op != "": continue
+    let b = it.kids[1]
+    if b.kids.len != 1 or b.kids[0].k != "return" or b.kids[0].kids.len != 1: continue
+    let e = b.kids[0].kids[0]
+    if e.k != "call" or e.kids.len < 1 or e.kids.len > 2: continue
+    let m = e.kids[0]
+    if m.k != "field" or m.kids.len != 1 or not lix_is(m.kids[0], pa.name): continue
+    if e.kids.len == 1:
+      if (m.name == "codes" and f.ret == "[Int]") or ((m.name == "chars" or m.name == "split") and f.ret == "[Str]"):
+        found[name] = m.name + ""
+    elif m.name == "split" and f.ret == "[Str]":
+      let a = e.kids[1]
+      if a.k != "arg" or a.flag or a.kids.len != 1: continue
+      let sep = a.kids[0]
+      if sep.k == "str" and all_text(sep) and not empty_text(sep): found[name] = "split" + text_of(sep)
+  swap(&g.stream_fns, &found)
+
+fn stream_loop(var g: G, n: Node) -> Bool:
+  let c = n.kids[0]
+  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "name" or n.is_par or n.flag: return false
+  let name = c.kids[0].name
+  if not (name in g.stream_fns) or lookup(g, name) >= 0 or c.ty != "" or c.names.len != 0: return false
+  let a = c.kids[1]
+  if a.k != "arg" or a.flag or a.kids.len != 1 or a.kids[0].k != "name": return false
+  let v = lookup(g, a.kids[0].name)
+  if v < 0 or g.vars[v].ty != "Str": return false
+  let mode = g.stream_fns[name] + ""
+  var direct = synth_node(&g, "call", c.line)
+  var method = synth_node(&g, "field", c.line)
+  method.name = "split" if mode.startswith("split") else mode + ""
+  method.kids.push(copy_node(a.kids[0]))
+  direct.kids.push(method)
+  if mode.startswith("split") and mode.len > 5:
+    var arg0 = synth_node(&g, "arg", c.line)
+    var sep = synth_node(&g, "str", c.line)
+    var txt = synth_node(&g, "text", c.line)
+    txt.v = mode[5..mode.len]
+    sep.kids.push(txt)
+    arg0.kids.push(sep)
+    direct.kids.push(arg0)
+  var loop = copy_node(n)
+  loop.kids[0] = direct
+  each_split(&g, loop)
+  return true
+
 # for w in s.split() / s.split(sep): the pieces one at a time, each a view of its bytes in s
 # (vu_split_view), instead of a list of them all first; for c in s.chars(): each character, a view
 # too; for x in s.codes(): each code point. s is read in place when
@@ -11591,6 +11646,7 @@ fn s_each(var g: G, n: Node) -> Bool:
     let sr = first_scan(&g, lix_each_range(n, g.synth + 1), n)
     if sr > 0: return sr == 2
   if split_call(&g, n.kids[0]): return each_split(&g, n)
+  if g.stream_fns.len > 0 and stream_loop(&g, n): return false
   if each_str_pf(&g, n): return false
   if n.kids[0].k == "call" and g.vl_ok.len > 0 and each_lent(&g, n): return false
   if n.kids[0].k == "slice":
@@ -12343,7 +12399,10 @@ fn lix_no_exit(e: Node) -> Bool:
 # in the needle) for a direct Str prefix/suffix predicate. Never expose
 # this broader match to equality-only rewrites such as first_scan.
 fn lix_search(n: Node) -> LixM:
-  let exact = lix_range_match(n)
+  return lix_search_mode(n, false)
+
+fn lix_search_mode(n: Node, many: Bool) -> LixM:
+  let exact = lix_match_mode(n, many)
   if exact.ok or n.k != "range" or n.kids.len != 3: return exact
   let b = n.kids[2]
   if b.kids.len < 1 or b.kids.len > 2: return exact
@@ -12361,7 +12420,7 @@ fn lix_search(n: Node) -> LixM:
       if base.k != "index" and base.k != "name": continue
       var row = copy_node(n)
       row.kids[2].kids[at].kids[0].kids[side] = copy_node(base)
-      var hit = lix_range_match(row)
+      var hit = lix_match_mode(row, many)
       if hit.ok and hit.x.id == test.kids[1 - side].id:
         hit.column = f.name + ""
         return hit
@@ -12424,7 +12483,8 @@ fn lix_match_mode(n: Node, many: Bool) -> LixM:
   if th.kids.len == 0: return lix_no()
   # A join visits all matches. A call or assignment must not change the
   # comparison key halfway through the inner loop. Check immutability at emit.
-  if many and x.k == "name" and lix_no_exit(th) and not n.flag:
+  let stable = x.k == "name" or (x.k == "field" and x.kids.len == 1 and x.kids[0].k == "name")
+  if many and stable and lix_no_exit(th) and not n.flag:
     return LixM(true, ln + "", copy_node(x), "", "", true)
   let last = th.kids[th.kids.len - 1]
   if last.k != "break" and last.k != "return": return lix_no()
@@ -12437,7 +12497,7 @@ fn lix_match_mode(n: Node, many: Bool) -> LixM:
 fn lix_each_match(n: Node) -> LixM:
   if n.k != "each" or n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name": return lix_no()
   let r = lix_each_range(n, -1)
-  return lix_search(r)
+  return lix_index_match(r)
 
 fn lix_node(k: Str, line: Int, id: Int, name: Str) -> Node:
   var r = blank_node()
@@ -12474,12 +12534,11 @@ type LixUse:
   bad: Bool
   projected: Bool = false
 
-# Only indexed range loops may visit all duplicates. First-hit rewrites
-# and projection helpers must retain their stricter exit proof.
+# Only the indexed loop may visit all duplicates. Search helpers retain the first-hit proof.
 fn lix_index_match(n: Node) -> LixM:
   let m = lix_search(n)
   if m.ok: return m
-  return lix_match_mode(n, true)
+  return lix_search_mode(n, true)
 
 fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
   if u.bad: return
@@ -12651,8 +12710,12 @@ fn lix_range(var g: G, n: Node) -> Int:
   elif tkind(g, row) == "struct": return 0
   if m.edge != "" and et != "Str": return 0
   if many:
-    let v = lookup(g, m.x.name)
-    if et != "Int" or v < 0 or g.vars[v].mutable or g.vars[v].ty != "Int": return 0
+    let v = lookup(g, root_name_node(m.x))
+    if et != "Int" or v < 0 or g.vars[v].mutable: return 0
+    if m.x.k == "field":
+      let t = g.vars[v].ty
+      if not (t in g.structs) or struct_field(g, t, m.x.name) != "Int": return 0
+    elif g.vars[v].ty != "Int": return 0
   if probe_type(&g, m.x) != et: return 0
   open(&g, "{{")
   push_scope(&g, false)
@@ -12667,7 +12730,11 @@ fn lix_range(var g: G, n: Node) -> Int:
   let ready = tmp(&g)
   if many:
     let ls = "(" + var_lv(g, lv) + ")"
-    emit(&g, "bool " + ready + " = vu_join_ready(&" + ix + ", " + ls + ".data, " + ls + ".len);")
+    if m.column == "":
+      emit(&g, "vu_lix *" + ready + " = vu_join_ready(&" + ix + ", " + ls + ".data, " + ls + ".len) ? &" + ix + " : NULL;")
+    else:
+      let offset = "__builtin_offsetof(" + ct(g, row) + ", " + cf(m.column) + ")"
+      emit(&g, "vu_lix *" + ready + " = vu_join_field(&" + ix + ", " + ls + ".data, " + ls + ".len, sizeof(*" + ls + ".data), " + offset + ");")
     emit(&g, "if (!" + ready + ") " + chi + " = " + ls + ".len;")
   else:
     emit(&g, "if (!" + ix + ".on) " + chi + " = (" + var_lv(g, lv) + ").len;")
@@ -12706,7 +12773,7 @@ fn lix_range(var g: G, n: Node) -> Int:
   let d = s_range(&g, r)
   if many:
     emit(&g, "if (!" + ready + ") break;")
-    emit(&g, chi + " = " + ix + ".next[" + clo + "]; if (!" + chi + ") break; " + clo + " = " + chi + " - 1;")
+    emit(&g, chi + " = " + ready + "->next[" + clo + "]; if (!" + chi + ") break; " + clo + " = " + chi + " - 1;")
     close(&g)
   lix_note(&g, n.line, "a search of " + m.list + ": through its index once that pays")
   let sc = take_scope(&g)
@@ -12893,7 +12960,7 @@ fn lix_each(var g: G, n: Node) -> Int:
   if not lix_each_match(n).ok or lix_of(g, n.kids[0]) == "": return 0
   g.synth -= 10
   let r = lix_each_range(n, g.synth + 1)
-  if lix_search(r).ok: return lix_range(&g, r)
+  if lix_index_match(r).ok: return lix_range(&g, r)
   return 0
 
 # ---- search functions: fn index_of(xs: [T], x: T) -> Int: for j in 0..xs.len: if xs[j] == x: return j

@@ -158,6 +158,21 @@ static bool vu_jnum(vu_jp *j, const uint8_t **a, bool *whole) {
     return true;
 }
 static bool vu_jdec_Int(vu_jp *j, int64_t *out) {
+    /* Common positive integers need one pass. Leave the cursor on
+       the token for the general scanner on fractions, exponents and long
+       values so their range checks and diagnostic offsets stay identical. */
+    vu_jws(j);
+    const uint8_t *p = j->p, *end = j->end;
+    if (p < end && *p >= '1' && *p <= '9') {
+        int64_t small = *p++ - '0';
+        while (p < end && *p >= '0' && *p <= '9' && p - j->p < 18)
+            small = small * 10 + (*p++ - '0');
+        if (p == end || *p == ',' || *p == '}' || *p == ']' || vu_jisws(*p)) {
+            *out = small;
+            j->p = p;
+            return true;
+        }
+    }
     const uint8_t *a;
     bool whole;
     if (!vu_jnum(j, &a, &whole)) return false;
@@ -374,9 +389,9 @@ static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
         j->p++;
         vu_jws(j);
     }
-    const uint8_t *q = j->p + 1;
-    if (j->p < j->end && *j->p == '"') q = vu_jplain(q, j->end);
-    if (q < j->end && *q == '"' && *j->p == '"') {
+    const uint8_t *q = j->p;
+    if (q < j->end && *q == '"') q = vu_jplain(q + 1, j->end);
+    if (q < j->end && *q == '"') {
         *key = (vu_str){(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1};
         j->p = q + 1;
     } else if (!vu_jdec_Str(j, key)) return -1;

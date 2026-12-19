@@ -1,0 +1,20 @@
+# attack: regular files around the read-ahead threshold with embedded NUL, overwrite and missing path
+# expect: output 12582912
+fn main(fs: Fs) throws:
+  # WASI provides an isolated working directory and no temp_dir.
+  let dir = fs.temp_dir() else "."
+  let path = dir + "/window-" + random_bytes(12).hex()
+  var text = "x\0yz"
+  while text.len < 4194304: text += text
+  text += "!"
+  var bytes = 0
+  for size in [4194303, 4194304, 4194305]:
+    let expected = text[0..size]
+    fs.write(path, expected)?
+    let got = fs.read(path)?
+    if got != expected: panic("contents")
+    bytes += got.len
+  fs.remove(path)?
+  let gone = fs.read(path) else ""
+  if dir != ".": fs.remove(dir)?
+  print("{bytes + gone.len}")

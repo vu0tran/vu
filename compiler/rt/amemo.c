@@ -28,6 +28,56 @@ static inline bool vu_am_same(const uint8_t *a, int64_t an, const void *b, int64
     return an == bn && (an == 0 || memcmp(a, b, (size_t)an) == 0);
 }
 static vu_str vu_am_str(const uint8_t *p, int64_t n) { vu_str r = {0}; if (n > 0) vu_str_cat_bytes(&r, p, n); return r; }
+/* The launcher defines these only for its own single-threaded cached
+   executable. A slot belongs to the whole build, not just a source path.
+   Compare the complete function number and integer input after indexing. */
+#ifdef VU_RUN_VALUES
+typedef struct { int64_t fn, arg, result; } vu_run_entry;
+typedef struct {
+    char build[64];
+    vu_run_entry entries[128];
+    uint64_t check;
+} vu_run_table;
+static vu_run_table vu_run_data;
+static bool vu_run_loaded, vu_run_dirty;
+
+static uint64_t vu_run_checksum(void) {
+    return vu_am_bytes(0, (const uint8_t *)&vu_run_data, __builtin_offsetof(vu_run_table, check));
+}
+static void vu_run_flush(void) {
+    if (!vu_run_dirty) return;
+    char tmp[] = VU_RUN_VALUES ".XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return;
+    vu_run_data.check = vu_run_checksum();
+    bool ok = write(fd, &vu_run_data, sizeof vu_run_data) == (ssize_t)sizeof vu_run_data;
+    if (close(fd) || !ok || rename(tmp, VU_RUN_VALUES)) unlink(tmp);
+}
+static vu_run_entry *vu_run_probe(int64_t fn, int64_t arg) {
+    if (!vu_run_loaded) {
+        vu_run_loaded = true;
+        int fd = open(VU_RUN_VALUES, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        struct stat st;
+        bool ok = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+            st.st_uid == geteuid() && !(st.st_mode & 077) && st.st_size == (off_t)sizeof vu_run_data &&
+            read(fd, &vu_run_data, sizeof vu_run_data) == (ssize_t)sizeof vu_run_data &&
+            !memcmp(vu_run_data.build, VU_RUN_BUILD, 64) && vu_run_data.check == vu_run_checksum();
+        if (fd >= 0) close(fd);
+        if (!ok) {
+            memset(&vu_run_data, 0, sizeof vu_run_data);
+            memcpy(vu_run_data.build, VU_RUN_BUILD, 64);
+        }
+        atexit(vu_run_flush);
+    }
+    return &vu_run_data.entries[vu_am_mix((uint64_t)fn, (uint64_t)arg) & 127];
+}
+static double vu_run_seconds(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+#endif
+
 /* A cache's header: misses (look) and hits in the current window, and where the window ends */
 typedef struct vu_am_reg vu_am_reg;
 typedef struct { uint64_t look, hit, win, mask; uint32_t thr; vu_am_reg *reg; } vu_am_hdr;

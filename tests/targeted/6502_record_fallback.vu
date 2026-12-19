@@ -1,0 +1,17 @@
+# attack: record passed to two helpers, second helper uses another field and must distinguish timestamps
+# expect: output 25812753
+type Row:
+  id: Int
+  stamp: Int
+fn ident(r: Row) -> Int:
+  return r.id
+fn stamp(r: Row) -> Int:
+  return r.stamp
+fn combined(r: Row) -> Int:
+  var h = ident(r) + stamp(r)
+  for i in 0..2000: h = (h * 31 + i) % 1000003
+  return h
+fn main():
+  var sum = 0
+  for i in 0..53: sum += combined(Row(i % 5, i))
+  print("{sum}")
