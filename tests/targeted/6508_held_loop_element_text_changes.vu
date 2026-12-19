@@ -1,0 +1,24 @@
+# attack: a struct holding a view of a split's line while the text is reassigned in the loop, the holder then pushed out; and a holder over a split of the new text, reassigned again
+# expect: output alpha,beta|gamma,delta|epsilon,zeta|eta,theta|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[3]|gamma,delta|
+type P:
+  s: Str
+  i: Int
+
+fn main():
+  var outs = ""
+  var text = "alpha,beta\ngamma,delta\nepsilon,zeta"
+  text += "\neta,theta"
+  let lines = text.split("\n")
+  var keep: [P] = []
+  var n = 0
+  for line in lines:
+    var p = P(line, n)
+    text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{n}"
+    n += 1
+    outs += p.s + "|"
+    if n == 2: keep.push(p)
+  for line in text.split("x"):
+    var q = P(line, 1)
+    outs += "[{q.s}]" + "|"
+  outs += keep[0].s + "|"
+  print(outs)

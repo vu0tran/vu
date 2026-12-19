@@ -1,0 +1,33 @@
+# attack: Int-key maps of owned values (Str, lists) and sets through every layout change, with removes, replaced values and copies, for the header whose fields share places
+# expect: output 475992896 724 724 724 724 3906
+fn main():
+  var x = 777
+  var s: {Int: Str} = {}
+  var l: {Int: [Int]} = {}
+  var st: Set[Int] = {}
+  var log = 0
+  for r in 0..5:
+    for i in 0..300:
+      x = (x * 1103515245 + 12345) % 2147483648
+      var k = x % (200 + r * 300)
+      if r == 3: k = i * 3 - 50
+      if r == 4: k = x % 3000000000
+      if x % 5 == 0:
+        if s.remove(k): log += 1
+        if l.remove(k): log += 2
+        if st.remove(k): log += 3
+      else:
+        s[k] = "v{i}-{k}"
+        if k in l: l[k].push(i)
+        else: l[k] = [i, k]
+        if st.add(k): log += 5
+  let c = copy(s)
+  var h = 0
+  for k, v in s: h = (h * 131 + k % 1000 + v.len) % 1000000007
+  for k, v in l:
+    var t = 0
+    for e in v: t += e
+    h = (h * 137 + k % 997 + t + v.len) % 1000000007
+  for k in st: h = (h * 139 + k % 991) % 1000000007
+  for k, v in c: h = (h * 149 + v.len) % 1000000007
+  print("{h} {s.len} {l.len} {st.len} {c.len} {log}")

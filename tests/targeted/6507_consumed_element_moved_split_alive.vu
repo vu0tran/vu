@@ -1,0 +1,18 @@
+# attack: a consumed loop element moved into another list (then truncated) while a split of it is alive: the pieces take their own copies first (use after free before this change)
+# expect: output beta0|beta1|beta2|beta3|
+fn mk(n: Int) -> [Str]:
+  var out: [Str] = []
+  for i in 0..n:
+    out.push("alpha{i},beta{i},gamma{i}")
+  return out
+
+fn main():
+  var outs = ""
+  let lines = mk(4)
+  var keep: [Str] = []
+  for line in lines:
+    let parts = line.split(",")
+    keep.push(line)
+    keep.truncate(0)
+    outs += parts[1] + "|"
+  print(outs)

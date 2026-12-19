@@ -70,7 +70,9 @@ if [ -n "$SPLIT_LIST" ]; then
 fi
 # (programs that need input, a network or timing aren't in the targeted tests' output kind)
 # (VU_SHARD_LOG=DIR: each program's and block's seconds into DIR/run_split.sh.tsv, for tests/shard_times)
-res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 's0=$(date +%s.%N); one {} '"$work/runs"'; [ -z "$VU_SHARD_LOG" ] || printf "%s\t%s\n" {} "$(awk -v a="$s0" -v b="$(date +%s.%N)" "BEGIN{printf \"%.2f\", b - a}")" >> "$VU_SHARD_LOG/run_split.sh.tsv"')
+# (the program is the script's last argument, not put into its text with -I{}: BSD xargs refuses a
+# command over 255 bytes after the replacement, so on macOS this checked no program at all)
+res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 's0=$(date +%s.%N); one "$2" "$1"; [ -z "$VU_SHARD_LOG" ] || printf "%s\t%s\n" "$2" "$(awk -v a="$s0" -v b="$(date +%s.%N)" "BEGIN{printf \"%.2f\", b - a}")" >> "$VU_SHARD_LOG/run_split.sh.tsv"' _ "$work/runs")
 n=$(echo "$res" | grep -c '^ok')
 bad=$(echo "$res" | grep '^FAIL')
 [ -z "$bad" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
@@ -79,7 +81,7 @@ echo "split and whole the same: $n programs"
 # calls (split_link): the tests written for that (3000-3049) and every 25th of the others
 if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
   oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || NR % 25 == 0' | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
-  res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/oruns")
+  res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 'one "$2" "$1"' _ "$work/oruns")
   n=$(echo "$res" | grep -c '^ok')
   bad=$(echo "$res" | grep '^FAIL')
   [ -z "$bad" ] && [ "$n" -ge $((40 / sn)) ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
