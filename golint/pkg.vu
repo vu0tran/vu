@@ -4,6 +4,7 @@
 import scan
 import ast
 import parse
+import resolve
 import printers
 
 type Pkg:
@@ -75,6 +76,7 @@ fn add_file(var p: Pkg, path: Str, own src: Str, var kw: {Str: Int}) -> Bool:
   swap(&k2, &kw)
   var t = ast.new_ast()
   swap(&t, &p.t)
+  let n0 = t.k.len
   var ps = parse.parser(scan.scanner(src + "", k2), t, fi)
   let root = parse.parse_file(&ps)
   swap(&ps.t, &p.t)
@@ -86,12 +88,16 @@ fn add_file(var p: Pkg, path: Str, own src: Str, var kw: {Str: Int}) -> Bool:
   p.lines.push(lines)
   var cm: [Int] = []
   swap(&cm, &ps.sc.comments)
-  let ok = ps.err.len == 0 and ps.sc.bad.len == 0
+  var ok = ps.err.len == 0 and ps.sc.bad.len == 0
+  var msg = ps.err + ""
+  if msg.len == 0: msg = ps.sc.bad + ""
+  # (go/parser's resolver gives up past 1000 scopes open at once: a parse error golangci-lint
+  # reports; checked only when the file has that many scopes in all)
+  if ok and scope_nodes(p.t, n0) >= resolve.MAX_SCOPE_DEPTH and resolve.too_deep(p.t, root):
+    ok = false
+    msg = "exceeded max scope depth during object resolution"
   p.bad.push(not ok)
-  if not ok:
-    var msg = ps.err + ""
-    if msg.len == 0: msg = ps.sc.bad + ""
-    p.errs.push(path + ": " + msg)
+  if not ok: p.errs.push(path + ": " + msg)
   let pkgend = p.t.end[p.t.a[root]]
   # golangci-lint's default (exclusions.generated: strict) is ast.IsGenerated
   p.gen.push(strict_generated(src, cm, p.t.pos[root]))
@@ -102,6 +108,15 @@ fn add_file(var p: Pkg, path: Str, own src: Str, var kw: {Str: Int}) -> Bool:
   p.test.push(path.endswith("_test.go"))
   p.srcs.push(src)
   return ok
+
+# How many scopes the nodes from n0 on can open, at most (a switch two, besides its clauses)
+fn scope_nodes(t: ast.Ast, n0: Int) -> Int:
+  var c = 0
+  for i in n0..t.k.len:
+    let k = t.k[i]
+    if k == ast.N_SWITCH or k == ast.N_TYPESWITCH: c += 2
+    elif (k >= ast.N_BLOCK and k <= ast.N_RANGE) or k == ast.N_FUNCLIT or k == ast.N_FUNCDECL or k == ast.N_TYPESPEC or (k >= ast.N_FUNCTYPE and k <= ast.N_IFACETYPE): c += 1
+  return c
 
 fn lower_ascii(s: Str) -> Str:
   var b = bytes(s)

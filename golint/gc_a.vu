@@ -347,13 +347,47 @@ fn case_order(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg):
           break
         if is_ident(g, pi, x, "nil"): typ = tc.B_UNIL
         for j in 0..ifaces.len:
-          if implements(&g, fs, typ, ifaces[j]):
+          if co_implements(&g, fs, typ, ifaces[j]):
             warn(&c, g.pk[pi].t.pos[cc], "case " + node_str(p, g, pi, x) + " must go before the " + node_str(p, g, pi, inodes[j]) + " case")
             break
-        let u = under(&g, fs, typ)
+        var u = under(&g, fs, typ)
+        var it = typ
+        if u > 0 and g.tk[u] == tc.TY_TPARAM:
+          # (a type parameter's Underlying is its constraint's interface)
+          it = g.tb[u]
+          u = under(&g, fs, it) if it > 0 else 0
         if u > 0 and g.tk[u] == tc.TY_IFACE:
-          ifaces.push(typ)
+          ifaces.push(it)
           inodes.push(x)
+
+# types.Implements(t, iface) where iface may be a constraint with type terms (a type parameter's
+# Underlying): then t must be in its type set (tc keeps no tildes: a term matches t or t's
+# underlying type); an interface, a type parameter or nil isn't
+fn co_implements(var g: tc.Prog, fs: Fs, t: Int, iface: Int) -> Bool:
+  var terms: [Int] = []
+  co_terms(&g, fs, iface, &terms, 0)
+  if terms.len == 0: return implements(&g, fs, t, iface)
+  if t <= 0 or t == tc.B_UNIL or g.tk[t] == tc.TY_TPARAM: return false
+  let tu = under(&g, fs, t)
+  if tu > 0 and g.tk[tu] == tc.TY_IFACE: return false
+  var in_set = false
+  for x in terms:
+    if x == t or under(&g, fs, x) == tu: in_set = true
+  return in_set and implements(&g, fs, t, iface)
+
+fn co_terms(var g: tc.Prog, fs: Fs, t: Int, var out: [Int], depth: Int):
+  if t <= 0 or depth > 10: return
+  if g.tk[t] == tc.TY_UNION:
+    for x in tc.tlist(g, t): out.push(x)
+    return
+  let u = under(&g, fs, t)
+  if u <= 0: return
+  if g.tk[u] != tc.TY_IFACE:
+    out.push(t)
+    return
+  let emb = g.tb[u]
+  if emb <= 0: return
+  for x in tc.tlist(g, emb): co_terms(&g, fs, x, &out, depth + 1)
 
 # ---- codegenComment
 

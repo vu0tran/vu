@@ -1,0 +1,18 @@
+package a
+
+import (
+	"fmt"
+
+	"example.com/functions-go"
+)
+
+// C holds a client.
+type C struct {
+	F *functions.Client
+}
+
+// New makes one.
+func New() *C {
+	fmt.Println("x")
+	return &C{F: functions.NewClient("u")}
+}

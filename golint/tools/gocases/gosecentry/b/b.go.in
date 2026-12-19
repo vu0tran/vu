@@ -1,0 +1,16 @@
+package b
+
+import "net/http"
+
+// Src is exported.
+type Src struct{ c *http.Client }
+
+func (cs *Src) do(req *http.Request) error {
+	_, err := cs.c.Do(req)
+	return err
+}
+
+func (cs *Src) get() error {
+	req, _ := http.NewRequest("GET", "http://x", nil)
+	return cs.do(req)
+}

@@ -1,0 +1,15 @@
+package a
+
+import "fmt"
+
+// G prints.
+func G[T any, U ~int | ~string, V int | uint, W fmt.Stringer](t T, u U, v V, w W) {
+	fmt.Printf("%d\n", t)
+	fmt.Printf("%d\n", u)
+	fmt.Printf("%d\n", v)
+	fmt.Printf("%s\n", v)
+	fmt.Printf("%s\n", w)
+	fmt.Printf("%d\n", w)
+	fmt.Printf("%v\n", t)
+	fmt.Printf("%d\n", []T{})
+}

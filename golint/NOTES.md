@@ -17,7 +17,7 @@ this file says where things are. Keep it current when you move things.
 | `load.vu`, `pkg.vu` | finding packages as `go list ./...` does; a package's files and issues |
 | `scan.vu`, `parse.vu`, `ast.vu`, `resolve.vu` | the Go scanner, parser, flat tree, go/parser's object resolution. An imported package's files are parsed with `skip` (tc.parse_src, add_src): function bodies skipped, and a composite literal with its type written keeps no elements (`[...]T` keeps them, for its length): nothing reads an imported package's values |
 | `tc.vu` | the type checker: `expr(&g, fs, pi, fi, n, hint)` gives an expression's type, `obj_type`, `under`, `core`, `type_str`, `load_pkg` (keyed by import path; in an external test `x_test`'s run, `x [test]` for x with its test files and `p [x.test]` for a package importing x, as go test recompiles them: `imports_xtest`); imported packages' cache on disk (`read_dep`, `ensure_file`: a file's entry read once per run for every worker, through `mfile` by its absolute path, `# ---- the imported packages' cache`) |
-| `vet.vu`, `printf.vu` | govet's analyzers; `vet.Walk` (all nodes and parents of a package, shared with staticcheck). Suggested fixes: `pkg.fix_obj`/`pkg.fixes_json` build the JSON; refactor.DeleteStmt (`delete_stmt`) and refactor.AddImport (`ai_*`) live here, shared with inline. printf's wrappers include function literals assigned to a variable or field (`candidates`, `lit_var`, `var_callee`) |
+| `vet.vu`, `printf.vu` | govet's analyzers; `vet.Walk` (all nodes and parents of a package, shared with staticcheck). Suggested fixes: `pkg.fix_obj`/`pkg.fixes_json` build the JSON; refactor.DeleteStmt (`delete_stmt`) and refactor.AddImport (`ai_*`) live here, shared with inline. printf's wrappers include function literals assigned to a variable or field (`candidates`, `lit_var`, `var_callee`). printf follows x/tools v0.50.0: no "arg list ends with redundant newline" any more, %d refuses pointers in go1.27 code, "(use %p for a pointer)" and a type parameter's "(contains ~T)" reasons (`tparam_terms`: tc's terms, the tildes from the constraint's syntax) |
 | `vet_ns.vu` | govet's non-default analyzers on the syntax and types (atomicalign, deepequalerrors, fieldalignment, findcall, httpmux, reflectvaluecompare, shadow, sortslice), each run when `main.vet_extra` turns it on, with `settings` |
 | `vet_inline.vu` | govet's inline (x/tools v0.50.0's passes/inline and internal/refactor/inline): `//go:fix inline` directives checked, constants and aliases, and calls: `analyze_callee` models the callee (a body `return exprs`, or a function with no results whose body is statements, or empty: `Ce.kind`), `inline_call` the caller (free names renamed or qualified, shadowing and version checks, parameters substituted or bound by a `var` declaration before statements, effects order, the strategies for each context, conversions where a type would change, imports added and removed). Text is printed as go/printer prints the new node (gofmt on a wrapper: `fmt_expr`, `fmt_stmts`), with go/printer's line break after a qualified result type's dot (`broken_selectors`) |
 | `vet_ssa.vu` | govet's nilness and unusedwrite on `S` (SrcFuncs; nilness's dominator-tree walk with its facts stack; `core_type` is typeparams.CoreType, none for an interface without terms) |
@@ -32,7 +32,7 @@ this file says where things are. Keep it current when you move things.
 | `unparam.vu` | unparam's Check on `S`: call sites, signRequiredBy/paramsRequiredBy/resultsRequiredBy, typesImplementing, dummyImpl, multipleImpls (`decl_count`: a token scan of the folder's .go files), the issues sorted by position. Result types for "N (T)" from the syntax (`syn_type`: go/types keeps alias names, byte, any) |
 | `gs_ssa.vu`, `gs_ssautil.vu` | gosec's 22 SSA analyzers, after the AST rules (`gosec.run`): `S` built with `gossa.build_pkg_facts(..., facts false)` (gosec's buildSSA runs ctrlflow without facts: another package's function never counts as not returning, os.Exit included) and with the package initializer (the taint call graph's callers); `Ctx` holds SrcFuncs and the issues (a position, no end). Analyzers in ID order, the taint ones last (gosec's own order is a map's) |
 | `gs_range.vu`, `gs_g115.vu`, `gs_g602.vu`, `gs_spell.vu` | G115 (integer overflow conversions) and G602 (slice bounds) on gosec's range analyzer; `gs_spell` works out whether go/types would spell a value's type `byte`/`rune` (tc merges them into uint8/int32) for G115's messages, whose spelling the first issue of a kind pair fixes for the package |
-| `gs_taint.vu` | gosec's taint engine and its 11 configs (G120, G701-G710): CHA call graph over the package, sources, sanitizers, sinks |
+| `gs_taint.vu` | gosec's taint engine and its 11 configs (G120, G701-G710): CHA call graph over the package, sources, sanitizers, sinks. The graph's callers and its dynamic calls' candidates are `ssautil.AllFunctions`' functions only (`all_functions`: package-level functions, exported types' and runtime types' methods with their wrappers, what those refer to): a method of an unexported type called only from unreached methods has no caller and its source-typed parameters are entry points; a value method's pointer wrapper (and a promoted method's wrapper) is a caller with no callers of its own (`CG.wrapped`) |
 | `gs_g113.vu`, `gs_g119.vu`, `gs_g121.vu`, `gs_g124.vu`, `gs_httputil.vu` | net/http analyzers (request smuggling, redirect header propagation, CrossOriginProtection bypass, cookies); `gs_httputil` their shared helpers, with the syntax read for aliased types |
 | `gs_g118.vu`, `gs_g122.vu` | context propagation (G118) and filepath.Walk TOCTOU (G122) |
 | `gs_g407.vu`, `gs_g408.vu`, `gs_g123.vu` | hardcoded nonces (G407), ssh PublicKeyCallback state (G408), TLS resumption with VerifyPeerCertificate (G123) |
@@ -239,6 +239,41 @@ settings.
   packages again on the main thread (256 MB) with `Spec.deep_ok`, no helper thread. Over `DEEPEST`
   (3000; every linter overflowed between 4000 and 6000) the package isn't linted: a warning says so,
   and the go command still builds it. The undefined-names relint runs on the main thread too.
+  A package importing an in-module package nested over `DEEP` (`tc.deep_import`: its transitive
+  in-module imports, `DepPkg.deep` from each dependency file's nesting) is relinted on the main thread
+  as well (depbody loads such a dependency's bodies, and staticcheck's facts recurse through them);
+  over `DEEPEST`, depbody leaves its bodies out.
+- go/parser's object resolution (resolver.go, `maxScopeDepth` 1000): go/packages parses without
+  `SkipObjectResolution`, so a file whose scopes nest over 1000 deep (func literals, blocks, if/else-if
+  chains, case clauses, switch and type switch headers, for/range, func types, struct and interface
+  types) bails with "exceeded max scope depth during object resolution" at the scope opening 1001
+  levels down, and ParseFile returns no AST: a typecheck issue for that file only. pkg.vu's add_file
+  counts the scope-capable nodes first and runs `resolve.too_deep` (the resolver's walk, depth only)
+  when there are at least 1000; perr.vu's `errors_resolved` (main's parse_failed and
+  add_parse_issues) gives the message at the right position, after parsing succeeded (the resolver
+  never runs on a file with syntax errors). `perr-debug -r FILE` prints it.
+- The test variants (golangci-lint's pkg/lint/package.go): when `go list -test` gives a package's
+  in-package test variant ("P [P.test]"), filterDuplicatePackages drops the plain P from the linted
+  set, so its own errors are never reported (P [P.test]'s are), and P stays only as an importer's
+  dependency (its error reaches importers as "could not import P (-: # P\n...)"). Test mains
+  ("P.test", package main) are dropped too (filterTestMainPackages). compiled_issues: `tested` and
+  `testmain`; external test packages ("P_test [P.test]") don't replace P, and `--tests=false` /
+  `tests: false` lists no variant, so P's errors show.
+- A package whose imports fail: go/types gives each failing import a fake package named by the
+  path's last element, so a use of the real name where it differs (".../functions-go" used as
+  `functions`, ".../m/v2" as `m`) is also "undefined: NAME" (main's `fake_undefs`, after go/parser's
+  object resolution of the file). The follow-on errors of a fake package's types (a method promoted
+  from an embedded interface of a missing package) aren't reproduced. A file whose dot imports all
+  fail: every name go/parser leaves unresolved that nothing declares is undefined. Those errors are
+  ordered as go/types reports them (`undef_rank`: types and methods' signatures, other package-level
+  declarations, method bodies, other bodies; in a body each statement before its function
+  literals), and the package's "could not import P (f.go:L:C: ...)" errors after them
+  (extractErrors' stackCrusher): the first on a line is what uniq-by-line keeps, the first three
+  what max-same-issues keeps.
+- copyloopvar and intrange below Go 1.22 are Noop linters in golangci-lint: each logs "this linter
+  is disabled because the Go version (V) of your project is lower than Go 1.22" when the runner
+  runs it, in linter name order around goanalysis_metalinter's warnings, typecheck failures or not
+  (`noop_warnings`).
 - Undefined names (tc.vu `Pk.undef`: a target's identifier no scope declares, in a file with no dot
   import, no cgo and every import loaded): `lint_one` returns `TC_UNDEF` before any type-dependent
   linter runs (gossa and the SSA linters index objects by those identifiers), and run_lint has the

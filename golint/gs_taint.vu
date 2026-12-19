@@ -39,6 +39,7 @@ type TA:
 # the package's CHA call graph: each function's incoming call sites
 type CG:
   ins: {Int: [Int]}
+  wrapped: {Int: Bool} = {}   # methods a wrapper AllFunctions makes calls: (*T).M, promoted ones
 
 fn src(var a: TA, pkg: Str, name: Str, ptr: Bool, isf: Bool):
   var key = pkg + "." + name
@@ -358,19 +359,134 @@ fn method_id_ok(g: tc.Prog, m: Int, f: Int, s: S) -> Bool:
   if sc_g3.exported_name(g.oname[m]): return true
   return g.opkg[o] == g.opkg[m]
 
+# ssautil.AllFunctions (x/tools v0.50.0), the functions cha.CallGraph takes call sites from and the
+# only candidates of its interface and dynamic calls: the package-level functions, the methods of
+# its exported (non-generic) named types T and *T (with those promoted from their embedded
+# fields), the methods of every named type reachable (typesinternal.ForEachElement) from a type
+# converted to an interface anywhere in the package (Program.RuntimeTypes), and every function
+# one of those refers to (a call's callee, a function value, a closure, a wrapper), transitively.
+# A method of an unexported type that's only called from such methods has no caller in the graph:
+# isParameterTainted takes it as an entry point.
+fn all_functions(var g: tc.Prog, fs: Fs, s: S, var wrapped: {Int: Bool}) -> {Int: Bool}:
+  var by_named: {Int: [Int]} = {}
+  for f in 0..s.fns.len:
+    if s.fns[f].recv_t == 0 or s.fns[f].obj < 0 or not s.fns[f].pkg: continue
+    let n = base_named(g, s.fns[f].recv_t)
+    if n <= 0: continue
+    if not (n in by_named): by_named[n] = []
+    by_named[n].push(f)
+  var work: [Int] = []
+  for f in 0..s.fns.len:
+    if s.fns[f].recv_t == 0 and s.fns[f].parent < 0 and s.fns[f].pkg and (s.fns[f].obj >= 0 or f == s.init_fn): work.push(f)
+  # (exportedTypeHack)
+  for n, ms in by_named:
+    let o = g.ta[n]
+    if tc.tlist(g, n).len > 0 or o in g.otp or not sc_g3.exported_name(g.oname[o]): continue
+    with_methods(&g, fs, s, by_named, n, &work, &wrapped)
+  # (RuntimeTypes)
+  var seen: {Int: Bool} = {}
+  for f in 0..s.fns.len:
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        if s.vk[x] == I_MAKEIFACE and s.vops[x].len > 0 and s.vops[x][0] >= 0:
+          rt_visit(&g, fs, s, by_named, s.vt[s.vops[x][0]], &seen, 0)
+  for t, _ in seen:
+    if g.tk[t] == tc.TY_NAMED and g.ta[t] >= 0 and g.opkg[g.ta[t]] == s.pi and not (g.ta[t] in g.otp):
+      with_methods(&g, fs, s, by_named, t, &work, &wrapped)
+  var reach: {Int: Bool} = {}
+  while work.len > 0:
+    let f = work.pop()
+    if f < 0 or f in reach: continue
+    reach[f] = true
+    for b in s.fns[f].blocks:
+      for x in gs_ssautil.instrs(s, b):
+        for op in s.vops[x]:
+          if op >= 0 and s.vk[op] == V_FUNC and not (s.vi[op] in reach): work.push(s.vi[op])
+  return reach
+
+# methodsOf(T) and methodsOf(*T): T's methods, the pointer wrappers of its value methods, and the
+# promotion wrappers of its embedded fields' methods
+fn with_methods(var g: tc.Prog, fs: Fs, s: S, by_named: {Int: [Int]}, n: Int, var work: [Int], var wrapped: {Int: Bool}):
+  var own: {Str: Bool} = {}
+  if n in by_named:
+    for f in by_named[n]:
+      work.push(f)
+      own[s.fns[f].name + ""] = true
+      if g.tk[s.fns[f].recv_t] != tc.TY_PTR: wrapped[f] = true
+  var prom: [Int] = []
+  promoted(&g, fs, s, by_named, n, &own, &prom, 0)
+  for f in prom:
+    work.push(f)
+    wrapped[f] = true
+
+# a receiver type's named type (T or *T), 0
+fn base_named(g: tc.Prog, t0: Int) -> Int:
+  var t = t0
+  if t > 0 and g.tk[t] == tc.TY_PTR: t = g.ta[t]
+  if t > 0 and g.tk[t] == tc.TY_NAMED: return t
+  return 0
+
+# the methods of named type n's embedded fields promoted into T and *T's method sets (wrappers
+# that call them), less those a shallower method of the same name hides
+fn promoted(var g: tc.Prog, fs: Fs, s: S, by_named: {Int: [Int]}, n: Int, var own: {Str: Bool}, var work: [Int], depth: Int):
+  if depth > 8: return
+  let u = tc.under(&g, fs, n)
+  if u <= 0 or g.tk[u] != tc.TY_STRUCT: return
+  for fo in tc.tlist(g, u):
+    if g.orecv[fo] != 1: continue
+    let ft = tc.obj_type(&g, fs, fo)
+    let e = base_named(g, ft)
+    if e <= 0: continue
+    if e in by_named:
+      for f in by_named[e]:
+        if not (s.fns[f].name in own): work.push(f)
+    promoted(&g, fs, s, by_named, e, &own, &work, depth + 1)
+
+# typesinternal.ForEachElement: the types reflection reaches from t (a named type's own package's
+# methods' signatures, its pointer, its underlying type's elements; another package's named type
+# only through its type arguments)
+fn rt_visit(var g: tc.Prog, fs: Fs, s: S, by_named: {Int: [Int]}, t: Int, var seen: {Int: Bool}, depth: Int):
+  if t <= 0 or t in seen or depth > 200: return
+  seen[t] = true
+  let k = g.tk[t]
+  if k == tc.TY_NAMED:
+    let o = g.ta[t]
+    for a in tc.tlist(g, t): rt_visit(&g, fs, s, by_named, a, &seen, depth + 1)
+    if o < 0 or g.opkg[o] != s.pi: return
+    if t in by_named:
+      for f in by_named[t]:
+        let sig = s.fns[f].sig
+        if sig > 0 and g.tk[sig] == tc.TY_FUNC:
+          rt_visit(&g, fs, s, by_named, g.ta[sig], &seen, depth + 1)
+          rt_visit(&g, fs, s, by_named, g.tb[sig], &seen, depth + 1)
+    let u = tc.under(&g, fs, t)
+    rt_visit(&g, fs, s, by_named, u, &seen, depth + 1)
+  elif k == tc.TY_PTR or k == tc.TY_SLICE or k == tc.TY_ARRAY or k == tc.TY_CHAN:
+    rt_visit(&g, fs, s, by_named, g.ta[t], &seen, depth + 1)
+  elif k == tc.TY_MAP or k == tc.TY_FUNC:
+    rt_visit(&g, fs, s, by_named, g.ta[t], &seen, depth + 1)
+    rt_visit(&g, fs, s, by_named, g.tb[t], &seen, depth + 1)
+  elif k == tc.TY_TUPLE:
+    for x in tc.tlist(g, t): rt_visit(&g, fs, s, by_named, x, &seen, depth + 1)
+  elif k == tc.TY_STRUCT or k == tc.TY_IFACE:
+    for fo in tc.tlist(g, t):
+      let ft = tc.obj_type(&g, fs, fo)
+      rt_visit(&g, fs, s, by_named, ft, &seen, depth + 1)
+
 fn build_cg(var g: tc.Prog, fs: Fs, s: S) -> CG:
   var cg = CG({})
+  let reach = all_functions(&g, fs, s, &cg.wrapped)
   # the candidate callees of interface and dynamic calls (functions with bodies)
   var methods: [Int] = []
   var funcs: [Int] = []
   for f in 0..s.fns.len:
-    if not has_blocks(s, f) or f == s.init_fn: continue
+    if not has_blocks(s, f) or f == s.init_fn or not (f in reach): continue
     if has_recv(s, f):
       if s.fns[f].obj >= 0: methods.push(f)
     else: funcs.push(f)
   var memo: {Str: [Int]} = {}
   for f in 0..s.fns.len:
-    if not has_blocks(s, f): continue
+    if not has_blocks(s, f) or not (f in reach): continue
     for b in s.fns[f].blocks:
       for x in gs_ssautil.instrs(s, b):
         let k = s.vk[x]
@@ -505,7 +621,14 @@ fn param_tainted(var g: tc.Prog, fs: Fs, s: S, var a: TA, cg: CG, p: Int, f: Int
   if f in cg.ins:
     for x in cg.ins[f]: ins.push(x)
   if is_source_type(&g, fs, a, s.vt[p], 0):
-    if ins.len == 0 or external_callers(s, f):
+    # (a method a wrapper calls, (*T).M or a promoted one: the wrapper's own callers are the
+    # interface calls of M; with none, the wrapper is an entry point and its parameter tainted)
+    var wrapper_entry = false
+    if f in cg.wrapped:
+      wrapper_entry = true
+      for site in ins:
+        if s.vi[site] >= 0: wrapper_entry = false
+    if ins.len == 0 or external_callers(s, f) or wrapper_entry:
       if idx >= 0: a.cache[ckey] = true
       return true
   if idx < 0: return false
