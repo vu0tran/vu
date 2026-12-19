@@ -1,0 +1,18 @@
+# attack: helper reads only the ID, stamp varies on every call
+# expect: output 19739259279
+type Row:
+  id: Int
+  stamp: Int
+
+fn key(r: Row) -> Int:
+  return r.id
+
+fn cost(r: Row) -> Int:
+  var h = key(r)
+  for i in 0..2000: h = (h * 31 + i) % 1000003
+  return h
+
+fn main():
+  var total = 0
+  for i in 0..40000: total += cost(Row(i % 9, i))
+  print("{total}")

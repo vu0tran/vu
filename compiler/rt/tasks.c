@@ -25,7 +25,7 @@
 #define EPOLL_CLOEXEC 0
 #define SOCK_NONBLOCK 0
 #define SOCK_CLOEXEC 0
-#define MSG_NOSIGNAL 0
+#define VU_SEND_FLAGS 0  /* vu_sock_flags sets SO_NOSIGPIPE on the socket */
 #define EFD_NONBLOCK 0
 #define EFD_CLOEXEC 0
 typedef union { void *ptr; int fd; uint64_t u64; } epoll_data_t;
@@ -92,6 +92,7 @@ static int vu_pipe2(int p[2], int flags) { (void)flags; if (pipe(p) != 0) return
 #else
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#define VU_SEND_FLAGS MSG_NOSIGNAL
 static void vu_efd_signal(int efd) { uint64_t one = 1; if (write(efd, &one, 8) < 0) { /* already signalled */ } }
 static void vu_efd_drain(int efd) { uint64_t x; if (read(efd, &x, 8) < 0) { /* nothing to read */ } }
 static void vu_efd_close(int efd) { close(efd); }
@@ -287,6 +288,9 @@ static void vu_tasks_init(void) {
     if (vu_cur_task) return;
     /* the first task operation, on the main thread: main is the first task */
     vu_loop_init(&vu_loops[0]);
+    /* Main already occupies loop zero. Start the round robin at the next
+       loop so the first spawn can run alongside its caller. */
+    __atomic_store_n(&vu_next_loop, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&vu_nloops, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vu_nactive, 1, __ATOMIC_SEQ_CST);
     vu_loops[0].nstarted = 1;   /* main */
@@ -1475,7 +1479,7 @@ static bool vu_net_send(vu_cap net, void *cp, const uint8_t *data, int64_t len, 
     int64_t deadline = vu_deadline(timeout, has, line);
     if (c->ssl) return vu_tls_send(c, data, len, deadline, err, line);
     while (len > 0) {
-        ssize_t n = send(c->fd, data, (size_t)len, MSG_NOSIGNAL);
+        ssize_t n = send(c->fd, data, (size_t)len, VU_SEND_FLAGS);
         if (n > 0) { data += n; len -= n; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -1691,10 +1695,10 @@ static bool vu_tls_send(vu_sock *c, const uint8_t *data, int64_t len, int64_t de
 #include <openssl/x509v3.h>
 #include <arpa/inet.h>
 static int vu_tls_pending(vu_sock *s) { return s->ssl ? SSL_pending((SSL *)s->ssl) : 0; }
-/* A socket BIO that sends with MSG_NOSIGNAL: a write to a closed connection is an error, never SIGPIPE. */
+/* A socket BIO with the same send flags as plain connections: a write to a closed connection is an error, never SIGPIPE. */
 static int vu_bio_write(BIO *b, const char *d, int n) {
     BIO_clear_retry_flags(b);
-    ssize_t r = send((int)(intptr_t)BIO_get_data(b), d, (size_t)n, MSG_NOSIGNAL);
+    ssize_t r = send((int)(intptr_t)BIO_get_data(b), d, (size_t)n, VU_SEND_FLAGS);
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) BIO_set_retry_write(b);
     return (int)r;
 }

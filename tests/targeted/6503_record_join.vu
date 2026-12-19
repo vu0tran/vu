@@ -1,0 +1,28 @@
+# attack: three columns, reversed operands, sparse and dense keys, repeated matches and scan fallback
+# expect: output 0 708198 344736 912380
+type User:
+  id: Int
+type Order:
+  uid: Int
+  serial: Int
+  group: Int
+  alias: Int
+fn ordered(users: [User], rows: [Order]) -> Int:
+  var h = 0
+  for u in users:
+    for o in rows:
+      if o.uid == u.id: h = (h * 31 + o.serial) % 1000003
+    let scaled = u.id * 100003
+    for j in 0..rows.len:
+      if scaled == rows[j].group: h = (h * 31 + j) % 1000003
+    for o in rows:
+      if o.alias == u.id: h = (h * 31 + o.serial) % 1000003
+  return h
+fn run(n: Int) -> Int:
+  var users: [User] = []
+  var rows: [Order] = []
+  for i in 0..100: users.push(User(i % 19))
+  for j in 0..n: rows.push(Order(j % 17, j, (3 * j % 17) * 100003, 7 * j % 17))
+  return ordered(users, rows)
+fn main():
+  print("{run(0)} {run(47)} {run(48)} {run(353)}")

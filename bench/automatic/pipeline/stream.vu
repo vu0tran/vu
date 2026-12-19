@@ -1,0 +1,29 @@
+fn fields(s: Str) -> [Str]:
+  return s.split("::")
+fn words(s: Str) -> [Str]:
+  return s.split()
+fn letters(s: Str) -> [Str]:
+  return s.chars()
+fn codes_of(s: Str) -> [Int]:
+  return s.codes()
+fn consume(text: Str) -> Int:
+  var n = 0
+  for part in fields(text):
+    n += part.len
+    if n > 120: break
+  for w in words(text):
+    n += w.len
+    if n > 230: break
+  for i, c in letters(text):
+    n += c.len + i
+    if n > 340: break
+  for c in codes_of(text):
+    n += c
+    if n > 1000: break
+  return n
+fn main():
+  var text = ""
+  for i in 0..40000: text += "one::two:: 三::"
+  var sum = 0
+  for i in 0..10: sum += consume(text)
+  print("{sum}")
