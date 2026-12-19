@@ -7,7 +7,7 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
-## Parallel loops' peak memory: heavy passes in order, splits in batches (mem/recs 414 -> 65 MB on 10 threads, llm brackets 26 -> 18 MB)
+## Parallel loops' peak memory: splits in batches, smaller medium lists (llm brackets 26 -> 18 MB, the line probe 730 -> 641 MB, wl_calc 14 -> 9 MB on 10 threads)
 
 **Survey.** Resident peak (`/usr/bin/time -l`) at 1, 2, 4 and 10 threads (`VU_THREADS`), and for the
 programs that grew, allocations under a malloc interposer (a `--malloc` build), on bench/mem, every
@@ -42,30 +42,33 @@ in order across batches; a panic stops at the first failing pass; a body that na
 the line probe took 0.15 s instead of 0.13 on 10 threads (20 ms on the loop's thread); counted 1 KB at
 a time, 0.13 s, CPU 0.43 -> 0.37 s.
 
-**Heavy passes in order** (`vu_par_run_auto_t`). When an automatic parallel loop's first chunk (run
-on its own thread, timed, as before) ran parallel loops of its own and raised the program's resident
-peak by 16 MB or more (`getrusage`: no counter in the allocators), the second chunk runs on the same
-thread too, open (its own loops may use the pool), timed. If it took at most 70% of the first chunk's
-time, the passes gain from the pool themselves, and the rest run that way, one at a time: one pass's
-working set alive at once. Else the second chunk's work is kept and the rest go to the pool as before.
-The site is remembered either way (64 sites). A sum, search or pipeline whose chunk fails still stops
-where the loop as written would (the open chunks run in order, so the first failure is the first in
-order).
+**Heavy passes in order: tried, then dropped** (`vu_par_run_auto_t`). When an automatic parallel
+loop's first chunk ran parallel loops of its own and raised the resident peak by 16 MB or more
+(`getrusage`), the second chunk ran on the same thread too, with its own loops on the pool, timed; if it
+took at most 70% of the first chunk's time, the rest ran that way, one at a time. mem/recs went from
+414 MB to 65 on 10 threads, but from 0.06 s to 0.09 (the same CPU time) and on 4 threads from 0.07 s to
+0.12 (CPU 0.18 -> 0.29 s): its rounds build their lists on one thread (an LCG, a pop loop), so its own
+loops cut a round only to 59% of its time, while ten rounds at once run ten times as fast. Faster and
+leaner both being the goal, the rule was then made to run in order only when that couldn't be slower
+(the r chunks left at the open chunk's time against the pool's ceil(r / n) rounds at the first
+chunk's): mem/recs then went to the pool (0.06 s, 353 MB), and none of the 16 heavy-round tests ran in
+order on 10 threads. The trial chunk itself still costs: it runs alone before the pool starts. So the
+rule is gone; what stays of it is the race it found (below) and the tests.
 
 **Medium lists.** A thread keeps at most max(64 KB / size, 16) buffers of a medium class (it was
 max(.., 64)) and refills half that from the shared lists (it was 31): wl_calc 14 -> 9 MB on 10 threads,
 instructions +0.4%.
 
 Before and after (resident MB at 1 / 2 / 4 / 10 threads; wall and CPU at 10 threads, best of 3, load
-20-24):
+20-24; mem/recs and the line probe best of 5 at load 14-16, the final compiler):
 
 | program | before | after | 10 threads: wall, CPU before -> after |
 |---|---|---|---|
-| **mem/recs** | 64 / 122 / 208 / 414 | 64 / 122 / 65 / 65 | 0.06 s, 0.32 s -> **0.09 s**, 0.31 s |
+| mem/recs | 64 / 120 / 209 / 407 | 64 / 121 / 197 / 412 | 0.06 s, 0.31 s -> 0.06 s, 0.31 s (and 0.07 s, 0.18-0.20 s on 4) |
 | **llm brackets (vu)** | 9 / 22 / 23 / 26 | 9 / 14 / 17 / 18 | 0.01, 0.02 -> 0.01, 0.02 |
 | llm brackets (haiku, sonnet) | 9 / 21 / 23 / 26, 9 / 20 / 21 / 22 | 9 / 14 / 16 / 18, 9 / 13 / 13 / 13 | the same; instructions -8%, -10% |
 | **llm haiku topo** | 17 / 27 / 30 / 31 | 16 / 17 / 19 / 20 | 0.020 s either way (15 runs: medians 20.6 and 21.6 ms) |
-| **line probe** (2M lines, 72 MB) | 727 / 728 / - / 730 | 636 / 639 / - / 641 | 0.13 s, 0.43 s -> 0.13 s, 0.37 s |
+| **line probe** (2M lines, 72 MB) | 727 / 728 / - / 730 | 636 / 639 / - / 642 | 0.13 s, 0.38 s -> 0.13 s, 0.37 s |
 | **wl_calc** | 2 / 7 / 8 / 14 | 2 / 6 / 6 / 9 | 0.40, 0.57 -> 0.40, 0.57 |
 | mem/shapes | 8 / 8 / 11 / 13 | 8 / 8 / 10 / 12 | the same |
 | mem/bt, root binarytrees | 19 / 30 / 57 / 88, 19 / 38 / 50 / 91 | 19 / 29 / 49 / 91, 19 / 38 / 53 / 94 | 0.04, 0.28 either way |
@@ -79,24 +82,14 @@ the same output (md5) everywhere; on one thread every program's instructions wit
 resident sizes the same but for mem/bt's and mem/btp's 19 or 23 MB, which both binaries give from run
 to run (5 runs of each: 18.6 MB four times and 23.0 once for the old, 18.6 every time for the new).
 
-**What isn't fixed.**
-- mem/recs is slower on 10 threads: 0.09 s instead of 0.06 (the same CPU time, 23% fewer instructions),
-  and on 4 threads 0.12 s instead of 0.07 (CPU 0.18 -> 0.29 s). Its rounds build their lists on one
-  thread (an LCG, a pop loop), so its own parallel loops cut a round to 59% of its time, while ten
-  rounds at once ran ten times as fast. The rule trades that speed for 350 MB. On 2 threads the open
-  round wasn't fast enough (the rule's 70%), so two rounds run at once, as before: 122 MB.
-- mem/bt, binarytrees, mem/bst and memo_18: their passes (a tree each) make no parallel loops of
-  their own, so in order they would run on one thread: they keep a tree a thread (88-94 MB on 10).
-- A loop whose passes fit in memory the program already had (its peak raised earlier, then freed) isn't
-  seen as heavy: its peak didn't grow during the first chunk. Running its passes at once then costs only
-  what the earlier peak doesn't cover.
+**What isn't fixed.** The concurrent heavy passes: mem/recs (407 MB on 10 threads), mem/bt and
+binarytrees (88-94), mem/bst (18), memo_18 (39) hold a working set a thread, as before. Running them in
+order loses most of their speed (above); a cap on how many run at once would too (mem/recs on 3 threads:
+0.08 s, 178 MB, against 0.06 s on 10).
 
-**Ideas that didn't pay or weren't tried.** Capping a heavy loop's threads by a memory budget: mem/recs
-at 3 threads (0.08 s, 178 MB) is no faster than in order (0.09 s, 65 MB). Opening every loop's first
-chunk to the pool (not only on the trial): the first chunk's time is what picks the pool, and it would
-measure the inner loops' speed instead of the pass's. The first measure of a pass's memory counted the
-bytes taken from the system (slabs, big buffers, node blocks): it needed an atomic add in the node
-allocator's refill and missed the C library's blocks on Linux; `getrusage`'s peak needs neither. A
+**Ideas that didn't pay or weren't tried.** Heavy passes in order (above). Capping a heavy loop's
+threads by a memory budget: slower too. Opening every loop's first chunk to the pool: the first chunk's
+time is what picks the pool, and it would measure the inner loops' speed instead of the pass's. A
 smaller medium-list floor (8): wl_calc 8 MB, instructions +1%. Batches of 262,144 pieces: the line
 probe no faster, 11-14 MB more.
 
@@ -107,24 +100,29 @@ twice at 4 threads and once at 10, exit codes and output checked):
   panics, overflow, pipelines, element loops, sorts with closures, tasks; medium buffers across threads)
   found one: a race in `vu_rt_one`. Two of a sum's chunks failing at once on the pool both wrote the
   job's failing-chunk index plainly (6741 under ThreadSanitizer at 4 threads, 5 runs of 6). The code
-  was older, but the old timing never ran the two together in 6 runs; the heavy rule's trial starts
-  the rest after chunk 1, so chunks 3 and 5 (both panicking) ran at once. Now an atomic store and load.
+  was older, but the old timing never ran the two together in 6 runs; the heavy rule's trial (since
+  dropped) started the rest after chunk 1, so chunks 3 and 5 (both panicking) ran at once. Now an
+  atomic store and load, kept.
   My own mistakes, not counted: a Str times an Int, an exit-code test the harness can't express, and a
   test whose rounds were under 16 MB (so the rule never ran: made larger, then checked with a debug
   build that it ran).
 - Round 2 (6750-6756: a continue and a truncate on the last batch, a search that stops at its first
   heavy hit, 0 to 11 uneven rounds, an outer sum that overflows, heavy rounds nested in heavy rounds, a
   Memo shared by a par for's chunks, a search inside heavy rounds): nothing.
-- Round 3 (6757-6759: a panic in the trial chunk itself, `\r\n` with pieces ending in `\r` at exact
+- Round 3 (6757-6759: a panic in the trial chunk itself (the first after the timed one), `\r\n` with pieces ending in `\r` at exact
   multiples of a batch, closures beside the batched form): nothing. Then the vector counts of a batch's
   end: 6732 gained words of 1,500 bytes and whitespace runs of 1,100 across the 1 KB blocks; nothing.
 
-tests/memory/par_peak.vu checks both rules by the resident peak (`VmHWM` from /proc): it measures only
-on Linux, and on macOS it reads 0 and prints ok. Its thresholds were checked here with the same code as
-separate programs under `/usr/bin/time`: the rounds 38 MB in order against 111 MB for three rounds'
-lists (the old compiler: 356 MB on 10 threads), the split filter 8 MB over its text (the old: 60).
+With the heavy rule dropped, 6730-6759 ran again (try.sh and ThreadSanitizer, exit codes checked: 30
+of 30, the five panic tests stopping with their messages), and `run_quick.sh par split parmap heavy pipe
+fold` passed (410 tests). The heavy-round tests stay: they check rounds with new memory and parallel
+loops inside on the pool, two of them failing at once.
 
-Suites, once at the end (this Mac): run_targeted.sh 2405 passed, 0 failed; `CC=clang run_mt.sh` 146
+tests/memory/par_peak.vu checks the batches by the resident peak (`VmHWM` from /proc): it measures only
+on Linux, and on macOS it reads 0 and prints ok. Its threshold was checked here with the same code as
+separate programs under `/usr/bin/time`: the split filter 8 MB over its text (the old compiler: 60).
+
+Suites, before the heavy rule was dropped (this Mac): run_targeted.sh 2405 passed, 0 failed; `CC=clang run_mt.sh` 146
 passed, 0 failed; run_memory.sh 17 passed (par_peak measuring nothing here, as above). run_split.sh:
 1854 programs split and whole, 2514 checks passed, 6 failed. Three were this round's: a build in
 parts made the batch loop's variables in another order (`splb__P0` against `splb__P1`: they were
@@ -175,8 +173,8 @@ With default threads (not changed here, noted for a later round): automatic para
 resident peak of some programs a lot, against one thread: mem/recs 64 -> 415 MB (its outer loop runs
 in parallel, each thread with its own working set), mem/bt 18 -> 91 MB, root binarytrees 26 -> 87 MB,
 llm brackets 9 -> 26 MB (the parallel path's list of 24-byte line views: 2 threads already add 12.6 MB).
-**Later**: the round above brought mem/recs to 65 MB and llm brackets to 18 MB on 10 threads; mem/bt and
-binarytrees stay (their passes make no parallel loops of their own).
+**Later**: the round above brought llm brackets to 18 MB on 10 threads; mem/recs, mem/bt and binarytrees
+stay (running their passes in order was tried and lost speed).
 
 A probe found one gap far beyond the others, in no benchmark: lists of 128 different sizes, each size's
 batch built and dropped in turn (20,000 lists a batch), held 1.33 GB against Rust's 132 MB. Carved

@@ -1,4 +1,4 @@
-# attack: heavy rounds whose sum of round totals overflows at round 5 (each round's total times 2^59): the outer sum's chunks can't add their sums, so the loop as written runs again from its start and stops at round 5 with integer overflow, as in order
+# attack: rounds with much new memory whose sum of round totals overflows at round 5 (each round's total times 2^59): the outer sum's chunks can't add their sums, so the loop as written runs again from its start and stops at round 5 with integer overflow, as in order
 # expect: panic integer overflow
 type Rec:
   id: Int

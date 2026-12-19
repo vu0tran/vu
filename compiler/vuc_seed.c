@@ -428,9 +428,7 @@ static inline bool vu_par_solo(void) { return true; }
 /* (the regions open in a chunk of a parallel loop, newest last: vu_rgn_hold) */
 #define VU_RGN_HELD 16
 typedef struct { void (*abort)(void *); void *r; sigjmp_buf *ap; } vu_rheld;
-/* (subs: the jobs this thread has given the pool, rt_open: vu_par_run_auto_t's passes in order with
-   their own loops on the pool, vu_rt_one) */
-typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np, subs; int inside, red_deep, rgn, rhn; bool red_failed, det, det_hit, rt_caught, rt_open; vu_rsite *site; vu_rheld rh[VU_RGN_HELD]; } vu_pst;
+typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep, rgn, rhn; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; vu_rheld rh[VU_RGN_HELD]; } vu_pst;
 VU_FTL(vu_pst, vu_ps)
 #define vu_rgn_solo() (vu_ps_p()->rgn != 0)
 #define VU_RGN_ENTER() (vu_ps_p()->rgn++)
@@ -6770,7 +6768,6 @@ VU_ONCE void vu_par_submit(vu_par_job *j) {
 VU_ONCE void vu_par_submit_n(vu_par_job *j, int want);
 #ifndef VU_PART
 VU_ONCE void vu_par_submit_n(vu_par_job *j, int want) {
-    vu_ps_p()->subs++;
     vu_par_up();
     pthread_mutex_lock(&vu_par_mu);
     int w = vu_par_wwait;
@@ -6971,7 +6968,7 @@ VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void
    0 no one yet, 1 a worker is (vu_ap_rerun), 2 it passed there, 3 the caller; rt: the chunks are a
    search's, sum's or pipeline's, each catching its own panic, vu_rt_one, whose job rt is) */
 typedef struct { vu_par_fn fn; void *ctx; int failed, det; uint64_t fc; } vu_rt_job;   /* (fc: the failing chunk, when the chunks ran one at a time) */
-typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; vu_rt_job *rt; uint64_t skip; } vu_ap_job;   /* (skip: chunks after 0 run in place before the pool's, vu_par_run_auto_t) */
+typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; vu_rt_job *rt; } vu_ap_job;
 VU_G __thread vu_ap_job *vu_ap_cur;   /* a worker's chunk of a parallel unordered loop, for vu_ap_park */
 VU_G __thread uint64_t vu_ap_c;
 #ifndef VU_AP_SHARE
@@ -7113,7 +7110,7 @@ VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi);
 VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
     (void)hi;
     vu_ap_job *a = (vu_ap_job *)p;
-    c += 1 + a->skip;   /* (chunk 0 ran first, timed, and skip more after it) */
+    c += 1;   /* (chunk 0 ran first, timed) */
     bool mine = pthread_equal(pthread_self(), a->caller);
     if (mine) __atomic_store_n(&a->cc, c, __ATOMIC_SEQ_CST);   /* (before fail is read: vu_ap_rerun) */
     if (c > __atomic_load_n(&a->fail, __ATOMIC_SEQ_CST)) {
@@ -7184,62 +7181,6 @@ VU_ONCE void vu_ap_wait(void) {
 }
 #endif
 VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1);
-typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, ck; } vu_ck_job;
-typedef struct { vu_par_fn fn; void *ctx; } vu_sh_job;
-static void vu_sh_one(void *p, uint64_t a, uint64_t b);
-VU_ONCE void vu_ck_one(void *p, uint64_t c0, uint64_t c1);
-/* Heavy passes with parallel loops of their own. A loop whose passes each take much new memory runs on
-   the pool with that much more on every thread at once: bench/mem/recs' 10 rounds (a list of 200,000
-   records built, mapped, filtered and summed each) peaked at 415 MB on 10 threads against 64 MB on one,
-   every round's lists alive together. When the first chunk gave the pool jobs of its own (its passes'
-   maps) and the resident peak grew by VU_PAR_HEAVY bytes or more since it was last looked at (before
-   it, or at an earlier such chunk: vu_peak_grew), the second chunk runs in place too, timed, its own loops free to use the pool (sums
-   and pipelines too: vu_rt_one's open). If it took under 0.7 of the first's time, the passes use the
-   cores themselves, and the rest runs so, in order: one pass's memory alive at a time (recs: 64 MB on
-   10 threads, the same CPU time). Else the pool takes the chunks after it, as before. The answer is kept
-   for the site (vu_hv_key, vu_hv_no): a loop run again finds its memory already taken (no new memory),
-   and would go to the pool and take it again on every thread. */
-#ifndef VU_PAR_HEAVY
-#define VU_PAR_HEAVY ((size_t)16 << 20)
-#endif
-/* how much the resident peak grew since the last call (getrusage: the first call, before any loop's
-   first chunk, only notes it) */
-VU_G int64_t vu_pk_last;
-static int64_t vu_peak_grew(void) {
-    struct rusage ru;
-    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
-    int64_t b = (int64_t)ru.ru_maxrss;
-#ifndef __APPLE__
-    b *= 1024;   /* (KB on Linux, bytes on macOS) */
-#endif
-    return b - __atomic_exchange_n(&vu_pk_last, b, __ATOMIC_RELAXED);
-}
-#define VU_HV_N 64
-VU_G const void *vu_hv_key[VU_HV_N];   /* sites whose passes run in order, */
-VU_G const void *vu_hv_no[VU_HV_N];    /* and those whose second chunk in order didn't pay */
-/* (the site of a loop's chunks: the function the wrappers run) */
-static inline const void *vu_hv_site(vu_par_fn fn, void *ctx) {
-    if (fn == vu_rt_one) { fn = ((vu_rt_job *)ctx)->fn; ctx = ((vu_rt_job *)ctx)->ctx; }
-    if (fn == vu_sh_one) return (const void *)((vu_sh_job *)ctx)->fn;
-    if (fn == vu_ck_one) return (const void *)((vu_ck_job *)ctx)->fn;
-    return (const void *)fn;
-}
-static inline bool vu_hv_has(const void **tab, const void *k) {
-    size_t i = ((uintptr_t)k >> 4) % VU_HV_N;
-    for (int t = 0; t < 8; t++, i = (i + 1) % VU_HV_N) {
-        const void *x = __atomic_load_n(&tab[i], __ATOMIC_RELAXED);
-        if (x == k) return true;
-        if (!x) return false;
-    }
-    return false;
-}
-static inline void vu_hv_add(const void **tab, const void *k) {
-    size_t i = ((uintptr_t)k >> 4) % VU_HV_N;
-    for (int t = 0; t < 8; t++, i = (i + 1) % VU_HV_N) {
-        const void *x = NULL;
-        if (__atomic_compare_exchange_n(&tab[i], &x, k, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || x == k) return;
-    }
-}
 /* inside a library's exported function that can fail (a map's chunks then stay off the pool) */
 static inline bool vu_in_lib(void) { return vu_lib_on(); }
 /* (vu_par_run_auto_t answers how it ran: 0 in order without a look at the clock, 1 in order after its
@@ -7266,8 +7207,6 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
         else fn(ctx, 0, cnt);
         return 0;
     }
-    if (__builtin_expect(!__atomic_load_n(&vu_pk_last, __ATOMIC_RELAXED), 0)) (void)vu_peak_grew();
-    int64_t s0 = vu_ps_p()->subs;
     uint64_t t0 = vu_ap_now();
     fn(ctx, 0, 1);
     uint64_t dt = vu_ap_now() - t0;
@@ -7277,42 +7216,14 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
         else fn(ctx, 1, cnt);
         return 1;
     }
-    /* (heavy passes that use the pool themselves: in order, each free to use it, when the second chunk
-       so takes clearly less than the first did: else the pool, from the third) */
-    uint64_t skip = 0;
-    bool rt = fn == vu_rt_one;
-    if (cnt >= 3 && vu_ps_p()->subs != s0) {
-        const void *site = vu_hv_site(fn, ctx);
-        bool heavy = vu_hv_has(vu_hv_key, site);
-        if (!heavy && !vu_hv_has(vu_hv_no, site) && vu_peak_grew() >= (int64_t)VU_PAR_HEAVY) {
-            uint64_t t1 = vu_ap_now();
-            vu_ps_p()->rt_open = rt;
-            fn(ctx, 1, 2);
-            vu_ps_p()->rt_open = false;
-            uint64_t dt1 = vu_ap_now() - t1;
-            if (rt && __atomic_load_n(&((vu_rt_job *)ctx)->failed, __ATOMIC_ACQUIRE)) return 1;
-            if (dt1 * 10 <= dt * 7) { heavy = true; vu_hv_add(vu_hv_key, site); }
-            else { vu_hv_add(vu_hv_no, site); skip = 1; }
-        }
-        if (heavy) {
-            for (uint64_t c = 1 + skip; c < cnt; c++) {
-                if (rt && __atomic_load_n(&((vu_rt_job *)ctx)->failed, __ATOMIC_ACQUIRE)) break;
-                vu_ps_p()->rt_open = rt;
-                fn(ctx, c, c + 1);
-            }
-            vu_ps_p()->rt_open = false;
-            return 1;
-        }
-    }
     uint8_t *st = (uint8_t *)calloc(cnt, 1);
-    if (!st) { fn(ctx, 1 + skip, cnt); return 1; }
+    if (!st) { fn(ctx, 1, cnt); return 1; }
     st[0] = 1;
-    if (skip) st[1] = 1;
-    vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self(), 0, 0, fn == vu_rt_one ? (vu_rt_job *)ctx : NULL, skip};
+    vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self(), 0, 0, fn == vu_rt_one ? (vu_rt_job *)ctx : NULL};
     vu_par_job pj;
-    vu_par_job_init(&pj, vu_ap_one, &a, cnt - 1 - skip, 1, cnt - 1 - skip, top);
+    vu_par_job_init(&pj, vu_ap_one, &a, cnt - 1, 1, cnt - 1, top);
     /* (threads to wake: one for each VU_AP_SHARE ns of the work left, at the first chunk's rate) */
-    uint64_t left = dt * (cnt - 1 - skip) / VU_AP_SHARE;
+    uint64_t left = dt * (cnt - 1) / VU_AP_SHARE;
     vu_par_submit_n(&pj, left >= (uint64_t)n ? n : left < 1 ? 1 : (int)left);
     vu_par_chunks(&pj);
     pthread_mutex_lock(&vu_par_mu);
@@ -7379,6 +7290,7 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
    loops by themselves"): vu_par_run_auto over chunks of ck passes, the par loop's chunks. Unlike an
    unordered loop's, these chunks change nothing but which thread runs a pass: the passes are
    independent and each writes only its own elements, so ck can follow the threads. */
+typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, ck; } vu_ck_job;
 VU_ONCE void vu_ck_one(void *p, uint64_t c0, uint64_t c1);
 #ifndef VU_PART
 VU_ONCE void vu_ck_one(void *p, uint64_t c0, uint64_t c1) {
@@ -7428,10 +7340,7 @@ VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
         return;
     }
     vu_ap_jmp = &jb;
-    /* (open: run in order by vu_par_run_auto_t for heavy passes, its loops may use the pool) */
-    bool open = vu_ps_p()->rt_open;
-    vu_ps_p()->rt_open = false;
-    vu_red_deep = deep + (open ? 0 : 1);
+    vu_red_deep = deep + 1;
     j->fn(j->ctx, c0, c1);
     vu_red_deep = deep;
     vu_ap_jmp = prev;
@@ -7481,6 +7390,7 @@ VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
 #endif
 /* a pipeline's calls (s_parpipe): chunk 0 here, timed; when the rest wouldn't take VU_AP_WAKE, or a
    chunk panics, it gives up (vu_red_failed: the loop as written, which makes the calls itself) */
+typedef struct { vu_par_fn fn; void *ctx; } vu_sh_job;
 static void vu_sh_one(void *p, uint64_t a, uint64_t b) { vu_sh_job *s = (vu_sh_job *)p; s->fn(s->ctx, a + 1, b + 1); }
 /* a pipeline's passes, set just before its chunks run (parpipe__passes); the nanoseconds a pass's call
    must take for the pipeline to pay */
@@ -182034,4 +181944,4 @@ VU_FN VU_CLONE bool fn_stmts(T_G *restrict v_g, T_Node *restrict v_b) {
     #line 17797 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1612817999 */
+#include "vuc_seed_tail.h" /* 237206918 */

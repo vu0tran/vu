@@ -1,4 +1,4 @@
-# attack: heavy rounds (new memory each, parallel loops inside) whose round 3 panics inside its own parallel map, and round 5 too: the first failing round's message, as in order, after rounds 0-2 (run in order or on the pool)
+# attack: rounds with much new memory and parallel loops inside whose round 3 panics inside its own parallel map, and round 5 too (two pool chunks failing at once): the first failing round's message, as in order
 # expect: panic round 3 record 77777
 type Rec:
   id: Int

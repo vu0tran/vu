@@ -1990,15 +1990,9 @@ reads a list kept narrow or as bits, when its nest is tiled or reordered, when i
 through an index, or when its lookups in an Int-key map are fetched ahead. `vu check --checks` says
 which loops run on threads. `VU_PARMAP=off` at build time turns these, and parallel maps, off.
 
-Two rules keep their memory near a run on one thread. A loop over the pieces of a split
-(`for line in text.split("\n")`, or a list split just before it and only looped over) takes the pieces
-65,536 at a time, each batch's loop on the pool, instead of making the list of all of them first. And one of
-these loops whose first chunk raised the program's resident peak by 16 MB or more and ran
-parallel loops of its own (each pass building lists, say, and mapping them) runs its second chunk in
-order, its own loops on the pool, timed: if that took at most 70% of the first's time, the remaining
-chunks run the same way, one at a time, so one pass's memory is alive at a time instead of one per
-thread (bench/mem/recs: 65 MB instead of 414 MB on 10 threads; 0.09 s instead of 0.06 s, the same CPU
-time). Else, and for passes that don't use the pool themselves, the chunks go to the pool as before.
+A loop over the pieces of a split (`for line in text.split("\n")`, or a list split just before it and
+only looped over) takes the pieces 65,536 at a time, each batch's loop on the pool, instead of making
+the list of all of them first, so its memory stays near a run on one thread.
 
 A loop of 200,000 calls to a 200-step function writing `out[i]` took 0.02 s instead of 0.15 s on a
 10-core M1 Max, and an Int sum of 300,000 such calls 0.06 s instead of 0.46 s. A search through

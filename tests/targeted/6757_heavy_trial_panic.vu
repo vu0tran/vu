@@ -1,4 +1,4 @@
-# attack: heavy rounds (much new memory, parallel loops inside) whose round 1, the one the rule runs open to time it, panics inside its own parallel map, and round 2 too: round 1's message, as in order
+# attack: rounds with much new memory and parallel loops inside whose round 1 (the first chunk after the timed one) panics inside its own parallel map, and round 2 too: round 1's message, as in order
 # expect: panic round 1 record 99999
 type Rec:
   id: Int

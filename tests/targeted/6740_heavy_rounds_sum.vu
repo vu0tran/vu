@@ -1,4 +1,4 @@
-# attack: an Int sum over rounds whose passes each build lists of 120,000 records (much new memory) and map and sum them in parallel loops of their own: the rounds may run in order with their own loops on the pool (one round's memory alive at a time) or on the pool; the sum as in order
+# attack: an Int sum over rounds whose passes each build lists of 120,000 records (much new memory) and map and sum them in parallel loops of their own (as written inside a pool chunk): the sum as in order
 # expect: output 129653198944
 type Rec:
   id: Int
