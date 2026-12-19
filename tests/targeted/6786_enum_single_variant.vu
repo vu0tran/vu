@@ -1,0 +1,31 @@
+# attack: enums of one variant: one holding a Str (the tag is always 0: no field for it), one holding nothing, one holding a list, matched with one arm and with '_'
+# expect: output 1140 1 6
+type Only:
+  One(s: Str)
+
+type Unit:
+  U
+
+type Wrap:
+  W(xs: [Int])
+
+fn ol(o: Only) -> Int:
+  match o:
+    One(s): return s.len
+
+fn main():
+  var os: [Only] = []
+  for i in 0..50: os.push(One("o{i}"))
+  var t = 0
+  for o in os: t += ol(o)
+  let us: [Unit] = [U, U, U]
+  var eq = 0
+  if us[0] == us[2]: eq = 1
+  let w = W([1, 2, 3])
+  var ws = 0
+  match w:
+    W(xs):
+      for x in xs: ws += x
+  match os[3]:
+    _: t += 1000
+  print("{t} {eq} {ws}")
