@@ -49,7 +49,10 @@ The first test round checked field dependencies, multiple columns, ordered dupli
 early exits, source mutation, UTF-8 and file lengths around 4 MiB. A strict Clang audit
 flagged an existing uninitialized local whose address probes thread-local storage.
 It is now initialized. The second round checked a mutable query, an empty separator,
-changed arguments and source, and truncated and damaged cache entries.
+changed arguments and source, and truncated and damaged cache entries. The Linux
+gate found that the read test required `fs.temp_dir`, unavailable under WASI. The
+fixture now uses a unique filename in the preopened directory there. All seven new
+fixtures passed under Wasmtime after that change.
 
 ## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
 
