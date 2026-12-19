@@ -1,0 +1,35 @@
+# attack: par workers build lists and strings of a new size each phase and the main thread drops them (frees on another thread, through the shared stacks and lists), every 29th row kept to the end
+# expect: output 4029952000 43 550166193
+fn main():
+  var kept: [[Int]] = []
+  var kept_s: [Str] = []
+  var total = 0
+  for ph in 1..41:
+    var rows: [[[Int]]] = []
+    var strs: [[Str]] = []
+    for i in 0..32:
+      rows.push([])
+      strs.push([])
+    par for i in 0..32:
+      for j in 0..200:
+        var xs: [Int] = []
+        for k in 0..ph * 3: xs.push(i * 1000 + j + k)
+        rows[i].push(xs)
+        var s = ""
+        for k in 0..ph * 4: s += chr(65 + (i + j + k) % 26)
+        strs[i].push(s)
+    for i in 0..32:
+      for j in 0..200:
+        total += rows[i][j][ph * 3 - 1] + strs[i][j].len
+    for i in 0..32:
+      if (i + ph) % 29 == 0:
+        var c: [Int] = []
+        for x in rows[i][ph]: c.push(x)
+        kept.push(c)
+        kept_s.push(strs[i][ph] + "")
+  var k = 0
+  for l in kept:
+    for x in l: k = (k * 31 + x) % 1000000007
+  for s in kept_s:
+    for i in 0..s.len: k = (k * 31 + int(s[i])) % 1000000007
+  print("{total} {kept.len} {k}")

@@ -1,0 +1,27 @@
+# Lists of 40 sizes made on par worker threads and dropped on the main thread, each size's batch in
+# turn: what main frees past its own lists goes to the shared stacks, whose slabs, once all free, go
+# to the sizes that come next (rt/runtime.c, vu_cv_scav), so resident memory follows the biggest
+# batch, not the sum of every size's (330 MB).
+from memrss import rss_kb
+fn main(fs: Fs, os: Os):
+  var first = 0
+  var most = 0
+  var total = 0
+  for s in 1..41:
+    var rows: [[[Int]]] = []
+    for i in 0..64: rows.push([])
+    par for i in 0..64:
+      for j in 0..800:
+        var xs: [Int] = []
+        xs.reserve(s)
+        for k in 0..s: xs.push(i + j + k)
+        rows[i].push(xs)
+    for r in rows:
+      for l in r: total += l[l.len - 1]
+    if s == 10: first = rss_kb(fs, os)
+    if s > 10:
+      let r = rss_kb(fs, os)
+      if r > most: most = r
+  if total != 922624000: print("wrong total {total}")
+  elif most > first + 40000: print("grew from {first} KB to {most} KB")
+  else: print("ok")

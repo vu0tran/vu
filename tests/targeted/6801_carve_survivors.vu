@@ -1,0 +1,33 @@
+# attack: every other list of a phase kept while the next phases build other sizes (half-free slabs: the walk must keep the free half on its lists and take no slab), then the survivors dropped and their size built again from the same free lists; every value read back
+# expect: output 975687312
+fn main():
+  var t = 0
+  var olds: [[[Int]]] = []
+  for ph in 0..12:
+    let n = 3 + ph * 7
+    var keep: [[Int]] = []
+    var drop: [[Int]] = []
+    for i in 0..9000:
+      var l: [Int] = []
+      l.reserve(n)
+      for k in 0..n: l.push(i * 3 + k + ph)
+      if i % 2 == 0: keep.push(l)
+      else: drop.push(l)
+    for l in drop: t = (t + l[l.len - 1]) % 1000000007
+    olds.push(keep)
+    if ph >= 3:
+      var gone = olds[ph - 3].len
+      var c: [[Int]] = []
+      olds[ph - 3] = c
+      t += gone
+      var again: [[Int]] = []
+      for i in 0..4500:
+        var l: [Int] = []
+        l.reserve(3 + (ph - 3) * 7)
+        for k in 0..3 + (ph - 3) * 7: l.push(i - k)
+        again.push(l)
+      for l in again: t = (t + l[0] + l[l.len - 1] + 1000000) % 1000000007
+  for o in olds:
+    for l in o:
+      for x in l: t = (t * 31 + x) % 1000000007
+  print("{t}")
