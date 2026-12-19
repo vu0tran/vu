@@ -1558,6 +1558,21 @@ fn awaited(var c: C, t: Int, at: Int) -> Int:
   if k == types.TK_COND:
     let ac = awaited_cond(&c, t)
     if ac >= 0: return ac
+  # (an indexed access T[K]: itself when its base constraint is neither any, unknown, {} nor
+  # thenable, else Awaited<T[K]>; in a return statement itself either way,
+  # getAwaitedTypeNoAlias; Awaited<T[K]> over a union constraint with a thenable member not
+  # modeled: a reference to it reads as the members' awaited union, getNarrowableTypeForReference)
+  if k == types.TK_INDEXED:
+    let ai = awaited_generic(&c, t)
+    if ai >= 0 and (c.await_noalias or ai == t): return t
+    if ai >= 0:
+      let ib = tyops.base_of(&c, t, 0)
+      var thenable_member = false
+      if ib >= 0 and types.ct4_at(c.ffi, c.htk, ib) == TK_UNION:
+        for mi_ib in 0..types.nmem(c, ib):
+          let am = rel.apparent(&c, types.mem(c, ib, mi_ib))
+          if types.ct4_at(c.ffi, c.htk, am) == TK_OBJ and bind.get_prop(&c, am, c.kn[types.KN_THEN]) >= 0: thenable_member = true
+      if not thenable_member: return ai
   # (a generic intersection whose base constraint isn't any, unknown, {} or thenable: itself,
   # isAwaitedTypeNeeded)
   if k == TK_INTER and is_generic_member(c, t):
@@ -1664,7 +1679,7 @@ fn awaited_generic(var c: C, t: Int) -> Int:
     if not is_lib_alias(&c, t, "Extract"): return -1
   var b = -1
   # (a generic intersection, T & {} of a narrowed T | undefined: by its base constraint too)
-  if types.ct4_at(c.ffi, c.htk, t) == TK_INTER or types.ct4_at(c.ffi, c.htk, t) == types.TK_COND: b = tyops.base_of(&c, t, 0)
+  if types.ct4_at(c.ffi, c.htk, t) == TK_INTER or types.ct4_at(c.ffi, c.htk, t) == types.TK_COND or types.ct4_at(c.ffi, c.htk, t) == types.TK_INDEXED: b = tyops.base_of(&c, t, 0)
   else: b = base_constraint(&c, t, 0)
   var needed = b < 0 or b == t or is_any(c, b) or types.ct4_at(c.ffi, c.htk, b) == TK_UNKNOWN or rel.is_empty_obj(&c, b)
   if not needed:
@@ -2720,6 +2735,64 @@ fn tparam_inter_null(c: C, m: Int) -> Bool:
     if types.ct4_at(c.ffi, c.htk, x) == TK_NULL: return true
   return false
 
+# A generic mapped type, { [P in K]: ... } with K generic (keyof T, a type parameter): its facts are
+# an object's (getTypeFacts: no call signatures, never empty), so typeof keeps it only as "object".
+fn generic_mapped(var c: C, m: Int) -> Bool:
+  if types.ct4_at(c.ffi, c.htk, m) != TK_OBJ: return false
+  let o = types.ct4_at(c.ffi, c.hta, m)
+  if types.ct4_at(c.ffi, c.ho_kind, o) != types.OK_MAPPED: return false
+  let n = types.ct4_at(c.ffi, c.ho_node, o)
+  if n < 0 or c.t.value.nd[n].k != ast.N_TMAPPED: return false
+  let tpn = c.t.value.nd[n].a
+  if tpn < 0 or c.t.value.nd[tpn].a < 0: return false
+  let mp = types.ct4_at(c.ffi, c.ho_mapper, o)
+  let kr = tyops.raw(&c, c.t.value.nd[tpn].a)
+  let kt = bind.instantiate(&c, kr, mp)
+  return tyops.is_generic(&c, kt)
+
+# A property read of a generic mapped type { [P in keyof X]: T } (no as clause, X generic) where
+# X's base constraint, an object, declares the property (required): T with P the name, with
+# undefined when the mapped type adds ? (-? changes nothing on a required one); -1 when not one (or
+# a name the constraint lacks); -2 when one that isn't modeled (a write, an optional property, an
+# index signature, a constraint that isn't an object).
+fn generic_mapped_prop(var c: C, n: Int, m: Int, name: Int) -> Int:
+  if not generic_mapped(&c, m): return -1
+  let o = types.ct4_at(c.ffi, c.hta, m)
+  let nd = types.ct4_at(c.ffi, c.ho_node, o)
+  if c.t.value.nd[nd].b >= 0 or c.t.value.nd[nd].c < 0: return -2
+  let fl = c.t.value.nd[nd].f
+  let p = c.bd.value.parent[n]
+  if p >= 0 and c.t.value.nd[p].a == n and ((c.t.value.nd[p].k == ast.N_BINARY and parse.is_assign_op(c.t.value.nd[p].f)) or c.t.value.nd[p].k == ast.N_PREFIX or c.t.value.nd[p].k == ast.N_POSTFIX or c.t.value.nd[p].k == ast.N_DELETE): return -2
+  let tpn = c.t.value.nd[nd].a
+  let mp = types.ct4_at(c.ffi, c.ho_mapper, o)
+  let kr = tyops.raw(&c, c.t.value.nd[tpn].a)
+  let kt = bind.instantiate(&c, kr, mp)
+  if types.ct4_at(c.ffi, c.htk, kt) != types.TK_KEYOF: return -1
+  let x = types.ct4_at(c.ffi, c.hta, kt)
+  if types.ct4_at(c.ffi, c.htk, x) != TK_TPARAM: return -1
+  let b = base_constraint(&c, x, 0)
+  if b < 0 or types.ct4_at(c.ffi, c.htk, b) != TK_OBJ or tyops.is_generic(&c, b): return -2
+  let kd = types.ct4_at(c.ffi, c.ho_kind, types.ct4_at(c.ffi, c.hta, b))
+  if kd == OK_TUPLE or rel.is_array_ref(&c, b) or rel.is_readonly_array(&c, b): return -2
+  if bind.index_type(&c, b, false) >= 0 or bind.index_type(&c, b, true) >= 0: return -2
+  let ps = bind.get_prop(&c, b, name)
+  # (one X's constraint lacks: Object's member, or TS2339, as before)
+  if ps < 0: return -1
+  if (types.ct4_at(c.ffi, c.hsflags, ps) & SF_OPTIONAL) != 0: return -2
+  # (a name that's a number or a symbol's key: not modeled)
+  let tx = types.name_text(c, name)
+  if tx.len == 0 or (tx[0] >= '0' and tx[0] <= '9') or tx.startswith("__@"): return -2
+  let kps = bind.tparam_sym(&c, tpn)
+  let kpt = types.dty(c, kps)
+  let nlit = types.str_lit(&c, name, false)
+  let pm = types.new_mapper(&c, [kpt], [nlit])
+  let tr0 = tyops.raw(&c, c.t.value.nd[nd].c)
+  let t1 = bind.instantiate(&c, tr0, mp)
+  var r = bind.instantiate(&c, t1, pm)
+  if types.ct4_at(c.ffi, c.htk, r) == TK_UNSUP: return -2
+  if (fl & ast.MAP_OPTIONAL) != 0: r = types.union_of(&c, [r, c.undef_t])
+  return r
+
 fn tp_typeof(var c: C, m: Int, what: Str, pos: Bool) -> Int:
   # T & {} (T unconstrained): what typeof names, with T (the {} goes); unchanged when false
   if types.ct4_at(c.ffi, c.htk, m) == TK_INTER and not tparam_inter(c, m) and bare_tp_inter(&c, m):
@@ -3522,6 +3595,11 @@ fn typeof_narrow_flat(var c: C, t: Int, what: Str, pos: Bool) -> Int:
     elif mk == TK_OBJ and types.empty_object(c, m) and not pos:
       # ({} may be any non-nullish value: no typeof name rules it out, EmptyObjectStrictFacts)
       keep.push(m)
+    elif generic_mapped(&c, m):
+      # (a generic homomorphic mapped type, Partial<S>: an object type without call signatures, so
+      # the facts of one, ObjectStrictFacts; no typeof name's implied type relates to it either way)
+      if what != "object" and what != "function" and what != "string" and what != "number" and what != "bigint" and what != "boolean" and what != "symbol" and what != "undefined": return -2
+      if (what == "object") == pos: keep.push(m)
     elif is_generic_member(c, m):
       let tr = tp_typeof(&c, m, what, pos)
       if tr == -2: return -2
@@ -6328,6 +6406,13 @@ fn prop_access(var c: C, n: Int) -> Int:
         return c.error_t
       if bx < 0 or types.ct4_at(c.ffi, c.htk, bx) != TK_OBJ: return unsup(&c, n, "a property of an indexed access type")
       mm = bx
+    # (a generic mapped type over keyof X: the property X's constraint has, read through the
+    # template, resolveMappedTypeMembers)
+    let gmp = generic_mapped_prop(&c, n, mm, name)
+    if gmp == -2: return unsup(&c, n, "a property of a generic mapped type")
+    if gmp >= 0:
+      ts.push(gmp)
+      continue
     let ps = prop_of(&c, mm, name)
     if ps < 0:
       # an index signature answers any name (a template literal one, the names it matches)
@@ -6371,6 +6456,11 @@ fn prop_access(var c: C, n: Int) -> Int:
           if cond_mentions_tp(&c, ot, otp, 0): outer_in = true
         if not outer_in: via_cond = false
       if via_cond: return unsup(&c, n, "a property missing from a conditional type's constraint")
+      # (a type parameter constrained to a deferred type, P extends PathKeys<T>: its apparent type
+      # is that type's constraint, not modeled here)
+      if types.ct4_at(c.ffi, c.htk, m) == TK_TPARAM:
+        let pbc = base_constraint(&c, m, 0)
+        if pbc >= 0 and types.ct4_at(c.ffi, c.htk, pbc) >= types.TK_KEYOF and types.ct4_at(c.ffi, c.htk, pbc) != TK_UNSUP: return unsup(&c, n, "a property of a type parameter constrained to a deferred type")
       # (on a class's or interface's this: tsc names its apparent type, the class)
       var shown_t = ot
       if was_unknown: shown_t = c.unknown_t
@@ -12671,6 +12761,14 @@ fn instantiate_call(var c: C, sg: Int, args: [Int], ctx0: Int) -> Int:
         if context_sensitive(c, args[i]) or c.t.value.nd[args[i]].k == ast.N_SPREAD: sens_r = true
       if on_tp and not sens_r: rest_at = types.cl_len(c.ffi, c.hs_ptypes, sg) - 1
   var rest_types: {Int: Int} = {}
+  var rest_const = false
+  var rest_ro = false
+  if rest_at >= 0:
+    var rk0 = types.cl_at(c.ffi, c.hs_ptypes, sg, rest_at)
+    if rest_v >= 0: rk0 = rest_v
+    if is_const_tp(c, rk0):
+      rest_const = true
+      rest_ro = not mutable_array_ctx(&c, rk0)
   var fixed_tps: {Int: Bool} = {}
   var rest_done = false
   var any_const = false
@@ -12697,7 +12795,16 @@ fn instantiate_call(var c: C, sg: Int, args: [Int], ctx0: Int) -> Int:
         var rk = types.cl_at(c.ffi, c.hs_ptypes, sg, rest_at)
         if rest_v >= 0: rk = rest_v
         if is_const_tp(c, rk):
-          rest_types[i] = unsup(&c, args[i], "a rest parameter typed as a const type parameter")
+          # (...xs: T, T a const type parameter: each argument in a const context, its literal
+          # type kept, getSpreadArgumentType's inConstContext; a function or a spread not modeled)
+          let ca = skip_parens(c, args[i])
+          let cak = c.t.value.nd[ca].k
+          if sens or cak == ast.N_SPREAD: rest_types[i] = unsup(&c, args[i], "a rest parameter typed as a const type parameter")
+          elif cak == ast.N_OBJECT or cak == ast.N_ARRAY: rest_types[i] = const_type(&c, args[i])
+          elif cak == ast.N_STR or cak == ast.N_NUM or cak == ast.N_NOSUBTEMPL or cak == ast.N_TRUE or cak == ast.N_FALSE or cak == ast.N_NULL or cak == ast.N_ID or cak == ast.N_PROPACCESS or cak == ast.N_ELEMACCESS or cak == ast.N_CALL or cak == ast.N_NEW or cak == ast.N_THIS or cak == ast.N_BIGINT or cak == ast.N_AS or cak == ast.N_TYPEASSERT or (cak == ast.N_PREFIX and c.t.value.nd[skip_parens(c, c.t.value.nd[ca].a)].k == ast.N_NUM):
+            let cat = check_expr(&c, args[i], -1)
+            rest_types[i] = types.regular(c, cat)
+          else: rest_types[i] = unsup(&c, args[i], "a rest parameter typed as a const type parameter")
           continue
         if (types.ct4_at(c.ffi, c.htk, rk) == TK_TPARAM or types.ct4_at(c.ffi, c.htk, rk) == types.TK_COND) and rest_v < 0: pt1 = raw_param_at(&c, sg, i)
         if pass == 1 and pt1 >= 0:
@@ -12925,6 +13032,7 @@ fn instantiate_call(var c: C, sg: Int, args: [Int], ctx0: Int) -> Int:
         for i in rest_at..rest_end:
           types.cl_add(c.ffi, c.ho_args, types.ct4_at(c.ffi, c.hta, tup0), rest_types[i])
           types.cl_add(c.ffi, c.ho_eflags, types.ct4_at(c.ffi, c.hta, tup0), 0)
+        if rest_const and rest_ro: types.ct4_set(c.ffi, c.ho_ro, types.ct4_at(c.ffi, c.hta, tup0), 1)
         var seen0: {Int: Bool} = {}
         var iss6_: [Int] = []
         var its6_: [Int] = []
@@ -12941,6 +13049,7 @@ fn instantiate_call(var c: C, sg: Int, args: [Int], ctx0: Int) -> Int:
     for i in rest_at..rest_end:
       types.cl_add(c.ffi, c.ho_args, types.ct4_at(c.ffi, c.hta, tup), rest_types[i])
       types.cl_add(c.ffi, c.ho_eflags, types.ct4_at(c.ffi, c.hta, tup), 0)
+    if rest_const and rest_ro: types.ct4_set(c.ffi, c.ho_ro, types.ct4_at(c.ffi, c.hta, tup), 1)
     var rt1 = types.cl_at(c.ffi, c.hs_ptypes, sg, rest_at)
     if rest_v >= 0: rt1 = rest_v
     var seen1: {Int: Bool} = {}
@@ -19746,7 +19855,7 @@ fn ent_stmt(var e: Ents, var c: C, st: Int, vars: Bool):
   elif k == ast.N_TYPEALIAS:
     ent(&e, c, c.t.value.nd[st].s, DF_ALIAS, 788968, st, true, st, 4, (c.t.value.nd[st].d & ast.M_EXPORT) != 0)
   elif k == ast.N_ENUM:
-    ent(&e, c, c.t.value.nd[st].s, DF_ENUM, 899503, st, true, st, 4, false)
+    ent(&e, c, c.t.value.nd[st].s, DF_ENUM, 899503, st, true, st, 4, (c.t.value.nd[st].f & ast.M_EXPORT) != 0)
   elif k == ast.N_MODULE:
     let nn = c.t.value.nd[st].a
     if c.t.value.nd[nn].k == ast.N_ID:
@@ -19754,7 +19863,7 @@ fn ent_stmt(var e: Ents, var c: C, st: Int, vars: Bool):
       # function of its name merges with it; getModuleInstanceState)
       var nsf = DF_NS
       if not ns_instantiated(c, c.t.value.nd[st].b, 0): nsf = 1024
-      ent(&e, c, c.t.value.nd[nn].s, nsf, 0, st, true, st, 4, false)
+      ent(&e, c, c.t.value.nd[nn].s, nsf, 0, st, true, st, 4, (c.t.value.nd[st].f & ast.M_EXPORT) != 0)
   elif k == ast.N_IMPORT:
     var names: [Int] = []
     if c.t.value.nd[st].b >= 0: names.push(c.t.value.nd[st].b)
@@ -20794,10 +20903,18 @@ fn logical_assign(var c: C, n: Int, op: Int, l: Int, r: Int) -> Int:
   var res = lt
   # (?? and ||: the union with subtypes removed, as for a ?? b and a || b)
   if op == scan.T_QQEQ:
-    let nn = types.filter_union(&c, lt, true, true)
-    if nn != lt:
-      let uq = union_fresh(&c, [nn, rt])
-      res = logical_reduce(&c, uq)
+    # (as a ?? b: the left side made non-nullable, a generic one too, checkNullishCoalescingExpression)
+    if not never_nullish(c, lt):
+      let nn0 = non_null_generic(&c, l, lt)
+      let nn = unknown_non_null(&c, nn0)
+      if nn < 0 or types.ct4_at(c.ffi, c.htk, nn) == TK_UNSUP: res = nn
+      elif has_empty_obj(c, nn): res = subtype_reduce(&c, [nn, rt])
+      else:
+        let uq = union_fresh(&c, [nn, rt])
+        if nn != lt:
+          let rq = reduce_tp_inters(&c, uq)
+          res = logical_reduce(&c, rq)
+        else: res = logical_reduce(&c, uq)
   elif op == scan.T_OREQ:
     if types.ct4_at(c.ffi, c.htk, df) != TK_NEVER or types.filter_union(&c, lt, true, false) != lt:
       let k2 = types.filter_union(&c, tp, true, false)
