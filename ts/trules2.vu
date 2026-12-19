@@ -13,6 +13,7 @@ import chk
 import tyops
 import regex
 import lconf
+import trules3
 from types import C, TK_ANY, TK_UNKNOWN, TK_UNDEF, TK_NULL, TK_VOID, TK_STRING, TK_NUMBER, TK_BIGINT, TK_SYMBOL, TK_STRLIT, TK_NUMLIT, TK_BIGLIT, TK_TRUE, TK_FALSE, TK_NONPRIM, TK_NEVER, TK_ERROR, TK_TPARAM, TK_OBJ, TK_UNION, TK_INTER, TK_UNSUP, TK_TEMPLATE, TK_KEYOF, TK_INDEXED, TK_COND
 from types import OK_DECL, OK_REF, OK_ANON, OK_INST, OK_TUPLE, OK_MAPPED
 from trules import Run, RDiag, PrScope
@@ -8157,6 +8158,7 @@ fn rule_kinds(id: Int) -> [Int]:
   if id == 57: return [ast.N_PROPACCESS, ast.N_ID, ast.N_TREF, ast.N_JSXATTR, ast.N_OBJECT, ast.N_OBJPAT, ast.N_EXPORT, ast.N_TQUERY]
   if id == 56: return [ast.N_ARROW, ast.N_FUNC, ast.N_FUNCEXPR, ast.N_CALLSIG, ast.N_CTORSIG, ast.N_TFUNC, ast.N_METHOD, ast.N_CLASS, ast.N_CLASSEXPR]
   if id == 42: return [ast.N_AWAIT, ast.N_CALL, ast.N_TAGGED]
+  if id >= 59: return trules3.rule_kinds(id)
   return []
 
 fn visit(var c: C, var r: Run, id: Int, k: Int, n: Int):
@@ -8204,3 +8206,4 @@ fn visit(var c: C, var r: Run, id: Int, k: Int, n: Int):
   elif id == 57 and (k == ast.N_PROPACCESS or k == ast.N_ID or k == ast.N_TREF or k == ast.N_JSXATTR or k == ast.N_OBJECT or k == ast.N_OBJPAT or k == ast.N_EXPORT or k == ast.N_TQUERY): no_deprecated(&c, &r, k, n)
   elif id == 56 and (k == ast.N_ARROW or k == ast.N_FUNC or k == ast.N_FUNCEXPR or k == ast.N_CALLSIG or k == ast.N_CTORSIG or k == ast.N_TFUNC or k == ast.N_METHOD or k == ast.N_CLASS or k == ast.N_CLASSEXPR): unnecessary_type_params(&c, &r, k, n)
   elif id == 42 and (k == ast.N_AWAIT or k == ast.N_CALL or k == ast.N_TAGGED): confusing_void(&c, &r, n)
+  elif id >= 59: trules3.visit(&c, &r, id, k, n)

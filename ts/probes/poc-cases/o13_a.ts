@@ -1,0 +1,42 @@
+export {};
+type T = { x?: { y?: { z: number }; f?: () => void; g(): number | undefined; arr: (T | undefined)[] }; id: number };
+declare const t: T;
+declare const tu: T | undefined;
+declare const arr: (T | undefined)[];
+declare const i: number;
+declare const map: Map<string, T>;
+declare const u: { kind: "a"; v?: T } | { kind: "b"; v?: T } | undefined;
+declare const fnn: ((x: number) => T | undefined) | undefined;
+const b1 = t.x && t.x.y && t.x.y.z;
+const b2 = t.x && t.x.f && t.x.f();
+const b3 = arr[i] && arr[i].x;
+const b4 = arr[i + 1] && arr[i+1].x;
+const b5 = arr[0] && arr[0]!.x;
+const b6 = tu && tu.x && tu.x.y || null;
+const b7 = (tu && tu.x && tu.x.y) || null;
+const b8 = map.get("a") && map.get("a")!.x;
+const b9 = u && u.v && u.v.x;
+const b10 = fnn && fnn(1) && fnn(1)!.x;
+const b11 = t.x && t.x.g() && t.x.g()!.toFixed();
+const b12 = t.x && t.x.arr && t.x.arr[0] && t.x.arr[0].id;
+const b13 = tu && /* c */ tu.x;
+const b14 = tu && tu .x;
+const b15 = tu && tu
+  .x;
+function h(this: T | undefined) { return this && this.x; }
+for (let k = 0; tu && tu.x && k < 3; k++) {}
+const b16 = tu && tu.x && t.x && t.x.y;
+const b17 = !tu || !tu.x || !t.x || !t.x.y;
+const b18 = tu && tu.id && tu.id > 0;
+const b19 = tu && tu["x"] && tu["x"]["y"];
+const b20 = tu && tu.x && tu["x"].y;
+const b21 = tu && tu["x"] && tu.x.y;
+const b22 = t.x !== undefined && t.x.y !== undefined && t.x.y.z;
+const b23 = t.x != undefined && t.x.y;
+const b24 = typeof tu !== "undefined" && tu.x;
+const b25 = typeof tu === "undefined" || tu.x;
+const b26 = typeof tu === "undefined" || !tu.x;
+const b27 = tu === undefined || tu.x === undefined;
+const b28 = tu === undefined || !tu.x;
+const b29 = tu == null || tu.x == null || tu.x.y == null;
+const b30 = tu && tu.x && tu.x.y && tu.x.y.z !== 0;

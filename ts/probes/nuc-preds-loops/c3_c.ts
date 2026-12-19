@@ -1,0 +1,78 @@
+export {};
+const a1 = "x" ? 1 : 2;
+const a2 = null ?? 1;
+const a3 = undefined ?? 1;
+const a4 = 1 ? 2 : 3;
+const a5 = true && 1;
+const a6 = `x` ? 1 : 2;
+const a7 = `x${a1}` ? 1 : 2;
+const a8 = {} ? 1 : 2;
+const a9 = [] ? 1 : 2;
+const a10 = (() => 1) ? 1 : 2;
+const a11 = 1n ? 1 : 2;
+const a12 = /x/ ? 1 : 2;
+const a13 = void 0 ? 1 : 2;
+const a14 = -1 ? 1 : 2;
+const a15 = (1) ? 2 : 3;
+const a16 = !1 ? 2 : 3;
+const a17 = typeof a1 ? 1 : 2;
+const a18 = new Date() ? 1 : 2;
+const a19 = (a1 as 1) ? 2 : 3;
+const a20 = a1! ? 1 : 2;
+const a21 = class {} ? 1 : 2;
+const a22 = function () {} ? 1 : 2;
+const a23 = 1 === 1;
+const a24 = "a" === "b";
+const a25 = null === null;
+const a26 = undefined == null;
+const a27 = true !== false;
+const a28 = 1 < 2;
+const a29 = 2 >= 3;
+const a30 = 1n === 1n;
+declare const x1: 1;
+declare const xa: "a";
+const a31 = x1 === 1;
+const a32 = x1 == 2;
+const a33 = xa != "a";
+const a34 = x1 > 0;
+const a35 = xa < "b";
+declare const tr: true;
+const a36 = tr === true;
+const a37 = tr === false;
+const a38 = null == undefined;
+const a39 = x1 === null;
+const a40 = x1 !== undefined;
+declare const ns: string | null;
+const a41 = ns === undefined;
+const a42 = ns == undefined;
+const a43 = ns === null;
+declare const us: string | undefined;
+const a44 = us === null;
+const a45 = us == null;
+declare const vs: void;
+const a46 = vs === undefined;
+const a47 = vs === null;
+declare const an: any;
+const a48 = an === null;
+declare const uk: unknown;
+const a49 = uk === undefined;
+function tp<T>(x: T) { return x === null; }
+const a50 = null === x1;
+const a51 = undefined === x1;
+const a52 = undefined === undefined;
+declare const e1: -1;
+const a53 = e1 === -1;
+enum E { A = 1, B = "b" }
+const a54 = E.A === 1;
+const a55 = E.B === "b";
+declare const ea: E.A;
+const a56 = ea === E.A;
+switch (x1) { case 1: break; case 2: break; }
+switch (xa) { case "a": break; }
+switch (us) { case null: break; case undefined: break; }
+switch (true) { case x1 === 1: break; }
+declare const bl: boolean;
+const a57 = bl === true;
+const a58 = 1.0 === 1;
+const a59 = 0.1 + 0.2 === 0.3;
+const a60 = "1" == 1 as any;
