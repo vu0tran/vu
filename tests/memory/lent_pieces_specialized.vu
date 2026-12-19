@@ -1,14 +1,7 @@
 # A tokenizer that lends its pieces (fn_tok__vp) called with a closure: the call goes to the copy
 # specialized for that closure (kspec), whose pieces are strings of its own, so the result must be
 # dropped as an ordinary list, not as one of views (1M calls held 514 MB when it was)
-fn rss_kb(fs: Fs) -> Int:
-  let st = fs.read("/proc/self/status") else ""
-  for line in st.split("\n"):
-    if line.startswith("VmRSS:"):
-      let parts = line.split()
-      return int(parts[1]) else 0
-  return 0
-
+from memrss import rss_kb
 fn tok(s: Str, sep: fn(Byte) -> Bool) -> [Str]:
   var out: [Str] = []
   var i = 0
@@ -19,7 +12,7 @@ fn tok(s: Str, sep: fn(Byte) -> Bool) -> [Str]:
     i = j + 1
   return out
 
-fn main(fs: Fs):
+fn main(fs: Fs, os: Os):
   var line = ""
   for k in 0..4:
     if k > 0: line += " "
@@ -30,12 +23,12 @@ fn main(fs: Fs):
     let t = tok(line, fn(b) => b == ' ')
     n += t.len
     if n == -1: break   # (keeps the loop one pass at a time, not cut into parts for threads)
-  let first = rss_kb(fs)
+  let first = rss_kb(fs, os)
   for i in 0..1000000:
     let t = tok(line, fn(b) => b == ' ')
     n += t.len + t[1].len
     if n == -1: break
-  let a = rss_kb(fs)
+  let a = rss_kb(fs, os)
   var bad = ""
   if a > first + 20000: bad += "1M calls: grew from {first} KB to {a} KB; "
   if n != 80000 + 106000000: bad += "wrong count {n}; "

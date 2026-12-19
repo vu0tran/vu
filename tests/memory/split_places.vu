@@ -1,26 +1,19 @@
 # A split only indexed (here and through a helper that only indexes and measures it) keeps its
 # pieces' places packed, 4 bytes each (vu_spans_make in rt/runtime.c, spl_inline in c5_build.vu):
 # 2M tokens take 8 MB beside the text, not 48 MB as pieces (24 bytes each) or 16 MB as an [Int].
-fn rss_kb(fs: Fs) -> Int:
-  let st = fs.read("/proc/self/status") else ""
-  for line in st.split("\n"):
-    if line.startswith("VmRSS:"):
-      let parts = line.split()
-      return int(parts[1]) else 0
-  return 0
-
+from memrss import rss_kb
 fn num(tk: [Str], i: Int) -> Int:
   if i >= tk.len: return 0
   return int(tk[i]) else 0
 
-fn main(fs: Fs):
+fn main(fs: Fs, os: Os):
   var text = ""
   for i in 0..2000000: text += "{i % 1000} "
-  let first = rss_kb(fs)
+  let first = rss_kb(fs, os)
   let t = text.split()
   var s = 0
   for i in 0..t.len / 2: s += num(t, 2 * i) + (int(t[2 * i + 1]) else 0)
-  let a = rss_kb(fs)
+  let a = rss_kb(fs, os)
   var bad = ""
   if a > first + 14000: bad += "2M places: grew from {first} KB to {a} KB; "
   if t.len != 2000000 or s != 999000000: bad += "wrong values {t.len} {s}; "

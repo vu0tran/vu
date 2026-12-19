@@ -2,15 +2,8 @@
 # pattern): removed entries and their keys' bytes are reclaimed as the map compacts (rt/map_sc.c,
 # vu_mindex; removes take their index slots out, vu_munslot), so 4 million passes stay within a few
 # MB of what the first 200,000 took. The map must still be right at the end.
-fn rss_kb(fs: Fs) -> Int:
-  let st = fs.read("/proc/self/status") else ""
-  for line in st.split("\n"):
-    if line.startswith("VmRSS:"):
-      let parts = line.split()
-      return int(parts[1]) else 0
-  return 0
-
-fn main(fs: Fs):
+from memrss import rss_kb
+fn main(fs: Fs, os: Os):
   var bad = ""
   var m: {Str: Int} = {}
   var order: [Str] = []
@@ -24,8 +17,8 @@ fn main(fs: Fs):
     let k = "key-{r + 5000}-with-some-length"
     m[k] = r
     order[r % 5000] = k
-    if r == 200000: a = rss_kb(fs)
-  let b = rss_kb(fs)
+    if r == 200000: a = rss_kb(fs, os)
+  let b = rss_kb(fs, os)
   if b > a + 4000: bad += "churn: grew from {a} KB to {b} KB; "
   var s = 0
   for k, v in m: s += v

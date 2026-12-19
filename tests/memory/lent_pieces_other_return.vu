@@ -2,33 +2,26 @@
 # also returns another list of strings of its own: those must be freed, not only the list's buffer
 # (the pure drop, for lists holding only views, is for functions whose every return is that list).
 # 1M calls grew 128 MB when they were dropped that way.
-fn rss_kb(fs: Fs) -> Int:
-  let st = fs.read("/proc/self/status") else ""
-  for line in st.split("\n"):
-    if line.startswith("VmRSS:"):
-      let parts = line.split()
-      return int(parts[1]) else 0
-  return 0
-
+from memrss import rss_kb
 fn tok(s: Str, k: Int) -> [Str]:
   var out: [Str] = []
   if k > 0: return [s + "!", s + "?"]
   for i in 0..s.len: out.push(s[i..i + 1])
   return out
 
-fn main(fs: Fs):
+fn main(fs: Fs, os: Os):
   let line = "abcdefghijklmnopqrstuvwxyz0123456789" + ""
   var n = 0
   for i in 0..20000:
     let t = tok(line, i % 2)
     n += t.len
     if n == -1: break
-  let first = rss_kb(fs)
+  let first = rss_kb(fs, os)
   for i in 0..1000000:
     let t = tok(line, i % 2)
     n += t.len + t[0].len
     if n == -1: break   # (keeps the loop one pass at a time, not cut into parts for threads)
-  let a = rss_kb(fs)
+  let a = rss_kb(fs, os)
   var bad = ""
   if a > first + 20000: bad += "1M calls: grew from {first} KB to {a} KB; "
   if n != 38380000: bad += "wrong count {n}; "
