@@ -33,7 +33,7 @@ type Cfg:
   opts: [Str]
 
 # The rules ported here.
-const PORTED = "no-unnecessary-type-assertion no-deprecated no-unnecessary-type-parameters prefer-readonly-parameter-types prefer-readonly prefer-string-starts-ends-with no-unnecessary-qualifier no-unsafe-enum-assignment prefer-nullish-coalescing no-misused-promises prefer-find prefer-includes no-unnecessary-type-conversion strict-void-return consistent-type-exports no-unnecessary-type-arguments no-confusing-void-expression strict-boolean-expressions switch-exhaustiveness-check dot-notation return-await prefer-regexp-exec no-unnecessary-template-expression no-unnecessary-boolean-literal-compare promise-function-async consistent-return use-unknown-in-catch-callback-variable require-await prefer-promise-reject-errors restrict-plus-operands no-unsafe-enum-comparison no-unsafe-assignment no-unsafe-argument no-unsafe-return only-throw-error no-unsafe-member-access no-unsafe-type-assertion prefer-reduce-type-parameter prefer-return-this-type no-mixed-enums non-nullable-type-assertion-style no-generated-empty-object-type related-getter-setter-pairs no-unsafe-call await-thenable no-array-delete no-base-to-string no-duplicate-type-constituents no-floating-promises no-for-in-array no-implied-eval no-misused-spread no-redundant-type-constituents no-useless-default-assignment no-meaningless-void-operator no-unsafe-unary-minus require-array-sort-compare restrict-template-expressions unbound-method"
+const PORTED = "prefer-optional-chain no-unnecessary-condition no-unnecessary-type-assertion no-deprecated no-unnecessary-type-parameters prefer-readonly-parameter-types prefer-readonly prefer-string-starts-ends-with no-unnecessary-qualifier no-unsafe-enum-assignment prefer-nullish-coalescing no-misused-promises prefer-find prefer-includes no-unnecessary-type-conversion strict-void-return consistent-type-exports no-unnecessary-type-arguments no-confusing-void-expression strict-boolean-expressions switch-exhaustiveness-check dot-notation return-await prefer-regexp-exec no-unnecessary-template-expression no-unnecessary-boolean-literal-compare promise-function-async consistent-return use-unknown-in-catch-callback-variable require-await prefer-promise-reject-errors restrict-plus-operands no-unsafe-enum-comparison no-unsafe-assignment no-unsafe-argument no-unsafe-return only-throw-error no-unsafe-member-access no-unsafe-type-assertion prefer-reduce-type-parameter prefer-return-this-type no-mixed-enums non-nullable-type-assertion-style no-generated-empty-object-type related-getter-setter-pairs no-unsafe-call await-thenable no-array-delete no-base-to-string no-duplicate-type-constituents no-floating-promises no-for-in-array no-implied-eval no-misused-spread no-redundant-type-constituents no-useless-default-assignment no-meaningless-void-operator no-unsafe-unary-minus require-array-sort-compare restrict-template-expressions unbound-method"
 
 fn ported(name: Str) -> Bool:
   for x in PORTED.split(" "):
@@ -115,6 +115,10 @@ type Run:
   nq_scope: [Int] = []        # no-unnecessary-qualifier: the namespaces and enums the walk is in
   nq_failed: Int = -1         # (the access reported, whose inner accesses aren't)
   pr: [PrScope] = []          # prefer-readonly: the classes the walk is in
+  nuc_set: Bool = false       # no-unnecessary-condition's options read (nuc_*), once a file
+  nuc_loop: Int = 0           # allowConstantLoopConditions: 0 never, 1 always, 2 only-allowed-literals
+  nuc_preds: Bool = false     # checkTypePredicates
+  poc_opts: Int = -1          # prefer-optional-chain's options (trules3.poc_init), -1 not read yet
   byk: [[Int]] = []           # by node kind: the places in ids of the rules that may act on it, in ids' order
 
 type TmplOpts:
@@ -426,7 +430,7 @@ fn run(var c: C, root: Int, src: Str, cf: Cfg, var out: [RDiag]) -> Bool:
   # (strictNullChecks false: the rule says so at the file's start, then runs as usual, tsgolint's
   # noStrictNullCheck)
   if c.snc_off:
-    for rn0 in ["no-unnecessary-boolean-literal-compare", "no-useless-default-assignment"]:
+    for rn0 in ["no-unnecessary-boolean-literal-compare", "no-unnecessary-condition", "no-useless-default-assignment"]:
       if rn0 in cf.names: report(&r, rn0, 0, 0, "noStrictNullCheck", "This rule requires the `strictNullChecks` compiler option to be turned on to function correctly.")
   walk(&c, &r, root, -1)
   if c.qstat: qstat(&c, f0)
@@ -456,10 +460,12 @@ fn run(var c: C, root: Int, src: Str, cf: Cfg, var out: [RDiag]) -> Bool:
       if c.all_reasons: eprint("VREASON-NOSHOW {d.rule}: " + d.msg)
     for x in d.ltext:
       if x.find("@@NOSHOW@@") >= 0 or x.find("@@NOAL@@") >= 0: noshow = true
+    if d.help.find("@@NOSHOW@@") >= 0 or d.help.find("@@NOAL@@") >= 0: noshow = true
     if noshow:
       approximate = true
       var shown = copy_diag(d)
       shown.msg = shown.msg.replace("@@NOSHOW@@", "").replace("@@NOAL@@", "")
+      shown.help = shown.help.replace("@@NOSHOW@@", "").replace("@@NOAL@@", "")
       for j in 0..shown.ltext.len:
         shown.ltext[j] = shown.ltext[j].replace("@@NOSHOW@@", "").replace("@@NOAL@@", "")
       out.push(shown)
@@ -587,7 +593,7 @@ fn walk_child(var c: C, var r: Run, x: Int, n: Int):
 
 # (visit's rule numbers)
 fn rule_names() -> [Str]:
-  return ["await-thenable", "no-array-delete", "no-floating-promises", "no-for-in-array", "no-base-to-string", "no-duplicate-type-constituents", "no-redundant-type-constituents", "no-implied-eval", "no-misused-spread", "no-useless-default-assignment", "no-meaningless-void-operator", "no-unsafe-unary-minus", "require-array-sort-compare", "restrict-template-expressions", "unbound-method", "no-mixed-enums", "non-nullable-type-assertion-style", "no-generated-empty-object-type", "related-getter-setter-pairs", "no-unsafe-call", "no-unsafe-type-assertion", "prefer-reduce-type-parameter", "prefer-return-this-type", "only-throw-error", "no-unsafe-member-access", "no-unsafe-return", "no-unsafe-argument", "no-unsafe-assignment", "no-unsafe-enum-comparison", "prefer-promise-reject-errors", "restrict-plus-operands", "require-await", "use-unknown-in-catch-callback-variable", "promise-function-async", "consistent-return", "no-unnecessary-boolean-literal-compare", "no-unnecessary-template-expression", "prefer-regexp-exec", "return-await", "dot-notation", "switch-exhaustiveness-check", "strict-boolean-expressions", "no-confusing-void-expression", "no-unnecessary-type-arguments", "consistent-type-exports", "strict-void-return", "no-unnecessary-type-conversion", "prefer-includes", "prefer-find", "no-misused-promises", "prefer-nullish-coalescing", "no-unsafe-enum-assignment", "no-unnecessary-qualifier", "prefer-string-starts-ends-with", "prefer-readonly", "prefer-readonly-parameter-types", "no-unnecessary-type-parameters", "no-deprecated", "no-unnecessary-type-assertion"]
+  return ["await-thenable", "no-array-delete", "no-floating-promises", "no-for-in-array", "no-base-to-string", "no-duplicate-type-constituents", "no-redundant-type-constituents", "no-implied-eval", "no-misused-spread", "no-useless-default-assignment", "no-meaningless-void-operator", "no-unsafe-unary-minus", "require-array-sort-compare", "restrict-template-expressions", "unbound-method", "no-mixed-enums", "non-nullable-type-assertion-style", "no-generated-empty-object-type", "related-getter-setter-pairs", "no-unsafe-call", "no-unsafe-type-assertion", "prefer-reduce-type-parameter", "prefer-return-this-type", "only-throw-error", "no-unsafe-member-access", "no-unsafe-return", "no-unsafe-argument", "no-unsafe-assignment", "no-unsafe-enum-comparison", "prefer-promise-reject-errors", "restrict-plus-operands", "require-await", "use-unknown-in-catch-callback-variable", "promise-function-async", "consistent-return", "no-unnecessary-boolean-literal-compare", "no-unnecessary-template-expression", "prefer-regexp-exec", "return-await", "dot-notation", "switch-exhaustiveness-check", "strict-boolean-expressions", "no-confusing-void-expression", "no-unnecessary-type-arguments", "consistent-type-exports", "strict-void-return", "no-unnecessary-type-conversion", "prefer-includes", "prefer-find", "no-misused-promises", "prefer-nullish-coalescing", "no-unsafe-enum-assignment", "no-unnecessary-qualifier", "prefer-string-starts-ends-with", "prefer-readonly", "prefer-readonly-parameter-types", "no-unnecessary-type-parameters", "no-deprecated", "no-unnecessary-type-assertion", "no-unnecessary-condition", "prefer-optional-chain"]
 
 # The node kinds a rule acts on, as visit and trules2.visit dispatch them ([]: it looks at the kind
 # itself, any kind).
@@ -910,9 +916,23 @@ fn tok_end(src: Str, p: Int) -> Int:
       if src[k] == 92: k += 1
       k += 1
     return k + 1
+  # (a number: .5, 1e+3 too)
+  if (ch >= 48 and ch <= 57) or (ch == 46 and p + 1 < src.len and src[p + 1] >= 48 and src[p + 1] <= 57):
+    let hex = ch == 48 and p + 1 < src.len and (src[p + 1] == 120 or src[p + 1] == 88)
+    var k = p + 1
+    while k < src.len:
+      let d = src[k]
+      if id_char(d) or d == 46:
+        k += 1
+        continue
+      if (d == 43 or d == 45) and not hex and (src[k - 1] == 101 or src[k - 1] == 69):
+        k += 1
+        continue
+      break
+    return k
   if id_c(ch) or ch == 35:
     var k = p + 1
-    while k < src.len and (id_char(src[k]) or (src[k] == 46 and ch >= 48 and ch <= 57)): k += 1
+    while k < src.len and id_char(src[k]): k += 1
     return k
   # (punctuators: the longest match)
   for pu in [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>"]:

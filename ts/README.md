@@ -182,13 +182,44 @@ cd ts && VU_SPLIT=off ../vu build --release vlint.vu -o vlint   # one C file: th
 ./vlint [options] [paths]      # as oxlint; plus --jobs N, --cache, --cache-location PATH
 ```
 
-## oxlint 1.94.0 and tsgolint 7.0.2008 (2026-11-23, latest)
+## The last two type-aware rules (2026-12-18, latest)
+
+`typescript/no-unnecessary-condition` and `typescript/prefer-optional-chain` run in vlint now
+(`trules3.vu`), so every type-aware rule of tsgolint 7.0.2008 is ported and none is named on stderr
+as missing. tsgolint's source isn't public, so both were fitted to its output: small projects
+written for each case, linted by oxlint 1.94.0 with tsgolint 7.0.2008 and by vlint, compared
+diagnostic by diagnostic (message, help, range). `react/preserve-manual-memoization` was ported
+earlier (`rc_vpmm.vu`); the lines below that say vlint doesn't implement it predate that.
+
+- `no-unnecessary-condition`: about 1,960 lines with diagnostics over 19 folders (a 1,885-line
+  matrix of conditions over 60 types, a 1,225-line matrix of property, optional-chain and call
+  contexts, and cases for `??`, loops and every `allowConstantLoopConditions` value, type
+  predicates, `noUncheckedIndexedAccess`, `strictNullChecks` off): all the same. Two folders of
+  generic `T & {}` cases aren't typed by vtsc and are named on stderr instead.
+- `prefer-optional-chain`: every two-operand combination of 15 operand forms (`x`, `!x`, `x !=
+  null`, `x === undefined`, `typeof x !== "undefined"`, `null != x`, `x !== void 0`...) over four
+  base types and four member types (2,280 lines, 646 diagnostics), plus about 400 lines of real-world shapes
+  (calls, element access, `this`, private names, `(o || {}).a`, other comparisons and arithmetic,
+  existing `?.`, the options, `requireNullish`): all the same. Three-operand chains that check
+  contradictory things (`q && q.a === undefined && q.a.b`, `q || q.a || !q.a.b`) differ on 92 of
+  432 such lines: tsgolint reports some of them and no simple rule fits all.
+- vtsc's types changed where tsc's do: a template literal of constants is a string literal type,
+  `+1` and `-1` of a written number are literals, `unknown!` is `{}`, a variable a loop's condition
+  checks is `never` after a `do ... while (true)` with no break, and `{} | null` narrowed to falsy
+  keeps `{}`. 815 vtsc cases (`vtest.sh`) and 155 probes (`oxprobe.sh --saved probes/*`, 15 of
+  them new: `nuc-*`, `poc-*`) pass.
+- Cost, instructions retired of vlint's process, caches off: a type-aware run of `vtests/` (1,437
+  files) with three other type-aware rules on is the same with both rules off (3.35 G median of six,
+  against 3.34 G before; the runs vary by 2%), and 0.6% more with both on. On `probes/` (4,000 of
+  these rules' diagnostics) both on cost 6%.
+
+## oxlint 1.94.0 and tsgolint 7.0.2008 (2026-11-23)
 
 vlint now follows oxlint 1.94.0, and its type-aware rules follow tsgolint 7.0.2008: `--version`,
 `--help` and `--rules` print what oxlint 1.94.0 prints, byte for byte. `no-deprecated` and
 `no-unnecessary-type-assertion` are ported (vtsc's parser keeps JSDoc now). Two type-aware rules
-are still missing, `no-unnecessary-condition` and `prefer-optional-chain`: when they're on, vlint
-names them on stderr, and they report nothing.
+were still missing then, `no-unnecessary-condition` and `prefer-optional-chain` (ported since,
+above): when they were on, vlint named them on stderr, and they reported nothing.
 
 **The React monorepo** (the one below, with its dependencies installed; its own configuration with
 `--type-aware`, `-f unix`, compared line by line with oxlint 1.94.0 running tsgolint 7.0.2008):
@@ -223,9 +254,9 @@ What isn't guessed:
   stderr: `vlint: vtsc couldn't fully type N files, so their type check and type-aware rules
   didn't run: ...` (`VLINT_VTSC_DEBUG=2` says why for each).
 - A type-aware rule vlint doesn't have is named on stderr with the other missing rules and reports
-  nothing. 57 of tsgolint 7.0.2005's 61 rules are ported; missing: `no-deprecated` (vtsc's parser
-  doesn't keep JSDoc yet), `no-unnecessary-condition`, `no-unnecessary-type-assertion`,
-  `prefer-optional-chain`.
+  nothing. 57 of tsgolint 7.0.2005's 61 rules were ported then; missing: `no-deprecated` (vtsc's
+  parser didn't keep JSDoc yet), `no-unnecessary-condition`, `no-unnecessary-type-assertion`,
+  `prefer-optional-chain` (all four are ported now).
 
 **On tsgolint's own test cases** (`tsgolint_parity.py RULE VTSC` runs tsgolint 7.0.2005 and vtsc on
 every case of a rule's `*_test.go` with its options and files, and compares the diagnostics: range,

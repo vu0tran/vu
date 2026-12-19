@@ -1,0 +1,945 @@
+# typescript-eslint's no-unnecessary-condition and prefer-optional-chain as tsgolint 7.0.2008 runs
+# them (internal/rules/<rule>), over a file vtsc has checked. trules2.visit calls these by the
+# rule's number (trules.rule_names). tsgolint's source isn't on this machine: the behavior here is
+# typescript-eslint's rule as tsgolint's output shows it differs (messages, help texts, ranges,
+# which types are resolved to their constraints), checked case by case against oxlint 1.94.0 with
+# tsgolint 7.0.2008 (probes/nuc-*, probes/poc-*).
+import scan
+import ast
+import types
+import bind
+import rel
+import lconf
+import trules
+import trules2
+from types import C, TK_ANY, TK_UNKNOWN, TK_UNDEF, TK_NULL, TK_VOID, TK_STRING, TK_NUMBER, TK_BIGINT, TK_SYMBOL, TK_STRLIT, TK_NUMLIT, TK_BIGLIT, TK_TRUE, TK_FALSE, TK_NONPRIM, TK_NEVER, TK_ERROR, TK_TPARAM, TK_OBJ, TK_UNION, TK_INTER, TK_UNSUP, TK_TEMPLATE, TK_KEYOF, TK_INDEXED, TK_COND, TK_NOINFER
+from types import OK_TUPLE
+from trules import Run, RDiag
+
+const NUC = "no-unnecessary-condition"
+
+# (isTypeFlagSet's flags, a union's members' together)
+const F_ANY = 1
+const F_UNKNOWN = 2
+const F_TVAR = 4      # TypeParameter | TypeVariable (an indexed access)
+const F_NEVER = 8
+const F_NULL = 16
+const F_UNDEF = 32
+const F_VOID = 64
+
+fn kind(c: C, t: Int) -> Int:
+  return types.ct4_at(c.ffi, c.htk, t)
+
+fn flag1(c: C, t: Int) -> Int:
+  let k = kind(c, t)
+  if k == TK_ANY or k == TK_ERROR: return F_ANY
+  if k == TK_UNKNOWN: return F_UNKNOWN
+  if k == TK_TPARAM or k == TK_INDEXED or k == TK_NOINFER: return F_TVAR
+  if k == TK_NEVER: return F_NEVER
+  if k == TK_NULL: return F_NULL
+  if k == TK_UNDEF: return F_UNDEF
+  if k == TK_VOID: return F_VOID
+  return 0
+
+fn uflags(c: C, t: Int) -> Int:
+  if kind(c, t) != TK_UNION: return flag1(c, t)
+  var f = 0
+  for m in types.members(c, t): f = f | flag1(c, m)
+  return f
+
+# getConstrainedTypeAtLocation as tsgolint's output shows it: a type parameter, an indexed access
+# or a conditional type is its base constraint; an intersection, a union, keyof, a template or a
+# mapped type over a type parameter stays as it is
+fn constrained(var c: C, n: Int) -> Int:
+  let t = trules.type_at(&c, n)
+  return constrain(&c, t)
+
+fn constrain(var c: C, t: Int) -> Int:
+  let k = kind(c, t)
+  if k == TK_TPARAM or k == TK_INDEXED or k == TK_COND: return trules.base_constraint(&c, t)
+  return t
+
+# A literal's truthiness (1 truthy, 0 falsy, -1 not a literal type)
+fn lit_truth(c: C, t: Int) -> Int:
+  let k = kind(c, t)
+  if k == TK_TRUE: return 1
+  if k == TK_FALSE: return 0
+  if k == TK_STRLIT:
+    if types.name_text(c, types.ct4_at(c.ffi, c.hta, t)) == "": return 0
+    return 1
+  if k == TK_NUMLIT:
+    let v = types.nval(c, types.ct4_at(c.ffi, c.hta, t))
+    if v == 0.0 or v != v: return 0
+    return 1
+  if k == TK_BIGLIT:
+    var tx = types.name_text(c, types.ct4_at(c.ffi, c.hta, t))
+    if tx.endswith("n"): tx = tx[0..tx.len - 1]
+    var zero = true
+    for i in 0..tx.len:
+      if tx[i] != 48: zero = false
+    if zero: return 0
+    return 1
+  return -1
+
+# (TypeFlags.PossiblyFalsy, and the generic kinds tsgolint doesn't look into)
+fn possibly_falsy1(c: C, t: Int) -> Bool:
+  let k = kind(c, t)
+  if lit_truth(c, t) == 1: return false
+  return k == TK_STRING or k == TK_NUMBER or k == TK_BIGINT or k == TK_STRLIT or k == TK_NUMLIT or k == TK_BIGLIT or k == TK_FALSE or k == TK_VOID or k == TK_UNDEF or k == TK_NULL or k == TK_TPARAM or k == TK_TEMPLATE or k == TK_KEYOF or k == TK_INDEXED or k == TK_COND or k == TK_NOINFER or k == TK_ANY or k == TK_ERROR or k == TK_UNKNOWN
+
+fn possibly_falsy(c: C, t: Int) -> Bool:
+  for m in types.members(c, t):
+    for x in trules.inter_parts(c, m):
+      if possibly_falsy1(c, x): return true
+  return false
+
+fn falsy_type(c: C, t: Int) -> Bool:
+  let k = kind(c, t)
+  if k == TK_UNDEF or k == TK_NULL or k == TK_VOID: return true
+  return lit_truth(c, t) == 0
+
+fn possibly_truthy(c: C, t: Int) -> Bool:
+  for m in types.members(c, t):
+    var all = true
+    for x in trules.inter_parts(c, m):
+      if falsy_type(c, x): all = false
+    if all: return true
+  return false
+
+fn possibly_nullish(c: C, t: Int) -> Bool:
+  return (uflags(c, t) & (F_NULL | F_UNDEF | F_VOID)) != 0
+
+fn always_nullish(c: C, t: Int) -> Bool:
+  let k = kind(c, t)
+  return k == TK_NULL or k == TK_UNDEF or k == TK_VOID
+
+# isNullableType: any, unknown, null, undefined or void
+fn nullable_type(c: C, t: Int) -> Bool:
+  return (uflags(c, t) & (F_ANY | F_UNKNOWN | F_NULL | F_UNDEF | F_VOID)) != 0
+
+# (a literal written in the source, parentheses skipped: tsgolint prints no type for it)
+fn literal_node(c: C, n: Int) -> Bool:
+  let x = trules.unparen(c, n)
+  let k = c.t.value.nd[x].k
+  return k == ast.N_STR or k == ast.N_NOSUBTEMPL or k == ast.N_NUM or k == ast.N_BIGINT or k == ast.N_TRUE or k == ast.N_FALSE or k == ast.N_NULL
+
+fn opt_text(text: Str, key: Str) -> Str:
+  if text == "" or text.find(key) < 0: return ""
+  let js = lconf.parse_json(text)
+  if js.err != "" or js.v.len == 0: return ""
+  var o = 0
+  if js.v[0].k == lconf.J_ARR:
+    if js.v[0].kids.len == 0: return ""
+    o = js.v[0].kids[0]
+  if js.v[o].k != lconf.J_OBJ: return ""
+  let x = lconf.get(js, o, key)
+  if x < 0: return ""
+  if js.v[x].k == lconf.J_TRUE: return "true"
+  if js.v[x].k == lconf.J_FALSE: return "false"
+  if js.v[x].k == lconf.J_STR: return js.v[x].s + ""
+  return ""
+
+fn nuc_init(var c: C, var r: Run):
+  if r.nuc_set: return
+  r.nuc_set = true
+  let opt = trules.opt_of(r.cf, NUC)
+  let lp = opt_text(opt, "allowConstantLoopConditions")
+  if lp == "always" or lp == "true": r.nuc_loop = 1
+  elif lp == "only-allowed-literals": r.nuc_loop = 2
+  else: r.nuc_loop = 0
+  r.nuc_preds = trules.optb(&c, opt, "checkTypePredicates", false)
+
+fn nuc_rep(var c: C, var r: Run, n: Int, id: Str, msg: Str, help: Str):
+  let p = trules2.npos(c, r, n)
+  let e = trules2.nend(c, r, n)
+  r.out.push(RDiag(NUC, p, e, id, msg, help, [], []))
+
+# A type as tsgolint prints it in this rule's help: past 120 characters, the first 117 and "..."
+# (a print vlint can't vouch for keeps its marker: run() shows it as approximate)
+fn nuc_ts(var c: C, t: Int) -> Str:
+  let s0 = trules.type_str(&c, t)
+  var mark = ""
+  var s = s0
+  if s0.startswith("@@NOSHOW@@"):
+    mark = "@@NOSHOW@@"
+    s = s0[10..s0.len]
+  if s.find("@@") >= 0: return s0
+  if s.len > 120: return mark + s[0..117] + "..."
+  return s0
+
+fn checked_help(var c: C, n: Int, t: Int) -> Str:
+  if literal_node(c, n): return ""
+  return "The checked value has type `" + nuc_ts(&c, t) + "`."
+
+# isArrayIndexExpression: an index into an array, or a non-literal index into a tuple
+fn array_index(var c: C, x0: Int) -> Bool:
+  let x = trules.unparen(c, x0)
+  if c.t.value.nd[x].k != ast.N_ELEMACCESS: return false
+  let ot = constrained(&c, c.t.value.nd[x].a)
+  if kind(c, ot) != TK_OBJ: return false
+  if trules.is_tuple(c, ot):
+    let ix = c.t.value.nd[x].b
+    let ik = c.t.value.nd[ix].k
+    return not (ik == ast.N_NUM or ik == ast.N_STR or ik == ast.N_NOSUBTEMPL or ik == ast.N_BIGINT or ik == ast.N_TRUE or ik == ast.N_FALSE or ik == ast.N_NULL)
+  return rel.is_array_ref(&c, ot)
+
+# checkNode: a condition (not: it is the operand of a !; node: what's reported)
+fn check(var c: C, var r: Run, e: Int, isnot: Bool, node: Int):
+  if e < 0: return
+  let x = trules.unparen(c, e)
+  let k = c.t.value.nd[x].k
+  if k == ast.N_PREFIX and c.t.value.nd[x].f == scan.T_BANG:
+    check(&c, &r, c.t.value.nd[x].a, not isnot, node)
+    return
+  if not c.nuia and array_index(&c, x): return
+  if k == ast.N_BINARY and (c.t.value.nd[x].f == scan.T_AND or c.t.value.nd[x].f == scan.T_OR):
+    let rt = c.t.value.nd[x].b
+    check(&c, &r, rt, false, rt)
+    return
+  let t = constrained(&c, x)
+  let fl = uflags(c, t)
+  if (fl & (F_ANY | F_UNKNOWN | F_TVAR)) != 0: return
+  var truthy = false
+  if (fl & F_NEVER) != 0:
+    let hh = checked_help(&c, x, t)
+    nuc_rep(&c, &r, node, "never", "Unnecessary conditional, value is `never`.", hh)
+    return
+  if not possibly_truthy(c, t): truthy = false
+  elif not possibly_falsy(c, t): truthy = true
+  else: return
+  if isnot: truthy = not truthy
+  if truthy:
+    let hh = checked_help(&c, x, t)
+    nuc_rep(&c, &r, node, "alwaysTruthy", "Unnecessary conditional, value is always truthy.", hh)
+  else:
+    let hh = checked_help(&c, x, t)
+    nuc_rep(&c, &r, node, "alwaysFalsy", "Unnecessary conditional, value is always falsy.", hh)
+
+# (x ??= v of a variable declared without a type or initializer that fixes one, let x = null: the
+# target's type is the declared any)
+fn auto_target(var c: C, l: Int) -> Bool:
+  let x = trules.unparen(c, l)
+  if c.t.value.nd[x].k != ast.N_ID: return false
+  let s = bind.lookup_value(&c, x, c.t.value.nd[x].s)
+  if s < 0: return false
+  let t = bind.type_of_sym(&c, s)
+  return t == c.auto_t or t == c.auto_arr
+
+# isPropertyAccess-like: x.y, x?.y, x[y]
+fn member_like(c: C, n: Int) -> Bool:
+  let k = c.t.value.nd[n].k
+  return k == ast.N_PROPACCESS or k == ast.N_ELEMACCESS
+
+# getTypeName's answer for an index's type, as far as an index signature's key can match it:
+# 1 string (string-like, or an intersection with a string-like part), 2 number, 3 symbol, 0 other
+fn key_name(c: C, t: Int) -> Int:
+  let k = kind(c, t)
+  if k == TK_STRING or k == TK_STRLIT or k == TK_TEMPLATE: return 1
+  if k == TK_NUMBER and not types.is_enum_lit(c, t): return 2
+  if k == TK_SYMBOL: return 3
+  if k == TK_INTER:
+    for p in trules.inter_parts(c, t):
+      if key_name(c, p) == 1: return 1
+  return 0
+
+# (an object type has an index signature whose key prints as key_name's answer; a union: every member)
+fn has_key_index(var c: C, ot: Int, kn: Int, depth: Int) -> Bool:
+  if depth > 8: return false
+  if kind(c, ot) == TK_UNION:
+    for m in types.members(c, ot):
+      if not has_key_index(&c, m, kn, depth + 1): return false
+    return true
+  var a = ot
+  if kind(c, a) != TK_OBJ: a = rel.apparent(&c, a)
+  if kind(c, a) != TK_OBJ: return false
+  if kn == 1:
+    if bind.index_type(&c, a, false) >= 0: return true
+    return types.ckl_has(c.ffi, c.ho_tidx, types.ct_orow(c.ffi, c.ho_resolved, c.ho_mine, types.ct4_at(c.ffi, c.hta, a)))
+  if kn == 2: return bind.index_type(&c, a, true) >= 0
+  if kn == 3: return bind.symbol_index(&c, a) >= 0
+  return false
+
+# isNullablePropertyType: a literal key naming a property whose type is nullable, or a key whose
+# type prints as one of the object's index signatures' keys
+fn nullable_prop_type(var c: C, ot: Int, pt: Int, depth: Int) -> Bool:
+  if depth > 8: return false
+  if kind(c, pt) == TK_UNION:
+    for m in types.members(c, pt):
+      if nullable_prop_type(&c, ot, m, depth + 1): return true
+    return false
+  let pk = kind(c, pt)
+  if pk == TK_STRLIT or pk == TK_NUMLIT:
+    var name = ""
+    if pk == TK_STRLIT: name = types.name_text(c, types.ct4_at(c.ffi, c.hta, pt))
+    else: name = types.ntext(c, types.ct4_at(c.ffi, c.hta, pt))
+    let q = trules.prop_type(&c, ot, name)
+    if q >= 0: return nullable_type(c, q)
+  let kn = key_name(c, pt)
+  if kn == 0: return false
+  return has_key_index(&c, ot, kn, 0)
+
+# isMemberExpressionNullableOriginFromObject: x.y's object is a nullable union none of whose members
+# has a nullable y
+# (whole: for ??, where tsgolint asks x[k]'s key of the object as a whole, union or not; for ?.,
+# only of a union's members with an identifier key)
+fn origin_from_object(var c: C, m: Int, whole: Bool) -> Bool:
+  let k = c.t.value.nd[m].k
+  if k == ast.N_PROPACCESS and (c.t.value.nd[m].f & 4) != 0: return false
+  let prev = constrained(&c, c.t.value.nd[m].a)
+  var ix = -1
+  if k == ast.N_ELEMACCESS:
+    ix = trules.unparen(c, c.t.value.nd[m].b)
+    if whole:
+      let ixt = constrained(&c, ix)
+      return nullable_prop_type(&c, prev, ixt, 0)
+    if c.t.value.nd[ix].k != ast.N_ID: return false
+  if kind(c, prev) != TK_UNION: return false
+  var own = false
+  for p in types.members(c, prev):
+    if own: break
+    if k == ast.N_ELEMACCESS:
+      let ixt2 = constrained(&c, ix)
+      if nullable_prop_type(&c, p, ixt2, 0): own = true
+      continue
+    let pt = trules.prop_type(&c, p, bind.nm(c, c.t.value.nd[m].s))
+    if pt >= 0:
+      if nullable_type(c, pt): own = true
+      continue
+    var a = p
+    if kind(c, a) != TK_OBJ: a = rel.apparent(&c, a)
+    if kind(c, a) == TK_OBJ and bind.index_type(&c, a, false) >= 0: own = true
+  return not own and nullable_type(c, prev)
+
+# checkNodeForNullish: the left side of ?? or ??=
+fn check_nullish(var c: C, var r: Run, e: Int):
+  if e < 0: return
+  let x = trules.unparen(c, e)
+  let t = constrained(&c, x)
+  let fl = uflags(c, t)
+  if (fl & (F_ANY | F_UNKNOWN | F_TVAR)) != 0: return
+  # (never and always nullish: reported with the parentheses, neverNullish without)
+  if (fl & F_NEVER) != 0:
+    let hh = checked_help(&c, x, t)
+    nuc_rep(&c, &r, e, "never", "Unnecessary conditional, value is `never`.", hh)
+    return
+  if not possibly_nullish(c, t):
+    if array_index(&c, x): return
+    if member_like(c, x) and origin_from_object(&c, x, true): return
+    let hh = checked_help(&c, x, t)
+    nuc_rep(&c, &r, x, "neverNullish", "Unnecessary conditional, expected left-hand side of `??` operator to be possibly null or undefined.", hh)
+    return
+  if always_nullish(c, t):
+    let hh = checked_help(&c, x, t)
+    nuc_rep(&c, &r, e, "alwaysNullish", "Unnecessary conditional, value is always nullish.", hh)
+
+# (the object of a member access or the callee of a call: what a ?. applies to)
+fn chain_lhs(c: C, n: Int) -> Int:
+  return c.t.value.nd[n].a
+
+fn chain_array_index(var c: C, n: Int, depth: Int) -> Bool:
+  if depth > 200: return false
+  let lhs = trules.unparen(c, chain_lhs(c, n))
+  # (tsgolint: any x[k] before a ?., not only an array's)
+  if (c.t.value.nd[n].f & 1) != 0 and c.t.value.nd[lhs].k == ast.N_ELEMACCESS: return true
+  let lk = c.t.value.nd[lhs].k
+  if lk == ast.N_PROPACCESS or lk == ast.N_ELEMACCESS or lk == ast.N_CALL: return chain_array_index(&c, lhs, depth + 1)
+  return false
+
+# (a link of an optional chain read as the next link's object: without the undefined the chain
+# adds, tsc's optional type marker)
+# A call link the chain made possibly undefined: tsgolint reads the first of its union's members
+# (in tsc's order), and a never as undefined.
+fn link_type(var c: C, x: Int) -> Int:
+  if not (x in c.chain_raw): return constrained(&c, x)
+  let raw = c.chain_raw[x]
+  if c.t.value.nd[x].k == ast.N_CALL and trules.type_at(&c, x) != raw:
+    if kind(c, raw) == TK_NEVER: return c.undef_t
+    if kind(c, raw) == TK_UNION: return constrain(&c, types.members(c, raw)[0])
+  return constrain(&c, raw)
+
+# isOptionableExpression
+fn optionable(var c: C, x0: Int) -> Bool:
+  let x = trules.unparen(c, x0)
+  var t = constrained(&c, x)
+  if x == x0: t = link_type(&c, x)
+  if (uflags(c, t) & (F_ANY | F_UNKNOWN)) != 0: return true
+  var own = true
+  if member_like(c, x): own = not origin_from_object(&c, x, false)
+  return own and nullable_type(c, t)
+
+fn check_chain(var c: C, var r: Run, n: Int):
+  if (c.t.value.nd[n].f & 1) == 0: return
+  if not c.nuia and chain_array_index(&c, n, 0): return
+  let lhs = chain_lhs(c, n)
+  if optionable(&c, lhs): return
+  var t = constrained(&c, trules.unparen(c, lhs))
+  if trules.unparen(c, lhs) == lhs: t = link_type(&c, lhs)
+  let ts = nuc_ts(&c, t)
+  nuc_rep(&c, &r, n, "neverOptionalChain", "Unnecessary optional chain on a non-nullish value.", "The checked value has type `" + ts + "`. Remove the optional chain; the value cannot be `null` or `undefined`.")
+
+# toStaticValue: a boolean, undefined, null or literal type
+fn static_type(c: C, t: Int) -> Bool:
+  let k = kind(c, t)
+  return k == TK_TRUE or k == TK_FALSE or k == TK_UNDEF or k == TK_NULL or k == TK_STRLIT or k == TK_NUMLIT or k == TK_BIGLIT
+
+fn comparable(c: C, t: Int, f0: Int, loose: Bool) -> Bool:
+  var f = f0 | F_ANY | F_UNKNOWN | F_TVAR
+  if loose: f = f | F_NULL | F_UNDEF | F_VOID
+  return (uflags(c, t) & f) != 0
+
+fn sides_help(var c: C, lt: Int, rt: Int) -> Str:
+  return "The left side has type `" + nuc_ts(&c, lt) + "`, and the right side has type `" + nuc_ts(&c, rt) + "`."
+
+# checkIfBoolExpressionIsNecessaryConditional
+fn check_compare(var c: C, var r: Run, node: Int, left: Int, right: Int, op: Int):
+  let lt = constrained(&c, trules.unparen(c, left))
+  let rt = constrained(&c, trules.unparen(c, right))
+  if static_type(c, lt) and static_type(c, rt):
+    let hh = sides_help(&c, lt, rt)
+    nuc_rep(&c, &r, node, "comparisonBetweenLiteralTypes", "Unnecessary comparison between literal values.", hh)
+    return
+  if c.snc_off: return
+  let loose = op == scan.T_EQ2 or op == scan.T_NE
+  let lk = kind(c, lt)
+  let rk = kind(c, rt)
+  if (lk == TK_UNDEF and not comparable(c, rt, F_UNDEF | F_VOID, loose)) or (rk == TK_UNDEF and not comparable(c, lt, F_UNDEF | F_VOID, loose)) or (lk == TK_NULL and not comparable(c, rt, F_NULL, loose)) or (rk == TK_NULL and not comparable(c, lt, F_NULL, loose)):
+    let hh = sides_help(&c, lt, rt)
+    nuc_rep(&c, &r, node, "noOverlapBooleanExpression", "This condition will always return the same value since the types have no overlap.", hh)
+
+fn check_loop(var c: C, var r: Run, test: Int):
+  if test < 0: return
+  if r.nuc_loop == 2:
+    let tx = trules.unparen(c, test)
+    let tk = c.t.value.nd[tx].k
+    if tk == ast.N_TRUE or tk == ast.N_FALSE: return
+    if tk == ast.N_NUM:
+      let raw = bind.nm(c, c.t.value.nd[tx].s)
+      if raw == "0" or raw == "1": return
+  if r.nuc_loop == 1:
+    let tt = constrained(&c, test)
+    if kind(c, tt) == TK_TRUE: return
+  check(&c, &r, test, false, test)
+
+# The return types of a callback's call signatures (a union of functions with one signature each:
+# one signature returning the union of theirs)
+fn callback_returns(var c: C, t: Int) -> [Int]:
+  var out: [Int] = []
+  if kind(c, t) == TK_UNION:
+    var rs: [Int] = []
+    for m in types.members(c, t):
+      let sgs = trules.sig_list(&c, m)
+      if sgs.len != 1: return out
+      rs.push(rel.sig_ret(&c, sgs[0]))
+    out.push(types.union_of(&c, rs))
+    return out
+  for sg in trules.sig_list(&c, t): out.push(rel.sig_ret(&c, sg))
+  return out
+
+# (a callback's return type: 1 always truthy, 0 always falsy, -1 neither or can't tell)
+fn return_truth(c: C, t: Int) -> Int:
+  let fl = uflags(c, t)
+  if (fl & (F_ANY | F_UNKNOWN | F_TVAR)) != 0: return -1
+  if (fl & F_NEVER) != 0: return 0
+  if not possibly_truthy(c, t): return 0
+  if not possibly_falsy(c, t): return 1
+  return -1
+
+fn is_array_method_call(var c: C, n: Int) -> Bool:
+  let callee = trules.unparen(c, c.t.value.nd[n].a)
+  let ck = c.t.value.nd[callee].k
+  if ck != ast.N_PROPACCESS and ck != ast.N_ELEMACCESS: return false
+  let pn = trules.accessed_name(c, callee)
+  if not (pn == "every" or pn == "filter" or pn == "find" or pn == "findIndex" or pn == "findLast" or pn == "findLastIndex" or pn == "some"): return false
+  let t = trules.type_at(&c, c.t.value.nd[callee].a)
+  for m in types.members(c, t):
+    for x in trules.inter_parts(c, m):
+      if trules.is_array_or_tuple(&c, x): return true
+  return false
+
+# (a call's type predicate: [argument index, type, 1 if asserts], [] none)
+fn call_pred(var c: C, n: Int) -> [Int]:
+  let sg = types.nm_get(c.call_sig, n, -1)
+  if sg < 0: return []
+  let pi = types.ct_at(c.ffi, c.hs_pred_i, sg)
+  if pi >= 0: return [pi, types.ct_at(c.ffi, c.hs_pred_t, sg), 0]
+  if not types.cx_has(c.ffi, c.hs_apred, sg): return []
+  let at = types.cx_at(c.ffi, c.hs_apred, sg)
+  let sn = types.ct_at(c.ffi, c.hs_node, sg)
+  if sn < 0: return []
+  var rnode = -1
+  var params = -1
+  let snk = c.t.value.nd[sn].k
+  if snk == ast.N_FUNC or snk == ast.N_FUNCEXPR or snk == ast.N_ARROW:
+    rnode = c.t.value.nd[sn].c
+    params = c.t.value.nd[sn].b
+  elif snk == ast.N_METHOD or snk == ast.N_CALLSIG or snk == ast.N_TFUNC:
+    rnode = c.t.value.nd[c.t.value.nd[sn].b].c
+    params = c.t.value.nd[c.t.value.nd[sn].b].b
+  if rnode < 0 or c.t.value.nd[rnode].k != ast.N_TPRED or c.t.value.nd[rnode].s < 0 or params < 0: return []
+  let ps = ast.items(c.t.value, params)
+  var idx = -1
+  for i in 0..ps.len:
+    let pn = c.t.value.nd[ps[i]].a
+    if idx < 0 and pn >= 0 and c.t.value.nd[pn].k == ast.N_ID and c.t.value.nd[pn].s == c.t.value.nd[rnode].s: idx = i
+  if ps.len > 0:
+    let p0 = c.t.value.nd[ps[0]].a
+    if p0 >= 0 and c.t.value.nd[p0].k == ast.N_ID and bind.nm(c, c.t.value.nd[p0].s) == "this": idx -= 1
+  if idx < 0: return []
+  return [idx, at, 1]
+
+fn pred_msg() -> Str:
+  return "Type predicate is unnecessary as the parameter type already satisfies the predicate."
+
+fn pred_help(var c: C, at: Int, pt: Int) -> Str:
+  return "Type `" + nuc_ts(&c, at) + "` already satisfies predicate type `" + nuc_ts(&c, pt) + "`. Remove the redundant type check."
+
+# (a predicate callback whose parameter's type already is the predicate's type)
+fn callback_pred(var c: C, var r: Run, cb: Int):
+  let t = trules.type_at(&c, cb)
+  for sg in trules.sig_list(&c, t):
+    let pi = types.ct_at(c.ffi, c.hs_pred_i, sg)
+    if pi < 0: continue
+    let pt = types.ct_at(c.ffi, c.hs_pred_t, sg)
+    if pi >= types.cl_len(c.ffi, c.hs_ptypes, sg): continue
+    let at = types.cl_at(c.ffi, c.hs_ptypes, sg, pi)
+    if at != pt: continue
+    let sn = types.ct_at(c.ffi, c.hs_node, sg)
+    if sn < 0: continue
+    var params = -1
+    let snk = c.t.value.nd[sn].k
+    if snk == ast.N_FUNC or snk == ast.N_FUNCEXPR or snk == ast.N_ARROW: params = c.t.value.nd[sn].b
+    elif snk == ast.N_METHOD or snk == ast.N_CALLSIG or snk == ast.N_TFUNC: params = c.t.value.nd[c.t.value.nd[sn].b].b
+    if params < 0: continue
+    var ps: [Int] = []
+    for p in ast.items(c.t.value, params):
+      let pn = c.t.value.nd[p].a
+      if pn >= 0 and c.t.value.nd[pn].k == ast.N_ID and bind.nm(c, c.t.value.nd[pn].s) == "this": continue
+      ps.push(p)
+    if pi >= ps.len: continue
+    if c.t.value.nd[ps[pi]].file != r.file: continue
+    let hh = pred_help(&c, at, pt)
+    nuc_rep(&c, &r, ps[pi], "typeGuardAlreadyIsType", pred_msg(), hh)
+    return
+
+fn check_call(var c: C, var r: Run, n: Int):
+  let args = trules2.call_args(c, n)
+  if r.nuc_preds:
+    var plain: [Int] = []
+    for a in args:
+      if c.t.value.nd[a].k == ast.N_SPREAD: break
+      plain.push(a)
+    let aa = trules2.asserted_arg(&c, n)
+    if aa >= 0: check(&c, &r, aa, false, aa)
+    let pr = call_pred(&c, n)
+    if pr.len > 0 and pr[0] < plain.len and pr[1] >= 0:
+      let arg = plain[pr[0]]
+      let at = constrained(&c, arg)
+      if at == pr[1]:
+        let hh = pred_help(&c, at, pr[1])
+        nuc_rep(&c, &r, arg, "typeGuardAlreadyIsType", pred_msg(), hh)
+  if args.len == 0 or not is_array_method_call(&c, n): return
+  let cb = args[0]
+  if r.nuc_preds: callback_pred(&c, &r, cb)
+  let cbu = trules.unparen(c, cb)
+  let ck = c.t.value.nd[cbu].k
+  if ck == ast.N_ARROW or ck == ast.N_FUNCEXPR:
+    let cbt = constrained(&c, cbu)
+    let rs = callback_returns(&c, cbt)
+    if rs.len != 1: return
+    let tr = return_truth(c, rs[0])
+    if tr < 0: return
+    var body = c.t.value.nd[cbu].d
+    if body < 0: return
+    var help = "The callback returns type `" + nuc_ts(&c, rs[0]) + "`."
+    if literal_node(c, body): help = ""
+    if tr == 1: nuc_rep(&c, &r, body, "alwaysTruthy", "Unnecessary conditional, value is always truthy.", help)
+    else: nuc_rep(&c, &r, body, "alwaysFalsy", "Unnecessary conditional, value is always falsy.", help)
+    return
+  let cbt2 = constrained(&c, cbu)
+  for rt in callback_returns(&c, cbt2):
+    let tr = return_truth(c, rt)
+    if tr < 0: continue
+    let help = "The callback returns type `" + nuc_ts(&c, rt) + "`."
+    if tr == 1: nuc_rep(&c, &r, cb, "alwaysTruthyFunc", "This callback should return a conditional, but return is always truthy.", help)
+    else: nuc_rep(&c, &r, cb, "alwaysFalsyFunc", "This callback should return a conditional, but return is always falsy.", help)
+
+# (the switch a case belongs to, -1)
+fn case_switch(c: C, r: Run, n: Int) -> Int:
+  var p = types.nm_get(r.parents, n, -1)
+  if p >= 0 and c.t.value.nd[p].k == ast.N_LIST: p = types.nm_get(r.parents, p, -1)
+  if p >= 0 and c.t.value.nd[p].k == ast.N_SWITCH: return p
+  return -1
+
+fn no_unnecessary_condition(var c: C, var r: Run, k: Int, n: Int):
+  nuc_init(&c, &r)
+  if k == ast.N_IF or k == ast.N_COND:
+    let t = c.t.value.nd[n].a
+    check(&c, &r, t, false, t)
+  elif k == ast.N_WHILE: check_loop(&c, &r, c.t.value.nd[n].a)
+  elif k == ast.N_DO: check_loop(&c, &r, c.t.value.nd[n].b)
+  elif k == ast.N_FOR: check_loop(&c, &r, c.t.value.nd[n].b)
+  elif k == ast.N_BINARY:
+    let op = c.t.value.nd[n].f
+    let l = c.t.value.nd[n].a
+    if (op == scan.T_QQEQ or op == scan.T_ANDEQ or op == scan.T_OREQ) and auto_target(&c, l): return
+    if op == scan.T_QQ or op == scan.T_QQEQ: check_nullish(&c, &r, l)
+    elif op == scan.T_AND or op == scan.T_OR or op == scan.T_ANDEQ or op == scan.T_OREQ: check(&c, &r, l, false, l)
+    elif op == scan.T_LT or op == scan.T_GT or op == scan.T_LE or op == scan.T_GE or op == scan.T_EQ2 or op == scan.T_EQ3 or op == scan.T_NE or op == scan.T_NE2:
+      check_compare(&c, &r, n, l, c.t.value.nd[n].b, op)
+  elif k == ast.N_CASE:
+    let test = c.t.value.nd[n].a
+    if test < 0: return
+    let sw = case_switch(c, r, n)
+    if sw < 0: return
+    check_compare(&c, &r, test, c.t.value.nd[sw].a, test, scan.T_EQ3)
+  elif k == ast.N_CALL:
+    check_call(&c, &r, n)
+    check_chain(&c, &r, n)
+  elif k == ast.N_PROPACCESS or k == ast.N_ELEMACCESS: check_chain(&c, &r, n)
+
+# ---- prefer-optional-chain
+#
+# tsgolint's acceptance, read off its output (probes/poc-*): a logical expression's operands (one
+# operator, through parentheses) form chains whose compared names grow one member, call or index
+# at a time; a chain of two or more is reported at the whole top-level expression, once a chain.
+# Each operand is a kind below; which kinds may follow a chain depends on its first operand's kind
+# and on whether the first compared name's type holds null, undefined or both (poc_follow).
+
+const POC = "prefer-optional-chain"
+const PK_B = 1       # e
+const PK_NB = 2      # !e
+const PK_NEN = 3     # e != null, e != undefined, null != e
+const PK_EN = 4      # e == null, e == undefined
+const PK_NSN = 5     # e !== null
+const PK_SN = 6      # e === null
+const PK_NSU = 7     # e !== undefined, e !== void 0
+const PK_SU = 8      # e === undefined, undefined === e
+const PK_TNU = 9     # typeof e !== "undefined"
+const PK_TU = 10     # typeof e === "undefined"
+const PK_EQV = 11    # e === literal, e == literal, typeof e === "string"
+const PK_NEV = 12    # e !== literal, e != literal
+const PK_ARITH = 13  # e + 1, 1 * e, ...
+const PK_EQI = 14    # e === name
+const PK_NEI = 15    # e !== name
+const PK_END = 16    # e > 1, e in x, ...: ends a chain
+
+fn pk_bit(k: Int) -> Int:
+  return 1 << k
+
+fn poc_follow(op: Int, f: Int, hasn: Bool, hasu: Bool, member: Bool) -> Int:
+  let a_and = pk_bit(PK_B) | pk_bit(PK_NEN) | pk_bit(PK_SN) | pk_bit(PK_NSU) | pk_bit(PK_TNU)
+  let r_and = pk_bit(PK_NEN) | pk_bit(PK_TNU)
+  let s_or = pk_bit(PK_NB) | pk_bit(PK_EN) | pk_bit(PK_NSN) | pk_bit(PK_SU) | pk_bit(PK_TU)
+  if op == scan.T_AND:
+    if f == PK_B or f == PK_NEN or f == PK_TNU: return a_and
+    if f == PK_NSN: return r_and if hasu else a_and
+    if f == PK_NSU: return r_and if hasn else a_and
+    if f == PK_SU and member: return a_and - pk_bit(PK_NSU) - pk_bit(PK_TNU)
+    if f == PK_EN and member: return a_and - pk_bit(PK_NSU) - pk_bit(PK_TNU)
+    return 0
+  let both = hasn and hasu
+  if f == PK_NB:
+    if member: return s_or | pk_bit(PK_B)
+    return s_or
+  if f == PK_EN:
+    if both: return s_or | pk_bit(PK_B)
+    return s_or | pk_bit(PK_B) | pk_bit(PK_SN)
+  if f == PK_SN:
+    if both: return 0
+    return s_or - pk_bit(PK_NSN)
+  if f == PK_SU:
+    if both: return 0
+    if hasn: return pk_bit(PK_NB) | pk_bit(PK_EN) | pk_bit(PK_SN)
+    return s_or | pk_bit(PK_B) | pk_bit(PK_SN)
+  if f == PK_TU:
+    if hasn: return pk_bit(PK_EN)
+    return s_or - pk_bit(PK_NB)
+  if f == PK_B or f == PK_NEN:
+    if not member:
+      if f == PK_B and not hasn and not hasu: return pk_bit(PK_NB) | pk_bit(PK_TU)
+      if f == PK_B: return pk_bit(PK_NB)
+      return 0
+    # (w.a || w.a.b != null: reported too)
+    var m = pk_bit(PK_NB) | pk_bit(PK_NEN) | pk_bit(PK_EN) | pk_bit(PK_NSN) | pk_bit(PK_NSU)
+    if not hasn and not hasu: m = m | pk_bit(PK_SU) | pk_bit(PK_TU)
+    if f == PK_NEN: m = m | pk_bit(PK_B)
+    return m
+  return 0
+
+# (may operand kind k close a chain that allows set? the kinds that only end one)
+fn poc_takes(op: Int, set: Int, k: Int) -> Bool:
+  if (set & pk_bit(k)) != 0: return true
+  if set == 0: return false
+  if k == PK_ARITH: return true
+  if op == scan.T_AND: return (k == PK_EQV or k == PK_EQI) and (set & pk_bit(PK_B)) != 0
+  return k == PK_NEV and (set & pk_bit(PK_NB)) != 0
+
+fn poc_name_ok(c: C, n: Int) -> Bool:
+  let k = c.t.value.nd[n].k
+  return k == ast.N_ID or k == ast.N_PROPACCESS or k == ast.N_ELEMACCESS or k == ast.N_CALL
+
+fn poc_nullish(c: C, n: Int) -> Int:
+  let x = trules.unparen(c, n)
+  let k = c.t.value.nd[x].k
+  if k == ast.N_NULL: return 1
+  if k == ast.N_ID and bind.nm(c, c.t.value.nd[x].s) == "undefined": return 2
+  if k == ast.N_VOIDEXPR and c.t.value.nd[trules.unparen(c, c.t.value.nd[x].a)].k == ast.N_NUM: return 2
+  return 0
+
+fn poc_literal(c: C, n: Int) -> Bool:
+  let x = trules.unparen(c, n)
+  let k = c.t.value.nd[x].k
+  if k == ast.N_PREFIX: return c.t.value.nd[c.t.value.nd[x].a].k == ast.N_NUM
+  return k == ast.N_STR or k == ast.N_NOSUBTEMPL or k == ast.N_TEMPL or k == ast.N_NUM or k == ast.N_BIGINT or k == ast.N_TRUE or k == ast.N_FALSE
+
+# (an operand's kind and compared name; name -1: not an operand a chain can hold)
+type PocOp:
+  k: Int
+  name: Int
+
+fn poc_operand(c: C, n: Int) -> PocOp:
+  let x = trules.unparen(c, n)
+  let k = c.t.value.nd[x].k
+  if poc_name_ok(c, x): return PocOp(PK_B, x)
+  if k == ast.N_PREFIX and c.t.value.nd[x].f == scan.T_BANG:
+    let a = trules.unparen(c, c.t.value.nd[x].a)
+    if poc_name_ok(c, a): return PocOp(PK_NB, a)
+    return PocOp(0, -1)
+  if k != ast.N_BINARY: return PocOp(0, -1)
+  let op = c.t.value.nd[x].f
+  let l = trules.unparen(c, c.t.value.nd[x].a)
+  let r = trules.unparen(c, c.t.value.nd[x].b)
+  if op == scan.T_EQ2 or op == scan.T_NE or op == scan.T_EQ3 or op == scan.T_NE2:
+    let neg = op == scan.T_NE or op == scan.T_NE2
+    let strict = op == scan.T_EQ3 or op == scan.T_NE2
+    # typeof e === "undefined"
+    var tside = -1
+    var other = -1
+    if c.t.value.nd[l].k == ast.N_TYPEOF:
+      tside = l
+      other = r
+    elif c.t.value.nd[r].k == ast.N_TYPEOF:
+      tside = r
+      other = l
+    if tside >= 0:
+      let e = trules.unparen(c, c.t.value.nd[tside].a)
+      let ok = c.t.value.nd[other].k
+      if not poc_name_ok(c, e) or (ok != ast.N_STR and ok != ast.N_NOSUBTEMPL): return PocOp(0, -1)
+      if bind.nm(c, c.t.value.nd[other].s) == "undefined":
+        return PocOp(PK_TNU if neg else PK_TU, e)
+      return PocOp(PK_END, e)
+    var e = l
+    var v = r
+    if not poc_name_ok(c, l) or poc_nullish(c, l) != 0:
+      e = r
+      v = l
+    if not poc_name_ok(c, e): return PocOp(0, -1)
+    let nv = poc_nullish(c, v)
+    if nv == 1 or (nv == 2 and not strict):
+      if not strict: return PocOp(PK_NEN if neg else PK_EN, e)
+      return PocOp(PK_NSN if neg else PK_SN, e)
+    if nv == 2: return PocOp(PK_NSU if neg else PK_SU, e)
+    if poc_literal(c, v): return PocOp(PK_NEV if neg else PK_EQV, e)
+    if c.t.value.nd[v].k == ast.N_ID: return PocOp(PK_NEI if neg else PK_EQI, e)
+    return PocOp(0, -1)
+  if (op >= scan.T_PLUS and op <= scan.T_PCT) or (op >= scan.T_SHL and op <= scan.T_CARET):
+    if poc_name_ok(c, l): return PocOp(PK_ARITH, l)
+    if poc_name_ok(c, r): return PocOp(PK_ARITH, r)
+    return PocOp(0, -1)
+  if poc_name_ok(c, l): return PocOp(PK_END, l)
+  return PocOp(0, -1)
+
+# (a name's text with ?. read as .: tsgolint compares names so)
+fn poc_plain(t0: Str) -> Str:
+  var t = t0
+  if t.find(" ") >= 0 or t.find("\n") >= 0 or t.find("\t") >= 0: t = t.replace(" ", "").replace("\n", "").replace("\t", "")
+  if t.find("?.") < 0: return t
+  return t.replace("?.[", "[").replace("?.(", "(").replace("?.", ".")
+
+fn poc_eq(c: C, r: Run, a: Int, b: Int) -> Bool:
+  let ta = poc_plain(trules.src_text(c, r, a))
+  return ta != "" and ta == poc_plain(trules.src_text(c, r, b))
+
+fn poc_optional(c: C, r: Run, a: Int) -> Bool:
+  return trules.src_text(c, r, a).find("?.") >= 0
+
+# (1 the same name, 2 b is a member, call or index of a, 0 neither)
+fn poc_cmp(c: C, r: Run, a: Int, b: Int) -> Int:
+  if poc_eq(c, r, a, b): return 1
+  var x = b
+  while true:
+    let k = c.t.value.nd[x].k
+    if k != ast.N_PROPACCESS and k != ast.N_ELEMACCESS and k != ast.N_CALL and k != ast.N_NONNULL and k != ast.N_PAREN: return 0
+    x = c.t.value.nd[x].a
+    if c.t.value.nd[x].k != ast.N_PAREN and poc_eq(c, r, a, x): return 2
+  return 0
+
+fn poc_ext_ok(c: C, r: Run, prev: Int, x0: Int) -> Bool:
+  var x = x0
+  while true:
+    let k = c.t.value.nd[x].k
+    if k != ast.N_PROPACCESS and k != ast.N_ELEMACCESS and k != ast.N_CALL and k != ast.N_NONNULL and k != ast.N_PAREN: return true
+    let ob = c.t.value.nd[x].a
+    if poc_eq(c, r, prev, ob): return true
+    if k != ast.N_NONNULL and k != ast.N_PAREN and (c.t.value.nd[x].f & 1) != 0: return false
+    x = ob
+  return true
+
+fn poc_operands(c: C, n: Int, op: Int, var out: [Int]):
+  let x = trules.unparen(c, n)
+  if c.t.value.nd[x].k == ast.N_BINARY and c.t.value.nd[x].f == op:
+    poc_operands(c, c.t.value.nd[x].a, op, &out)
+    poc_operands(c, c.t.value.nd[x].b, op, &out)
+  else:
+    out.push(n)
+
+# (may a chain start with this boolean check? tsgolint's isValidFalseBooleanCheckType: no void, no
+# falsy literal, and the kinds the options allow)
+fn poc_bool_ok(var c: C, r: Run, n: Int, opts: Bool) -> Bool:
+  let t = constrained(&c, n)
+  for m in types.members(c, t):
+    let k = kind(c, m)
+    if k == TK_VOID or lit_truth(c, m) == 0: return false
+    if not opts: continue
+    if (k == TK_ANY or k == TK_ERROR) and (r.poc_opts & 1) == 0: return false
+    if k == TK_UNKNOWN and (r.poc_opts & 2) == 0: return false
+    if (k == TK_STRING or k == TK_STRLIT or k == TK_TEMPLATE) and (r.poc_opts & 4) == 0: return false
+    if (k == TK_NUMBER or k == TK_NUMLIT) and (r.poc_opts & 8) == 0: return false
+    if (k == TK_TRUE or k == TK_FALSE) and (r.poc_opts & 16) == 0: return false
+    if (k == TK_BIGINT or k == TK_BIGLIT) and (r.poc_opts & 32) == 0: return false
+  return true
+
+fn poc_init(var c: C, var r: Run):
+  if r.poc_opts >= 0: return
+  let opt = trules.opt_of(r.cf, POC)
+  var o = 0
+  if trules.optb(&c, opt, "checkAny", true): o = o | 1
+  if trules.optb(&c, opt, "checkUnknown", true): o = o | 2
+  if trules.optb(&c, opt, "checkString", true): o = o | 4
+  if trules.optb(&c, opt, "checkNumber", true): o = o | 8
+  if trules.optb(&c, opt, "checkBoolean", true): o = o | 16
+  if trules.optb(&c, opt, "checkBigInt", true): o = o | 32
+  if trules.optb(&c, opt, "requireNullish", false): o = o | 64
+  r.poc_opts = o
+
+fn poc_rep(var c: C, var r: Run, n: Int):
+  let p = trules2.npos(c, r, n)
+  let e = trules2.nend(c, r, n)
+  r.out.push(RDiag(POC, p, e, "preferOptionalChain", "Prefer using an optional chain expression instead, as it's more concise and easier to read.", "", [], []))
+
+fn poc_start(var c: C, r: Run, op: Int, o: PocOp) -> Int:
+  if o.name < 0: return 0
+  if op == scan.T_AND and o.k == PK_B and not poc_bool_ok(&c, r, o.name, true): return 0
+  if op == scan.T_OR and o.k == PK_NB and not poc_bool_ok(&c, r, o.name, false): return 0
+  # (requireNullish: a truthiness check of a name that can't be nullish starts nothing)
+  if (r.poc_opts & 64) != 0 and (o.k == PK_B or o.k == PK_NB) and not poc_nullable(&c, o.name): return 0
+  let ct = constrained(&c, o.name)
+  let f = uflags(c, ct)
+  let member = c.t.value.nd[o.name].k != ast.N_ID and c.t.value.nd[o.name].k != ast.N_THIS
+  return poc_follow(op, o.k, (f & F_NULL) != 0, (f & F_UNDEF) != 0, member)
+
+fn poc_nullable(var c: C, n: Int) -> Bool:
+  let t = constrained(&c, n)
+  return possibly_nullish(c, t)
+
+fn poc_logical(var c: C, var r: Run, n: Int):
+  let op = c.t.value.nd[n].f
+  var p = types.nm_get(r.parents, n, -1)
+  while p >= 0 and c.t.value.nd[p].k == ast.N_PAREN: p = types.nm_get(r.parents, p, -1)
+  if p >= 0 and c.t.value.nd[p].k == ast.N_BINARY and c.t.value.nd[p].f == op: return
+  poc_init(&c, &r)
+  var xs: [Int] = []
+  poc_operands(c, n, op, &xs)
+  var ops: [PocOp] = []
+  for x in xs: ops.push(poc_operand(c, x))
+  var i = 0
+  while i < ops.len:
+    if ops[i].name < 0:
+      i += 1
+      continue
+    # (a run: each operand's name a member, call or index of the one before; an operand with the
+    # same name as the one before adds nothing, except x !== null && x !== undefined, one check)
+    var run: [PocOp] = [PocOp(ops[i].k, ops[i].name)]
+    var prev = ops[i].name
+    var only0 = false
+    var j = i + 1
+    while j < ops.len:
+      let o = ops[j]
+      if o.name < 0: break
+      let cm = poc_cmp(c, r, prev, o.name)
+      if cm == 1:
+        if run.len == 1:
+          let k0 = run[0].k
+          if (k0 == PK_NSU and o.k == PK_NSN) or (k0 == PK_NSN and o.k == PK_NSU): run[0].k = PK_NEN
+          if (k0 == PK_SU and o.k == PK_SN) or (k0 == PK_SN and o.k == PK_SU): run[0].k = PK_EN
+        j += 1
+        continue
+      if cm != 2: break
+      if o.k == PK_END: break
+      if op == scan.T_AND and o.k == PK_NB: break
+      if op == scan.T_OR and o.k == PK_B:
+        # (closes the chain only from its first operand)
+        run.push(PocOp(o.k, o.name))
+        j += 1
+        only0 = true
+        break
+      if op == scan.T_OR and o.k == PK_NB and not poc_bool_ok(&c, r, o.name, false): break
+      run.push(PocOp(o.k, o.name))
+      prev = o.name
+      j += 1
+    # (a chain can't start with an optional name, nor end with one whose new part has a ?. past
+    # its first link: o && o.a?.b)
+    if poc_optional(c, r, run[0].name): run = []
+    while run.len >= 2 and not poc_ext_ok(c, r, run[run.len - 2].name, run[run.len - 1].name): run.pop()
+    if run.len >= 2:
+      # (the chain starts at the first operand that can start one and the last one closes)
+      let last = run[run.len - 1].k
+      var s = 0
+      while s + 1 < run.len:
+        let set = poc_start(&c, r, op, run[s])
+        if set != 0 and poc_takes(op, set, last):
+          var nl = (r.poc_opts & 64) == 0
+          for q in s..run.len:
+            if not nl and poc_nullable(&c, run[q].name): nl = true
+          if nl:
+            poc_rep(&c, &r, n)
+            # (an || expression is reported once)
+            if op == scan.T_OR: return
+          break
+        if only0: break
+        s += 1
+    i = j if j > i else i + 1
+
+# (o || {}).a, (o ?? {}).a
+fn poc_member(var c: C, var r: Run, n: Int):
+  if (c.t.value.nd[n].f & 1) != 0: return
+  let ob = c.t.value.nd[n].a
+  if c.t.value.nd[ob].k != ast.N_PAREN: return
+  let x = trules.unparen(c, ob)
+  if c.t.value.nd[x].k != ast.N_BINARY: return
+  let op = c.t.value.nd[x].f
+  if op != scan.T_OR and op != scan.T_QQ: return
+  let rt = trules.unparen(c, c.t.value.nd[x].b)
+  if c.t.value.nd[rt].k != ast.N_OBJECT: return
+  let l = c.t.value.nd[rt].a
+  if l >= 0 and c.t.value.nd[l].b > 0: return
+  poc_rep(&c, &r, n)
+
+fn prefer_optional_chain(var c: C, var r: Run, k: Int, n: Int):
+  if k == ast.N_BINARY:
+    let op = c.t.value.nd[n].f
+    if op == scan.T_AND or op == scan.T_OR: poc_logical(&c, &r, n)
+  else:
+    poc_member(&c, &r, n)
+
+fn kinds_nuc() -> [Int]:
+  return [ast.N_IF, ast.N_COND, ast.N_WHILE, ast.N_DO, ast.N_FOR, ast.N_BINARY, ast.N_CASE, ast.N_CALL, ast.N_PROPACCESS, ast.N_ELEMACCESS]
+
+fn rule_kinds(id: Int) -> [Int]:
+  if id == 59: return kinds_nuc()
+  if id == 60: return [ast.N_BINARY, ast.N_PROPACCESS, ast.N_ELEMACCESS]
+  return []
+
+fn visit(var c: C, var r: Run, id: Int, k: Int, n: Int):
+  if id == 59: no_unnecessary_condition(&c, &r, k, n)
+  elif id == 60: prefer_optional_chain(&c, &r, k, n)
