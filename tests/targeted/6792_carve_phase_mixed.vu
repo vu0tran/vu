@@ -1,0 +1,59 @@
+# attack: each phase builds and drops values of other sizes than the one before: lists of Strs, maps of Int to Str, trees of boxed nodes and lists of Bytes, some of each kept to the end and read back
+# expect: output 961394776 708202734
+type Node:
+  v: Int
+  name: Str
+  left: Node?
+  right: Node?
+
+fn build(d: Int, v: Int) -> Node?:
+  if d == 0: return nil
+  return Node(v, "n{v}", build(d - 1, v * 2), build(d - 1, v * 2 + 1))
+
+fn walk(t: Node?) -> Int:
+  if n = t: return n.v + n.name.len + walk(n.left) + walk(n.right)
+  return 0
+
+fn main():
+  var keep_s: [[Str]] = []
+  var keep_m: [{Int: Str}] = []
+  var keep_t: [Node?] = []
+  var keep_b: [[Byte]] = []
+  var total = 0
+  for ph in 0..24:
+    let w = 1 + ph * 5
+    var ss: [[Str]] = []
+    var ms: [{Int: Str}] = []
+    var ts: [Node?] = []
+    var bs: [[Byte]] = []
+    for i in 0..300:
+      var l: [Str] = []
+      for j in 0..w: l.push("s{i}-{j}-{ph}")
+      var m: {Int: Str} = {}
+      for j in 0..w: m[j * 3 + i] = "v{j}"
+      var b: [Byte] = []
+      for j in 0..w * 8: b.push(byte((i + j) % 251))
+      let t = build(ph % 7 + 1, i)
+      if i % 41 == 0:
+        keep_s.push(l)
+        keep_m.push(m)
+        keep_b.push(b)
+        keep_t.push(t)
+      else:
+        ss.push(l)
+        ms.push(m)
+        bs.push(b)
+        ts.push(t)
+    for l in ss: total += l.len + l[l.len - 1].len
+    for m in ms: total += m.len
+    for b in bs: total += int(b[b.len - 1])
+    for t in ts: total += walk(t)
+  var k = 0
+  for l in keep_s:
+    for s in l: k = (k * 7 + s.len) % 1000000007
+  for m in keep_m:
+    for key, v in m: k = (k + key * v.len) % 1000000007
+  for b in keep_b:
+    for x in b: k = (k * 3 + int(x)) % 1000000007
+  for t in keep_t: k = (k + walk(t)) % 1000000007
+  print("{total} {k}")
