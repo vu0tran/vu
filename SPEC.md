@@ -1355,7 +1355,9 @@ macros of the build's own level), so nothing of the glue's is inlined away, and 
 level, which is the code that runs (what only optimization keeps, such as a branch on
 `__builtin_constant_p` in an inline function, is there). In both, the functions defined before the
 glue (the runtime's, the generated code's) are kept out of line (clang's noinline attribute over
-them; with gcc, -fno-inline), so the glue's uses of them are calls, judged by name. Each mode needs both objects to allow it. An LTO build's objects are
+them; with gcc, -fno-inline), so the glue's uses of them are calls, judged by name, and every
+function is in a section of its own (-ffunction-sections), so each call or address from one function
+to another has a relocation (an assembler leaves one out within a section). Each mode needs both objects to allow it. An LTO build's objects are
 compiled without LTO: what LTO might bring together across the glue and other libraries is covered
 only by the lists of library functions. Both are allowlists: carving stays only if
 every C library function the glue refers to is one known never to free, reallocate or keep a buffer

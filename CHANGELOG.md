@@ -465,6 +465,24 @@ The Linux gate (PR #213 at ab935077d, parts 11, 13, 14):
   ELF's, read with llvm-objdump): before, 48 "realloc from no symbol"; after, carving kept. With a
   glibc-like malloc.h as well, 56's glue: before, its VU_MALLOC_H scan "free from no symbol" and
   carving off; after, carving kept with VU_MALLOC_H. GNU objdump itself and glibc weren't run here.
+- The run after that: 48 passed; 110 (glue calling the runtime's vu_cold_unbox, which frees with the C
+  library's free) kept carving on Linux and crashed (`munmap_chunk(): invalid pointer`). A real miss:
+  x86's assembler resolves a `call` to a static function in the same section itself, with no
+  relocation, and the scan judged calls by their relocations alone. Confirmed with clang building the
+  scan's C as ELF x86-64: `callq 0x270 <vu_cold_unbox>` with no relocation. Fixed: both scan objects
+  are compiled with -ffunction-sections, so a call or an address from one function to another crosses
+  sections and must have a relocation (`R_X86_64_PLT32 .text.vu_cold_unbox-0x4`, read as the
+  function there; x86's place-minus-4 addends are read too). Every rule that reads relocations (the
+  runtime's interface, the library allowlists, constructors, functions as values) sees it. A section
+  `.text.NAME` (`.text.unlikely.NAME`...) counts as main text when every function in it is NAME or a
+  part of it; glue code put in another function's section, or one of its own (`.text.sccmp`), is
+  still in a section of its own. Mach-O keeps a relocation for such calls (.subsections_via_symbols:
+  110 turned carving off on macOS all along), and -ffunction-sections changes nothing there. Checked
+  by emulation (x86-64 ELF objects): 110 before kept carving, now "the runtime's vu_cold_unbox, not
+  for glue"; 48 and 01 unchanged; with the glue's own Linux paths, 97 and 98 off by their sections,
+  99 off by free as a value. The aarch64 ELF emulation couldn't compile the runtime's Apple-path asm.
+- The zone check: 61's glue frees its own buffer with free off macOS (there are no zones), which keeps
+  carving there, rightly; run_ffi now expects carving kept for 61 off macOS and off on macOS.
 - Attack round 13 (the new rules against the four tools): found `;` comments in objdump's
   instructions (`mov w2, #0x3 ; =3`) read as operands, and a call's own branch (`bl`) counted as a
   branch into the stretch before it: both fixed; vlint and vtsc then kept x28. A second pass found

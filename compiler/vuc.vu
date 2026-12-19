@@ -44002,6 +44002,11 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
   var rargv: [Str] = []
   for f in sflags: rargv.push(f + "")
   rargv.push("-DVU_SCAN_OBJ")
+  # (each function in a section of its own on ELF: a call or an address from one function to another
+  # then always needs a relocation, which an assembler leaves out within one section (x86's `call` to
+  # a static function: ffi 110 on Linux). Mach-O keeps them anyway (.subsections_via_symbols))
+  oargv.push("-ffunction-sections")
+  rargv.push("-ffunction-sections")
   argv.push("-w")
   argv.push("-E")
   argv.push("-dD")
@@ -44753,12 +44758,6 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
   # (code anywhere but the main text section, and the scan's own for VU_CALLBACK: not read here, so
   # neither mode)
   let main_text = "__TEXT,__text" if macho else ".text"
-  for s, _ in code:
-    # (and gcc's own parts of the text when it optimizes: cold paths, startup code; LLVM's on ELF end
-    # with a dot, `.text.unlikely.` for a cold function)
-    if s != main_text and not s.endswith("vucb" + tag) and not (not macho and s in [".text.unlikely", ".text.hot", ".text.startup", ".text.exit", ".text.unlikely.", ".text.hot.", ".text.startup.", ".text.exit.", ".text.split."]) and not (macho and s in ["__TEXT,__text_cold", "__TEXT,__text_hot", "__TEXT,__text_startup", "__TEXT,__text_exit"]):
-      if cwhy == "": cwhy = "code in a section of its own, " + s
-      if xwhy == "": xwhy = "code in a section of its own, " + s
   # (the symbols)
   var syms: [GObjSym] = []
   for ln in tab.split("\n"):
@@ -44775,6 +44774,30 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
     syms.push(GObjSym(gs_hex(ln[0..sp]), nm + "", sec + "", sec in code or flags[6] == 'F', flags[0] == 'g' or flags[0] == 'u' or sec == "*COM*", und))
   if syms.len >= 1048576: return out
   let sidx = gs_sym_index(syms)
+  # (each function's own section on ELF, from -ffunction-sections (`.text.NAME`, `.text.unlikely.NAME`
+  # for its cold part): main text, if every function in it is NAME or a part of it (`NAME.cold`); a
+  # glue function put in another's section is in a section of its own)
+  var fsec: {Str: Str} = {}
+  if not macho:
+    for x in syms:
+      if x.und or not x.isfn or gs_anon(x.name): continue
+      var b = x.name + ""
+      let dot = b.find(".", 0)
+      if dot > 0: b = b[0..dot]
+      if not (x.sec in fsec): fsec[x.sec] = b
+      elif fsec[x.sec] != b: fsec[x.sec] = "\n"
+  for s, _ in code:
+    # (and gcc's own parts of the text when it optimizes: cold paths, startup code; LLVM's on ELF end
+    # with a dot, `.text.unlikely.` for a cold function)
+    var mine = s == main_text or s.endswith("vucb" + tag)
+    if macho: mine = mine or s in ["__TEXT,__text_cold", "__TEXT,__text_hot", "__TEXT,__text_startup", "__TEXT,__text_exit"]
+    else:
+      mine = mine or s in [".text.unlikely", ".text.hot", ".text.startup", ".text.exit", ".text.unlikely.", ".text.hot.", ".text.startup.", ".text.exit.", ".text.split."]
+      for pre in [".text.unlikely.", ".text.hot.", ".text.startup.", ".text.exit.", ".text.split.", ".text."]:
+        if not mine and s.startswith(pre) and s.len > pre.len and fsec.get(s, "\n") == s[pre.len..s.len]: mine = true
+    if not mine:
+      if cwhy == "": cwhy = "code in a section of its own, " + s
+      if xwhy == "": xwhy = "code in a section of its own, " + s
   # (the relocations)
   var rl: [GObjRel] = []
   var cur = ""
@@ -44824,8 +44847,12 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
         if e + 1 < tg.len:
           add = gs_hex(tg[e + 1..tg.len].replace("0x", ""))
           if tg[e] == '-': add = 0
-        let si = gs_sym_at(syms, sidx, name, add)
-        if si >= 0 and syms[si].addr == add and not gs_anon(syms[si].name):
+        var si = gs_sym_at(syms, sidx, name, add)
+        # (x86's PC-relative ones are written as the place minus 4: `.text+0x1c` for 0x20)
+        if (si < 0 or syms[si].addr != add) and tg[e] == '+' and (f[1].find("PC32", 0) >= 0 or f[1].find("PLT32", 0) >= 0):
+          let s4 = gs_sym_at(syms, sidx, name, add + 4)
+          if s4 >= 0 and syms[s4].addr == add + 4: si = s4
+        if si >= 0 and (syms[si].addr == add or (syms[si].addr == add + 4 and tg[e] == '+')) and not gs_anon(syms[si].name):
           rl.push(GObjRel(cur + "", gs_hex(f[0]), f[1] + "", syms[si].name + "", true))
         else:
           rl.push(GObjRel(cur + "", gs_hex(f[0]), f[1] + "", name, false))
