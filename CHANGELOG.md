@@ -7,6 +7,99 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Split builds: runtime functions compiled once, not in every part (C compiler -2.2 to -4.0% instructions)
+
+Where the time of `vu build` goes, measured on vlint, vtsc, vknip, vgolint and the compiler (cold
+cache, `XDG_CACHE_HOME` pointed at an empty folder): the front end and C generation are 2 to 6 CPU
+seconds (vknip 2, vgolint 4, vlint 5.9), the C compiler is the rest, about 95% of a cold release
+build (115 to 310 CPU seconds). Nothing in the C stands out on its own: no function is unreachable
+(the generator already leaves those out), no pass of clang's grows superlinearly (-ftime-trace of the
+biggest parts: the time is spread over InstCombine, GVN, instruction selection), and a cold `--debug`
+build is 15 to 57 CPU seconds. What a split build adds over one C file is copies: vknip's parts hold
+10.15 MB of code where one file gives 6.69 MB. A single-file vknip compiles in 527 G instructions,
+split in 841 G. Two kinds of copies make most of the difference:
+
+- **The runtime's static functions, compiled again in every part that uses them**: 0.98 MB of
+  vknip's 10.15 MB, 1.58 MB of the compiler's 11.77 MB; a third to a half of that is functions clang
+  never or rarely inlines (inline remarks over all parts), so each part compiled its own out-of-line
+  copy for nothing.
+- **The small functions copied into the parts that call them (split_link)**, those of 30 code lines
+  or fewer always inlined. Without the always-inline attribute vknip compiles in 662 G instead of
+  841 G, but the attribute was measured to pay at run time (vgolint -2.37% instructions), so it stays.
+
+The fix is the first: runtime functions that are big and that clang doesn't inline, or that are
+`noinline` already, are now `VU_ONCE` (compiled in part 0 only, hidden in the other parts; static as
+before in a single-file build, whose C differs only by added declarations): `vu_realloc_any`,
+`vu_shortest_to`, `vu_split_end_long`, `vu_order_str`, `vu_fs_read_now`, `vu_fs_read_fd`,
+`vu_ready`, `vu_steal`, `vu_drain`, and the out-of-line halves of every Str-key map's lookup and
+insert (`vu_msmalln`, `vu_mfinds`, `vu_mput1`, `vu_mput2`, `vu_mslot1`, `vu_mslot2` in rt/map_sc.c
+and map_so.c, one copy per map type for the whole program instead of one per part).
+
+The C compiler's instructions for a cold build (every clang process counted, through a wrapper that
+runs the toolchain's clang with `-fintegrated-cc1`, release unless marked):
+
+| program | before | after | |
+|---|---|---|---|
+| compiler (vuc.vu) | 966.9 G | 935.0 G | -3.3% |
+| vlint | 1613.4 G | 1578.7 G | -2.2% |
+| vtsc | 822.7 G | 802.9 G | -2.4% |
+| vknip | 840.9 G | 820.9 G | -2.4% |
+| vknip --debug | 114.7 G | 110.1 G | -4.0% |
+| vgolint | 1989.2 G | 1916.9 G | -3.6% |
+
+`vu build` with the system cc, cold then warm cache, CPU seconds (user + sys, children included) and
+wall seconds. The machine ran other agents' suites the whole time (load 30 to 160), so the CPU and
+wall columns are noisy (a busy core retires fewer instructions a second); the instruction counts
+above are the measure:
+
+| program | before cold cpu / wall | after cold cpu / wall | before warm | after warm |
+|---|---|---|---|---|
+| compiler release | 139.8 / 37.3 | 136.7 / 44.9 | 2.06 / 0.89 | 1.95 / 0.88 |
+| compiler debug | 19.79 / 4.63 | 18.92 / 5.05 | 0.84 / 0.45 | 0.76 / 0.42 |
+| vlint release | 249.7 / 67.7 | 242.3 / 60.9 | 6.93 / 3.01 | 6.88 / 2.82 |
+| vlint debug | 51.29 / 10.18 | 50.58 / 10.97 | 2.11 / 0.78 | 1.95 / 0.95 |
+| vtsc release | 132.5 / 33.6 | 125.8 / 25.1 | 3.80 / 1.43 | 3.60 / 1.22 |
+| vtsc debug | 24.76 / 6.30 | 23.10 / 3.64 | 1.24 / 0.72 | 1.13 / 0.38 |
+| vknip release | 134.3 / 33.8 | 120.4 / 17.5 | 2.57 / 0.93 | 2.47 / 1.41 |
+| vknip debug | 17.59 / 4.53 | 16.53 / 4.61 | 0.65 / 0.39 | 0.61 / 0.39 |
+| vgolint release | 309.2 / 106.4 | 283.6 / 61.0 | 5.25 / 3.71 | 4.77 / 1.51 |
+| vgolint debug | 57.38 / 15.35 | 52.43 / 7.29 | 2.11 / 1.18 | 2.02 / 0.58 |
+
+Small programs (bench/llm, bench/workloads) build as one C file: their C is the same but for the
+added declarations (checked: dijkstra and wordfreq preprocessed, diffed), so their build and run are
+unchanged.
+
+Run time, instructions of the program (best of 3, outputs identical byte for byte), binaries built
+before and after with the system cc: `vuc check compiler/vuc.vu` 2.1300 G / 2.1298 G; `vuc check
+golint/main.vu` 6.0996 / 6.0933; vtsc on rxjs's 300 sources, one thread, 1.1250 / 1.1253 (two
+runs each); vlint on firebase-tools' lib (804 files, `VLINT_CPUS=1`) 0.7754 / 0.7761; vknip on npm's
+package 0.1020 / 0.1021. `CC=true vuc build --emit-c` of vknip: 11.503 G / 11.546 G (+0.4%), the
+only change past noise; its output is 11.7 KB longer (the map templates' added declarations, once
+per map type), and `vuc check`, which runs the same compiler without emitting, is unchanged.
+
+Attack round 1 (6640_split_once_runtime: Str-key maps small and indexed with plain and owned values,
+puts, slots, lookups, sorted strings, split on a long separator, float printing, reading a file and a
+missing one, tasks on four threads; run split into 2 to 40 parts, debug and release, and under
+try.sh's sanitizers): found nothing. Round 2 (every function made once checked for static state:
+none reads a static global or keeps a static local, which would have been split between part 0 and
+the others): found nothing.
+
+Tried and dropped:
+
+- **Always inline the tiny copies only inside loops** (a call outside every loop, or a loop header,
+  went to a twin of the copy without the attribute, `vu_cpn_`): vknip's C compiler 773 G (-8% from
+  before, -4% on top of the change above), vgolint 1885 G, vlint 1549 G, but the compiler 924 G (no
+  gain over 935 G), and run time +0.8% on vlint and vtsc, +0.5% on the compiler's emit: the attribute
+  pays outside loops too (one call per call of a big function, but big functions are called in
+  loops).
+- **Compiling more of the runtime once**: a first version also made `vu_str_replace`,
+  `vu_str_unstack`, `vu_eprint`, `vu_akey`, `vu_fs_read`, `vu_wake` and `vu_blk_run` once (vknip
+  806 G, the compiler 926 G: 1.5% more saved). They were put back to static: some run on hot paths
+  (the unstack after an interpolated string, a task's wake) where a part's own copy can be inlined
+  and a call into part 0 can't. Its run time was within 0.3% of before, not measured apart from
+  the rest.
+- **No always-inline at all** (VU_SPLIT_AI_LINES=0): vknip 662 G (-21%), but the run time the
+  attribute was added for goes with it.
 ## vu-qs: vu-agent-q and vu-agent-s combined, two fixes
 
 The two sections below, merged (tools/combine.sh), with two fixes found in review:
