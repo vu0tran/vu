@@ -1,0 +1,29 @@
+# Peak memory of a parallel filter through text.split("\n") (read from /proc: VmHWM, so it measures
+# only on Linux; on other systems every reading is 0 and it prints ok). The loop (spl_batch in
+# c5_build.vu) makes the pieces a batch of 65,536 at a time: 2M lines don't take a 48 MB list of
+# pieces at once.
+fn hwm_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmHWM:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn short(l: Str) -> Bool:
+  return l.len < 3
+
+fn main(fs: Fs):
+  var bad = ""
+  var rows: [Str] = []
+  for i in 0..2000000: rows.push("{i % 1000}")
+  let text = "\n".join(rows)
+  let h3 = hwm_kb(fs)
+  var keep: [Str] = []
+  for line in text.split("\n"):
+    if short(line): keep.push(line)
+  let h4 = hwm_kb(fs)
+  if h4 - h3 > 24000: bad += "split filter: peak grew {h4 - h3} KB; "
+  if keep.len != 200000: bad += "kept {keep.len}; "
+  if bad == "": print("ok")
+  else: print(bad)

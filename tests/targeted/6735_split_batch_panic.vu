@@ -1,0 +1,16 @@
+# attack: a parallel map through a split whose pass panics in the second batch (line 70000) and again in the third (line 130000): the first failing pass in order stops the program, whichever batch and thread ran it
+# expect: panic line 70000 has no comma
+fn second(line: Str) -> Str:
+  let parts = line.split(",")
+  if parts.len < 2: panic("line {parts[0]} has no comma")
+  return parts[1]
+
+fn main():
+  var rows: [Str] = []
+  for i in 0..150000:
+    if i == 70000 or i == 130000: rows.push("{i}")
+    else: rows.push("{i},v{i % 13}")
+  let text = "\n".join(rows)
+  var out: [Str] = []
+  for line in text.split("\n"): out.push(second(line))
+  print("{out.len}")
