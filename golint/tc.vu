@@ -212,6 +212,7 @@ type Prog:
   xtest_of: Str = ""  # the package the target external test package tests: imported with its in-package test files
   xdeps: {Str: Int} = {}    # (imports_xtest's answers for xtest_of: 1 imports it, 0 doesn't)
   pimps: {Str: [Str]} = {}  # (imports_xtest: a module package's imports, by its non-test files)
+  ddeep: {Str: Bool} = {}   # (deep_import: whether a module package nests deep, itself or an import)
   tp_depth: Int = 0   # inside a generic type's declared type (named_origin): its fields are typed while T is in scope
   mod_go: Str = ""         # mod_dir/go.mod's text, read once by read_gomod (vet_g6.module_go)
   mod_go_read: Bool = false
@@ -825,6 +826,32 @@ fn mod_imports(var g: Prog, fs: Fs, path: Str, dir: Str) -> [Str]:
   g.pimps[path + ""] = cp
   return imps
 
+# Whether a package with sources srcs imports a package of the main module nested deeper than deep
+# (tc.nesting), directly or through others: depbody checks such a package's bodies, as deep as it
+# nests. Answered once per worker for each path (g.ddeep).
+fn deep_import(var g: Prog, fs: Fs, srcs: [Str], deep: Int) -> Bool:
+  if g.mod_path.len == 0: return false
+  for src in srcs:
+    for ip in file_imports(src, &g.kw):
+      if deep_dep(&g, fs, ip, deep): return true
+  return false
+
+fn deep_dep(var g: Prog, fs: Fs, path: Str, deep: Int) -> Bool:
+  if not (path == g.mod_path or path.startswith(g.mod_path + "/")): return false
+  if path in g.ddeep: return g.ddeep[path]
+  g.ddeep[path + ""] = false
+  let dir = pkg_dir(g, path, false)
+  if dir.len == 0 or dir.startswith(g.goroot + "/"): return false
+  let dp = dep_files(&g, fs, dir, dir)
+  var yes = dp.value.deep > deep
+  if not yes:
+    for ip in mod_imports(&g, fs, path, dir):
+      if deep_dep(&g, fs, ip, deep):
+        yes = true
+        break
+  g.ddeep[path + ""] = yes
+  return yes
+
 # Whether the main module's package at path imports itself, through others (an import cycle: the go
 # command rejects it, and golangci-lint reports only that). The facts worked out from a package's
 # bodies for its importers (ssa's pk_facts, staticcheck's pairs, contextcheck's) skip such a package:
@@ -921,6 +948,9 @@ fn read_dep(fs: Fs, dir0: Str, tags: [Str], ms: Shared[{Str: Str}], mf: Memo[Str
     # (a test file of the external test package itself isn't the package's)
     if nm.endswith("_test.go") and ix.pkgname.endswith("_test"): continue
     out.ixs.push(ix)
+    if dc.len == 0:
+      let d = nesting(src)
+      if d > out.deep: out.deep = d
     out.srcs.push(src)
     out.enc.push("")
     out.paths.push(dir + "/" + nm)
@@ -1179,6 +1209,60 @@ type DepPkg:
   cfile: Str = ""
   ckey: Str = ""
   paths: [Str] = []
+  deep: Int = 0  # (its files' deepest nesting, tc.nesting; not for one read from the cache)
+
+# How deep the passes' recursion goes on Go source src, about: the deepest nesting of ( [ { (strings,
+# runes and comments skipped), or a twentieth of the most operators in one statement (a chain of
+# binary operators is a tree that deep)
+fn nesting(src: Str) -> Int:
+  var d = 0
+  var mx = 0
+  var ops = 0
+  var mops = 0
+  var last: Byte = ';'
+  var i = 0
+  let n = src.len
+  while i < n:
+    let ch = src[i]
+    if ch == '(' or ch == '[' or ch == '{':
+      d += 1
+      if d > mx: mx = d
+      if ch == '{': ops = 0
+      last = ch
+    elif ch == ')' or ch == ']' or ch == '}':
+      if d > 0: d -= 1
+      if ch == '}': ops = 0
+      last = ch
+    elif ch == ';':
+      ops = 0
+      last = ch
+    elif ch == '\n':
+      # (a line break ends a statement after a name, a literal or a closing bracket, as Go's semicolons)
+      if (last >= 'a' and last <= 'z') or (last >= 'A' and last <= 'Z') or (last >= '0' and last <= '9') or last == '_' or last == ')' or last == ']' or last == '}' or last == '"' or last == '`' or last == '\'': ops = 0
+    elif ch == '/' and i + 1 < n and src[i + 1] == '/':
+      while i < n and src[i] != '\n': i += 1
+      continue
+    elif ch == '/' and i + 1 < n and src[i + 1] == '*':
+      i += 2
+      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/'): i += 1
+      i += 1
+    elif ch == '"' or ch == '\'':
+      i += 1
+      while i < n and src[i] != ch and src[i] != '\n':
+        if src[i] == '\\': i += 1
+        i += 1
+      last = ch
+    elif ch == '`':
+      i += 1
+      while i < n and src[i] != '`': i += 1
+      last = ch
+    elif ch == '+' or ch == '-' or ch == '*' or ch == '/' or ch == '%' or ch == '&' or ch == '|' or ch == '^' or ch == '<' or ch == '>' or ch == '=' or ch == '!':
+      ops += 1
+      if ops > mops: mops = ops
+      last = ch
+    elif ch != ' ' and ch != '\t' and ch != '\r': last = ch
+    i += 1
+  return (mx if mx > mops / 20 else mops / 20)
 
 fn src_of(dp: DepPkg, lf: Int) -> Str:
   if lf < dp.srcs.len: return dp.srcs[lf]

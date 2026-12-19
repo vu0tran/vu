@@ -192,7 +192,7 @@ fn package_clause(src: Str, path: Str, var cms: [Int]) -> Str:
       continue
     i += 1
   if not ok or sc.bad.len > 0:
-    let es = perr.errors_mode(src, path, false, true)
+    let es = perr.errors_mode(src, path, false, true, false)
     if es.len > 0: return perr.list_text(es)
   i = 0
   while i + 2 < sc.comments.len + 1 and i < sc.comments.len:

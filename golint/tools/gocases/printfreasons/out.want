@@ -1,0 +1,60 @@
+a/a.go:7:14: printf: fmt.Printf format %d has arg t of wrong type T (govet)
+	fmt.Printf("%d\n", t)
+	            ^
+a/a.go:8:14: printf: fmt.Printf format %d has arg u of wrong type U (contains ~string) (govet)
+	fmt.Printf("%d\n", u)
+	            ^
+a/a.go:10:14: printf: fmt.Printf format %s has arg v of wrong type V (contains int) (govet)
+	fmt.Printf("%s\n", v)
+	            ^
+a/a.go:12:14: printf: fmt.Printf format %d has arg w of wrong type W (govet)
+	fmt.Printf("%d\n", w)
+	            ^
+a/a.go:14:14: printf: fmt.Printf format %d has arg []T{} of wrong type []T (govet)
+	fmt.Printf("%d\n", []T{})
+	            ^
+a/b.go:21:14: printf: fmt.Printf format %d has arg n of wrong type N (contains ~float64) (govet)
+	fmt.Printf("%d\n", n)
+	            ^
+a/b.go:22:14: printf: fmt.Printf format %s has arg n of wrong type N (contains ~int8) (govet)
+	fmt.Printf("%s\n", n)
+	            ^
+a/b.go:23:14: printf: fmt.Printf format %d has arg s of wrong type S (contains ~string) (govet)
+	fmt.Printf("%d\n", s)
+	            ^
+a/b.go:25:14: printf: fmt.Printf format %d has arg p of wrong type P (contains *int) (govet)
+	fmt.Printf("%d\n", p)
+	            ^
+a/b.go:27:14: printf: fmt.Printf format %d has arg x of wrong type X (contains string) (govet)
+	fmt.Printf("%d\n", x)
+	            ^
+a/c.go:10:14: printf: fmt.Printf format %d has arg t of wrong type T (contains ~float32) (govet)
+	fmt.Printf("%d\n", t)
+	            ^
+a/d.go:17:14: printf: fmt.Printf format %d has arg &n of wrong type *int (use %p for a pointer) (govet)
+	fmt.Printf("%d\n", &n)
+	            ^
+a/d.go:19:14: printf: fmt.Printf format %c has arg &n of wrong type *int (use %p for a pointer) (govet)
+	fmt.Printf("%c\n", &n)
+	            ^
+a/d.go:20:14: printf: fmt.Printf format %c has arg p of wrong type unsafe.Pointer (use %p for a pointer) (govet)
+	fmt.Printf("%c\n", p)
+	            ^
+a/d.go:21:14: printf: fmt.Printf format %d has arg p of wrong type unsafe.Pointer (use %p for a pointer) (govet)
+	fmt.Printf("%d\n", p)
+	            ^
+a/d.go:22:14: printf: fmt.Printf format %U has arg s of wrong type example.com/printfreasons/a.S (use %p for a pointer) (govet)
+	fmt.Printf("%U\n", s)
+	            ^
+a/d.go:23:14: printf: fmt.Printf format %d has arg m of wrong type map[*int]int (use %p for a pointer) (govet)
+	fmt.Printf("%d\n", m)
+	            ^
+a/d.go:24:14: printf: fmt.Printf format %d has arg []*int{} of wrong type []*int (use %p for a pointer) (govet)
+	fmt.Printf("%d\n", []*int{})
+	            ^
+a/d.go:25:14: printf: fmt.Printf format %s has arg &n of wrong type *int (govet)
+	fmt.Printf("%s\n", &n)
+	            ^
+19 issues:
+* govet: 19
+rc=1
