@@ -1076,6 +1076,25 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       pre.push(ct(g, pt[1..pt.len - 1]) + " " + tb + "[{cnt}]; " + rs_call_code(&g, a, tb) + " " + ct(g, lt) + " " + th + " = {{ " + tb + ", {cnt}, {cnt} }};")
       codes[j] = "&" + th
       continue
+    elif a.k == "list" and tkind(g, pt) == "list" and lit_arg_et(&g, a, pt) != "":
+      # a list literal lent to this call ([a, b] to a parameter the function only borrows): its
+      # elements in a C array, stored in order, the list's header pointing at them, nothing to free,
+      # as a literal result above (lit_arg_et: plain elements or Str literals, within the budget)
+      let et = lit_arg_et(&g, a, pt)
+      let cnt = a.kids.len
+      # (the literal's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
+      if g.ety_on: ety_put(&g, a, pt)
+      g.stack_bytes += cnt * csize(g, et)
+      let lt = reg(&g, pt)
+      let tb = tmp(&g)
+      let th = tmp(&g)
+      var lc = ct(g, et) + " " + tb + "[{cnt}];"
+      for i in 0..cnt:
+        let ev = value(&g, a.kids[i], et)
+        lc += " " + tb + "[{i}] = " + ev.code + ";"
+      pre.push(lc + " " + ct(g, lt) + " " + th + " = {{ " + tb + ", {cnt}, {cnt} }};")
+      codes[j] = "&" + th
+      continue
     else:
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
       var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)
@@ -1246,6 +1265,8 @@ fn lend_args_plain(e: Node, lit: Int) -> Bool:
 
 fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   let r = call_user_or_spawn(&g, e, name, allow_throw, 0)
+  # (a lent-pieces call, vp_let: its result is not kept for later calls, once or cse)
+  if g.vp_ids.get(e.id, false): return r
   let o = once_call(&g, e, name, r)
   if g.cse.len == 0: return o
   return cse_call(g, e, o)
@@ -1373,7 +1394,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
   if spawn_line == 0 and not (name in g.extern_fns): g.args_fn = name + ""
   # (arguments that move into parameters the function keeps: its copy taking them 'own', oc_prepare)
   var cn = name + ""
-  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
+  if g.oc_live and spawn_line == 0 and nlm.len == 0 and name in g.oc_mask and g.probing == 0 and not g.spec and not g.vr_ids.get(e.id, false) and not g.vl_ids.get(e.id, false) and not g.vp_ids.get(e.id, false) and not g.plain_idx.get(e.id, "").startswith("@"):
     let om = oc_args(&g, e, name)
     if om != 0:
       let oc = oc_copy(&g, name, om)
@@ -1382,7 +1403,8 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         params = copy_params(g.fns[oc].params)
   # (a call to build in a region, rgn_pick: on after its arguments are made, off before they're dropped)
   var rg = ""
-  if g.rgn_at == e.id and e.id != 0 and spawn_line == 0:
+  # (not a lent-pieces call, vp_let: its __vp copy is called below with the arguments coded here)
+  if g.rgn_at == e.id and e.id != 0 and spawn_line == 0 and not g.vp_ids.get(e.id, false):
     rg = g.rgn_spec + ""
     g.rgn_at = 0
     g.rgn_args = e.id
@@ -1450,6 +1472,15 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vr_done[name] = true
       g.vr_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and g.vp_ids.get(e.id, false) and name in g.vp_ok:
+    # (its result's pieces of a parameter may be views: the lending copy, vp_prepare; asked for through
+    # vr_want, as name#vp)
+    let key = name + "#vp"
+    if not (key in g.vr_done):
+      g.vr_done[key] = true
+      g.vr_want.push(key)
+    g.vp_hit = e.id
+    return wrap(&g, pre, "fn_" + name + "__vp(" + join(codes, ", ") + ")", post, ret)
   if spawn_line == 0 and g.vl_ids.get(e.id, false) and g.vl_ok.get(name, false):
     # (its result is only read while what it lends from stays as it is: the copy that lends a
     # parameter's list instead of copying it; the caller drops the result only if it has a capacity)
@@ -3681,6 +3712,7 @@ fn b_copy(var g: G, e: Node) -> CT:
     if r.p.ok and r.p.is_name and r.ty == t:
       # (a consumed list's element: taken out, its slot left empty; marked moved like a local)
       if g.vars[cv].kind == "ref":
+        soft_copy(&g, cv)
         g.vars[cv].state = "yes"
         g.vars[cv].moved_line = a.line
         # (a lent piece of a split made as views: copied, move_place)

@@ -1042,6 +1042,44 @@ fn immediate_probe(var g: G, st: Node, test: Node) -> Bool:
   if e.k != "bin" or e.op != "+" or e.id <= 0: return false
   return probe_type(&g, e) == "Str" and str_fold(&g, e).k == "str"
 
+# The statements of block b whose Str variable's value is dead after them: statement i (an expression
+# statement or a let of another name) mentions name once, outside any closure, and statement i + 1 is
+# `name = value` with a value that doesn't mention it (csvsum's `out.push(cur)` then `cur = ""`): i -> name.
+# str_last_use_f moves it at that mention instead of copying.
+fn dead_before_ovw(b: Node) -> {Int: Str}:
+  var out: {Int: Str} = {}
+  for i in 0..b.kids.len - 1:
+    let nx = b.kids[i + 1]
+    if nx.k != "assign" or nx.op != "=" or nx.kids.len != 2 or nx.kids[0].k != "name": continue
+    let nm = nx.kids[0].name
+    if mentions_name(nx.kids[1], nm): continue
+    let st = b.kids[i]
+    if st.k != "exprstmt" and not (st.k == "let" and st.name != nm and st.name2 != nm): continue
+    if name_count(st, nm) != 1 or has_lambda(st) or may_leave(st) or may_leave(nx.kids[1]): continue
+    out[i] = nm + ""
+  return out
+
+fn name_count(e: Node, name: Str) -> Int:
+  var n = 0
+  if e.k == "name" and e.name == name: n = 1
+  for k in e.kids: n += name_count(k, name)
+  return n
+
+# (whether e may leave the statement early, a `?` or an else that breaks, continues or returns: the
+# overwrite would not run, and the variable, moved, would be seen empty after a loop or on its next pass)
+fn may_leave(e: Node) -> Bool:
+  let k = e.k
+  if k == "try" or k == "orelse" or k == "break" or k == "continue" or k == "return" or k == "fail" or k == "select" or k == "match": return true
+  for c in e.kids:
+    if may_leave(c): return true
+  return false
+
+fn has_lambda(e: Node) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return true
+  for k in e.kids:
+    if has_lambda(k): return true
+  return false
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -1093,6 +1131,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     all_counts.push(counts)
     all_oc.push(oc)
   g.rest.push(Rest(0, last, {}, want, g.scopes.len - 1, block_ret(b)))
+  if not g.lean: g.rest[g.rest.len - 1].ovw = dead_before_ovw(b)
   swap(&flast, &g.rest[g.rest.len - 1].flast)
   var ehl_mine: [Int] = []
   swap(&olast, &g.rest[g.rest.len - 1].olast)
@@ -1188,6 +1227,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     if st.k == "let" and st.flag and split_var_ok(b, i): g.split_vars[st.id] = true
+    if st.k == "let" and hold_ok(g, b, i): g.hold_lets[st.id] = true
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
     var multi = false
@@ -2884,6 +2924,13 @@ fn s_select(var g: G, n: Node) -> Bool:
   # an arm whose condition is false sits out
   for ai in 0..n.kids.len:
     if guards[ai] != "" and slot[ai] >= 0: emit(&g, "if (!" + guards[ai] + ") " + arr + "[{slot[ai]}].kind = VU_SEL_OFF;")
+  # (a variable an arm sends: vu_select copies it into the channel, so the copies its move makes come
+  # first, views it holds of other values (hold_let) and pieces of a list of views; an arm not taken
+  # leaves it copied, which changes nothing it can see)
+  for ai in 0..n.kids.len:
+    if kinds[ai] == "send" and send_var[ai] >= 0:
+      soft_copy(&g, send_var[ai])
+      own_list_views(&g, send_var[ai])
   emit(&g, "int " + which + " = vu_select(" + arr + ", {nsel}, " + timeout_code + ", {lnc(n.line)});")
   let snap = snapshot(g)
   var ends: [Snap] = []
@@ -3181,10 +3228,14 @@ fn s_let(var g: G, n: Node) -> Bool:
     emit(&g, "vu_bits " + bname + " = vu_bits_new(" + cnt.code + ", " + bit + ", {lnc(n.line)});")
     return false
   if n.id in g.vl_lets and vl_let(&g, n): return false
+  if not n.flag and spare < 0 and (ty == "" or ty == "[Str]"):
+    let vj = vp_arg(&g, e)
+    if vj >= 0: return vp_let(&g, n, ty, vj)
   if not n.flag and spare < 0 and (ty == "" or ty == "Str") and e.k == "call" and not (n.id in g.rgn_ok):
     let roots = vr_roots(&g, e)
     if roots.len > 0: return vr_let(&g, n, roots)
   var c = CT("", "")
+  var hold_pending = false
   var rb = ""   # (built in a region: rgn_pick)
   var rspec = ""
   # let x = s.f + "" (the way Vu code copies a string it keeps while s changes): x is a view of s.f, as
@@ -3221,6 +3272,7 @@ fn s_let(var g: G, n: Node) -> Bool:
       soft_path_push(&g, si, r.p)
       let k = g.scopes[si].soft_paths.len - 1
       if g.scopes[si].soft_paths[k] != "?": g.scopes[si].soft_paths[k] = "@" + g.scopes[si].soft_paths[k]
+      soft_chain(&g, si, r.p.root)
       return false
     if r.p.ok and not is_copy(g, r.ty) and r.ty != "Str" and (not r.p.is_name or g.vars[r.p.root].kind != "local" or g.vars[r.p.root].frozen.len > 0):
       # The value can't be moved (it's part of something, or borrowed), so `let` names it instead:
@@ -3246,7 +3298,16 @@ fn s_let(var g: G, n: Node) -> Bool:
     if not n.flag and n.id in g.rgn_ok and e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.fns:
       rb = rgn_pick(&g, e, ty if ty != "" else g.fns[e.kids[0].name].ret)
       if rb != "": rspec = g.rgn_spec + ""
+    let hold = n.id in g.hold_lets and rspec == "" and spare < 0 and e.k == "call"
+    if hold:
+      g.hold_lit = e.id
+      g.hold_got_f = []
+      g.hold_got_r = []
+      g.hold_got_o = []
+      g.hold_got_p = ""
     c = stmt_value(&g, e, ty)
+    g.hold_lit = 0
+    if hold and g.hold_got_f.len > 0: hold_pending = true
     g.rgn_at = 0
     if rspec != "" and not g.rgn_hit.get(e.id, false): rspec = ""
     if spare >= 0:
@@ -3270,6 +3331,114 @@ fn s_let(var g: G, n: Node) -> Bool:
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   hc_decl(&g, v)
   if n.flag and e.k == "list" and e.kids.len == 0 and spare < 0 and rspec == "": lh_site(&g, v)
+  if hold_pending:
+    let si = g.scopes.len - 1
+    for k in 0..g.hold_got_f.len:
+      g.scopes[si].holds.push(v)
+      g.scopes[si].hold_roots.push(g.hold_got_r[k])
+      g.scopes[si].hold_paths.push(g.hold_got_f[k] + "")
+      g.scopes[si].hold_owns.push(g.hold_got_o[k] + "")
+    g.hold_got_f = []
+    g.hold_got_r = []
+    g.hold_got_o = []
+    if g.hold_got_p != "": g.vars[v].pdrop = g.hold_got_p + ""
+  g.hold_got_p = ""
+  return false
+
+# ---- Held views
+# let/var x = T(...), T a struct, whose rest of the block never names x inside a closure, nested
+# function or task: a Str field given a read-only parameter, or a for loop's Str element, holds a view
+# of it (vu_str_lend), and a [Str] field given a list of views at its last use (split_let, vp_let) keeps
+# them (field_inits). Whatever may then change or move that field, or x, or the variable the views
+# point into, gives the field its own copies first (hold_own_write, hold_own_var in c2_types.vu); a Str
+# moved out of it is copied (fld_moves). A parser's `var p = P(line, 0)` passed as &p to functions that
+# move only p.pos copied every line; Haiku's calc copied every token into its Calc.
+fn hold_ok(g: G, b: Node, i: Int) -> Bool:
+  let st = b.kids[i]
+  if st.op == "take" or st.kids.len != 1 or st.name == "_": return false
+  let e = st.kids[0]
+  if e.k != "call" or e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.structs) or lookup(g, e.kids[0].name) >= 0: return false
+  # (a declared type other than the struct's, P? or an interface, boxes it: its fields aren't the place's)
+  if st.ty != "" and st.ty != e.kids[0].name: return false
+  for j in i + 1..b.kids.len:
+    if hold_captured(b.kids[j], st.name): return false
+  return true
+
+fn hold_captured(e: Node, w: Str) -> Bool:
+  if (e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, w): return true
+  for k in e.kids:
+    if hold_captured(k, w): return true
+  return false
+
+# Whether Str variable v can lend its bytes to a held field for the field's whole life: a read-only
+# parameter (nothing in this function can change or move it), or the element of a for loop around
+# the let (the list is frozen while the loop runs, and the let's scope ends with the pass) that the
+# loop doesn't consume (each_take: the element could be moved out)
+fn hold_root_ok(g: G, v: Int) -> Bool:
+  if v < 0 or g.vars[v].ty != "Str" or g.vars[v].mutable or g.vars[v].state != "no": return false
+  if g.vars[v].kind == "param": return true
+  return g.vars[v].kind == "ref" and g.vars[v].loopel and g.vars[v].take == 0
+
+# The soft entries (scope, index, scope, index...) of [Str] variable v as a list of views (split_let,
+# vp_let, soft_chain's second entry)
+fn list_views_at(g: G, v: Int) -> [Int]:
+  var out: [Int] = []
+  for si in 0..g.scopes.len:
+    for k in 0..g.scopes[si].softs.len:
+      if g.scopes[si].softs[k] == v and g.scopes[si].soft_owns[k].startswith("!") and g.scopes[si].soft_roots[k] >= 0:
+        out.push(si)
+        out.push(k)
+  return out
+
+# ---- Lent pieces (vp_prepare in c5_build.vu)
+# let toks = f(..., s, ...) (or f(...)?) where f's lending copy fn_f__vp may return pieces of its
+# parameter j as views: the index of that argument when it's a Str variable or a part of one (-1: not
+# such a call)
+fn vp_arg(var g: G, e: Node) -> Int:
+  var a = copy_node(e)
+  if a.k == "try" and a.kids.len == 1: a = copy_node(e.kids[0])
+  if g.par_on or a.k != "call" or a.kids.len == 0 or a.kids[0].k != "name": return -1
+  let f = a.kids[0].name
+  if not (f in g.vp_ok) or lookup(g, f) >= 0: return -1
+  if a.kids.len - 1 != g.fns[f].params.len: return -1
+  for k in 1..a.kids.len:
+    if a.kids[k].k != "arg" or a.kids[k].name != "" or a.kids[k].kids.len != 1: return -1
+  let j = g.vp_ok[f]
+  let x = a.kids[j + 1].kids[0]
+  if not vr_syn_place(x) or probe_type(&g, x) != "Str": return -1
+  if not place(&g, x).ok: return -1
+  return j
+
+# The let of such a call: a list of views as split_let's (soft "!" + a flag): its pieces are copied
+# just before the text changes or the list moves (own_list_views), or the list moves into a held field
+fn vp_let(var g: G, n: Node, ty: Str, j: Int) -> Bool:
+  let e = n.kids[0]
+  var a = copy_node(e)
+  if a.k == "try": a = copy_node(e.kids[0])
+  let b = place(&g, a.kids[j + 1].kids[0])
+  let fl = tmp(&g)
+  g.vp_ids[a.id] = true
+  g.vp_hit = 0
+  let c = stmt_value(&g, e, ty)
+  g.vp_ids.remove(a.id)
+  if c.ty != "[Str]": err(g, n.line, "internal: a lent pieces call gave " + tn(c.ty))
+  let cname = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, c.ty, cname, "local", false, false, n.line)
+  declare(&g, v)
+  emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  # (another copy of the function may have been called instead, one specialized for a closure argument,
+  # a narrow list, a region...: its pieces are its own, an ordinary list)
+  let hit = g.vp_hit == a.id
+  g.vp_hit = 0
+  if not hit: return false
+  emit(&g, "bool " + fl + " = true;")
+  if g.vp_pure.get(a.kids[0].name, false): g.vars[v].pdrop = fl + "|"
+  let si = g.scopes.len - 1
+  g.scopes[si].softs.push(v)
+  g.scopes[si].soft_roots.push(soft_root(g, b.root))
+  g.scopes[si].soft_owns.push("!" + fl)
+  soft_path_push(&g, si, b)
+  soft_chain(&g, si, b.root)
   return false
 
 # var xs: [T] = [] (an empty list a function fills): a static of the site holding the capacity its
@@ -3450,6 +3619,7 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push(ot)
   soft_path_push(&g, si, b)
+  soft_chain(&g, si, b.root)
   return false
 
 # A string view's source path (soft_path), kept beside it in scope si: a view of a view counts as "?"
@@ -3492,6 +3662,7 @@ fn vr_let(var g: G, n: Node, roots: [Int]) -> Bool:
     g.scopes[si].soft_roots.push(soft_root(g, r))
     g.scopes[si].soft_owns.push(ot)
     g.scopes[si].soft_paths.push(sps[j] + "")
+    soft_chain(&g, si, r)
   return false
 
 # For each of vr_roots(e)'s roots in order, the path under it the lent string may point into: where
@@ -3628,11 +3799,13 @@ fn split_let(var g: G, n: Node) -> Bool:
   if spare >= 0:
     g.spare_of[v] = spare
     spare_note(&g, n)
+  elif not n.flag: g.vars[v].pdrop = fl + "|"
   let si = g.scopes.len - 1
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push("!" + fl)
   soft_path_push(&g, si, b)
+  soft_chain(&g, si, b.root)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
@@ -3887,10 +4060,11 @@ fn s_assign(var g: G, n: Node) -> Bool:
     if not is_copy(g, p.ty) and mv_hits(c.code, p.code):
       # (the place first: the value moves a variable the place reads, xs[r.i] = r)
       emit(&g, "{{ " + ty + " *" + pp + " = &" + p.code + "; " + ty + " " + tv + " = " + c.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); *" + pp + " = " + tv + "; }}")
-    elif not is_copy(g, p.ty) and p.is_name and target.k == "name" and not mentions_name(rhs, target.name) and c.code.find("return", 0) < 0 and c.code.find("goto", 0) < 0 and c.code.find("longjmp", 0) < 0:
+    elif not is_copy(g, p.ty) and p.is_name and target.k == "name" and not mentions_name(rhs, target.name) and c.code.find("return", 0) < 0 and c.code.find("goto", 0) < 0 and c.code.find("longjmp", 0) < 0 and c.code.find("continue", 0) < 0 and c.code.find("break", 0) < 0:
       # (the old value freed before the new one is made, when the new one can't read it: its views
       # were copied out above (write_check), what can fail ran before this statement (hoist_tries),
-      # and the value has no way out but a panic. `body = text[0..n]` of a 24 MB text had three
+      # and the value has no way out but a panic: not `cur = f() else continue`, which left cur empty
+      # for the next pass to read. `body = text[0..n]` of a 24 MB text had three
       # copies alive at once, now two: Haiku's brackets from bench/llm, 72 -> 48 MB)
       emit(&g, "{{ " + ty + " *" + pp + " = &" + p.code + "; drop_" + mg(g, p.ty) + "(" + pp + "); memset(" + pp + ", 0, sizeof *" + pp + "); *" + pp + " = " + c.code + "; }}")
     elif not is_copy(g, p.ty):
@@ -4354,6 +4528,7 @@ fn vl_hold(var g: G, e: Node, t: Str, roots: [VlRoot], name: Str, line: Int) -> 
     g.scopes[si].soft_roots.push(r.root)
     g.scopes[si].soft_owns.push("#" + ot + "|" + mg(g, t))
     g.scopes[si].soft_paths.push("@" + r.path)
+    soft_chain(&g, si, r.root)
   return vc
 
 # let x = f(...) with a lending copy, the rest of the block only reading x (vl_lets): x is a lent view.
@@ -11222,7 +11397,32 @@ fn each_split(var g: G, n: Node) -> Bool:
   let vc = var_cname(&g, en)
   let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
   declare(&g, vv)
+  g.vars[vv].loopel = true
+  g.vars[vv].lsrc = root
   emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
+  # (the piece points into the bytes the split reads, which may belong to a variable the loop doesn't
+  # freeze: `let text = big[0..n]` then `big = ...` in the body, or a held field's source. The piece
+  # is then a view of those variables, copied before one changes; the loop reads on from the text's
+  # own copy, which the same write makes)
+  # (a for var piece too: the body may put a string of its own there, which the copy takes as it is)
+  if root >= 0 and kind != "codes":
+    let lrs = loop_roots(g, root)
+    var need = false
+    for r in lrs:
+      if r != root: need = true
+    if need:
+      let ot = tmp(&g)
+      emit(&g, "vu_str " + ot + " = {{0}};")
+      let ov = new_var(&g, "$", "Str", ot, "local", true, false, n.line)
+      order_push(&g, ov)
+      let si = g.scopes.len - 1
+      for r in lrs:
+        if r != root:
+          while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
+          g.scopes[si].softs.push(vv)
+          g.scopes[si].soft_roots.push(r)
+          g.scopes[si].soft_owns.push(ot + "")
+          g.scopes[si].soft_paths.push("?")
   hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
@@ -11312,7 +11512,7 @@ fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool, rp: Place
     for i in 0..rest.len:
       let c = rest[i]
       if not (c == '.' or c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')): return false
-    if soft_under(g, rv, rest): return false
+    if soft_under(g, rv, rest) or hold_under(g, rv, rest): return false
     if dead_after(g, g.vars[rv].name, rv): return true
     # (or the rest of the block reading only the struct's other fields: Rest.flast, as fld_rest_last,
     # the loop's statement mentioning the struct once, in its head)
@@ -11458,6 +11658,8 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vc = var_cname(&g, en)
     let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
+    g.vars[vv].loopel = not is_map
+    g.vars[vv].lsrc = root
     if take:
       g.vars[vv].take = g.loops.len + 1
       g.takes.push(en + "")
@@ -11875,6 +12077,24 @@ fn stack_strs(st: Node) -> Bool:
   for x in e.kids:
     if not (x.k == "str" and all_text(x)): return false
   return true
+
+# A list literal passed to a parameter of list type pt that the function only borrows (call_args): the
+# element type when its elements may sit on the stack for the call, else "". Plain elements (as
+# stack_elem_type allows) or Str literals (never freed), 1 to 128 of them, at most 1 KB, and within the
+# function's stack budget. (vtsc: a million [a, b] arguments in a run over its tests, each made on the
+# heap and freed after the call.)
+fn lit_arg_et(var g: G, a: Node, pt: Str) -> Str:
+  if a.kids.len == 0 or a.kids.len > 128: return ""
+  var et = ""
+  var strs = true
+  for x in a.kids:
+    if not (x.k == "str" and all_text(x)): strs = false
+  if strs and pt == "[Str]": et = "Str"
+  else: et = stack_elem_type(&g, pt, a.kids)
+  if et == "" or et != pt[1..pt.len - 1]: return ""
+  let bytes = a.kids.len * csize(g, et)
+  if bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return ""
+  return et
 
 fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
   # (w = [n elements] or w = f(...) of n (rs_count): the elements written into w's own (stack_assign))

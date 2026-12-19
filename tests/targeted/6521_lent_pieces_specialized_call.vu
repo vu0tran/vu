@@ -1,0 +1,30 @@
+# attack: a tokenizer that lends its pieces called with closures, so the call goes to a copy specialized for each closure, whose pieces are its own strings: the result must be dropped as an ordinary list (they leaked in 2e9b767e7; LeakSanitizer), beside a lent call of another tokenizer, the text reassigned after
+# expect: output 320 betadelta epsilon be|betadelta epsilon be|betadelta epsilon be|
+fn tok(s: Str, sep: fn(Byte) -> Bool) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    var j = i
+    while j < s.len and not sep(s[j]): j += 1
+    out.push(s[i..j])
+    i = j + 1
+  return out
+
+fn tok2(s: Str) -> [Str]:
+  var out: [Str] = []
+  for i in 0..s.len / 3: out.push(s[3 * i..3 * i + 3])
+  return out
+
+fn main():
+  var line = "alpha{args().len} beta gamma,delta epsilon"
+  var res = ""
+  var n = 0
+  for i in 0..20:
+    let t = tok(line, fn(b) => b == ' ')
+    let u = tok(line, fn(b) => b == ',')
+    let v = tok2(line)
+    n += t.len + u.len + v.len
+    if i % 7 == 0: res += t[1] + u[1] + v[2] + "|"
+    if n == -1: break
+  line = "changed"
+  print("{n} {res}")

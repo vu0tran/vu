@@ -1,0 +1,26 @@
+# attack: a struct holding a view of a loop's line sent through a select arm (with a timeout arm), then the text reassigned: the struct must take its copy before vu_select copies it into the channel (receivers saw the next line's bytes and ASan a use after free in 2e9b767e7)
+# expect: output al be/0,ga de/1,ep ze!/2,al be
+type P:
+  s: Str
+  i: Int
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var text = "al be,ga de,ep ze" + e
+  let lines = text.split(",")
+  let pc: Chan[P] = chan(10)
+  var n = 0
+  for x in lines:
+    let p = P(x, n)
+    if p.i == 99: break
+    select:
+      pc.send(p):
+        n += 1
+      timeout 1.0:
+        n += 100
+    text = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{n}" + e
+  var res = ""
+  for i in 0..n:
+    let q = pc.recv() else P("none", -1)
+    res += "{q.s}/{q.i},"
+  print(res + lines[0])

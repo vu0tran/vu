@@ -1,0 +1,27 @@
+# attack: as 6508 with the lines list used after the loop (not consumed): the holder's field copied when text changes
+# expect: output alpha,beta|alpha,beta|gamma,delta|gamma,delta|epsilon,zeta|epsilon,zeta|eta,theta|eta,theta|gamma,delta|4 eta,theta|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[]|[3]|
+type P:
+  s: Str
+  i: Int
+
+fn main():
+  var outs = ""
+  var text = "alpha,beta\ngamma,delta\nepsilon,zeta"
+  text += "\neta,theta"
+  let lines = text.split("\n")
+  var keep: [P] = []
+  var n = 0
+  for line in lines:
+    var p = P(line, n)
+    outs += p.s + "|"
+    text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{n}"
+    n += 1
+    outs += p.s + "|"
+    if n == 2: keep.push(p)
+  outs += keep[0].s + "|"
+  outs += "{lines.len} {lines[3]}" + "|"
+  for w in text.split("x"):
+    var q = P(w, 1)
+    text = "yy"
+    outs += "[{q.s}]" + "|"
+  print(outs)

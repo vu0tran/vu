@@ -1,0 +1,24 @@
+# attack: split loops nested twelve deep over each other's pieces, the outermost a split of a strip view, with the text reassigned in the innermost body: the innermost piece must be copied first (the walk to its roots stopped at depth 8 and registered nothing: a use after free, in main too)
+# expect: output a.b.c.d.e.f.g.h.i.j.k.l.m;second!;
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var text = "a.b.c.d.e.f.g.h.i.j.k.l.m,second" + e
+  var res = ""
+  var n = 0
+  let tv = text.strip()
+  for w0 in tv.split(","):
+    for w1 in w0.split(";"):
+      for w2 in w1.split(";"):
+        for w3 in w2.split(";"):
+          for w4 in w3.split(";"):
+            for w5 in w4.split(";"):
+              for w6 in w5.split(";"):
+                for w7 in w6.split(";"):
+                  for w8 in w7.split(";"):
+                    for w9 in w8.split(";"):
+                      for w10 in w9.split(";"):
+                        for w11 in w10.split(";"):
+                          text = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{n}" + e
+                          n += 1
+                          res += w11 + ";"
+  print(res)

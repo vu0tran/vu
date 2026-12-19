@@ -1,0 +1,45 @@
+# attack: views of a held field (a slice, lent pieces, a split, a strip, a lent call's result, lent pieces moved into a second holder and a view of its element) while the text the loop's line came from is reassigned: each must take its copy before the old text is freed (use after free in 7a8da8c07: views of the holder weren't copied when its field was)
+# expect: output alph/beta/alpha/alpha beta/alpha beta/alpha/beta,  ga///gamma delta/  gamma delta  //,eps /zeta!/eps/eps zeta!/eps zeta!/eps/zeta!,alpha beta
+type P:
+  s: Str
+  i: Int
+
+type C:
+  toks: [Str]
+  pos: Int
+
+fn tok(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    var j = i
+    while j < s.len and s[j] != ' ': j += 1
+    out.push(s[i..j])
+    i = j + 1
+  return out
+
+fn pick(s: Str, k: Int) -> Str:
+  if k > 5: return "big"
+  return s
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var res = ""
+  var text = "alpha beta,  gamma delta  ,eps zeta" + e
+  let lines = text.split(",")
+  var n = 0
+  for x in lines:
+    var p = P(x, 0)
+    if p.i == 9: break
+    let w = p.s[0..4]
+    let t = tok(p.s)
+    let sp = p.s.split(" ")
+    let st = p.s.strip()
+    let pk = pick(p.s, 1)
+    let t2 = tok(p.s)
+    let c = C(t2, 0)
+    let c0 = c.toks[0]
+    text = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{n}" + e
+    n += 1
+    res += w + "/" + t[t.len - 1] + "/" + sp[0] + "/" + st + "/" + pk + "/" + c0 + "/" + c.toks[1] + ","
+  print(res + lines[0])

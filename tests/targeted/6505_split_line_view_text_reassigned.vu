@@ -1,0 +1,14 @@
+# attack: a split of a loop element (a line of text.split) while text itself is reassigned in the loop: the pieces pointed into the old text (use after free before this change)
+# expect: output beta|epsilon|theta|lambda|
+fn main():
+  var outs = ""
+  var text = "alpha,beta,gamma\ndelta,epsilon,zeta\neta,theta,iota"
+  text += "\nkappa,lambda,mu"
+  let lines = text.split("\n")
+  var n = 0
+  for line in lines:
+    let parts = line.split(",")
+    text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{n}"
+    n += 1
+    outs += parts[1] + "|"
+  print(outs)
