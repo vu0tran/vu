@@ -1,0 +1,46 @@
+# attack: a function returning s[a..b] of its parameter (a lending copy giving a view where the caller only reads it): the result stored in a let, a list, a struct field and a map, returned again, changed after (+=), kept after the source is replaced, compared and passed on, of a field of an element, empty and whole, and a non-ASCII piece
+# expect: output bc|bc!|cd|de|xbc|bc|<>|abcdef|é|3|true|cd|ab
+type Rec:
+  name: Str
+  tag: Str
+
+fn mid(s: Str, a: Int, b: Int) -> Str:
+  if a > b: return ""
+  return s[a..b]
+
+fn piece(r: Rec) -> Str:
+  return r.name[2..4]
+
+fn again(s: Str) -> Str:
+  return mid(s, 1, 3)
+
+fn count_c(s: Str) -> Int:
+  return s.count("c")
+
+fn main():
+  var src = "abcdef"
+  var parts: [Str] = []
+  let a = mid(src, 1, 3)
+  parts.push(a)
+  var b = mid(src, 1, 3)
+  b += "!"
+  parts.push(b)
+  var keep: [Str] = []
+  keep.push(mid(src, 2, 4))
+  let r = Rec(mid(src, 3, 5), "t")
+  var m: {Str: Str} = {}
+  m["k"] = mid(src, 1, 3)
+  src = "zzzzzz"
+  parts.push(keep[0])
+  parts.push(r.name)
+  parts.push("x" + m["k"])
+  parts.push(again("abcd"))
+  parts.push("<" + mid("abc", 2, 1) + ">")
+  parts.push(mid("abcdef", 0, 6))
+  parts.push(mid("aé", 1, 3))
+  parts.push("{count_c(mid("cacbc", 0, 5))}")
+  parts.push("{mid("hello", 1, 3) == "el"}")
+  let rs = [Rec("abcd", ""), Rec("xy", "")]
+  parts.push(piece(rs[0]))
+  parts.push(mid(src, 0, 0) + mid("ab", 0, 2))
+  print("|".join(parts))

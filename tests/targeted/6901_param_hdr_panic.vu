@@ -1,0 +1,9 @@
+# attack: an index out of range in a read-only list parameter held in a local header, after a recursive call: the same stop, message and line as through the pointer
+# expect: panic index 4 out of bounds for a list of length 3
+fn depth(xs: [Int], i: Int) -> Int:
+  if i == 0: return xs[0]
+  let d = depth(xs, i - 1)
+  return d + xs[i * 3 - 2]
+
+fn main():
+  print("{depth([1, 2, 3], 3)}")

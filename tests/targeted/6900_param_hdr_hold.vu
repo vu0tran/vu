@@ -1,0 +1,70 @@
+# attack: a read-only list parameter indexed in a function is held in a local copy of its header for the whole function: indexed after calls that grow other lists, passed on to callees and closures, a view of a slice as the argument, a list of strings, of lists, of Bools, a narrow Int list, a par loop and a lending return of an element, the same list passed twice, recursion
+# expect: output 46 10 abc|xyz 20 5 3 120 bb 3 7 13
+type P:
+  a, b: Int
+
+fn walk(ps: [P], i: Int, var out: [Int]) -> Int:
+  if i >= ps.len: return 0
+  out.push(ps[i].a)
+  out.push(ps[i].b)
+  return ps[i].a + walk(ps, i + 1, &out) + ps[i].b
+
+fn sum_view(xs: [Int]) -> Int:
+  var t = 0
+  for i in 0..xs.len: t += xs[i] * (i + 1)
+  return t
+
+fn names(ss: [Str], var acc: [Str]) -> Str:
+  for i in 0..ss.len: acc.push(ss[i] + "!")
+  return ss[0] + "|" + ss[ss.len - 1]
+
+fn grid(g: [[Int]]) -> Int:
+  var t = 0
+  for r in 0..g.len:
+    for c in 0..g[r].len: t += g[r][c]
+  return t
+
+fn flags(bs: [Bool]) -> Int:
+  var n = 0
+  for i in 0..bs.len:
+    if bs[i]: n += 1
+  return n
+
+fn by_fn(xs: [Int], f: fn(Int) -> Int) -> Int:
+  return f(xs[0]) + f(xs[xs.len - 1])
+
+fn par_sum(xs: [Int]) -> Int:
+  var out = [0] * xs.len
+  par for i in 0..xs.len:
+    out[i] = xs[i] * xs[i]
+  var t = 0
+  for v in out: t += v
+  return t
+
+fn pick(ss: [Str], i: Int) -> Str:
+  return ss[i]
+
+fn two(a: [Int], b: [Int]) -> Int:
+  return a[0] * 1 + b[b.len - 1] * 2
+
+fn main():
+  let ps = [P(1, 2), P(3, 4), P(5, 6), P(7, 8), P(9, 1)]
+  var out: [Int] = []
+  var parts: [Str] = []
+  let w = walk(ps, 0, &out)
+  parts.push("{w} {out.len}")
+  var acc: [Str] = []
+  parts.push(names(["abc", "def", "xyz"], &acc))
+  let big = [1, 2, 3, 4, 5, 6]
+  let mid = big[1..4]
+  parts.push("{sum_view(mid)}")
+  parts.push("{flags([true, false, true, true, false, true, true])}")
+  parts.push("{grid([[1], [], [2]])}")
+  parts.push("{par_sum([2, 4, 6, 8])}")
+  let ss = ["a", "bb", "c"]
+  let k = pick(ss, 1)
+  parts.push(k)
+  parts.push("{acc.len}")
+  parts.push("{by_fn([3, 9, 4], fn(x) => x)}")
+  parts.push("{two(big, big)}")
+  print(" ".join(parts))

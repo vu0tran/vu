@@ -734,7 +734,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
 # read again after each child's call: bench/pipeline's rules stage 3.83 G -> 3.58 G instructions.
 # (Not a [Bool], which may be kept as bits; an [Int] kept narrow is a vu_nl, never held.)
 fn param_hdrs(var g: G, node: Node, params: [Param]):
-  if g.is_main or node.kids.len < 2: return
+  # (Not a function with a par loop: its step function takes the parameter as the variable says, and
+  # by value the whole header went to every pass: bench/workloads/life ran 2% more instructions.)
+  if g.is_main or node.kids.len < 2 or has_par_loop(node.kids[1]): return
   for pa in params:
     if pa.is_own or pa.is_var or tkind(g, pa.ty) != "list" or pa.ty == "[Bool]": continue
     let v = lookup(g, pa.name)
@@ -746,6 +748,12 @@ fn param_hdrs(var g: G, node: Node, params: [Param]):
     g.vars[v].ptr = false
 
 # Whether e indexes the list named name (name[i]), outside closures and nested functions
+fn has_par_loop(e: Node) -> Bool:
+  if e.is_par: return true
+  for c in e.kids:
+    if has_par_loop(c): return true
+  return false
+
 fn indexes_name(e: Node, name: Str) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false
   if (e.k == "index" or e.k == "uindex") and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
