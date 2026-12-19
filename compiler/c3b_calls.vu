@@ -2909,10 +2909,14 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   if e.id in g.bulk_json and tkind(g, t) == "list":
     let plan = g.bulk_json[e.id].split("|")
     let el = inner_of(t)
-    let schema = bulk_schema(g, el, plan[1])
+    let schema = bulk_schema(g, el, plan[1], plan[2])
     if schema != "":
-      rep_note(&g, "stream JSON into a checked integer sum")
-      code = "(VU_BULK_JSON(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
+      var op = "VU_BULK_JSON"
+      if plan[2] != "":
+        op = "VU_BULK_JSON_GROUP"
+        rep_note(&g, "stream JSON into checked sums by string key")
+      else: rep_note(&g, "stream JSON into a checked integer sum")
+      code = "(" + op + "(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
   return bw_end(&g, a, b, code, rt)
 
 # vu_jenc_T / vu_jdec_T for every type that to_json / from_json use, and vu_jchk_T for the types of

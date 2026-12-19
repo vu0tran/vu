@@ -1,0 +1,14 @@
+# attack: overflow of a single group on a valid input retries checked addition in source order
+# expect: panic integer overflow
+type Item:
+  k: Str
+  n: Int
+
+fn main() throws:
+  var data: [Item] = []
+  for i in 0..10: data.push(Item("x", 999999999999999999))
+  let text = to_json(data)
+  let rows = from_json(text, [Item])?
+  var totals: {Str: Int} = {}
+  for r in rows: totals[r.k] = totals.get(r.k, 0) + r.n
+  print("{totals.len}")

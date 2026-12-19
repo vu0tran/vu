@@ -487,38 +487,89 @@ static inline __attribute__((always_inline)) bool vu_bulk_int(const uint8_t **cu
     return true;
 }
 
+static inline const uint8_t *vu_bulk_ws(const uint8_t *p, const uint8_t *end) {
+    while (p < end && *p <= 32 && vu_jisws(*p)) ++p;
+    return p;
+}
+
+/* The compact spelling is one constant-width comparison. A field token
+   includes its leading '{' or ',' and trailing colon. Never skip inside a key. */
 static inline __attribute__((always_inline)) bool vu_bulk_token(const uint8_t **cursor, const uint8_t *end, const char *key, size_t len) {
-    if ((size_t)(end - *cursor) < len || memcmp(*cursor, key, len)) return false;
-    *cursor += len;
+    const uint8_t *p = *cursor;
+    if ((size_t)(end - p) >= len && !memcmp(p, key, len)) {
+        p += len;
+    } else {
+        p = vu_bulk_ws(p, end);
+        if (p == end || *p++ != (uint8_t)key[0]) return false;
+        if (len > 1) {
+            p = vu_bulk_ws(p, end);
+            if ((size_t)(end - p) < len - 2 || memcmp(p, key + 1, len - 2)) return false;
+            p = vu_bulk_ws(p + len - 2, end);
+            if (p == end || *p++ != ':') return false;
+        }
+    }
+    *cursor = len == 1 ? p : vu_bulk_ws(p, end);
     return true;
 }
 
-static inline __attribute__((always_inline)) bool vu_bulk_ascii(const uint8_t **cursor, const uint8_t *end) {
+/* A nontrivial unused string can still be validated without decoding
+   the rest of the array. Escaped grouping keys need the full decoder. */
+static __attribute__((noinline)) bool vu_bulk_check_str(const uint8_t **cursor, const uint8_t *end) {
+    vu_jp j = {.s = *cursor, .p = *cursor, .end = end};
+    bool ok = vu_jchk_Str(&j);
+    if (ok) *cursor = j.p;
+    drop_Str(&j.err);
+    return ok;
+}
+
+static inline __attribute__((always_inline)) bool vu_bulk_str(const uint8_t **cursor, const uint8_t *end, vu_str *key) {
     const uint8_t *p = *cursor;
     if (p == end || *p++ != '"') return false;
-    while (p < end && *p != '"') {
-        if (*p < 32 || *p >= 128 || *p == '\\') return false;
-        ++p;
-    }
-    if (p == end) return false;
+    const uint8_t *start = p;
+    p = vu_jplain(p, end);
+    if (p == end || *p != '"') return !key && vu_bulk_check_str(cursor, end);
+    if (key) *key = (vu_str){(uint8_t *)start, p - start, -1};
     *cursor = p + 1;
     return true;
 }
 
-/* ROW contains one checked read per field, in declaration order. */
-#define VU_BULK_JSON(TEXT, OUT, ROW) ({ \
+/* ROW and STEP only update private state. On overflow or a parse miss
+   discard it all before retrying, so a later parse error still wins. */
+#define VU_BULK_READ(TEXT, ROW, STEP) do { \
     vu_str vu_src = (TEXT); \
-    bool vu_ok = false; \
-    if (vu_src.len >= 32 && vu_src.data[0] == '[') { \
-        const uint8_t *vu_p = vu_src.data + 1, *vu_json_end = vu_src.data + vu_src.len; \
-        int64_t vu_sum = (OUT), vu_v = 0; \
-        while ((ROW) && vu_p < vu_json_end && !__builtin_add_overflow(vu_sum, vu_v, &vu_sum)) { \
-            if (*vu_p == ']') { \
-                if (vu_p + 1 == vu_json_end) { (OUT) = vu_sum; vu_ok = true; } \
-                break; \
-            } \
-            if (*vu_p++ != ',') break; \
-        } \
+    if (vu_src.len < 32) break; \
+    const uint8_t *vu_json_end = vu_src.data + vu_src.len; \
+    const uint8_t *vu_p = vu_bulk_ws(vu_src.data, vu_json_end); \
+    if (vu_p == vu_json_end || *vu_p++ != '[') break; \
+    int64_t vu_v = 0; \
+    for (;;) { \
+        vu_p = vu_bulk_ws(vu_p, vu_json_end); \
+        if (!(ROW)) break; \
+        vu_p = vu_bulk_ws(vu_p, vu_json_end); \
+        if (vu_p == vu_json_end) break; \
+        STEP; \
+        if (*vu_p == ']') { vu_ok = vu_bulk_ws(vu_p + 1, vu_json_end) == vu_json_end; break; } \
+        if (*vu_p++ != ',') break; \
     } \
+} while (0)
+
+#define VU_BULK_JSON(TEXT, OUT, ROW) ({ \
+    bool vu_ok = false; \
+    int64_t vu_sum = (OUT); \
+    VU_BULK_READ(TEXT, ROW, if (__builtin_add_overflow(vu_sum, vu_v, &vu_sum)) break); \
+    if (vu_ok) (OUT) = vu_sum; \
+    vu_ok; \
+})
+
+/* The map copies each distinct key on insertion, in first-seen order. */
+#define VU_BULK_JSON_GROUP(TEXT, OUT, ROW) ({ \
+    bool vu_ok = false; \
+    vu_str vu_key = {0}; \
+    M3_StrInt vu_groups = {0}; \
+    VU_BULK_READ(TEXT, ROW, { \
+        int64_t *vu_slot = vu_mslot_M3_StrInt(&vu_groups, &vu_key, 0, false); \
+        if (__builtin_add_overflow(*vu_slot, vu_v, vu_slot)) break; \
+    }); \
+    if (vu_ok) (OUT) = vu_groups; else drop_M3_StrInt(&vu_groups); \
     vu_ok; \
 })
