@@ -1,0 +1,28 @@
+# attack: template functions (one interpolated return) called inside interpolations, s += and print: copies appending in place
+# expect: output a12.34|2024-03-05|0.05|x-7|[ab]|0.00/-1.-5|12.34
+type D:
+  y, m, d: Int
+
+fn money(c: Int) -> Str:
+  return "{c / 100}.{c % 100:02}"
+
+fn date(x: D) -> Str:
+  let t = x.y + 0
+  return "{t:04}-{x.m:02}-{x.d:02}"
+
+fn neg(n: Int) -> Str:
+  if n < 0: return "-{-n}"
+  return "{n}"
+
+fn wrap(own s: Str) -> Str:
+  return "[{s}]"
+
+fn main():
+  var s = "a{money(1234)}|{date(D(2024, 3, 5))}"
+  s += "|{money(5)}"
+  s += "|x" + neg(-7)
+  s += "|" + wrap("a" + "b")
+  s += "|"
+  s += money(0)
+  s += "/{money(-105)}"
+  print(s + "|" + money(1234))

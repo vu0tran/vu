@@ -734,6 +734,9 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
     if fmt_padded(&g, part):
       sl.push(fmt_pad_piece(&g, part, tv))
       continue
+    if tf_call(g, x):
+      sl.push(tf_piece(&g, x, tv))
+      continue
     if probe_type(&g, x) == "Str":
       let b = bw_begin(&g, x, "")
       let r = bw_end(&g, x, b, "vu_str_cat(&" + tv + ", &" + b.code + ")", "~void")
@@ -744,6 +747,48 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
+
+# Whether x calls a template function (tf_prepare in c5_build.vu) by its name, with plain arguments
+fn tf_call(g: G, x: Node) -> Bool:
+  if g.tf_ok.len == 0 or x.k != "call" or x.kids.len == 0 or x.kids[0].k != "name": return false
+  let f = x.kids[0].name
+  if not (f in g.tf_ok) or lookup(g, f) >= 0: return false
+  for k in 1..x.kids.len:
+    if x.kids[k].k != "arg" or x.kids[k].name != "" or x.kids[k].flag: return false
+  return true
+
+# The statement appending template call x's string to target: its copy fn_f__tf(&target, ...) called
+# with the arguments the call's own C passes (that C made as usual, then its call renamed), or, when
+# the call's C isn't a plain call of fn_f (another copy of it was picked), the string made, appended
+# and dropped.
+fn tf_piece(var g: G, x: Node, target: Str) -> Str:
+  let f = x.kids[0].name + ""
+  let code = value(&g, x, "Str").code
+  let call = "fn_" + f + "("
+  var lead = "fn_" + f + "__tf(&" + target
+  var out = ""
+  if code.startswith(call) and code.endswith(")"):
+    let rest = code[call.len..code.len]
+    if not rest.startswith(")"): lead += ", "
+    out = lead + rest + ";"
+  elif code.startswith("({{") and code.endswith("; }})"):
+    # ({ ... vu_str _tR = fn_f(args); ... _tR; })
+    let body = code[0..code.len - 4]
+    let sp = find_last(body, " ")
+    let tr = body[sp + 1..body.len]
+    let pat = "vu_str " + tr + " = " + call
+    let at = find_last(code, pat)
+    if at > 0 and tr.len > 0 and is_name_start(tr[0]):
+      let rest = code[at + pat.len..sp + 1]
+      if not rest.startswith(")"): lead += ", "
+      out = code[0..at] + lead + rest + "}});"
+  if out != "":
+    if not (f in g.tf_done):
+      g.tf_done[f] = true
+      g.tf_want.push(f)
+    return out
+  let tv = tmp(&g)
+  return "{{ vu_str " + tv + " = " + code + "; vu_str_cat(&" + target + ", &" + tv + "); drop_Str(&" + tv + "); }}"
 
 # Whether interpolation part is aligned or padded by characters (vu_str_fmt_at): a Str with a width or
 # a precision, or anything with an alignment ({s:>8}, {n:*^9}). Other specs are printf's (fmt_one).

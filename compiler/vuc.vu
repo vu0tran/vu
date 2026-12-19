@@ -5677,6 +5677,10 @@ type G:
   rs_want: [Str] = []        # those whose copy writing into the caller's buffer is used (fn_f__rs: gen_rs_copies)
   rs_done: {Str: Bool} = {}
   rs_out: Int = 0            # making such a copy: its returns write vu_o[0..n]
+  tf_ok: {Str: Bool} = {}    # a template function: returns Str, every return a string literal, one interpolated (tf_prepare)
+  tf_want: [Str] = []        # those whose copy appending to the caller's string is used (fn_f__tf: gen_tf_copies)
+  tf_done: {Str: Bool} = {}
+  tf_on: Bool = false        # making such a copy: its returns append to *vu_out
   vr_ok: {Str: Bool} = {}    # a function returning Str that returns a parameter's string somewhere (vr_prepare)
   vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown)
   vr_want: [Str] = []        # those whose lending copy is used (fn_f__v: gen_vr_copies)
@@ -8918,6 +8922,9 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
     if fmt_padded(&g, part):
       sl.push(fmt_pad_piece(&g, part, tv))
       continue
+    if tf_call(g, x):
+      sl.push(tf_piece(&g, x, tv))
+      continue
     if probe_type(&g, x) == "Str":
       let b = bw_begin(&g, x, "")
       let r = bw_end(&g, x, b, "vu_str_cat(&" + tv + ", &" + b.code + ")", "~void")
@@ -8928,6 +8935,48 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
+
+# Whether x calls a template function (tf_prepare in c5_build.vu) by its name, with plain arguments
+fn tf_call(g: G, x: Node) -> Bool:
+  if g.tf_ok.len == 0 or x.k != "call" or x.kids.len == 0 or x.kids[0].k != "name": return false
+  let f = x.kids[0].name
+  if not (f in g.tf_ok) or lookup(g, f) >= 0: return false
+  for k in 1..x.kids.len:
+    if x.kids[k].k != "arg" or x.kids[k].name != "" or x.kids[k].flag: return false
+  return true
+
+# The statement appending template call x's string to target: its copy fn_f__tf(&target, ...) called
+# with the arguments the call's own C passes (that C made as usual, then its call renamed), or, when
+# the call's C isn't a plain call of fn_f (another copy of it was picked), the string made, appended
+# and dropped.
+fn tf_piece(var g: G, x: Node, target: Str) -> Str:
+  let f = x.kids[0].name + ""
+  let code = value(&g, x, "Str").code
+  let call = "fn_" + f + "("
+  var lead = "fn_" + f + "__tf(&" + target
+  var out = ""
+  if code.startswith(call) and code.endswith(")"):
+    let rest = code[call.len..code.len]
+    if not rest.startswith(")"): lead += ", "
+    out = lead + rest + ";"
+  elif code.startswith("({{") and code.endswith("; }})"):
+    # ({ ... vu_str _tR = fn_f(args); ... _tR; })
+    let body = code[0..code.len - 4]
+    let sp = find_last(body, " ")
+    let tr = body[sp + 1..body.len]
+    let pat = "vu_str " + tr + " = " + call
+    let at = find_last(code, pat)
+    if at > 0 and tr.len > 0 and is_name_start(tr[0]):
+      let rest = code[at + pat.len..sp + 1]
+      if not rest.startswith(")"): lead += ", "
+      out = code[0..at] + lead + rest + "}});"
+  if out != "":
+    if not (f in g.tf_done):
+      g.tf_done[f] = true
+      g.tf_want.push(f)
+    return out
+  let tv = tmp(&g)
+  return "{{ vu_str " + tv + " = " + code + "; vu_str_cat(&" + target + ", &" + tv + "); drop_Str(&" + tv + "); }}"
 
 # Whether interpolation part is aligned or padded by characters (vu_str_fmt_at): a Str with a width or
 # a precision, or anything with an alignment ({s:>8}, {n:*^9}). Other specs are printf's (fmt_one).
@@ -21066,6 +21115,18 @@ fn s_return(var g: G, n: Node) -> Bool:
     emit(&g, "return;")
     close(&g)
     return true
+  if g.tf_on and ret == "Str" and n.kids[0].k == "str":
+    # (a template function's copy, gen_tf_copies: the pieces appended to the caller's string, then the drops)
+    open(&g, "{{")
+    let x = n.kids[0]
+    if all_text(x):
+      let text = text_of(x)
+      if text.len > 0: emit(&g, "vu_str_room(vu_out, {text.len}); vu_str_put(vu_out, (const uint8_t *)" + cstr(text) + ", {text.len});")
+    else: append_interp(&g, x, "(*vu_out)")
+    emit_drops_from(&g, 0)
+    emit(&g, "return;")
+    close(&g)
+    return true
   var lent = ""
   if g.vr_on and ret == "Str" and not g.fails and g.boxret == "":
     let x = n.kids[0]
@@ -28587,6 +28648,23 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
   if rhs.k == "bin" and rhs.op == "+":
     let ops = str_chain(&g, rhs)
     if ops.len < 2: return false
+    var any_tf = false
+    for x in ops:
+      if tf_call(g, x): any_tf = true
+    if any_tf:
+      # (a template function's call among them: each piece appended in turn, the call's by its copy, tf_piece)
+      var sl: [Str] = []
+      for x in ops:
+        if x.k == "str" and all_text(x):
+          let text = text_of(x)
+          if text.len > 0: sl.push("vu_str_room(&" + target + ", {text.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(text) + ", {text.len});")
+        elif tf_call(g, x): sl.push(tf_piece(&g, x, target))
+        else:
+          let b = bw_begin(&g, x, "")
+          let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
+          sl.push(r.code + ";")
+      emit(&g, "{{ " + join(sl, " ") + " }}")
+      return true
     # (a literal piece is put with its length known to the C compiler, with no temporary)
     var bs: [Bw] = []
     var lit: [Bool] = []
@@ -28629,6 +28707,11 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
   if rhs.k == "str" and not all_text(rhs):
     append_interp(&g, rhs, target)
     return true
+  if tf_call(g, rhs):
+    # (s += f(x) of a template function: its pieces appended to s, tf_piece)
+    let tc = tf_piece(&g, rhs, target)
+    emit(&g, tc)
+    return true
   return false
 
 # s += "...{x}...": each piece put into s
@@ -28640,6 +28723,8 @@ fn append_interp(var g: G, rhs: Node, target: Str):
     let sp = part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str"
     plain.push(sp)
     if part.k != "text" and not sp: all_plain = false
+    # (a template function's call appends its own pieces: tf_piece)
+    if part.k != "text" and sp and tf_call(g, part.kids[0]): all_plain = false
   # (at most APPEND_PIECES_MAX pieces that aren't text: each one's borrow wraps the call in another
   # ({ ... }), and the seed is compiled without -fbracket-depth, whose default limit is 256)
   var nvals = 0
@@ -28657,6 +28742,9 @@ fn append_interp(var g: G, rhs: Node, target: Str):
     let x = part.kids[0]
     if not plain[pi] and fmt_padded(&g, part):
       sl.push(fmt_pad_piece(&g, part, target))
+      continue
+    if plain[pi] and tf_call(g, x):
+      sl.push(tf_piece(&g, x, target))
       continue
     if plain[pi]:
       let b = bw_begin(&g, x, "")
@@ -35005,6 +35093,55 @@ fn rs_returns(e: Node, var n: Int, var ok: Bool):
     n = e.kids[0].kids.len
   for c in e.kids: rs_returns(c, &n, &ok)
 
+# ---- Template functions
+# A function returning Str (not failing, generic, extern or main) whose every return is a string
+# literal, at least one of them with {interpolations}, and whose body has no loop, closure, nested
+# function or task (date(d) -> "{y:04}-{m:02}-{dd:02}", money(c) -> "{c / 100}.{c % 100:02}"). Where
+# a call of it is a piece of another interpolation or of s += ..., its copy fn_f__tf(vu_str *vu_out,
+# f's parameters) is called instead: its returns append their pieces to the caller's string (tf_on:
+# s_return), so no string of its own is made, copied and freed (tf_piece).
+const TF_MAX_NODES = 300
+
+fn tf_prepare(var g: G, items: [Node]):
+  if g.memo == "train": return
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii: continue
+    if g.fns[it.name].fails or g.fns[it.name].ret != "Str": continue
+    var count = 0
+    var interp = false
+    if tf_body_ok(it.kids[1], &count, &interp) and interp and count <= TF_MAX_NODES: g.tf_ok[it.name] = true
+
+fn tf_body_ok(e: Node, var count: Int, var interp: Bool) -> Bool:
+  count += 1
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "while" or k == "range" or k == "each" or k == "select" or k == "compr" or k == "try" or k == "fail" or k == "break" or k == "continue": return false
+  if k == "return":
+    if e.kids.len != 1 or e.kids[0].k != "str": return false
+    if not all_text(e.kids[0]): interp = true
+  for c in e.kids:
+    if not tf_body_ok(c, &count, &interp): return false
+  return true
+
+# fn_f__tf(vu_str *vu_out, f's parameters): f with its returns appending to *vu_out (tf_on: s_return)
+fn gen_tf_copies(var g: G, items: [Node], var ti: Int):
+  while ti < g.tf_want.len:
+    let name = g.tf_want[ti] + ""
+    ti += 1
+    g.tf_on = true
+    gen_fn(&g, items, name)
+    g.tf_on = false
+    let sig = g.sigs.pop()
+    let body = g.bodies.pop()
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    let ps = sig[at + head.len..sig.len - 1]
+    var np = "vu_str *vu_out"
+    if ps != "void": np = np + ", " + ps
+    g.sigs.push("static void fn_" + name + "__tf(" + np + ")")
+    g.bodies.push(body)
+
 # fn_f__rs(T *vu_o, f's parameters): f with its returns writing into vu_o (rs_out: s_return)
 fn gen_rs_copies(var g: G, items: [Node], var ri: Int):
   while ri < g.rs_want.len:
@@ -37826,9 +37963,10 @@ fn pbuild_ok(g: G) -> Bool:
 # The lengths of what build's queue grows, merged by pbuild: [sigs, bodies, types, cp_types, jtypes,
 # vf_fns, rs_want, vl_want, vr_want, spawned, fn_queue, nc_keys, struct_order, lam_ids, kspecs, fgen,
 # lam_syms, thunks, eq_types, err_enums], and the program's counts of functions made from blocks
-# (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq)
+# (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq),
+# then tf_want
 fn pb_lens(g: G) -> [Int]:
-  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs]
+  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.tf_want.len]
 
 # The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
 fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
@@ -38137,6 +38275,10 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vf_fns[k] in g.vf_set):
       g.vf_set[w.vf_fns[k]] = true
       g.vf_fns.push(w.vf_fns[k] + "")
+  for k in a[24]..b[24]:
+    if not (w.tf_want[k] in g.tf_done):
+      g.tf_done[w.tf_want[k]] = true
+      g.tf_want.push(w.tf_want[k] + "")
   for k in a[6]..b[6]:
     if not (w.rs_want[k] in g.rs_done):
       g.rs_done[w.rs_want[k]] = true
@@ -38243,6 +38385,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     len_prepare(&g, items)
     nl_prepare(&g, items)
     rs_prepare(&g, items)
+    tf_prepare(&g, items)
     onecall_prepare(&g, items)
     vr_prepare(&g, items)
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
@@ -38277,15 +38420,19 @@ fn build(var g: G, items: [Node]) -> [Str]:
   var ri = 0
   var wi = 0
   var li = 0
+  var ti = 0
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
   gen_tried_copies(&g, items, &vi)
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
