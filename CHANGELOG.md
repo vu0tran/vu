@@ -182,6 +182,29 @@ answer taken as found when it is past 0) fails 6947. Passing with_groups `full` 
 was not caught: it only matters for a match too long for the backtracker (the VM's fallback), which
 6947 doesn't reach.
 
+**Optional structs into the caller's slot.** `if m = f(...)` (or `while`), where f returns an optional
+struct, got a box from f's thread-local free list and gave it back after the block. Now the caller
+declares the struct zeroed in its frame and calls f's copy fn_f__o with its address: a return of a
+struct made there writes it into the slot (no box), a return of another such function's call passes
+the slot on, and anything else (a local, a parameter's copy) moves its box's contents into the slot and
+releases the box. The slot is the hidden variable that owns the result and is dropped as a struct after
+the block; m points into it as it pointed into the box, and a binding is never moved, so nothing else
+can own it. Only for structs whose zeroed value drops to nothing (Strs, lists, optionals, structs and
+enums with no cycle and no map: what a nil result leaves there is dropped as it is), functions that
+don't fail, aren't generic or C, and are at most 200 nodes (os_prepare: the copy is a second copy of
+the function; std/re's vm_search and search_from stay out). A box the copy returns anyway is moved in by
+the caller too. The pipeline 26.60G -> 26.49G (re.search, re.fullmatch and the JSON decoder's
+parse_line); the micro program's 3M fullmatch calls 0.880G -> 0.799G and 1M searches 3.02G -> 3.01G. Of the other 218 bench programs
+only the pipeline uses it (their C is the same but for file paths). Attack: targeted 6948 (every kind
+of return; if, if var changing it in place, while, with a condition, else, break, continue; nested
+and recursive; in a task and a par loop; Strs, lists, an optional struct and an enum inside; against
+Python), 6949 (copied out into a list, an outer variable and a return; a generic struct; a method-style
+call; a closure reading the binding; the same function in its own argument), memory/opt_struct_slot
+(80 rounds of 4000 calls on the main thread and in a par loop: resident memory must not grow). Taking
+out both moves of a returned box into the slot made memory/opt_struct_slot grow from 30 MB to 378 MB
+(the leak; this Mac's sanitizers have no LeakSanitizer); declaring the slot without zeroing it made 6948
+crash under ASan. Nothing found in the change itself.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19

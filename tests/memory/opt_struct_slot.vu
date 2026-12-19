@@ -1,0 +1,50 @@
+# Optional structs written into the caller's slot (fn_f__o, os_slot in c4_stmt.vu): a struct made at
+# the return, one returned from a local (a box moved into the slot), one from another such function,
+# and nil, bound by if round after round, on the main thread and in a par loop: resident memory must
+# not grow (a result the slot didn't take over would leak its box and its 2 KB string every call).
+from memrss import rss_kb
+
+type Big:
+  s: Str
+  xs: [Int]
+  t: Big2?
+
+type Big2:
+  name: Str
+
+fn pad(c: Str) -> Str:
+  var s = ""
+  for k in 0..2000: s += c
+  return s
+
+fn mk(i: Int) -> Big:
+  return Big("{i}" + pad("x"), [i, i + 1, i + 2, i + 3], Big2("n{i}"))
+
+fn get(i: Int) -> Big?:
+  if i % 4 == 0: return Big("lit" + pad("y"), [i], nil)
+  if i % 4 == 1:
+    let b = mk(i)
+    return b
+  if i % 4 == 2: return get2(i)
+  return nil
+
+fn get2(i: Int) -> Big?:
+  var keep = mk(i + 1)
+  keep.xs.push(9)
+  return keep
+
+fn main(fs: Fs, os: Os):
+  var first = 0
+  var total = 0
+  for round in 0..80:
+    for i in 0..4000:
+      if b = get(i): total += b.s.len + b.xs.len
+    var lens = [0] * 256
+    par for i in 0..256:
+      if b = get(i): lens[i] = b.s.len
+    for v in lens: total += v
+    if round == 5: first = rss_kb(fs, os)
+  let last = rss_kb(fs, os)
+  if total == 0: print("nothing found")
+  elif last > first + 20000: print("grew from {first} KB to {last} KB")
+  else: print("ok")

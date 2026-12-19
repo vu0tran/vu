@@ -4410,6 +4410,7 @@ fn s_return(var g: G, n: Node) -> Bool:
       let c = value(&g, x, "Str")
       g.vr_ids.remove(x.id)
       lent = c.code
+  if g.os_out != "" and lent == "" and not g.fails and g.boxret == "" and g.rs_out == 0 and tkind(g, ret) == "opt" and inner_of(ret) == g.os_out: return os_return(&g, n)
   var lty = "Str"
   if g.vl_on and lent == "" and tkind(g, ret) == "list" and not g.fails and g.boxret == "":
     # (a lending copy, gen_vl_copies: a slice is a view of the parameter's list, a lending function's
@@ -4435,6 +4436,58 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
   elif g.boxret != "": emit(&g, "VU_SLOT_LATE(" + g.boxret + ", vu_bn); *vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
+  close(&g)
+  return true
+
+# ---- Results into the caller's slot
+# `if v = f(...)` (or while) where f returns an optional struct that os_struct (c5_build.vu) allows:
+# the struct goes into a slot here, declared zeroed (T s = {0}), through f's copy fn_f__o, which writes
+# it to *vu_out and returns vu_out, or NULL for nil, instead of a pointer to a box of its own. The slot is
+# the hidden variable that owns the result and is dropped as a struct after the block (a zeroed one drops
+# nothing). v points into it as it would into the box: it's a binding, never moved, so the struct stays
+# there. A box the copy returns anyway (a return of something else) moves into the slot and is released.
+# The slot's C name, or "" when the call isn't one (then nothing is declared).
+fn os_slot(var g: G, call: Node) -> Str:
+  if call.k != "call" or g.probing > 0: return ""
+  let t = probe_type(&g, call)
+  if tkind(g, t) != "opt" or opt_inline(g, t): return ""
+  let s = inner_of(t)
+  if tkind(g, s) != "struct": return ""
+  var path: {Str: Bool} = {}
+  if not drop_flat(g, s, &path) or os_has_map(g, s, 0): return ""
+  let slot = tmp(&g)
+  emit(&g, ct(g, s) + " " + slot + " = {{0}};")
+  g.os_ids[call.id] = "&" + slot
+  g.os_hit = 0
+  return slot
+
+# A return in a function's fn_f__o copy (gen_os_copies): a struct made here goes straight into *vu_out;
+# a call of another such function hands it vu_out; anything else that is a box moves into *vu_out
+fn os_return(var g: G, n: Node) -> Bool:
+  let ret = g.ret + ""
+  let s = g.os_out + ""
+  let x = n.kids[0]
+  let rv = tmp(&g)
+  if x.k == "call" and probe_type(&g, x) == s:
+    let c = stmt_value(&g, x, s)
+    open(&g, "{{")
+    emit(&g, ct(g, s) + " " + rv + " = " + c.code + ";")
+    g.main_exit = g.run_once
+    emit_drops_from(&g, 0)
+    g.main_exit = false
+    emit(&g, "*vu_out = " + rv + "; return vu_out;")
+    close(&g)
+    return true
+  if x.k == "call": g.os_ids[x.id] = "vu_out"
+  let c = stmt_value(&g, x, ret)
+  if x.k == "call": g.os_ids.remove(x.id)
+  open(&g, "{{")
+  emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
+  g.main_exit = g.run_once
+  emit_drops_from(&g, 0)
+  g.main_exit = false
+  emit(&g, "if (" + rv + " && " + rv + " != vu_out) {{ *vu_out = *" + rv + "; vu_release_" + box_name(g, s) + "(" + rv + "); " + rv + " = vu_out; }}")
+  emit(&g, "return " + rv + ";")
   close(&g)
   return true
 
@@ -5195,15 +5248,34 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   # (if v = opt and cond: kids[0] is a "letand": the optional, then the condition, read with v bound)
   let la = n.kids[0].k == "letand"
   var r = GR("", "", no_place())
-  if la: r = gen(&g, n.kids[0].kids[0], "")
-  else: r = gen(&g, n.kids[0], "")
+  # (a call whose optional struct can go into a slot here: os_slot)
+  var os = ""
+  var cid = n.kids[0].id
+  if la:
+    cid = n.kids[0].kids[0].id
+    os = os_slot(&g, n.kids[0].kids[0])
+    r = gen(&g, n.kids[0].kids[0], "")
+  else:
+    os = os_slot(&g, n.kids[0])
+    r = gen(&g, n.kids[0], "")
+  if os != "": g.os_ids.remove(cid)
   let t = r.ty
   var word = "if"
   if n.op == "while": word = "while"
   if tkind(g, t) != "opt": err(g, n.line, "'" + word + " " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
   let inl = opt_inline(g, t)
-  if not r.p.ok:
+  if not r.p.ok and os != "" and g.os_hit == cid:
+    # (the call wrote its result into the slot, which owns it, or returned nil; a box it returned
+    # anyway moves in)
+    let st = inner_of(t)
+    let hv = new_var(&g, "$", st, os, "local", false, false, n.line)
+    order_push(&g, hv)
+    subj = tmp(&g)
+    emit(&g, ct(g, t) + " " + subj + " = " + r.code + ";")
+    emit(&g, "if (" + subj + " && " + subj + " != &" + os + ") {{ " + os + " = *" + subj + "; vu_release_" + box_name(g, st) + "(" + subj + "); " + subj + " = &" + os + "; }}")
+  elif not r.p.ok:
+    if os != "": emit(&g, "(void)" + os + ";")
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
