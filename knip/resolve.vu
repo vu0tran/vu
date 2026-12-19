@@ -253,8 +253,14 @@ fn load_file(var r: Resolver, fs: Fs, p: Str) -> Str:
     for a in al:
       if real_file(&r, fs, base + a): return base + a
   elif real_file(&r, fs, p): return p + ""
+  # For a missing extension, each candidate is in the same directory.
+  # Avoid rebuilding the full path just to ask whether a name is present.
+  let dir = dirname(p)
+  let leaf = basename(p)
+  load_listing(&r, fs, dir)
   for e in all_exts(r):
-    if real_file(&r, fs, p + e): return p + e
+    if e.find("/") >= 0 or leaf + e in r.dirs[dir]:
+      if real_file(&r, fs, p + e): return p + e
   return ""
 
 fn load_dir(var r: Resolver, fs: Fs, p: Str) -> Str:
@@ -441,8 +447,32 @@ fn pkg_name(spec: Str) -> Str:
   if sl < 0: return spec + ""
   return spec[0..sl]
 
+# Skip node_modules listings already known to contain no candidate. A scoped
+# package is looked up inside node_modules/@scope, so cache that listing
+# separately. Never infer its contents from the listing of its parent.
+fn package_start(var r: Resolver, fs: Fs, name: Str, from_dir: Str) -> Str:
+  if from_dir == "" or from_dir == "." or from_dir.startswith(".."): return from_dir + ""
+  let i = name.find("/")
+  var sub = "node_modules"
+  if i >= 0:
+    if i == 0 or name.find("/", i + 1) >= 0: return from_dir + ""
+    sub += "/" + name[0..i]
+  let leaf = name[i + 1..name.len]
+  if leaf == "" or leaf == "." or leaf == "..": return from_dir + ""
+  let key = "n\0" + from_dir + "\0" + sub
+  if key in r.memo: return r.memo[key] + ""
+  var d = from_dir
+  while d != "" and d != ".":
+    let dir = join(d, sub)
+    load_listing(&r, fs, dir)
+    if r.dirs[dir].len != 0: break
+    d = dirname(d)
+  r.memo[key] = d + ""
+  return d
+
 # The folder of package name as seen from dir (node_modules here or above), or "".
-fn find_package(var r: Resolver, fs: Fs, name: Str, from_dir: Str) -> Str:
+fn find_package(var r: Resolver, fs: Fs, name: Str, start: Str) -> Str:
+  let from_dir = package_start(&r, fs, name, start)
   let key = "p\0{r.ws_pkgs.len}\0" + from_dir + "\0" + name
   if key in r.memo: return r.memo[key] + ""
   let res = find_package_u(&r, fs, name, from_dir)
@@ -587,7 +617,7 @@ fn ws_for_c(var r: Resolver, dir: Str) -> Int:
 fn ws_for(r: Resolver, dir: Str) -> Int:
   for k in 0..r.wsi.len:
     let d = r.wsi[k].dir
-    if d == "" or dir == d or dir.startswith(d + "/"): return k
+    if d == "" or in_scope(dir, d): return k
   return -1
 
 # A built file mapped to its source (getModuleSourcePathHandler): dist/x.js -> src/x.ts when the
@@ -642,21 +672,20 @@ fn to_source_u(var r: Resolver, fs: Fs, f: Str) -> Str:
         break
   return f + ""
 
+fn in_scope(dir: Str, scope: Str) -> Bool:
+  return dir.startswith(scope) and (dir.len == scope.len or dir[scope.len] == '/')
+
 # knip's path mappings whose scope holds the folder, the most specific scope first
 fn scoped_paths(pm: [PathMap], spec: Str, dir: Str) -> [Str]:
   var idx: [Int] = []
   for k in 0..pm.len:
     let m = pm[k]
-    if m.scope != "" and dir != m.scope and not dir.startswith(m.scope + "/"): continue
+    if m.scope != "" and not in_scope(dir, m.scope): continue
     idx.push(k)
   idx.sort(by: fn(x, y) => pm[x].scope.len > pm[y].scope.len)
   var out: [Str] = []
   for k in idx:
-    var one: [PathMap] = []
-    var vals: [Str] = []
-    for v in pm[k].values: vals.push(v + "")
-    one.push(PathMap(pm[k].prefix + "", pm[k].wildcard, vals, ""))
-    for c in mapped_paths(one, spec): out.push(c)
+    mapped_candidates(pm[k], spec, &out)
   return out
 
 fn file_res(p: Str) -> Res:
@@ -670,24 +699,19 @@ fn pkg_from_path(p: Str) -> Str:
   while rest.find("node_modules/") >= 0: rest = rest[rest.find("node_modules/") + 13..rest.len]
   return pkg_name(rest)
 
+fn mapped_candidates(m: PathMap, spec: Str, var cands: [Str]):
+  if m.wildcard:
+    if not spec.startswith(m.prefix): return
+  elif spec != m.prefix: return
+  for v in m.values:
+    let st = v.find("*")
+    if m.wildcard and st >= 0:
+      cands.push(norm(v[0..st] + spec[m.prefix.len..spec.len] + v[st + 1..v.len]))
+    else: cands.push(norm(v))
+
 fn mapped_paths(pm: [PathMap], spec: Str) -> [Str]:
   var cands: [Str] = []
-  for m in pm:
-    var hit = false
-    var captured = ""
-    if m.wildcard:
-      if spec.startswith(m.prefix):
-        hit = true
-        captured = spec[m.prefix.len..spec.len]
-    elif spec == m.prefix: hit = true
-    if hit:
-      for v in m.values:
-        let st = v.find("*")
-        # (a target without '*' is used as it is)
-        var mapped = v + ""
-        if st >= 0: mapped = v[0..st] + captured + v[st + 1..v.len]
-        if not m.wildcard: mapped = v + ""
-        cands.push(norm(mapped))
+  for m in pm: mapped_candidates(m, spec, &cands)
   return cands
 
 fn try_paths(var r: Resolver, fs: Fs, ti: Int, spec: Str) -> Str:

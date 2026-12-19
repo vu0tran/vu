@@ -21892,6 +21892,24 @@ and forced, the same value. The memo suite 30 of 30 (each test plain, cached, un
 C check; TSan for the threaded ones), the targeted tests matching memo, fj, fork, recur, pure, once
 and comptime 110 of 110. `memo_ccheck.py` now expects three parts for each cached function.
 
+## vknip package lookup and config loading
+
+vknip now remembers which ancestor to start searching for packages in each folder and scope.
+It skips empty listings, checks extension candidates against the directory listing, and applies
+path mappings without copying each map. In 11 alternating runs of a synthetic 120,000-lookup
+test across 3,000 folders, the median fell from 123.0 ms to 21.8 ms with the same checksum.
+On a large workspace the full scan showed no consistent speedup from this change.
+
+The first comparison exposed two differences from Knip 6.16. An older jiti in a parent
+folder could break TypeScript config loading, and a gitignore pattern ending in `/*` hid
+unresolved imports below its direct children. vknip now prefers Knip's own jiti and handles
+that pattern at one level in 6.16 mode. Regenerating the loader preserves config dependency
+tracking and produces identical source on a second run.
+
+The next round matched the installed Knip's report and exit code on the same workspace.
+The resolver passed normal and sanitizer checks. All 15 config cache checks passed and
+271 generated cases matched a build with the same compatibility fixes and the old resolver.
+
 ## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
 
 On this M1 Max, vknip on the generated monorepo (`knip/test/genmono.py DIR 100 300 0`: 32,944 files,
