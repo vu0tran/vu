@@ -3399,7 +3399,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
       # a small plain struct: copied into a local at entry, so the C compiler can keep its fields in
       # registers (read through the pointer, a comparison closure branched on loads it couldn't move:
       # bench/design/hof2 0.42 s -> 0.32 s)
-      pcopies.push("    const " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
+      pcopies.push("    " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
       let cv = new_var(&g, pname, t, "vl_" + pname, "param", false, false, e.kids[0].kids[i].line)
       declare(&g, cv)
       continue
