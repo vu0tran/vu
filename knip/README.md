@@ -110,9 +110,10 @@ vknip reads the configuration knip reads, from the same places, in the same orde
 `knip.jsonc`, `.knip.json`, `.knip.jsonc`, `knip.ts`, `knip.js`, `knip.config.ts`, `knip.config.js`
 (and the other extensions knip accepts), the `knip` field of package.json, or `--config FILE`. A
 JavaScript or TypeScript configuration runs in node, as in knip: vknip keeps node processes for the
-whole run, which import each file with the project's jiti (or the one installed next to its knip, or
-any `jiti@2` in `node_modules/.pnpm`, looked for from the project's folder, then the working one;
-native `import()` without one) and send the result back as JSON. A config that exports a function is
+whole run. They look for jiti from the installed knip package first, then from the project,
+then under `node_modules/.pnpm` for `jiti@2`. With `--directory` they try the project folder
+before repeating the search from the working folder. If no jiti is available they use native
+`import()`. The workers return the result as JSON. A config that exports a function is
 called (with knip's argument), and a promise is awaited. Load errors are reported as knip reports
 them, and what a config prints is printed where knip would load it. The configs found up front are
 loaded by up to 4 processes at once (`--jobs`, else the cores), started while vknip reads the project
@@ -692,6 +693,19 @@ that's the disk, not vknip.
   wasn't measured; the machine had about 2 GB free).
 
 ## Tests
+
+From the repository root, run the resolver and config loading checks without installing npm packages.
+
+```sh
+./vu run knip/test/resolvetest.vu
+mkdir -p out
+./vu build knip/vknip.vu -o out/vknip
+VKNIP="$PWD/out/vknip" python3 knip/test/loader_resolution.py
+```
+
+To time 120,000 package lookups in isolation, build
+`./vu build --release knip/test/bench_resolve.vu -o out/bench_resolve` and run
+`time out/bench_resolve`. The program prints the sum of the resolved path lengths.
 
 `test/` has the scripts: `cmp_corpus.py` compares real projects with knip (`WORK=dir`, knip's output
 cached in `dir/ref`), `fetch_corpus.sh` clones `corpus.txt` (and installs and sets up the framework
