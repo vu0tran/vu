@@ -1,0 +1,31 @@
+# attack: sort(by:) on several threads at once (a par loop sorting rows of a list of lists, each past 4096 elements), then one list big enough that its half buffer is a big buffer's slot
+# expect: output 0 0
+fn main():
+  var rows: [[(Int, Str, Int)]] = []
+  for r in 0..8:
+    var row: [(Int, Str, Int)] = []
+    var x = r + 1
+    for i in 0..6000 + r * 999:
+      x = x *% 6364136223846793005 +% 1442695040888963407
+      row.push(((x >>> 33) % 100, "r{r}i{i}", i))
+    rows.push(row)
+  par for r in 0..rows.len:
+    rows[r].sort(by: fn(a, b) => a.0 < b.0)
+  var bad = 0
+  for row in rows:
+    for i in 1..row.len:
+      if row[i - 1].0 > row[i].0: bad += 1
+      if row[i - 1].0 == row[i].0 and row[i - 1].2 > row[i].2: bad += 1
+      if not row[i].1.endswith("i{row[i].2}"): bad += 1
+  var big: [(Int, Int, Int, Int)] = []
+  var y = 9
+  for i in 0..700000:
+    y = y *% 6364136223846793005 +% 1442695040888963407
+    big.push(((y >>> 33) % 5000, i, i * 2, 1))
+  big.sort(by: fn(a, b) => a.0 > b.0)
+  var bad2 = 0
+  for i in 1..big.len:
+    if big[i - 1].0 < big[i].0: bad2 += 1
+    if big[i - 1].0 == big[i].0 and big[i - 1].1 > big[i].1: bad2 += 1
+    if big[i].2 != 2 * big[i].1: bad2 += 1
+  print("{bad} {bad2}")

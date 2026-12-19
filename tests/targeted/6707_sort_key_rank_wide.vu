@@ -1,0 +1,53 @@
+# attack: sort(key:) of 56- and 64-byte records (half of them fit beside 4-byte order indexes, or not: a buffer of their own), n at the bitmap's word edges (4096, 4097, 4159, 4160, 4161, 8191) and past, keys with long runs of equal values, then the same sorts on par threads
+# expect: output 0
+type A:
+  k: Int
+  i: Int
+  b, c, d: Int
+  s: Str
+
+type B:
+  k: Int
+  i: Int
+  b, c, d, e: Int
+  s: Str
+
+fn check_a(n: Int, m: Int, seed: Int) -> Int:
+  var xs: [A] = []
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    xs.push(A((x >>> 33) % m, i, i * 2, i * 3, -i, "s{i}"))
+  xs.sort(key: fn(a) => a.k)
+  var bad = 0
+  for j in 0..n:
+    let a = xs[j]
+    if a.b != a.i * 2 or a.c != a.i * 3 or a.d != -a.i or a.s != "s{a.i}": bad += 1
+    if j > 0 and (xs[j - 1].k > a.k or (xs[j - 1].k == a.k and xs[j - 1].i > a.i)): bad += 1
+  return bad
+
+fn check_b(n: Int, m: Int, seed: Int) -> Int:
+  var xs: [B] = []
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    xs.push(B((x >>> 33) % m, i, i * 2, i * 3, -i, i + 7, "s{i}"))
+  xs.sort(key: fn(a) => a.k, reverse: true)
+  var bad = 0
+  for j in 0..n:
+    let a = xs[j]
+    if a.b != a.i * 2 or a.c != a.i * 3 or a.d != -a.i or a.e != a.i + 7 or a.s != "s{a.i}": bad += 1
+    if j > 0 and (xs[j - 1].k < a.k or (xs[j - 1].k == a.k and xs[j - 1].i > a.i)): bad += 1
+  return bad
+
+fn main():
+  var bad = 0
+  for n in [4096, 4097, 4159, 4160, 4161, 8191, 70001]:
+    for m in [2, 50, 1000000]:
+      bad += check_a(n, m, n + m)
+      bad += check_b(n, m, n * 3 + m)
+  var res: [Int] = []
+  for t in 0..8:
+    res.push(check_a(20000 + t, 1000 + t, t) + check_b(30000 - t, 7 + t, t))
+  for r in res: bad += r
+  print("{bad}")

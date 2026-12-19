@@ -1,0 +1,30 @@
+# attack: sort(key:) by a computed (owned) Str key of 56-byte records past 4096 elements: the keys are dropped before the records move, through room for half of them; then by a key of 1, 2 and 3 distinct strings (the counting order, with no room for a copy)
+# expect: output 0
+type R:
+  k: Int
+  i: Int
+  name: Str
+  extra: [Str]
+
+fn main():
+  var bad = 0
+  for n in [4097, 20000]:
+    var rs: [R] = []
+    var x = n
+    for i in 0..n:
+      x = x *% 6364136223846793005 +% 1442695040888963407
+      rs.push(R((x >>> 33) % 1000, i, "n{(x >>> 40) % 300}", ["e{i}"]))
+    rs.sort(key: fn(r) => "{r.k % 10}-{r.name}")
+    for j in 1..rs.len:
+      let a = "{rs[j - 1].k % 10}-{rs[j - 1].name}"
+      let b = "{rs[j].k % 10}-{rs[j].name}"
+      if a > b or (a == b and rs[j - 1].i > rs[j].i): bad += 1
+      if rs[j].extra[0] != "e{rs[j].i}": bad += 1
+    for d in [1, 2, 3]:
+      rs.sort(key: fn(r) => r.i)
+      rs.sort(key: fn(r) => "g{r.i % d}", reverse: true)
+      for j in 1..rs.len:
+        let a = rs[j - 1].i % d
+        let b = rs[j].i % d
+        if a < b or (a == b and rs[j - 1].i > rs[j].i): bad += 1
+  print("{bad}")

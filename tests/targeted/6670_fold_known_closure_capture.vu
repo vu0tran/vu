@@ -1,0 +1,29 @@
+# attack: a generic fold given a closure that adds to its first parameter and captures a local (k, changing every pass): the fold's loop is tried as a sum (unchecked adds, the largest term kept) through the closure computed in place, its capture read through the env; also count_if with a captured bound
+# expect: output 64286 249750000 499999 166 0
+fn fold[T](xs: [T], init: Int, f: fn(Int, T) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn count_if[T](xs: [T], p: fn(T) -> Bool) -> Int:
+  var n = 0
+  for x in xs:
+    if p(x): n += 1
+  return n
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push(i * 7 % 1000)
+  var total = 0
+  for r in 0..100:
+    let k = r % 7
+    total += fold(xs, 0, fn(a, x) => a + (x ^ k)) % 1000
+    total += count_if(xs, fn(x) => x % 7 == k)
+  let lo = 500
+  let big = fold(xs, 0, fn(a, x) => x * lo + a)
+  let neg = fold(xs, 500000, fn(a, x) => a - x / 999)
+  var none: [Int] = []
+  let c = count_if(xs, fn(x) => x < lo / 3)
+  print("{total} {big} {neg} {c} {fold(none, 0, fn(a, x) => a + x * lo)}")
