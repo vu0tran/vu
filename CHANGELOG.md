@@ -154,6 +154,105 @@ run_ffi.py (leak checks off) 207/0; run_re.sh 3102/0; run_re_inner.sh 3812/0; ru
 programs in the first section), 3 failed: 1183_autopar_stack_overflow (a timeout under load) and
 728_pbkdf2_yields (a timing check), both the same split and whole when run again, and three ffi x28 programs
 (102, 106, 115) that fail the same way with the compiler from before this change on this Mac.
+## Carved memory given back: slabs whose buffers are all free go to other sizes or to the system (the size-phases probe 1.33 GB -> 29 MB, Rust 132 MB)
+
+**The gap.** The memory survey's probe (lists of 128 sizes, each size's 20,000 built and dropped in
+turn, 20 MB alive at once) held 1.33 GB where Rust held 132 MB. Short strings' and small lists'
+buffers (up to 1 KB) and the medium ones (to 16 KB) are carved from 64 KB slabs of one size each,
+and a freed buffer goes on a free list of its size (rt/runtime.c, "Carving"). Nothing ever took a slab
+back: on one thread a size's list kept every buffer it was ever given, so a program held the sum of
+each size's peak. Counting each slab's live buffers on every allocation and free would cost the hot
+paths; none of them changed here.
+
+**The walk** (`vu_cv_scav`). Slabs are only taken in `vu_cv_slab`, a slow path once per 64 KB. After
+8 MB of slabs taken since the last walk (or, past that, as many bytes as the lists kept the last time,
+so lists that can't be given back aren't walked over and over), the thread taking one walks every free
+list it can reach: its own (strings, lists, medium), its spare batches, the shared stacks of batches
+and the shared lists. Each buffer of a slab of the list's own class is counted against its slab (a
+list buffer kept on a smaller class's list doesn't count: its slab stays), and the uncarved end of the
+slabs this thread is carving counts as free. A slab whose every buffer was counted is taken off the
+lists and becomes a spare, carved for any size or pool before a new slab is. A class's lists are
+emptied with no second walk when they held no more buffers than its slabs taken had (the usual case:
+a size dropped whole); shared batches that lost nothing go back as they were, the rest are cut into
+full batches again, the remainder on the shared list. The lists, and up to 16 batches of each shared
+stack, are walked a step each in turn, so their cache misses overlap. Spares no carving took by the next walk, and those of one walk past 8 MB
+or an eighth of the carved memory in use, give their pages back: `madvise(MADV_DONTNEED)` on Linux,
+a new mapping over them on macOS (there `MADV_FREE`, `MADV_DONTNEED` and `MADV_FREE_REUSABLE` left
+the pages counted in the resident size; only the new mapping lowered it, measured on a 512 MB block).
+
+**Measured** (M1 Max shared with other agents, load average 17-65; instructions are best of 5
+alternating runs, the steadier number at that load):
+
+| program | resident peak before -> after | instructions |
+|---|---|---|
+| the probe, one thread | 1,269 -> 29 MB (Rust 132) | 2,080 -> 1,852 M (Rust 3,132) |
+| the probe, 10 threads | 1,280 -> 156 MB | 2,498 -> 2,292 M; wall 0.16 -> 0.15 s, CPU 0.62 -> 0.47 s (best of 11, load 21-24) |
+| tests/memory/carve_phases (60 list sizes) | grew 36 -> 292 MB | bounded: 14 -> 24 MB |
+| tests/memory/carve_phases_str (17 lengths) | grew 74 -> 176 MB | bounded: 35 -> 39 MB |
+| tests/memory/carve_phases_par (par workers, 40 sizes) | grew 28 -> 336 MB, 344 MB peak | bounded: 17 -> 31 MB, 35 MB peak |
+| bench/mem/recs | 64.3 -> 61.0 MB | 1,035 -> 1,045 M (+0.9%: its 5 walks, 6 MB of free buffers, 5.5 MB of slabs reused) |
+| `vuc check compiler/vuc.vu` | 270 -> 268 MB | 2,217 -> 2,234 M (a build with walks off: 2,239: noise) |
+| `vuc build compiler/vuc.vu --emit-c` | 548 -> 529 MB | 8,576 -> 8,605 M (+0.3%) |
+
+The survey of 129 programs (bench/llm, bench/lib, bench/workloads, bench/design, bench/mem, the
+examples, one thread and the default threads): every output the same; instructions within 1% except
+mem/rows, mem/memo, lib/intmap, design/strbuild and design/soa_branchy at 1-9% in the survey's single
+run, which reruns put at +0.0-0.3% (noise), and mem/recs above. Resident peaks moved only with noise
+(mem/bt 18.6-29.8 MB on either build), but for the probe. The walks happen where a program drops
+memory of one size and asks for another: lib sort, lib json, csvroll, graph, hof, sortrecs, mem recs,
+mem grid, examples/json and the probe; elsewhere the only new work is a counter in the slab path.
+
+**The 10-thread probe's wall time.** The walk holds the slab lock, and threads that need a slab
+meanwhile wait. With a shared stack's batches walked one after another, the probe on 10 threads (its
+outer loop a parallel reduction: ten sizes in flight, their freed buffers mostly in the shared stacks)
+took 0.21-0.22 s against 0.16, though its CPU time fell: its 158 walks took 140-165 ms in all
+(measured with a clock around each), and they gave back what they walked (1.27 GB walked, 1.27 GB of
+slabs freed). Walking up to 16 batches of each stack at once, each a walk of its own, brought it to
+0.15 s (2, 4, 8, 16 and 32 at once: 0.18, 0.17, 0.16, 0.16, 0.16 s best of 5). At the default
+threads (load average 21-32), best of 5 against the compiler before this round, wall time within 0.01
+s on every bench/mem, bench/llm (vu, v2_vu) and bench/workloads program; mem/recs on 10 threads 0.07 s
+both (best of 11).
+
+**Not covered.** A walk sees one thread's own lists and the shared ones: buffers on another thread's
+own (bounded) list keep their slab, which a later walk on that thread can free. Tree nodes (box.c's
+per-type lists, from malloc'd blocks) are not carved and not affected. A program that goes quiet after
+a big drop keeps its spares' pages until ~8 MB more slabs are asked for.
+
+**Attack rounds** (tests/targeted/6790-6802, tests/memory/carve_phases*.vu; each through try.sh, split
+builds debug and release, --malloc builds, and a carving TSan build: TSan builds don't carve, so the C
+was emitted and built with clang -fsanitize=thread and carving forced, with walks every 64 KB and no
+warm spares):
+1. Phases of list sizes, string lengths, mixed, par workers, tasks over channels, Shared, 40 threads,
+   huge and tiny sizes, growth by push and reserve, maps, Memo, survivors kept across phases. Found:
+   the walk wrote the shared medium lists' heads with plain stores while `vu_md_alloc` reads them with
+   no lock (a race, TSan); and the first slab's `vu_cv_lo` store raced `vu_cv_in`'s read (there before
+   this change, shown by the forced-carving TSan build). Both now atomic. Four tests were too small to
+   reach a walk and were enlarged.
+2. The same with walks every 64 KB and no warm spares, under ASan/UBSan (carving forced) and TSan: 0
+   findings (up to 165,000 walks in one run). Split builds and --malloc: 0.
+3. A size used in short bursts between others (6802: its half-carved slab taken by the walk); every
+   targeted output test (734) built with walks every 64 KB and no warm spares: 0 findings.
+4. After the stacks' batches were walked at once: 6790-6802 under TSan and ASan/UBSan with carving
+   forced and a walk every 64 KB (up to 165,627 walks a run), run_mt (clang) 151 passed, run_memory 20,
+   the carve targeted tests: 0 findings.
+
+**What didn't pay.** Walking the lists one after another and giving pages back at once: the probe's
+user time 0.16 -> 0.48 s (the interleaved walk, the skipped second walk for sizes dropped whole, and
+counting the uncarved end of this thread's slabs brought it to 0.13). Flattening the shared batches
+into one list to walk them: quadratic joins, then a walk too many; batches are walked in place.
+`MADV_FREE` on macOS: the resident size doesn't drop. Counting live buffers per slab on each
+allocation: rejected for the hot path's cost without being built. A walk without the lock (the
+shared lists and stacks taken whole, walked unlocked, put back after; other threads carving new slabs
+meanwhile): the 10-thread probe went back to 0.96-1.12 GB and 0.24-0.25 s, with 0.37 s of user time,
+since the other threads, finding the shared lists empty, carved new slabs all through each walk.
+
+**Suites** (once, at the end, load average 25-95): run_targeted 2420 passed, 0 failed; run_mt (TSan,
+clang) 151 passed, 0 failed; run_memory 20 passed, 0 failed; run_ffi (with `detect_leaks=0`, which
+arm64 macOS lacks) 207 passed, 0 failed; run_split 2530 passed, 5 failed, all also on the base
+compiler or from the load: two programs timed out (rc 124) and print the same split and whole when run
+alone; the three "an optimized rebuild after an edit compiles at most N parts" checks compile one part
+more on the base compiler too (5, 2, 5); ffi 102, 106 (x28 modes that differ split and whole by
+design) and 115 (a segmentation fault both ways) fail the same on the base compiler.
 
 ## Parallel loops' peak memory: splits in batches, smaller medium lists (llm brackets 26 -> 18 MB, the line probe 730 -> 641 MB, wl_calc 14 -> 9 MB on 10 threads)
 

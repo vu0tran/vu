@@ -1,0 +1,18 @@
+# attack: strings of 1 to 400 bytes (the five short classes and the first medium ones) built and dropped a length at a time, every 997th kept; the kept strings' bytes read back at the end
+# expect: output 110935396 405 162489005
+fn main():
+  var kept: [Str] = []
+  var total = 0
+  for ph in 0..45:
+    let n = 1 + ph * 9
+    var batch: [Str] = []
+    for i in 0..8000:
+      var s = ""
+      for j in 0..n: s += chr(97 + (i + j * 3) % 26)
+      if i % 997 == 0: kept.push(s)
+      else: batch.push(s)
+    for s in batch: total += int(s[s.len - 1]) + s.len
+  var ks = 0
+  for s in kept:
+    for i in 0..s.len: ks = (ks * 31 + int(s[i])) % 1000000007
+  print("{total} {kept.len} {ks}")

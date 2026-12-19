@@ -1,0 +1,26 @@
+# Strings of 17 lengths, 10 bytes to 16 KB (the short classes and the medium ones, each carved from
+# slabs of its own size), about 8 MB of each length built and dropped in turn: slabs whose buffers are
+# all free go to the lengths that come next (rt/runtime.c, vu_cv_scav), so resident memory follows one
+# length's 8 MB, not the sum of every length's (130 MB).
+from memrss import rss_kb
+fn main(fs: Fs, os: Os):
+  let lens = [10, 24, 50, 100, 200, 300, 400, 500, 700, 1000, 1500, 2000, 3000, 5000, 8000, 12000, 16000]
+  var first = 0
+  var most = 0
+  var total = 0
+  for p in 0..lens.len:
+    let n = lens[p]
+    var keep: [Str] = []
+    for i in 0..8000000 / n:
+      var s = ""
+      s.reserve(n)
+      for j in 0..n / 10: s += "0123456789"
+      keep.push(s)
+    for s in keep: total += s.len
+    if p == 4: first = rss_kb(fs, os)
+    if p > 4:
+      let r = rss_kb(fs, os)
+      if r > most: most = r
+  if total != 134655560: print("wrong total {total}")
+  elif most > first + 40000: print("grew from {first} KB to {most} KB")
+  else: print("ok")
