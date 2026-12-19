@@ -1,0 +1,23 @@
+# attack: an own comparator takes its captured list into the closure. Its former local must stay untouched, including when reverse is an expression with side effects.
+# expect: output 1 83 0 101 2911
+type Row:
+  rank: Int
+
+fn before(x: Row, y: Row) -> Bool:
+  return x.rank < y.rank
+
+fn rev(var n: Int) -> Bool:
+  n += 1
+  return true
+
+fn main():
+  var rows: [Row] = []
+  var ix: [Int] = []
+  for i in 0..3000:
+    rows.push(Row(i * 73 % 101))
+    ix.push(i)
+  var n = 0
+  ix.sort(by: fn(a, b) => before(rows[a], rows[b]), reverse: rev(&n))
+  let first = ix[0]
+  ix.sort(by: own fn(a, b) => before(rows[a], rows[b]))
+  print("{n} {first} {ix[0]} {ix[1]} {ix[2999]}")

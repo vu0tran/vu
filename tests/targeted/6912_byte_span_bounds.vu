@@ -1,0 +1,11 @@
+# attack: inlining a small byte scan must preserve the bounds panic on its original line after an in-range prefix
+# expect: panic 6912_byte_span_bounds.vu:6
+fn sum(xs: Str, a: Int, b: Int) -> Int:
+  var n = 0
+  for i in a..b:
+    n += int(xs[i])
+  return n
+
+fn main():
+  let xs = "xyz"
+  print("{sum(xs, 0, 4)}")

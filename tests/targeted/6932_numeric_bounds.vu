@@ -1,0 +1,15 @@
+# attack: a failed range guard must preserve the bounds panic in an invariant branch on its original line
+# expect: panic 6932_numeric_bounds.vu:11
+type State:
+  a, b: Int
+
+fn step(kind: Int, var state: State, xs: [Int], n: Int):
+  for i in 0..n:
+    state.b += 1
+    if kind == 0: state.a += 2
+    if kind == 1: state.b += state.a
+    state.a += xs[i]
+
+fn main():
+  var s = State(0, 0)
+  step(1, &s, [1, 2, 3], 4)

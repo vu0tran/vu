@@ -25,6 +25,7 @@ type Var:
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
+  gather: Bool = false    # local [Str] whose elements cannot escape (gather_local)
   lh: Str = ""   # var xs: [T] = [] filled by pushes: the C static holding its site's capacity hint (lh_site)
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
   pdrop: Str = ""   # a [Str] of views, or a struct holding one in a field: "flag|path" (the field's C path,
@@ -265,6 +266,7 @@ type G:
   bulk_off: Bool = false
   bulk_json: {Int: Str} = {}
   bulk_keys: {Int: Str} = {}
+  sort_orders: {Str: [Str]} = {}  # pure comparison -> signed fields in priority order
   sort_keep: {Int: Int} = {}   # numeric key sort with only a bounded prefix observed
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
@@ -462,6 +464,7 @@ type G:
   hold_got_r: [Int] = []
   hold_got_o: [Str] = []
   hold_skip: Int = -1        # a [Str] of views being moved into such a field: own_list_views leaves it
+  jlend: {Str: Int} = {}    # optional decoders -> from_json call in their borrowing copy
   vp_ok: {Str: Int} = {}     # a function returning [Str] that pushes slices of read-only parameter j (vp_prepare)
   vp_slices: {Int: Bool} = {}   # (those slices' node ids: views in its lending copy, fn_f__vp)
   vp_on: Bool = false        # making such a copy
@@ -476,6 +479,10 @@ type G:
   rs_want: [Str] = []        # those whose copy writing into the caller's buffer is used (fn_f__rs: gen_rs_copies)
   rs_done: {Str: Bool} = {}
   rs_out: Int = 0            # making such a copy: its returns write vu_o[0..n]
+  tf_ok: {Str: Bool} = {}    # a template function: returns Str, every return a string literal, one interpolated (tf_prepare)
+  tf_want: [Str] = []        # those whose copy appending to the caller's string is used (fn_f__tf: gen_tf_copies)
+  tf_done: {Str: Bool} = {}
+  tf_on: Bool = false        # making such a copy: its returns append to *vu_out
   vr_ok: {Str: Bool} = {}    # a function returning Str that returns a parameter's string somewhere (vr_prepare)
   vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown)
   vr_want: [Str] = []        # those whose lending copy is used (fn_f__v: gen_vr_copies)
@@ -606,6 +613,8 @@ type G:
   field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   agg_consts: {Str: Str} = {}  # const NAME = [...] / {...} / Struct(...): its type (a read-only variable of kind const in each function that names it)
+  text_index: {Str: Int} = {}  # first-index search function -> position of its [Str] parameter
+  literal_strings: {Str: Bool} = {}  # aggregate constants made entirely of static Str literals
   agg_nodes: {Str: Node} = {}  # (its expression, with the aggregate consts it names written out: what another const's expression gets)
   agg_lines: {Str: Int} = {}   # (its line)
   const_decls: [Str] = []      # their C globals
@@ -2923,6 +2932,9 @@ fn fld_moves(g: G, p: Place) -> Bool:
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
   if fld_moves(g, p): return "VU_MV(" + p.code + ")"
+  # agg_const's literal [Str] constants have static bytes and zero capacity.
+  # The index is still checked and evaluated exactly once.
+  if p.ty == "Str" and v >= 0 and g.vars[v].kind == "const" and g.vars[v].name in g.literal_strings: return "vu_str_static(&" + p.code + ")"
   # (a Str field (t.a, t.a.b) of an element its for loop consumes, at the element's last use: moved
   # out, the element's drop, the list's, freeing the rest; each_take in c4_stmt.vu)
   if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and g.vars[v].kind == "ref" and g.vars[v].take > 0 and take_fld(g, p) and take_last(g, v, g.vars[v].name):

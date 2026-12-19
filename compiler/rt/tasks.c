@@ -1150,7 +1150,12 @@ static void vu_chan_wake(vu_task **q) {
 /* (the common sizes copied inline, not through a call) */
 static inline void vu_chan_copy(void *d, const void *s, size_t n) {
     if (n == 8) memcpy(d, s, 8);
-    else if (n == 16) memcpy(d, s, 16);
+    /* Inlined into a typed send or receive, one side can be a known
+       8-byte object. GCC can't infer the channel's matching element
+       size there. Only offer the wider copy when both sides allow it.
+       An unknown object size is SIZE_MAX, so this adds no runtime test. */
+    else if (n == 16 && __builtin_object_size(d, 0) >= 16 && __builtin_object_size(s, 0) >= 16)
+        memcpy(d, s, 16);
     else memcpy(d, s, n);
 }
 /* With c locked, open and not full: puts v in. A receiver waiting on an empty channel gets it directly

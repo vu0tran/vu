@@ -1,0 +1,19 @@
+# attack: empty, first and doubled capacities, then a larger request and growth of a populated list
+# expect: output 1 4 9 16 25 36 64 81 100 441 4096 4225 4356 16900 64 4 1
+type Entry:
+  k: Int
+  text: Str
+
+fn collect(n: Int) -> Int:
+  var xs: [Entry] = []
+  for i in 0..n: xs.push(Entry(i + 1, "entry {i}"))
+  for i in 0..n: xs.push(Entry(i + 1, "tail {i}"))
+  xs.push(Entry(n + 1, "last"))
+  var result = 0
+  for x in xs: result += x.k
+  return result
+
+fn main():
+  var results: [Str] = []
+  for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 20, 63, 64, 65, 129, 7, 1, 0]: results.push("{collect(n)}")
+  print(" ".join(results))

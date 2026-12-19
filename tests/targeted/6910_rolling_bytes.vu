@@ -1,0 +1,24 @@
+# attack: a wrapping byte fold over a string and a byte list, with empty input, tails of every length, NUL and multibyte text. Include a second fold with a different recurrence.
+# expect: output -2976158800117538383 4813518875315517009
+fn mix(s: Str) -> Int:
+  var h = 37
+  for i in 0..s.len:
+    h = (h ^ int(s[i])) *% 65599
+  return h
+
+fn step(xs: [Byte]) -> Int:
+  var h = -13
+  for i in 0..xs.len:
+    h = h *% 31 +% int(xs[i])
+  return h
+
+fn main():
+  let s = "abc\0defg01234567ü"
+  var xs: [Byte] = []
+  var a = 0
+  var b = 0
+  for i in 0..s.len:
+    a = a +% mix(s[0..i])
+    b = b ^ step(xs)
+    xs.push(s[i])
+  print("{a +% mix(s)} {b ^ step(xs)}")
