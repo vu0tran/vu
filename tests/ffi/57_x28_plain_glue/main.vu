@@ -1,0 +1,24 @@
+# attack: glue written for plain C (pthread_create, atexit, pthread_cond_signal, qsort with a comparator that only compares bytes), its threads and exit function making Vu strings, next to tasks and par loops: the program keeps VU_FTL_X28 on macOS arm64 (mode 1) and every result is right
+# expect: output 1 SUM ant,bee,cat,cow,dog,eel,elk,fox 0 plain exit function ran, done
+extern "../glue/plainthr.c":
+  fn plain_glue_mode(ffi: Ffi) -> Int
+  fn plain_threads(ffi: Ffi, n: Int) -> Int
+  fn sorted_words(ffi: Ffi, s: Str) -> Str
+  fn plain_at_end(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  let a = plain_threads(ffi, 8)
+  let b = plain_threads(ffi, 8)
+  let same = "SUM" if a == b and a > 0 and t > 0 else "BAD"
+  write("{plain_glue_mode(ffi)} {same} {sorted_words(ffi, "dog cat eel ant fox cow bee elk")} {plain_at_end(ffi)} ")

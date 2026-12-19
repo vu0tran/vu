@@ -1,0 +1,17 @@
+# attack: glue registering an exit function that makes Vu strings with __cxa_atexit: no VU_FTL_X28 (mode 0), and the function runs right at exit
+# expect: output 0 true 0 exit handler made a Vu string
+extern "../glue/cxaexit.c":
+  fn mode(ffi: Ffi) -> Int
+  fn reg(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  write("{mode(ffi)} {t > 0} {reg(ffi)} ")

@@ -1,0 +1,7 @@
+# attack: a string's buffer handed to dispatch_data_create with DISPATCH_DATA_DESTRUCTOR_FREE (macOS): carving turns off and the buffer is freed right
+# expect: output 36
+extern "../glue/dispfree.c":
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{take(ffi)}")

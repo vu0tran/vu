@@ -1,0 +1,22 @@
+# attack: glue that writes a value into a jmp_buf's x28 slot and longjmps to it, no asm: setjmp and longjmp turn VU_FTL_X28 off (mode 0), the strings right
+# expect: output mode 0 len 390 8720
+extern "../glue/jmpset.c":
+  fn lj_mode(ffi: Ffi) -> Int
+  fn lj_jump(ffi: Ffi, v: Int) -> Int
+
+fn lj_job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn lj_job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  let r = lj_jump(ffi, 0)
+  var s = ""
+  for i in 0..100: s += "{i}-{r}"
+  for k in 0..4: spawn lj_job(c, k)
+  for k in 0..4: t += c.recv() else 0
+  print("mode {lj_mode(ffi)} len {s.len} {t}")

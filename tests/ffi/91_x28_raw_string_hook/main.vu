@@ -1,0 +1,17 @@
+# attack: a raw string R"(")" (which desynced the token scan) before a thread hook given to pthread_introspection_hook_install that makes strings on threads the runtime didn't start: no VU_FTL_X28 (mode 0), and the program runs
+# expect: output 0 4 true
+extern "../glue/rawhook.c":
+  fn mode(ffi: Ffi) -> Int
+  fn hook_threads(ffi: Ffi) -> Int
+
+fn job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  print("{mode(ffi)} {hook_threads(ffi)} {t > 0}")

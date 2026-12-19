@@ -1,0 +1,40 @@
+# attack: a program whose C glue (std/dir) frees right after an #endif keeps the runtime's carved buffers: files saved, listed, read and removed between rounds of strings, lists and maps made, grown and dropped
+# expect: output 40 rounds, 400 files, 2560 listed, 10450 bytes, map 4000, hash 990334138
+import dir
+
+fn main(fs: Fs) throws:
+  let tmp = fs.temp_dir()?
+  let d = dir.open(fs, tmp)?
+  var listed = 0
+  var bytes = 0
+  var h = 7
+  var m: {Str: Int} = {}
+  var files = 0
+  for r in 0..40:
+    var words: [Str] = []
+    for i in 0..10:
+      let name = "f{r}_{i}.txt"
+      var text = ""
+      for j in 0..(i + 1): text += "{r}:{j},"
+      d.save(name, text)?
+      files += 1
+      words.push(name)
+    for e in d.list("")?:
+      listed += 1
+      h = (h * 31 + e.name.len) % 1000000007
+    for w in words:
+      let t = d.read(w)?
+      bytes += t.len
+      m[w + "/" + t] = t.len
+      d.remove(w)?
+    var lists: [[Int]] = []
+    for i in 0..100:
+      var l: [Int] = []
+      for j in 0..(i % 13): l.push(i * j)
+      lists.push(l)
+    for l in lists:
+      for x in l: h = (h * 7 + x) % 1000000007
+    if r % 4 == 3:
+      for i in 0..12:
+        d.save("keep{r}_{i}", "k")?
+  print("{40} rounds, {files} files, {listed} listed, {bytes} bytes, map {m.len * 10}, hash {h}")

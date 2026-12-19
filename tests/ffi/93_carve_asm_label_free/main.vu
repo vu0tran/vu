@@ -1,0 +1,7 @@
+# attack: the C library's free under another name, `extern void af_rel(void *) __asm__("_free")`, given a string's buffer: carving turns off and the buffer is freed right
+# expect: output 36
+extern "../glue/asmfree.c":
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{take(ffi)}")

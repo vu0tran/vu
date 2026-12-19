@@ -1,0 +1,22 @@
+# attack: glue that copies machine code (64 put in x28) into a MAP_JIT page and calls it: VU_FTL_X28 off (mode 0), the strings right
+# expect: output mode 0 len 390 8720
+extern "../glue/jitpage.c":
+  fn jp_mode(ffi: Ffi) -> Int
+  fn jp_run(ffi: Ffi, k: Int) -> Int
+
+fn jp_job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn jp_job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  let r = jp_run(ffi, 0)
+  var s = ""
+  for i in 0..100: s += "{i}-{r}"
+  for k in 0..4: spawn jp_job(c, k)
+  for k in 0..4: t += c.recv() else 0
+  print("mode {jp_mode(ffi)} len {s.len} {t}")

@@ -1,0 +1,15 @@
+
+section_x64.o:     file format elf64-x86-64
+
+Sections:
+Idx Name          Size      VMA               LMA               File off  Algn
+  0 .text         00000000  0000000000000000  0000000000000000  00000040  2**2
+                  CONTENTS, ALLOC, LOAD, READONLY, CODE
+  1 vucode        0000001b  0000000000000000  0000000000000000  00000040  2**4
+                  CONTENTS, ALLOC, LOAD, RELOC, READONLY, CODE
+  2 .comment      0000002f  0000000000000000  0000000000000000  0000005b  2**0
+                  CONTENTS, READONLY
+  3 .note.GNU-stack 00000000  0000000000000000  0000000000000000  0000008a  2**0
+                  CONTENTS, READONLY
+  4 .eh_frame     00000038  0000000000000000  0000000000000000  00000090  2**3
+                  CONTENTS, ALLOC, LOAD, RELOC, READONLY, DATA
