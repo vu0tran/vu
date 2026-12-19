@@ -2350,18 +2350,202 @@ fn parse_decl(var p: GP, sync: Int) -> Int:
   advance(&p, sync)
   return bad_stmt(&p, BADDECL, pos, p.pos)
 
-fn parse_file(var p: GP, pkg_only: Bool):
-  if p.errs.len != 0: return
+# (true when the file's declarations were all parsed: in decls; go/parser then resolves the file)
+fn parse_file(var p: GP, pkg_only: Bool, var decls: [Int]) -> Bool:
+  if p.errs.len != 0: return false
   expect(&p, K_PACKAGE)
   parse_ident(&p)
   expect_semi(&p)
-  if p.errs.len != 0 or pkg_only: return
-  while p.tok == K_IMPORT: gen_decl(&p, K_IMPORT)
+  if p.errs.len != 0 or pkg_only: return false
+  while p.tok == K_IMPORT: decls.push(gen_decl(&p, K_IMPORT))
   var prev = K_IMPORT
   while p.tok != T_EOF:
     if p.tok == K_IMPORT and prev != K_IMPORT: error(&p, p.pos, "imports must appear before other declarations")
     prev = p.tok
-    parse_decl(&p, DECL_START)
+    decls.push(parse_decl(&p, DECL_START))
+  return not p.bail
+
+# ---- the resolver's scope depth (resolver.go): past 1000 scopes open at once resolveFile panics
+# with a bailout, which ParseFile adds to its errors as is (no same-line or count limit). The scopes
+# open where resolve.vu's too_deep (the same walk on parse.vu's tree) opens them.
+
+fn rs_open(var p: GP, d: Int, pos: Int, var bad: Bool) -> Int:
+  if d + 1 > 1000 and not bad:
+    bad = true
+    add_err(&p, pos - 1, "exceeded max scope depth during object resolution")
+  return d + 1
+
+fn rs_list(var p: GP, l: Int, d: Int, var bad: Bool):
+  if l < 0: return
+  for i in 0..llen(p.t, l):
+    if bad: return
+    rs(&p, at(p.t, l, i), d, &bad)
+
+# a field list's types (resolveList)
+fn rs_fields(var p: GP, fl: Int, d: Int, var bad: Bool):
+  if fl < 0: return
+  let l = p.t.a[fl]
+  for i in 0..llen(p.t, l):
+    if bad: return
+    let f = at(p.t, l, i)
+    if p.t.c[f] >= 0: rs(&p, p.t.c[f], d, &bad)
+
+fn rs_ftype(var p: GP, ft: Int, d: Int, var bad: Bool):
+  rs_fields(&p, p.t.b[ft], d, &bad)
+  rs_fields(&p, p.t.c[ft], d, &bad)
+
+fn rs_body(var p: GP, body: Int, d: Int, var bad: Bool):
+  if body >= 0: rs_list(&p, p.t.a[body], d, &bad)
+
+fn rs(var p: GP, n: Int, d: Int, var bad: Bool):
+  if n < 0 or bad: return
+  let k = p.t.k[n]
+  if k == IDENT or k == BASIC or k == BADEXPR or k == BADSTMT or k == BADDECL or k == EMPTY or k == BRANCH or k == IMPORTSPEC: return
+  if k == FUNCLIT:
+    let e = rs_open(&p, d, npos(p.t, n), &bad)
+    rs_ftype(&p, p.t.a[n], e, &bad)
+    rs_body(&p, p.t.b[n], e, &bad)
+  elif k == SELECTOR:
+    rs(&p, p.t.a[n], d, &bad)
+  elif k == STRUCTTYPE or k == IFACETYPE:
+    let e = rs_open(&p, d, npos(p.t, n), &bad)
+    rs_fields(&p, p.t.a[n], e, &bad)
+  elif k == FUNCTYPE:
+    let e = rs_open(&p, d, npos(p.t, n), &bad)
+    rs_ftype(&p, n, e, &bad)
+  elif k == COMPOSITE:
+    rs(&p, p.t.a[n], d, &bad)
+    let l = p.t.b[n]
+    for i in 0..llen(p.t, l):
+      let x = at(p.t, l, i)
+      if p.t.k[x] == KEYVALUE:
+        if p.t.k[p.t.a[x]] != IDENT: rs(&p, p.t.a[x], d, &bad)
+        rs(&p, p.t.b[x], d, &bad)
+      else: rs(&p, x, d, &bad)
+  elif k == LABELED:
+    rs(&p, p.t.b[n], d, &bad)
+  elif k == ASSIGN:
+    rs_list(&p, p.t.b[n], d, &bad)
+    if p.t.tok[n] != T_DEFINE: rs_list(&p, p.t.a[n], d, &bad)
+  elif k == BLOCK:
+    let e = rs_open(&p, d, p.t.p0[n], &bad)
+    rs_list(&p, p.t.a[n], e, &bad)
+  elif k == IF or k == FOR:
+    let e = rs_open(&p, d, p.t.p0[n], &bad)
+    rs(&p, p.t.a[n], e, &bad)
+    rs(&p, p.t.b[n], e, &bad)
+    rs(&p, p.t.c[n], e, &bad)
+    rs(&p, p.t.d[n], e, &bad)
+  elif k == CASE:
+    rs_list(&p, p.t.a[n], d, &bad)
+    let e = rs_open(&p, d, p.t.p0[n], &bad)
+    rs_list(&p, p.t.b[n], e, &bad)
+  elif k == SWITCH:
+    var e = rs_open(&p, d, p.t.p0[n], &bad)
+    rs(&p, p.t.a[n], e, &bad)
+    if p.t.b[n] >= 0:
+      if p.t.a[n] >= 0: e = rs_open(&p, e, npos(p.t, p.t.b[n]), &bad)
+      rs(&p, p.t.b[n], e, &bad)
+    rs_body(&p, p.t.c[n], e, &bad)
+  elif k == TYPESWITCH:
+    var e = d
+    if p.t.a[n] >= 0:
+      e = rs_open(&p, e, p.t.p0[n], &bad)
+      rs(&p, p.t.a[n], e, &bad)
+    e = rs_open(&p, e, npos(p.t, p.t.b[n]), &bad)
+    rs(&p, p.t.b[n], e, &bad)
+    rs_body(&p, p.t.c[n], e, &bad)
+  elif k == COMM:
+    let e = rs_open(&p, d, p.t.p0[n], &bad)
+    rs(&p, p.t.a[n], e, &bad)
+    rs_list(&p, p.t.b[n], e, &bad)
+  elif k == SELECT:
+    rs_body(&p, p.t.a[n], d, &bad)
+  elif k == RANGE:
+    let e = rs_open(&p, d, p.t.p0[n], &bad)
+    rs(&p, p.t.c[n], e, &bad)
+    for x in [p.t.a[n], p.t.b[n]]:
+      if x < 0: continue
+      if p.t.tok[n] == T_DEFINE:
+        let y = unparen(p.t, x)
+        if p.t.k[y] != IDENT: rs(&p, y, e, &bad)
+      else: rs(&p, x, e, &bad)
+    rs(&p, p.t.d[n], e, &bad)
+  elif k == GENDECL:
+    let tok = p.t.tok[n]
+    let l = p.t.b[n]
+    if tok == K_CONST or tok == K_VAR:
+      for i in 0..llen(p.t, l):
+        let sp = at(p.t, l, i)
+        if p.t.k[sp] != VALUESPEC: continue
+        rs_list(&p, p.t.d[sp], d, &bad)
+        rs(&p, p.t.c[sp], d, &bad)
+    elif tok == K_TYPE:
+      var e = d
+      for i in 0..llen(p.t, l):
+        let sp = at(p.t, l, i)
+        if p.t.k[sp] != TYPESPEC: continue
+        if p.t.c[sp] >= 0:
+          e = rs_open(&p, e, npos(p.t, sp), &bad)
+          rs_fields(&p, p.t.c[sp], e, &bad)
+        rs(&p, p.t.d[sp], e, &bad)
+  elif k == FUNCDECL:
+    let e = rs_open(&p, d, npos(p.t, n), &bad)
+    let recv = p.t.b[n]
+    if recv >= 0 and llen(p.t, p.t.a[recv]) > 0:
+      let rl = p.t.a[recv]
+      var typ = p.t.c[at(p.t, rl, 0)]
+      if typ >= 0 and p.t.k[typ] == STAR: typ = p.t.a[typ]
+      if typ >= 0 and p.t.k[typ] == INDEX:
+        rs(&p, p.t.a[typ], e, &bad)
+        if p.t.k[p.t.b[typ]] != IDENT: rs(&p, p.t.b[typ], e, &bad)
+      elif typ >= 0 and p.t.k[typ] == INDEXLIST:
+        rs(&p, p.t.a[typ], e, &bad)
+        let il = p.t.b[typ]
+        for i in 0..llen(p.t, il):
+          if p.t.k[at(p.t, il, i)] != IDENT: rs(&p, at(p.t, il, i), e, &bad)
+      else: rs(&p, typ, e, &bad)
+      for i in 1..llen(p.t, rl):
+        let f = at(p.t, rl, i)
+        if p.t.c[f] >= 0: rs(&p, p.t.c[f], e, &bad)
+    let ft = p.t.d[n]
+    rs_fields(&p, p.t.a[ft], e, &bad)
+    rs_ftype(&p, ft, e, &bad)
+    rs_body(&p, p.t.e[n], e, &bad)
+  else:
+    var kids: [Int] = []
+    rs_kids(p.t, n, &kids)
+    for x in kids:
+      if bad: return
+      rs(&p, x, d, &bad)
+
+# ast.Walk's children of the nodes rs walks as ast.Walk does (comments and docs left out)
+fn rs_kids(t: FT, x: Int, var out: [Int]):
+  let k = t.k[x]
+  var one: [Int] = []
+  var lst: [Int] = []
+  if k == FIELDLIST: return
+  if k == ELLIPSIS or k == PAREN or k == STAR or k == UNARY or k == CHANTYPE or k == DECLSTMT or k == EXPRSTMT or k == GO or k == DEFER or k == INCDEC:
+    one = [t.a[x]]
+  elif k == INDEX or k == TYPEASSERT or k == BINARY or k == KEYVALUE or k == ARRAYTYPE or k == MAPTYPE or k == SEND:
+    one = [t.a[x], t.b[x]]
+  elif k == SLICE: one = [t.a[x], t.b[x], t.c[x], t.d[x]]
+  elif k == CALL or k == INDEXLIST:
+    out.push(t.a[x])
+    lst = [t.b[x]]
+  elif k == RETURN: lst = [t.a[x]]
+  elif k == FIELD:
+    lst = [t.b[x]]
+    one = [t.c[x], t.d[x]]
+  elif k == VALUESPEC:
+    lst = [t.b[x]]
+    one = [t.c[x]]
+    for i in 0..llen(t, t.d[x]): one.push(at(t, t.d[x], i))
+  elif k == TYPESPEC: one = [t.b[x], t.d[x]]
+  for l in lst:
+    for i in 0..llen(t, l): out.push(at(t, l, i))
+  for c in one:
+    if c >= 0: out.push(c)
 
 # ---- the API
 
@@ -2374,11 +2558,15 @@ fn err_less(a: PErr, b: PErr) -> Bool:
 # parser.ParseFile's errors for src, sorted as ErrorList.Sort does (all: parser.AllErrors; filename:
 # the name ParseFile is given, which positions carry)
 fn errors(src: Str, filename: Str, all: Bool) -> [PErr]:
-  return errors_mode(src, filename, all, false)
+  return errors_mode(src, filename, all, false, false)
+
+# go/packages' ParseFile: with object resolution (its scope depth limit), as golangci-lint's loader
+fn errors_resolved(src: Str, filename: Str) -> [PErr]:
+  return errors_mode(src, filename, false, false, true)
 
 # (pkg_only: parser.PackageClauseOnly, which stops after the package clause's semicolon and the
 # token after it)
-fn errors_mode(src: Str, filename: Str, all: Bool, pkg_only: Bool) -> [PErr]:
+fn errors_mode(src: Str, filename: Str, all: Bool, pkg_only: Bool, resolved: Bool) -> [PErr]:
   var dir = ""
   var k = filename.len - 1
   while k >= 0 and filename[k] != 47: k -= 1
@@ -2387,7 +2575,13 @@ fn errors_mode(src: Str, filename: Str, all: Bool, pkg_only: Bool) -> [PErr]:
   snext(&p)
   if p.ch == 0xFEFF: snext(&p)
   next(&p)
-  parse_file(&p, pkg_only)
+  var decls: [Int] = []
+  let whole = parse_file(&p, pkg_only, &decls)
+  if whole and resolved:
+    var bad = false
+    for d in decls:
+      if bad: break
+      rs(&p, d, 1, &bad)
   var es: [PErr] = []
   swap(&es, &p.errs)
   es.sort(by: fn(a, b) => err_less(a, b))

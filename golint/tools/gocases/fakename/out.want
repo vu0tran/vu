@@ -1,0 +1,12 @@
+a/a.go:6:2: could not import example.com/functions-go (a/a.go:6:2: module lookup disabled by GOPROXY=off) (typecheck)
+	"example.com/functions-go"
+	^
+a/a.go:11:5: undefined: functions (typecheck)
+	F *functions.Client
+	   ^
+a/a.go:17:15: undefined: functions (typecheck)
+	return &C{F: functions.NewClient("u")}
+	             ^
+3 issues:
+* typecheck: 3
+rc=1

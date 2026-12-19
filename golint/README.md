@@ -992,9 +992,12 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 
 ## Not done
 
-- A package with a file nested over 3000 levels deep (brackets, or about 60000 operators in one
-  statement) isn't linted: a warning says so, and the go command still builds it (golangci-lint
-  lints it). Packages nested over 120 levels are linted on the main thread, whose stack is 256 MB.
+- A package with a file whose expressions nest over 3000 levels deep (brackets, or about 60000
+  operators in one statement) isn't linted: a warning says so, and the go command still builds it
+  (golangci-lint lints it). Scopes nested over 1000 deep (blocks, func literals, else-if chains,
+  cases) are go/parser's own limit, and vgolint reports them as golangci-lint does ("exceeded max
+  scope depth during object resolution", a typecheck issue). Packages nested over 120 levels are
+  linted on the main thread, whose stack is 256 MB.
 - The long tail (nestif .. zerologlint), where it differs from golangci-lint 2.14.0:
   - Where golangci-lint itself varies from run to run, vgolint picks one answer: varnamelen's,
     tagliatelle's, wsl_v5's and wsl's issues on one line (map order, so which one uniq-by-line keeps), promlinter's order across packages with

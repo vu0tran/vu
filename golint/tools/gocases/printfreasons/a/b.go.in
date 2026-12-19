@@ -1,0 +1,29 @@
+package a
+
+import "fmt"
+
+// MyInt is an int.
+type MyInt int
+
+// Num is a constraint.
+type Num interface {
+	~int8 | ~float64 | MyInt
+}
+
+// Str is a stringish constraint.
+type Str interface {
+	fmt.Stringer
+	~string
+}
+
+// H prints.
+func H[N Num, S Str, P *int | *string, X interface{ ~[]byte | string }](n N, s S, p P, x X) {
+	fmt.Printf("%d\n", n)
+	fmt.Printf("%s\n", n)
+	fmt.Printf("%d\n", s)
+	fmt.Printf("%s\n", s)
+	fmt.Printf("%d\n", p)
+	fmt.Printf("%s\n", x)
+	fmt.Printf("%d\n", x)
+	fmt.Printf("%x\n", x)
+}

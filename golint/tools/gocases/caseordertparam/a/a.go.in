@@ -1,0 +1,30 @@
+package a
+
+import "fmt"
+
+type msg struct{ err error }
+
+func (m msg) Error() string { return m.err.Error() }
+
+// Num is a constraint.
+type Num interface{ ~int | ~string }
+
+// IsA checks.
+func IsA[T any, N Num, S fmt.Stringer](err error, v any) bool {
+	switch x := err.(type) {
+	case T:
+		return true
+	case msg:
+		return x.err != nil
+	case interface{ Unwrap() error }:
+		return false
+	}
+	switch v.(type) {
+	case N:
+	case int:
+	case S:
+	case fmt.Stringer:
+	case nil:
+	}
+	return false
+}

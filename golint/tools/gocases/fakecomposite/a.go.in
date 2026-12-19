@@ -1,0 +1,17 @@
+package fakecomposite
+
+import (
+	"example.com/bson"
+)
+
+// T is plain.
+type T struct{ A, B int }
+
+// F builds documents.
+func F() []any {
+	d := bson.D{{Key: "a", Value: 1}, {Key: "b", Value: bson.D{{Key: "c"}}}}
+	m := bson.M{"x": {1, 2}, "y": bson.A{{3}}}
+	ts := []T{{1, 2}, {A: 3}}
+	g := bson.G[int]{{1}}
+	return []any{d, m, ts, g, bson.E{Key: "k", Value: bson.D{{"z", {1}}}}}
+}

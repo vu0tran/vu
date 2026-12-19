@@ -1,0 +1,23 @@
+package f
+
+import (
+	"fmt"
+	"net/http"
+)
+
+type src struct{ c *http.Client }
+
+func (cs *src) do(req *http.Request) error {
+	_, err := cs.c.Do(req)
+	return err
+}
+
+type holder struct{ s *src }
+
+func (h holder) get() error {
+	req, _ := http.NewRequest("GET", "http://x", nil)
+	return h.s.do(req)
+}
+
+// Show shows.
+func Show() { fmt.Println([]holder{}) }

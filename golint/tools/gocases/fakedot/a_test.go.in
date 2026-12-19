@@ -1,0 +1,22 @@
+package fakedot
+
+import (
+	"testing"
+
+	. "example.com/gink"
+)
+
+var _ = Describe("a", func() {
+	Describe("b", func() {
+		It("c", func() { Expect(1).To(Equal(1)) })
+		It("d", func() { Expect(2).To(Equal(2)) })
+	})
+	Expect(3).To(Equal(3))
+	Describe("e", nil)
+})
+
+func TestX(t *testing.T) {
+	Describe("f", nil)
+	Describe("g", func() { Expect(4).To(Equal(4)) })
+	RunSpecs(t, "x")
+}

@@ -349,3 +349,148 @@ fn visit(t: ast.Ast, var r: Res, n: Int):
     close(&r)
   else:
     walk_kids(t, &r, n)
+
+# ---- go/parser's scope depth limit
+# resolveFile panics past maxScopeDepth (1000) scopes open at once ("exceeded max scope depth during
+# object resolution"), which ParseFile returns as a parse error (and an empty file): too_deep says
+# whether file f would, opening scopes exactly where visit does (an if's else-if chain and a
+# grouped type declaration's generic specs keep theirs open). perr.vu reports the error itself.
+const MAX_SCOPE_DEPTH = 1000
+
+fn too_deep(t: ast.Ast, f: Int) -> Bool:
+  var bad = false
+  for d in ast.items(t, t.c[f]):
+    sd(t, d, 1, &bad)
+    if bad: return true
+  return false
+
+fn sd_open(d: Int, var bad: Bool) -> Int:
+  if d + 1 > MAX_SCOPE_DEPTH: bad = true
+  return d + 1
+
+fn sd_list(t: ast.Ast, l: Int, d: Int, var bad: Bool):
+  if l < 0: return
+  for x in ast.items(t, l):
+    if bad: return
+    sd(t, x, d, &bad)
+
+# resolve_list's walk: each field's type
+fn sd_fields(t: ast.Ast, l: Int, d: Int, var bad: Bool):
+  if l < 0: return
+  for f in ast.items(t, l):
+    if bad: return
+    if t.b[f] > 0: sd(t, t.b[f], d, &bad)
+
+fn sd_body(t: ast.Ast, body: Int, d: Int, var bad: Bool):
+  if body > 0: sd_list(t, t.a[body], d, &bad)
+
+fn sd(t: ast.Ast, n: Int, d: Int, var bad: Bool):
+  if n <= 0 or bad: return
+  let k = t.k[n]
+  if k == ast.N_IDENT or k == ast.N_BRANCH: return
+  if k == ast.N_FUNCLIT:
+    let e = sd_open(d, &bad)
+    sd_fields(t, t.b[t.a[n]], e, &bad)
+    sd_fields(t, t.c[t.a[n]], e, &bad)
+    sd_body(t, t.b[n], e, &bad)
+  elif k == ast.N_SELECTOR:
+    sd(t, t.a[n], d, &bad)
+  elif k == ast.N_STRUCTTYPE or k == ast.N_IFACETYPE:
+    let e = sd_open(d, &bad)
+    sd_fields(t, t.a[n], e, &bad)
+  elif k == ast.N_FUNCTYPE:
+    let e = sd_open(d, &bad)
+    sd_fields(t, t.b[n], e, &bad)
+    sd_fields(t, t.c[n], e, &bad)
+  elif k == ast.N_COMPOSITE:
+    if t.a[n] > 0: sd(t, t.a[n], d, &bad)
+    for e in ast.items(t, t.b[n]):
+      if t.k[e] == ast.N_KEYVALUE:
+        if t.k[t.a[e]] != ast.N_IDENT: sd(t, t.a[e], d, &bad)
+        sd(t, t.b[e], d, &bad)
+      else: sd(t, e, d, &bad)
+  elif k == ast.N_LABELED:
+    sd(t, t.b[n], d, &bad)
+  elif k == ast.N_ASSIGN:
+    sd_list(t, t.b[n], d, &bad)
+    if t.f[n] != T_DEFINE: sd_list(t, t.a[n], d, &bad)
+  elif k == ast.N_BLOCK:
+    let e = sd_open(d, &bad)
+    sd_list(t, t.a[n], e, &bad)
+  elif k == ast.N_IF or k == ast.N_FOR:
+    let e = sd_open(d, &bad)
+    sd(t, t.a[n], e, &bad)
+    sd(t, t.b[n], e, &bad)
+    sd(t, t.c[n], e, &bad)
+    sd(t, t.d[n], e, &bad)
+  elif k == ast.N_CASE:
+    sd_list(t, t.a[n], d, &bad)
+    let e = sd_open(d, &bad)
+    sd_list(t, t.b[n], e, &bad)
+  elif k == ast.N_SWITCH:
+    var e = sd_open(d, &bad)
+    sd(t, t.a[n], e, &bad)
+    if t.b[n] > 0:
+      if t.a[n] > 0: e = sd_open(e, &bad)
+      sd(t, t.b[n], e, &bad)
+    sd_list(t, t.c[n], e, &bad)
+  elif k == ast.N_TYPESWITCH:
+    var e = d
+    if t.a[n] > 0:
+      e = sd_open(e, &bad)
+      sd(t, t.a[n], e, &bad)
+    e = sd_open(e, &bad)
+    sd(t, t.b[n], e, &bad)
+    sd_list(t, t.c[n], e, &bad)
+  elif k == ast.N_COMM:
+    let e = sd_open(d, &bad)
+    sd(t, t.a[n], e, &bad)
+    sd_list(t, t.b[n], e, &bad)
+  elif k == ast.N_SELECT:
+    sd_list(t, t.a[n], d, &bad)
+  elif k == ast.N_RANGE:
+    let e = sd_open(d, &bad)
+    sd(t, t.c[n], e, &bad)
+    for x in [t.a[n], t.b[n]]:
+      if x <= 0: continue
+      if t.f[n] == T_DEFINE:
+        let y = unparen(t, x)
+        if t.k[y] != ast.N_IDENT: sd(t, y, e, &bad)
+      else: sd(t, x, e, &bad)
+    sd(t, t.d[n], e, &bad)
+  elif k == ast.N_GENDECL:
+    let tok = t.f[n]
+    if tok == K_CONST or tok == K_VAR:
+      for sp in ast.items(t, t.a[n]):
+        sd_list(t, t.c[sp], d, &bad)
+        if t.b[sp] > 0: sd(t, t.b[sp], d, &bad)
+    elif tok == K_TYPE:
+      var e = d
+      for sp in ast.items(t, t.a[n]):
+        if t.b[sp] >= 0:
+          e = sd_open(e, &bad)
+          sd_fields(t, t.b[sp], e, &bad)
+        sd(t, t.c[sp], e, &bad)
+  elif k == ast.N_FUNCDECL:
+    let e = sd_open(d, &bad)
+    let recv = t.a[n]
+    if recv >= 0 and ast.count(t, recv) > 0:
+      var typ = t.b[ast.item(t, recv, 0)]
+      if t.k[typ] == ast.N_STAR: typ = t.a[typ]
+      if t.k[typ] == ast.N_INDEX:
+        sd(t, t.a[typ], e, &bad)
+        for x in ast.items(t, t.b[typ]):
+          if t.k[x] != ast.N_IDENT: sd(t, x, e, &bad)
+      else: sd(t, typ, e, &bad)
+      for i in 1..ast.count(t, recv):
+        let f = ast.item(t, recv, i)
+        if t.b[f] > 0: sd(t, t.b[f], e, &bad)
+    let ft = t.c[n]
+    if t.a[ft] >= 0: sd_fields(t, t.a[ft], e, &bad)
+    sd_fields(t, t.b[ft], e, &bad)
+    sd_fields(t, t.c[ft], e, &bad)
+    sd_body(t, t.d[n], e, &bad)
+  else:
+    for i in 0..nkids(t, n):
+      if bad: return
+      sd(t, kid(t, n, i), d, &bad)
