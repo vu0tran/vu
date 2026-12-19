@@ -1,0 +1,59 @@
+# attack: runtime functions compiled once (part 0) in split builds and called from other parts: Str-key maps small and indexed, puts, slots and lookups, sorting strings, split with a long separator, float printing, reading a file and a missing one, tasks on several threads
+# expect: output 15 45150 7 v17 apple,apple,banana,cherry,date,fig,pear 4 0.30000000000000004 0.3333333333333333 2.5e-300 123456.789 1337342006 missing 18000
+fn build(n: Int) -> {Str: Int}:
+  var m: {Str: Int} = {}
+  for i in 0..n:
+    m["key-{i}"] = i
+  for i in 0..n:
+    m["key-{i}"] = m.get("key-{i}", 0) + 1
+  return m
+
+fn total(m: {Str: Int}, n: Int) -> Int:
+  var s = 0
+  for i in 0..n:
+    s += m.get("key-{i}", 0)
+  if "nope" in m: s += 1000
+  return s
+
+fn owned(n: Int) -> {Str: Str}:
+  var m: {Str: Str} = {}
+  for i in 0..n:
+    m["k{i % 7}"] = "v{i}"
+  return m
+
+fn sorted_words() -> Str:
+  var ws = ["pear", "apple", "fig", "banana", "apple", "cherry", "date"]
+  ws.sort()
+  return ",".join(ws)
+
+fn long_split() -> Int:
+  let s = "a<-->-->b<-->-->c<-->-->dd"
+  return s.split("<-->-->").len
+
+fn floats() -> Str:
+  return "{0.1 + 0.2} {1.0 / 3.0} {2.5e-300} {123456.789}"
+
+fn work(own out: Chan[Int], n: Int):
+  var s = 0
+  for i in 0..n:
+    s += i * i
+  out.send(s)
+
+fn main(fs: Fs) throws:
+  let m = build(5)
+  let big = build(300)
+  let o = owned(20)
+  let out: Chan[Int] = chan(4)
+  for k in 0..4:
+    spawn work(out, 1000 + k)
+  var ts = 0
+  for k in 0..4:
+    ts += out.recv()?
+  let txt = fs.read("no/such/dir/6640") else "missing"
+  var body = ""
+  for i in 0..3000:
+    body += "hello "
+  fs.write("6640_once.tmp", body)?
+  let got = fs.read("6640_once.tmp")?
+  fs.remove("6640_once.tmp")?
+  print("{total(m, 5)} {total(big, 300)} {o.len} {o["k3"]} {sorted_words()} {long_split()} {floats()} {ts} {txt} {got.len}")
