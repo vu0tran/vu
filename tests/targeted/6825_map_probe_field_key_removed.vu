@@ -1,0 +1,14 @@
+# attack: a probe kept for m[it.k] (a field key) must not survive m.remove of that entry between the test and the read: the read stops the program
+# expect: panic key not found in map
+type It:
+  k: Str
+
+fn main():
+  var m: {Str: Int} = {"a": 1, "b": 2}
+  let items = [It("a"), It("b")]
+  var t = 0
+  for it in items:
+    if it.k not in m: continue
+    if it.k == "b": m.remove("b")
+    t += m[it.k]
+  print("{t}")
