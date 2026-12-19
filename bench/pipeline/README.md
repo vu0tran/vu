@@ -10,6 +10,19 @@ orders are malformed in specified ways and 0.8% are resubmissions of earlier one
   implement it and must print the same line. It ends with the expected output at N = 1000 and
   N = 1,000,000.
 - [rust/](rust/) is the reference implementation (std only, no crates).
+- [vu/pipeline.vu](vu/pipeline.vu) is the Vu version. It was written by a separate agent from SPEC.md and Vu's
+  public docs only (README, SPEC, examples, std), without seeing the compiler, its tests, the CHANGELOG
+  or the Rust version, so it is ordinary Vu, not code shaped for the optimizer. Keep it that way: when
+  the compiler gets better, this file shouldn't change.
+- [run.sh](run.sh) builds both, checks each prints the expected line, and reports instructions retired
+  (the score), wall time and peak memory: `bench/pipeline/run.sh [N] [RUNS]`.
+
+First measurement (Apple M1 Max, plain `vu build`, load average about 50 from other work, best of 2):
+
+| | instructions | wall | peak memory |
+|---|---|---|---|
+| Vu | 45.4 G | 5.1 s | 670 MB |
+| Rust | 27.0 G | 3.1 s | 794 MB |
 
 ## Running
 

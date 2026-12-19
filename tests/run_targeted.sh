@@ -28,8 +28,10 @@ one() {
     else fail=$((fail+1)); echo "FAIL  $f"; why="front end took ${ms:-?} ms (limit $want)"; fi
     echo "      attack: $attack"; echo "      result: $why"; rm -rf "$work"; return
   fi
-  out=$(timeout 60 $VU build "$f" --san -o "$work/prog" 2>&1); code=$?
-  if [ $code -eq 124 ]; then fail=$((fail+1)); echo "FAIL  $f"; echo "      attack: $attack"; echo "      result: COMPILER HUNG (killed after 60 s)"; rm -rf "$work"; return; fi
+  # (180 s: a sanitizer build of a program using std/re takes 8-9 s on an M1 Max and passed 60 s on
+  # busy CI machines twice, reported as a hang; a real hang still stops here)
+  out=$(timeout 180 $VU build "$f" --san -o "$work/prog" 2>&1); code=$?
+  if [ $code -eq 124 ]; then fail=$((fail+1)); echo "FAIL  $f"; echo "      attack: $attack"; echo "      result: COMPILER HUNG (killed after 180 s)"; rm -rf "$work"; return; fi
   # The result cache (VU_CACHE set, VU_TARGETED_RESULTS not 0): an output or panic test whose file and
   # binaries (the sanitizer build, and the pool build where that runs) are byte for byte the ones of a
   # run that passed before, on the same machine image (VU_CACHE is per image in CI), can't do anything
