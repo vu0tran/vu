@@ -1,0 +1,30 @@
+# attack: a local with a constant's name, a different miss value, a skipped prefix and an arbitrary list still use their own semantics
+# expect: output 0 -1 7 2 1
+const KEYS: [Str] = ["first", "second", "third"]
+
+fn find(xs: [Str], key: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == key: return i
+  return -1
+
+fn skip(xs: [Str], key: Str) -> Int:
+  for i in 1..xs.len:
+    if xs[i] == key: return i
+  return -1
+
+fn miss(xs: [Str], key: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == key: return i
+  return 7
+
+fn shadow() -> Int:
+  let KEYS = ["third", "first", "second"]
+  return find(KEYS, "first")
+
+fn main():
+  let other = ["a", "b", "first"]
+  let a = find(KEYS, "first")
+  let b = skip(KEYS, "first")
+  let c = miss(KEYS, "missing")
+  let d = find(other, "first")
+  print("{a} {b} {c} {d} {shadow()}")

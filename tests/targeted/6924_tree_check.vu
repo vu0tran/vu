@@ -1,0 +1,16 @@
+# attack: a non-leaf with a bad right child still fails at the checked tag read
+# expect: panic 6924_tree_check.vu:7
+type Expr:
+  kind, left, right: Int
+
+fn eval(xs: [Expr], i: Int, x: Int) -> Int:
+  let tag = xs[i].kind
+  if tag == 0: return xs[i].left
+  if tag == 1: return x
+  if tag == 2: return eval(xs, xs[i].left, x) + eval(xs, xs[i].right, x)
+  if tag == 3: return eval(xs, xs[i].left, x) * eval(xs, xs[i].right, x)
+  return -eval(xs, xs[i].left, x)
+
+fn main():
+  let t = [Expr(0, 17, -1), Expr(1, -1, -1), Expr(2, 0, 100), Expr(3, 2, 1), Expr(4, 3, -1)]
+  print("{eval(t, 4, 6)}")

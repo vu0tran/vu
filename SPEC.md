@@ -2199,6 +2199,22 @@ break`, or a call of a function that is such a search) builds a hash index of it
 have looked at a few times its length (Int, Float and Str lists), and frees it when the loop ends:
 the same answers (the first position, by `==`), without a scan each.
 
+A first-index function like this also works on a constant list of strings.
+
+```
+fn position(labels: [Str], label: Str) -> Int:
+  for i in 0..labels.len:
+    if labels[i] == label: return i
+  return -1
+```
+
+With a small literal list the compiler can group candidates by byte length.
+Duplicate labels still give the first matching index.
+
+For `ids.sort(by: fn(i, j) => before(rows[i], rows[j]))` the compiler can
+pack an ordering by several Int fields into a single key when their ranges
+fit. The order stays stable, including when `reverse: true`.
+
 Text: strings are bytes, and these read them as UTF-8 characters, with Python's names and results:
 
 ```

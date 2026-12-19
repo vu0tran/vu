@@ -7,6 +7,78 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Faster short strings, tree walks and numeric loops
+
+The default compiler on the Apple M1 Max, running the frozen million-order
+pipeline. These are the best instruction count and wall time from three runs.
+The machine was busy, so use the instruction counts for comparisons.
+
+| Build | Instructions | Wall | Peak |
+|---|---:|---:|---:|
+| Previous Vu build | 19.73 G | 3.26 s | 659 MB |
+| Vu | 16.35 G | 1.80 s | 664 MB |
+| Rust | 26.88 G | 2.89 s | 794 MB |
+
+All ten stage digests matched the Rust reference at both 1,000 and 1,000,000
+orders. The full checksums remain `337da67ffae0a033` and `129e86930f1b427f`.
+Neither implementation nor the driver changed.
+
+Before the flat JSON change, Vu measured 16.62 G. A separate instrumented
+run of that build put generation at about 4.43 G, parsing and validation at
+5.18 G, text at 2.23 G and rules at 3.38 G.
+
+**Strings and JSON.** A local string used only for building and reading text
+can start in 128 bytes of stack space and grow onto the heap. The compiler
+charges this against the function's stack budget. A local list gathering
+names from an immutable string list parameter can borrow bytes until the end
+of the block when none escape. A first-index search in a small constant string
+list can dispatch by length, still comparing all the bytes in source order.
+Small formatting functions and common typed JSON reads inline at the caller.
+A decoder allowed to borrow its input can try reading a flat object of up
+to six Str or Int fields with a local cursor. Only a complete match advances
+the real cursor. Escapes, unknown or repeated fields, unusual spacing and
+long or negative numbers use the regular decoder at the original position.
+Sized interpolations now sum lengths in a wide integer and check the range
+before reserving space.
+
+**Regular expressions.** For an end-anchored pattern with a leading separator
+that cannot occur again inside the match, short searches start at the last
+separator. For a straight run of ASCII ranges, a full match can compare eight
+bytes against eight lower and upper bounds at once. A failed check still goes
+through the general matcher, including for Unicode and alternative paths.
+
+**Trees and sorting.** A recursive traversal of a list of nodes with several
+simple leaf returns can handle them inline, passing the already checked tag to
+a separate function for the remaining cases. Large index lists ordered by a
+pure comparison of up to four Int fields can use a stable radix sort. The
+observed ranges must fit in 64 bits. A bad index, wider keys or a monotone
+prefix keep the comparison sort. The radix path uses 32 bytes of temporary
+storage per index, up from about four for comparison sorting.
+
+**Numeric loops.** Small scalar state records can stay in locals throughout
+a loop. With several invariant mode tests, the compiler can choose a loop
+copy before iterating. Calls that may expose the state or early returns keep
+the ordinary path. On the independent three-minute audio renderer (8,640,000
+frames, blocks of 511), median instructions over five runs fell from 5.57 G
+to 3.9258 G. Rust used 5.0380 G. All 34,560,044 WAV bytes matched Rust with
+a different block size (512).
+
+**Checks.** The first round passed 48 targeted programs with both allocators.
+GCC 14 reported a possible zero-size write in an interpolated regex error
+message. The checked wide sum above made the minimum reservation explicit.
+The second round found no further issues in the 48 programs. GCC 14
+compiled the 16 new cases without warnings. The regex suites and another
+seed agreed with Python on all 11,415 checks. The 109 JSON checks passed
+with both allocators. Local sanitizers on macOS ran with leak detection off.
+Leak checking remains part of the Linux gate.
+
+With the flat object probe, a third round passed all 49 targeted programs
+and 109 JSON checks. Outputs on 14,000 generated inputs matched the prior
+decoder in release builds and under sanitizers with both allocators. The
+inputs included truncated values, invalid delimiters, escapes and signed
+integer limits. GCC 14 compiled the added test and the full pipeline
+without warnings.
+
 ## Automatic optimizations for a million orders
 
 The unmodified `bench/pipeline/run.sh 1000000 3` on an Apple M1 Max, best of three,

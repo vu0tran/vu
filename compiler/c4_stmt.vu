@@ -1030,6 +1030,74 @@ fn hit_key_read(e: Node, key: Str) -> Bool:
     if not hit_key_read(k, key): return false
   return true
 
+# A local string builder can start in a buffer in this block when it
+# cannot escape. Only direct reads in interpolation, byte and length
+# reads, and mutations of the builder itself qualify. In particular,
+# don't lend the buffer through function arguments or closures.
+fn builder_reads(e: Node, w: Str) -> Bool:
+  # A Str cannot be an Int reduction. Only its original loop can run.
+  if e.k == "if" and e.op == "parmap" and e.name2 == "red" and w in e.names: return builder_reads(e.kids[1], w)
+  if e.k == "name": return e.name != w
+  if e.k == "lambda" or e.k == "spawn" or e.k == "fnstmt" or e.k == "select" or e.is_par: return not mentions(e, w)
+  if e.k == "assign" and e.kids.len == 2 and nl_is(e.kids[0], w):
+    return builder_reads(e.kids[1], w)
+  if (e.k == "part" or e.k == "index" or e.k == "slice" or (e.k == "field" and e.name == "len")) and e.kids.len > 0 and nl_is(e.kids[0], w):
+    for i in 1..e.kids.len:
+      if not builder_reads(e.kids[i], w): return false
+    return true
+  for c in e.kids:
+    if not builder_reads(c, w): return false
+  return true
+
+# A temporary list of names gathered from an immutable [Str] parameter
+# can borrow the parameter's bytes. Permit only pushes and operations that
+# read or replace individual elements. A stored, returned or passed value,
+# a loop binding or a closure that could keep it needs ordinary copies.
+fn gather_index(e: Node, w: Str) -> Bool:
+  return e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], w) and not mentions(e.kids[1], w)
+
+fn gather_reads(e: Node, w: Str) -> Bool:
+  if e.k == "name": return e.name != w
+  if e.k == "lambda" or e.k == "spawn" or e.k == "fnstmt" or e.k == "select" or e.is_par: return not mentions(e, w)
+  if e.k == "if" and e.op == "parmap": return gather_reads(e.kids[1], w)
+  if e.k == "field" and e.name == "len" and (nl_is(e.kids[0], w) or gather_index(e.kids[0], w)): return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field":
+    let m = e.kids[0]
+    if m.name == "push" and nl_is(m.kids[0], w):
+      return e.kids.len == 2 and not mentions(e.kids[1], w)
+    if (m.name == "lower" or m.name == "upper") and e.kids.len == 1 and gather_index(m.kids[0], w): return true
+  if e.k == "assign" and e.kids.len == 2 and e.op == "=" and gather_index(e.kids[0], w): return gather_reads(e.kids[1], w)
+  if (e.k == "slice" or e.k == "part") and e.kids.len > 0 and gather_index(e.kids[0], w):
+    for j in 1..e.kids.len:
+      if not gather_reads(e.kids[j], w): return false
+    return true
+  for c in e.kids:
+    if not gather_reads(c, w): return false
+  return true
+
+fn gather_local(var g: G, b: Node, i: Int):
+  let st = b.kids[i]
+  if st.op != "" or st.name == "_" or st.id in g.spare_lets or b.kids.len > 128: return
+  let v = lookup(g, st.name)
+  if v < 0 or g.vars[v].ty != "[Str]" or g.vars[v].kind != "local": return
+  for j in i + 1..b.kids.len:
+    if not gather_reads(b.kids[j], st.name): return
+  g.vars[v].gather = true
+
+fn local_builder(g: G, b: Node, i: Int) -> Bool:
+  let st = b.kids[i]
+  if not st.flag or st.kids.len != 1 or st.kids[0].k != "str" or st.id in g.spare_lets or st.op != "": return false
+  if st.ty != "" and st.ty != "Str": return false
+  if g.stack_bytes + 128 > g.stack_budget or b.kids.len > 128 or st.name == "_": return false
+  if all_text(st.kids[0]) and text_of(st.kids[0]) != "": return false
+  var used = false
+  for j in i + 1..b.kids.len:
+    let later = b.kids[j]
+    if not builder_reads(later, st.name): return false
+    if mentions(later, st.name): used = true
+  return used
+
+
 fn immediate_probe(var g: G, st: Node, test: Node) -> Bool:
   if g.lean or g.par_on or st.flag or st.op != "" or st.ty != "" or st.kids.len != 1 or st.id in g.spare_lets: return false
   if test.k != "if" or test.op != "" or test.flag or test.flag2 or test.kids.len != 2: return false
@@ -1291,6 +1359,19 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       g.str_seed = ""
       if g.str_seed_used: promote = i + 1
+    elif st.k == "let" and not g.lean and not g.par_on and not g.spec and local_builder(g, b, i):
+      let sb = tmp(&g)
+      g.stack_bytes += 128
+      emit(&g, "uint8_t " + sb + "[VU_BUILD_BUF]; /* local builder */")
+      let seed = "{{" + sb + ", 0, -VU_BUILD_BUF - 1}}"
+      g.str_seed = seed + ""
+      g.str_seed_id = st.kids[0].id
+      g.str_seed_used = false
+      div = stmt(&g, st)
+      g.str_seed = ""
+      if all_text(st.kids[0]):
+        let v = lookup(g, st.name)
+        if v >= 0 and g.vars[v].ty == "Str": emit(&g, var_lv(g, v) + " = (vu_str)" + seed + ";")
     elif i == streamed:
       var direct = copy_node(st)
       direct.kids[0] = copy_node(b.kids[i - 1].kids[0])
@@ -1322,6 +1403,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     if guard != "": close(&g)
     if decode != 0: g.bulk_json.remove(decode)
     if i == edge_end: emit(&g, edge_drop)
+    if not g.lean and not g.par_on and st.k == "let" and st.flag and st.kids.len == 1 and st.kids[0].k == "list" and st.kids[0].kids.len == 0: gather_local(&g, b, i)
     if i == promote:
       let vc = var_lv(g, lookup(g, b.kids[i - 1].name))
       emit(&g, vc + " = vu_str_unstack(&" + vc + ");")
@@ -5659,6 +5741,102 @@ fn s_range(var g: G, n: Node) -> Bool:
   close(&g)
   return d
 
+# For a small state or coefficient struct, copy the scalar fields to a local
+# before the loop. Vu's var borrow is exclusive. During these loops all uses
+# of the parameter are through its fields, and there is no call, escape or
+# early return that can make the caller observe an intermediate value.
+type NumLoop:
+  fields: {Str: Int}
+  guards: [Str]
+
+# A mode tested inside the loop, known before entering it. Read only an
+# immutable Int parameter. Evaluating a guard even on an empty range is safe.
+fn num_guard(g: G, e: Node) -> Str:
+  if e.k != "bin": return ""
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if e.op == "and" and l.k == "bin" and r.k == "bin" and l.kids[0].name == r.kids[0].name:
+    let a = num_guard(g, l)
+    let b = num_guard(g, r)
+    if a != "" and b != "": return "(" + a + " && " + b + ")"
+    return ""
+  if e.op != "==" and e.op != ">=" and e.op != "<=" and e.op != "<" and e.op != ">": return ""
+  if l.k != "name" or r.k != "int" or r.big: return ""
+  let v = lookup(g, l.name)
+  if v < 0: return ""
+  let p = g.vars[v]
+  if p.kind != "param" or p.ty != "Int" or p.mutable or p.ptr: return ""
+  return "(" + p.cname + " " + e.op + " {r.ival})"
+
+fn num_scan(g: G, e: Node, var scan: NumLoop) -> Bool:
+  let k = e.k
+  if k == "name":
+    # A use of the whole value could move or replace it.
+    scan.fields.remove(e.name)
+    return true
+  if k == "field" and e.kids[0].k == "name":
+    let name = e.kids[0].name
+    if name in scan.fields: scan.fields[name] = scan.fields[name] + 1
+    return true
+  if k == "call":
+    let c = e.kids[0]
+    if c.k != "name" or c.name in g.fns or lookup(g, c.name) >= 0: return false
+    if c.name != "abs" and c.name != "float" and c.name != "min" and c.name != "max": return false
+  elif k == "if" or k == "ifx":
+    if e.flag2 or e.op != "": return false
+    if scan.guards.len < 3:
+      let guard = num_guard(g, e.kids[0])
+      if guard != "" and guard not in scan.guards: scan.guards.push(guard)
+  elif k == "arg":
+    if e.flag: return false
+  elif k == "int" or k == "float" or k == "char" or k == "bool" or k == "break" or k == "continue": return true
+  elif k != "block" and k != "let" and k != "assign" and k != "field" and k != "index" and k != "bin" and k != "un": return false
+  for c in e.kids:
+    if not num_scan(g, c, &scan): return false
+  return true
+
+fn num_hold(var g: G, n: Node, s: VScan, var guards: [Str]) -> [HdrHold]:
+  var held: [HdrHold] = []
+  if g.lean or g.c_off or g.bulk_off or g.spec or g.par_on or n.is_par or n.flag or n.flag2 or n.kids.len != 3: return held
+  if s.count < 8 or s.count > 320: return held
+  var scan = NumLoop({}, [])
+  for name in s.used:
+    let v = lookup(g, name)
+    if v < 0 or g.vars[v].kind != "param" or not g.vars[v].ptr or g.vars[v].frozen.len != 0: continue
+    let ty = g.vars[v].ty + ""
+    if not (ty in g.structs) or g.structs[ty].fields.len > 8: continue
+    var ok = true
+    for f in g.structs[ty].fields:
+      if not chase_scalar(f.ty): ok = false
+    if ok: scan.fields[name] = 0
+  if scan.fields.len == 0 or not num_scan(g, n.kids[2], &scan): return held
+  for name, refs in scan.fields:
+    if refs < 3: continue
+    let v = lookup(g, name)
+    let t = tmp(&g)
+    emit(&g, ct(g, g.vars[v].ty) + " " + t + " = " + var_lv(g, v) + ";")
+    held.push(HdrHold(v, g.vars[v].cname + "", true))
+    g.vars[v].cname = t
+    g.vars[v].ptr = false
+  # A lone test is usually unswitched by the C compiler already.
+  if held.len > 0 and scan.guards.len >= 2: swap(&guards, &scan.guards)
+  return held
+
+# Duplicate only the generated loop. Its checks, branch order, break and
+# continue all stay in place. The C optimizer folds the selected branches.
+fn num_split(var g: G, guards: [Str], first: Int):
+  if guards.len > 0 and g.lines.len - first <= 180:
+    var code = ""
+    for i in first..g.lines.len:
+      let s = g.lines[i]
+      if "goto " in s or "static " in s or "vu_rpf" in s: return
+      code += s + "\n"
+    if code.count("for (") == 1:
+      g.lines.truncate(first)
+      for guard in guards:
+        emit(&g, "if (" + guard + ") {{\n" + code + "}} else")
+      emit(&g, "{{\n" + code + "}}")
+
 fn cpu_range(var g: G, n: Node) -> Bool:
   if g.rep_on and not n.is_par and n.id != g.cf_skip: pm_note_kept(&g, n)
   if range_down(n): return s_range_down(&g, n)
@@ -8682,6 +8860,8 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   # never calls one, spec_clean throws such a copy away)
   if s.bad or s.count > VMAX_NODES or (g.vdepth >= VMAX_DEPTH and not g.spec):
     return loop_copy(&g, n, header, cn, "", &lp)
+  var guards: [Str] = []
+  let held = num_hold(&g, n, s, &guards)
   var plan = VPlan("", {})
   plan = vhoist(&g, n, cn, ta, tb, step, s)
   if not g.spec: vaccum(g, n, ta, tb, s, &plan)
@@ -8697,16 +8877,21 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   # what the body does, for one check a pass saved in 25 nodes or more. Round 14B's "s40" (over 60
   # nodes, one per 40) tuned in 14E: s40 lost vjq's gain (run.vu's liveness loop), 120/25 keeps it, and
   # the cold builds' clang work is below the base's (89db3c71): CHANGELOG, "Round 14E")
-  if not g.spec and plan.pre != "" and s.count > VSPARSE_MIN and plan.ids.len * VSPARSE_PER < s.count:
+  if guards.len == 0 and not g.spec and plan.pre != "" and s.count > VSPARSE_MIN and plan.ids.len * VSPARSE_PER < s.count:
     plan.pre = ""
     plan.ids = {}
   for id, c in plan.always: g.plain_idx[id] = c + ""
-  let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp)
+  let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp, guards)
+  for h in held:
+    let val = g.vars[h.v].cname + ""
+    g.vars[h.v].cname = h.cname + ""
+    g.vars[h.v].ptr = h.ptr
+    if g.vars[h.v].mutable: emit(&g, var_lv(g, h.v) + " = " + val + ";")
   for id, _ in plan.always: g.plain_idx.remove(id)
   return d
 
 # versioned's copies of loop n, for plan
-fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop) -> Bool:
+fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop, guards: [Str]) -> Bool:
   if g.spec:
     # part of a tried copy: a failed hoisting check is a failure like any other, and so is one
     # recorded before the loop (its bounds may be garbage then)
@@ -8747,7 +8932,11 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
           else: k = 1000
       if inner or k == 0 or k > 8 or name in s.refd or name in s.decl or name == n.name: spec = false
       else: mags[name] = k
-  if not spec and plan.pre == "": return loop_copy(&g, n, header, cn, "", &lp)
+  if not spec and plan.pre == "":
+    let first = g.lines.len
+    let d = loop_copy(&g, n, header, cn, "", &lp)
+    num_split(&g, guards, first)
+    return d
   g.vdepth += 1
   if spec:
     g.nvf += 1
@@ -8823,13 +9012,17 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
     # (every guard always holds: the unchecked copy only, vhoist)
     rep_note(&g, "indexes it can show are in range aren't checked")
     plain_on(&g, plan)
+    let first = g.lines.len
     div = loop_copy(&g, n, header, cn, "", &lp)
+    if not spec: num_split(&g, guards, first)
     plain_off(&g, plan)
   elif plan.pre != "":
     rep_note(&g, "indexes or sums it can show are in range are checked once before it")
     open(&g, "if (" + plan.pre + ") {{")
     plain_on(&g, plan)
+    let first = g.lines.len
     loop_copy(&g, n, header, cn, "", &lp)
+    if not spec: num_split(&g, guards, first)
     plain_off(&g, plan)
     close(&g)
     restore(&g, before)

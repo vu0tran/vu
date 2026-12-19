@@ -1,0 +1,24 @@
+# attack: empty builder, exact buffer, heap growth, recursive frames, replacement with slice and escaping return
+# expect: output 0: 1:x 127:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 128:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 129:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 271:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx [a5b[a4b[a3b[a2b[1b[a0b]]]]]] yyyyyyyyyyyyyyyyy
+fn build(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += "x"
+  return "{s.len}:{s}"
+
+fn wrap(n: Int) -> Str:
+  var s = "a{n}b"
+  if n > 0: s += wrap(n - 1)
+  if n == 1: s = s[1..]
+  return "[{s}]"
+
+fn keep(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += "y"
+  return s
+
+fn main():
+  var out: [Str] = []
+  for n in [0, 1, 127, 128, 129, 271]: out.push(build(n))
+  out.push(wrap(5))
+  out.push(keep(17))
+  print(" ".join(out))

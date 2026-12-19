@@ -60,6 +60,8 @@ type Regex:
   # with the DFAs: for each instruction, whether it's a SPLIT that starts a greedy loop over one character
   # (x*: SPLIT to x or out, x, JMP back to the SPLIT), which groups_of runs in one go
   star: [Bool]
+  bounds: [Int]            # low/high bytes for complete blocks of eight ASCII intervals
+  last_lead: Bool = false  # only the final occurrence of lead can start a match
 
 # A DFA whose states stand for the VM's ordered thread lists, together with what's on the side of the
 # position already read (for assertions: the start of the text, a word character or not; reading
@@ -156,7 +158,7 @@ fn compile(pattern: Str) -> Regex throws:
       k += 3
     most = max(most, e.len)
     enc.push(e)
-  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa(), [], [], [], 0, [])
+  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa(), [], [], [], 0, [], [])
   r.first = first_bytes(r)
   # groups wrapped around the whole pattern, and none inside: (x), ((x))
   let g = wrapping_groups(tree)
@@ -896,15 +898,24 @@ fn prefix(r: Regex, s: Str) -> Match?:
 # A straight run of consuming instructions between the two outer saves.
 # All other instructions have empty masks. A miss needs the full matcher
 # because of jumps, alternatives, assertions and non-ASCII code points.
-fn straight_match(masks: [Int], s: Str) -> Bool:
-  for i in 0..s.len:
+fn straight_match(masks: [Int], bounds: [Int], s: Str) -> Bool:
+  # No earlier lane borrows at the first out-of-range byte, so that
+  # subtraction sets its high bit. High input bits also force fallback.
+  var start = 0
+  var k = 0
+  while k < bounds.len:
+    let word = s.read_le(start, 8)
+    if ((word | (word -% bounds[k]) | (bounds[k + 1] -% word)) & -9187201950435737472) != 0: return false
+    start +%= 8
+    k +%= 2
+  for i in start..s.len:
     let c = int(s[i])
     if c >= 128 or ((masks[2 +% (i *% 2) +% (c >> 6)] >> (c & 63)) & 1) == 0: return false
   return true
 
 # A match of all of s (Python's re.fullmatch).
 fn fullmatch(r: Regex, s: Str) -> Match?:
-  if r.dfa and r.ngroups == 0 and r.prog.len - 3 == s.len and straight_match(r.amask, s):
+  if r.dfa and r.ngroups == 0 and r.prog.len - 3 == s.len and straight_match(r.amask, r.bounds, s):
     return Match(0, s.len, [])
   return search_from(r, s, 0, -1, true, true)
 
@@ -1069,6 +1080,8 @@ fn build_dfas(var r: Regex, tree: Node) throws:
   r.rev = rev
   r.dfa = true
   r.amask = ascii_masks(r)
+  r.last_lead = final_lead(r)
+  r.bounds = packed_bounds(r)
   var entry = [-1] * r.prog.len
   entry[0] = 0
   for ins in r.prog:
@@ -1092,6 +1105,52 @@ fn build_dfas(var r: Regex, tree: Node) throws:
   r.nentry = ne
   r.star = star
   inner_literal(&r, tree, al)?
+
+# Pack each run of eight simple ASCII intervals into lower and upper
+# bounds. Other classes and non-consuming instructions keep the ordinary
+# mask loop. Stop at the first gap, so this never skips an assertion.
+fn packed_bounds(r: Regex) -> [Int]:
+  var bounds: [Int] = []
+  if r.ngroups != 0: return bounds
+  var pc = 1
+  while pc + 8 <= r.prog.len - 2:
+    var low = 0
+    var high = 0
+    for lane in 0..8:
+      let i = 2 * (pc + lane)
+      let a = r.amask[i]
+      let b = r.amask[i + 1]
+      if (a | b) == 0: return bounds
+      var first = -1
+      var last = -1
+      for c in 0..128:
+        if (((a if c < 64 else b) >> (c & 63)) & 1) == 0: continue
+        if first == -1: first = c
+        elif last != c - 1: return bounds
+        last = c
+      low |= first << (lane * 8)
+      high |= last << (lane * 8)
+    bounds.push(low)
+    bounds.push(high)
+    pc += 8
+  return bounds
+
+# For a suffix starting with a literal separator, skip straight to the
+# last occurrence. No jump may repeat the separator or bypass the final
+# assertion, no later instruction may consume that byte, and a final
+# newline outside a $ match must not look like the separator.
+fn final_lead(r: Regex) -> Bool:
+  let end = r.prog.len - 3
+  if end < 2 or r.lead.len == 0 or r.prog[1].op != CHAR: return false
+  if r.prog[end].op != EOL and r.prog[end].op != EOT: return false
+  let b = r.prog[1].a
+  if b < 0 or b >= 128 or b == 10: return false
+  for pc in 2..end:
+    let x = r.prog[pc]
+    if (x.op == SPLIT or x.op == JMP) and (x.a <= 1 or x.a > end): return false
+    if x.op == SPLIT and (x.b <= 1 or x.b > end): return false
+    if ((r.amask[2 * pc + (b >> 6)] >> (b & 63)) & 1) != 0: return false
+  return true
 
 # amask (see Regex): each consuming instruction's ASCII characters, as bits.
 fn ascii_masks(r: Regex) -> [Int]:
@@ -1730,7 +1789,9 @@ fn groups_of(r: Regex, s: Str, start: Int, end: Int, no_empty_at: Int, full: Boo
 # only when the first provably cannot consume its first one or two bytes.
 # If this path does not match, leave the ordinary bounded search in charge.
 fn short_path(r: Regex, s: Str, start: Int) -> Match?:
-  var groups = [-1] * (r.nslots - 2)
+  var groups: [Int] = []
+  groups.reserve(r.nslots - 2)
+  for i in 2..r.nslots: groups.push(-1)
   var pc = 1
   var pos = start
   var budget = 128
@@ -1798,7 +1859,10 @@ fn short_path(r: Regex, s: Str, start: Int) -> Match?:
 fn bt_search(r: Regex, s: Str, from: Int, anchored: Bool) -> Match?:
   let span = s.len - from + 1
   var st = from
-  if not anchored:
+  if not anchored and r.last_lead:
+    st = s.rfind(r.lead)
+    if st < from: return nil
+  elif not anchored:
     while st < s.len and not r.first[int(s[st])]: st += 1
   if st < s.len:
     let fast = short_path(r, s, st)
@@ -1813,7 +1877,7 @@ fn bt_search(r: Regex, s: Str, from: Int, anchored: Bool) -> Match?:
       var groups: [Int] = []
       for k in 2..2 * r.ngroups + 2: groups.push(w[k])
       return Match(w[0], w[1], groups)
-    if anchored or st >= s.len: return nil
+    if anchored or r.last_lead or st >= s.len: return nil
     st += char_len_at(s, st)
 
 # The backtracking's one buffer (one allocation): the capture slots (all -1), then the marks, a bit per
