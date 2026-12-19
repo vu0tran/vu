@@ -3105,6 +3105,19 @@ static inline int vu_ndigits(unsigned long long u) {
     if (top >= 10000) { top /= 10000; n += 4; }
     return n + (top >= 10) + (top >= 100) + (top >= 1000);
 }
+/* An interpolation measured before it's written (str_build_to's sized form): an Int's length in
+   decimal, then its digits put where room was already made (n: that length; w: the padded width, at
+   least n, filled with zeros after any sign, or with spaces) */
+static inline int64_t vu_ilen(long long v) {
+    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
+    return vu_ndigits(u) + (v < 0);
+}
+static inline void vu_str_put_int(vu_str *s, long long v, int64_t n) {
+    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
+    char *p = vu_utoa((char *)s->data + s->len + n, u);
+    if (v < 0) *--p = '-';
+    s->len += n;
+}
 /* An integer in decimal, as "%lld" would write it: its digits written straight into s's buffer. */
 static void vu_str_cat_int(vu_str *s, long long v) {
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
@@ -3173,6 +3186,40 @@ static VU_AINL void vu_str_cat_intw(vu_str *s, long long v, int64_t w, bool zero
         return;
     }
     vu_str_cat_intw_any(s, v, w, zero);
+}
+/* the sized form's padded Int (str_build_sized): its length padded to w, then its characters put */
+static const uint32_t vu_pow10_8[9] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000};
+static VU_AINL int64_t vu_ilenw(long long v, int64_t w) {
+    if (w >= 1 && w <= 8 && (unsigned long long)v < vu_pow10_8[w]) return w;
+    int64_t n = vu_ilen(v);
+    return n > w ? n : w;
+}
+static VU_AINL void vu_str_put_intw(vu_str *s, long long v, int64_t tot, int64_t w, bool zero) {
+    static const char d2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char *o = (char *)s->data + s->len;
+    if (zero && w >= 1 && w <= 8 && (unsigned long long)v < vu_pow10_8[w]) {
+        char *e = o + w;
+        uint32_t x = (uint32_t)v;
+        int64_t k = w;
+        while (k >= 2) { e -= 2; memcpy(e, d2 + 2 * (x % 100), 2); x /= 100; k -= 2; }
+        if (k) *--e = (char)('0' + x);
+        s->len += w;
+        return;
+    }
+    int64_t pad = tot - vu_ilen(v);
+    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
+    vu_utoa(o + tot, u);
+    if (zero) {
+        if (v < 0) *o++ = '-';
+        for (int64_t i = 0; i < pad; i++) o[i] = '0';
+    } else {
+        for (int64_t i = 0; i < pad; i++) o[i] = ' ';
+        if (v < 0) o[pad] = '-';
+    }
+    s->len += tot;
 }
 /* "%*llx" / "%0*llx" (a negative Int as its 64 bits) */
 static void vu_str_cat_hexw(vu_str *s, unsigned long long u, int64_t w, bool zero) {

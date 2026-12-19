@@ -1,0 +1,9 @@
+# attack: a measured interpolation whose Str piece fails (an index past the end) before a later Int piece would (division by zero): the first one's message, as when the pieces were appended in turn
+# expect: panic index 5 out of bounds for a list of length 2
+fn main():
+  let xs = ["a", "b"]
+  var z = 0
+  for i in 0..3: z += i * 0
+  let k = xs.len + 3
+  let s = "x{xs[k]}{10 / z}"
+  print(s)
