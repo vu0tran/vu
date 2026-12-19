@@ -1,0 +1,35 @@
+# attack: for var over a split or chars of a held field or a loop's line, and over a split of a strip view, while the text they read from is reassigned in the body, the piece itself changed: the piece must take its copy first (use after free in 2e9b767e7, and in main for the strip and the line)
+# expect: output al,al+,be,be+,al beal;be;|ga,ga+,de,de+,ga dega;de;|ep,ep+,ze!,ze!+,ep ze!ep;long;|one.two.three  !.al be
+type P:
+  s: Str
+  i: Int
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var res = ""
+  var text = "al be,ga de,ep ze" + e
+  let lines = text.split(",")
+  var n = 0
+  for x in lines:
+    let p = P(x, 0)
+    if p.i == 9: break
+    for var w in p.s.split(" "):
+      text = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{n}" + e
+      n += 1
+      res += w + ","
+      w += "+"
+      res += w + ","
+    for var c in p.s.chars():
+      text = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww{n}" + e
+      res += c
+    for var w in x.split(" "):
+      text = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv{n}" + e
+      if w.len > 2: w = "long"
+      res += w + ";"
+    res += "|"
+  var big = "  one,two,three  " + e
+  let tv = big.strip()
+  for var w in tv.split(","):
+    big = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq" + e
+    res += w + "."
+  print(res + lines[0])

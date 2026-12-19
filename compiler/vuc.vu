@@ -5659,6 +5659,7 @@ type G:
   vp_on: Bool = false        # making such a copy
   vp_pure: {Str: Bool} = {}  # (its list gets nothing but those views and static text: no piece to free)
   hold_got_p: Str = ""       # (a held [Str] field of nothing but views: pdrop)
+  vp_hit: Int = 0   # the call node whose lending copy (fn_f__vp) was really emitted: vp_let checks it
   vp_ids: {Int: Bool} = {}   # call node ids whose result's pieces may be views (vp_let)
   split_vars: {Int: Bool} = {}   # var parts = s.split(...) whose block never passes &parts: views as for a let (split_var_ok)
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
@@ -13451,6 +13452,8 @@ fn lend_args_plain(e: Node, lit: Int) -> Bool:
 
 fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   let r = call_user_or_spawn(&g, e, name, allow_throw, 0)
+  # (a lent-pieces call, vp_let: its result is not kept for later calls, once or cse)
+  if g.vp_ids.get(e.id, false): return r
   let o = once_call(&g, e, name, r)
   if g.cse.len == 0: return o
   return cse_call(g, e, o)
@@ -13662,6 +13665,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     if not (key in g.vr_done):
       g.vr_done[key] = true
       g.vr_want.push(key)
+    g.vp_hit = e.id
     return wrap(&g, pre, "fn_" + name + "__vp(" + join(codes, ", ") + ")", post, ret)
   if spawn_line == 0 and g.vl_ids.get(e.id, false) and g.vl_ok.get(name, false):
     # (its result is only read while what it lends from stays as it is: the copy that lends a
@@ -19539,6 +19543,13 @@ fn s_select(var g: G, n: Node) -> Bool:
   # an arm whose condition is false sits out
   for ai in 0..n.kids.len:
     if guards[ai] != "" and slot[ai] >= 0: emit(&g, "if (!" + guards[ai] + ") " + arr + "[{slot[ai]}].kind = VU_SEL_OFF;")
+  # (a variable an arm sends: vu_select copies it into the channel, so the copies its move makes come
+  # first, views it holds of other values (hold_let) and pieces of a list of views; an arm not taken
+  # leaves it copied, which changes nothing it can see)
+  for ai in 0..n.kids.len:
+    if kinds[ai] == "send" and send_var[ai] >= 0:
+      soft_copy(&g, send_var[ai])
+      own_list_views(&g, send_var[ai])
   emit(&g, "int " + which + " = vu_select(" + arr + ", {nsel}, " + timeout_code + ", {lnc(n.line)});")
   let snap = snapshot(g)
   var ends: [Snap] = []
@@ -20023,8 +20034,8 @@ fn vp_let(var g: G, n: Node, ty: Str, j: Int) -> Bool:
   if a.k == "try": a = copy_node(e.kids[0])
   let b = place(&g, a.kids[j + 1].kids[0])
   let fl = tmp(&g)
-  emit(&g, "bool " + fl + " = true;")
   g.vp_ids[a.id] = true
+  g.vp_hit = 0
   let c = stmt_value(&g, e, ty)
   g.vp_ids.remove(a.id)
   if c.ty != "[Str]": err(g, n.line, "internal: a lent pieces call gave " + tn(c.ty))
@@ -20032,6 +20043,12 @@ fn vp_let(var g: G, n: Node, ty: Str, j: Int) -> Bool:
   let v = new_var(&g, n.name, c.ty, cname, "local", false, false, n.line)
   declare(&g, v)
   emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  # (another copy of the function may have been called instead, one specialized for a closure argument,
+  # a narrow list, a region...: its pieces are its own, an ordinary list)
+  let hit = g.vp_hit == a.id
+  g.vp_hit = 0
+  if not hit: return false
+  emit(&g, "bool " + fl + " = true;")
   if g.vp_pure.get(a.kids[0].name, false): g.vars[v].pdrop = fl + "|"
   let si = g.scopes.len - 1
   g.scopes[si].softs.push(v)
@@ -28004,8 +28021,9 @@ fn each_split(var g: G, n: Node) -> Bool:
   # freeze: `let text = big[0..n]` then `big = ...` in the body, or a held field's source. The piece
   # is then a view of those variables, copied before one changes; the loop reads on from the text's
   # own copy, which the same write makes)
-  if root >= 0 and kind != "codes" and not n.flag:
-    let lrs = loop_roots(g, vv)
+  # (a for var piece too: the body may put a string of its own there, which the copy takes as it is)
+  if root >= 0 and kind != "codes":
+    let lrs = loop_roots(g, soft_root(g, root))
     var need = false
     for r in lrs:
       if r != root: need = true

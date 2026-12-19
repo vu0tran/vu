@@ -1246,6 +1246,8 @@ fn lend_args_plain(e: Node, lit: Int) -> Bool:
 
 fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   let r = call_user_or_spawn(&g, e, name, allow_throw, 0)
+  # (a lent-pieces call, vp_let: its result is not kept for later calls, once or cse)
+  if g.vp_ids.get(e.id, false): return r
   let o = once_call(&g, e, name, r)
   if g.cse.len == 0: return o
   return cse_call(g, e, o)
@@ -1457,6 +1459,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     if not (key in g.vr_done):
       g.vr_done[key] = true
       g.vr_want.push(key)
+    g.vp_hit = e.id
     return wrap(&g, pre, "fn_" + name + "__vp(" + join(codes, ", ") + ")", post, ret)
   if spawn_line == 0 and g.vl_ids.get(e.id, false) and g.vl_ok.get(name, false):
     # (its result is only read while what it lends from stays as it is: the copy that lends a

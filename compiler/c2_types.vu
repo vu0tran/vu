@@ -458,6 +458,7 @@ type G:
   vp_on: Bool = false        # making such a copy
   vp_pure: {Str: Bool} = {}  # (its list gets nothing but those views and static text: no piece to free)
   hold_got_p: Str = ""       # (a held [Str] field of nothing but views: pdrop)
+  vp_hit: Int = 0   # the call node whose lending copy (fn_f__vp) was really emitted: vp_let checks it
   vp_ids: {Int: Bool} = {}   # call node ids whose result's pieces may be views (vp_let)
   split_vars: {Int: Bool} = {}   # var parts = s.split(...) whose block never passes &parts: views as for a let (split_var_ok)
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)

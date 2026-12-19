@@ -62,7 +62,7 @@ direction. Every other bench/llm program is within 1%. bench/lib and bench/workl
 same C as before. vlint, vtsc, vknip and vgolint (ts/probes, ts/vtests, golint's impcases) generate
 different C but measured within run-to-run noise (about 1-2% here, multithreaded), outputs identical.
 
-Attack rounds (tests/targeted/6500-6520, expected values from Python, all under ASan with
+Attack rounds (tests/targeted/6500-6524, expected values from Python, all under ASan with
 tests/try.sh):
 1. Holders returned, pushed, field moved out, callees stealing/appending/replacing the field: clean.
    A split of a loop element while the text it came from is reassigned in the loop, and a consumed
@@ -92,9 +92,22 @@ tests/try.sh):
      not `big`, and the current piece `w` pointed into the freed old `big` (6518). The piece is now a
      view of those variables, copied before one changes.
 
-After round 5's fixes and the merge of main's Str-key map change, against main's compiler: calc
--6.1% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.4% to -4.4% (vu_haiku and
-v2_vu unchanged), lru -1.8% to -5.0%, wordfreq within 1%; outputs identical, RSS unchanged.
+6. A second review found three more, all fixed:
+   - A lent-pieces call that another copy of the function took over (the copy specialized for a
+     closure argument, or one for a narrow list, a region, a tried loop) still had its result dropped
+     as views, so its own pieces leaked: 1M calls held 514 MB, now 1.6 MB
+     (tests/memory/lent_pieces_specialized.vu, 6521). vp_let now treats the result as views only
+     when the `__vp` call was really emitted (`vp_hit`), and such a call isn't cached by once or cse.
+   - `for var` over a split or `chars` skipped round 5's piece registration: a use after free when
+     the text was reassigned in the body, for a held field's split (new) and for a strip view's or a
+     loop line's split (in main too). The pieces of `for var` loops are registered the same way (6522).
+   - A holder sent through a select arm: vu_select copies the struct into the channel before the
+     taken arm ran the move's copies, so receivers got views of the old text (6523). The copies now
+     come before vu_select for every send arm; a list of views the same (6524, which held already).
+
+After round 6's fixes and the merge of main's Str-key map change, against main's compiler: calc
+-5.9% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.3% to -4.3% (vu_haiku and
+v2_vu unchanged), lru -1.9% to -4.7%, wordfreq within 1%; outputs identical, RSS unchanged.
 
 Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
 the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line
