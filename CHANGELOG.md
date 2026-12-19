@@ -7,6 +7,104 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The pipeline benchmark, first round: regexes and small JSON objects
+
+`bench/pipeline/run.sh` at 1M orders went from **Vu 45.4G instructions to 27.85G** (Rust 26.85G, so from
+1.68x Rust to 1.04x), with `bench/pipeline/vu/pipeline.vu` unchanged: every gain is in std/re and in the
+code from_json generates, and helps any program written that way. Checksums are the same at N=1000 and
+N=1M. (Load average 18-40 while measuring; instructions retired, macOS `/usr/bin/time -l`.)
+
+**Where the instructions went.** A scratch copy of pipeline.vu that exits after each stage (cumulative
+counts, differences shown), against the Rust version cut the same way:
+
+| stage | Vu before | Vu after | Rust | cause (before) |
+|---|---|---|---|---|
+| generate | 6.79G | 6.84G | 7.04G | |
+| parse (from_json) + validate | 28.01G | 10.61G | 7.16G | `re.fullmatch` on every SKU ran the Pike VM (about 13 k instructions a call); `re.search` with groups on every address ran the DFAs, then the Pike VM over the match for its groups |
+| group, ship, weekly | 0.51G | 0.45G | 0.97G | |
+| sort and rank | 0.91G | 0.98G | 0.77G | |
+| stats | 0.32G | 0.32G | 0.35G | |
+| text | 4.79G | 4.77G | 6.73G | |
+| rules | 3.90G | 3.85G | 3.54G | each string leaf of a rule returns a copy (`ev_str`, `field_str`): not changed |
+| output | 0.04G | 0.00G | 0.33G | |
+
+What is left of the parse stage's gap (about 3.4G): the regexes still cost about 3.7G (the address
+search with two groups about 2.9 k instructions a line, the SKU fullmatch about 400), from_json about
+4.4G against Rust's 4.35G for its whole parse.
+
+**std/re: fullmatch by the reversed DFA.** `fullmatch` used the Pike
+VM. Now, when the pattern has DFAs, the reversed DFA runs back from the end of the text: a match of all
+of `s[from..]` exists exactly when it finds a start at `from` (it reads every way through, none cut off
+by an earlier, shorter match, so `a|ab` on `ab` is found). Groups, when there are any, then come from the
+backtracker below with the match's end fixed. A micro program (3M SKU-shaped fullmatches): 13.05G ->
+1.24G instructions.
+
+**std/re: a bit-state backtracker for groups of short texts.** Groups of a match (`search` with groups,
+and fullmatch's groups) came from the Pike VM run over the match. Now `bt_search` finds the leftmost
+match and its groups at once by backtracking from each byte the pattern may start with (the `first`
+table skips the others), when the program's entries times the text's length is at most 4096
+(`BT_SEARCH_MAX`); longer texts keep the DFA path, then the backtracker or Pike VM over the match alone.
+It has Python's priorities (it tries ways in the VM's order and stops at the first match) and stays
+linear: each (entry instruction, position) is visited once. Inside it: ASCII characters tested against a
+two-word bit mask per instruction (`amask`), visits marked only at instructions a jump or split leads to
+(`entry`, numbered, so the visited bits are entries x positions, not instructions x positions), a greedy
+loop over one character run in place with its ways out pushed as it goes (`star`), and a run of
+consuming instructions that nothing jumps to taken a byte at a time. Micro program (1M searches of
+pipeline-shaped addresses with `, ([A-Z][a-z]+(?: [A-Z][a-z]+)*) ([0-9]{5}(?:-[0-9]{4})?)$`, both groups
+read): 3.93G -> 2.90G; an earlier micro with longer addresses 8.11G -> 3.77G, step by step: masks 5.49G,
+jobs as pairs with room kept 5.15G, entry-only marks 4.76G, the fused star 4.48G, search and groups in
+one pass 3.77G. Also: a match without groups returns at once (no `with_groups`), `group_text` slices
+once instead of twice, and `char_len_at` answers 1 for an ASCII byte before its loop.
+
+**from_json: the next key guessed for objects of one or two fields.** Structs of 3 to 64 fields already
+guessed the next key from a per-thread table and compared `"name":` in place; smaller ones read every
+key into a string and looked it up. Now one- and two-field structs guess the type's own order (no
+table), and every struct's decoder takes a `}` right after a value itself instead of calling
+`vu_jobj_key`. Micro program (1M order lines like the pipeline's, items as two-field objects): 2.96G ->
+2.47G (-16.5%); the pipeline -0.4G.
+
+**std/re: one buffer for the backtracker, wrapping index arithmetic in the DFA loops** (a second push).
+The backtracker's capture slots, marks (now bits in Ints) and job stack share one list, made with its
+room in one allocation, instead of three lists; the DFA loops index their tables with `*%` and `+%`
+(the index is in range or the list access stops the program anyway, so the overflow checks bought
+nothing). Micro programs: address search 2.99G -> 2.82G, SKU fullmatch 1.26G -> 1.15G, rev_start alone
+0.85G -> 0.76G; pipeline stage 1 10.61G -> 10.36G. Didn't pay: for patterns ending in `$`, the reversed
+DFA run back from the end to find the start and one backtracking run from there (2.82G -> 2.86G: the
+reversed DFA over the address costs more than the failed candidates it saves). Checked: run_re.py
+seeds 2 and 3 (3000 each), `--san` seed 5 (600), targeted 6820-6822 and 1051-1053.
+
+**Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
+compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
+move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19
+patterns within ±1%, except `\d+ ms$` +1.4% and `[a-z]+\n` +1.5% (not chased).
+
+**Attack rounds.** Round 1: targeted tests 6820 (fullmatch: `a|ab`, lazy repeats, `$` before a final
+newline, `\Z`, `\b`/`\B` at the ends, empty text, non-ASCII, a text past the backtracker's limit), 6821
+(search with groups: failing candidates before a match, empty matches, unset groups, last-iteration
+groups, non-ASCII before and inside matches, a long text on the DFA path), 6822 (the fused loops and
+runs), 6823 (from_json keys of small structs: either order, repeated, missing, extra, escaped and
+prefix-like keys, `}` after a trailing comma, cut-off texts, 1500 objects in a row); expected outputs from
+Python's `re` and `json` (and 6823's messages from the compiler before the change). Nothing found.
+Round 2, after breaking the code on purpose to see which tests notice: a run that ignores its masks was
+caught only by the address case, a fullmatch backtracker that accepted an end one byte short by none,
+a `}` that didn't leave its nesting level by none; added cases (literal runs after a loop that fail on
+their last byte, lazy fullmatch groups, 1500 objects in a row) catch all three, and found nothing. A
+search stepping one byte instead of one character is harmless (no pattern's first-byte table holds a
+UTF-8 continuation byte), so it has no test. Also: run_re.py against Python (seeds 2-10, 12, 13, 3000
+patterns each; `--san` seeds 5-7, 600 each), run_re_inner.py (3006 and, with `--san`, 806 each), and
+run_json.sh (109 passed). Nothing is concurrent, so no TSan round beyond run_mt.sh.
+
+**What didn't pay.** One backtracker function keeping its lists local (narrow lists) instead of taking
+them as `var` parameters: slower (3.70G against 2.94G on the address micro). Time profiles of the
+pipeline (`--profile`, xctrace) put the time in page faults and allocation; per-variant instruction
+counts and llvm-cov execution counts were what found the causes.
+
+**Suites.** run_targeted.sh 2381 passed, 0 failed; `CC=clang run_mt.sh` 147/0; run_memory.sh 16/0;
+run_ffi.py (leak checks off) 207/0; run_re.sh 3102/0; run_re_inner.sh 3812/0; run_split.sh 2493 passed (1831
+programs in the first section), 3 failed: 1183_autopar_stack_overflow (a timeout under load) and
+728_pbkdf2_yields (a timing check), both the same split and whole when run again, and three ffi x28 programs
+(102, 106, 115) that fail the same way with the compiler from before this change on this Mac.
+
 ## The pipeline benchmark: one realistic program as the headline number
 
 `bench/pipeline/` is an order-processing batch job, written to exercise many kinds of work in one

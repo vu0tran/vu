@@ -1,0 +1,42 @@
+# attack: from_json into structs of one and two fields, which guess the next key from the type's order without a table: keys in the other order, repeated keys (the last wins), a missing, extra, escaped, empty or longer key that starts like a field's, spaces around keys and colons, a '}' right after the last value and after a trailing comma, a missing or doubled comma, a cut-off text, data after the object, a string value holding '}' or a quote, lists of such objects in changing orders (values checked against Python's json; messages the same as before the change), and 1500 objects in a row (each one must leave its nesting level)
+# expect: output s/1 ## s/1 ## s/1 ## s/1 ## t/1 ## s/2 ## E:missing field 'b' at byte 9 ## E:missing field 'a' at byte 2 ## E:expected a string at byte 15 ## E:extra data after the JSON value at byte 15 ## E:expected ',' or '}' at byte 8 ## s/1 ## s/1 ## s/1 ## s/2 ## E:unterminated string at byte 3 ## E:expected ',' or '}' at byte 14 ## E:expected a string at byte 9 ## s/1 ## s/1 ## E:b: expected a number at byte 13 ## }/1 ## E:extra data after the JSON value at byte 15 ## s/0 ## "}"/1 ## s/1 ## E:expected a string at byte 1 ## E:expected a string at byte 9 ## 1 ## 1 ## 2 ## 2 ## E:missing field 'x' at byte 2 ## E:expected a string at byte 7 ## E:extra data after the JSON value at byte 7 ## 3 ## 1 ## E:x: expected a number at byte 5 ## E:expected an object at byte 0 ## p2 ## q3 ## r4 ## 1 ## 2 ## 3 ## E:[1]: missing field 'a' at byte 24 ## 1500 1499
+type Two:
+  a: Str
+  b: Int
+
+type One:
+  x: Int
+
+fn two(t: Str) -> Str:
+  match from_json(t, Two):
+    ok(v): return "{v.a}/{v.b}"
+    err(e): return "E:" + e
+
+fn one(t: Str) -> Str:
+  match from_json(t, One):
+    ok(v): return "{v.x}"
+    err(e): return "E:" + e
+
+fn main() throws:
+  var out: [Str] = []
+  for t in ["7b2261223a2273222c2262223a317d", "7b2262223a312c2261223a2273227d", "207b20226122203a20227322202c20226222203a2031207d20", "7b0a2261223a2273222c0a2262223a310a7d", "7b2261223a2273222c2262223a312c2261223a2274227d", "7b2262223a312c2262223a322c2261223a2273227d", "7b2261223a2273227d", "7b7d", "7b2261223a2273222c2262223a312c7d", "7b2261223a2273222c2262223a317d7d", "7b2261223a2273222262223a317d", "7b2261223a2273222c2263223a352c2262223a317d", "7b2263223a5b312c7b2261223a327d5d2c2262223a312c2261223a2273227d", "7b225c7530303631223a2273222c2262223a317d", "7b226162223a392c2261223a2273222c2262223a327d", "7b2261", "7b2261223a2273222c2262223a31", "7b2261223a2273222c7d", "7b2261223a2273222c2262223a31207d", "7b226122203a2273222c226222203a317d", "7b2261223a2273222c2262223a2231227d", "7b2261223a227d222c2262223a317d", "7b2261223a2273222c2262223a317d78", "7b2261223a2273222c2262223a2d307d", "7b2262223a312c2261223a225c227d5c22227d", "7b2261223a2273222c2262223a312c22223a307d", "7b2c2261223a2273222c2262223a317d", "7b2261223a2273222c2c2262223a317d"]: out.push(two(from_hex(t)?))
+  for t in ["7b2278223a317d", "7b227822203a317d", "7b2279223a312c2278223a327d", "7b2278223a312c2278223a327d", "7b7d", "7b2278223a312c7d", "7b2278223a317d7d", "7b227878223a312c2278223a337d", "7b202278223a31207d", "7b2278223a2231227d", "5b7b2278223a317d5d"]: out.push(one(from_hex(t)?))
+  let ls = ["5b7b2261223a2270222c2262223a327d2c7b2262223a332c2261223a2271227d2c7b2261223a2272222c2262223a347d5d", "5b7b2278223a317d2c7b2278223a327d2c7b2279223a302c2278223a337d5d", "5b7b2261223a2270222c2262223a327d2c7b2262223a337d5d"]
+  match from_json(from_hex(ls[0])?, [Two]):
+    ok(v):
+      for x in v: out.push("{x.a}{x.b}")
+    err(e): out.push("E:" + e)
+  match from_json(from_hex(ls[1])?, [One]):
+    ok(v):
+      for x in v: out.push("{x.x}")
+    err(e): out.push("E:" + e)
+  match from_json(from_hex(ls[2])?, [Two]):
+    ok(v): out.push("{v.len}")
+    err(e): out.push("E:" + e)
+  # (1500 objects in a row: each '}' read on the guessed path must leave its level)
+  var many = "["
+  for i in 0..1500: many += ("," if i > 0 else "") + "{{\"x\":{i}}}"
+  match from_json(many + "]", [One]):
+    ok(v): out.push("{v.len} {v[1499].x}")
+    err(e): out.push("E:" + e)
+  print(" ## ".join(out).replace("\n", "~"))

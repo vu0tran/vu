@@ -3199,13 +3199,22 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
   # with a local cursor. A miss leaves separators and offsets untouched.
   let fallback = "int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = " + find + "(key.data, key.len, nx);"
   var dispatch = "int field; " + fallback
-  if fs.len >= 3 and fs.len <= 64:
+  if fs.len >= 1 and fs.len <= 64:
     var paths: [Str] = []
     for i in 0..fs.len:
       let token = "\"" + fs[i].name + "\":"
       paths.push("case {i}: if (left >= {token.len} && !memcmp(p, " + cstr(token) + ", {token.len})) {{ field = {i}; j->p = p + {token.len}; }} break;")
-    decl.push("unsigned char *pred = " + find + "_pred;")
-    dispatch = "int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (first || (p < j->end && *p == ',')) {{ if (!first) p++; if (p < j->end && *p <= ' ') {{ while (p < j->end && vu_jisws(*p)) p++; }} int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + " if (field >= 0) pred[nx] = (unsigned char)(field+1); }}"
+    # (an object of one or two fields guesses they come in the type's order, with no table: the key
+    # read and looked up only when the guess misses. Objects of two fields as list elements, in
+    # bench/pipeline's orders: 9% fewer instructions in from_json)
+    var guess = "nx"
+    var learn = ""
+    if fs.len >= 3:
+      decl.push("unsigned char *pred = " + find + "_pred;")
+      guess = "pred[nx] ? pred[nx]-1 : nx"
+      learn = " if (field >= 0) pred[nx] = (unsigned char)(field+1);"
+    # (and a '}' right after the last value ends the object here, as vu_jobj_key would)
+    dispatch = "int field = -1; int guess = " + guess + "; const uint8_t *p = j->p; if (p < j->end && *p == '}}') {{ j->p = p + 1; j->depth--; break; }} if (first || (p < j->end && *p == ',')) {{ if (!first) p++; if (p < j->end && *p <= ' ') {{ while (p < j->end && vu_jisws(*p)) p++; }} int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + learn + " }}"
   return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 # ---------------------------------------------------------------------------- from_json's strings as views
