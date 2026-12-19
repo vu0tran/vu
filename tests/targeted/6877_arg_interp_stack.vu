@@ -1,0 +1,37 @@
+# attack: interpolations passed to borrowed Str parameters built on the call's stack: kept by the callee (a list push, a field, the result), past the buffer (127, 128, 129, 500 bytes), nested in another such argument, in recursion
+# expect: output 6 xxxxx5 383 6:383 127 36791200 20301
+type Box:
+  s: Str
+
+fn keep(var xs: [Str], s: Str):
+  xs.push(s)
+
+fn same(s: Str) -> Str:
+  return s
+
+fn boxed(s: Str) -> Box:
+  return Box(s)
+
+fn len2(a: Str, b: Str) -> Int:
+  return a.len * 1000 + b.len
+
+fn deep(n: Int, s: Str) -> Int:
+  if n == 0: return s.len
+  return deep(n - 1, "{s}{n % 10}") + s.len
+
+fn xs_of(k: Int) -> Str:
+  var s = ""
+  for i in 0..k: s += "x"
+  return s
+
+fn main():
+  var xs: [Str] = []
+  let pad = xs_of(120)
+  for k in [5, 124, 125, 126, 127, 380]:
+    keep(&xs, "{xs_of(k)}{k}")
+  let a = same("{xs[0].len}:{xs[5].len}")
+  let b = boxed("[{pad}{a}]")
+  var t = 0
+  for i in 0..300:
+    t += len2("{i}{pad}", "{len2("{i}", "{pad}{pad}")}")
+  print("{xs.len} {xs[0]} {xs[5].len} {a} {b.s.len} {t} {deep(200, "r")}")

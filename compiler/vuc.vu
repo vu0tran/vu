@@ -8917,24 +8917,10 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
       sl.push("uint8_t " + sb + "[VU_BUILD_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_BUILD_BUF - 1}};")
       stacked = true
     else: sl.push("vu_str " + tv + " = " + seed + ";")
-  for part in e.kids:
-    if part.k == "text":
-      sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
-      continue
-    let x = part.kids[0]
-    if fmt_padded(&g, part):
-      sl.push(fmt_pad_piece(&g, part, tv))
-      continue
-    if tf_call(g, x):
-      sl.push(tf_piece(&g, x, tv))
-      continue
-    if probe_type(&g, x) == "Str":
-      let b = bw_begin(&g, x, "")
-      let r = bw_end(&g, x, b, "vu_str_cat(&" + tv + ", &" + b.code + ")", "~void")
-      sl.push(r.code + ";")
-    else:
-      let fo = fmt_one(&g, x, part)
-      sl.push(fmt_cat(tv, fo.code, fo.ty))
+  # (the pieces put in runs of sized ones, interp_stmts)
+  var plain: [Bool] = []
+  for part in e.kids: plain.push(part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str")
+  for st in interp_stmts(&g, e, tv, plain): sl.push(st)
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
@@ -8947,13 +8933,16 @@ fn str_sized_ok(var g: G, e: Node) -> Bool:
   for part in e.kids:
     if part.k == "text": continue
     n += 1
-    let x = part.kids[0]
-    if part.v != "" or part.prec != -1 or part.op != "": return false
-    let t = probe_type(&g, x)
-    if t == "Str":
-      if part.name2 != "" or part.name != "" or tf_call(g, x): return false
-    elif not is_integer(t): return false
+    if not piece_sized(&g, part): return false
   return n > 0 and n <= APPEND_PIECES_MAX
+
+# Whether interpolation piece part (not text) has a length known before it's written (str_sized_ok)
+fn piece_sized(var g: G, part: Node) -> Bool:
+  let x = part.kids[0]
+  if part.v != "" or part.prec != -1 or part.op != "": return false
+  let t = probe_type(&g, x)
+  if t == "Str": return part.name2 == "" and part.name == "" and not tf_call(g, x)
+  return is_integer(t)
 
 # str_build_to of a sized interpolation (str_sized_ok): each piece's value taken in order (a Str
 # borrowed as usual, an integer into a temporary), then the total length summed, the string allocated
@@ -8964,12 +8953,21 @@ fn str_build_sized(var g: G, e: Node) -> CT:
   let sv = tmp(&g)
   let nv = tmp(&g)
   let seed = str_seed_take(&g, e)
+  let r = sized_run(&g, e, 0, e.kids.len, sv, nv)
+  let core = r[1] + " vu_str " + sv + " = " + seed + "; vu_str_reserve(&" + sv + ", " + nv + "); " + r[2] + " " + rv + " = " + sv + ";"
+  return CT("({{ vu_str " + rv + "; " + r[0] + core + r[3] + "; " + rv + "; }})", "Str")
+
+# The C of sized pieces e.kids[lo..hi] (text, or piece_sized) put into the Str sv, their total length summed in
+# nv: [the values taken in order (each Str's borrow opened), "int64_t nv = ...; " with every length
+# added, the puts (no check of room: reserve nv first), the borrows closed]
+fn sized_run(var g: G, e: Node, lo: Int, hi: Int, sv: Str, nv: Str) -> [Str]:
   var pre = ""
   var post: [Str] = []
   var lens: [Str] = []
   var puts: [Str] = []
   var text_len = 0
-  for part in e.kids:
+  for pi in lo..hi:
+    let part = e.kids[pi]
     if part.k == "text":
       if part.v.len > 0:
         text_len += part.v.len
@@ -9000,8 +8998,7 @@ fn str_build_sized(var g: G, e: Node) -> CT:
   while k >= 0:
     tail += post[k]
     k -= 1
-  let core = "int64_t " + nv + " = {text_len}; " + join(lens, " ") + " vu_str " + sv + " = " + seed + "; vu_str_reserve(&" + sv + ", " + nv + "); " + join(puts, " ") + " " + rv + " = " + sv + ";"
-  return CT("({{ vu_str " + rv + "; " + pre + core + tail + "; " + rv + "; }})", "Str")
+  return [pre, "int64_t " + nv + " = {text_len}; " + join(lens, " "), join(puts, " "), tail]
 
 # Whether x calls a template function (tf_prepare in c5_build.vu) by its name, with plain arguments
 fn tf_call(g: G, x: Node) -> Bool:
@@ -13491,7 +13488,26 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       if lend_fields_ok(g, e, params, a): g.lend_lit = a.id
       let rb = rgn_pick(&g, a, pt)
       let rv = g.rgn_spec[rb.len + 2..g.rgn_spec.len] if rb != "" else ""
+      # (an interpolation passed to a borrowed Str parameter: built in a buffer on this call's stack,
+      # VU_BUILD_BUF bytes, growing onto the heap only past it, and dropped after the call as before:
+      # no allocation for a short one, as feed(&d, "{x};"). str_seed, saved around it for a let's.)
+      var sbuf = ""
+      let s0 = g.str_seed + ""
+      let s0id = g.str_seed_id
+      let s0u = g.str_seed_used
+      if pt == "Str" and a.k == "str" and a.kids.len >= 2 and not all_text(a) and rb == "" and not vr and not vl and not g.lean and g.stack_bytes + 128 <= g.stack_budget:
+        sbuf = tmp(&g)
+        g.str_seed = "{{" + sbuf + ", 0, -VU_BUILD_BUF - 1}}"
+        g.str_seed_id = a.id
+        g.str_seed_used = false
       let r = gen(&g, a, pt)
+      if sbuf != "":
+        if g.str_seed_used:
+          pre.push("uint8_t " + sbuf + "[VU_BUILD_BUF];")
+          g.stack_bytes += 128
+        g.str_seed = s0
+        g.str_seed_id = s0id
+        g.str_seed_used = s0u
       g.lend_lit = 0
       g.rgn_at = 0
       if vr:
@@ -28856,11 +28872,28 @@ fn append_interp(var g: G, rhs: Node, target: Str):
   if all_plain and rhs.kids.len >= APPEND_PIECES and nvals <= APPEND_PIECES_MAX:
     append_pieces(&g, rhs, target)
     return
+  let sl = interp_stmts(&g, rhs, target, plain)
+  emit(&g, "{{ " + join(sl, " ") + " }}")
+
+# The statements appending interpolation rhs's pieces to target (plain[i]: piece i is a Str that isn't
+# padded): runs of sized pieces (piece_sized), their values taken, one reserve for the run's total,
+# then each put with no check; any other piece appended on its own between runs
+fn interp_stmts(var g: G, rhs: Node, target: Str, plain: [Bool]) -> [Str]:
   var sl: [Str] = []
+  var lo = 0
+  var nrun = 0
   for pi in 0..rhs.kids.len:
     let part = rhs.kids[pi]
-    if part.k == "text":
-      sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+    if part.k == "text": continue
+    if nrun < APPEND_PIECES_MAX and piece_sized(&g, part):
+      nrun += 1
+      continue
+    if lo < pi: sl.push(append_run(&g, rhs, lo, pi, target))
+    nrun = 0
+    lo = pi + 1
+    if piece_sized(&g, part):
+      lo = pi
+      nrun = 1
       continue
     let x = part.kids[0]
     if not plain[pi] and fmt_padded(&g, part):
@@ -28876,7 +28909,15 @@ fn append_interp(var g: G, rhs: Node, target: Str):
     else:
       let fo = fmt_one(&g, x, part)
       sl.push(fmt_cat(target, fo.code, fo.ty))
-  emit(&g, "{{ " + join(sl, " ") + " }}")
+  if lo < rhs.kids.len: sl.push(append_run(&g, rhs, lo, rhs.kids.len, target))
+  return sl
+
+# The statement appending the sized pieces rhs.kids[lo..hi] to target: sized_run, one reserve
+fn append_run(var g: G, rhs: Node, lo: Int, hi: Int, target: Str) -> Str:
+  let nv = tmp(&g)
+  let r = sized_run(&g, rhs, lo, hi, target, nv)
+  if r[0] == "": return "{{ " + r[1] + " vu_str_reserve(&" + target + ", " + nv + "); " + r[2] + " }}"
+  return "({{ " + r[0] + r[1] + " vu_str_reserve(&" + target + ", " + nv + "); " + r[2] + r[3] + "; }});"
 
 # s += "...{x}..." of at least 8 pieces, every one text or a plain Str (append_interp): one call with the pieces in a
 # constant table (text, or which Str argument) and the distinct Strs in a list, instead of each piece's

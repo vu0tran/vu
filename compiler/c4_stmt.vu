@@ -12015,11 +12015,28 @@ fn append_interp(var g: G, rhs: Node, target: Str):
   if all_plain and rhs.kids.len >= APPEND_PIECES and nvals <= APPEND_PIECES_MAX:
     append_pieces(&g, rhs, target)
     return
+  let sl = interp_stmts(&g, rhs, target, plain)
+  emit(&g, "{{ " + join(sl, " ") + " }}")
+
+# The statements appending interpolation rhs's pieces to target (plain[i]: piece i is a Str that isn't
+# padded): runs of sized pieces (piece_sized), their values taken, one reserve for the run's total,
+# then each put with no check; any other piece appended on its own between runs
+fn interp_stmts(var g: G, rhs: Node, target: Str, plain: [Bool]) -> [Str]:
   var sl: [Str] = []
+  var lo = 0
+  var nrun = 0
   for pi in 0..rhs.kids.len:
     let part = rhs.kids[pi]
-    if part.k == "text":
-      sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+    if part.k == "text": continue
+    if nrun < APPEND_PIECES_MAX and piece_sized(&g, part):
+      nrun += 1
+      continue
+    if lo < pi: sl.push(append_run(&g, rhs, lo, pi, target))
+    nrun = 0
+    lo = pi + 1
+    if piece_sized(&g, part):
+      lo = pi
+      nrun = 1
       continue
     let x = part.kids[0]
     if not plain[pi] and fmt_padded(&g, part):
@@ -12035,7 +12052,15 @@ fn append_interp(var g: G, rhs: Node, target: Str):
     else:
       let fo = fmt_one(&g, x, part)
       sl.push(fmt_cat(target, fo.code, fo.ty))
-  emit(&g, "{{ " + join(sl, " ") + " }}")
+  if lo < rhs.kids.len: sl.push(append_run(&g, rhs, lo, rhs.kids.len, target))
+  return sl
+
+# The statement appending the sized pieces rhs.kids[lo..hi] to target: sized_run, one reserve
+fn append_run(var g: G, rhs: Node, lo: Int, hi: Int, target: Str) -> Str:
+  let nv = tmp(&g)
+  let r = sized_run(&g, rhs, lo, hi, target, nv)
+  if r[0] == "": return "{{ " + r[1] + " vu_str_reserve(&" + target + ", " + nv + "); " + r[2] + " }}"
+  return "({{ " + r[0] + r[1] + " vu_str_reserve(&" + target + ", " + nv + "); " + r[2] + r[3] + "; }});"
 
 # s += "...{x}..." of at least 8 pieces, every one text or a plain Str (append_interp): one call with the pieces in a
 # constant table (text, or which Str argument) and the distinct Strs in a list, instead of each piece's

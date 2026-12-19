@@ -74,10 +74,36 @@ reuse, the first of two failing pieces reporting, temporaries freed, 300-byte li
 Round 4 (Ints at the 0-9999 edges, appended, measured and padded): nothing found. Expected values came
 from Python, and the outputs were also compared with the compiler before these changes.
 
+**Second round, after merging main (#223).** Measured with `VU_THREADS=1` (the parallel stages' counts
+moved by 2x under a load average of 40-70 with all threads), base = this branch at the merge:
+generate 5.30G -> 5.17G, the rank stage (4) 0.94G -> 0.87G, text 2.68G -> 2.67G, the whole run
+23.77G -> 23.53G. Checksums the same at N=1000 and N=1M.
+- *Sized runs everywhere.* `s += "..."`, a template function's returns and a new interpolation with
+  pieces of other kinds (a template call, a padded Str, a float) are now runs of measurable pieces (text,
+  Strs, Ints with at most a width): each run's values taken in order, one reserve for its total, then
+  every piece put with no check (`interp_stmts`, `append_run`, `sized_run`); any other piece is appended
+  on its own between runs, and a run holds at most 64 values. Micro (`s += "{nm}:{i},{i % 97};"` and
+  `s += row(i, nm)` of a template, 1M each): 355M -> 296M.
+- *Interpolations passed to a borrowed Str parameter* are built in a 128-byte buffer on the call's
+  stack (`call_args`, through `str_seed`), growing onto the heap only past it, dropped after the call as
+  before: no allocation for `feed(&d, "{x};")`. 10M such calls: 2.18G -> 1.14G.
+- Other programs (same 37, best of 3, outputs compared): wl_csvroll -9.0%, wl_wordfreq -4.5%; wl_lru
+  +1.1% and llm_brackets +1.2% on the first run, where lru's only change in C is its final print (run
+  once) and brackets' repeat runs come out -0.4%: layout, not code. The rest within 1%.
+- Attack rounds (tests 6872-6879). Round 5 (runs broken by padded Strs, template calls and floats, Ints
+  at the edges, more than 64 values, a panic after a temporary was taken, list-element and field targets,
+  template returns in a par loop under ThreadSanitizer): nothing found. Round 6 (stack-built arguments the
+  callee keeps in a list, a field or its result, 127-130 and 383 bytes, nested in each other, 200-deep
+  recursion, inside a let that takes a spare buffer, through a closure and a `var` method): nothing
+  found. Every expected value came from Python and matched the compiler before the round.
+- The run_split failure of 1348_parmap_nesting (40-line parts) didn't reproduce in 12 runs (6 with this
+  compiler, 6 with main's) nor in the full section with either; its three FFI x28 split failures (102,
+  106, 115) happen the same with main's compiler. run_ffi.py: 207 passed, 0 failed.
+
 **What didn't pay or wasn't done.** A bigger stack buffer for long interpolations was the first idea; the
-measured form makes it unneeded. `s += "..."` still reserves before each piece (measuring it would save
-a compare or two a piece). A template call in `a + f(x)` outside an append, or in an interpolation that
-also has pieces of other kinds, still goes the old way for the other pieces. The FNV loops (0.93G of the
+measured form makes it unneeded. A template call in `a + f(x)` outside an append still makes its string
+and copies it (bench/pipeline has no such expression, so it wasn't done). The text stage barely moved in
+round two: its remaining cost is mostly the FNV loop and the line pieces already measured. The FNV loops (0.93G of the
 text stage) and the random-number arithmetic of the body (about 0.6 k instructions an order) were left
 alone: per-byte loops belong to another round. Instruments' CPU Profiler gave unsymbolicated addresses
 here, so the breakdown above came from cut-down copies and instruction counts, not a profile.
