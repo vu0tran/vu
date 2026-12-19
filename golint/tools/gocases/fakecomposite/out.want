@@ -1,0 +1,15 @@
+a.go:4:2: could not import example.com/bson (a.go:4:2: module lookup disabled by GOPROXY=off) (typecheck)
+	"example.com/bson"
+	^
+a.go:12:14: missing type in composite literal (typecheck)
+	d := bson.D{{Key: "a", Value: 1}, {Key: "b", Value: bson.D{{Key: "c"}}}}
+	            ^
+a.go:13:19: missing type in composite literal (typecheck)
+	m := bson.M{"x": {1, 2}, "y": bson.A{{3}}}
+	                 ^
+a.go:15:19: missing type in composite literal (typecheck)
+	g := bson.G[int]{{1}}
+	                 ^
+4 issues:
+* typecheck: 4
+rc=1

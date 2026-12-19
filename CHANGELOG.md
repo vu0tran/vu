@@ -531,6 +531,87 @@ std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%).
 tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
 whose only file is a `_test.go`.
 - A relocation to a bare section with no symbol at its start (`.rodata.str1.1`, as `-ffunction-sections -fdata-sections` objects have on Linux) panicked the scan: it read the sign after the target's name past its end (CI part 7, vgolint's split build). The sign is read only when there is one; tests/ffi/elf/bare_x64 is the saved object.
+## vtsc: fewer files left untyped (globalThis.N, enum + namespace, generic mapped and indexed types, const rest parameters) (branch vu-vtsc-cover)
+
+A file vtsc can't fully type skips vlint's type check and its type-aware rules, the main gap against
+oxlint 1.94.0 + tsgolint 7.0.2008. Where "unsupported" came from, measured first (`VLINT_VTSC_DEBUG=2`,
+`VTSC_RULE_WHY=1`): the 815 vtests leave 14 cases unchecked (printing a type tsc prints otherwise 8,
+`export =` / `import = require` 2, one each of four others); the 140 saved probes, none. Neither said
+much about real code, so nine small projects were written for it (49 files: React generic hooks with
+a hand-written `@types/react` and its jsx-runtime, decorators and class hierarchies, overloads,
+mapped, conditional and template literal types, `satisfies`, const type parameters, enums and
+namespaces, declaration merging, module augmentation, hand-written `.d.ts` packages in node_modules),
+each compared with the reference (`oxlint --type-aware --type-check`, the 61 type-aware rules vlint
+runs by default). vlint left 8 of the 49 files unchecked and 4 more without their type-aware rules,
+and wrote 20 diagnostics the reference doesn't. Each cause, modeled one at a time, a file let out of
+the unsupported set only where vtsc's types match tsc's:
+
+- **`globalThis.N.T`**: a qualified name through `globalThis` reached the global namespace N only by
+  its first level; `globalThis.JSX.Element` (React's jsx-runtime declares `JSX.Element` so) was
+  TS2503, which made every component's return type an error. Now the global namespace (a type or a
+  namespace value named `globalThis` of the program's own still shadows it), and a missing member is
+  TS2694 at the level tsc names it (`Namespace 'global.Outer'`, not the file's module, for a
+  namespace in `declare global`).
+- **An enum merged with a namespace**: the namespace replaced the enum's value, so `Color.Red` was
+  TS2339 and the file "exported and local declarations"; now one value, the enum's members with the
+  namespace's exports, either order. `export function f` + `export namespace f` (and class, enum) are
+  no longer taken for mixed exported and local declarations (mixed ones stay unsupported: TS2395).
+- **`Capitalize<string & K>`** (Uppercase, Lowercase, Uncapitalize) of a mapped type's key in an `as`
+  clause: deferred, as for a type parameter, instead of "a string mapping of a non-literal" and a
+  false TS2339 on every getter.
+- **`await` of an indexed access** `Api[K]["result"]`: itself when its constraint isn't thenable, else
+  `Awaited<T[K]>`, as tsc; a union constraint with a thenable member stays unsupported (tsc reads a
+  reference to it as the members' awaited union).
+- **`typeof x === "function"`** on `Partial<S> | ((s: S) => Partial<S>)`, React's setState argument: a
+  generic mapped type has an object's type facts (no call signatures, never empty), so typeof keeps
+  it only for "object"; was "a variable whose flow type isn't known here".
+- **A property of a generic mapped type** over `keyof T`: `x.a` on `Required<T>`, `Partial<T>`,
+  `Readonly<T>`, `{ [K in keyof T]: T[K][] }` with `T extends { a: number }` was a false TS2339 in a
+  typed file (vtsc0 wrote it on every such read); now the template with the name for the key (`T["a"]`,
+  `T["a"] | undefined` with `?`), resolveMappedTypeMembers. Writes, optional properties and index
+  signatures are left unsupported.
+- **`x ??= y`** has the type `x ?? y` has (a generic `x` kept its undefined).
+- **Rest parameters typed as a const type parameter**, `tuple<const T extends readonly unknown[]>(...xs: T)`:
+  the arguments as a readonly tuple of const types (mutable when the constraint is a mutable array),
+  `readonly [1, readonly [2], { readonly x: readonly [3]; }]`; a spread, a function or a template
+  literal argument stays unsupported.
+- **`keyof X` named by an alias** printed as the alias (`K<{ a: 1; b: 2 }>`); tsc prints the union of
+  the keys.
+- **no-mixed-enums** read a member's initializer `A | B` (members of the same enum) as an expression,
+  so vlint's `--type-check` wrote TS2304 "Cannot find name 'A'": it now takes the member's own type
+  (probe `mixed-enums-member-ref`).
+- **A property of a type parameter constrained to a deferred type**, `P extends PathKeys<T>`, was a
+  false TS2339 (`path.split`); it is now unsupported (tsc reads it through the conditional type's
+  constraint, not modeled).
+
+On the nine projects, against the reference: files left unchecked 8 -> 5 (four now typed and
+matching: React's memo, a store with setState, the merging file, the awaited indexed access; one,
+`P extends PathKeys<T>`, newly unchecked instead of its false error), files without their rules 4 ->
+3; diagnostics vlint writes that the reference doesn't 20 -> 6, matching ones 219 -> 237 of 293. What's left: TS2550/TS2584's lib
+suggestions (vtsc says TS2339/TS2304), TS2540 for a getter-only property, TS2673, `x ?? []` on a
+generic indexed access printed `never[] | T[K][]`, mixins (the static side of an intersection),
+switch narrowing over `Extract<Shape, { kind: K }>`.
+
+Attack rounds (each against the reference, by the types vtsc prints):
+1. globalThis, enum + namespace, string mappings (24 cases): `globalThis.Nope.X` and
+   `globalThis.Outer.Missing` were TS2503 and named the file's module; a `globalThis` parameter
+   shadowed the global namespace (it doesn't: a value without a namespace meaning is passed over);
+   `keyof G<P>` printed by its alias. All fixed.
+2. typeof, await, `??=`, const rest (25 cases): `Awaited<P2[K]>` over a union constraint with a
+   Promise member printed differently (now unsupported); `Pick<T, K> | (() => void)` and mapped
+   types with other templates were still "flow type not known" (now any generic mapped type); `x.a`
+   on `Required<T>` was a false TS2339, preexisting (fixed above); the vtest
+   generic-mapped-non-null caught `dis?.toString()` on `Partial<Record<T, string>>` going unsupported
+   (keys that aren't `keyof X` go the old way). `x ?? []` with `never[]` beside a generic mapped
+   type's array is still printed with the `never[]` (preexisting; `??=` now does the same).
+3. Exports and no-mixed-enums (9 cases): nothing.
+
+Checks: vtest 825 ok (10 new `cover-*` cases, expected outputs compared with the reference first;
+vtsc0 fails all 10), the 141 saved probes the same (one new), the 49 project files as above.
+Speed (instructions retired, best of 3, M1 Max, the machine loaded by other work, so no wall times):
+vtsc on the 815 vtests that were there before, 180.14 G -> 180.02 G (-0.07%); on the nine projects,
+1.880 G -> 1.871 G (-0.5%, with more of their files typed). The corpus benchmark (`parity/bench.sh`)
+wasn't run: its corpus isn't on this machine.
 
 ## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
 
@@ -639,6 +720,124 @@ Ideas that didn't pay:
 - Not tried: SIMD/SWAR groups of tags (SwissTable). With removed slots gone a hit reads about 1.5 slots
   (1.47 measured in a 1,000-key map), so a group compare has little to skip; the cost left is the hash, the compare and
   (in big maps) the cache misses the fetch-ahead loops already address.
+## vgolint: the last three gocases, and a corpus comparison against golangci-lint 2.14.0 (branch vgolint-want)
+
+Three gocases differed from golangci-lint 2.14.0. Each cause and fix:
+- fasttesthelper, fasttestmethod: golangci-lint lints the in-package test variant "P [P.test]" in
+  place of P (filterDuplicatePackages) and drops test mains (filterTestMainPackages). P's own
+  errors are never reported; importers see them as "could not import P". vgolint now does the same
+  (`compiled_issues`: `tested`, `testmain`). With `--tests=false` P's errors show.
+- deepnest: go/parser's object resolution stops past 1000 nested scopes with "exceeded max scope
+  depth during object resolution". golangci-lint reports this as a typecheck issue and vgolint
+  now does too (`resolve.too_deep`, `perr.errors_resolved`). Expressions nested deeper than 3000
+  aren't linted, and importers of a deeply nested in-module package are relinted on the main
+  thread (`deep_import`).
+- README's "Not done" list now says this.
+
+### Corpus
+
+The corpus is ~/go/pkg/mod, each module copied to scratch and run by both tools in the same way:
+`--no-config`, uncapped (`--max-issues-per-linter=0 --max-same-issues=0`), once with the default
+linters and once with `--default=all`, GOPROXY=off and go 1.27.3. We compared 321 of the 1570
+modules (576,006 lines of Go, sorted with chi, pflag, x/net, oauth2 and the modules that had
+differed before at the front) before stopping for time. Each row that differed was run again
+with a later build (vgl10/vgl12):
+
+| result | modules |
+|---|---|
+| identical, both configurations | 71 |
+| differs only by golangci-lint's own nondeterminism (deprecation warning order, same-line picks) | 220 |
+| differs in at least one configuration | 30 |
+| total | 321 (576,006 lines) |
+
+The 30 that differ, by cause:
+
+| module | identical | cause |
+|---|---|---|
+| testcontainers-go chroma, milvus, mongodb, mysql, opensearch, qdrant, weaviate; otel xconsumer, xprocessor, extension; go-logr/stdr; gorm.io/driver/mysql | no | a fake embedded type's method set ("c.MappedPort undefined"): not reproduced |
+| noinlineerr, cyclop, ineffassign, interfacebloat, no-sprintf-host-port, ultraware funlen and whitespace, ldez/exptostd | no | which ill-typed packages report (golangci-lint's cancel race; noinlineerr proven random, the others not run repeatedly) |
+| dd-trace-go mongo-driver contrib | yes after the fix | missing type in composite literal (fixed; the recheck row ran the build before it, checked by hand after) |
+| makezero, karamaru-alpha/copyloopvar | no in the recheck, yes by hand | x/tools v0.37.0 arrived in the module cache during the run; makezero gave the same output when run again by hand |
+| containerd/log, envoyproxy ratelimit | unknown | golangci-lint refused: "parallel golangci-lint is running" (another process held the lock) |
+| gopkg.in/errgo.v2 (`--default=all`) | no | golangci-lint panicked in err113 ("invalid memory address") |
+| nilerr | no | "imported and not used" where vgolint has a failing import |
+| jackc/pgmock | no | the order of "undefined: pgproto3" errors (not traced) |
+| shoenig/go-m1cpu | no | "could not import C (cgo preprocessing failed)" isn't reproduced |
+| trailofbits/go-mutexasserts (`--default=all`) | no | "undefined: exit" in a test file (not traced) |
+
+Each difference was checked until its cause was known. Fixed in vgolint:
+- golang.org/x/oauth2 v0.36.0 (`--default=all`): gosec G704 at google/externalaccount/aws.go:287
+  was missing. It appeared in all 3 golangci-lint runs. gosec's taint call graph is CHA over
+  `ssautil.AllFunctions`, not over every function. That covers package-level functions, methods of
+  exported and runtime types with their wrappers, and anything they refer to. A method that is
+  never reached becomes an entry point, so its source-typed parameters are tainted. A value
+  method's pointer wrapper is a caller with no callers (`gs_taint.all_functions`, `CG.wrapped`).
+  gosec now gives the same output as golangci-lint on chi, oauth2 and gorilla/mux. x/net v0.64.0
+  differs only in which of G304 and G302 is kept on one line, and that pick also changed between
+  golangci-lint's own runs (6 runs, both picks seen).
+- spf13/pflag v1.0.5: vgolint printed an extra printf "arg list ends with redundant newline".
+  golangci-lint 2.14.0 uses x/tools v0.50.0, which no longer has that check, so vgolint dropped it.
+  We also brought printf up to v0.50.0's behavior in three places: in go1.27 code %d no longer
+  accepts pointers; the "(use %p for a pointer)" reason is added; and a type parameter must match
+  in every term of its type set, with the "(contains ~T)" reason. Hand-written files that cover
+  these give the same output as golangci-lint (gocase printfreasons).
+- supabase-go, twiml, go-yit, pgvector-go: for a failing import, go/types makes a fake package
+  named after the last element of the import path. A reference to the package's real name is then
+  "undefined: NAME". When every dot import fails, every unresolved name is undefined. vgolint now
+  emits these errors in go/types' checking order, with stackCrusher's "could not import P
+  (f.go:L:C: ...)" errors after them. The order matters because uniq-by-line keeps the first issue
+  on a line and max-same-issues keeps the first three (`fake_undefs`, `undef_rank`). A composite
+  literal whose type is invalid reports "missing type in composite literal" for each element whose
+  type is elided (dd-trace-go's mongo-driver contrib, `missing_types`).
+- Typecheck exits below Go 1.22 were missing golangci-lint's noop copyloopvar and intrange warnings.
+- containerd/errdefs (`--default=all`): gocritic caseOrder now treats a type-parameter case as its
+  constraint's interface and checks it against the constraint's type set.
+
+The following are golangci-lint's own nondeterminism. In each case, repeated golangci-lint runs on
+one copy of a module disagreed with each other:
+- The order of the deprecation warnings under `--default=all`: 4 runs gave 2 different orders. This
+  accounts for most of the "order only" rows.
+- varnamelen's pick when two short names share a line: sortorder natsort.go:30 (c1 or c2, 5 runs
+  with both seen), chi (w and r), pflag (v and i).
+- revive's rule when two rules report one line: chzyer/logex err.go:13 (exported or
+  unexported-return, 3:1), oauth2 deviceauth.go:59, x/net http2/frame.go.
+- canonicalheader: chi middleware/request_id_test.go:30 appeared in 3 of 5 runs.
+- Which ill-typed packages report anything. The runner cancels the remaining packages after the
+  first ill-typed one (read from the source, not traced). noinlineerr v1.0.6 printed 2, 4 or 6
+  issues over 6 runs. cyclop v1.2.3 printed 2 in all 8 runs, where vgolint prints 4. vgolint
+  doesn't model the race.
+
+Not fixed. These differ because of follow-on errors from fake packages that vgolint doesn't
+reproduce:
+- A fake embedded type's method set: testcontainers modules ("c.MappedPort undefined"),
+  opentelemetry xconsumer, xprocessor and extension, gorm mysql, go-logr/stdr.
+- nilerr: golangci-lint says "imported and not used" for a package whose import vgolint reports as
+  failing.
+
+Not compared fairly:
+- The module cache changed during the run. Another process added golang.org/x/tools@v0.37.0,
+  x/mod@v0.28.0 and x/sync@v0.17.0 at 16:24 Dec 18. Rows that need missing modules depend on the
+  time of the run; makezero, for example, matched when run again.
+- Rows that hit golangci-lint's "parallel golangci-lint is running" lock were run again.
+
+### Attack round 3 on the fast path (vfy.vu)
+
+The fast path was run with `VGOLINT_T=1` against `VGOLINT_FAST=0` on cases covering generics,
+iota and consts, init order and unused code, labels and goto, method sets of embedded types, vet
+escapes, build tags and cgo, go:linkname, and closures:
+- 55 hand-written cases and 68 bodies edited to fail to compile. Every result was either refused
+  (unsure) or certain and correct. As gocase-style runs, 220/220 and 272/272 passed.
+- fast_harness seed 3301 (80 trials; go < 1.21 modules, all 63 judged unsure) and seed 3302 with
+  `HARNESS_GO=1.22` on chi, pflag, oauth2 and mux (103 trials: 4 certain and correct, 99 unsure,
+  0 misses).
+- The round found nothing. ruleguard wasn't attacked.
+
+Tests: gocases.sh 368 passed, 0 failed, with 17 new cases: fasttestext, fasttestoff,
+fasttestboth, fasttestimporter, testmainsig, deepelif, deepgeneric, deepsyntax, deepimport,
+fakename, fakedot, fakecomposite, fakecompositeall, nooptypecheck, gosecentry, printfreasons and
+caseordertparam. Each case's out.want was generated twice and matched both times. fixtest.sh: 14
+passed. variants.sh found nothing at -j 1 to 4.
+
 ## vgolint: every golangci-lint linter, ruleguard with rules files (branch vgolint-linters)
 
 vgolint now has all of golangci-lint 2.14.0's linters. The last ones added are exhaustruct (v4),
@@ -5637,6 +5836,14 @@ Attack rounds:
    compared with what made them, and 9 broken bodies (no closing boundary, a part without a name,
    headers over 8 KB, 1,001 parts, no boundary parameter, another content type, a boundary run into
    the next text, a part that isn't form-data): all right the first time.
+
+**Later** — The web suite sends the same 409 multipart cases to one process per build.
+In five alternating runs on an M1 Max, the ordinary multipart check including generation
+and process startup took a median 25.4 ms, down from 2,456 ms. Every input and answer
+matched byte for byte. The old harness could accept a failed process with the expected
+stdout. The new one checks exit status, stderr and answer count. A second round checked
+empty forms, binary data and a batch crossing the 1 MiB read boundary in ordinary,
+ASan/UBSan and TSan builds. All matched the original fixture.
 
 ## Round 20: a model writes Vu
 
@@ -22290,6 +22497,24 @@ A function with no parameters (its miss takes only the hash) was checked by hand
 and forced, the same value. The memo suite 30 of 30 (each test plain, cached, under ASan/UBSan and the
 C check; TSan for the threaded ones), the targeted tests matching memo, fj, fork, recur, pure, once
 and comptime 110 of 110. `memo_ccheck.py` now expects three parts for each cached function.
+
+## vknip package lookup and config loading
+
+vknip now remembers which ancestor to start searching for packages in each folder and scope.
+It skips empty listings, checks extension candidates against the directory listing, and applies
+path mappings without copying each map. In 11 alternating runs of a synthetic 120,000-lookup
+test across 3,000 folders, the median fell from 123.0 ms to 21.8 ms with the same checksum.
+On a large workspace the full scan showed no consistent speedup from this change.
+
+The first comparison exposed two differences from Knip 6.16. An older jiti in a parent
+folder could break TypeScript config loading, and a gitignore pattern ending in `/*` hid
+unresolved imports below its direct children. vknip now prefers Knip's own jiti and handles
+that pattern at one level in 6.16 mode. Regenerating the loader preserves config dependency
+tracking and produces identical source on a second run.
+
+The next round matched the installed Knip's report and exit code on the same workspace.
+The resolver passed normal and sanitizer checks. All 15 config cache checks passed and
+271 generated cases matched a build with the same compatibility fixes and the old resolver.
 
 ## vknip: the read-ahead feeds the parse, manifests read once (branch vu-knip-fast)
 

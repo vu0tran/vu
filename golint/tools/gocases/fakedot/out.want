@@ -1,0 +1,27 @@
+a_test.go:6:4: could not import example.com/gink (a_test.go:6:2: module lookup disabled by GOPROXY=off) (typecheck)
+	. "example.com/gink"
+	  ^
+a_test.go:9:9: undefined: Describe (typecheck)
+var _ = Describe("a", func() {
+        ^
+a_test.go:10:2: undefined: Describe (typecheck)
+	Describe("b", func() {
+	^
+a_test.go:11:3: undefined: It (typecheck)
+		It("c", func() { Expect(1).To(Equal(1)) })
+		^
+a_test.go:12:3: undefined: It (typecheck)
+		It("d", func() { Expect(2).To(Equal(2)) })
+		^
+a_test.go:14:2: undefined: Expect (typecheck)
+	Expect(3).To(Equal(3))
+	^
+a_test.go:15:2: undefined: Describe (typecheck)
+	Describe("e", nil)
+	^
+a_test.go:21:2: undefined: RunSpecs (typecheck)
+	RunSpecs(t, "x")
+	^
+8 issues:
+* typecheck: 8
+rc=1

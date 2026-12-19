@@ -1,0 +1,37 @@
+# ./vu run knip/test/resolvetest.vu. The listings are in memory.
+import resolve
+
+fn listing(d: Str) -> [Str]:
+  if d == "node_modules": return ["x/", "y/", "@a/", "@b/"]
+  if d == "node_modules/@a": return ["x/", "y/"]
+  if d == "node_modules/@b": return ["x/"]
+  if d == "a/b/node_modules": return ["x/", "@a/"]
+  if d == "a/b/node_modules/@a": return ["x/"]
+  if d == "a/b/c": return ["thing.ts", "foo.ts", "foo.js"]
+  return []
+
+fn want(got: Str, expected: Str):
+  if got != expected: panic("expected [{expected}], got [{got}]")
+
+fn main(fs: Fs):
+  var r = resolve.new_resolver("")
+  r.lister = own fn(d: Str) => listing(d)
+  # A nearer installation shadows the root only for the packages it has.
+  for dir in ["a/b/c", "other", "a/b/c", "a/b/other", ""]:
+    for n in ["x", "y", "@a/x", "@a/y", "@b/x", "z"]:
+      var expected = "node_modules/" + n
+      if n == "z": expected = ""
+      if dir.startswith("a/") and (n == "x" or n == "@a/x"): expected = "a/b/node_modules/" + n
+      want(resolve.find_package(&r, fs, n, dir), expected)
+  # Entries cached before workspace discovery must see the new workspace.
+  r.ws_pkgs["x"] = "packages/x"
+  want(resolve.find_package(&r, fs, "x", "a/b/c"), "packages/x")
+  want(resolve.find_package(&r, fs, "x", "other"), "packages/x")
+  want(resolve.load_file(&r, fs, "a/b/c/thing"), "a/b/c/thing.ts")
+  want(resolve.load_file(&r, fs, "a/b/c/thing.js"), "a/b/c/thing.ts")
+  want(resolve.load_file(&r, fs, "a/b/c/foo"), "a/b/c/foo.js")
+  let pm = [resolve.PathMap("lib/", true, ["lib/*", "fallback"], "a"), resolve.PathMap("lib/ok", false, ["ok"], "a/b"), resolve.PathMap("lib/", true, ["neutral/*"], "")]
+  want(",".join(resolve.scoped_paths(pm, "lib/ok", "a/b/c")), "ok,lib/ok,fallback,neutral/ok")
+  want(",".join(resolve.scoped_paths(pm, "lib/ok", "a/bc/c")), "lib/ok,fallback,neutral/ok")
+  want(",".join(resolve.scoped_paths(pm, "lib/ok", "ab/c")), "neutral/ok")
+  print("OK")

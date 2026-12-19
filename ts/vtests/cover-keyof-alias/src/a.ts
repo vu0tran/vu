@@ -1,0 +1,19 @@
+type K<T> = keyof T;
+export const x: K<{ a: 1; b: 2 }> = "c";
+type M<T> = { [P in keyof T as `x${string & P}`]: 1 };
+type KM<T> = keyof M<T>;
+export const y: KM<{ a: 1; b: 2 }> = "c";
+type M2<T> = { [P in keyof T as Exclude<P, "a">]: 1 };
+type KM2<T> = keyof M2<T>;
+export const z: KM2<{ a: 1; b: 2 }> = "c";
+type M3<T> = { [P in keyof T]: 1 };
+type KM3<T> = keyof M3<T>;
+export const w: KM3<{ a: 1; b: 2 }> = "c";
+type NK = keyof { a: 1; b: 2 };
+export const v: NK = "c";
+interface I { a: 1; b: 2 }
+type NK2 = keyof I;
+export const v2: NK2 = "c";
+export function f<T>(k: keyof T) { const q: number = k; }
+type KK<T> = keyof T;
+export function g<T>(k: KK<T>) { const q: number = k; }

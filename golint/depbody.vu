@@ -12,6 +12,9 @@ fn package_body(var g: tc.Prog, fs: Fs, dep: Int) -> Int:
   let path = g.pk[dep].path + ""
   if path != g.mod_path and not path.startswith(g.mod_path + "/"): return -1
   let files = g.dps[dpi].share()
+  # (nested deeper than the passes' recursion takes, even on the main thread (main.DEEPEST): no
+  # bodies, as for a package vgolint doesn't lint)
+  if files.value.deep > 3000: return -1
   var sources: [Str] = []
   for i in 0..tc.nfiles(files.value):
     var src = tc.src_of(files.value, i)

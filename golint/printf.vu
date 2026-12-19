@@ -475,11 +475,24 @@ fn convertible_to_string(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
   let rs = tc.tlist(g, g.tb[mt])
   return rs.len == 1 and rs[0] == tc.B_STRING
 
-fn match_arg(var g: tc.Prog, fs: Fs, mask: Int, t: Int, top: Bool, var seen: {Int: Bool}) -> Bool:
+# argMatcher.match (reason: matchArgType's reason, "use %p for a pointer" or a type parameter's term)
+fn match_arg(var g: tc.Prog, fs: Fs, mask: Int, t: Int, top: Bool, var seen: {Int: Bool}, var reason: Str) -> Bool:
   if mask == A_ERROR: return convertible_to_error(&g, fs, t)
   if is_formatter(&g, fs, t): return true
   if mask & A_STRING != 0 and convertible_to_string(&g, fs, t): return true
-  if t > 0 and g.tk[t] == tc.TY_TPARAM: return true
+  if t > 0 and g.tk[t] == tc.TY_TPARAM:
+    # (every term of its type set must match; none: unrestricted, so some type doesn't)
+    if t in seen: return true
+    seen[t] = true
+    let first = seen.len == 1
+    var tilde: [Bool] = []
+    let terms = tparam_terms(&g, fs, t, &tilde)
+    if terms.len == 0: return false
+    for i in 0..terms.len:
+      if not match_arg(&g, fs, mask, terms[i], top, &seen, &reason):
+        if first: reason = "contains " + ("~" if tilde[i] else "") + tc.type_str(&g, fs, terms[i], "")
+        return false
+    return true
   let u = tc.under(&g, fs, t)
   if u <= 0: return true
   if u in seen: return true
@@ -488,15 +501,15 @@ fn match_arg(var g: tc.Prog, fs: Fs, mask: Int, t: Int, top: Bool, var seen: {In
   if k == tc.TY_FUNC: return mask == A_POINTER
   if k == tc.TY_MAP:
     if mask == A_POINTER: return true
-    return match_arg(&g, fs, mask, g.ta[u], false, &seen) and match_arg(&g, fs, mask, g.tb[u], false, &seen)
+    return match_arg(&g, fs, mask, g.ta[u], false, &seen, &reason) and match_arg(&g, fs, mask, g.tb[u], false, &seen, &reason)
   if k == tc.TY_CHAN: return mask & A_POINTER != 0
   if k == tc.TY_ARRAY:
     if tc.under(&g, fs, g.ta[u]) == tc.B_UINT8 and mask & A_STRING != 0: return true
-    return match_arg(&g, fs, mask, g.ta[u], false, &seen)
+    return match_arg(&g, fs, mask, g.ta[u], false, &seen, &reason)
   if k == tc.TY_SLICE:
     if tc.under(&g, fs, g.ta[u]) == tc.B_UINT8 and mask & A_STRING != 0: return true
     if mask == A_POINTER: return true
-    return match_arg(&g, fs, mask, g.ta[u], false, &seen)
+    return match_arg(&g, fs, mask, g.ta[u], false, &seen, &reason)
   if k == tc.TY_PTR:
     let e = g.ta[u]
     if e <= 0: return true
@@ -505,13 +518,15 @@ fn match_arg(var g: tc.Prog, fs: Fs, mask: Int, t: Int, top: Bool, var seen: {In
     let eu = tc.under(&g, fs, e)
     if eu <= 0: return true
     let ek = g.tk[eu]
-    if not (ek == tc.TY_STRUCT or ek == tc.TY_ARRAY or ek == tc.TY_SLICE or ek == tc.TY_MAP): return mask & A_POINTER != 0
+    if not (ek == tc.TY_STRUCT or ek == tc.TY_ARRAY or ek == tc.TY_SLICE or ek == tc.TY_MAP):
+      if mask & A_POINTER == 0 and mask & A_INT != 0: reason = "use %p for a pointer"
+      return mask & A_POINTER != 0
     if not top: return false
-    return match_arg(&g, fs, mask, eu, false, &seen)
+    return match_arg(&g, fs, mask, eu, false, &seen, &reason)
   if k == tc.TY_STRUCT:
     for f in tc.tlist(g, u):
       let ft = tc.obj_type(&g, fs, f)
-      if not match_arg(&g, fs, mask, ft, false, &seen): return false
+      if not match_arg(&g, fs, mask, ft, false, &seen, &reason): return false
       if mask & A_STRING != 0 and not vet.exported(g.oname[f]) and convertible_to_string(&g, fs, ft): return false
     return true
   if k == tc.TY_IFACE: return true
@@ -521,11 +536,98 @@ fn match_arg(var g: tc.Prog, fs: Fs, mask: Int, t: Int, top: Bool, var seen: {In
     if u == tc.B_FLOAT32 or u == tc.B_FLOAT64 or u == tc.B_UFLOAT: return mask & A_FLOAT != 0
     if u == tc.B_COMPLEX64 or u == tc.B_COMPLEX128 or u == tc.B_UCOMPLEX: return mask & A_COMPLEX != 0
     if u == tc.B_STRING or u == tc.B_USTRING: return mask & A_STRING != 0
-    if u == tc.B_UNSAFEPTR: return mask & (A_POINTER + A_INT) != 0
+    if u == tc.B_UNSAFEPTR:
+      if mask & A_POINTER == 0 and mask & A_INT != 0: reason = "use %p for a pointer"
+      return mask & A_POINTER != 0
     if u == tc.B_URUNE: return mask & (A_INT + A_RUNE) != 0
     if u == tc.B_UNIL: return false
     return true
   return false
+
+# typeparams.StructuralTerms of a type parameter (its constraint's union terms, through embedded
+# interfaces; the first union when several intersect), each term's tilde from the constraint's
+# declaration
+fn tparam_terms(var g: tc.Prog, fs: Fs, tp: Int, var tilde: [Bool]) -> [Int]:
+  var out: [Int] = []
+  let po = g.ta[tp]
+  if po < 0 or g.odecl[po] < 0: return out
+  let pk = g.opkg[po]
+  if pk < 0: return out
+  # (the terms from tc, whose union types drop the tildes; the tildes from the declaration's syntax
+  # when it gives as many terms)
+  let c = g.tb[tp]
+  if c > 0: tc_terms(&g, fs, c, &out, 0)
+  var tt: [Bool] = []
+  let ce = g.pk[pk].t.b[g.odecl[po]]
+  if c > 0: terms_of(&g, fs, pk, ce, c, &tt, 0)
+  for i in 0..out.len: tilde.push(tt.len == out.len and tt[i])
+  return out
+
+fn tc_terms(var g: tc.Prog, fs: Fs, t: Int, var out: [Int], depth: Int):
+  if t <= 0 or depth > 10: return
+  if g.tk[t] == tc.TY_UNION:
+    for x in tc.tlist(g, t): out.push(x)
+    return
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return
+  if g.tk[u] != tc.TY_IFACE:
+    out.push(t)
+    return
+  let emb = g.tb[u]
+  if emb <= 0: return
+  for x in tc.tlist(g, emb):
+    let n0 = out.len
+    tc_terms(&g, fs, x, &out, depth + 1)
+    if out.len > n0: return
+
+# (the tildes of tc_terms' terms, in the same order: the constraint's syntax walked beside its tc type)
+fn terms_of(var g: tc.Prog, fs: Fs, pk: Int, e: Int, t: Int, var tilde: [Bool], depth: Int):
+  if e < 0 or t <= 0 or depth > 10: return
+  let k = g.pk[pk].t.k[e]
+  let ea = g.pk[pk].t.a[e]
+  if k == ast.N_PAREN:
+    terms_of(&g, fs, pk, ea, t, &tilde, depth + 1)
+    return
+  if g.tk[t] == tc.TY_UNION:
+    var leaves: [Int] = []
+    var stack = [e]
+    while stack.len > 0:
+      let x = stack.pop()
+      let xk = g.pk[pk].t.k[x]
+      if xk == ast.N_BINARY and g.pk[pk].t.f[x] == scan.T_OR:
+        stack.push(g.pk[pk].t.b[x])
+        stack.push(g.pk[pk].t.a[x])
+      elif xk == ast.N_PAREN: stack.push(g.pk[pk].t.a[x])
+      else: leaves.push(x)
+    for x in leaves: tilde.push(g.pk[pk].t.k[x] == ast.N_UNARY and g.pk[pk].t.f[x] == scan.T_TILDE)
+    return
+  let u = tc.under(&g, fs, t)
+  if u <= 0: return
+  if g.tk[u] != tc.TY_IFACE:
+    tilde.push(k == ast.N_UNARY and g.pk[pk].t.f[e] == scan.T_TILDE)
+    return
+  if k == ast.N_IFACETYPE:
+    let emb = g.tb[u]
+    if emb <= 0: return
+    let es = tc.tlist(g, emb)
+    var els: [Int] = []
+    for el in ast.items(g.pk[pk].t, ea):
+      if g.pk[pk].t.a[el] < 0: els.push(g.pk[pk].t.b[el])
+    if els.len != es.len: return
+    for i in 0..es.len:
+      let n0 = tilde.len
+      var probe: [Int] = []
+      tc_terms(&g, fs, es[i], &probe, 0)
+      terms_of(&g, fs, pk, els[i], es[i], &tilde, depth + 1)
+      if probe.len > 0 or tilde.len > n0: return
+    return
+  if g.tk[t] == tc.TY_NAMED:
+    let o = g.ta[t]
+    let d = g.odecl[o]
+    let opk = g.opkg[o]
+    if d >= 0 and opk >= 0 and g.pk[opk].t.k[d] == ast.N_TYPESPEC:
+      let te = g.pk[opk].t.c[d]
+      terms_of(&g, fs, opk, te, u, &tilde, depth + 1)
 
 fn count_s(n: Int, what: Str) -> Str:
   if n == 1: return "1 " + what
@@ -600,7 +702,7 @@ fn check_printf(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, kind: Int, 
     var at = g.pk[pi].t.pos[farg]
     let fi = g.pk[pi].t.file[farg]
     if lit: at = g.pk[pi].t.pos[farg] + pos_in_lit(g.pk[pi].t.names[g.pk[pi].t.s[farg]], op.start)
-    if not ok_arg(&g, fs, &v, pi, p, call, args, fi, at, &maxarg, first, name, op): return
+    if not ok_arg(&g, fs, &v, pi, p, call, args, fi, at, &maxarg, first, name, op, gover): return
     if op.verb == 119 and kind != K_ERRORF:
       vet.report_at(g, &v, fi, at, "printf", name + " does not support error-wrapping directive %w")
       return
@@ -619,7 +721,7 @@ fn can_check(g: tc.Prog, var v: vet.V, pi: Int, call: Int, args: [Int], fi: Int,
   vet.report_at(g, &v, fi, at, "printf", name + " format " + op.text + " reads arg #{n}, but call has " + count_s(args.len - first, "arg"))
   return false
 
-fn ok_arg(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, call: Int, args: [Int], fi: Int, at: Int, var maxarg: Int, first: Int, name: Str, op: Op) -> Bool:
+fn ok_arg(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, call: Int, args: [Int], fi: Int, at: Int, var maxarg: Int, first: Int, name: Str, op: Op, gover: Int) -> Bool:
   let vi = verb_info(op.verb)
   let found = vi.len > 0
   var mask = 0
@@ -627,6 +729,8 @@ fn ok_arg(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, call: Int, args: 
   if found:
     flags = vi[0] + ""
     mask = int(vi[1]) else 0
+    # (go1.27 code: %d doesn't take pointers, #62595)
+    if op.verb == 100 and gover >= 27: mask = A_INT
   var formatter = false
   if mask != A_ERROR and op.argidx < args.len:
     formatter = is_formatter(&g, fs, arg_type(g, pi, args[op.argidx]))
@@ -647,7 +751,8 @@ fn ok_arg(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, call: Int, args: 
     if not can_check(g, &v, pi, call, args, fi, at, ai, first, op, name): return false
     let a = args[ai]
     var seen: {Int: Bool} = {}
-    if not match_arg(&g, fs, A_INT, arg_type(g, pi, a), true, &seen):
+    var why0 = ""
+    if not match_arg(&g, fs, A_INT, arg_type(g, pi, a), true, &seen, &why0):
       vet.report_at(g, &v, fi, at, "printf", name + " format " + op.text + " uses non-int " + format.expr(g.pk[pi].t, a) + " as argument of *")
       return false
   if op.argidx != -1 and op.verb != 37: idxs.push(op.argidx)
@@ -661,9 +766,11 @@ fn ok_arg(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, call: Int, args: 
     return false
   var seen: {Int: Bool} = {}
   let at_t = arg_type(g, pi, a)
-  if mask != A_ANY and not match_arg(&g, fs, mask, at_t, true, &seen):
+  var reason = ""
+  if mask != A_ANY and not match_arg(&g, fs, mask, at_t, true, &seen, &reason):
     let ts = tc.type_str(&g, fs, at_t, "")
-    vet.report_at(g, &v, fi, at, "printf", name + " format " + op.text + " has arg " + format.expr(g.pk[pi].t, a) + " of wrong type " + ts)
+    let why = " (" + reason + ")" if reason.len > 0 else ""
+    vet.report_at(g, &v, fi, at, "printf", name + " format " + op.text + " has arg " + format.expr(g.pk[pi].t, a) + " of wrong type " + ts + why)
     return false
   if mask & A_STRING != 0 and op.verb != 84 and (op.flags.find("#") < 0 or op.verb == 113 or op.verb == 120 or op.verb == 88):
     let mn = recursive_stringer(&g, fs, pi, p, a)
@@ -746,9 +853,7 @@ fn check_print(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, call: Int, n
     if "%" in s:
       let m = possible_directive(s)
       if m.len > 0: vet.report(g, &v, call, "printf", name + " call has possible Printf formatting directive " + m)
-  if name.endswith("ln"):
-    let cl = tc.const_val(&g, fs, pi, fi, args[args.len - 1], -1, 0)
-    if cl.k == 2 and cl.s.endswith("\n"): vet.report(g, &v, call, "printf", name + " arg list ends with redundant newline")
+  # (x/tools v0.50.0 no longer reports a Println whose last argument ends with a newline)
   for a in args:
     if is_func_value(g, pi, a): vet.report(g, &v, call, "printf", name + " arg " + format.expr(g.pk[pi].t, a) + " is a func value, not called")
     let mn = recursive_stringer(&g, fs, pi, p, a)

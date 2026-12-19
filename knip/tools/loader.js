@@ -4,6 +4,96 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { createHash } from 'node:crypto';
+import nodeModule from 'node:module';
+// --cache (TRACK_TO set: tracking_js): what the configs depend on (every module loaded, file read, path looked for, folder
+// listed and environment variable read), from the first request that asks for it; vknip keeps the
+// configs' values while all of it is the same
+const deps = { on: false, files: new Set(), missing: new Set(), dirs: new Set(), env: new Map(), allEnv: false, unknown: false, names: new Set() };
+const depPath = p => { try { if (typeof p === 'number') return null; if (p instanceof URL) p = fileURLToPath(p); else if (Buffer.isBuffer(p)) p = p.toString(); else if (typeof p !== 'string') return null; if (p.startsWith('file:')) p = fileURLToPath(p); return path.resolve(cwd, p); } catch { return null; } };
+const startDeps = () => {
+  if (deps.on) return;
+  deps.on = true;
+  const seen = p => { const a = depPath(p); if (a) deps.files.add(a); };
+  const probe = (p, ok) => { const a = depPath(p); if (a) (ok ? deps.files : deps.missing).add(a); };
+  const wrap = (obj, name, after) => {
+    const f = obj[name];
+    if (typeof f !== 'function') return;
+    obj[name] = function (...args) {
+      let r;
+      try { r = f.apply(this, args); } catch (e) { after(args[0], false); throw e; }
+      after(args[0], r, true);
+      return r;
+    };
+  };
+  wrap(fs, 'readFileSync', p => seen(p));
+  wrap(fs, 'existsSync', (p, r) => probe(p, r === true));
+  for (const n of ['statSync', 'lstatSync']) wrap(fs, n, (p, r, ok) => probe(p, !!ok && r !== undefined));
+  wrap(fs, 'accessSync', (p, r, ok) => probe(p, !!ok));
+  wrap(fs, 'realpathSync', (p, r, ok) => probe(p, !!ok));
+  wrap(fs, 'readdirSync', (p, r, ok) => { const a = depPath(p); if (a && ok) deps.dirs.add(a); else if (a) deps.missing.add(a); });
+  const fp = fs.promises;
+  for (const n of ['readFile', 'stat', 'lstat', 'access', 'readdir', 'realpath']) {
+    const f = fp[n];
+    if (typeof f !== 'function') continue;
+    fp[n] = async function (...args) {
+      const a = depPath(args[0]);
+      try { const r = await f.apply(this, args); if (a) (n === 'readdir' ? deps.dirs : deps.files).add(a); return r; }
+      catch (e) { if (a) deps.missing.add(a); throw e; }
+    };
+  }
+  // (modules Node itself loads, ES and CommonJS, which don't go through fs)
+  if (typeof nodeModule.registerHooks === 'function') {
+    try {
+      nodeModule.registerHooks({
+        resolve(spec, context, next) {
+          try { return next(spec, context); }
+          catch (e) {
+            // (where it would have been: the place named in the error, the path next to the importer, or
+            // the package's folder in each node_modules up to the working folder)
+            const m = /Cannot find (?:module|package) '([^']+)'/.exec(e && e.message || '');
+            let parent = null;
+            try { if (context.parentURL && context.parentURL.startsWith('file:')) parent = path.dirname(fileURLToPath(context.parentURL)); } catch {}
+            if (m && path.isAbsolute(m[1])) deps.missing.add(m[1]);
+            else if (parent && /^\.\.?\//.test(spec)) deps.missing.add(path.resolve(parent, spec));
+            else if (parent && !spec.startsWith('node:') && !spec.includes(':')) {
+              const name = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0];
+              for (let d = parent; ; d = path.dirname(d)) {
+                if (d === cwd || d.startsWith(cwd + path.sep)) deps.missing.add(path.join(d, 'node_modules', name));
+                if (path.dirname(d) === d) break;
+              }
+            } else {
+              deps.unknown = true;
+              if (process.env.VKNIP_LOAD_LOG) fs.appendFileSync(process.env.VKNIP_LOAD_LOG, `UNKNOWN ${spec} ${(e && e.message || '').split('\n')[0]}\n`);
+            }
+            throw e;
+          }
+        },
+        load(url, context, next) { if (url.startsWith('file:')) seen(url); return next(url, context); },
+      });
+    } catch { deps.unknown = true; }
+  } else deps.unknown = true;
+  const env = process.env;
+  let bulk = null, bulkAt = 0;
+  process.env = new Proxy(env, {
+    get(t, k) {
+      // (a copy of them all, { ...process.env }, reads every one in the order they were listed: only the
+      // names count, as for the list; any other read ends it)
+      if (bulk && typeof k === 'string') { if (bulk[bulkAt] === k) { bulkAt++; if (bulkAt >= bulk.length) bulk = null; return t[k]; } bulk = null; }
+      if (typeof k === 'string' && !deps.env.has(k)) deps.env.set(k, t[k] === undefined ? null : String(t[k])); return t[k];
+    },
+    has(t, k) { bulk = null; if (typeof k === 'string' && !deps.env.has(k)) deps.env.set(k, t[k] === undefined ? null : String(t[k])); return k in t; },
+    ownKeys(t) { const ks = Reflect.ownKeys(t); for (const k of ks) if (typeof k === 'string' && t[k] !== '') deps.names.add(k); bulk = ks.filter(k => typeof k === 'string'); bulkAt = 0; return ks; },
+    // (Object.keys asks for each one's descriptor: that's the list of names, not their values)
+    getOwnPropertyDescriptor(t, k) { if (typeof k === 'string' && k in t && t[k] !== '') deps.names.add(k); return Reflect.getOwnPropertyDescriptor(t, k); },
+  });
+};
+// (a hash of each value, never the value itself: environment variables hold secrets)
+const envHash = v => v === null || v === '' ? '' : createHash('md5').update('vknip-env\0' + v).digest('hex');
+const rel = xs => xs.map(p => { const r = path.relative(cwd, p); return r === '' ? '.' : r.startsWith('..') ? p : r; });
+const depsOut = () => ({ files: rel([...deps.files]), missing: rel([...deps.missing].filter(p => !deps.files.has(p))), dirs: rel([...deps.dirs]), env: Object.fromEntries([...deps.env].map(([k, v]) => [k, envHash(v)])), names: [...deps.names].filter(k => !deps.env.has(k)), allEnv: deps.allEnv || deps.unknown, node: process.version });
+const TRACK_TO = null;
+if (TRACK_TO) startDeps();
 // One process serves the whole run: each line vknip writes to fd 3 is a request {root, reqs}, and
 // the answer (the value of each file) is a line on fd 4. The process ends when fd 3 closes.
 const cwd = process.cwd();
@@ -11,14 +101,15 @@ const cwd = process.cwd();
 let absRoot = cwd;
 let jiti = null;
 let jitiInst = null;
-// jiti as knip has it: the project's, else the one next to its knip, else any in node_modules/.pnpm
+// Resolve from the installed Knip first, just as its loader does. An ancestor
+// of the project can supply an older jiti without async import support.
 // (looked for from the project's folder, then from the working one: they differ with --directory)
 const findJiti = () => {
   for (const base of new Set([absRoot, cwd])) {
     const req = createRequire(path.join(base, 'package.json'));
-    try { return req.resolve('jiti'); } catch {}
     try { return createRequire(req.resolve('knip')).resolve('jiti'); } catch {}
     try { return createRequire(fs.realpathSync(path.join(base, 'node_modules/knip/package.json'))).resolve('jiti'); } catch {}
+    try { return req.resolve('jiti'); } catch {}
     try {
       const pnpm = path.join(base, 'node_modules/.pnpm');
       const dirs = fs.readdirSync(pnpm).filter(d => /^jiti@2/.test(d)).sort().reverse();
@@ -584,7 +675,10 @@ for (const r of reqs) {
   try {
     const g = setups[r.mode];
     if (g && !(g in globalThis)) { Object.defineProperty(globalThis, g, { value: id => id, writable: true, configurable: true }); defined.push(g); }
+    const t0 = process.env.VKNIP_LOAD_LOG ? performance.now() : 0;
+    if (process.env.VKNIP_LOAD_LOG) fs.appendFileSync(process.env.VKNIP_LOAD_LOG, `START ${process.pid} ${r.mode} ${r.file}\n`);
     let v = await settle(await load(r.file), 0);
+    if (process.env.VKNIP_LOAD_LOG) fs.appendFileSync(process.env.VKNIP_LOAD_LOG, `LOAD ${process.pid} ${(performance.now() - t0).toFixed(1)} ${r.mode} ${r.file}\n`);
     if (r.mode === 'vite') v = await viteConfigs(v);
     if (r.mode === 'next' && typeof v === 'function') v = await v('phase-production-build', { defaultConfig: {} });
     if (r.mode === 'webpack') v = await webpackPasses(v, r.args[0] === true);
@@ -756,6 +850,7 @@ for (let line; (line = readLine()) !== null;) {
       try { jitiInst?.transform?.({ source: 'export default {} as {}', filename: path.join(cwd, 'vknip-warm.ts'), ts: true }); } catch {}
       res = {};
     } else res = await handle(q.reqs);
+    if (TRACK_TO) { try { fs.writeFileSync(TRACK_TO + '.' + process.pid, JSON.stringify(depsOut())); } catch {} }
   } catch (e) { res = { __vknip_error: e && e.message ? String(e.message).split('\n')[0] : String(e) }; }
   const buf = Buffer.from(JSON.stringify(res) + '\n');
   for (let off = 0; off < buf.length;) off += fs.writeSync(4, buf, off);
