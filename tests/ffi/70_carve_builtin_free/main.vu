@@ -1,0 +1,11 @@
+# attack: glue freeing a Vu string's buffer with __builtin_free, which the runtime's free macro doesn't see: the program doesn't carve (0) and runs right in a release build
+# expect: output 0 36
+extern "../glue/builtinfree.c":
+  fn carving(ffi: Ffi) -> Int
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  var s = "abc"
+  for i in 0..20: s += "defgh{i}"
+  let n = take(ffi)
+  print("{carving(ffi)} {n}")

@@ -7,6 +7,1171 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Carved buffers and the x28 register decided on the glue as compiled
+
+Where the time went in the four large Vu programs (macOS `sample` on bigger copies of their workloads,
+top-of-stack shares; workloads all from the repo: vlint on copies of ts/vtests and ts/probes plus a
+generated monorepo, vtsc and vknip on a knip/test/genmono.py monorepo, vgolint `--default=all` on
+bench/*.go and golint/tools synth and variants files, one per package):
+
+| tool | kernel (file reads, opens) | the tool's own code | runtime: strings, maps, lists, drops | malloc and free |
+|---|---|---|---|---|
+| vlint | 78% | 15% | 5% | 1.0% |
+| vtsc | 65% | 20% | 9% (maps 2.9%: bind.scope_names, a map of maps) | 3.2% |
+| vknip | 55% | 26% | 9% | 7.3% |
+| vgolint | 7% | 61% (std/re's DFA build, about 42% of each lint run) | 22% | 0.3% |
+
+The malloc shares were the compiler's: vlint, vtsc and vknip were all built with `VU_NO_CARVE`, so
+every string and list buffer went to malloc instead of the runtime's carved slabs, and vknip also
+lost the x28 register (each thread's table read through `_tlv_get_addr`, 20,850 call sites). Both
+choices came from reading the glue's raw text: std/dir_glue.c's `#endif` before a `free(pp);` read as
+a declaration (every program importing std/dir), `<malloc.h>` refused outright (ts/lcache_glue.c,
+ts/ctab.h), an optional `#if __has_include("...")` include that isn't there refused (ljs_glue.c), and
+term_glue.c's plain `pthread_create`, `atexit` and memcmp qsort comparator refused for x28.
+
+**The glue as the C compiler sees it (glue_choose, glue_scan in c5_build.vu).** A first version patched
+the raw-text scans; an independent review then broke them with five glue files that crashed
+(`dlsym(RTLD_DEFAULT, "pthread_create")`, `__cxa_atexit`, a decoy comparator under an `#ifdef`, a
+nested `(pthread_create)(...)` and a `(` in a string hiding what followed, a `helper.h` found through
+`-iquote .`), atexit failing past 32 registrations, and two that main has too (`__builtin_free`,
+`CAT(pthread_, create)`). So both scans were redone on the preprocessor's output: at build time, the
+program's C up to its glue includes runs through the same C compiler with the build's own options and
+`-E` (comments, conditionals, includes at any depth, token pasting and macros as the build does them),
+and the result is read as C tokens, only from lines of the glue's own files (every file but the C
+compiler's system headers; see the second review below).
+- **Carving** goes off on any name, anywhere, among free, realloc, reallocf, reallocarray,
+  `__builtin_free`/`__builtin_realloc`, malloc_size, malloc_usable_size, getline, getdelim, cfree,
+  free_sized, `__libc_free`..., dlopen/dlsym (code compiled apart), and `malloc_zone_*` but statistics
+  and pressure relief (vlint's). The runtime's macros have already made the glue's direct calls
+  `vu_free_any`/`vu_realloc_any`, so what's left as `free` is a pointer, `(free)(p)`, an `#undef`'s.
+  posix_memalign and aligned_alloc are fine (their buffers aren't carved, and vu_free_any gives those
+  to libc). A linked library turns it off as before. When the glue enters the allocator's header, the
+  runtime includes it first (`VU_MALLOC_H`).
+- **x28** goes off on any name or string word for thread creation, signals, exit hooks (`__cxa_*`,
+  at_quick_exit, on_exit), dlopen/dlsym, `pthread_once`/`key_create`/`atfork`/cleanup, constructors
+  and destructors, dispatch, blocks, ObjC, OpenMP (pragmas too), any string naming x28 or w28 (asm),
+  and any function of the glue's used as a value (stored, cast, handed to a library) unless it is the
+  plain argument of `vu_thread_create`/`vu_atexit` (the macros' rewrite of direct `pthread_create` and
+  `atexit` calls, checked after -E), a VU_CALLBACK function (its body starts with VU_X28_IN's tokens),
+  or pure: its one body as compiled names nothing of the runtime's, has no asm, no call through a
+  pointer, and calls only builtins, libc leaf functions (memcmp, strcmp, ctype...) and pure functions
+  of the glue. fork and longjmp stay allowed (they return on the same thread with the glue's own
+  registers).
+- **vu_atexit** keeps a growing stack: each call registers one shared runner with atexit and pushes
+  the function, so they run in the order atexit would run them, as many as atexit takes.
+- Nothing is cached: every build with glue scans it, each scan a clang -E of the runtime's 780 KB
+  (about 30 ms of CPU, 80-90 ms wall on this loaded machine), plus one `cc -E -v` for the system's
+  folders; one to four scans a build (vlint and vtsc, split builds whose glue enters the allocator's
+  header, take four). `VU_GLUE_WHY=1` prints why a mode was turned off.
+
+**The second review** broke the scan six ways, each now an ffi case that fails on the first scan's
+compiler (a7a7483bc) and passes:
+- *Glue could call itself a system header.* A hand-written `# 1 "/usr/include/fake_sys.h" 3`, a
+  `#pragma GCC system_header` or `_Pragma("GCC system_header")` in a vendored header hid what followed
+  (`(pthread_create)` as a value: a segfault; `{ free }` in a table: an abort). Now a line is the
+  system's only when its file lies, by path (`.`/`..` resolved), under a folder the C compiler searches
+  for `<...>` on its own: asked of it with `-E -v` and only the options that choose them (sysroot,
+  target), without -I, -isystem, -F or CPATH (gs_sysdirs). Linemarker flags and pragmas are ignored,
+  and glue whose files have a line directive of their own (`#line`, `# 12 "f"`, also behind a
+  comment, a splice, `%:` or `??=`) keeps neither mode. ffi 79-82.
+- *Parenthesized declarators* (`static int (pc_cmp)(...)`, `static void *(pw_worker)(void *)`) weren't
+  the glue's functions: now a top-level name followed by `)`s and then `(` is, unless it's `(*name)(`,
+  and a definition may end in more of its declarator (`void (*f(int))(int) {`). Any name starting
+  `pthread_create` or `thrd_create` (`pthread_create_suspended_np`, `..._from_mach_thread`) turns x28
+  off. ffi 83, 84.
+- *A member named like the wrapper* (`s.vu_thread_create(&t, NULL, worker, &out)` holding
+  pthread_create_suspended_np) counted as the wrapper: now the wrappers' argument exemption holds only
+  when every use of those names in the glue is a plain call (not after `.`, `->`, `*` or a type).
+  ffi 85.
+- *The cache went stale*: a header added later where `__has_include("sub/conf.h")` looks, in a folder
+  that was already there, or one on `CPATH` (the environment wasn't in the key). The cache is gone.
+  run_ffi.py's "a header that appears later" check.
+- *Split builds* compile the glue with `VU_PART0` (part 0) and `VU_PART` (the rest), which the scan
+  never defined. The scan now runs once per compile that includes the glue (glue_sets): a split
+  build's two kinds of part, each with the program's top included from a file of its own as the parts
+  have it, a `--pgo` build's training compile (`-fprofile-generate`) and its last
+  (`__LLVM_INSTR_PROFILE_USE`, which clang defines there), and every option of the build, those
+  after the C file too (`--lib`'s `-fPIC`); a mode is kept only if every scan allows it. ffi 86 and
+  run_ffi.py's split check.
+- *A runtime function behind a cast*, `(void (*)(vu_str *))drop_Str`, wasn't a value: now any use of
+  one that isn't a call, a member or sizeof's is (type names such as `vu_str` aren't functions). ffi 88.
+
+Results against origin/main's compiler (both builds of each tool from the same source; 7 runs each,
+interleaved, `VU_THREADS=1`, caches off; median instructions and cycles, peak RSS; output bytes
+identical for all four):
+
+| tool | instructions | cycles | memory |
+|---|---|---|---|
+| vknip | 4.064G -> 3.758G (-7.5%) | 1.103G -> 1.032G (-6.4%) | 164.5 -> 151.3 MB |
+| vtsc | 4.641G -> 4.525G (-2.5%) | 1.470G -> 1.394G (-5.2%) | 275.4 -> 257.0 MB |
+| vlint | 2.879G -> 2.837G (-1.4%) | 0.816G -> 0.795G (-2.6%) | 75.7 -> 75.2 MB |
+| vgolint | 7.967G -> 7.961G (-0.1%) | 1.865G -> 1.843G (-1.2%) | 72.2 -> 73.6 MB |
+
+vlint's runs are bimodal (2.35G-2.88G for the same binary, the kernel's share of file reads), and
+vknip's absolute counts moved between sessions (3.5G-4.1G for the same base binary), so only
+interleaved runs compare; a 9-run round earlier the same day gave vknip -9.7%, vtsc -2.5%, vlint
+-1.5% (min). vlint's malloc share fell from 1.0% to 0.2% in `sample`, vknip's from 7.3% to about 0,
+vtsc's from 3.2% to 0.2%. After the second review's fixes (3 interleaved runs against origin/main 2a962a45a's
+compiler, same tool source): vknip -7.9% instructions (cycles -9.5%, 164.7 -> 150.4 MB), vtsc -2.4%
+(cycles +1.7%, within these runs' noise; 272.8 -> 257.9 MB), vlint -1.5% (cycles -6.5%), vgolint +0.1%
+(cycles -2.6%), outputs identical; all four keep both modes. vgolint carved already and has no such glue (its RSS moved both ways
+between rounds: noise). The first version (the patched raw scans) measured the same gains.
+
+bench/llm, bench/lib and bench/workloads: all 89 programs built by both compilers. 83 have the same C
+apart from an 11-line block the preprocessor drops (`#ifdef VU_MALLOC_H`); 4 more (idiomatic and
+haiku dijkstra and topo) differ only in the path of std/heap.vu in `#line`; the two that use glue keep
+their modes (lines carves, log_size doesn't, as before) and get the new exit stack: lines 1.824G ->
+1.800G instructions, log_size 2.140G -> 2.139G, outputs the same.
+
+Attack rounds:
+
+1. ffi 56 (the allocator's header, a free after `#endif`, an optional include: carves), 57 (plain
+   pthread_create, atexit, pthread_cond_signal, a memcmp comparator: x28 kept), 58 (a string-making
+   comparator: off), targeted 6400-6402 (std/dir with string, list and map churn, tasks, buffers past a
+   MB). Found: comments naming pthread_create turned x28 off (raw scan; fixed then).
+2. ffi 59-61. Found: `malloc_zone_free` let through, and a macro hiding a call in a comparator (raw
+   scan; fixed then).
+3. ffi 62 (threads through a pointer and a macro): nothing, at the time.
+4. The review: ffi 63-72, one per repro (dlsym'd pthread_create, `__cxa_atexit`, the `#ifdef` decoy,
+   nested and pointer pthread_create, pasted pthread_create, 41 atexit functions, `__builtin_free`, a
+   split `#undef free`, the helper found through `-iquote .`). All but 71 crash or misbehave on the
+   first version's compiler (release builds; run_ffi.py now runs every x28 and carve case as a
+   release build too), and all pass now. 62 now expects the safe mode: its functions are values before
+   they reach the wrapper.
+5. Attacking the new scans: found that the wrapper's argument was misread when it had parentheses
+   (all of vknip's own `pthread_create` calls: x28 off), that a linked library no longer wrote
+   `VU_NO_CARVE` (01_sqlite), that `int` in a typedef counted as a function of the glue's (73), and
+   that fork, longjmp, posix_memalign and any asm were refused (vlint and vtsc lost both modes, and
+   ffi 52's stand-in for foreign code, now written as `.inst` encodings). Fixed all; added ffi 73 (a
+   comparator stored in a table), 74 (pthread_create through an object-like macro: kept), 75 (a
+   comparator's call behind a macro in a header a folder down), 76 (a pure comparator with casts and
+   ctype: kept).
+6. ffi 77 (vu_thread_create with a cast function) and 78 (`&free` two includes down): found nothing.
+7. The second review: ffi 79-86 and 88 above.
+8. Where the scan's view and the compiler's could still differ. Found three, fixed: the allocator's
+   header that `VU_MALLOC_H` puts in front changes what glue testing its guard compiles (ffi 89: a free
+   only when `_MALLOC_MALLOC_H_` is defined; the glue is now scanned once more with it, and carving goes
+   off if that scan disagrees); a `--pgo` build's last compile defines `__LLVM_INSTR_PROFILE_USE` (ffi
+   90 and run_ffi.py's --pgo check); with `--emit-c` into another folder, the glue's quoted includes
+   are looked for there first (run_ffi.py's check: the scan's C now goes next to the compiled C file,
+   named as it ends, so it is also read as the same language). Also made the same: the clang system
+   headers precompiled for a build (sys_pch) are left out with glue, since they'd come before the C the
+   glue was scanned in; a GPU build whose glue may be compiled by gcc keeps neither mode. Checked and
+   left: a split build's parts in the cache folder look for quoted includes there first (only the
+   compiler's own files are there: `head-*.h`, keyed `.c` files, objects), and `-I` written joined to
+   a relative folder isn't made absolute for those batches (as on main).
+
+**The third review: the decision moved to the glue's object.** A third review broke the token scan
+four more ways, and found three older holes, all crashing release builds: any `#` line with two
+quotes read as a linemarker (`#ident "<sysdir>/version.h"` made the rest of the glue the system's);
+a raw string `R"(")"` (gnu11 takes them) desynced the tokens and hid a hook handed to
+`pthread_introspection_hook_install`; `#pragma clang attribute push (__attribute__((constructor)),
+...)` made a hidden constructor; `..` resolved as text, so an include through a symbolic link could
+name a project file as a system header; `extern void rel(void *) __asm__("_free")`; and libc functions
+that free what they're given (hdestroy's keys on macOS, `sl_free(sl, 1)`,
+`DISPATCH_DATA_DESTRUCTOR_FREE`). So the decision is now made on what the linker sees (gs_object):
+- Each compile's scan also compiles the program's C up to and including the glue to an object (`-c`),
+  with that compile's options, at -O0 so nothing is inlined into or out of the glue's functions, and
+  with the -D/-U that give it the predefined macros of the build's own level and of its sanitizers
+  (diffed from `-dM -E`; the sanitizers' instrumentation, a constructor and calls in every function,
+  is left out). A table in its own section (`vukp<tag>`) keeps every glue function the program calls,
+  and the object must show them all or neither mode is kept. llvm-objdump (macOS) or GNU objdump (ELF)
+  gives the symbols, relocations and, for x28, the disassembly. The runtime's own definitions are the
+  names defined before the glue in the program's C (functions, variables, asm labels); code only they
+  refer to (a system header's inline function) is theirs too; everything else is the glue's.
+- **Carving** goes off on a reference from the glue to free, realloc and its kin (by symbol, so asm
+  labels count), the malloc_zone calls that take a buffer, hdestroy, sl_free/sl_delete, dispatch's
+  free and munmap destructors, xdr_free, freezero, the argz/envz family, dlopen/dlsym, an
+  `__interpose` section, or a definition of an allocator's name.
+- **x28** goes off on any constructor or destructor section entry but the runtime's own; a reference
+  to a function not on a list of C library functions known not to call back on another thread
+  (a symbol another part of a split build defines counts as the glue's); an address of the runtime's
+  functions; an address of a glue function, unless it is taken only for the wrappers (the scan makes
+  `vu_thread_create`/`vu_atexit` macros that put the function in a `vuwr<tag>` section), is a
+  `VU_CALLBACK` (placed in a `vucb<tag>` section), or is pure (it calls only leaf functions such as
+  memcmp, strcmp, ctype, and pure glue functions, nothing through a pointer); any instruction writing
+  x28 but a save and restore, unless the function refers to nothing and saves and restores it (code
+  standing for a foreign library, ffi 52); a global function the dynamic linker could take for libc's.
+- The token scan stays, only able to turn a mode off; it now takes a linemarker only as `# <digit>`,
+  and a raw string or a `#pragma` that gives code attributes or sections turns both modes off.
+  Symbolic links in include paths aren't resolved by it: the object doesn't depend on file names.
+- New ffi cases 91-96 (raw string and introspection hook, pragma constructor, asm-labeled free,
+  hdestroy, sl_free, dispatch free) and run_ffi.py checks for `#ident` and the link-and-`..` include,
+  built from the C compiler's own include folder. Each fails (crash, abort, or a wrong mode) on
+  a2c990671's compiler and passes now; the earlier 63-90 pass.
+- Attack round 9 (this redesign against the earlier cases) found five places where the object said
+  more than the glue meant, each fixed: an asm-defined function of the runtime's (`vu_ctx_switch_a64`,
+  a label in a string) and a split build's `VU_G` variables (common symbols, `*COM*`) read as the
+  glue's; clang saving and restoring x28 in a function with a large frame even when it's reserved
+  (vgolint's gl_replace); ctype's `isupper` called, not inlined, at -O0; and the sanitizers'
+  constructor and per-function instrumentation in `--san` builds (now compiled without them, with
+  their macros).
+- Cost: one scan's object is a clang -O0 `-c` of the runtime and glue (about 0.11 s of CPU for
+  vknip's 780 KB, since unused static functions aren't emitted), three objdump runs (0.01 s) and two
+  `-dM -E` runs; a small glue program's build went from 0.50 to 0.64 s of user CPU (3 runs each). One to
+  four scans a build, as before; still nothing cached.
+- All four tools keep both modes. Against origin/main 2a962a45a's compiler, same tool source, 3
+  interleaved runs (median), outputs identical: vknip 3.451G -> 3.123G instructions (-9.5%, cycles
+  -6.3%, 163.4 -> 149.0 MB), vtsc -4.5% (cycles -4.7%, 272.3 -> 255.0 MB), vlint -1.8% (cycles -1.2%,
+  73.4 -> 74.2 MB), vgolint -0.0% (cycles -1.2%, 71.3 -> 71.5 MB).
+- Not testable here: the ELF path (no gcc or GNU objdump on this Mac; section-relative relocations
+  are mapped to the symbol at their place, as gas writes them for static functions). If its object
+  can't be read, neither mode is kept, which is safe but slower.
+
+**The fourth review: allowlists, code sections, the compiler's own x28 frame.** A fourth review of
+0b3a78a03 crashed it four ways on macOS arm64 and argued two on ELF:
+- a function in a section of its own (`__attribute__((section("__TEXT,__sccmp")))`) was listed by
+  llvm-objdump as an object and never disassembled, so a comparator's address, its `blr` and a `.inst`
+  write to x28 there went unseen (and the token scan took `sc_g.sc_helper()` for a call of the glue's
+  pure `sc_helper`);
+- `malloc_default_zone()` and the zone's own free slot freed a carved buffer (a deny list can't name
+  every way);
+- `ldr x28, [sp, #8]` from a slot just written with 64 passed as a restore;
+- in a split build, a glue header handed qsort, only under `VU_PART`, a string-making function part 0
+  defines: an undefined name there, let through because another part defines it;
+- --san/--tsan objects were built without the sanitizers, so `__has_feature(address_sanitizer)` code
+  was judged by tokens alone;
+- ELF: `.symver rel, free@GLIBC_2.17` gives the symbol `free@GLIBC_2.17`, not stripped (carving kept);
+  aarch64's `$x`/`$d` mapping symbols took relocations from the functions at their place.
+The rules were tightened so the classes close, not the cases:
+- **Carving is an allowlist** (gs_carve_ok): every C library function the glue refers to must be one
+  known never to free, reallocate or keep a pointer it's given: x28's list (each entry audited against
+  its man page) without the free family, getline/getdelim (reallocate the line), setvbuf/setbuf (keep
+  the buffer), putenv, glob/wordexp and their frees, regfree, freeaddrinfo, freeifaddrs, freelocale,
+  fmemopen/open_memstream, malloc_size/malloc_usable_size, any `malloc_*` but the zone statistics and
+  pressure relief, any name ending in free; plus the allocators themselves and the ways to start code
+  later (x28 judges those). Anything else (malloc_default_zone, an unknown library call) turns carving
+  off, unless another part of a split build defines it.
+- **Code outside the main text section turns both modes off**, by the sections' flags (Mach-O's
+  instruction attributes, ELF's CODE or TEXT), not their names; the scan's own `vucb` section for
+  VU_CALLBACK is the one other allowed. The ELF object is no longer built with -ffunction-sections.
+- **x28 writes**: a function may name x28 only in the C compiler's save at entry (`stp x28, x27, [sp,
+  #-K]!`, or `sub sp` then `stp x28, x27, [sp, #off]`) and the matching ldp right before each return,
+  when the glue has no asm in that function or at the top level; otherwise only a function that refers
+  to nothing (code standing for a foreign library, ffi 52) may, saving and restoring it.
+- **Across parts**: each part's scan reports the undefined names whose address it takes, and the global
+  functions it defines and which of them are pure or VU_CALLBACKs; a function of another part taken as
+  a value keeps x28 only if that part found it so (gs_all).
+- **Sanitizer builds of a program with glue don't keep x28**; their scan objects are built with the
+  sanitizers, as the build is (their own functions, `__asan_*`, are on both lists). The cost there:
+  ffi 52 and 57 in --san builds, 3 runs each against 0b3a78a03's compiler, ran within noise of each
+  other (131.6M -> 130.7M and 140.8M -> 140.1M instructions, medians).
+- **ELF**: symbol versions (`@`, `@@`) are taken off names, `$`-mapping symbols are anonymous, and a
+  relocation against any section (not only one whose name starts with `.`) is mapped to the symbol at
+  its place. `vu glue-judge TAB RELS HEADS` runs the judging on saved objdump output, and run_ffi.py
+  checks it on tests/ffi/elf/: objects clang made for aarch64 and x86-64 Linux, read by llvm-objdump
+  (whose ELF output has GNU objdump's form), and two `-h` listings in GNU objdump's own form, written
+  by hand from its format (not captured: no GNU binutils here).
+- **The token scan's pure check**: a call of a member (`.f()`, `->f()`) is a call through a pointer.
+- New ffi cases 97 (the comparator in its own section), 98 (foreign-code stand-in in its own section),
+  99 (malloc_default_zone's free slot), 100 (x28 code only under `__has_feature(address_sanitizer)`),
+  101 (x28 loaded from a slot written with 64), 102 and run_ffi.py's split check (another part's
+  function to qsort). Each crashes, aborts or reports a sanitizer error on 0b3a78a03's compiler (100
+  only in its --san and --tsan builds, 102 only split) and passes now. ffi 52, 57, 59, 69, 74 and 76
+  report the mode as kept in a sanitizer's build (`VU_TEST_SAN`), where glue no longer keeps it. 97's
+  repro registered its comparator's helper with vu_atexit and ran it at exit on a freed buffer: the
+  test's glue now clears it after each sort.
+- Attack round 10 (the new rules against the four tools): found that the compiler's prologue at -O0
+  comes in two forms (a pre-indexed stp, or `sub sp` and an stp at an offset: vknip's vdir_list), that
+  a function's heading line in the disassembly was read as its first instruction, that llvm-objdump
+  writes Mach-O section attributes as names (`attributes PURE_INSTRUCTIONS SOME_INSTRUCTIONS`), not a
+  flags number, and that atexit and pthread_create, which free nothing, weren't on the carving list.
+  All fixed; all four tools keep both modes.
+- Measured again against origin/main 2a962a45a's compiler, same tool source, 3 interleaved runs
+  (median), outputs identical: vknip 4.084G -> 3.777G instructions (-7.5%, cycles -4.0%, 164.1 -> 150.9
+  MB), vtsc -2.6% (cycles -8.9%, 276.0 -> 257.2 MB), vlint -1.4% (cycles +1.3%, within its bimodal
+  noise; 74.6 -> 75.0 MB), vgolint -0.0% (cycles -0.6%, 72.0 MB both). This session's absolute counts
+  are higher than the round above's (the machine's load): compare within a round only.
+
+**The fifth review: the optimized object, setjmp, the save-and-reload path.** A fifth review of
+6460b4c45 crashed it three ways, all on macOS arm64:
+- the fallback for "a function that refers to nothing and saves and reloads x28" accepted `.inst`
+  encodings of `str x28, [sp, #-16]!; ldr x28, [sp]; add sp; mov x28, x0` (another write was seen and
+  never checked);
+- the -O0 object isn't the code that runs: in an always_inline helper, `if (__builtin_constant_p(k) &&
+  k == 1)` is folded to 0 at -O0, so `sl_free(sl, 1)` on a Vu buffer (carving kept, then an abort) and
+  `.inst mov x28, xzr` (x28 kept, then a segfault) weren't in it;
+- setjmp/longjmp were on x28's list, and longjmp loads x28 from the jmp_buf, which the glue can write.
+Fixed by class:
+- **The fallback is gone.** A function of the glue may name x28 only in the C compiler's own frame
+  (the save at entry, the matching load before each return or tail call), with no asm of its own. ffi
+  52's stand-in for code compiled apart now copies its instructions into a MAP_JIT page at run time
+  (sys_icache_invalidate and pthread_jit_write_protect_np joined the lists), so the object holds no
+  such function.
+- **Two objects.** Each glue set is also compiled at the build's own level with the build's own options
+  (minus -flto/-ffat-lto-objects: an LTO object is IR), and both objects must allow a mode
+  (gs_obj_both). In the optimized object the runtime's code inlined into the glue's functions (the
+  carving realloc wrapper, for one) is told apart by the DWARF line table (`-g1`, read with dwarfdump,
+  or GNU objdump's --dwarf=decodedline on ELF): a relocation is the runtime's only if every row that
+  covers its address is a nonzero line of the scan's own C file; line 0 (code merged from several
+  places) counts as the glue's. The x28 rule doesn't use this exemption. At -O2 clang also tail-calls
+  out of a frame that saved x28 (`ldp x28, x27, [sp], #96; b _f`), which now counts as a return; gcc's
+  .text.unlikely/.hot/.startup count as text on ELF.
+- **setjmp, _setjmp, sigsetjmp, __sigsetjmp, longjmp, _longjmp, siglongjmp** left x28's list (they
+  turn the mode off) and joined carving's (they free nothing). None of the four tools uses them.
+- New ffi cases 103 (save, reload, then set x28), 104 (sl_free only on the optimizing branch), 105
+  (x28 through a jmp_buf) and 106 (x28 cleared only on the optimizing branch). 103, 105 and 106
+  segfault and 104 aborts with 6460b4c45's compiler; all pass now, in plain, --release and --san
+  builds. Their glue writes x28 only where it's reserved, and otherwise declares it clobbered, so
+  the mode-0 builds are well defined.
+- Attack round 11 (the two objects against the four tools and a hidden `(free)(s.data)` on the
+  optimizing branch): found the tail call out of the x28 frame (vlint and vtsc's vl_srealpath lost
+  x28), the runtime's realloc wrapper inlined into vknip's, vlint's and vtsc's glue (carving lost),
+  and that `objdump -d -l` prints no row for line 0, so code after a runtime line would have passed as
+  the runtime's (hence the line table, which lists every row). The hidden free turns carving off. All
+  four tools keep both modes.
+- Cost: the second object is a full optimized compile of the scan's C with line tables. Build CPU
+  (user+sys, 3 runs each, against 6460b4c45's compiler): ffi 52 1.02-1.09 s -> 1.06-1.13 s; vknip
+  (two glue sets, its C parts cached) 3.28-3.51 s -> 4.74-4.85 s, about 0.7 s per glue set. Still
+  nothing cached.
+- Measured again against origin/main ca2599e6c's compiler (2a962a45a's can't build the merged
+  vgolint), same tool source, 3 interleaved runs (median), outputs identical: vknip 4.083G -> 3.756G
+  instructions (-8.0%, cycles -2.1%, 162.8 -> 150.8 MB), vtsc -2.6% (cycles -8.3%, 278.9 -> 258.5
+  MB), vlint -1.3% (cycles -3.8%, 74.9 -> 75.3 MB), vgolint +0.2% (cycles -2.3%, 71.9 -> 72.4 MB).
+
+**The sixth review: directives after the glue, the runtime's own helpers, code the scan never
+disassembles.** A sixth review of fa6a3441e crashed it four ways (macOS arm64):
+- glue's `#undef free` changed the generated C after the glue: the drops of lists and nodes freed carved
+  buffers with the C library's free (SIGABRT); neither scan saw directives;
+- glue called the runtime's `vu_cold_unbox`, compiled before the runtime's free macro, on a Vu string's
+  buffer: the C library's free on a carved buffer (old: at -O0 the runtime's symbols were skipped, at -O2
+  the line-table exemption covered the inlined free);
+- a `static const uint32_t[]` of machine code (in `__TEXT,__const`, executable) called through a cast
+  pointer, and the same bytes copied into a MAP_JIT page and called: x28 written with no instruction in
+  the object naming it.
+Fixed by class:
+- **Macros.** The scan's preprocessing now keeps directives (`-dD`): a macro the scan's own C (runtime,
+  generated code) defines that the glue undefines or redefines differently, or a runtime function's name
+  the glue makes a macro, turns both modes off (gs_macro_change). And the generated C restates the
+  runtime's free and realloc macros right after the glue (`VU_FREE_MACROS`).
+- **The runtime's interface for glue.** Both scan objects are now compiled with every function defined
+  before the glue kept out of line (clang's `#pragma clang attribute push (noinline)` around the runtime's
+  part, popped around each `#include` so system headers' inline functions stay as they are; gcc's
+  inline keywords become noinline). The glue's uses of the runtime are then calls, judged by name: only
+  the functions SPEC lists for glue (strings, errors, panics, vu_malloc, the drops, the wrappers,
+  vu_task_yield, vu_oflush, the free and realloc the macros reach, and the thread-state accessors the task
+  macros expand to) are allowed; any other keeps neither mode. This replaces fifth review's line-table
+  exemption (no -g1, no dwarfdump). Audit of the runtime before its free macro: every free and realloc
+  there (vu_cold_unbox, the unordered-sum and radix temporaries, vu_rgn_note) is of the runtime's own
+  malloc'd buffer; now unreachable from glue by the rule above, and commented.
+- **Code the scan can't see.** In the glue's code, x28 now needs: no call or jump through a register (a
+  switch's jump table `adr; add; br`, a thread-local's `_tlv_get_addr` thunk and the stack probe's
+  `___chkstk_darwin` call excepted, the runtime's functions and VU_CALLBACK wrappers exempt); no computed
+  `goto`; a call (branch relocation) only to code; a library function that calls back on this thread
+  (qsort, qsort_r, bsearch, heapsort, mergesort, fts_open, tsearch, pthread_once, pthread_key_create,
+  scandir, ftw, signal...) handed only the glue's own functions by name; mmap only with read/write
+  protection bits (vlint's and vtsc's glue map data that way, so they keep x28); mprotect,
+  pthread_jit_write_protect_np, sys_icache_invalidate and sys_dcache_flush are off x28's list (on carving's).
+  ffi 52's stand-in for code compiled apart is now a bsearch the harness inserts with
+  DYLD_INSERT_LIBRARIES (tests/ffi/glue/vxforeign.c: 64 in x28 before each comparator call); checked to
+  reach the comparator with x28 = 64.
+- Found on the way: llvm-objdump writes Mach-O relocation types longer than its column into the next
+  one (`TLVLDPOFFalse`), and those rows were dropped; split now. And clang's shrink-wrapping puts an early
+  return before the x28 save, so the frame rule finds the save as the first instruction naming x28.
+- New ffi cases 107 (const code called through a pointer), 108 (MAP_JIT page), 109 (const code as qsort's
+  comparator), 110 (vu_cold_unbox), 111 (`#undef free`), 112 (`#define vu_free_any free`), 113 (`#undef
+  realloc`; nothing after this program's glue reallocs, so it checks that carving goes off). On fa6a3441e's
+  compiler 107, 108, 110, 111 and 112 crash or abort, and 109 and 113 report the wrong mode; all pass now
+  in plain, --san and --release builds.
+- Linux (gate parts 13 and 14 on 732aa953b): ffi 84 and 85 included mach/mach.h and 101 used arm64
+  registers; their glue now has a plain-pthread_create (84, 85) or plain-call (101) path elsewhere, so
+  every suite that builds them (run_ffi.py, the split-versus-whole check) builds them on Linux too. ffi
+  69's "0" there was the test's mode function, not a lost exit function: off macOS arm64 there's no x28
+  mode, and gcc has no `__has_feature`, so it reported 0 where the other tests report 1 for "no such mode";
+  the 40 exit functions all ran. Fixed in the test; not verified on Linux here (no Linux toolchain on this
+  Mac) until CI runs.
+- Attack round 12 (the new rules against the four tools): found the TLV thunk call, the jump tables, the
+  stack probe, the shrink-wrapped frame, the TLV relocation rows and the task macros' accessors
+  (vu_sch_p) all turning x28 or carving off in vknip, vlint or vtsc; each handled as above. All four tools
+  keep both modes.
+- Cost: build CPU (3 runs, against fa6a3441e's compiler) ffi 52 1.07-1.09 s -> 0.98-1.01 s; vknip
+  (cached parts) 4.37-4.44 s -> 3.89-3.91 s: cheaper than the fifth review's, without line tables.
+- Measured against origin/main 342dd6164's compiler, same tool source, interleaved runs, outputs
+  identical. vknip 3 runs: median 4.037G -> 3.083G instructions (-23.6%; minimums 3.414G -> 3.081G,
+  -9.8%: its runs are bimodal), cycles -14.8%, 164.1 -> 150.7 MB. vtsc -5.4% (cycles -5.1%, 273.5 ->
+  257.8 MB). vgolint -0.1% (cycles -2.2%, 72.5 -> 71.9 MB). vlint is bimodal (2.3G or 2.8G a run): 3 runs
+  gave a median of +9.0%, 5 more gave -19.1%; the minimums, 2.348G -> 2.581G and 2.347G -> 2.310G,
+  differ by which mode the runs landed in. Its minimum over 5 runs, -1.6% (cycles -9.0%, 75.5 -> 75.4
+  MB), is the comparable number.
+
+**The seventh round: two rules tightened by design, and the Linux gate's findings.** The seventh
+review couldn't run, so two rules were made stricter without a crash to show for them:
+- mmap: x28 is kept only if, in both scan objects, every call of mmap from the glue is a direct call
+  (`bl`/`b` with a relocation to mmap) whose protection is a constant put in the third argument register
+  just before it (`mov w2, #imm`, or `orr` of the zero register and an immediate), with no branch,
+  call or other write of that register between, no branch from anywhere in the object to an
+  instruction in that stretch, and no PROT_EXEC bit. A protection from a variable, a parameter, a
+  load or a call, and mmap's address taken (any relocation to it that isn't a branch) turn x28 off.
+  The token rule stays as well (it can't see `(mmap)(...)`; the object rule can). madvise and
+  posix_madvise left the list of known library functions and now turn x28 off by name, with
+  vm_protect, mach_vm_protect, vm_allocate, mach_vm_allocate, vm_remap, mach_vm_remap, shm_open,
+  memfd_create, pkey_mprotect and mprotect (none was on a list before: as unknown names they
+  already turned it off; now it's by design). vlint and vtsc still keep x28: their tables pass
+  `PROT_READ | PROT_WRITE`, materialized as `mov w2, #0x3` at -O0 and -O2.
+- Functions that load registers: getcontext, setcontext, makecontext and swapcontext (by name, as
+  before), and now `__builtin_longjmp`, `__builtin_setjmp`, `__builtin_unwind_init`,
+  `__builtin_eh_return` (builtins, which leave no relocation: the token scan) and any `_Unwind_*` or
+  `__cxa_*` name turn x28 off.
+- New ffi tests: 114 (mmap's protection from a variable, through `(mmap)(...)`: mode 1 on ab935077d's
+  compiler, 0 now) and 115 (getcontext: mode 0; it already was, by name).
+
+The Linux gate (PR #213 at ab935077d, parts 11, 13, 14):
+- A real regression: on Linux, glue that only calls malloc, realloc and free (ffi 48, 56) lost
+  carving. The sixth round dropped the line-table exemption for runtime code inlined into the glue
+  and relied on the runtime being compiled noinline; clang's attribute pragma does that, but gcc's
+  `inline` keywords made noinline leave the runtime's other static functions free to be inlined at
+  -O2. Reproduced on macOS with Homebrew's gcc-14 and inlining pushed up: vu_free_any inlined into
+  keep_clear, whose object then called the runtime's vu_bg_free, "not for glue". Fixed: under gcc
+  (the -dD output has `__GNUC__` and no `__clang__`) both scan objects are compiled with
+  -fno-inline; with it, the same forced build keeps carving. gcc on macOS also puts cold code in
+  `__TEXT,__text_cold` (and `__text_hot`, `__text_startup`, `__text_exit`), which now count as code
+  as `.text.unlikely` and its kin do on ELF. Not verified on Linux itself (no Linux toolchain here).
+- Tests that couldn't build on Linux: 97 (a Mach-O section name: `.text.sccmp` off Apple), 98 (the
+  same, and the arm64 encodings only under `__aarch64__`), 100 (its encodings only on arm64), 99
+  (malloc_default_zone is macOS's: elsewhere the buffer is freed through a pointer to free, which
+  turns carving off too) and 91 (the raw string only on Apple, where x28 is; clang off Apple rejects
+  it in C). Every glue file in tests/ffi/glue was then compiled for x86_64-linux-gnu and
+  aarch64-linux-gnu with clang (macOS's headers standing in for glibc's, the runtime part compiled
+  as Apple's, the glue as Linux's): no other error but five that come from that setup (getctx.c's
+  ucontext.h, mallocfirst.c's malloc/malloc.h, quotedhelper.c's helper from its test's folder,
+  alloc_ops.c's member named free under the harness's macros, vxforeign.c, built on macOS arm64
+  only). What that can't check: GNU as's syntax, glibc's own headers, and gcc's warnings.
+- Part 11 (run_tls.sh, "3 MB echoed" got 16384 bytes back): tls_echo.vu has no C glue, so no glue
+  scan runs for it, and this branch's runtime changes touch only vu_atexit, the glue's free macros
+  and comments; taken as the Python client's flake (its sender thread, retried for would-block before).
+- The next Linux run (run_ffi printing the scan's reasons): 56 "couldn't be compiled", 48 "carve off:
+  realloc"; 49's "couldn't be compiled" is its expected answer (off), by design: a struct member named
+  free can't compile under the runtime's `free(p)` macro.
+  - 56: glibc's malloc.h declares free and realloc again, so glue that includes it doesn't compile
+    after the runtime's macros, and the scan with VU_MALLOC_H (the runtime including the header first)
+    was only tried after a first scan without it had kept carving. Now a first scan that couldn't
+    compile glue that includes the allocator's header is followed by one with VU_MALLOC_H. Reproduced
+    on macOS with a glibc-like malloc.h (C_INCLUDE_PATH): before, "conflicting types for
+    'vu_realloc_any'" and carving off; now carving kept with VU_MALLOC_H, the same output.
+  - 48: not reproduced here (Homebrew gcc-14, with the scan's -E taking the runtime's Linux path, keeps
+    carving). The scan's gcc objects now also get -fno-partial-inlining, -fno-ipa-cp, -fno-ipa-sra and
+    -fno-ipa-icf (identical functions folded leave a glue and a runtime function at one address on
+    ELF), and VU_GLUE_WHY=2 says which relocation turned carving off, from which symbol and whose; a
+    scan that couldn't compile says its first error with VU_GLUE_WHY=1. run_ffi's release builds run
+    with VU_GLUE_WHY=2, so the next Linux run shows it.
+- The run after that (clang on Linux, read with GNU objdump) showed 48's carving turned off by "realloc
+  from no symbol, relocation at text+1433". The ELF relocation parser took a section's name one
+  character late (`[.text]` read as `text`), so no relocation matched a symbol's section and all the
+  runtime's code counted as the glue's: carving off for any glue on ELF, 56 included (its scan with
+  VU_MALLOC_H then failed the same way). Fixed, and LLVM's names for its cold and hot parts on ELF
+  (`.text.unlikely.`, with a dot) count as code, as gcc's do. VU_GLUE_WHY=2's "no symbol" now names
+  the nearest symbols, or the sections that have any. Reproduced and checked on macOS with clang
+  building the scan's objects as ELF x86-64 (the runtime compiled as Apple's, the scan's sections as
+  ELF's, read with llvm-objdump): before, 48 "realloc from no symbol"; after, carving kept. With a
+  glibc-like malloc.h as well, 56's glue: before, its VU_MALLOC_H scan "free from no symbol" and
+  carving off; after, carving kept with VU_MALLOC_H. GNU objdump itself and glibc weren't run here.
+- The run after that: 48 passed; 110 (glue calling the runtime's vu_cold_unbox, which frees with the C
+  library's free) kept carving on Linux and crashed (`munmap_chunk(): invalid pointer`). A real miss:
+  x86's assembler resolves a `call` to a static function in the same section itself, with no
+  relocation, and the scan judged calls by their relocations alone. Confirmed with clang building the
+  scan's C as ELF x86-64: `callq 0x270 <vu_cold_unbox>` with no relocation. Fixed: both scan objects
+  are compiled with -ffunction-sections, so a call or an address from one function to another crosses
+  sections and must have a relocation (`R_X86_64_PLT32 .text.vu_cold_unbox-0x4`, read as the
+  function there; x86's place-minus-4 addends are read too). Every rule that reads relocations (the
+  runtime's interface, the library allowlists, constructors, functions as values) sees it. A section
+  `.text.NAME` (`.text.unlikely.NAME`...) counts as main text when every function in it is NAME or a
+  part of it; glue code put in another function's section, or one of its own (`.text.sccmp`), is
+  still in a section of its own. Mach-O keeps a relocation for such calls (.subsections_via_symbols:
+  110 turned carving off on macOS all along), and -ffunction-sections changes nothing there. Checked
+  by emulation (x86-64 ELF objects): 110 before kept carving, now "the runtime's vu_cold_unbox, not
+  for glue"; 48 and 01 unchanged; with the glue's own Linux paths, 97 and 98 off by their sections,
+  99 off by free as a value. The aarch64 ELF emulation couldn't compile the runtime's Apple-path asm.
+- The zone check: 61's glue frees its own buffer with free off macOS (there are no zones), which keeps
+  carving there, rightly; run_ffi now expects carving kept for 61 off macOS and off on macOS.
+- An independent review of the ELF changes (samples built with clang for x86-64 and aarch64 Linux)
+  found two fail-open bugs, a false "off" and two weak spots; all fixed:
+  - A relocation in data with no symbol was credited to the symbol before it, a runtime table (clang's
+    switch tables and a local array's initializer have no symbol on ELF), so glue holding free there
+    kept carving. Now on ELF a relocation belongs to a symbol only within its size (ELF's -t column),
+    or to the section's only symbol; else it's the glue's. A jump table in `.rodata.F` whose entries
+    point into F's own code is F's (clang and gcc put each function's tables there under
+    -ffunction-sections), the runtime's and the glue's alike.
+  - A weak definition (` w    F`) didn't count as global, so a weak `free` in the glue kept carving,
+    and weak glue functions were left out of what a part defines. Now global, on Mach-O too.
+  - LLVM's split cold part, `.text.unlikely.f.cold.1`, was a section of its own (a false off at
+    -O1 and up): a function section's name is now cut at its first dot before it's compared.
+  - x86's PC-relative addend is the place minus 4 to 8 (an immediate can follow the displacement):
+    `addq $1000, total(%rip)` read as the symbol before total. Now the symbol there only if exactly
+    one starts in that window, else a place without a name.
+  - A relocation into code with no symbol turned only x28 off: now carving too, but for a place in
+    the code of the function it's in (its jump table, its cold part).
+  - glue-judge takes a fifth argument, the runtime's definitions, and tests/ffi/elf has five new
+    samples: runtab_x64 and localarr_a64 (free in unnamed data: off), weak_x64 (a weak free: off),
+    coldsplit_a64 (kept), jumptab_x64 (jump tables, the runtime's and the glue's: kept). Against
+    62afc0274's compiler: the weak free kept carving and the cold split turned it off. With the
+    scan's objects built as ELF x86-64 (the emulation above), 48 and 01 keep carving, 110 turns it
+    off, and vknip keeps it.
+- Attack round 13 (the new rules against the four tools): found `;` comments in objdump's
+  instructions (`mov w2, #0x3 ; =3`) read as operands, and a call's own branch (`bl`) counted as a
+  branch into the stretch before it: both fixed; vlint and vtsc then kept x28. A second pass found
+  nothing.
+- Measured against origin/main 6eabe47fd's compiler, this branch's tool source, 3 interleaved runs,
+  outputs identical, all four keeping both modes: vlint -1.7% instructions (minimums -3.0%; cycles
+  -10.1%, 74.5 -> 74.9 MB), vtsc -4.4% (cycles -4.2%, 274.0 -> 257.2 MB), vknip -9.5% (cycles -6.8%,
+  163.1 -> 151.2 MB), vgolint +0.0% (cycles +2.6% on a loaded machine, 71.3 -> 71.7 MB).
+- run_tls.sh here: "3 MB echoed" passes; a later check (the 2 MB send before a reset) times out on
+  this Mac, the same with origin/main's tree.
+
+Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
+for thread words, as on main; glue that starts threads by a pasted name could fool it.
+
+tests/run_targeted.sh: 2319 passed, 0 failed (after the second Linux fixes: 2318 and 1776, a threaded loop with no glue, killed after 20 s on a loaded machine; it passes alone). `CC=clang tests/run_mt.sh`: 143 passed, 0 failed (after the seventh round). tests/run_ffi.py: 201 passed (after the seventh round; 197 after the sixth review; 182 after the fifth, 174 after the fourth, 153 after the third, 139 before it) with
+leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
+start there, as on origin/main). The full gate wasn't run.
+
+Ideas that didn't pay or weren't taken: string site hints for `+=`-built keys (the strings are kept
+as map keys, so a bigger first buffer is memory kept); smaller inline map headers for vtsc's map of
+maps (152 bytes each; a layout change too large for 2.9%); the auto-parallel pipeline's overhead in
+std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%). Found on the way, a
+tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
+whose only file is a `_test.go`.
+- A relocation to a bare section with no symbol at its start (`.rodata.str1.1`, as `-ffunction-sections -fdata-sections` objects have on Linux) panicked the scan: it read the sign after the target's name past its end (CI part 7, vgolint's split build). The sign is read only when there is one; tests/ffi/elf/bare_x64 is the saved object.
+## Sorts with half the scratch: sort(by:) of big lists, sort(key:) of wide records (mem/points -22% resident memory, lib/sort -9%)
+
+**Survey.** Resident peak (`/usr/bin/time -l`, the most of 3 runs), instructions (best of 3) and, for
+Vu built with `--malloc` under a malloc interposer, allocation calls, bytes and the live peak, against
+the lowest-memory program in another language with the same output (md5): bench/llm (60 programs, on
+agent_q's scaled inputs), bench/workloads, bench/lib, bench/design, bench/mem, the root pairs, and 22
+probes of everyday code (14 from the previous round, 8 new: a map of records, a list of strings
+sorted, an adjacency list, a group-by, records with a Str field, word counts, enums with payloads,
+lines split and kept, phases that build and drop). One thread (`VU_THREADS=1`), on an M1 Max shared
+with other agents: resident sizes of a few MB move by 1-3 MB from run to run here.
+
+Of the 133 programs with a reference, 100 were at or under it before this round; 26 were over 1.1x,
+23 after. The rows over 1.1x, and those this round changed:
+
+| program | before | after | reference | cause |
+|---|---|---|---|---|
+| llm lru (6 programs) | 1.7-3.1x | the same | Rust 1.9 MB | the programs' own unbounded queues, and a 24-byte view of each input line; 3-6 MB in all |
+| root binarytrees | 1.53x (26.7 MB) | 1.06x (18.6 MB) | C 17.5 MB | noise: 19.5 MB on a repeat of the old binary |
+| mem/shapes | 1.45x | the same (7.7 MB both, `cmp`) | Rust 5.4 MB | small: the carving reservation's first slabs |
+| **mem/points** | **1.40x (100.6 MB)** | **1.09x (78.0 MB)** | Rust 71.9 MB | sort(key:)'s scratch: this round |
+| mprobe strlist | 1.35x | the same | Rust 102.5 MB | a sort of 2M Strs: the radix keys' block, 32 bytes a string (tried below) |
+| **probe sortby** | **1.35x (116.2 MB)** | **1.18x (101.1 MB)** | Rust 86.0 MB | sort(by:)'s buffer of the whole list: this round |
+| llm bst (6) | 1.09-1.31x | the same | Rust 4.3 MB | 1-2 MB |
+| mprobe enums | 1.24x | the same | Rust 59.2 MB | an enum is a tag and a union (32 bytes), Rust's niche makes it 24 |
+| mem/bt | 1.21x | the same | Rust's arena 15.7 MB | a box a node against an arena |
+| llm dijkstra (5) | 1.13-1.20x | the same | Rust 2.7 MB | under 1 MB |
+| **lib/sort** | **1.15x (161.9 MB)** | **1.04x (146.8 MB)** | Rust 140.5 MB | sort(key:)'s scratch: this round |
+| mprobe lines | 1.14x | the same | Rust 640 MB | the parallel loop's list of line views, built even on one thread |
+| **probe tuples** | **1.13x (32.0 MB)** | **1.01x (28.6 MB)** | Rust 28.2 MB | sort(by:): this round |
+| **workloads sortrecs** | 0.56x (111.4 MB) | **0.47x (93.3 MB)** | Rust 199 MB | sort(by:): this round |
+
+Everything else stayed where it was: 147 Vu programs measured before and after, outputs identical, no
+program's instructions more than 1.5% higher (the ones at 1-1.5% and soa_branchy's 6.7% in the
+survey were the same binaries' noise: soa_branchy, chain, shapes and bst rebuilt with both compilers
+and run side by side measured within 0.1%).
+
+With default threads (not changed here, noted for a later round): automatic parallel loops raise the
+resident peak of some programs a lot, against one thread: mem/recs 64 -> 415 MB (its outer loop runs
+in parallel, each thread with its own working set), mem/bt 18 -> 91 MB, root binarytrees 26 -> 87 MB,
+llm brackets 9 -> 26 MB (the parallel path's list of 24-byte line views: 2 threads already add 12.6 MB).
+
+A probe found one gap far beyond the others, in no benchmark: lists of 128 different sizes, each size's
+batch built and dropped in turn (20,000 lists a batch), held 1.33 GB against Rust's 132 MB. Carved
+buffers are kept on free lists by their exact size and never given back (rt/runtime.c, "Carving"), so a
+program's memory is the sum of each size's peak, not the peak of them all. Not fixed: giving a slab back
+needs a count of its live buffers, kept on every allocation and free.
+
+**sort(by:)** (VU_SORT_RUNS) merged through a buffer as big as the list. A list of more than 4096
+elements is now sorted as two halves, each through a buffer of half the list (its blocks of 2048 merged
+back and forth between the half and the buffer), the first half ending in the list and the second in
+the buffer, then the two merged from the back into the list. The scratch is half the elements:
+
+| program | resident before | after | instructions |
+|---|---|---|---|
+| probe sortby | 116.2 MB | 101.0 MB | 1122.5 -> 1117.9 M |
+| probe tuples | 32.6 MB | 28.6 MB | 455.8 -> 456.3 M |
+| workloads sortrecs | 111.3 MB | 93.3 MB | -0.5% |
+| sort of 1M Ints, by: (t/sortb) | 154.7 MB | 116.6 MB | 902 -> 879 M |
+| sort of 1M 40-byte records, by: (sortbs) | 62.4 MB | 51.0 MB | 973.7 -> 976.7 M |
+
+**sort(key:) of records wider than 24 bytes.** The keys' radix block takes 32 bytes an element; the
+records were then copied into their order through a copy of all of them, in the room past the order
+(when they fit, up to 24 bytes) or in a block of their own: a key sort of 1M 48-byte records held
+max(32n, n x (48 + 8)) = 56 MB. Now the order is kept in 4-byte indexes (where n fits), leaving 28 bytes
+an element of room, and where all the records don't fit there, half do: the first half of the order is
+copied out, the rest moved to the front of the list (in their places' order), copied into the second
+half in their order (each found by its place's rank among those left: a bitmap of the places copied out,
+counted by words), and the first half copied back. Wider records go in rounds: as many as fit are copied
+out, the rest moved to the back and their order renumbered by the same ranks, the ones copied out put
+first, and the rest of the list done the same way until half of it fits (records over 224 bytes, where a
+round would hold less than an eighth, take a buffer of half of them). Each record is copied twice where
+half fit, about 2.6 times for 64-byte ones, and the scratch is the keys' block alone. `sort(key:)` with a
+Str key frees the keys before the records move. A key sort of 1M 56-byte records held 64 MB of scratch,
+1M 64-byte records 72 MB; now 32 MB for both (1M 64-byte records alone, macOS: 132.5 -> 94.4 MB peak,
+the same with the big-buffer slots off, the C library's malloc and free as on Linux; +5% instructions).
+
+| program | resident before | after | instructions |
+|---|---|---|---|
+| mem/points | 100.5 MB | 77.9 MB | 758.5 -> 763.3 M (+0.6%) |
+| lib/sort | 161.8 MB | 146.8 MB | 1988.2 -> 1989.5 M |
+| key sorts of 1M 40-byte records (t/sortk, sorts only) | 85.3 MB | 70.3 MB | 161.7 -> 174.1 M (+7.7%) |
+
+The cost shows only in a program that does nothing but key-sort records: the compaction copies them
+one by one where the full copy was one memcpy.
+
+**Attack rounds** (tests/targeted/6700-6708, each through tests/try.sh: run, ASan/UBSan/LSan, C audited):
+
+1. sort(by:) at 4095-4097 elements and past the two halves' block edges, odd and even, with runs of
+   equal keys (stability), by a comparison that panics midway (6701: the list must stay whole for its
+   drop), records of 72 bytes, Str fields, on par threads, and of split views (6700-6704). Nothing found.
+2. The same with reverse comparisons, nearly sorted inputs, and the half and the buffer left in either
+   place by an odd number of passes. Nothing found.
+3. sort(key:) with the half path: 32-, 56- and 72-byte records, numeric and Str keys, reverse,
+   duplicates, already sorted input; computed (owned) Str keys freed before the records move; keys with
+   1-3 distinct values (6705, 6706). One mistake of mine in a test (stability checked against an order
+   the previous sort had changed), none in the compiler.
+4. The 4-byte order and the rank lookup: 56- and 64-byte records (half of them fit beside the order, or
+   not), n at the bitmap's word edges (4096, 4097, 4159-4161, 8191), on par threads (6707). Nothing found.
+
+Suites at the end: run_targeted 2372 passed; `CC=clang run_mt.sh` 146 passed; run_memory 16 passed;
+run_split 2486 passed, 1 failed (5450_solo_overflow_flush timed out at 120 s with the machine at load 26;
+run alone, split and whole both panic as expected in 0.6 s); split and whole the same on 1822 programs.
+
+5. Linux CI (run_memory) failed sort_scratch.vu: the key sort's peak grew 62.5 MB, not 32. Its records
+   were 64 bytes, not the 56 I had written (a Str is 24 bytes), and past 56 bytes the first version took
+   a buffer of half the records besides the keys' block: on macOS too (the test reads /proc, so it
+   measured nothing here). The rounds above fix it. 6708: 64-, 96-, 184- and 256-byte records, Int keys
+   (4-byte order) and Str keys (8-byte), reverse, 3 distinct keys, n at 4096 and the word edges; every
+   path (rounds with either index width, the half path with either, its own buffer) checked taken with
+   an instrumented build. Nothing else found.
+
+tests/memory/sort_scratch.vu bounds the growth of the resident peak (VmHWM, reset with clear_refs before
+each sort) for both sorts of 1M 64-byte records. It reads /proc, so it checks only on Linux: on this Mac
+it builds and prints ok without measuring, and it wasn't run on Linux here.
+
+**Tried, didn't pay:**
+- Putting key-sorted records in order by following the permutation's cycles (no scratch): 22% less
+  resident memory on mem/points, 30% more cycles (each step a dependent cache miss).
+- A half-size buffer for sort(by:) merged in place at every pass: 7% more instructions; the two halves
+  above cost none.
+- The first half-path of the key sort noted each moved record's new place (4 bytes, over the used half
+  of the order): +11.5M instructions on t/sortk; copying records by words inline, then compacting to the
+  front and gathering straight into the second half, brought that to about +6M, and the rank lookup let
+  the order itself shrink to 4 bytes.
+- Sorting a big list of Strs as two halves, then merging, to halve the radix keys' block: strlist 139 ->
+  108 MB but 20% more instructions and 38% more cycles (the merge compares strings). Reverted.
+- Packed spans for the parallel loops' lists of line views, and a niche for enums: both deep changes,
+  left for a round of their own.
+
+## Closures with scalar captures computed in place in tried loops; folds summed as sums (bench/design hof -20% instructions, -21% cycles)
+
+**Survey.** Every benchmark in the repository with a reference in another language, plus fourteen new
+probes of everyday patterns (`/usr/bin/time -l`, instructions and cycles best of 3, one thread, outputs
+identical by md5, on an M1 Max shared with two other agents: cycles move 5-15% from run to run here,
+instructions about 1%). Ratios are Vu / the fastest other program; below 1 Vu is ahead.
+
+bench/llm (each task's six Vu programs, written by three models in two rounds, against the fastest of the
+three models' Rust, on agent_q's scaled inputs: calc 3 MB, brackets 6 MB, roman 4 MB, wordfreq 8 MB,
+csvsum 300,000 rows, the rest the largest generated input):
+
+| task | Vu programs | fastest Rust (instr / cycles) | Vu instructions | Vu cycles | slowest Vu |
+|---|---|---|---|---|---|
+| brackets | 6 | 334 M / 98 M | 0.39-0.60x | 0.67-0.88x | vu_haiku |
+| bst | 6 | 568 M / 133 M | 3.40-6.72x | 13.6-15.1x | vu_haiku |
+| calc | 6 | 317 M / 101 M | 0.56-0.98x | 0.75-1.21x | vu_haiku |
+| csvsum | 6 | 1370 M / 259 M | 0.31-0.40x | 0.35-0.46x | vu |
+| dijkstra | 5 (v2_vu_haiku's doesn't build) | 27 M / 10 M | 0.91-1.03x | 0.91-1.00x | vu_haiku |
+| life | 6 | 28 M / 8 M | 0.69-0.73x | 0.79-1.10x | v2_vu_sonnet |
+| lru | 6 | 156 M / 53 M | 0.45-0.55x | 0.40-0.50x | vu_sonnet |
+| roman | 6 | 601 M / 187 M | 0.71-0.98x | 1.02-1.22x | vu_sonnet |
+| topo | 5 (v2_vu_haiku's doesn't build) | 228 M / 66 M | 0.78-0.91x | 0.84-0.96x | vu_sonnet |
+| wordfreq | 6 | 2085 M / 422 M | 0.33-0.38x | 0.42-0.50x | vu |
+
+bst is the one far gap, and it is the algorithm: Opus's Rust keeps each node's height in the node, every
+Vu program (and Haiku's and Sonnet's Rust) walks the whole tree for each `height` command. Against
+Haiku's Rust, which walks it too: 0.82-1.62x instructions, 0.88-0.96x cycles.
+
+bench/lib (`bench.py -n 3`, medians, against Rust with SipHash and with FxHash): every program ahead,
+from numfmt 0.23x to revcomp 0.86x instructions (fasta 0.70x; intmap 0.80x and idmap 0.61x of the FxHash builds').
+The classic programs against C (clang -O3 -mcpu=native) and Rust: nsieve 0.98x C's cycles, fannkuch
+0.94x, binarytrees 0.15x C's (malloc), nbody 0.84x Rust's.
+
+bench/design and bench/mem, the rows at or above 1.0x in cycles (the other 27 are 0.10-0.99x):
+
+| program | instructions before | cycles before | after | cause |
+|---|---|---|---|---|
+| design/soa_all | 1.22x | 1.16x | the same C | the same loop as the Rust (every field of 8 Floats a pass, memory-bound); clang's code against rustc's |
+| design/tmplist | 0.96x | 1.16x | the same C | a [0] * 8 per pass, already on the stack; fewer instructions than Rust, more cycles |
+| mem/memo | 1.12x | 1.10x | the same C | `3 * x + 1` checked (Rust wraps), a [Int?] read per step |
+| **design/hof** | **1.36x** | **1.09x** | **1.09x, 0.87x** | `fold`'s `acc = f(acc, x)`: each add checked, so never vectorized (this round) |
+| design/hof2 | 1.02x | 1.03x | 1.02x, 1.02x | `best_by`'s branches; its closures now computed in place too (the C differs, the counts don't) |
+| mem/rows | 1.13x | 1.01x | the same C | memory-bound |
+| mem/rays, mem/bt | 0.93x, 0.97x | 1.00x, 1.00x | the same C | |
+
+Fourteen new probes (in the scratchpad, not committed: everyday code written as a model would, each
+against plain Rust with std): a {Str: Struct} group-by, structs of Floats passed to small functions,
+comprehensions and closures over records, `throws`/`?`/`match` per line, Float and Int formatting, JSON
+(`to_json`/`from_json` against serde_json), a 2D edit-distance table, BFS over a {Int: [Int]}, a recursive
+memo in a {Int: Int}, palindromes, chars() and a Set[Str], tuples sorted with `by:`, records sorted with
+`by:` and `key:`, sums, and user-written fold/count/map helpers given capturing closures. All but two were
+0.18-0.83x Rust's instructions; the structs of Floats were 1.16x instructions and 1.05x cycles (the same
+loop), and the user-written fold helpers 1.32x instructions (0.52x cycles).
+
+So the common patterns were already at or ahead of Rust, and the gaps left were the closure fold and
+three loops whose C matches Rust's. The fold's cause is general: any helper that takes a closure and
+adds its result (a fold or reduce, `sum_by`, `count_if` with a captured bound) lost the tried copy
+the moment the closure captured a local.
+
+**What changed:**
+
+- **Closures with captures computed in place** (lam_inline, c3_expr.vu). A tried loop (vcopies: run first
+  with its checks deferred, so it can be vectorized) computes a known closure's body in place instead of
+  calling it, and a copy for a known closure (kspec) does too; that was only for closures that capture
+  nothing. A closure whose captures are all Ints, Floats or Bools now qualifies: each capture is read
+  through the function value's env, `((vu_envN *)(f).env)->cI` (a pointer for a borrowing closure, the
+  value for an `own fn`), as the closure's own body reads it. A capture named like a constant isn't
+  (the range proofs would read the constant), nor one named like a variable where the call is. And a
+  closure's parameter may now be named like a variable there (`fn(a, x)` in a fold whose loop variable
+  is `x`): the body is computed in a scope of its own (scope_set, not declare, which refuses to hide a
+  name). spec_clean accepts the env's cast (`vu_env...`).
+- **Folds are sums** (fold_term, fold_assign, c4_stmt.vu). In a tried loop, `acc = f(acc, x)` with `f`
+  such a closure whose body is `a + E`, `E + a` or `a - E` (`a` its first parameter, `E` not naming it)
+  is the sum `acc += f(0, x)`: `f(0, x)` computes E (or 0 - E) with the closure's own deferred checks,
+  the add is unchecked and its term's size kept, and after the loop |start| + passes * largest term must
+  fit (vcopies' mags; otherwise the loop runs again checked from the start). The checked copy calls the
+  closure as written, so a panic is the closure's, at its line.
+- **A sum named `ok` in a match arm `ok(v):`** (unord_decls, c1_front.vu; found by the survey's `errs`
+  probe). The names collected as declared by a loop's body included every match arm's variant name, so
+  in `match f(i): ok(v): ok += v` the sum `ok` counted as the body's own; with another sum next to it
+  the loop became a parallel reduction of the other one only, and `vu build` refused the program ("'ok'
+  can't be modified inside the par loop") that `vu check` accepted. A name before parentheses is a
+  variant's now, not a variable.
+
+**Measured** (the same machine and method; every program of the survey was compiled by both compilers
+and its C compared: only bench/design hof, hof2, hof3 and the two closure probes changed, so every
+other row above is unchanged by construction, and their re-measured counts were within 1.2% instructions):
+
+| program | before | after | Rust |
+|---|---|---|---|
+| bench/design hof | 1476 M / 302 M cycles | 1176 M / 240 M (-20.3%, -21%) | 1084 M / 276 M |
+| bench/design hof2 | 1480 M / 1017 M | 1479 M / 1000 M | 1456 M / 991 M |
+| bench/design hof3 | 1722 M / 356 M | 1722 M / 345 M | 1730 M / 402 M |
+| probe: fold, count and map helpers with capturing closures | 1420 M / 372 M | 1157 M / 325 M (-18.5%, -13%) | 1076 M / 715 M |
+| probe: comprehensions and a `total_of` helper with a captured bound | 141 M | 138 M (-2%) | 319 M |
+
+**Attack rounds** (tests/targeted/6670-6680 and tests/run_split.sh, expected values from Python, each through tests/try.sh:
+ASan/UBSan, the C audit; split and whole builds of each compared, debug and `--release`; 6677 also
+under TSan):
+
+1. Folds with captures changing every pass, count_if with a captured bound, E + a and a - E, an empty
+   list (6670); an overflow partway through a tried fold, and a term that divides by a captured zero
+   on the 500th element: the checked rerun stops at the closure's line, with what was printed before it
+   (6671, 6672); names: closure parameters named as the fold's locals, a capture named as the fold's
+   accumulator, a capture that is a local hiding a top-level constant (6673: the last two correctly not
+   inlined); own closures, let-bound ones passed twice, one returned by a function (6674); shapes that
+   aren't folds: the accumulator read in the loop, passed second, inside the term, two accumulators, a
+   product (6675); the `ok` sum (6676, refused before); folds on par for threads capturing the counter
+   and in spawned tasks (6677). Found nothing.
+2. Int limits: terms of +-2^62 alternating (the bound fails with no real overflow: the rerun gives 0),
+   a sum ending exactly at the largest Int, a start at the largest Int with no terms and with zeros, a
+   - E fold whose term is the smallest Int (6678); a capturing closure handed through two functions,
+   folds over structs, a closure whose body folds with its own capturing closure, closures rebuilt per
+   pass (6679). Found nothing.
+3. Float and Bool captures, a capture used four times, a list capture next to an Int one (not inlined)
+   (6680). Found nothing.
+4. tests/run_split.sh's pbuild check (every program's C built in parts, VU_PBUILD=all, must be the C
+   built in order) **found** 15 programs whose C differed: a part's closure tables are merged into the
+   whole program's (c5_build.vu), and the four new ones (captures' names, types, pointer flag, env
+   type) weren't, so a part generating a copy for a closure made in another part didn't compute it in
+   place. Merged like the others; the 15 now give the same C both ways. (Rounds 1-3 compared VU_SPLIT
+   builds, which didn't cover the parts' queue.)
+
+**Not done / didn't pay:**
+
+- bst: the algorithm (above); nothing a compiler should do.
+- roman (1.02-1.22x cycles at 0.71-0.98x instructions): `to_roman`'s `while left >= vals[i]: out +=
+  syms[i]` is branch-bound in the Rust too; the C is the loop as written.
+- soa_all and tmplist: the C loops are what the Rust does; the cycles are clang's code against rustc's.
+- memo: the multiply's overflow check is the language's (Rust's release build wraps).
+
+Suites on this Mac: tests/run_targeted.sh 2,364 passed, `CC=clang tests/run_mt.sh` 146 passed,
+tests/run_memory.sh 15 passed (before the pbuild fix, which changes only builds in parts);
+tests/run_split.sh after it 2,478 passed (its first section 1,814 programs) and 1 failed:
+5450_solo_overflow_flush's whole build timed out at 120 s while the suite loaded every core; its C is
+the same as before this change, and alone it runs both ways in 1 s with the same output. The gate
+was not run.
+## The bounded-memory tests measure on macOS
+
+Every `tests/memory/*.vu` read `/proc/self/status`, which macOS doesn't have: `rss_kb` returned 0 and
+each test printed "ok" without measuring (a real memory bug passed locally and only Linux CI caught it).
+Now `tests/memory/memrss.vu` holds the one `rss_kb(fs, os)`: the same VmRSS read on Linux, and where
+`/proc` is missing `os.output(["sh", "-c", "ps -o rss= -p $PPID"])` (the shell's parent is the program:
+`os.output` starts it directly). No language change; every test takes `os: Os` too. Linux's bounds and
+sample points are unchanged (a test's macOS allowance is chosen by `no_proc(fs)`). Checked here, not on
+Linux: a leak control (every round's lists kept) read 2.4 GB growth in list_par, and keeping the 64 MB
+buffer in spare_shrink read 64 MB, both far past their bounds.
+
+Run on a 10-core Mac (release builds), 15 of 15 pass, after these findings (first run: 13 of 15):
+
+- **macOS's malloc keeps freed big blocks resident** (its large cache): a 64 MB block malloc'd,
+  touched and freed leaves the process at 69 MB (C program, `ps`); glibc's threshold gave that memory
+  back, and `run_memory.sh` already fixes it for Linux. `MallocLargeCache=0` (set by `run_memory.sh` on
+  Darwin only; not in `man malloc`, but measured: 69 MB to 3.5 MB, and `MallocSpaceEfficient=1` does the
+  same with more side effects; `MallocNanoZone=0` and `MallocLargeCacheSize=0` did nothing) makes it
+  mean the same. Without it spare_shrink's Str pass read 97 MB.
+- **list_par (threshold too early on macOS)**: 35 MB at round 4, 66 MB at round 24, 78 MB at round 184;
+  800 rounds give 76, 78, 81, 82, 83, 83, 83 MB at every hundred: a plateau, not a leak (a leak is 12 MB a
+  round). On macOS the baseline is taken at round 24; the 20 MB bound is as on Linux.
+- **spare_shrink (macOS design, bound 48 MB there, 30 MB on Linux)**: after one 64 MB list the loop
+  holds 31 MB (Str: 34 MB), not the whole buffer: the big-buffer slots (`VU_BG`, rt/runtime.c) keep a
+  freed slot's pages for the next big buffer, within the most the live ones have had, on purpose.
+  The failure it guards against, 64 MB held through the passes, still reads 64 MB and fails.
+- No real memory bug found: nothing here also fails on Linux as far as can be told without Linux (not run).
+- `memory/sort_scratch.vu` (PR #221, branch vu-agent-v) reads the peak (VmHWM, reset with clear_refs):
+  neither exists on macOS and `ru_maxrss` can't be reset, so a macOS version runs the program three times
+  under `/usr/bin/time -l` (records only; one sort by; one sort key) and compares peaks, with the same
+  bounds. Against the sort code before #221: sort(by:) +61 MB, sort(key:) +71 MB, both fail; with #221's
+  last commit (c68d8a7de): +32 and +34 MB, pass. It isn't in this change (the file isn't on main yet).
+
+## Split builds: runtime functions compiled once, not in every part (C compiler -2.2 to -4.0% instructions)
+
+Where the time of `vu build` goes, measured on vlint, vtsc, vknip, vgolint and the compiler (cold
+cache, `XDG_CACHE_HOME` pointed at an empty folder): the front end and C generation are 2 to 6 CPU
+seconds (vknip 2, vgolint 4, vlint 5.9), the C compiler is the rest, about 95% of a cold release
+build (115 to 310 CPU seconds). Nothing in the C stands out on its own: no function is unreachable
+(the generator already leaves those out), no pass of clang's grows superlinearly (-ftime-trace of the
+biggest parts: the time is spread over InstCombine, GVN, instruction selection), and a cold `--debug`
+build is 15 to 57 CPU seconds. What a split build adds over one C file is copies: vknip's parts hold
+10.15 MB of code where one file gives 6.69 MB. A single-file vknip compiles in 527 G instructions,
+split in 841 G. Two kinds of copies make most of the difference:
+
+- **The runtime's static functions, compiled again in every part that uses them**: 0.98 MB of
+  vknip's 10.15 MB, 1.58 MB of the compiler's 11.77 MB; a third to a half of that is functions clang
+  never or rarely inlines (inline remarks over all parts), so each part compiled its own out-of-line
+  copy for nothing.
+- **The small functions copied into the parts that call them (split_link)**, those of 30 code lines
+  or fewer always inlined. Without the always-inline attribute vknip compiles in 662 G instead of
+  841 G, but the attribute was measured to pay at run time (vgolint -2.37% instructions), so it stays.
+
+The fix is the first: runtime functions that are big and that clang doesn't inline, or that are
+`noinline` already, are now `VU_ONCE` (compiled in part 0 only, hidden in the other parts; static as
+before in a single-file build, whose C differs only by added declarations): `vu_realloc_any`,
+`vu_shortest_to`, `vu_split_end_long`, `vu_order_str`, `vu_fs_read_now`, `vu_fs_read_fd`,
+`vu_ready`, `vu_steal`, `vu_drain`, and the out-of-line halves of every Str-key map's lookup and
+insert (`vu_msmalln`, `vu_mfinds`, `vu_mput1`, `vu_mput2`, `vu_mslot1`, `vu_mslot2` in rt/map_sc.c
+and map_so.c, one copy per map type for the whole program instead of one per part).
+
+The C compiler's instructions for a cold build (every clang process counted, through a wrapper that
+runs the toolchain's clang with `-fintegrated-cc1`, release unless marked):
+
+| program | before | after | |
+|---|---|---|---|
+| compiler (vuc.vu) | 966.9 G | 935.0 G | -3.3% |
+| vlint | 1613.4 G | 1578.7 G | -2.2% |
+| vtsc | 822.7 G | 802.9 G | -2.4% |
+| vknip | 840.9 G | 820.9 G | -2.4% |
+| vknip --debug | 114.7 G | 110.1 G | -4.0% |
+| vgolint | 1989.2 G | 1916.9 G | -3.6% |
+
+`vu build` with the system cc, cold then warm cache, CPU seconds (user + sys, children included) and
+wall seconds. The machine ran other agents' suites the whole time (load 30 to 160), so the CPU and
+wall columns are noisy (a busy core retires fewer instructions a second); the instruction counts
+above are the measure:
+
+| program | before cold cpu / wall | after cold cpu / wall | before warm | after warm |
+|---|---|---|---|---|
+| compiler release | 139.8 / 37.3 | 136.7 / 44.9 | 2.06 / 0.89 | 1.95 / 0.88 |
+| compiler debug | 19.79 / 4.63 | 18.92 / 5.05 | 0.84 / 0.45 | 0.76 / 0.42 |
+| vlint release | 249.7 / 67.7 | 242.3 / 60.9 | 6.93 / 3.01 | 6.88 / 2.82 |
+| vlint debug | 51.29 / 10.18 | 50.58 / 10.97 | 2.11 / 0.78 | 1.95 / 0.95 |
+| vtsc release | 132.5 / 33.6 | 125.8 / 25.1 | 3.80 / 1.43 | 3.60 / 1.22 |
+| vtsc debug | 24.76 / 6.30 | 23.10 / 3.64 | 1.24 / 0.72 | 1.13 / 0.38 |
+| vknip release | 134.3 / 33.8 | 120.4 / 17.5 | 2.57 / 0.93 | 2.47 / 1.41 |
+| vknip debug | 17.59 / 4.53 | 16.53 / 4.61 | 0.65 / 0.39 | 0.61 / 0.39 |
+| vgolint release | 309.2 / 106.4 | 283.6 / 61.0 | 5.25 / 3.71 | 4.77 / 1.51 |
+| vgolint debug | 57.38 / 15.35 | 52.43 / 7.29 | 2.11 / 1.18 | 2.02 / 0.58 |
+
+Small programs (bench/llm, bench/workloads) build as one C file: their C is the same but for the
+added declarations (checked: dijkstra and wordfreq preprocessed, diffed), so their build and run are
+unchanged.
+
+Run time, instructions of the program (best of 3, outputs identical byte for byte), binaries built
+before and after with the system cc: `vuc check compiler/vuc.vu` 2.1300 G / 2.1298 G; `vuc check
+golint/main.vu` 6.0996 / 6.0933; vtsc on rxjs's 300 sources, one thread, 1.1250 / 1.1253 (two
+runs each); vlint on firebase-tools' lib (804 files, `VLINT_CPUS=1`) 0.7754 / 0.7761; vknip on npm's
+package 0.1020 / 0.1021. `CC=true vuc build --emit-c` of vknip: 11.503 G / 11.546 G (+0.4%), the
+only change past noise; its output is 11.7 KB longer (the map templates' added declarations, once
+per map type), and `vuc check`, which runs the same compiler without emitting, is unchanged.
+
+Attack round 1 (6640_split_once_runtime: Str-key maps small and indexed with plain and owned values,
+puts, slots, lookups, sorted strings, split on a long separator, float printing, reading a file and a
+missing one, tasks on four threads; run split into 2 to 40 parts, debug and release, and under
+try.sh's sanitizers): found nothing. Round 2 (every function made once checked for static state:
+none reads a static global or keeps a static local, which would have been split between part 0 and
+the others): found nothing.
+
+Tried and dropped:
+
+- **Always inline the tiny copies only inside loops** (a call outside every loop, or a loop header,
+  went to a twin of the copy without the attribute, `vu_cpn_`): vknip's C compiler 773 G (-8% from
+  before, -4% on top of the change above), vgolint 1885 G, vlint 1549 G, but the compiler 924 G (no
+  gain over 935 G), and run time +0.8% on vlint and vtsc, +0.5% on the compiler's emit: the attribute
+  pays outside loops too (one call per call of a big function, but big functions are called in
+  loops).
+- **Compiling more of the runtime once**: a first version also made `vu_str_replace`,
+  `vu_str_unstack`, `vu_eprint`, `vu_akey`, `vu_fs_read`, `vu_wake` and `vu_blk_run` once (vknip
+  806 G, the compiler 926 G: 1.5% more saved). They were put back to static: some run on hot paths
+  (the unstack after an interpolated string, a task's wake) where a part's own copy can be inlined
+  and a call into part 0 can't. Its run time was within 0.3% of before, not measured apart from
+  the rest.
+- **No always-inline at all** (VU_SPLIT_AI_LINES=0): vknip 662 G (-21%), but the run time the
+  attribute was added for goes with it.
+## vu-qs: vu-agent-q and vu-agent-s combined, two fixes
+
+The two sections below, merged (tools/combine.sh), with two fixes found in review:
+
+- **A call cycle keeps a recursion's small stack budget** (stack_rec_prepare, c5_build.vu). Only a
+  function that named itself got the 256-byte budget for stack lists; two that call each other kept
+  1 KB a frame, so with list literals lent on the stack, `pa` lending a 120-element literal to `pb`,
+  which calls `pa`, overflowed main's 256 MB stack at about 800 K levels (a sanitizer build at 500 K)
+  (with the fix, 3.2 M levels run). Now every function in a cycle of the call graph gets it (Tarjan's
+  strongly connected components over the functions each names, called or as a value, an interface's
+  function reaching its impls). Calls the graph can't follow (through a local or a parameter, a
+  function-valued field, an index) go to one node that reaches every function named as a value and
+  every closure, and a function whose closures are in a cycle gets the small budget too (they share
+  its accounting); operators reach the operator functions. An impl function that calls itself through
+  the interface's name (`sz(a, d - 1)` in `impl Sz for A`) wasn't seen before either: its literal is
+  now on the heap. 6606 (500 K levels: release, sanitizer and split builds pass; the sanitizer build
+  overflows without the fix). Attack round: a three-function cycle, a cycle through a function value
+  passed to a parameter, a closure calling its function, an impl calling itself, and a non-recursive
+  caller (still on the stack), checked in the emitted C: found the impl case (fixed by the same
+  graph), nothing else. bench/llm calc and bench/lib idmap/intmap: within 0.06% of the merge without
+  the fix.
+- **tests/run_split.sh checked no program on macOS.** Its `xargs -I{}` put the program into a script
+  of more than 255 bytes, which BSD xargs refuses, so the first section ran 0 programs. The program is
+  now the script's last argument (`xargs -n 1 bash -c '... "$2" ...' _ DIR`). tools/combine.sh's
+  `--prs` loop failed under bash 3.2's `set -u` with no `--prs`, before printing the PR command.
+
+Measured against origin/main (instructions, best of 3, outputs identical): bench/llm vu_haiku/calc
+579.2 M -> 518.9 M (-10.4%), vu_sonnet/calc 331.8 M -> 308.3 M (-7.1%) (300,000 lines from the task's
+generator, depth 6), bench/lib idmap 2M 365.0 M -> 354.3 M (-2.9%), intmap 2M 281.0 M -> 275.1 M (-2.1%).
+On this Mac after the merge: run_targeted 2,353 passed, `CC=clang` run_mt 145, run_split 2,468 (its
+first section 1,804 programs, against 0 before the fix), run_memory 15; none failed.
+
+## Pieces of text kept as views: held views, lent pieces, pure drops (branch vu-agent-q)
+
+A census of bench/llm's tokenizing programs (calc in all six versions, csvsum, wordfreq, roman,
+brackets; macOS `sample` and `--emit-c` on inputs made by the bench's own generators, scaled up)
+found which pieces of text were still copied, and why:
+
+- **Could be views, not proven (now views).** Three calc parsers build `var p = P(line, 0)` per
+  line: the struct took its own copy of every line (about 15% of their time). Haiku's calc pushes
+  `s[i..j]` into a list in `tokenize(s)` and moves the list into a struct: every token was a copy,
+  and dropping the list scanned it item by item. csvsum's `out.push(cur)` followed by `cur = ""`
+  copied each field though `cur`'s old value was dead.
+- **Must be copies (unchanged).** wordfreq's `text[i..j].lower()` (new bytes) and its map keys
+  (the map owns them); vu/csvsum's `strip`/slices of `var` strings that change after. roman,
+  brackets and the `lines_of` helpers were already views; v2_vu and v2_vu_haiku's calc index
+  the line and make no pieces.
+
+What changed:
+
+- **Held views.** `let`/`var p = S(..., x, ...)` where `x` is a Str parameter the function only
+  reads, or a for loop's element (not consumed), keeps the field as a view (`vu_str_lend`). The
+  field is copied first wherever it could outlive or see a change of its source: the holder moved,
+  returned, pushed, passed to an `own` parameter, captured, spawned or shared; the field moved out,
+  written, or written by a callee that gets `&p` (the callee's write paths); a list field of views
+  the same. A loop element's bytes may belong to another variable (a line of `text.split("\n")`
+  while `text` is reassigned in the loop): views of it are also registered under that variable
+  (`loop_roots`, `soft_chain`).
+- **Lent pieces.** A function returning a `[Str]` it fills only with `push(s[i..j])` of a Str
+  parameter it reads (and literal text) gets a second copy, `fn_f__vp`, whose pieces are views;
+  `let t = f(x)` of a syntactic place calls it, and `t` is a list of views of `x` (soft entry with
+  a flag: the first write or move of `x`, or a move of `t`, copies the pieces).
+- **Pure drop.** A list of views that was never written frees only its buffer (no per-item scan).
+- **Move before overwrite.** A Str local mentioned once in a statement that the next statement
+  overwrites (`out.push(cur)`, `cur = ""`, with no `?`, `else`, closure or break in either) is moved
+  instead of copied.
+
+bench/llm, instructions best of 3 (`/usr/bin/time -l`, one thread), outputs identical (md5), max
+RSS unchanged (the 1 MB moves seen on topo were the same binary run again):
+
+| program | before | after |
+|---|---|---|
+| vu/calc | 268 M | 251 M (-6.2%) |
+| vu_haiku/calc | 345 M | 311 M (-9.6%) |
+| vu_sonnet/calc | 218 M | 199 M (-8.6%) |
+| v2_vu_sonnet/calc | 195 M | 176 M (-9.5%) |
+| vu/csvsum | 557 M | 537 M (-3.5%) |
+| vu_sonnet/csvsum | 444 M | 425 M (-4.3%) |
+| v2_vu_haiku/csvsum | 468 M | 452 M (-3.5%) |
+| v2_vu_sonnet/csvsum | 446 M | 427 M (-4.3%) |
+| lru (five versions) | | -1.9% to -4.5% |
+
+Cycles moved with them (calc -6% to -15%) but this machine was shared, so cycles are only a
+direction. Every other bench/llm program is within 1%. bench/lib and bench/workloads generate the
+same C as before. vlint, vtsc, vknip and vgolint (ts/probes, ts/vtests, golint's impcases) generate
+different C but measured within run-to-run noise (about 1-2% here, multithreaded), outputs identical.
+
+Attack rounds (tests/targeted/6500-6529, expected values from Python, all under ASan with
+tests/try.sh):
+1. Holders returned, pushed, field moved out, callees stealing/appending/replacing the field: clean.
+   A split of a loop element while the text it came from is reassigned in the loop, and a consumed
+   element moved out while a split of it lives: **use after free in the compiler before this
+   change** (6505, 6507). Fixed (loop roots; `soft_copy` on the consumed element's moves).
+2. Closures, spawn with own parameters, channels, Shared, Memo keys, map keys, swap into var
+   lists, sort, var and own parameters as sources: clean.
+3. Move before overwrite: views, splits and fields of the moved variable clean. `cur = f() else
+   continue` (and `else break`) **left `cur` empty** for the next pass, in the compiler before this
+   change: the assignment freed the old value before the call (6514). Fixed: that early free is
+   skipped when the value can break or continue.
+4. Aliasing a held source through a `&` argument (`f(&a, a)`, `g(&b, b.t)`) is already rejected;
+   writes to a held field, holders nested in structs or assigned in loops: nothing found.
+
+5. An independent review of the first commit found two bugs it made and one older one, all fixed:
+   - Views of a held field (a slice, lent pieces, a split, a strip, a lent call's result) were rooted
+     at the holder only. When the text the loop's line came from was reassigned, the field took its
+     own copy but its views still pointed into the old text: use after free (6517). Now copying a
+     held field first copies the views under its path (`hold_emit`), and the roots a view is
+     registered under follow holders to what they hold (`lr_walk`), through chains of holders (6520).
+   - A lent-pieces function that also returned another list (`return [s + "!", s + "?"]`) was taken
+     as pure, so the caller freed only that list's buffer and leaked its strings: 1M calls held
+     64 MB, now 1.5 MB (tests/memory/lent_pieces_other_return.vu, 6519). Pure now also needs every
+     return to be the one list.
+   - Older, in the base compiler too: `for w in text.split(" ")` where `text` is a view of `big` (or
+     a held field, or a loop's line) and `big` is reassigned in the body: the loop froze `text`,
+     not `big`, and the current piece `w` pointed into the freed old `big` (6518). The piece is now a
+     view of those variables, copied before one changes.
+
+6. A second review found three more, all fixed:
+   - A lent-pieces call that another copy of the function took over (the copy specialized for a
+     closure argument, or one for a narrow list, a region, a tried loop) still had its result dropped
+     as views, so its own pieces leaked: 1M calls held 514 MB, now 1.6 MB
+     (tests/memory/lent_pieces_specialized.vu, 6521). vp_let now treats the result as views only
+     when the `__vp` call was really emitted (`vp_hit`), and such a call isn't cached by once or cse.
+   - `for var` over a split or `chars` skipped round 5's piece registration: a use after free when
+     the text was reassigned in the body, for a held field's split (new) and for a strip view's or a
+     loop line's split (in main too). The pieces of `for var` loops are registered the same way (6522).
+   - A holder sent through a select arm: vu_select copies the struct into the channel before the
+     taken arm ran the move's copies, so receivers got views of the old text (6523). The copies now
+     come before vu_select for every send arm; a list of views the same (6524, which held already).
+
+7. A third review found three more, all fixed:
+   - Moving a list of views into a held struct on one path (an `if` branch, before an early return)
+     cleared the list's view entries for every path after it, at compile time: on the other branch,
+     reassigning the text no longer copied the pieces (wrong output, a use after free; 6525). The
+     entries now stay. Where the list moved it is empty, and its copy (`if (fl && t.data)`) leaves
+     the shared flag to the field's. 6525 tests if/else, an early return, a match arm, a loop that
+     breaks, and the list moved in an `and` operand, an if expression and an `else` fallback.
+   - A view with two roots (built from `pick(a, b)`, a lent call's result that can point into either)
+     was protected only under the first (`soft_root`): writing b left lent pieces, splits, slices and
+     split-loop pieces dangling (6526; the split cases fail on main too). The roots a derived view is
+     registered under now come from walking every soft entry of its source (`lr_walk`), and
+     `soft_chain` takes the source variable, not its first root.
+   - `let p: P? = P(s, 0)` and `let p: Named = P(s, 0)` were held, and the copy code wrote `.f_s` on
+     the box: C that didn't compile. A let with a declared type other than the struct isn't held
+     (6527, with enum payloads, Shared and a generic function, which move and so copy).
+   Not reviewed again: other compile-time state the change mutates (holds, pdrop, copy slots, the
+   overwrite markers) is created per scope or per variable and isn't changed inside branches; the
+   moved state of a variable is the existing per-path snapshot.
+
+8. A fourth review (2,600+ mutated variants of the view tests under the sanitizers held) found two:
+   - A lent-pieces call that also qualified for the own-argument copy (`fn_f__O1`: the argument at
+     its last use) had its arguments coded by value for that copy, then called `__vp`, which takes
+     a pointer: C that didn't compile (6528, the calc pattern of a parser struct over the parameter).
+     The own-argument copy and the region branch now skip a lent-pieces call. On 300k such calls
+     `__vp` runs 243M instructions against `__O1`'s 494M (main's choice).
+   - The walk to a view's roots stopped at depth 8: split loops nested deeper over each other's
+     pieces registered nothing for the innermost piece, a use after free when the text was
+     reassigned there (6529, twelve deep; main too). The walk has no limit now: it visits each
+     variable once, so it ends.
+
+After round 8's fixes and the merge of main's Str-key map change, against main's compiler: calc
+-6.1% to -9.7% instructions (v2_vu and v2_vu_haiku unchanged), csvsum -3.4% to -4.4% (vu_haiku and
+v2_vu unchanged), lru -2.0% to -5.0%, wordfreq within 1%; outputs identical, RSS unchanged.
+
+Ideas that didn't pay or weren't done: views for wordfreq's map keys (the text lives to the end, but
+the map owns its keys; a few distinct words, little to gain); csvsum's fields as slices of the line
+(the programs build them byte by byte, so they would need the parser rewritten).
+
+## Int-key map header 152 -> 104 bytes, list literals lent to a call on the stack (vtsc -2% memory, bench/lib idmap -3.2% instructions)
+
+A look at where vtsc (the TypeScript checker in ts/, the heaviest Vu program) spends its time and
+memory, for fixes in the compiler and runtime that every program gets. vtsc's own source is
+unchanged.
+
+**Where it goes.** All 1,425 files of ts/vtests in one run (`--jobs 1`): 5.9 G instructions, 300 MB
+peak. macOS `sample` gives a flat profile: about 80% in vtsc's own functions and its C tables
+(ctab.h), Int-key map lookups 5-7%, opening and reading files a noticeable share, malloc about 2.4%.
+No Vu construct dominates: struct copies, enum and optional boxes, closure calls, bounds checks and
+drops are each under 1%. An instrumented build counted 1.07 M list literals made on the heap, 398 K
+list buffers allocated, 4.7 M Int-map finds, 279 K list grows and 346 K string grows. The 300 MB:
+two 42 MB node arrays vtsc reserves itself, its C tables (31 MB), a `{Int: {Int: Int}}` of scope
+names (10 MB, 2^16 buckets of a key and a 152-byte map header) and 25 K small Int-key maps, copies of
+the files' text (about 20 MB), and about 35 MB of large blocks macOS malloc keeps after they're freed
+(see below). Page faults are a real cost: each takes about 7 K kernel instructions, so the 19 K of a
+run are about 2% of its instructions, and 8% of one small file's.
+
+**Int-key map header, 152 -> 104 bytes** (rt/map_ic.c, map_io.c, c5_build.vu). The header of a
+`{Int: V}` map (and Byte, Bool keys, and sets of them) had fields that only one of its layouts ever
+reads. Now the dense layouts' bits share their place with the hashed table's control bytes, and the
+dense range and peak (dlo, dhi, dpeak) with the hashed countdowns (grow, dnext); dval and dstep,
+which always held ents and the size of a value, are gone, so a dense lookup indexes the values array
+with a constant stride. Every change of layout reads what it needs of the old layout before it
+writes the new one's fields (vu_mtodense, vu_mdpre, vu_mundense), and no longer writes grow or dnext
+into a dense map. The same size as the Str-key header.
+
+**List literals lent to a call** (call_args, c3b_calls.vu; lit_arg_et, c4_stmt.vu). `f([a, b, 7])`
+to a parameter f only borrows built the list on the heap (vu_litres), passed it, and freed it after
+the call. Now, when the elements are plain data (Int, Float, Bool, Byte, plain structs) or Str
+literals, 1 to 128 of them and within the function's stack budget, they go in a C array in the
+call's own block and the list's header points at it: nothing to allocate or free, as for a literal a
+function returns (rs_count). Elements are evaluated in order, before the call, as before. Lists
+passed to `own` parameters (and so `spawn`), `var` parameters, and literals of anything else are
+unchanged. vtsc makes 45% fewer heap literals (1.07 M -> 0.62 M); the rest are `var xs: [Int] = [x]`
+lists that grow, and lists pushed into other lists.
+
+Instructions and peak memory, min of 5 runs (min of 3 for bench/), same outputs (md5) everywhere:
+
+| program | before | after | change |
+|---|---:|---:|---:|
+| vtsc, ts/vtests (1,425 files, 1 job; 7 runs) | 6,124 M, 304 MB, 19.7 K faults | 6,104 M, 298 MB, 19.3 K faults | -0.3%, -2% memory |
+| vtsc, one file (accessor-variance) | 572.0 M, 96 MB | 571.8 M, 93 MB | -0.03%, -3% memory |
+| vlint -D all, ts/vtests + probes, 1 thread | 3,076 M, 91.4 MB | 3,062 M, 89.4 MB | -0.45%, -2% memory |
+| vknip (ts/vtests + probes copied into a project) | 535 M, 21.7 MB | 529 M, 21.9 MB | -1.2% (its runs vary) |
+| vgolint run --default=all, golint/tools/synth | 825.3 M, 72.3 MB | 824.9 M, 72.4 MB | -0.04% |
+| vuc check compiler/vuc.vu | 2,135.5 M | 2,136.2 M | +0.03% (noise) |
+| bench/lib idmap 2M | 366.0 M | 354.2 M | -3.2% (cycles -6%) |
+| bench/lib intmap 2M | 283.6 M | 277.5 M | -2.2% |
+| bench/lib, the other 10 | | | -0.37% to +0.05% |
+| bench/workloads (13 programs) | | | -0.33% to +0.42% (log_size; the same C but for the map header) |
+| bench/llm v2_vu (10 tasks, their largest generated input; wordfreq also on words.txt) | | | -0.8% to +0.35% (one +3.6% was noise: the C is the same, 9 runs give +0.04%) |
+
+**Attack rounds.** 1: map transitions with an order checksum, removes and put-backs, growth up and
+down, too sparse (6600), owned values, sets and copies (6601), list literal arguments of every plain
+element type, Str literals, structs, generics, interfaces, function values, recursion, a loop, a par
+loop and a 130-element literal (6602): found only a mistake of mine (Vu's `%` of a negative number is
+negative, Python's isn't). 2: element conversions, calls that print in order, a variable another
+argument changes (6603), maps made dense before a loop fills them, grown past the sample, a semi-join
+filter, colliding keys after a dense spell (6604), each layout change checked to happen with
+fprintf in the emitted C; type errors in literal arguments (12 programs) give the same messages as
+before: nothing. 3: a literal kept by a callee's copy, `while` conditions, if expressions, lambdas,
+`spawn` with a borrowed list (still rejected): nothing. 4 (tests/run_targeted.sh): one failure,
+834_opt_plain_struct_inline: a literal of plain structs lent to a function whose `[P]` parameter the
+struct-of-arrays rewrite splits. The rewrite reads each expression's type from the first pass, and
+the stack path skipped the literal's gen(), so the rewrite didn't see it and split the parameter but
+not the literal ("expected P_soa, found [P]"). The stack path now records the type as gen() does
+(ety_put, as stack_list_ok already did); 6605. Then run_targeted (2,322), run_split (2,436) and
+`CC=clang` run_mt (143) passed. Every program under ASan/UBSan with
+tests/try.sh, and its C audited with the gate's warnings.
+
+**Ideas that didn't pay, or were left.**
+- macOS malloc keeps freed large blocks resident ("MALLOC_LARGE (empty)" in vmmap): with
+  `MallocLargeCache=0` vtsc's peak fell 313 -> 283 MB. madvise(MADV_FREE) before free and
+  malloc_zone_pressure_relief changed nothing in a C test, and a zone of our own caches the same
+  way. vtsc, vlint and vknip build without carving, so their big buffers are malloc's; changing
+  that is the carving decision, which isn't this round's.
+- Int-map probing: Round 23B measured it on vtsc and kept nothing; the profile here agrees.
+- `var xs: [Int] = [x]` on the stack until it grows needs a list that knows its buffer isn't the
+  heap's (as strings do with a negative capacity); not done (vtsc's 600 K left are about 0.1%).
+- Freeing nothing at exit: vtsc's munmap of its tables is its own extern drop.
 ## vlint: no-unnecessary-condition and prefer-optional-chain (every tsgolint 7.0.2008 rule ported)
 
 The last two type-aware rules oxlint 1.94.0 hands tsgolint 7.0.2008 now run in vlint, on vtsc's types
@@ -327,6 +1492,7 @@ Ideas that didn't pay:
 - Not tried: SIMD/SWAR groups of tags (SwissTable). With removed slots gone a hit reads about 1.5 slots
   (1.47 measured in a 1,000-key map), so a group compare has little to skip; the cost left is the hash, the compare and
   (in big maps) the cache misses the fetch-ahead loops already address.
+
 ## vgolint: the last three gocases, and a corpus comparison against golangci-lint 2.14.0 (branch vgolint-want)
 
 Three gocases differed from golangci-lint 2.14.0. Each cause and fix:

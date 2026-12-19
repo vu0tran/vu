@@ -1,0 +1,32 @@
+# attack: the bare loop variable of a split whose text belongs to a variable the loop doesn't freeze: a split of a held field and of a loop's line while the text is reassigned, whitespace split, chars, and a strip view of a variable reassigned in the loop (the current piece pointed into the freed text, in the base compiler too)
+# expect: output al,be,al;be;al be|ga,de,ga;de;ga de|ep,ze!,ep;ze!;ep ze!|0one1two2three!al be
+type P:
+  s: Str
+  i: Int
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var res = ""
+  var text = "al be,ga de,ep ze" + e
+  let lines = text.split(",")
+  var n = 0
+  for x in lines:
+    var p = P(x, 0)
+    if p.i == 9: break
+    for w in p.s.split(" "):
+      text = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{n}" + e
+      n += 1
+      res += w + ","
+    for w in x.split():
+      text = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy{n}" + e
+      res += w + ";"
+    for c in x.chars():
+      text = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww{n}" + e
+      res += c
+    res += "|"
+  var big = "one two three" + e
+  let tv = big.strip()
+  for i, w in tv.split(" "):
+    big = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq" + e
+    res += "{i}{w}"
+  print(res + lines[0])

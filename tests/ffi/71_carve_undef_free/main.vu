@@ -1,0 +1,8 @@
+# attack: glue that #undefs free (the directive split over two lines) and then frees a Vu string's buffer: no carving (0), right in a release build
+# expect: output 0 36
+extern "../glue/undeffree.c":
+  fn carving(ffi: Ffi) -> Int
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{carving(ffi)} {take(ffi)}")

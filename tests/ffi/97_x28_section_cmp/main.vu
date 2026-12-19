@@ -1,0 +1,13 @@
+# attack: a qsort comparator in a text section of its own (__TEXT,__sccmp) that calls through a struct member named like a pure function of the glue's, holding a string-making function: no VU_FTL_X28 (mode 0), the sorts right
+# expect: output 0 bcefhiknooqrtuwx 20
+extern "../glue/sectcmp.c":
+  fn sc_mode(ffi: Ffi) -> Int
+  fn sc_sorted(ffi: Ffi, s: Str) -> Str
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  var ok = 0
+  for i in 0..20:
+    if sc_sorted(ffi, "thequickbrownfox") == "bcefhiknooqrtuwx": ok += 1
+  print("{sc_mode(ffi)} {sc_sorted(ffi, "thequickbrownfox")} {ok}")

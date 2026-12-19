@@ -132,20 +132,20 @@ check_pool(True)
 
 # Check actual call sites. A fallback to the original loops also produces
 # the right output, so the targeted fixtures alone cannot show activation.
-def generated(prefix):
-    fixture, = (src.parent / 'targeted').glob(prefix + '_*.vu')
-    emitted = Path(work) / (prefix + '.c')
+def generated(name):
+    fixture = src.parent / 'targeted' / (name + '.vu')
+    emitted = Path(work) / (name + '.c')
     subprocess.run(VU + ['build', str(fixture), '--emit-c', str(emitted), '-o', str(emitted) + '.bin'],
                    env=dict(os.environ, CC='true', VU_CACHE=''), check=True)
     return emitted.read_text()
 
 
-cost = generated('6501')
+cost = generated('6501_record_dependency')
 mix = [line for line in cost.splitlines() if 'vu_am_mix(vu_h,' in line and 'v_r->' in line]
 assert mix and all('f_id' in line and 'f_stamp' not in line for line in mix), mix
-assert 'vu_join_field(&' in generated('6503')
-assert 'vu_join_field(&' not in generated('6506')
-stream = generated('6504')
+assert 'vu_join_field(&' in generated('6503_record_join')
+assert 'vu_join_field(&' not in generated('6506_join_changes')
+stream = generated('6504_stream_helpers')
 for helper in ['words', 'fields', 'letters', 'codes_of']:
     assert ' = fn_' + helper + '(' not in stream, helper
 for op in ['vu_ws_next', 'vu_split_view', 'vu_char_view', 'vu_code_next']:

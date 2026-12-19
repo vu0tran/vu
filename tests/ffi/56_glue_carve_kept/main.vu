@@ -1,0 +1,24 @@
+# attack: glue that includes the allocator's header, calls free right after an #endif and includes an optional header that isn't there: its buffers and the program's strings and lists, made, grown and freed side by side, stay right (and a release build keeps carving, run_ffi.py)
+# expect: output 2000 words 17780 bytes 999000 sum
+extern "../glue/carvekept.c":
+  fn carve_mode(ffi: Ffi) -> Int
+  fn twice(ffi: Ffi, s: Str) -> Str
+
+fn main(ffi: Ffi):
+  var words: [Str] = []
+  var bytes = 0
+  var lists: [[Int]] = []
+  for i in 0..2000:
+    let w = twice(ffi, "w{i}")
+    bytes += w.len
+    words.push(w)
+    var l: [Int] = []
+    for j in 0..(i % 7): l.push(i)
+    lists.push(l)
+  var sum = 0
+  for i in 0..words.len:
+    if i % 2 == 0: sum += i
+  for l in lists:
+    if l.len > 0: sum += 0
+  let mode = carve_mode(ffi)
+  print("{words.len} words {bytes} bytes {sum} sum")

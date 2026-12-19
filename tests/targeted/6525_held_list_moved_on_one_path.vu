@@ -1,0 +1,98 @@
+# attack: a split moved into a held struct on one path only (if/else, an early return, a match arm, a loop that breaks) while another path reassigns the text and reads the pieces; and the list moved in an and operand, an if expression and an else fallback: the pieces must still be copied on the paths where the list stayed (2e9b767e7 stopped copying them everywhere once one branch moved it: wrong output and a use after free)
+# expect: output aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbb,moved,bb,fell;aacc,bb,kept,1,1;cccccccccccccccccccccc!,bbb;a,ab,abc,abc,
+type P:
+  toks: [Str]
+  n: Int
+
+type K:
+  KA
+  KB(n: Int)
+
+fn src(e: Str) -> Str:
+  return "aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbb,cccccccccccccccccccccc" + e
+
+fn big(e: Str) -> Str:
+  return "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" + e
+
+fn ifelse(e: Str, c: Bool) -> Str:
+  var x = src(e)
+  let t = x.split(",")
+  if c:
+    let p = P(t, 0)
+    return p.toks[0]
+  else:
+    x = big(e)
+    return t[0][0..2] + t[2][0..2]
+
+fn early(e: Str, c: Bool) -> Str:
+  var x = src(e)
+  let t = x.split(",")
+  if c:
+    let p = P(t, 0)
+    return p.toks[1]
+  x = big(e)
+  return t[1][0..2]
+
+fn arm(e: Str, k: K) -> Str:
+  var x = src(e)
+  let t = x.split(",")
+  match k:
+    KA:
+      let p = P(t, 0)
+      return p.toks[2]
+    KB(n):
+      x = big(e)
+      return t[n][0..3]
+
+fn loopbreak(e: Str, m: Int) -> Str:
+  var x = src(e)
+  let t = x.split(",")
+  var r = ""
+  for i in 0..3:
+    if i == m:
+      let p = P(t, i)
+      r += p.toks[i][0..1]
+      break
+    x = big(e) + "{i}"
+    r += t[i][0..1]
+  return r
+
+fn cnt(own p: P) -> Int:
+  return p.toks.len
+
+fn shortc(e: Str, c: Bool) -> Str:
+  var x = src(e)
+  let t = x.split(",")
+  let ok = c and cnt(P(t, 0)) > 0
+  x = big(e)
+  if ok: return "moved"
+  return "kept"
+
+fn ifexpr(e: Str, c: Bool) -> Str:
+  var x = src(e)
+  let t = x.split(",")
+  let p = P(t, 0) if c else P([], 1)
+  x = big(e)
+  if c: return p.toks[1][0..2]
+  return "{p.n}"
+
+fn mayfail(c: Bool) -> Int throws:
+  if c: fail "no"
+  return 1
+
+fn fallback(e: Str, c: Bool) -> Str:
+  var x = src(e)
+  let t = x.split(",")
+  let n = mayfail(c) else P(t, 7).n
+  x = big(e)
+  if n == 7: return "fell"
+  return "{n}"
+
+fn main():
+  let e = "!" if args().len > 0 else "?"
+  var res = ""
+  for c in [true, false]:
+    res += ifelse(e, c) + "," + early(e, c) + "," + shortc(e, c) + "," + ifexpr(e, c) + "," + fallback(e, c) + ";"
+  res += arm(e, KA) + "," + arm(e, KB(1)) + ";"
+  for m in 0..4: res += loopbreak(e, m) + ","
+  print(res)

@@ -1,15 +1,8 @@
 # Patterns compiled on par worker threads (DFAs, byte tables, and patterns past the state limit that
 # build up to 4,096 states before falling back to the VM) and dropped on the main thread, round after
 # round: resident memory must not grow (read from /proc).
+from memrss import rss_kb
 import re
-
-fn rss_kb(fs: Fs) -> Int:
-  let st = fs.read("/proc/self/status") else ""
-  for line in st.split("\n"):
-    if line.startswith("VmRSS:"):
-      let parts = line.split()
-      return int(parts[1]) else 0
-  return 0
 
 fn pat(i: Int) -> Str:
   let k = i % 4
@@ -18,15 +11,15 @@ fn pat(i: Int) -> Str:
   if k == 2: return "\\b(?:get|set|has){i % 50}\\w*\\b"
   return "timeout|error|x{i}"
 
-fn main(fs: Fs):
+fn main(fs: Fs, os: Os):
   var first = 0
   for round in 0..60:
     var found = [0] * 64
     par for i in 0..64:
       let r = re.compile(pat(round * 64 + i)) else continue
       if m = re.search(r, "Error found 12 bob@example.com abba timeout get7x"): found[i] = m.end - m.start
-    if round == 4: first = rss_kb(fs)
-  let last = rss_kb(fs)
+    if round == 4: first = rss_kb(fs, os)
+  let last = rss_kb(fs, os)
   if last > first + 20000:
     print("grew from {first} KB to {last} KB")
   else:

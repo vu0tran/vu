@@ -1,0 +1,64 @@
+# attack: a tokenizer pushing s[i..j] of its read-only parameter lends its pieces (fn_tok__vp): the caller's source reassigned, moved to an own parameter, the list returned, moved into a returned struct, popped through a var parameter: each copies the pieces first
+# expect: output hello and|two four 18|v3 u39 1 end|
+fn tok(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    if s[i] == ' ':
+      i += 1
+      continue
+    var j = i
+    while j < s.len and s[j] != ' ': j += 1
+    out.push(s[i..j])
+    i = j
+  return out
+
+fn esc(s: Str) -> [Str]:
+  let t = tok(s)
+  return t
+
+fn eat(own s: Str) -> Int:
+  return s.len
+
+type C:
+  toks: [Str]
+  pos: Int
+
+fn hold(s: Str) -> C:
+  let t = tok(s)
+  var c = C(t, 0)
+  c.pos += 1
+  return c
+
+fn pop1(var c: C) -> Str:
+  return c.toks.pop()
+
+fn hold2(s: Str) -> Str:
+  let t = tok(s)
+  var c = C(t, 0)
+  let x = pop1(&c)
+  return x
+
+fn main():
+  var res = ""
+  var s = "hello big world" + " and more"
+  let t1 = tok(s)
+  s = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+  res += "{t1[0]} {t1[3]}" + "|"
+  var u = "one two three" + " four"
+  let t2 = tok(u)
+  let n = eat(u)
+  res += "{t2[1]} {t2[3]} {n}" + "|"
+  var es: [[Str]] = []
+  var cs: [C] = []
+  var xs: [Str] = []
+  for i in 0..40:
+    let w = "w{i} v{i} u{i}" + " end"
+    es.push(esc(w))
+    cs.push(hold(w))
+    xs.push(hold2(w))
+  var junk: [Str] = []
+  for i in 0..300: junk.push("kkkkkkkkkkkkkkkkkkkkkkkkk{i}")
+  res += "{es[3][1]} {cs[39].toks[2]} {cs[39].pos} {xs[17]}" + "|"
+
+  print(res)

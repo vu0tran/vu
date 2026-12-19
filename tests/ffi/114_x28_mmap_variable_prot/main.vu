@@ -1,0 +1,18 @@
+# attack: glue whose mmap protection comes from a variable (read and write only): the object can't show it lacks PROT_EXEC, so no VU_FTL_X28 (mode 0)
+# expect: output mode 0 300 4360
+extern "../glue/mmapvar.c":
+  fn mv_mode(ffi: Ffi) -> Int
+  fn mv_run(ffi: Ffi, k: Int) -> Int
+
+fn mv_job(own out: Chan[Int], k: Int):
+  var s = ""
+  for i in 0..200: s += "{k}-{i};"
+  out.send(s.len)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..4: spawn mv_job(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  let r = mv_run(ffi, 3)
+  print("mode {mv_mode(ffi)} {r} {t}")

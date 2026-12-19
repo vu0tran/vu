@@ -1,0 +1,12 @@
+# attack: glue whose always_inline helper hands a Vu string's buffer to sl_free(sl, 1) only on a branch on __builtin_constant_p (gone at -O0, kept when optimized): carving off, every string right
+# expect: output 36000 2000 16890
+extern "../glue/inlinefree.c":
+  fn ib_take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  var xs: [Str] = []
+  for i in 0..2000: xs.push("item-{i}")
+  let n = ib_take(ffi)
+  var t = 0
+  for i in 0..2000: t += xs[i].len
+  print("{n} {xs.len} {t}")

@@ -877,7 +877,9 @@ static char *vu_put_g(char *o, bool neg, uint64_t digits, int p, int x) {
    candidate C reads back as v is whether it is nearer v than half the gap to the next double on
    its side: |C - V| < V / (2m) (V / (4m) below a power of two), tested as |C - V| * 2m < V in
    64.64 fixed point; when the two sides are too near to tell, Eisel-Lemire decides, as before. */
-static char *vu_shortest_to(double v, char *o) {
+VU_ONCE char *vu_shortest_to(double v, char *o);
+#ifndef VU_PART
+VU_ONCE char *vu_shortest_to(double v, char *o) {
     bool neg = v < 0;
     double a = neg ? -v : v;
     if (!(a >= 2.2250738585072014e-308 && a <= 1.7976931348623157e308)) return NULL;
@@ -933,6 +935,7 @@ static char *vu_shortest_to(double v, char *o) {
     }
     return NULL;
 }
+#endif
 /* vu_shortest's text for a normal v (in buf, 40 bytes), or NULL to leave it to printf */
 static const char *vu_shortest_fast(double v, char *buf) {
     char *e = vu_shortest_to(v, buf);

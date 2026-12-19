@@ -1,0 +1,63 @@
+# attack: a holder's field appended to, cut from itself, swapped out, the holder assigned to an outer variable in a loop, nested in another struct, returned from inside a loop, and a second holder built from the first's field before it changes
+# expect: output L3-9 9 L4-12 1 L19-57 4 664 L0-0+x,0-0,L0-0,L0-0changed,L1-3+x,1-3,L1-3,L1-3changed,L2-6
+type P:
+  s: Str
+  i: Int
+
+type W:
+  p: P
+  n: Int
+
+fn a(line: Str) -> Str:
+  var p = P(line, 0)
+  p.s += "+x"
+  return p.s
+
+fn b(line: Str) -> Str:
+  var p = P(line, 0)
+  p.s = p.s[1..p.s.len]
+  return p.s
+
+fn c(line: Str) -> Str:
+  var p = P(line, 0)
+  var o = "other" + ""
+  swap(&p.s, &o)
+  return o
+
+fn d(line: Str) -> P:
+  var keep = P("", 0)
+  for k in 0..3:
+    var p = P(line, k)
+    if k == 1: keep = p
+  return keep
+
+fn e(line: Str) -> W:
+  let p = P(line, 4)
+  let w = W(p, 1)
+  return w
+
+fn f(lines: [Str]) -> P:
+  for l in lines:
+    var p = P(l, 9)
+    if l.len > 3: return p
+  return P("none", 0)
+
+fn g(line: Str) -> Str:
+  var p = P(line, 0)
+  let q = P(p.s, 1)
+  p.s = "changed"
+  return q.s + p.s
+
+fn main():
+  var out = ""
+  var ps: [P] = []
+  var ws: [W] = []
+  for i in 0..20:
+    let s = "L{i}-" + "{i * 3}"
+    out += a(s) + "," + b(s) + "," + c(s) + "," + g(s) + ","
+    ps.push(d(s))
+    ws.push(e(s))
+    ps.push(f(["ab", s + "", "zz"]))
+  var junk: [Str] = []
+  for i in 0..300: junk.push("jjjjjjjjjjjjjjjjjjjjjjjjjjjjj{i}")
+  print("{ps[7].s} {ps[7].i} {ps[8].s} {ps[8].i} {ws[19].p.s} {ws[19].p.i} {out.len} {out[0..60]}")

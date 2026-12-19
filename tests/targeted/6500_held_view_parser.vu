@@ -1,0 +1,67 @@
+# attack: a parser struct P(line, 0) built from a loop's line holds it as a view (no copy per line); its methods take it var, read its field, fail early with ?
+# expect: output -876736 8
+type P:
+  s: Str
+  i: Int
+
+fn skip(var p: P):
+  while p.i < p.s.len and p.s[p.i] == ' ': p.i += 1
+
+fn peek(var p: P) -> Int:
+  skip(&p)
+  if p.i >= p.s.len: return -1
+  return int(p.s[p.i])
+
+fn expr(var p: P) -> Int throws:
+  var v = term(&p)?
+  while true:
+    let c = peek(&p)
+    if c == 43:
+      p.i += 1
+      v = v + term(&p)?
+    elif c == 45:
+      p.i += 1
+      v = v - term(&p)?
+    else: break
+  return v
+
+fn term(var p: P) -> Int throws:
+  var v = atom(&p)?
+  while peek(&p) == 42:
+    p.i += 1
+    v = v * atom(&p)?
+  return v
+
+fn atom(var p: P) -> Int throws:
+  let c = peek(&p)
+  if c == 40:
+    p.i += 1
+    let v = expr(&p)?
+    if peek(&p) != 41: fail "expected )"
+    p.i += 1
+    return v
+  if c >= 48 and c <= 57:
+    let a = p.i
+    while p.i < p.s.len and p.s[p.i] >= '0' and p.s[p.i] <= '9': p.i += 1
+    return int(p.s[a..p.i])?
+  fail "unexpected"
+
+fn eval_line(line: Str) -> Int throws:
+  var p = P(line, 0)
+  let v = expr(&p)?
+  if peek(&p) != -1: fail "trailing"
+  return v
+
+fn main():
+  var text = ""
+  for k in 0..400:
+    text += "{k % 7} + {k} * ({k % 3} - 12)\n"
+    if k % 50 == 0: text += "(1 + \n"
+  var total = 0
+  var errs = 0
+  for line in text.split("\n"):
+    if line.len == 0: continue
+    match eval_line(line):
+      ok(v): total += v
+      err(_): errs += 1
+  print("{total} {errs}")

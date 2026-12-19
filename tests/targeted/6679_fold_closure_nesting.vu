@@ -1,0 +1,39 @@
+# attack: a known capturing closure handed on through two functions (each copy reads the env of the value it was given), a fold over structs, a closure whose body holds another fold with its own capturing closure (the inner one captures the outer's parameter and the outer's capture), and a closure built once per pass of a loop whose capture changes each pass
+# expect: output 999000 13494000 720 1498500 540
+type It:
+  p, q: Int
+
+fn fold[T](xs: [T], init: Int, f: fn(Int, T) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn outer(xs: [Int], f: fn(Int, Int) -> Int) -> Int:
+  return fold(xs, 0, f) + inner(xs, f)
+
+fn inner(xs: [Int], g: fn(Int, Int) -> Int) -> Int:
+  return fold(xs, 0, g) / 2
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push(i)
+  let k = 2
+  let a = outer(xs, fn(s, x) => s + x * k) - 499500
+  var its: [It] = []
+  for i in 0..1000:
+    its.push(It(i % 10, i % 7))
+  let b = fold(its, 0, fn(s, it) => s + it.p * it.q * k * 1000) / 2
+  var small: [Int] = [1, 2, 3]
+  let c = fold(small, 0, fn(s, x) => s + fold(small, 0, fn(t, y) => t + y * x * k) * 5 * k + x * 0)
+  var d = 0
+  for r in 0..3:
+    let m = r + 1
+    d += fold(xs, 0, fn(s, x) => s + x * m)
+  d = d / 2
+  var e = 0
+  for r in 0..10:
+    let head = xs[0..r]
+    e += fold(head, 0, fn(s, x) => s + x * x)
+  print("{a} {b} {c} {d} {e}")

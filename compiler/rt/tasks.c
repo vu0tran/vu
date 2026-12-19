@@ -363,7 +363,9 @@ static void vu_wake_idle(vu_loop *busy) {
             return;
         }
 }
-static void vu_ready(vu_task *t) {
+VU_ONCE void vu_ready(vu_task *t);
+#ifndef VU_PART
+VU_ONCE void vu_ready(vu_task *t) {
     vu_loop *L = vu_my;
     /* (read before t is queued: once it is, another thread may take it, run it and free it) */
     bool fresh = t->mem && !vu_has_started(t);
@@ -378,6 +380,7 @@ static void vu_ready(vu_task *t) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (n >= 2 && fresh) vu_wake_idle(L);
 }
+#endif
 static vu_task *vu_ready_pop(void) {
     vu_loop *L = vu_my;
     if (!__atomic_load_n(&L->qhead, __ATOMIC_RELAXED)) return NULL;
@@ -405,7 +408,9 @@ static vu_task *vu_ready_pop(void) {
    was tried (tasks_skew: no pair held up when there are fewer tasks than threads), and dropped: tasks
    that talk over channels then rarely share a thread, and a main that reads a producer's values ran
    9 to 35 times the instructions, ping-pong pairs 3.5 times (CHANGELOG). */
-static bool vu_steal(void) {
+VU_ONCE bool vu_steal(void);
+#ifndef VU_PART
+VU_ONCE bool vu_steal(void) {
     vu_loop *me = vu_my;
     int nl = __atomic_load_n(&vu_nloops, __ATOMIC_ACQUIRE);
     if (nl < 2) return false;
@@ -450,6 +455,7 @@ static bool vu_steal(void) {
     }
     return false;
 }
+#endif
 /* Makes t ready to run on its own thread: here directly, or through its thread's remote queue. */
 static void vu_wake(vu_task *t) {
     vu_loop *L = t->loop;
@@ -475,7 +481,9 @@ static void vu_wake(vu_task *t) {
     }
 }
 /* Takes the tasks other threads made ready. */
-static void vu_drain(void) {
+VU_ONCE void vu_drain(void);
+#ifndef VU_PART
+VU_ONCE void vu_drain(void) {
     vu_loop *L = vu_my;
     if (!__atomic_load_n(&L->rhead, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&L->lock);
@@ -491,6 +499,7 @@ static void vu_drain(void) {
         t = n;
     }
 }
+#endif
 /* -- switching */
 #ifdef __x86_64__
 /* Saves the callee-saved registers and the floating-point control words on the current stack,

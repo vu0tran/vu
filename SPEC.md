@@ -545,6 +545,11 @@ fn main():
   directly, so the C compiler can inline it (as Rust copies a generic function for each closure's
   type). The copy passes the parameter on the same way to the functions it calls. Nothing you can
   observe changes: the value is still passed, and a panic's trace names the function as written.
+  A closure whose body is one expression and whose captures are Ints, Floats or Bools can be computed
+  in place in the copy's loops, its captures read where the closure keeps them, so a loop that adds
+  its result to an Int is summed as `s += x` is (checked once, after the loop, when its terms allow):
+  `s += f(x)`, and a fold, `acc = f(acc, x)` with `f` adding to its first parameter
+  (`fn(a, x) => a + (x ^ k)`).
 
 ## Methods
 
@@ -1345,12 +1350,50 @@ free a borrowed handle, or return a handle that is still owned elsewhere.
 
 Glue that runs code later, outside a call from Vu, goes through the runtime's wrappers whenever that
 code can reach Vu's runtime (makes a string, frees one): `vu_thread_create(&t, attr, fn, arg)` in place
-of `pthread_create`, `vu_atexit(fn)` (up to 8; -1 after) in place of `atexit`, and
+of `pthread_create`, `vu_atexit(fn)` in place of `atexit`, and
 `VU_CALLBACK(static, R, name, (params), (args)) { ... }` (or `VU_CALLBACK_VOID(static, name, (params),
 (args))`) to define a function a C library calls back, such as a qsort comparator. On macOS arm64 a
 program keeps each thread's runtime state in a register only when its glue uses no other way to start
-threads, register exit or signal functions, or hand out function pointers; other glue still works,
-without that mode.
+threads, register exit or signal functions, look functions up by name, or hand out function pointers;
+other glue still works, without that mode. Direct calls of `pthread_create` and `atexit` count as the
+wrappers (macros make them so in that mode), and a function handed to a C library that touches no
+thread state (a qsort comparator that only compares bytes) needs no `VU_CALLBACK`. Whether the glue
+can keep that mode, and the runtime's carved buffers (glue that frees a buffer other than by a direct
+call of `free` or `realloc` can't), is decided on the glue as the linker would see it: the build
+compiles the program's C up to and including the glue to two objects, with the options of every
+compile that includes it, and reads their symbols and relocations: one at -O0 (with the predefined
+macros of the build's own level), so nothing of the glue's is inlined away, and one at the build's own
+level, which is the code that runs (what only optimization keeps, such as a branch on
+`__builtin_constant_p` in an inline function, is there). In both, the functions defined before the
+glue (the runtime's, the generated code's) are kept out of line (clang's noinline attribute over
+them; with gcc, -fno-inline), so the glue's uses of them are calls, judged by name, and every
+function is in a section of its own (-ffunction-sections), so each call or address from one function
+to another has a relocation (an assembler leaves one out within a section). Each mode needs both objects to allow it. An LTO build's objects are
+compiled without LTO: what LTO might bring together across the glue and other libraries is covered
+only by the lists of library functions. Both are allowlists: carving stays only if
+every C library function the glue refers to is one known never to free, reallocate or keep a buffer
+it's given (not free under any name, realloc, getline, setvbuf, the zone functions, hdestroy...), and
+the register mode only if each is known not to call back on another thread nor to load registers from
+memory (setjmp and longjmp and their kin, the ucontext functions, `__builtin_longjmp`,
+`__builtin_unwind_init`, `_Unwind_*` and `__cxa_throw` turn it off), the glue has no constructor or destructor,
+names x28 in no instruction but the C compiler's own save at entry and restore at each exit, makes no
+call or jump through a pointer (a switch's jump table, a thread-local's lookup and the stack probe
+aside; no computed `goto`), hands a library function that calls back (qsort, bsearch, pthread_once...)
+only its own functions by name, maps no memory executable (in both objects, every call to mmap is a direct call whose protection
+is a constant without PROT_EXEC put in the third argument register just before it; a protection from
+a variable, mmap's address taken, mprotect, madvise, the Mach VM calls, shm_open, memfd_create,
+pkey_mprotect, MAP_JIT's write switch and cache flushes turn it off), and takes no function's address
+but for the wrappers, `VU_CALLBACK`, or a pure function (one that calls only leaf functions such as
+memcmp, nothing through a pointer), in this compile or another part of a split build. Of the runtime,
+glue may use only its interface: the string functions (`vu_str_from`, `vu_str_from_c`, `vu_cstr`,
+`vu_str_cat_bytes`, `vu_str_reserve`), `vu_errf`, `vu_err`, `vu_panic`, `vu_malloc`, the drops
+(`drop_Str`, `drop_X_...`), `vu_thread_create`, `vu_atexit`, `vu_task_yield`, `vu_oflush` and the
+thread state the task macros read; a call of any other runtime function keeps neither mode. Glue that
+undefines or redefines a macro of the runtime's (`#undef free`), or makes a macro of one of its
+functions' names, keeps neither (and the runtime's free and realloc macros are said again after the
+glue). Code in any section but the main text section, a linked library, a line directive of the glue's
+own (`#line`), a raw string or a `#pragma` that gives functions attributes keeps neither; a sanitizer's
+build of a program with glue doesn't keep the register mode.
 
 ## Libraries for C and Python
 

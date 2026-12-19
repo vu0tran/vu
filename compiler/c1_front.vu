@@ -2060,7 +2060,9 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
   if (k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2)) and e.name != "": d[e.name] = true
   if k == "each" and e.name2 != "": d[e.name2] = true
   if k == "arm" or k == "sarm":
-    if e.name != "": d[e.name] = true
+    # (the name before parentheses is a variant's, ok(v) or Num(v), not a variable: a sum named ok in
+    # `ok(v): ok += v` is still a sum)
+    if e.name != "" and not e.flag: d[e.name] = true
     if e.op != "lit":
       for nm in e.names: d[nm] = true
   for x in e.kids: unord_decls(x, &d)

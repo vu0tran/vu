@@ -1,0 +1,56 @@
+# attack: callees given the holder var swap its field out, append to it, replace the whole struct and push the field into another list: each write copies the view first
+# expect: output line0x line0x+tail line0x line29x+tail new3 4
+type P:
+  s: Str
+  i: Int
+
+fn steal(var p: P) -> Str:
+  var x = ""
+  swap(&x, &p.s)
+  return x
+
+fn app(var p: P):
+  p.s += "+tail"
+
+fn repl(var p: P):
+  p = P("new{p.i}", p.i + 1)
+
+fn keepit(var p: P, var out: [Str]):
+  out.push(p.s)
+
+fn bump(var p: P):
+  p.i += 1
+
+fn a(line: Str) -> Str:
+  var p = P(line, 0)
+  bump(&p)
+  let r = steal(&p)
+  return r
+
+fn b(line: Str) -> Str:
+  var p = P(line, 0)
+  app(&p)
+  return p.s
+
+fn c(line: Str) -> P:
+  var p = P(line, 3)
+  repl(&p)
+  return p
+
+fn d(line: Str, var out: [Str]):
+  var p = P(line, 0)
+  keepit(&p, &out)
+  bump(&p)
+
+fn main():
+  var rs: [Str] = []
+  var ps: [P] = []
+  for i in 0..30:
+    let s = "line{i}" + "x"
+    rs.push(a(s))
+    rs.push(b(s))
+    ps.push(c(s))
+    d(s, &rs)
+  var junk: [Str] = []
+  for i in 0..300: junk.push("qqqqqqqqqqqqqqqqqqqqq{i}")
+  print("{rs[0]} {rs[1]} {rs[2]} {rs[88]} {ps[29].s} {ps[29].i}")

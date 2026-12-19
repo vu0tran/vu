@@ -1,0 +1,75 @@
+# attack: lent pieces captured by a closure, spawned through a channel, shared, swapped into a var list, of a var parameter reassigned after, of an own parameter returned, sorted and an element replaced
+# expect: output q0z q9z p4 r9 zx r0!,0,q047,p0?r0,r1!,4,q147,p1?r1,r2!,4,q247,p2?r2,r3!,4,q347,p3?r3,r4!,4,q447,p4?r4,r5!,4,q547,p5?r5,r6!,4,q647,p6?r6,r7!,4,q747,p7?r7,r8!,4,q847,p8?r8,r9!,4,q947,p9?r9,
+fn tok(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    if s[i] == ' ':
+      i += 1
+      continue
+    var j = i
+    while j < s.len and s[j] != ' ': j += 1
+    out.push(s[i..j])
+    i = j
+  return out
+
+fn sendit(own xs: [Str], own ch: Chan[[Str]]):
+  ch.send(xs)
+
+fn a(s: Str) -> Str:
+  let t = tok(s)
+  let f = fn(k: Int) => t[k] + "!"
+  return f(1)
+
+fn b(s: Str, ch: Chan[[Str]]):
+  let t = tok(s)
+  spawn sendit(t, ch.share())
+
+fn c(s: Str) -> Shared[[Str]]:
+  let t = tok(s)
+  return share(t)
+
+fn d(s: Str, var keep: [Str]) -> Int:
+  var t = tok(s)
+  swap(&t, &keep)
+  return t.len
+
+fn e(var s: Str) -> Str:
+  let t = tok(s)
+  s = "overwritten overwritten overwritten overwritten"
+  return t[0]
+
+fn f(own s: Str) -> [Str]:
+  let t = tok(s)
+  return t
+
+fn g2(s: Str) -> Str:
+  var t = tok(s)
+  t.sort()
+  t[0] = t[0] + "?"
+  return t[0] + t[2]
+
+fn main():
+  var res = ""
+  let ch: Chan[[Str]] = chan(100)
+  var shs: [Shared[[Str]]] = []
+  var keep: [Str] = []
+  var fs: [[Str]] = []
+  for i in 0..10:
+    let s = "q{i} r{i} p{i}" + " z"
+    res += a(s) + ","
+    b(s, ch)
+    shs.push(c(s))
+    res += "{d(s, &keep)},"
+    var m = s + ""
+    res += e(&m) + "{m.len},"
+    fs.push(f(s + "x"))
+    res += g2(s) + ","
+  var got: [Str] = []
+  for i in 0..10:
+    let l = ch.recv() else []
+    got.push(l[0] + l[3])
+  got.sort()
+  var junk: [Str] = []
+  for i in 0..300: junk.push("jjjjjjjjjjjjjjjjjjjjjjjjjjjjj{i}")
+  print("{got[0]} {got[9]} {shs[4].value[2]} {keep[1]} {fs[9][3]} {res}")

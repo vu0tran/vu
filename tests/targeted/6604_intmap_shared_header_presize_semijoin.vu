@@ -1,0 +1,63 @@
+# attack: Int-key maps made dense before a loop fills them (keys going down, vu_mdpre), grown past the sample, turned hashed, a semi-join filter over them, and colliding keys after a dense spell
+# expect: output 510997624020001 112615884020003 913801739020303 23989 66945612003063 718561317004893 539075845004895 712427277004896 27279404
+type Row:
+  key, val: Int
+
+fn sig(m: {Int: Int}) -> Int:
+  var h = 7
+  var i = 1
+  for k, v in m:
+    h = ((h * 31 + k % 1000003 * 7 + v * 13 + i) % 1000000007 + 1000000007) % 1000000007
+    i += 1
+  return h * 1000000 + m.len
+
+fn main():
+  let n = 20000 + args().len
+  var keys: [Int] = []
+  for i in 0..n: keys.push(n * 3 - i * 2 + (i % 5))
+  var m: {Int: Int} = {}
+  for i in 0..n: m[keys[i]] = i
+  var out = "{sig(m)}"
+  # past the sample's range, both ways, then too sparse
+  m[n * 10] = 1
+  m[-n] = 2
+  out += " {sig(m)}"
+  for i in 0..300: m[i * 1048576 * 1024] = i
+  out += " {sig(m)}"
+  # a loop whose body is only a test of the key: half the probes miss
+  var m2: {Int: Int} = {}
+  for i in 0..n: m2[i * 2] = i
+  var hit = 0
+  for k in keys:
+    if k in m2: hit += k % 13
+  out += " {hit}"
+  # dense, then keys that collide in the hashed table
+  var c: {Int: Int} = {}
+  for i in 0..64: c[i] = i
+  for i in 0..3000: c[i * 4294967296] = i
+  out += " {sig(c)}"
+  # a loop filling an empty map from rows in random order (made dense before it starts), then grown
+  var rows: [Row] = []
+  var seed = 42
+  for i in 0..n:
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    rows.push(Row(seed % 5000, seed % 1000))
+  var sums: {Int: Int} = {}
+  for row in rows:
+    sums[row.key] = sums.get(row.key, 0) + row.val
+  out += " {sig(sums)}"
+  sums[7000] = 1
+  sums[-3000] = 2
+  out += " {sig(sums)}"
+  sums[1 << 50] = 3
+  out += " {sig(sums)}"
+  # a semi-join over the rows: a quarter or more of their keys missing
+  var ws: {Int: Int} = {}
+  for i in 0..5000:
+    if i % 3 == 0: ws[i] = i % 17
+  var js = 0
+  for row in rows:
+    if row.key in ws:
+      js += ws[row.key] * row.val
+  out += " {js}"
+  print(out)
