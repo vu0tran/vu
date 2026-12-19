@@ -93,7 +93,7 @@ def release_c(case, want):
     cf = os.path.join(work, case + '_rel.c')
     exe = os.path.join(work, case + '_rel')
     rc, out, err = run(VU + ['build', '--release', '--emit-c', cf, 'main.vu', '-o', exe], cwd=os.path.join(D, case),
-                       env={'VU_GLUE_WHY': '1'})
+                       env={'VU_GLUE_WHY': '2'})
     rc2, out2, err2 = run([exe]) if rc == 0 else (rc, '', err)
     carved = rc == 0 and '#define VU_NO_CARVE 1' not in open(cf).read()
     # (the glue scan's reasons first, so a failing check says why a mode was turned off)
@@ -105,7 +105,7 @@ ok48, carved48, d48 = release_c('48_glue_carves', '3000 kept, 13890 bytes back, 
 ok49, carved49, d49 = release_c('49_glue_free_member', '500 rounds, 300 words')
 ok01, carved01, d01 = release_c('01_sqlite', '1 ada|2 grace|error: no such table: nope|true')
 check('glue that only calls free and realloc keeps carved buffers; a member or pointer named free, or a linked library, turns them off',
-      ok48 and carved48 and ok49 and not carved49 and ok01 and not carved01, f'{ok48} {carved48} {ok49} {carved49} {carved01} {d48[:600]} {d49[:200]}')
+      ok48 and carved48 and ok49 and not carved49 and ok01 and not carved01, f'{ok48} {carved48} {ok49} {carved49} {carved01} {d48[:1500]} {d49[:300]}')
 # (glue that includes the allocator's header, frees right after an #endif, and includes an optional
 # header that isn't there keeps them too: the runtime includes the header before its macros, VU_MALLOC_H)
 ok56, carved56, d56 = release_c('56_glue_carve_kept', '2000 words 17780 bytes 999000 sum')

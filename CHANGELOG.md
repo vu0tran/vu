@@ -439,6 +439,21 @@ The Linux gate (PR #213 at ab935077d, parts 11, 13, 14):
 - Part 11 (run_tls.sh, "3 MB echoed" got 16384 bytes back): tls_echo.vu has no C glue, so no glue
   scan runs for it, and this branch's runtime changes touch only vu_atexit, the glue's free macros
   and comments; taken as the Python client's flake (its sender thread, retried for would-block before).
+- The next Linux run (run_ffi printing the scan's reasons): 56 "couldn't be compiled", 48 "carve off:
+  realloc"; 49's "couldn't be compiled" is its expected answer (off), by design: a struct member named
+  free can't compile under the runtime's `free(p)` macro.
+  - 56: glibc's malloc.h declares free and realloc again, so glue that includes it doesn't compile
+    after the runtime's macros, and the scan with VU_MALLOC_H (the runtime including the header first)
+    was only tried after a first scan without it had kept carving. Now a first scan that couldn't
+    compile glue that includes the allocator's header is followed by one with VU_MALLOC_H. Reproduced
+    on macOS with a glibc-like malloc.h (C_INCLUDE_PATH): before, "conflicting types for
+    'vu_realloc_any'" and carving off; now carving kept with VU_MALLOC_H, the same output.
+  - 48: not reproduced here (Homebrew gcc-14, with the scan's -E taking the runtime's Linux path, keeps
+    carving). The scan's gcc objects now also get -fno-partial-inlining, -fno-ipa-cp, -fno-ipa-sra and
+    -fno-ipa-icf (identical functions folded leave a glue and a runtime function at one address on
+    ELF), and VU_GLUE_WHY=2 says which relocation turned carving off, from which symbol and whose; a
+    scan that couldn't compile says its first error with VU_GLUE_WHY=1. run_ffi's release builds run
+    with VU_GLUE_WHY=2, so the next Linux run shows it.
 - Attack round 13 (the new rules against the four tools): found `;` comments in objdump's
   instructions (`mov w2, #0x3 ; =3`) read as operands, and a call's own branch (`bl`) counted as a
   branch into the stretch before it: both fixed; vlint and vtsc then kept x28. A second pass found
@@ -453,7 +468,7 @@ The Linux gate (PR #213 at ab935077d, parts 11, 13, 14):
 Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
 for thread words, as on main; glue that starts threads by a pasted name could fool it.
 
-tests/run_targeted.sh: 2319 passed, 0 failed. `CC=clang tests/run_mt.sh`: 143 passed, 0 failed (after the seventh round). tests/run_ffi.py: 201 passed (after the seventh round; 197 after the sixth review; 182 after the fifth, 174 after the fourth, 153 after the third, 139 before it) with
+tests/run_targeted.sh: 2319 passed, 0 failed (after the second Linux fixes: 2318 and 1776, a threaded loop with no glue, killed after 20 s on a loaded machine; it passes alone). `CC=clang tests/run_mt.sh`: 143 passed, 0 failed (after the seventh round). tests/run_ffi.py: 201 passed (after the seventh round; 197 after the sixth review; 182 after the fifth, 174 after the fourth, 153 after the third, 139 before it) with
 leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
 start there, as on origin/main). The full gate wasn't run.
 

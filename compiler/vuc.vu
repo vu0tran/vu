@@ -43965,7 +43965,7 @@ type GlueSet:
 # compiler reads it as the same language. keep: the glue's functions the program calls; tag: the
 # scan's sections' names end with it)
 fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile: Str, want_x28: Bool, sysd: [Str], cwd: Str, keep: [Str], tag: Str) -> GlueScan:
-  var none = GlueScan(false, false, false, false, [], GObjOut(false, "", "", [], [], [], [], [], []))
+  var none = GlueScan(false, false, false, false, [], GObjOut(false, "", "", [], [], [], [], [], [], ""))
   let why = os.env("VU_GLUE_WHY") != ""
   let sl = find_last(cfile, "/")
   let sdir = cfile[0..sl] if sl >= 0 else "."
@@ -44015,9 +44015,13 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
   # functions to be inlined into the glue (vu_str_from, vu_free_any at -O2), where their code is judged
   # as the glue's: -fno-inline keeps every call a call, but for always_inline functions (the C library's
   # fortified wrappers; the runtime's are made noinline))
+  # (and none of gcc's other ways of moving code between functions: partial inlining (a function's
+  # first test copied into its callers), clones made for constant or fewer arguments, and identical
+  # functions folded into one, which on ELF leaves a glue function and a runtime function at one address)
   if pp.find("#define __GNUC__ ", 0) >= 0 and pp.find("#define __clang__ ", 0) < 0:
-    oargv.push("-fno-inline")
-    rargv.push("-fno-inline")
+    for f in ["-fno-inline", "-fno-partial-inlining", "-fno-ipa-cp", "-fno-ipa-sra", "-fno-ipa-icf"]:
+      oargv.push(f + "")
+      rargv.push(f + "")
   var ocw = ""
   var oxw = ""
   var made = false
@@ -44027,7 +44031,7 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
   var omp = false
   var odd = ""
   var toks: [GlueTok] = []
-  var ob = GObjOut(false, "", "", [], [], [], [], [], [])
+  var ob = GObjOut(false, "", "", [], [], [], [], [], [], "")
   if pp != "" and msg.find("error", 0) < 0:
     toks = gs_tokens(pp, [gs_norm(tf, cwd), gs_norm(wf, cwd)], sysd, cwd, &pre, &deps, &malloc_h, &omp, &odd)
     var asmtop = false
@@ -44051,7 +44055,11 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
   fs.remove(wf) else 0
   if not made:
     if why: eprint("vu: glue scan: the glue couldn't be compiled or its object read" + (": " + ob.xwhy if ob.xwhy != "" else ""))
+    # (whether the glue includes the allocator's header, still: glibc's malloc.h declares free and
+    # realloc again, which the runtime's macros for them break unless it's included first, VU_MALLOC_H)
+    none.malloc_h = malloc_h
     return none
+  if os.env("VU_GLUE_WHY") == "2" and ob.note != "": eprint("vu: glue scan: carve detail: " + ob.note)
   # (a line directive of the glue's own could give the lines after it a system header's name)
   var cwhy = ocw
   var xwhy = oxw
@@ -44122,8 +44130,8 @@ fn gs_macro_change(pp: Str, ftag: Str, rtd: {Str: Int}) -> Str:
 # (two objects' findings together: a mode kept only if both keep it; what one part reports to another,
 # from both, and a function pure only if pure in both)
 fn gs_obj_both(a: GObjOut, b: GObjOut) -> GObjOut:
-  if not b.ok: return GObjOut(false, "", b.xwhy + "", [], [], [], [], [], [])
-  var o = GObjOut(true, a.cwhy + "", a.xwhy + "", [], [], [], [], [], [])
+  if not b.ok: return GObjOut(false, "", b.xwhy + "", [], [], [], [], [], [], "")
+  var o = GObjOut(true, a.cwhy + "", a.xwhy + "", [], [], [], [], [], [], a.note + (" / " if a.note != "" and b.note != "" else "") + b.note)
   if o.cwhy == "": o.cwhy = b.cwhy + ""
   if o.xwhy == "": o.xwhy = b.xwhy + ""
   for x in a.unknown: o.unknown.push(x + "")
@@ -44624,10 +44632,12 @@ type GObjOut:
   ok: Bool
   cwhy, xwhy: Str
   unknown, unknownc, xvals, gdefs, gfns, gpure: [Str]
+  # (VU_GLUE_WHY=2: where in the object carving was turned off)
+  note: Str
 
 # (the object of the scan's C (src) compiled as argv0 does, read with objdump, judged by gs_judge)
 fn gs_object(fs: Fs, os: Os, argv0: [Str], src: Str, work: Str, want_x28: Bool, rtdefs: {Str: Int}, rt: Str, keep: [Str], tag: Str, asmfns: {Str: Int}, asmtop: Bool) -> GObjOut:
-  var out = GObjOut(false, "", "", [], [], [], [], [], [])
+  var out = GObjOut(false, "", "", [], [], [], [], [], [], "")
   let obj = work + "/glue_scan.o"
   var argv: [Str] = []
   for a in argv0: argv.push(a + "")
@@ -44636,6 +44646,12 @@ fn gs_object(fs: Fs, os: Os, argv0: [Str], src: Str, work: Str, want_x28: Bool, 
   let msg = os.output(argv) else "failed"
   if not fs.exists(obj) or msg.find("error", 0) >= 0:
     if os.env("VU_GLUE_WHY") == "2": eprint("vu: glue scan: " + join(argv, " ") + "\n" + msg[0..(msg.len if msg.len < 3000 else 3000)])
+    # (the first error, for VU_GLUE_WHY: glue that doesn't compile with the runtime's macros, say)
+    for ln in msg.split("\n"):
+      let t = ln.strip()
+      if t.find("error", 0) >= 0:
+        out.xwhy = t[0..(t.len if t.len < 300 else 300)]
+        break
     return out
   let tab = os.output(["objdump", "-t", obj]) else ""
   let macho = tab.find("mach-o", 0) >= 0
@@ -44651,7 +44667,9 @@ fn gs_object(fs: Fs, os: Os, argv0: [Str], src: Str, work: Str, want_x28: Bool, 
   if want_x28: dis = os.output(["objdump", "-d", "--no-show-raw-insn", obj]) else ""
   fs.remove(obj) else 0
   if want_x28 and dis == "": return out
-  return gs_judge(tab, rels, heads, dis, want_x28, rtdefs, rt, keep, tag, asmfns, asmtop)
+  var jo = gs_judge(tab, rels, heads, dis, want_x28, rtdefs, rt, keep, tag, asmfns, asmtop)
+  if jo.note != "": jo.note = ("the -O0 object: " if "-O0" in argv else "the optimized object: ") + jo.note
+  return jo
 
 # (the sections holding code: by their flags, Mach-O's S_ATTR_PURE_INSTRUCTIONS or
 # S_ATTR_SOME_INSTRUCTIONS (as a number, or named on an attributes line), ELF's CODE (GNU objdump -h) or TEXT (llvm-objdump -h))
@@ -44698,7 +44716,7 @@ fn is_hex_word(w: Str) -> Bool:
 # (the judging, on objdump's output: tab (-t), rels (-r), heads (Mach-O's private headers or -h), dis
 # (-d, for x28). asmfns: the glue's functions with asm in their bodies; asmtop: asm outside any)
 fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {Str: Int}, rt: Str, keep: [Str], tag: Str, asmfns: {Str: Int}, asmtop: Bool) -> GObjOut:
-  var out = GObjOut(false, "", "", [], [], [], [], [], [])
+  var out = GObjOut(false, "", "", [], [], [], [], [], [], "")
   let macho = tab.find("mach-o", 0) >= 0 or heads.find("sectname", 0) >= 0
   var cwhy = ""
   var xwhy = ""
@@ -44987,7 +45005,9 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
           if xwhy == "": xwhy = "the runtime's " + tc + ", not for glue"
         continue
       if tc == "mmap" and not gs_branch(r.kind) and xwhy == "": xwhy = "mmap as a value"
-      if gs_carve_sym(tc) and cwhy == "": cwhy = tc
+      if gs_carve_sym(tc) and cwhy == "":
+        cwhy = tc
+        out.note = tc + " from " + (syms[si].name + " (" + syms[si].sec + ", own {own[si]}, at {syms[si].addr})" if si >= 0 else "no symbol") + ", relocation at " + r.sec + "+{r.off}"
       if not gs_carve_ok(tc) and not (tc in out.unknownc): out.unknownc.push(tc + "")
       if not gs_x28_sym(tc) and not (tc in out.unknown): out.unknown.push(tc + "")
       if not gs_branch(r.kind) and not (tc in out.xvals): out.xvals.push(tc + "")
@@ -45556,7 +45576,7 @@ fn glue_choose(fs: Fs, os: Os, sets: [GlueSet], csrc: Str, work: Str, cfile: Str
   let cwd = (os.output(["pwd"]) else "").strip()
   let sysd = gs_sysdirs(os, sets[0].flags, cwd)
   let fx = ["-ffixed-x28", "-DVU_X28", "-DVU_X28_GLUE"]
-  var s = GlueScan(false, false, false, false, [], GObjOut(false, "", "", [], [], [], [], [], []))
+  var s = GlueScan(false, false, false, false, [], GObjOut(false, "", "", [], [], [], [], [], [], ""))
   if x28_cand: s = gs_all(fs, os, sets, fx, tu, work, cfile, true, sysd, cwd, keep, tag)
   else: s = gs_all(fs, os, sets, [], tu, work, cfile, false, sysd, cwd, keep, tag)
   for d in s.deps: deps.push(d + "")
@@ -45568,7 +45588,13 @@ fn glue_choose(fs: Fs, os: Os, sets: [GlueSet], csrc: Str, work: Str, cfile: Str
     let s2 = gs_all(fs, os, sets, [], tu, work, cfile, false, sysd, cwd, keep, tag)
     carve = s2.ran and s2.carve
     malloc_h = s2.malloc_h
-  if not carve:
+  # (glue that includes the allocator's header and didn't compile: glibc's malloc.h declares free and
+  # realloc again, after the runtime's macros for them. Tried again with the header first)
+  let mh_retry = not s.ran and s.malloc_h
+  if mh_retry:
+    malloc_h = true
+    x28_on = x28_cand
+  if not carve and not mh_retry:
     pre = "#define VU_NO_CARVE 1\n"
     if x28_on:
       let s3 = gs_all(fs, os, sets, fx, pre + tu, work, cfile, true, sysd, cwd, keep, tag)
@@ -45576,7 +45602,7 @@ fn glue_choose(fs: Fs, os: Os, sets: [GlueSet], csrc: Str, work: Str, cfile: Str
   elif malloc_h:
     # (the allocator's header then comes before the glue: both once more on that C)
     let mh = "#define VU_MALLOC_H 1\n"
-    var s4 = GlueScan(false, false, false, false, [], GObjOut(false, "", "", [], [], [], [], [], []))
+    var s4 = GlueScan(false, false, false, false, [], GObjOut(false, "", "", [], [], [], [], [], [], ""))
     if x28_on: s4 = gs_all(fs, os, sets, fx, mh + tu, work, cfile, true, sysd, cwd, keep, tag)
     else: s4 = gs_all(fs, os, sets, [], mh + tu, work, cfile, false, sysd, cwd, keep, tag)
     if s4.ran and s4.carve:
@@ -45605,7 +45631,7 @@ fn gs_scan_defs(tag: Str) -> Str:
 
 # (the scans of every compile, together: each must allow a choice)
 fn gs_all(fs: Fs, os: Os, sets: [GlueSet], xf: [Str], tu: Str, work: Str, cfile: Str, want_x28: Bool, sysd: [Str], cwd: Str, keep: [Str], tag: Str) -> GlueScan:
-  var r = GlueScan(true, want_x28, true, false, [], GObjOut(true, "", "", [], [], [], [], [], []))
+  var r = GlueScan(true, want_x28, true, false, [], GObjOut(true, "", "", [], [], [], [], [], [], ""))
   var unknown: [Str] = []
   var unknownc: [Str] = []
   var xvals: [Str] = []
@@ -45614,7 +45640,7 @@ fn gs_all(fs: Fs, os: Os, sets: [GlueSet], xf: [Str], tu: Str, work: Str, cfile:
   var gpure: {Str: Int} = {}
   for set in sets:
     let s = glue_scan(fs, os, set, xf, tu, work, cfile, want_x28, sysd, cwd, keep, tag)
-    if not s.ran: return GlueScan(false, false, false, false, [], GObjOut(false, "", "", [], [], [], [], [], []))
+    if not s.ran: return GlueScan(false, false, false, s.malloc_h, [], GObjOut(false, "", "", [], [], [], [], [], [], ""))
     if not s.x28: r.x28 = false
     if not s.carve: r.carve = false
     if s.malloc_h: r.malloc_h = true
