@@ -1,0 +1,40 @@
+# attack: a Shared list of strings and lists made each phase with new sizes, read by par workers and by tasks through its handles, and dropped by whichever handle goes last
+# expect: output 363562500
+type Pack:
+  names: [Str]
+  nums: [[Int]]
+
+fn reader(own p: Shared[Pack], own done: Chan[Int]):
+  var t = 0
+  for s in p.value.names: t += s.len
+  for l in p.value.nums: t += l[l.len - 1]
+  done.send(t)
+
+fn main() throws:
+  var total = 0
+  for ph in 1..26:
+    var names: [Str] = []
+    var nums: [[Int]] = []
+    for i in 0..3000:
+      var s = ""
+      for k in 0..ph * 7: s += chr(97 + (i + k) % 26)
+      names.push(s)
+      var l: [Int] = []
+      for k in 0..ph * 3: l.push(i + k)
+      nums.push(l)
+    let p = share(Pack(names, nums))
+    var part: [Int] = []
+    for i in 0..8: part.push(0)
+    par for i in 0..8:
+      var t = 0
+      var j = i
+      while j < 3000:
+        t += p.value.names[j].len + p.value.nums[j][0]
+        j += 8
+      part[i] = t
+    for x in part: total += x
+    let done: Chan[Int] = chan(2)
+    spawn reader(p.share(), done.share())
+    spawn reader(p.share(), done.share())
+    total += done.recv()? + done.recv()?
+  print("{total}")

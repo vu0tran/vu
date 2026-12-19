@@ -1,0 +1,34 @@
+# attack: maps of Str to lists and of Int to Str built each phase with keys, values and tables of new sizes, half their keys removed, then dropped; one map of each phase kept and read at the end
+# expect: output 7184819662 800952
+fn main():
+  var keep: [{Str: [Int]}] = []
+  var total = 0
+  for ph in 0..20:
+    var ms: [{Str: [Int]}] = []
+    var ns: [{Int: Str}] = []
+    for i in 0..500:
+      var m: {Str: [Int]} = {}
+      var n: {Int: Str} = {}
+      for k in 0..(ph * 13) % 97 + 5:
+        var v: [Int] = []
+        for j in 0..(k + ph) % 23 + 1: v.push(j + i)
+        m["key-{k}-{ph}"] = v
+        var s = ""
+        for j in 0..(k * 3 + ph) % 70: s += "y"
+        n[k * 1000 + i] = s
+      for k in 0..(ph * 13) % 97 + 5:
+        if k % 2 == 0:
+          m.remove("key-{k}-{ph}")
+          n.remove(k * 1000 + i)
+      if i == ph: keep.push(m)
+      else: ms.push(m)
+      ns.push(n)
+    for m in ms:
+      for key, v in m: total += key.len + v[v.len - 1]
+    for n in ns:
+      for key, v in n: total += key + v.len
+  var k = 0
+  for m in keep:
+    for key, v in m:
+      for x in v: k += x * key.len
+  print("{total} {k}")

@@ -1,0 +1,27 @@
+# attack: a size used in short bursts (its slab being carved, all it carved free again) between bursts of other sizes that carve new slabs: the walk takes the half-carved slab too, and the next burst must carve elsewhere; a size's buffers kept across the next burst
+# expect: output 606918883
+fn main():
+  var t = 0
+  var prev: [[Int]] = []
+  for r in 0..80:
+    var a: [[Int]] = []
+    for i in 0..700: a.push([i, r, i + r, 1, 2])
+    for l in a: t = (t + l[2] + l[4]) % 1000000007
+    var b: [[Int]] = []
+    let n = r % 30 + 6
+    for i in 0..3000:
+      var l: [Int] = []
+      l.reserve(n)
+      for k in 0..n: l.push(i * k + r)
+      b.push(l)
+    for l in prev: t = (t * 7 + l[l.len - 1]) % 1000000007
+    var c: [[Int]] = []
+    for i in 0..3000:
+      if i % 3 == 0:
+        var l: [Int] = []
+        for x in b[i]: l.push(x)
+        c.push(l)
+    prev = c
+  for l in prev:
+    for x in l: t = (t * 31 + x) % 1000000007
+  print("{t}")

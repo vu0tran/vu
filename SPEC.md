@@ -911,6 +911,10 @@ allocations; at the start of each `par` loop the threads pool their free lists, 
 on one thread are reused by others (a thread also hands nodes back when it holds more than it made
 or took itself, as one that frees values received from other tasks does). Short strings (up to 256
 bytes) are reused the same way, and so are interface values' and owning closures' contents, by size.
+Short strings' and small lists' buffers are carved from 64 KB slabs of one size each; a slab whose
+buffers are all free is found when new slabs are needed (a walk of the free lists every 8 MB or so of
+new slabs) and goes to other sizes, or its memory back to the system, so a program that moves from one
+size of values to another holds what it uses, not every size's peak.
 Building with `--malloc` uses plain `malloc`/`free` instead. A tree built by a call that can reach
 no older node (what it borrows has nowhere to keep one, its `var` and `own` parameters' types can't
 hold one, it can't fail), when it's only lent to another call or bound by a `let` that's only read,
