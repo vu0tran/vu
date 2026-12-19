@@ -453,6 +453,8 @@ type G:
   ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
   split_views: {Int: Bool} = {}
   lfl_n: Int = 0   # the drop-last flags lfl_inline made (lines__D0, ...)
+  splb_n: Int = 0   # a function's split batches (spl_batch_core: splb__PL0, ...), counted from 0 in each function
+  splb_k: Str = ""   # and which pass made them (L lfl_inline, S sps_inline, G s_parmap)
   lsh_ids: {Int: Bool} = {}     # the s.split() calls of split helpers written in place (lsh_inline): an argument not a Str is reported as at the call
   hold_lets: {Int: Bool} = {}   # let/var x = T(...) whose fields may hold views (hold_ok)
   hold_lit: Int = 0          # the struct literal being made for such a let (field_inits)

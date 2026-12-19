@@ -521,6 +521,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # the copies and functions this one makes)
   let pi = g.pre_cur
   g.pre_cur = -1
+  g.splb_n = 0   # (and split batches, spl_batch_core)
   g.tmpn = 0   # (temporaries are numbered within a function, so a change to one leaves the others' C as it was)
   # (and the names it makes for C of its own: fname_seq)
   let s_fcur = g.fcur
@@ -5553,8 +5554,11 @@ fn lfl_inline(var g: G, var items: [Node]):
   if g.split_user: return
   # (VU_WORKLOAD=off: the lists as written, as for stream_pair in c4_stmt.vu)
   if g.workload_off: return
+  g.splb_k = "L"
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): lfl_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1):
+      g.splb_n = 0
+      lfl_block(&g, &items[i].kids[1])
 
 # T.len == 0 or T.endswith(SEP)
 fn lfl_ends_cond(var g: G, t: Str, sep: Node, line: Int) -> Node:
@@ -6107,8 +6111,10 @@ fn spl_batch_core(var g: G, st: Node, tr: [Node], body: [Node], line: Int) -> No
   let t = e.kids[0].kids[0].name + ""
   var seplen = 0
   if e.kids.len == 2: seplen = text_of(e.kids[1].kids[0]).len
-  # (named by the split's own node, not a counter: a build in parts makes these in another order)
-  let n = "{st.id}" if st.id >= 0 else "n{-st.id}"
+  # (numbered within the function and the pass, in source order: the same in a build in parts, and
+  # an edit elsewhere leaves this function's names, and its C, as they were)
+  let n = "{g.splb_k}{g.splb_n}"
+  g.splb_n += 1
   let pn = "splb__P{n}"
   let mn = "splb__M{n}"
   let en = "splb__E{n}"
@@ -6197,8 +6203,11 @@ fn spl_batch_form(e: Node) -> Bool:
 fn sps_inline(var g: G, var items: [Node]):
   if g.workload_off: return
   if g.split_user: return
+  g.splb_k = "S"
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): sps_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1):
+      g.splb_n = 0
+      sps_block(&g, &items[i].kids[1])
 
 fn sps_block(var g: G, var b: Node):
   for j in 0..b.kids.len: sps_block(&g, &b.kids[j])
