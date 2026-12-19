@@ -1,0 +1,26 @@
+# attack: Int limits through a tried fold: terms of +-2^62 alternating (the bound fails though no partial sum overflows: the checked rerun gives the same sum), a sum that ends exactly at the largest Int, a start at the largest Int with an empty list and with a list of zeros, and a - E fold whose term is the smallest Int (0 - E overflows: the rerun subtracts it from a negative start, which fits)
+# expect: output 0 9223372036854775807 9223372036854775807 9223372036854775807 9223372036854775807
+fn fold(xs: [Int], init: Int, f: fn(Int, Int) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn main():
+  let big = 4611686018427387904
+  var alt: [Int] = []
+  for i in 0..10000:
+    alt.push(big if i % 2 == 0 else 0 - big)
+  let one = 1
+  let a = fold(alt, 0, fn(s, x) => s + x * one)
+  var parts: [Int] = []
+  for i in 0..7:
+    parts.push(1317624576693539401)
+  let b = fold(parts, 0, fn(s, x) => s + x * one)
+  var none: [Int] = []
+  let c = fold(none, 9223372036854775807, fn(s, x) => s + x * one)
+  var zeros = [0] * 5000
+  let d = fold(zeros, 9223372036854775807, fn(s, x) => s + x * one)
+  var mins: [Int] = [-9223372036854775807 - 1]
+  let e = fold(mins, -9223372036854775807 - 1 + 9223372036854775807, fn(s, x) => s - x * one)
+  print("{a} {b} {c} {d} {e}")

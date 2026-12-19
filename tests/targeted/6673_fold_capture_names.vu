@@ -1,0 +1,30 @@
+# attack: names: the closure's parameters are named as the fold's own locals (x, acc), a capture is named as the fold's accumulator (acc), and a capture is a local hiding a top-level constant (K): the closure computed in place must read the captured values, never the fold's variables or the constant
+# expect: output 1500500 500500 1001000 6000 2500 501500
+const K = 1000
+
+fn fold(xs: [Int], init: Int, f: fn(Int, Int) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn sum_by(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push(i + 1)
+  let a = fold(xs, 0, fn(acc, x) => acc + x * 3 - 1)
+  let acc = 1
+  let b = fold(xs, 0, fn(s, x) => s + x * acc)
+  let c = fold(xs, 0, fn(x, y) => x + y * 2)
+  let K = 6
+  let d = sum_by(xs, fn(x) => K)
+  let s = 3
+  let e = sum_by(xs, fn(x) => s - (x % 2))
+  let f = fold(xs, 1000, fn(t, x) => t + x)
+  print("{a} {b} {c} {d} {e} {f}")
