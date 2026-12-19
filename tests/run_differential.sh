@@ -56,7 +56,13 @@ one() {
   rm -rf "$work"
   if [ $same -eq 1 ]; then echo "OK    $f"; else echo "DIFF  $f"; echo "      $why"; fi
 }
-if [ "${1:-}" = --one ]; then one "$2" > "$3"; exit 0; fi
+# (VU_SHARD_LOG=DIR: each program's seconds into DIR/run_differential.sh.tsv, for tests/shard_times)
+if [ "${1:-}" = --one ]; then
+  t0=$SECONDS; s0=$(date +%s.%N 2>/dev/null)
+  one "$2" > "$3"
+  [ -n "${VU_SHARD_LOG:-}" ] && printf '%s\t%s\n' "${2%%|*}" "$(awk -v a="$s0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.2f", b - a}')" >> "$VU_SHARD_LOG/run_differential.sh.tsv"
+  exit 0
+fi
 
 work=$(mktemp -d)
 progs=()
@@ -74,15 +80,22 @@ progs+=("../examples/json.vu|$work/doc.json 1")
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 jobs=${VU_DIFF_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
 mkdir -p "$work/res"
+# (by measured time when tests/shard_times has the suite's: shard.py; else every Nth program)
+bytime=0
+if [ "$sn" != 1 ] && printf '%s\n' "${progs[@]%%|*}" | python3 shard.py run_differential.sh "$si" "$sn" > "$work/mine" 2>/dev/null; then bytime=1; fi
+mine() {
+  if [ $bytime = 1 ]; then grep -qxF "${1%%|*}" "$work/mine"
+  else [ $(( ($2 - 1) % sn + 1 )) -eq "$si" ]; fi
+}
 i=0
 for entry in "${progs[@]}"; do
-  i=$((i+1)); [ $(( (i - 1) % sn + 1 )) -eq "$si" ] || continue
+  i=$((i+1)); mine "$entry" "$i" || continue
   printf '%s\0%s\0' "$entry" "$work/res/$i"
 done | xargs -0 -n 2 -P "$jobs" "$self" --one
 pass=0; fail=0; warn=0
 i=0
 for entry in "${progs[@]}"; do
-  i=$((i+1)); [ $(( (i - 1) % sn + 1 )) -eq "$si" ] || continue
+  i=$((i+1)); mine "$entry" "$i" || continue
   r=$(cat "$work/res/$i" 2>/dev/null)
   [ -n "$r" ] || r="DIFF  ${entry%%|*} (the runner itself failed)"
   echo "$r" | grep -v '^OK'

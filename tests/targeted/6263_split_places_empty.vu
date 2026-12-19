@@ -1,0 +1,24 @@
+# attack: packed places of empty and blank texts, empty pieces at both ends of a separator split, a piece at the very end, measured and read through helpers
+# expect: output 0 0 1 0 4 0 2 0 3 | 1 1 2
+fn n(tk: [Str]) -> Int:
+  return tk.len
+
+fn at(tk: [Str], i: Int) -> Int:
+  return tk[i].len
+
+fn main(os: Os):
+  let pad = os.env("VU_NOT_SET_6263")
+  let e = pad + ""
+  let a = e.split()
+  let b = (pad + "   \t\n  ").split()
+  let c = pad + ""
+  let cs = c.split(",")
+  let d = pad + ",,x,"
+  let ds = d.split(",")
+  let f = pad + "a  "
+  let fs = f.split("  ")
+  let g = pad + "xyz"
+  let gs = g.split("xyz")
+  let h = pad + "  q"
+  let hs = h.split()
+  print("{a.len} {n(b)} {n(cs)} {at(cs, 0)} {n(ds)} {at(ds, 0) + ds[1].len + at(ds, 3)} {n(fs)} {at(fs, 1)} {at(ds, 2) + n(gs) + gs[1].len} | {hs.len} {at(hs, 0)} {n(gs)}")

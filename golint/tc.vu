@@ -114,6 +114,9 @@ type Pk:
   wnodes: [Int] = []
   wpos: [Int] = []
   wsize: [Int] = []
+  # (a target package's identifiers no scope declares, in a file without dot imports or cgo: names the
+  # go command rejects as undefined; main.lint_one runs no type-dependent linter on such a package)
+  undef: [Int] = []
 
 type Prog:
   pk: [Pk]
@@ -209,6 +212,7 @@ type Prog:
   xtest_of: Str = ""  # the package the target external test package tests: imported with its in-package test files
   xdeps: {Str: Int} = {}    # (imports_xtest's answers for xtest_of: 1 imports it, 0 doesn't)
   pimps: {Str: [Str]} = {}  # (imports_xtest: a module package's imports, by its non-test files)
+  ddeep: {Str: Bool} = {}   # (deep_import: whether a module package nests deep, itself or an import)
   tp_depth: Int = 0   # inside a generic type's declared type (named_origin): its fields are typed while T is in scope
   mod_go: Str = ""         # mod_dir/go.mod's text, read once by read_gomod (vet_g6.module_go)
   mod_go_read: Bool = false
@@ -217,7 +221,28 @@ type Prog:
   zx_words: [{Str: Int}] = []
   zx_graphs: [{Str: [Str]}] = []
   zx_ent: {Str: Float} = {}
+  quiet: Int = 0      # (> 0: a failed lookup isn't recorded in Pk.undef: composite_elems' keys of an unknown type)
   gs_rx: {Str: rx.Rx} = {}   # (gosec's regular expressions, compiled once per worker: gs_core.rx_match)
+
+# A Prog for a helper thread that lints part of g's target package (main.lint_one's split): the
+# run's shared tables, memos and settings, nothing loaded (it loads what its part asks for, as
+# another worker would).
+fn sibling(fs: Fs, g: Prog) -> Prog:
+  var h = new_prog(g.goroot, g.modcache)
+  h.facts = g.facts.share()
+  h.pfacts = g.pfacts.share()
+  for k, v in g.env: h.env[k] = v + ""
+  h.msrc = g.msrc.share()
+  h.mfile = g.mfile.share()
+  h.dsrc = g.dsrc.share()
+  h.dast = g.dast.share()
+  h.trace = g.trace
+  h.stream = g.stream
+  for t in g.tags: h.tags.push(t + "")
+  h.dcache = g.dcache + ""
+  h.dkey = g.dkey + ""
+  read_gomod(fs, &h, g.mod_dir)
+  return h
 
 fn empty_srcs() -> {Str: Str}:
   return {}
@@ -775,26 +800,86 @@ fn imports_xtest(var g: Prog, fs: Fs, path: Str) -> Bool:
   g.xdeps[path + ""] = 0
   let dir = pkg_dir(g, path, false)
   if dir.len == 0 or dir.startswith(g.goroot + "/"): return false
-  var imps: [Str] = []
-  if path in g.pimps:
-    for x in g.pimps[path]: imps.push(x + "")
-  else:
-    let dp = dep_files(&g, fs, dir, dir)
-    var seen: {Str: Bool} = {}
-    for src in dp.value.srcs:
-      for ip in file_imports(src, &g.kw):
-        if not (ip in seen):
-          seen[ip + ""] = true
-          imps.push(ip + "")
-    var cp: [Str] = []
-    for x in imps: cp.push(x + "")
-    g.pimps[path + ""] = cp
+  let imps = mod_imports(&g, fs, path, dir)
   for ip in imps:
     if path_is_std(g, ip, false): continue
     if imports_xtest(&g, fs, ip):
       g.xdeps[path + ""] = 1
       return true
   return false
+
+# The packages a module package (in dir) imports, by its non-test files (kept in g.pimps)
+fn mod_imports(var g: Prog, fs: Fs, path: Str, dir: Str) -> [Str]:
+  var imps: [Str] = []
+  if path in g.pimps:
+    for x in g.pimps[path]: imps.push(x + "")
+    return imps
+  let dp = dep_files(&g, fs, dir, dir)
+  var seen: {Str: Bool} = {}
+  for src in dp.value.srcs:
+    for ip in file_imports(src, &g.kw):
+      if not (ip in seen):
+        seen[ip + ""] = true
+        imps.push(ip + "")
+  var cp: [Str] = []
+  for x in imps: cp.push(x + "")
+  g.pimps[path + ""] = cp
+  return imps
+
+# Whether a package with sources srcs imports a package of the main module nested deeper than deep
+# (tc.nesting), directly or through others: depbody checks such a package's bodies, as deep as it
+# nests. Answered once per worker for each path (g.ddeep).
+fn deep_import(var g: Prog, fs: Fs, srcs: [Str], deep: Int) -> Bool:
+  if g.mod_path.len == 0: return false
+  for src in srcs:
+    for ip in file_imports(src, &g.kw):
+      if deep_dep(&g, fs, ip, deep): return true
+  return false
+
+fn deep_dep(var g: Prog, fs: Fs, path: Str, deep: Int) -> Bool:
+  if not (path == g.mod_path or path.startswith(g.mod_path + "/")): return false
+  if path in g.ddeep: return g.ddeep[path]
+  g.ddeep[path + ""] = false
+  let dir = pkg_dir(g, path, false)
+  if dir.len == 0 or dir.startswith(g.goroot + "/"): return false
+  let dp = dep_files(&g, fs, dir, dir)
+  var yes = dp.value.deep > deep
+  if not yes:
+    for ip in mod_imports(&g, fs, path, dir):
+      if deep_dep(&g, fs, ip, deep):
+        yes = true
+        break
+  g.ddeep[path + ""] = yes
+  return yes
+
+# Whether the main module's package at path imports itself, through others (an import cycle: the go
+# command rejects it, and golangci-lint reports only that). The facts worked out from a package's
+# bodies for its importers (ssa's pk_facts, staticcheck's pairs, contextcheck's) skip such a package:
+# working out one's would ask for its own, which a Memo refuses. Answered once for the run (pfacts, "Y").
+fn in_cycle(var g: Prog, fs: Fs, path: Str) -> Bool:
+  if g.mod_path.len == 0 or not (path == g.mod_path or path.startswith(g.mod_path + "/")): return false
+  let sh = g.pfacts.get("Y\n" + path) else cycle_answer(&g, fs, path)
+  return sh.value.get("c", 0) == 1
+
+fn cycle_answer(var g: Prog, fs: Fs, path: Str) -> {Str: Int}:
+  var out: {Str: Int} = {}
+  var seen: {Str: Bool} = {}
+  var todo: [Str] = [path + ""]
+  var first = true
+  while todo.len > 0:
+    let u = todo.pop()
+    if not first and u == path:
+      out["c"] = 1
+      return out
+    first = false
+    if u in seen: continue
+    seen[u + ""] = true
+    if not (u == g.mod_path or u.startswith(g.mod_path + "/")): continue
+    let dir = pkg_dir(g, u, false)
+    if dir.len == 0: continue
+    for ip in mod_imports(&g, fs, u, dir): todo.push(ip + "")
+  out["c"] = 0
+  return out
 
 # The import paths a file imports, read with the scanner.
 fn file_imports(src: Str, var kw: {Str: Int}) -> [Str]:
@@ -863,6 +948,9 @@ fn read_dep(fs: Fs, dir0: Str, tags: [Str], ms: Shared[{Str: Str}], mf: Memo[Str
     # (a test file of the external test package itself isn't the package's)
     if nm.endswith("_test.go") and ix.pkgname.endswith("_test"): continue
     out.ixs.push(ix)
+    if dc.len == 0:
+      let d = nesting(src)
+      if d > out.deep: out.deep = d
     out.srcs.push(src)
     out.enc.push("")
     out.paths.push(dir + "/" + nm)
@@ -1028,14 +1116,16 @@ fn ensure_file(var g: Prog, fs: Fs, pi: Int, lf: Int):
   g.pk[pi].lparsed[lf] = true
   let di = g.pk[pi].dpi
   if di >= 0 and g.dps[di].value.cfile.len > 0:
-    # (from the cache: this file's own entry, read only now that it's needed)
-    let s = fs.read(g.dps[di].value.cfile + ".{lf}") else ""
+    # (from the cache: this file's own entry, read only now that it's needed, once for the run's
+    # workers (mfile, by its absolute path): each read on its own was 6.5% of an uncached run's time
+    # on x/net, opening the same entries in ten workers)
+    let sv = g.mfile.get(g.dps[di].value.cfile + ".{lf}", fn(p) => read_src(fs, p))
     var r = Rd(0, true)
     var src = ""
-    var ok = s.len > 0 and get_str(s, &r) == g.dps[di].value.ckey + "\n{lf}"
+    var ok = sv.value.ok and sv.value.text.len > 0 and get_str(sv.value.text, &r) == g.dps[di].value.ckey + "\n{lf}"
     if ok:
-      src = get_str(s, &r)
-      ok = r.ok and add_enc(&g, pi, lf, s, r.at, src)
+      src = get_str(sv.value.text, &r)
+      ok = r.ok and add_enc(&g, pi, lf, sv.value.text, r.at, src)
     if not ok:
       # (no entry, or one that doesn't read back: the file itself)
       src = fs.read(g.dps[di].value.paths[lf]) else ""
@@ -1119,6 +1209,60 @@ type DepPkg:
   cfile: Str = ""
   ckey: Str = ""
   paths: [Str] = []
+  deep: Int = 0  # (its files' deepest nesting, tc.nesting; not for one read from the cache)
+
+# How deep the passes' recursion goes on Go source src, about: the deepest nesting of ( [ { (strings,
+# runes and comments skipped), or a twentieth of the most operators in one statement (a chain of
+# binary operators is a tree that deep)
+fn nesting(src: Str) -> Int:
+  var d = 0
+  var mx = 0
+  var ops = 0
+  var mops = 0
+  var last: Byte = ';'
+  var i = 0
+  let n = src.len
+  while i < n:
+    let ch = src[i]
+    if ch == '(' or ch == '[' or ch == '{':
+      d += 1
+      if d > mx: mx = d
+      if ch == '{': ops = 0
+      last = ch
+    elif ch == ')' or ch == ']' or ch == '}':
+      if d > 0: d -= 1
+      if ch == '}': ops = 0
+      last = ch
+    elif ch == ';':
+      ops = 0
+      last = ch
+    elif ch == '\n':
+      # (a line break ends a statement after a name, a literal or a closing bracket, as Go's semicolons)
+      if (last >= 'a' and last <= 'z') or (last >= 'A' and last <= 'Z') or (last >= '0' and last <= '9') or last == '_' or last == ')' or last == ']' or last == '}' or last == '"' or last == '`' or last == '\'': ops = 0
+    elif ch == '/' and i + 1 < n and src[i + 1] == '/':
+      while i < n and src[i] != '\n': i += 1
+      continue
+    elif ch == '/' and i + 1 < n and src[i + 1] == '*':
+      i += 2
+      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/'): i += 1
+      i += 1
+    elif ch == '"' or ch == '\'':
+      i += 1
+      while i < n and src[i] != ch and src[i] != '\n':
+        if src[i] == '\\': i += 1
+        i += 1
+      last = ch
+    elif ch == '`':
+      i += 1
+      while i < n and src[i] != '`': i += 1
+      last = ch
+    elif ch == '+' or ch == '-' or ch == '*' or ch == '/' or ch == '%' or ch == '&' or ch == '|' or ch == '^' or ch == '<' or ch == '>' or ch == '=' or ch == '!':
+      ops += 1
+      if ops > mops: mops = ops
+      last = ch
+    elif ch != ' ' and ch != '\t' and ch != '\r': last = ch
+    i += 1
+  return (mx if mx > mops / 20 else mops / 20)
 
 fn src_of(dp: DepPkg, lf: Int) -> Str:
   if lf < dp.srcs.len: return dp.srcs[lf]
@@ -1999,13 +2143,34 @@ fn expr(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, hint: Int) -> Int:
   g.pk[pi].ety[n] = t
   return t
 
+# Whether file fi of package pi has no dot import, no import "C", and imports only packages vgolint
+# loads (its names all come from the package, its imports and the universe: Pk.undef)
+fn plain_file(var g: Prog, fs: Fs, pi: Int, fi: Int) -> Bool:
+  if fi < 0 or fi >= g.pk[pi].imps.len: return false
+  var paths: [Str] = []
+  for im in g.pk[pi].imps[fi]:
+    let nmn = g.pk[pi].t.a[im]
+    if nmn > 0 and g.pk[pi].t.names[g.pk[pi].t.s[nmn]] == ".": return false
+    let pn = g.pk[pi].t.b[im]
+    if pn <= 0: return false
+    let lit = g.pk[pi].t.names[g.pk[pi].t.s[pn]]
+    if lit == "\"C\"" or lit.len < 2: return false
+    paths.push(lit[1..lit.len - 1])
+  # (and every import loaded: a package vgolint can't find may be the one declaring the name)
+  for path in paths:
+    let q = load_pkg(&g, fs, path, g.pk[pi].std)
+    if q < 0 or g.pk[q].name.len == 0: return false
+  return true
+
 fn expr1(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, hint: Int) -> Int:
   let k = g.pk[pi].t.k[n]
   if k == ast.N_IDENT:
     let nm = g.pk[pi].t.names[g.pk[pi].t.s[n]] + ""
     if nm == "_": return 0
     let o = lookup(&g, fs, pi, fi, nm)
-    if o < 0: return 0
+    if o < 0:
+      if g.pk[pi].target and g.quiet == 0 and plain_file(&g, fs, pi, fi): g.pk[pi].undef.push(n)
+      return 0
     if g.pk[pi].use[n] < 0: g.pk[pi].use[n] = o
     let ok = g.ok[o]
     if ok == O_TYPE:
@@ -2230,7 +2395,11 @@ fn composite_elems(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int, t: Int):
         set(&g, pi, key, ft, M_VALUE)
         expr(&g, fs, pi, fi, g.pk[pi].t.b[e], ft)
       else:
+        # (a key of a literal whose type isn't known may be a field name)
+        let q = u <= 0 and g.pk[pi].t.k[key] == ast.N_IDENT
+        if q: g.quiet += 1
         expr(&g, fs, pi, fi, key, kt)
+        if q: g.quiet -= 1
         expr(&g, fs, pi, fi, g.pk[pi].t.b[e], et)
     elif is_struct:
       expr(&g, fs, pi, fi, e, 0)
@@ -2621,6 +2790,11 @@ fn stmt(var g: Prog, fs: Fs, pi: Int, fi: Int, n: Int):
     var ta = -1
     if g.pk[pi].t.k[guard] == ast.N_ASSIGN:
       sym = ast.item(g.pk[pi].t, g.pk[pi].t.a[guard], 0)
+      # (`switch &a := x.(type)`: go/parser takes it, the compiler doesn't: the go command answers, as
+      # for an undefined name)
+      if g.pk[pi].t.k[sym] != ast.N_IDENT:
+        if g.pk[pi].target and plain_file(&g, fs, pi, fi): g.pk[pi].undef.push(sym)
+        sym = -1
       ta = resolve_unparen(g, pi, ast.item(g.pk[pi].t, g.pk[pi].t.b[guard], 0))
     else: ta = resolve_unparen(g, pi, g.pk[pi].t.a[guard])
     var yt = 0

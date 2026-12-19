@@ -1,0 +1,28 @@
+# attack: small literal-bound loops written out (unr_inline): continue folded true, false and unknown (the rest of the pass under if not), negative and inclusive bounds, one pass, empty and reversed ranges kept; against Python
+# expect: output 13,144,28,126,145,21,121,38,126,20,129,13,144,28,126,145,21,121,
+fn main():
+  var xs: [Int] = []
+  for i in 0..20: xs.push(i * 7 % 11)
+  var out: [Int] = []
+  for i in 1..19:
+    var t = 0
+    for d in -1..=1:
+      if d == 0: continue
+      t += xs[i + d] * (d + 2)
+    for e in 0..3:
+      if xs[i] % 3 == e: continue
+      if e == 2 or xs[i + e - 1] > 8: continue
+      t += e * 100 + xs[i - 1 + e]
+    for q in 5..6:
+      t += q
+    for z in 3..3:
+      t += 1000000
+    for z2 in 4..2:
+      t += 1000000
+    for k in 0..2:
+      if k > 5: continue
+      t -= k
+    out.push(t)
+  var s = ""
+  for v in out: s += "{v},"
+  print(s)

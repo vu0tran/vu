@@ -1,0 +1,13 @@
+# attack: copy() now takes a struct holding a Shared value (another handle), but == on it is still refused with the same message
+# expect: reject can't compare Ctx values with '==': Ctx.ro holds a Shared value (Shared[Tab]), which can't be compared
+type Tab:
+  n: Int = 0
+
+type Ctx:
+  ro: [Shared[Tab]] = []
+
+fn main():
+  var c = Ctx()
+  c.ro.push(share(Tab()))
+  let d = copy(c)
+  if c == d: print("same")

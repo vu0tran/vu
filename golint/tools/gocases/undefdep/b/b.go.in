@@ -1,0 +1,12 @@
+package b
+
+import "example.com/undefdep/a"
+
+// Use reads a.Get.
+func Use() int {
+	p := a.Get()
+	if p == nil {
+		return 0
+	}
+	return *p
+}

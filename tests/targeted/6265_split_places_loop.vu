@@ -1,0 +1,22 @@
+# attack: packed places read at affine indexes in range loops (checked once before each loop, also inside a helper over its parameter), with steps, offsets and a descending index, against Python
+# expect: output 1 2499 -1667 4162501 831 4995
+fn sum3(tk: [Str], m: Int) -> Int:
+  var s = 0
+  for k in 0..m:
+    s += (int(tk[3 * k]) else 0) - (int(tk[3 * k + 2]) else 0)
+  return s
+
+fn main():
+  var text = ""
+  for i in 0..5000: text += "{i % 7} {i}\t"
+  let t = text.split()
+  var a = 0
+  for k in 0..t.len / 2 - 1:
+    a += (int(t[2 * k + 1]) else 0) % 2
+  var b = 0
+  for k in 1..t.len / 3:
+    b += int(t[t.len - 3 * k]) else 0
+  var c = 0
+  for k in 0..t.len / 6:
+    c += int(t[6 * k + 3]) else 0
+  print("{t[4].len} {a} {sum3(t, 3333)} {c} {b % 1000} {(int(t[t.len - 1]) else 0) - 4}")

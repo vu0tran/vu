@@ -1,0 +1,22 @@
+package d
+
+import "net/http"
+
+type src struct{ c *http.Client }
+
+func (cs src) do(req *http.Request) error {
+	_, err := cs.c.Do(req)
+	return err
+}
+
+// Doer does.
+type Doer interface{ do(*http.Request) error }
+
+// Run runs.
+func Run(x Doer) error {
+	req, _ := http.NewRequest("GET", "http://x", nil)
+	return x.do(req)
+}
+
+// Make makes.
+func Make() Doer { return src{} }

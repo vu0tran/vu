@@ -1,0 +1,19 @@
+# attack: a var followed statement by statement (rp_flow): a value set in an if's branch or an elif's nested if reaches the add after it, which keeps its check and stops
+# expect: panic integer overflow
+fn main():
+  var xs = [0] * 6
+  xs[4] = 1
+  xs[5] = 2
+  var tot = 0
+  for i in 0..6:
+    var c = 0
+    if xs[i] == 0:
+      c += 1
+    elif xs[i] == 1:
+      if i > 2:
+        c = 6917529027641081856
+    else:
+      c = 2
+    c += 2305843009213693952
+    tot += c % 1000
+    print("{i} {tot}")

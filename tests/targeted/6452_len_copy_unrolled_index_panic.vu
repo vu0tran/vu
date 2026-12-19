@@ -1,0 +1,35 @@
+# attack: an index past the end inside a whole-unrolled outer loop of a length copy (5) must stop at the same line as the plain copy would
+# expect: panic index 5 out of bounds for a list of length 5
+type V:
+  p, q: Int
+
+fn mk() -> [V]:
+  return [V(1, 2), V(3, 4), V(5, 6), V(7, 8), V(9, 10)]
+
+fn g0(x: Int, y: Int) -> Int:
+  return (x * 31 + y * 17) % 61
+
+fn walk(var vs: [V], reach: Int) -> Int:
+  var t = 0
+  for i in 0..vs.len:
+    var v = vs[i]
+    for j in i + 1..vs.len:
+      v.p += vs[j].q * (j - i)
+      vs[j].q -= v.p % 3
+    let a = v.p * 2 + v.q * 3 - i
+    let b = (a * a) % 101 + (v.p - v.q) % 7 + i * i
+    let c = (b * 5 + a) % 97 - (a + b) % 11 + v.q * 2
+    let d = (c + b * a) % 89 + (c - a) % 13 + (b * c) % 7
+    let e = (d * 3 + c * 2 - b + a % 5) % 83 + (d - c + b * 2) % 17 + (a * d) % 19
+    let f = (e * e + d) % 79 - (e + c * 3) % 23 + (b * e - a) % 29 + (d * c) % 31
+    let g = (f * 7 + e * 5 - d * 3 + c) % 73 + (f - e + d - c + b - a) % 37 + (g0(a, b) + f) % 41
+    let h = (g * g + f * e) % 71 - (g + f * 2 + e * 3) % 43 + (d * g - c * f) % 47 + (a * b * c) % 53
+    t += a + b + c + d + e + f + g + h + vs[i + reach].p
+    vs[i] = v
+  return t
+
+fn main():
+  var vs = mk()
+  print("{walk(&vs, 0)}")
+  var ws = mk()
+  print("{walk(&ws, 1)}")

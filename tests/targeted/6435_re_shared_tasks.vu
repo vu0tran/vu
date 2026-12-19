@@ -1,0 +1,62 @@
+# attack: compiled patterns (DFAs, an inner literal, texts with no DFA, assertions) shared read-only by 8 tasks (a Shared list) and read by every thread of a par loop at once, and patterns compiled on par threads at the same time; std/re keeps nothing outside the Regex, so every count and total length agrees with Python's re (run under ThreadSanitizer by run_mt.sh)
+# expect: output 1801:12171 1918:13165 2035:13995 2152:14819 2269:15646 2386:16469 2503:17292 2620:18118 par 1944460 par-compiled 1944460
+import re
+
+fn pats() -> [Str]:
+  return ["\\w+@\\w+\\.com", "timeout|error", "\\b[A-Z][a-z]+Error\\b", "(\\d+)-(\\d+)", "[Ee][Rr][Rr]\\w*", "^\\d+", "x{{2,}}y?", "G104"]
+
+fn text(k: Int) -> Str:
+  var s = ""
+  for i in 0..200 + k * 13:
+    var xs = ""
+    for j in 0..i % 4: xs += "x"
+    s += "{i * k % 97}-{i} user{i}@host{k}.com SomeError timeout G104 errNo xx" + xs + "y ERR{i}\n"
+  return s
+
+fn summ(r: re.Regex, s: Str) -> [Int]:
+  let ms = re.finditer(r, s)
+  var t = 0
+  for m in ms: t += m.end - m.start
+  return [ms.len, t]
+
+fn worker(own rs: Shared[[re.Regex]], own out: Chan[Str], k: Int):
+  let s = text(k)
+  var c = 0
+  var t = 0
+  for r in rs.value:
+    let x = summ(r, s)
+    c += x[0]
+    t += x[1]
+  out.send("{k} {c}:{t}")
+
+fn main() throws:
+  var list: [re.Regex] = []
+  for p in pats(): list.push(re.compile(p)?)
+  let rs = share(list)
+  let out: Chan[Str] = chan(8)
+  for k in 0..8:
+    spawn worker(rs, out, k)
+  var got: [Str] = []
+  for k in 0..8: got.push("")
+  for k in 0..8:
+    let line = out.recv()?
+    let sp = line.find(" ")
+    let i = int(line[0..sp]) else 0
+    got[i] = line[sp + 1..line.len]
+  # every thread of a par loop reading the shared patterns, then compiling its own
+  let ps = pats()
+  var a = [0] * 64
+  var b = [0] * 64
+  par for i in 0..64:
+    let s = text(i % 8)[0..500 + i * 37]
+    let x = summ(rs.value[i % ps.len], s)
+    a[i] = x[0] * 1000 + x[1]
+    let r = re.compile(ps[i % ps.len]) else continue
+    let y = summ(r, s)
+    b[i] = y[0] * 1000 + y[1]
+  var pa = 0
+  var pb = 0
+  for i in 0..64:
+    pa += a[i]
+    pb += b[i]
+  print(" ".join(got) + " par {pa} par-compiled {pb}")

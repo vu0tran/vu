@@ -1,0 +1,38 @@
+# attack: DFA states with more than 62 threads alive (70 alternatives sharing a prefix, 65 bounded repeats, a repeat of 70 optional parts): those states step each class by itself instead of grouping classes by which threads take them; search (with a group) and finditer agree with Python's re
+# expect: output 0:3 26 98 0:3 298:301 / 0:3,0:3 25 95 0:3 298:301 / 0:3 56 214 0:3 298:301 / 0:3 32 271 0:3 298:301 / 0:3 6 18 0:3 298:301
+import re
+
+fn spans(r: re.Regex, m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  for k in 1..r.ngroups + 1:
+    parts.push("{m.groups[2 * k - 2]}:{m.groups[2 * k - 1]}")
+  return ",".join(parts)
+
+fn one(pat: Str, s: Str, ops: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var out: [Str] = []
+  if ops.find("s") >= 0:
+    if m = re.search(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("p") >= 0:
+    if m = re.prefix(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("f") >= 0:
+    if m = re.fullmatch(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("i") >= 0:
+    let ms = re.finditer(r, s)
+    var tot = 0
+    for m in ms: tot += m.end - m.start
+    if ms.len == 0: out.push("{ms.len} {tot} -")
+    else: out.push("{ms.len} {tot} {ms[0].start}:{ms[0].end} {ms[ms.len - 1].start}:{ms[ms.len - 1].end}")
+  return " ".join(out)
+
+fn main():
+  var out: [Str] = []
+  out.push(one("(?:k0x|k1x|k2x|k3x|k4x|k5x|k6x|k7x|k8x|k9x|k10x|k11x|k12x|k13x|k14x|k15x|k16x|k17x|k18x|k19x|k20x|k21x|k22x|k23x|k24x|k25x|k26x|k27x|k28x|k29x|k30x|k31x|k32x|k33x|k34x|k35x|k36x|k37x|k38x|k39x|k40x|k41x|k42x|k43x|k44x|k45x|k46x|k47x|k48x|k49x|k50x|k51x|k52x|k53x|k54x|k55x|k56x|k57x|k58x|k59x|k60x|k61x|k62x|k63x|k64x|k65x|k66x|k67x|k68x|k69x)", "k0x k0y k3x k3y k6x k6y k9x k9y k12x k12y k15x k15y k18x k18y k21x k21y k24x k24y k27x k27y k30x k30y k33x k33y k36x k36y k39x k39y k42x k42y k45x k45y k48x k48y k51x k51y k54x k54y k57x k57y k60x k60y k63x k63y k66x k66y k69x k69y k72x k72y k75x k75y k78x k78y k81x k81y k84x k84y k87x k87y kk k7xk8x\n", "si"))
+  out.push(one("(k0x|k1x|k2x|k3x|k4x|k5x|k6x|k7x|k8x|k9x|k10x|k11x|k12x|k13x|k14x|k15x|k16x|k17x|k18x|k19x|k20x|k21x|k22x|k23x|k24x|k25x|k26x|k27x|k28x|k29x|k30x|k31x|k32x|k33x|k34x|k35x|k36x|k37x|k38x|k39x|k40x|k41x|k42x|k43x|k44x|k45x|k46x|k47x|k48x|k49x|k50x|k51x|k52x|k53x|k54x|k55x|k56x|k57x|k58x|k59x|k60x|k61x|k62x|k63x|k64x|k65x|k66x|k67x|k68x|k69x)\\b", "k0x k0y k3x k3y k6x k6y k9x k9y k12x k12y k15x k15y k18x k18y k21x k21y k24x k24y k27x k27y k30x k30y k33x k33y k36x k36y k39x k39y k42x k42y k45x k45y k48x k48y k51x k51y k54x k54y k57x k57y k60x k60y k63x k63y k66x k66y k69x k69y k72x k72y k75x k75y k78x k78y k81x k81y k84x k84y k87x k87y kk k7xk8x\n", "si"))
+  out.push(one("(?:k0|k1|k2|k3|k4|k5|k6|k7|k8|k9|k10|k11|k12|k13|k14|k15|k16|k17|k18|k19|k20|k21|k22|k23|k24|k25|k26|k27|k28|k29|k30|k31|k32|k33|k34|k35|k36|k37|k38|k39|k40|k41|k42|k43|k44|k45|k46|k47|k48|k49|k50|k51|k52|k53|k54|k55|k56|k57|k58|k59|k60|k61|k62|k63|k64|k65|k66|k67|k68|k69|k70|k71|k72|k73|k74|k75|k76|k77|k78|k79)[xy]", "k0x k0y k3x k3y k6x k6y k9x k9y k12x k12y k15x k15y k18x k18y k21x k21y k24x k24y k27x k27y k30x k30y k33x k33y k36x k36y k39x k39y k42x k42y k45x k45y k48x k48y k51x k51y k54x k54y k57x k57y k60x k60y k63x k63y k66x k66y k69x k69y k72x k72y k75x k75y k78x k78y k81x k81y k84x k84y k87x k87y kk k7xk8x\n", "si"))
+  out.push(one("(?:k.{{0,0}}x|k.{{0,1}}x|k.{{0,2}}x|k.{{0,3}}x|k.{{0,4}}x|k.{{0,5}}x|k.{{0,6}}x|k.{{0,7}}x|k.{{0,8}}x|k.{{0,9}}x|k.{{0,10}}x|k.{{0,11}}x|k.{{0,12}}x|k.{{0,13}}x|k.{{0,14}}x|k.{{0,15}}x|k.{{0,16}}x|k.{{0,17}}x|k.{{0,18}}x|k.{{0,19}}x|k.{{0,20}}x|k.{{0,21}}x|k.{{0,22}}x|k.{{0,23}}x|k.{{0,24}}x|k.{{0,25}}x|k.{{0,26}}x|k.{{0,27}}x|k.{{0,28}}x|k.{{0,29}}x|k.{{0,30}}x|k.{{0,31}}x|k.{{0,32}}x|k.{{0,33}}x|k.{{0,34}}x|k.{{0,35}}x|k.{{0,36}}x|k.{{0,37}}x|k.{{0,38}}x|k.{{0,39}}x|k.{{0,40}}x|k.{{0,41}}x|k.{{0,42}}x|k.{{0,43}}x|k.{{0,44}}x|k.{{0,45}}x|k.{{0,46}}x|k.{{0,47}}x|k.{{0,48}}x|k.{{0,49}}x|k.{{0,50}}x|k.{{0,51}}x|k.{{0,52}}x|k.{{0,53}}x|k.{{0,54}}x|k.{{0,55}}x|k.{{0,56}}x|k.{{0,57}}x|k.{{0,58}}x|k.{{0,59}}x|k.{{0,60}}x|k.{{0,61}}x|k.{{0,62}}x|k.{{0,63}}x|k.{{0,64}}x)", "k0x k0y k3x k3y k6x k6y k9x k9y k12x k12y k15x k15y k18x k18y k21x k21y k24x k24y k27x k27y k30x k30y k33x k33y k36x k36y k39x k39y k42x k42y k45x k45y k48x k48y k51x k51y k54x k54y k57x k57y k60x k60y k63x k63y k66x k66y k69x k69y k72x k72y k75x k75y k78x k78y k81x k81y k84x k84y k87x k87y kk k7xk8x\n", "si"))
+  out.push(one("(?:k\\d?){{1,70}}x", "k0x k0y k3x k3y k6x k6y k9x k9y k12x k12y k15x k15y k18x k18y k21x k21y k24x k24y k27x k27y k30x k30y k33x k33y k36x k36y k39x k39y k42x k42y k45x k45y k48x k48y k51x k51y k54x k54y k57x k57y k60x k60y k63x k63y k66x k66y k69x k69y k72x k72y k75x k75y k78x k78y k81x k81y k84x k84y k87x k87y kk k7xk8x\n", "si"))
+  print(" / ".join(out))

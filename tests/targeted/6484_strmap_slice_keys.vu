@@ -1,0 +1,39 @@
+# attack: slices and split pieces as keys (views into a bigger string), counted, looked up and removed, and looked up by owned copies of the same text
+# expect: output -3432702222252230184
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn count_words(text: Str) -> {Str: Int}:
+  var c: {Str: Int} = {}
+  for w in text.split(" "):
+    c[w] = c.get(w, 0) + 1
+  return c
+
+# slices and split pieces as keys (views into a bigger string): inserted, looked up, counted, removed,
+# with owned copies of the same text looking them up
+fn main():
+  var text = ""
+  for i in 0..3000:
+    text += "w{(i * 37) % 401}x{i % 7} "
+  text += "end"
+  let c = count_words(text)
+  var h = mix(0, c.len)
+  for k, v in c: h = mix(mix(h, k.len), v)
+  var m: {Str: Int} = {}
+  for i in 0..text.len - 20:
+    if i % 3 == 0:
+      let k = text[i..i + 1 + i % 19]
+      m[k] = m.get(k, 0) + i
+  h = mix(h, m.len)
+  for i in 0..text.len - 20:
+    if i % 5 == 0:
+      let k = text[i..i + 1 + i % 23]
+      if k in m:
+        h = mix(h, m[k])
+        if i % 2 == 0: m.remove(k)
+  for i in 0..600:
+    let owned = "w{i % 401}x{i % 7} " + ""
+    h = mix(h, m.get(owned, -1))
+    h = mix(h, c.get(owned[0..owned.len - 1], -1))
+  for k, v in m: h = mix(mix(h, k.len), v)
+  print("{h}")

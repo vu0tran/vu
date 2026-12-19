@@ -1,0 +1,42 @@
+# attack: two grids kept at a byte, swapped every generation, read by a par loop and by loops the compiler may run on threads after each swap (the chunks must see the swapped headers), the rows printed by a loop that builds a string
+# expect: output 4477767 885410946
+fn main():
+  let h = 120
+  let w = 90
+  var cur: [Int] = [0] * (h * w)
+  var nxt: [Int] = [0] * (h * w)
+  var seed = 7
+  for i in 0..h * w:
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    cur[i] = 1 if (seed >> 16) % 3 == 0 else 0
+  var trace = 0
+  for gen in 0..25:
+    var cnt: [Int] = [0] * (h * w)
+    par for i in 0..h * w:
+      cnt[i] = cur[i] * 2
+    for r in 0..h:
+      for c in 0..w:
+        let up = ((r + h - 1) % h) * w
+        let dn = ((r + 1) % h) * w
+        let lf = (c + w - 1) % w
+        let rt = (c + 1) % w
+        let s = cur[up + lf] + cur[up + c] + cur[up + rt] + cur[r * w + lf] + cur[r * w + rt] + cur[dn + lf] + cur[dn + c] + cur[dn + rt]
+        if s == 3 or (s == 2 and cnt[r * w + c] == 2):
+          nxt[r * w + c] = 1
+        else:
+          nxt[r * w + c] = 0
+    swap(&cur, &nxt)
+    var rowsum: [Int] = [0] * h
+    for r in 0..h:
+      var k = 0
+      for c in 0..w: k += cur[r * w + c] * (c + 1)
+      rowsum[r] = k
+    for x in rowsum: trace = (trace * 31 + x) % 1000000007
+  var out = ""
+  for r in 0..h:
+    for c in 0..w:
+      out += "#" if cur[r * w + c] == 1 else "."
+    out += "\n"
+  var hsh = 0
+  for b in out.codes(): hsh = (hsh * 131 + b) % 1000000007
+  print("{trace} {hsh}")

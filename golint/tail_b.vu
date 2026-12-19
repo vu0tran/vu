@@ -23,6 +23,7 @@ import time
 import tail_b2
 import gosmo_data
 import exstruct
+import exstruct4
 import dupl
 import dupword
 import errchkjson
@@ -30,7 +31,7 @@ import proc
 from tail_core import L
 
 fn names() -> [Str]:
-  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gosmopolitan", "exhaustruct_v5", "dupl", "dupword", "decorder", "embeddedstructfieldcheck", "errchkjson", "containedctx"]
+  return ["gochecknoinits", "mnd", "importas", "makezero", "forcetypeassert", "goprintffuncname", "gocheckcompilerdirectives", "gochecknoglobals", "godox", "funcorder", "exptostd", "fatcontext", "gochecksumtype", "godoclint", "goheader", "gomoddirectives", "gomodguard_v2", "gomodguard", "gosmopolitan", "exhaustruct_v5", "exhaustruct", "dupl", "dupword", "decorder", "embeddedstructfieldcheck", "errchkjson", "containedctx"]
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], var issues: [pkg.Issue]):
   var l = L(pi, [])
@@ -50,8 +51,10 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, nodes: [Int], va
   if cfg.is_enabled(c, "godoclint"): godoclint(g, fs, &l, p, c)
   if cfg.is_enabled(c, "goheader"): goheader(g, fs, &l, p, c)
   if cfg.is_enabled(c, "gomodguard_v2"): tail_b2.gomodguard_v2(fs, g, &l, p, c)
+  if cfg.is_enabled(c, "gomodguard"): tail_b2.gomodguard(fs, g, &l, p, c)
   if cfg.is_enabled(c, "gosmopolitan"): gosmopolitan(g, &l, c)
   if cfg.is_enabled(c, "exhaustruct_v5"): exstruct.exhaustruct(&g, fs, &l, p, c)
+  if cfg.is_enabled(c, "exhaustruct"): exstruct4.run(&g, fs, &l, p, c)
   if cfg.is_enabled(c, "dupl"): dupl.dupl(g, &l, p, c)
   if cfg.is_enabled(c, "dupword"): dupword.dupword(g, &l, p, c)
   if cfg.is_enabled(c, "decorder"): tail_b2.decorder(g, &l, p, c)
@@ -1772,7 +1775,7 @@ fn gdl_unused_links(text: Str) -> [Str]:
     if not d.lused[i]: out.push(d.ltext[i] + "")
   return out
 
-fn gdl_match_name(text: Str, sym: Str) -> Bool:
+fn gdl_match_name(x: rx.Rx, text: Str, sym: Str) -> Bool:
   var head = text
   let nl = head.find("\n")
   if nl >= 0: head = head[0..nl]
@@ -1782,7 +1785,6 @@ fn gdl_match_name(text: Str, sym: Str) -> Bool:
   let tb = head.find("\t")
   if tb >= 0: head = head[0..tb]
   if head == sym: return true
-  let x = rx.compile("^(?:(A|a|AN|An|an|THE|The|the) )?(?P<symbol_name>.+?)\\b")
   if r = x.r:
     if m = re.search(r, text):
       if gs = re.group(m, text, 2): return gs == sym
@@ -1961,13 +1963,14 @@ fn godoclint(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
           has = has or (dc.trailing >= 0 and docs[dc.trailing].text != "") or (dc.parent >= 0 and docs[dc.parent].text != "")
         if not has: l.out.push(pkg.Issue(f.fi, dc.pos, L_, "symbol should have a godoc (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
   if "start-with-name" in on:
+    let swn_rx = rx.compile("^(?:(A|a|AN|An|an|THE|The|the) )?(?P<symbol_name>.+?)\\b")
     for f in files:
       if not gdl_file_ok(p, f, gc.tests.get("start-with-name", false), "start-with-name"): continue
       for dc in f.decls:
         if (not gdl_exported(dc) and not swn_private) or dc.name == "_" or dc.doc < 0: continue
         let d = docs[dc.doc]
         if d.text == "" or gdl_doc_off(d, "start-with-name") or dc.multi_name or gdl_has_deprecated(d.text): continue
-        if gdl_match_name(d.text, dc.name): continue
+        if gdl_match_name(swn_rx, d.text, dc.name): continue
         l.out.push(pkg.Issue(f.fi, d.pos, L_, "godoc should start with symbol name (" + go_quote(dc.name) + ")", l.out.len, -1, "", false, ""))
   if "deprecated" in on:
     var seen: {Int: Bool} = {}
@@ -2174,10 +2177,10 @@ fn gdl_stdlib(g: tc.Prog, var l: L, p: pkg.Pkg, docs: [GdlDoc], ds: [Int]):
       if found[k] > 1: cnt = " ({found[k]} instances)"
       l.out.push(pkg.Issue(d.fi, d.pos, "godoclint", "text " + go_quote(k) + " should be replaced with " + go_quote("[" + k + "]") + " to link to stdlib " + title + cnt, l.out.len, -1, "", false, ""))
 
-# What the linters need from the outside world, read once before the run (main): the time (goheader's
-# {{year}}), kept in the config tree
+# What the linters need from the outside world, read once before the run (main): the year (goheader's
+# {{year}}), kept in the config tree (the year alone: the tree is part of the result cache's keys)
 fn prepare(os: Os, var c: cfg.Cfg):
-  doc.set_path(&c.d, "x-vgolint.now", "{int(os.time())}")
+  doc.set_path(&c.d, "x-vgolint.year", time.iso(float(int(os.time())))[0..4])
 
 # ---- goheader (denis-tingaikin/go-header v0.5.0)
 
@@ -2379,8 +2382,7 @@ fn goheader(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg):
     let path = tp.replace("${{base-path}}", c.base).replace("${{config-path}}", c.cfg_dir)
     let tsrc = fs.read(cfg.abs_path(c.cwd, path)) else return
     tmpl = tsrc.strip()
-  let now = doc.int_of(c.d, doc.at(c.d, c.d.root, "x-vgolint.now"), 0)
-  let year = time.iso(float(now))[0..4]
+  let year = doc.str_of(c.d, doc.at(c.d, c.d.root, "x-vgolint.year"), time.iso(0.0)[0..4])
   var vals: {Str: GhVal} = {}
   vals["year-range"] = GhVal(true, "((20\\d\\d\\-{{{{YEAR}}}})|({{{{YEAR}}}}))", "")
   vals["year"] = GhVal(false, year, "")

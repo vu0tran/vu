@@ -1,0 +1,1413 @@
+# go-ruleguard v0.4.5's loading of a rules file, as go-critic's ruleguard checker (v0.15.0) does it
+# for golangci-lint: the file parsed and checked (ir_utils.convertAST; the type check is reduced to
+# what decides the outcome here: every import must be importable from the current module, and the
+# matcher functions are found by their parameter's type `<dsl>.Matcher`), converted to the IR
+# (irconv: rule groups, //doc: pragmas, local macro functions, Import/ImportAs, the
+# Match/MatchComment/Where/Suggest/Report/At chains, filter expressions with their constant
+# arguments) and loaded (ir_loader: the group filter, filters compiled, patterns compiled by
+# rg_gogrep, each rule filed under the node tags it can match). Errors are worded as ruleguard's.
+# Rules files with Go functions of their own (quasigo filters, Do, bundles imported by init) are
+# not supported: `unsupported` is set and the checker is reported as skipped.
+
+import ast
+import parse
+import scan
+import perr
+import tc
+import rx
+import resyntax
+import rg_gogrep
+import rg_data
+from scan import T_INT, T_FLOAT, T_CHAR, T_STRING, T_ADD, T_SUB, T_LAND, T_LOR, T_EQL, T_NEQ, T_GTR, T_LSS, T_GEQ, T_LEQ, T_NOT, T_DEFINE
+from scan import K_IMPORT, K_CONST, K_VAR
+
+# ---- filter operations (ir.FilterOp)
+
+const F_INVALID = 0
+const F_NOT = 1
+const F_AND = 2
+const F_OR = 3
+const F_EQ = 4
+const F_NEQ = 5
+const F_GT = 6
+const F_LT = 7
+const F_GTEQ = 8
+const F_LTEQ = 9
+const F_ADDRESSABLE = 10
+const F_COMPARABLE = 11
+const F_PURE = 12
+const F_CONST = 13
+const F_CONST_SLICE = 14
+const F_TEXT = 15
+const F_LINE = 16
+const F_VALUE_INT = 17
+const F_TYPE_SIZE = 18
+const F_TYPE_HAS_POINTERS = 19
+const F_VAR_FILTER = 20
+const F_NODE_IS = 21
+const F_OBJECT_IS = 22
+const F_OBJECT_IS_GLOBAL = 23
+const F_OBJECT_IS_VARIADIC = 24
+const F_TYPE_IS = 25
+const F_TYPE_IDENTICAL = 26
+const F_TYPE_UNDERLYING_IS = 27
+const F_TYPE_OF_KIND = 28
+const F_TYPE_UNDERLYING_OF_KIND = 29
+const F_TYPE_CONVERTIBLE = 30
+const F_TYPE_ASSIGNABLE = 31
+const F_TYPE_IMPLEMENTS = 32
+const F_TYPE_HAS_METHOD = 33
+const F_TEXT_MATCHES = 34
+const F_CONTAINS = 35
+const F_DEADCODE = 36
+const F_GOVER_EQ = 37
+const F_GOVER_LT = 38
+const F_GOVER_GT = 39
+const F_GOVER_LE = 40
+const F_GOVER_GE = 41
+const F_FILE_IMPORTS = 42
+const F_FILE_PKGPATH_MATCHES = 43
+const F_FILE_NAME_MATCHES = 44
+const F_FUNC_REF = 45
+const F_STRING = 46
+const F_INT = 47
+const F_PARENT_IS = 48
+const F_SINK_TYPE_IS = 49
+
+fn op_name(op: Int) -> Str:
+  let names = ["Invalid", "Not", "And", "Or", "Eq", "Neq", "Gt", "Lt", "GtEq", "LtEq", "VarAddressable", "VarComparable", "VarPure", "VarConst", "VarConstSlice", "VarText", "VarLine", "VarValueInt", "VarTypeSize", "VarTypeHasPointers", "VarFilter", "VarNodeIs", "VarObjectIs", "VarObjectIsGlobal", "VarObjectIsVariadicParam", "VarTypeIs", "VarTypeIdenticalTo", "VarTypeUnderlyingIs", "VarTypeOfKind", "VarTypeUnderlyingOfKind", "VarTypeConvertibleTo", "VarTypeAssignableTo", "VarTypeImplements", "VarTypeHasMethod", "VarTextMatches", "VarContains", "Deadcode", "GoVersionEq", "GoVersionLessThan", "GoVersionGreaterThan", "GoVersionLessEqThan", "GoVersionGreaterEqThan", "FileImports", "FilePkgPathMatches", "FileNameMatches", "FilterFuncRef", "String", "Int", "RootNodeParentIs", "RootSinkTypeIs"]
+  return names[op] + ""
+
+fn is_binary(op: Int) -> Bool:
+  return op >= F_AND and op <= F_LTEQ
+
+fn is_basic_lit(op: Int) -> Bool:
+  return op == F_STRING or op == F_INT
+
+fn has_var(op: Int) -> Bool:
+  return op >= F_ADDRESSABLE and op <= F_CONTAINS
+
+# ---- the rule set
+
+# typematch patterns (an arena): op, value, string values, sub-patterns
+const TM_BUILTIN = 0
+const TM_POINTER = 1
+const TM_VAR = 2
+const TM_VAR_SEQ = 3
+const TM_SLICE = 4
+const TM_ARRAY = 5
+const TM_MAP = 6
+const TM_CHAN = 7
+const TM_FUNC_NOSEQ = 8
+const TM_FUNC = 9
+const TM_STRUCT_NOSEQ = 10
+const TM_STRUCT = 11
+const TM_ANY_IFACE = 12
+const TM_NAMED = 13
+
+type Rule:
+  group: Int
+  line: Int
+  pat: rg_gogrep.Pat
+  msg: Str
+  sugg: Str
+  loc: Str
+  filter: Int        # -1: none
+
+type CRule:
+  group: Int
+  line: Int
+  re: rx.Rx
+  src: Str           # the pattern
+  names: [Str]       # its groups' names ("" unnamed), when it has groups
+  groups: Bool
+  msg: Str
+  sugg: Str
+  loc: Str
+  filter: Int
+
+type RS:
+  gname: [Str]
+  gfile: [Str]
+  gline: [Int]
+  rules: [Rule]
+  by_tag: {Int: [Int]}
+  crules: [CRule]
+  # filters (the IR's expressions, compiled): op, source text, line, string value (a variable's name,
+  # a string), int value, arguments
+  fop: [Int]
+  fsrc: [Str]
+  fline: [Int]
+  fsv: [Str]
+  fiv: [Int]
+  fargs: [[Int]]
+  # compiled parts: a regexp, a typematch pattern root, a node tag, a type (as text), a gogrep pattern,
+  # an object kind, the operator of a comparison (scan token), the rhs constant
+  frx: {Int: rx.Rx}
+  ftm: {Int: Int}
+  ftag: {Int: Int}
+  ftype: {Int: Str}
+  fpat: {Int: rg_gogrep.Pat}
+  fkind: {Int: Str}
+  ftok: {Int: Int}
+  fgover: {Int: Int}
+  # typematch arena
+  tmop: [Int]
+  tmi: [Int]
+  tms: [Str]
+  tms2: [Str]
+  tmsub: [[Int]]
+  # (the names of std packages ruleguard's itab starts with)
+  unsupported: Bool
+  why: Str
+
+fn new_rs() -> RS:
+  return RS([], [], [], [], {}, [], [], [], [], [], [], [], {}, {}, {}, {}, {}, {}, {}, {}, [], [], [], [], [], false, "")
+
+# ---- the rules file's IR
+
+type IRule:
+  line: Int
+  pats: [Str]
+  plines: [Int]
+  comment: Bool
+  report: Str
+  sugg: Str
+  has_do: Bool
+  where: Int
+  loc: Str
+
+type IGroup:
+  line: Int
+  name: Str
+  mname: Str
+  tags: [Str]
+  imp_names: [Str]
+  imp_paths: [Str]
+  rules: [IRule]
+
+type Macro:
+  name: Str
+  params: [Str]
+  tmpl: Int
+
+type Conv:
+  t: ast.Ast
+  src: Str
+  file: Str
+  err: Str
+  dsl: Str
+  consts: {Str: Int}       # file-level constants: name -> value expression
+  groups: [IGroup]
+  macros: [Macro]
+  mname: Str
+  rs: RS                   # the filter arena being filled
+  unsupported: Bool
+
+fn line_of(src: Str, pos: Int) -> Int:
+  var n = 1
+  var i = 0
+  while i < pos and i < src.len:
+    if src[i] == '\n': n += 1
+    i += 1
+  return n
+
+fn ck(c: Conv, n: Int) -> Int:
+  if n <= 0: return 0
+  return c.t.k[n]
+
+fn cname(c: Conv, n: Int) -> Str:
+  return c.t.names[c.t.s[n]] + ""
+
+fn its(c: Conv, l: Int) -> [Int]:
+  return ast.items(c.t, l)
+
+fn cerr(var c: Conv, n: Int, msg: Str):
+  if c.err.len == 0: c.err = c.file + ":{line_of(c.src, c.t.pos[n])}: " + msg
+
+fn unparen(c: Conv, n: Int) -> Int:
+  var x = n
+  while ck(c, x) == ast.N_PAREN: x = c.t.a[x]
+  return x
+
+# go/ast's type name of a node (for %T)
+fn ast_type(c: Conv, n: Int) -> Str:
+  let k = ck(c, n)
+  if k == ast.N_IDENT: return "*ast.Ident"
+  if k == ast.N_BASICLIT: return "*ast.BasicLit"
+  if k == ast.N_COMPOSITE: return "*ast.CompositeLit"
+  if k == ast.N_KEYVALUE: return "*ast.KeyValueExpr"
+  if k == ast.N_FUNCLIT: return "*ast.FuncLit"
+  if k == ast.N_PAREN: return "*ast.ParenExpr"
+  if k == ast.N_SELECTOR: return "*ast.SelectorExpr"
+  if k == ast.N_INDEX: return "*ast.IndexListExpr" if ast.count(c.t, c.t.b[n]) > 1 else "*ast.IndexExpr"
+  if k == ast.N_SLICE: return "*ast.SliceExpr"
+  if k == ast.N_TYPEASSERT: return "*ast.TypeAssertExpr"
+  if k == ast.N_CALL: return "*ast.CallExpr"
+  if k == ast.N_STAR: return "*ast.StarExpr"
+  if k == ast.N_UNARY: return "*ast.UnaryExpr"
+  if k == ast.N_BINARY: return "*ast.BinaryExpr"
+  if k == ast.N_FUNCTYPE: return "*ast.FuncType"
+  if k == ast.N_ARRAYTYPE: return "*ast.ArrayType"
+  if k == ast.N_MAPTYPE: return "*ast.MapType"
+  if k == ast.N_CHANTYPE: return "*ast.ChanType"
+  if k == ast.N_STRUCTTYPE: return "*ast.StructType"
+  if k == ast.N_IFACETYPE: return "*ast.InterfaceType"
+  if k == ast.N_ELLIPSIS: return "*ast.Ellipsis"
+  if k == ast.N_RETURN: return "*ast.ReturnStmt"
+  return "*ast.BadExpr"
+
+fn sprint(c: Conv, n: Int) -> Str:
+  return c.src[c.t.pos[n]..c.t.end[n]]
+
+# ---- constants (what go/types records as a constant string or int)
+
+# a string constant (ok false: not one)
+fn cstr(c: Conv, n: Int, var ok: Bool) -> Str:
+  let k = ck(c, n)
+  if k == ast.N_BASICLIT and c.t.f[n] == T_STRING:
+    ok = true
+    return tc.unquote(cname(c, n))
+  if k == ast.N_PAREN: return cstr(c, c.t.a[n], &ok)
+  if k == ast.N_BINARY and c.t.f[n] == T_ADD:
+    var a = false
+    var b = false
+    let x = cstr(c, c.t.a[n], &a)
+    let y = cstr(c, c.t.b[n], &b)
+    if a and b:
+      ok = true
+      return x + y
+    ok = false
+    return ""
+  if k == ast.N_IDENT:
+    let v = c.consts.get(cname(c, n), -1)
+    if v > 0: return cstr(c, v, &ok)
+  ok = false
+  return ""
+
+# an int constant (ok false: not one)
+fn cint(c: Conv, n: Int, var ok: Bool) -> Int:
+  let k = ck(c, n)
+  if k == ast.N_BASICLIT and c.t.f[n] == T_INT:
+    let cv = tc.parse_int_lit(cname(c, n))
+    ok = cv.k == 1
+    return cv.i
+  if k == ast.N_PAREN: return cint(c, c.t.a[n], &ok)
+  if k == ast.N_UNARY and (c.t.f[n] == T_SUB or c.t.f[n] == T_ADD):
+    let v = cint(c, c.t.a[n], &ok)
+    return -v if c.t.f[n] == T_SUB else v
+  if k == ast.N_BINARY:
+    var a = false
+    var b = false
+    let x = cint(c, c.t.a[n], &a)
+    let y = cint(c, c.t.b[n], &b)
+    ok = a and b
+    if not ok: return 0
+    let op = c.t.f[n]
+    if op == T_ADD: return x + y
+    if op == T_SUB: return x - y
+    if op == scan.T_MUL: return x * y
+    ok = false
+    return 0
+  if k == ast.N_IDENT:
+    let v = c.consts.get(cname(c, n), -1)
+    if v > 0: return cint(c, v, &ok)
+  ok = false
+  return 0
+
+fn parse_string_arg(var c: Conv, n: Int) -> Str:
+  var ok = false
+  let s = cstr(c, n, &ok)
+  if not ok: cerr(&c, n, "expected a string literal argument")
+  return s
+
+# ---- conversion (irconv.ConvertFile)
+
+fn convert(var c: Conv, root: Int):
+  c.dsl = "dsl"
+  for imp in its(c, c.t.b[root]):
+    let path = tc.unquote(cname(c, c.t.b[imp]))
+    if path == "github.com/quasilyte/go-ruleguard/dsl" and c.t.a[imp] > 0: c.dsl = cname(c, c.t.a[imp])
+    if path == "fmt" or path == "strings" or path == "strconv":
+      c.unsupported = true
+  # (file-level constants first: go/types knows them all before the functions are checked)
+  for d in its(c, c.t.c[root]):
+    if ck(c, d) == ast.N_GENDECL and c.t.f[d] == K_CONST:
+      for sp in its(c, c.t.a[d]):
+        let names = its(c, c.t.a[sp])
+        let vals = its(c, c.t.c[sp])
+        for i in 0..names.len:
+          if i < vals.len: c.consts[cname(c, names[i])] = vals[i]
+  for d in its(c, c.t.c[root]):
+    if c.err.len > 0: return
+    let k = ck(c, d)
+    if k != ast.N_FUNCDECL:
+      continue
+    let name = cname(c, c.t.b[d])
+    if name == "init":
+      c.unsupported = true
+      continue
+    if is_matcher_func(c, d): convert_group(&c, d)
+    else: c.unsupported = true
+
+fn is_matcher_func(c: Conv, d: Int) -> Bool:
+  if c.t.a[d] > 0: return false
+  let ft = c.t.c[d]
+  if c.t.c[ft] > 0 and ast.count(c.t, c.t.c[ft]) > 0: return false
+  let ps = its(c, c.t.b[ft])
+  if ps.len != 1: return false
+  let names = its(c, c.t.a[ps[0]])
+  if names.len > 1: return false
+  let ty = c.t.b[ps[0]]
+  if ck(c, ty) != ast.N_SELECTOR: return false
+  let x = c.t.a[ty]
+  return ck(c, x) == ast.N_IDENT and cname(c, x) == c.dsl and cname(c, c.t.b[ty]) == "Matcher"
+
+# the comment lines right above a declaration (its doc comment group)
+fn doc_lines(c: Conv, pos: Int) -> [Str]:
+  var out: [Str] = []
+  var i = pos
+  # (back to the start of the declaration's line)
+  while i > 0 and c.src[i - 1] != '\n': i -= 1
+  while i > 0:
+    var j = i - 1
+    var st = j
+    while st > 0 and c.src[st - 1] != '\n': st -= 1
+    let line = c.src[st..j].strip()
+    if not line.startswith("//"): break
+    out.push(line)
+    i = st
+  var rev: [Str] = []
+  var k = out.len - 1
+  while k >= 0:
+    rev.push(out[k] + "")
+    k -= 1
+  return rev
+
+fn convert_group(var c: Conv, d: Int):
+  let ft = c.t.c[d]
+  let p0 = its(c, c.t.b[ft])[0]
+  var g = IGroup(line_of(c.src, c.t.pos[c.t.b[d]]), cname(c, c.t.b[d]), "", [], [], [], [])
+  let pnames = its(c, c.t.a[p0])
+  if pnames.len > 0: g.mname = cname(c, pnames[0])
+  c.mname = g.mname + ""
+  c.macros = []
+  for ln in doc_lines(c, c.t.pos[d]):
+    if not ln.startswith("//doc:"): continue
+    var s = ln[6..ln.len]
+    var pragma = ""
+    for kp in ["tags", "summary", "before", "after", "note"]:
+      if s.startswith(kp):
+        pragma = kp
+        break
+    if pragma == "":
+      # (the comment's own line)
+      if c.err.len == 0: c.err = c.file + ":{doc_line_no(c, d, ln)}: unrecognized 'doc' pragma in comment"
+      return
+    s = s[pragma.len..s.len].strip()
+    if pragma == "tags":
+      g.tags = []
+      for f in s.split(" "):
+        let w = f.strip()
+        if w.len > 0: g.tags.push(w)
+  var seen_rules = false
+  let body = c.t.d[d]
+  for st in its(c, c.t.a[body]):
+    if c.err.len > 0: return
+    let k = ck(c, st)
+    if k == ast.N_ASSIGN and c.t.f[st] == T_DEFINE:
+      local_define(&c, st)
+      continue
+    if k == ast.N_DECLSTMT:
+      let gd = c.t.a[st]
+      if ck(c, gd) == ast.N_GENDECL and c.t.f[gd] == K_CONST:
+        for sp in its(c, c.t.a[gd]):
+          let names = its(c, c.t.a[sp])
+          let vals = its(c, c.t.c[sp])
+          for i in 0..names.len:
+            if i < vals.len: c.consts[cname(c, names[i])] = vals[i]
+      continue
+    if k != ast.N_EXPRSTMT or ck(c, c.t.a[st]) != ast.N_CALL:
+      cerr(&c, st, "expected a " + g.mname + " method call, found " + sprint(c, st))
+      return
+    let call = c.t.a[st]
+    let mm = matcher_method(c, call)
+    if mm == "Import" or mm == "ImportAs":
+      if seen_rules:
+        cerr(&c, call, mm + "() should be used before any rules definitions")
+        return
+      let args = its(c, c.t.b[call])
+      let path = parse_string_arg(&c, args[0])
+      var name = ""
+      if mm == "ImportAs": name = parse_string_arg(&c, args[1])
+      else:
+        name = base(path)
+        if is_version(name): name = base(dir(path))
+      g.imp_names.push(name)
+      g.imp_paths.push(path)
+      continue
+    seen_rules = true
+    let r = convert_rule(&c, call, g.mname)
+    if c.err.len > 0: return
+    g.rules.push(r)
+  c.groups.push(g)
+
+fn doc_line_no(c: Conv, d: Int, ln: Str) -> Int:
+  var i = c.t.pos[d]
+  while i > 0 and c.src[i - 1] != '\n': i -= 1
+  var line = line_of(c.src, i)
+  while i > 0:
+    let j = i - 1
+    var st = j
+    while st > 0 and c.src[st - 1] != '\n': st -= 1
+    line -= 1
+    if c.src[st..j].strip() == ln: return line
+    i = st
+  return line
+
+fn base(p: Str) -> Str:
+  let i = p.rfind("/")
+  if i < 0: return p + ""
+  return p[i + 1..p.len]
+
+fn dir(p: Str) -> Str:
+  let i = p.rfind("/")
+  if i < 0: return "."
+  return p[0..i]
+
+fn is_version(s: Str) -> Bool:
+  if s.len < 2 or s[0] != 'v': return false
+  for i in 1..s.len:
+    if s[i] < '0' or s[i] > '9': return false
+  return true
+
+fn matcher_method(c: Conv, call: Int) -> Str:
+  let f = c.t.a[call]
+  if ck(c, f) != ast.N_SELECTOR: return ""
+  let x = c.t.a[f]
+  if ck(c, x) != ast.N_IDENT or cname(c, x) != c.mname: return ""
+  return cname(c, c.t.b[f])
+
+fn local_define(var c: Conv, st: Int):
+  let lhs = its(c, c.t.a[st])
+  let rhs = its(c, c.t.b[st])
+  if lhs.len != 1 or rhs.len != 1:
+    cerr(&c, st, "multi-value := is not supported")
+    return
+  if ck(c, lhs[0]) != ast.N_IDENT:
+    cerr(&c, lhs[0], "only simple ident lhs is supported")
+    return
+  let fl = rhs[0]
+  if ck(c, fl) != ast.N_FUNCLIT:
+    cerr(&c, fl, "only func literals are supported on the rhs")
+    return
+  let ft = c.t.a[fl]
+  let res = its(c, c.t.c[ft])
+  var is_bool = res.len == 1 and ast.count(c.t, c.t.a[res[0]]) <= 1 and ck(c, c.t.b[res[0]]) == ast.N_IDENT and cname(c, c.t.b[res[0]]) == "bool"
+  if not is_bool:
+    if c.t.c[ft] > 0: cerr(&c, c.t.c[ft], "only funcs returning bool are supported")
+    else: cerr(&c, ft, "only funcs returning bool are supported")
+    return
+  let body = its(c, c.t.a[c.t.b[fl]])
+  if body.len != 1:
+    cerr(&c, c.t.b[fl], "only simple 1 return statement funcs are supported")
+    return
+  if ck(c, body[0]) != ast.N_RETURN:
+    cerr(&c, body[0], "expected a return statement, found " + stmt_type(c, body[0]))
+    return
+  var params: [Str] = []
+  for f in its(c, c.t.b[ft]):
+    for id in its(c, c.t.a[f]): params.push(cname(c, id))
+  c.macros.push(Macro(cname(c, lhs[0]), params, its(c, c.t.a[body[0]])[0]))
+
+fn stmt_type(c: Conv, n: Int) -> Str:
+  let k = ck(c, n)
+  if k == ast.N_EXPRSTMT: return "*ast.ExprStmt"
+  if k == ast.N_ASSIGN: return "*ast.AssignStmt"
+  if k == ast.N_IF: return "*ast.IfStmt"
+  if k == ast.N_DECLSTMT: return "*ast.DeclStmt"
+  if k == ast.N_BLOCK: return "*ast.BlockStmt"
+  if k == ast.N_FOR: return "*ast.ForStmt"
+  if k == ast.N_RANGE: return "*ast.RangeStmt"
+  if k == ast.N_SWITCH: return "*ast.SwitchStmt"
+  if k == ast.N_INCDEC: return "*ast.IncDecStmt"
+  if k == ast.N_EMPTY: return "*ast.EmptyStmt"
+  return "*ast.BadStmt"
+
+fn convert_rule(var c: Conv, call0: Int, mname: Str) -> IRule:
+  var r = IRule(c.t.pos[call0], [], [], false, "", "", false, -1, "")
+  var match_args = -1
+  var mc_args = -1
+  var where_args = -1
+  var sugg_args = -1
+  var report_args = -1
+  var at_args = -1
+  var do_args = -1
+  var call = call0
+  while true:
+    let f = c.t.a[call]
+    if ck(c, f) != ast.N_SELECTOR: break
+    let sel = c.t.b[f]
+    let name = cname(c, sel)
+    let args = c.t.b[call]
+    if name == "Match":
+      if match_args >= 0:
+        cerr(&c, sel, "Match() can't be repeated")
+        return r
+      if mc_args >= 0:
+        cerr(&c, sel, "Match() and MatchComment() can't be combined")
+        return r
+      match_args = args
+    elif name == "MatchComment":
+      if mc_args >= 0:
+        cerr(&c, sel, "MatchComment() can't be repeated")
+        return r
+      if match_args >= 0:
+        cerr(&c, sel, "Match() and MatchComment() can't be combined")
+        return r
+      mc_args = args
+    elif name == "Where":
+      if where_args >= 0:
+        cerr(&c, sel, "Where() can't be repeated")
+        return r
+      where_args = args
+    elif name == "Suggest":
+      if sugg_args >= 0:
+        cerr(&c, sel, "Suggest() can't be repeated")
+        return r
+      sugg_args = args
+    elif name == "Report":
+      if report_args >= 0:
+        cerr(&c, sel, "Report() can't be repeated")
+        return r
+      report_args = args
+    elif name == "Do": do_args = args
+    elif name == "At":
+      if at_args >= 0:
+        cerr(&c, sel, "At() can't be repeated")
+        return r
+      at_args = args
+    else:
+      cerr(&c, sel, "unexpected " + name + " method")
+      return r
+    let x = c.t.a[f]
+    if ck(c, x) != ast.N_CALL: break
+    call = x
+  if match_args < 0 and mc_args < 0:
+    cerr(&c, call0, "missing Match() or MatchComment() call")
+    return r
+  let alts_l = match_args if match_args >= 0 else mc_args
+  for a in its(c, alts_l):
+    r.pats.push(parse_string_arg(&c, a))
+    r.plines.push(line_of(c.src, c.t.pos[a]))
+    if c.err.len > 0: return r
+  r.comment = match_args < 0
+  r.line = line_of(c.src, c.t.pos[call0])
+  if at_args >= 0:
+    let a0 = its(c, at_args)[0]
+    if ck(c, a0) != ast.N_INDEX:
+      cerr(&c, a0, "expected " + mname + "[`varname`] expression")
+      return r
+    r.loc = parse_string_arg(&c, ast.item(c.t, c.t.b[a0], 0))
+  if where_args >= 0:
+    r.where = convert_filter(&c, its(c, where_args)[0], {})
+    if c.err.len > 0: return r
+  if sugg_args >= 0: r.sugg = parse_string_arg(&c, its(c, sugg_args)[0])
+  if sugg_args < 0 and report_args < 0 and do_args < 0:
+    cerr(&c, call0, "missing Report(), Suggest() or Do() call")
+    return r
+  if do_args >= 0:
+    if sugg_args >= 0 or report_args >= 0:
+      cerr(&c, call0, "can't combine Report/Suggest with Do yet")
+      return r
+    if mc_args >= 0:
+      cerr(&c, call0, "can't use Do() with MatchComment() yet")
+      return r
+    let a0 = its(c, do_args)[0]
+    if ck(c, a0) != ast.N_IDENT:
+      cerr(&c, a0, "only named function args are supported")
+      return r
+    r.has_do = true
+    c.unsupported = true
+  elif report_args < 0: r.report = "suggestion: " + r.sugg
+  else: r.report = parse_string_arg(&c, its(c, report_args)[0])
+  return r
+
+# ---- filter expressions (convertFilterExpr)
+
+fn fnew(var c: Conv, op: Int, sv: Str, iv: Int, args: [Int]) -> Int:
+  let id = c.rs.fop.len
+  c.rs.fop.push(op)
+  c.rs.fsrc.push("")
+  c.rs.fline.push(0)
+  c.rs.fsv.push(sv + "")
+  c.rs.fiv.push(iv)
+  var a: [Int] = []
+  for x in args: a.push(x)
+  c.rs.fargs.push(a)
+  return id
+
+# env: a macro's parameters -> the argument nodes
+fn convert_filter(var c: Conv, n0: Int, env: {Str: Int}) -> Int:
+  var n = n0
+  if ck(c, n) == ast.N_IDENT and cname(c, n) in env: n = env[cname(c, n)]
+  let id = convert_impl(&c, n, env)
+  if c.err.len > 0: return -1
+  c.rs.fsrc[id] = sprint(c, n)
+  c.rs.fline[id] = line_of(c.src, c.t.pos[n])
+  if c.rs.fop[id] == F_INVALID:
+    cerr(&c, n, "unsupported expr: " + sprint(c, n) + " (" + ast_type(c, n) + ")")
+    return -1
+  return id
+
+type Sel:
+  path: Str
+  var_name: Str
+  args: Int
+
+# inspectFilterSelector
+fn inspect_sel(c: Conv, e0: Int, env: {Str: Int}) -> Sel:
+  var o = Sel("", "", -1)
+  var e = e0
+  if ck(c, e) == ast.N_CALL:
+    o.args = c.t.b[e]
+    e = c.t.a[e]
+  var path = ""
+  while true:
+    if ck(c, e) == ast.N_CALL:
+      e = c.t.a[e]
+      continue
+    if ck(c, e) != ast.N_SELECTOR: break
+    let s = cname(c, c.t.b[e])
+    if path == "": path = s
+    else: path = s + "." + path
+    e = unparen(c, c.t.a[e])
+  o.path = path
+  var ix = unparen(c, e)
+  if ck(c, ix) == ast.N_IDENT and cname(c, ix) in env: ix = unparen(c, env[cname(c, ix)])
+  if ck(c, ix) != ast.N_INDEX: return o
+  if ck(c, unparen(c, c.t.a[ix])) != ast.N_IDENT: return o
+  var key = ast.item(c.t, c.t.b[ix], 0)
+  if ck(c, key) == ast.N_IDENT and cname(c, key) in env: key = env[cname(c, key)]
+  var ok = false
+  o.var_name = cstr(c, key, &ok)
+  return o
+
+fn arg_of(c: Conv, call: Int, i: Int, env: {Str: Int}) -> Int:
+  var a = ast.item(c.t, c.t.b[call], i)
+  if ck(c, a) == ast.N_IDENT and cname(c, a) in env: a = env[cname(c, a)]
+  return a
+
+fn convert_impl(var c: Conv, n: Int, env: {Str: Int}) -> Int:
+  var ok = false
+  let sv = cstr(c, n, &ok)
+  if ok: return fnew(&c, F_STRING, sv, 0, [])
+  let iv = cint(c, n, &ok)
+  if ok: return fnew(&c, F_INT, "", iv, [])
+  let k = ck(c, n)
+  if k == ast.N_PAREN: return convert_filter(&c, c.t.a[n], env)
+  if k == ast.N_UNARY:
+    let x = convert_filter(&c, c.t.a[n], env)
+    if c.err.len > 0: return 0
+    if c.t.f[n] == T_NOT: return fnew(&c, F_NOT, "", 0, [x])
+    return fnew(&c, F_INVALID, "", 0, [])
+  if k == ast.N_BINARY:
+    let x = convert_filter(&c, c.t.a[n], env)
+    if c.err.len > 0: return 0
+    let y = convert_filter(&c, c.t.b[n], env)
+    if c.err.len > 0: return 0
+    let op = c.t.f[n]
+    var fo = F_INVALID
+    if op == T_LAND: fo = F_AND
+    elif op == T_LOR: fo = F_OR
+    elif op == T_NEQ: fo = F_NEQ
+    elif op == T_EQL: fo = F_EQ
+    elif op == T_GTR: fo = F_GT
+    elif op == T_LSS: fo = F_LT
+    elif op == T_GEQ: fo = F_GTEQ
+    elif op == T_LEQ: fo = F_LTEQ
+    else:
+      cerr(&c, n, "unexpected binary op: " + scan.tok_str(op))
+      return 0
+    return fnew(&c, fo, "", 0, [x, y])
+  if k == ast.N_SELECTOR:
+    let o = inspect_sel(c, n, env)
+    let p = o.path
+    var op = F_INVALID
+    if p == "Text": op = F_TEXT
+    elif p == "Line": op = F_LINE
+    elif p == "Pure": op = F_PURE
+    elif p == "Const": op = F_CONST
+    elif p == "ConstSlice": op = F_CONST_SLICE
+    elif p == "Addressable": op = F_ADDRESSABLE
+    elif p == "Comparable": op = F_COMPARABLE
+    elif p == "Type.Size": op = F_TYPE_SIZE
+    return fnew(&c, op, o.var_name, 0, [])
+  if k == ast.N_CALL:
+    let o = inspect_sel(c, n, env)
+    let p = o.path
+    if p == "Deadcode": return fnew(&c, F_DEADCODE, "", 0, [])
+    var gv = -1
+    if p == "GoVersion.Eq": gv = F_GOVER_EQ
+    elif p == "GoVersion.LessThan": gv = F_GOVER_LT
+    elif p == "GoVersion.GreaterThan": gv = F_GOVER_GT
+    elif p == "GoVersion.LessEqThan": gv = F_GOVER_LE
+    elif p == "GoVersion.GreaterEqThan": gv = F_GOVER_GE
+    elif p == "File.Imports": gv = F_FILE_IMPORTS
+    elif p == "File.PkgPath.Matches": gv = F_FILE_PKGPATH_MATCHES
+    elif p == "File.Name.Matches": gv = F_FILE_NAME_MATCHES
+    if gv >= 0:
+      let s = parse_string_arg(&c, arg_of(c, n, 0, env))
+      return fnew(&c, gv, s, 0, [])
+    if p == "Contains":
+      let s = parse_string_arg(&c, arg_of(c, n, 0, env))
+      let a = fnew(&c, F_STRING, s, 0, [])
+      return fnew(&c, F_CONTAINS, o.var_name, 0, [a])
+    if p == "Type.IdenticalTo":
+      let a0 = arg_of(c, n, 0, env)
+      if ck(c, a0) != ast.N_INDEX:
+        cerr(&c, a0, "expected " + c.mname + "[`varname`] expression")
+        return 0
+      let rv = parse_string_arg(&c, ast.item(c.t, c.t.b[a0], 0))
+      let a = fnew(&c, F_STRING, rv, 0, [])
+      return fnew(&c, F_TYPE_IDENTICAL, o.var_name, 0, [a])
+    if p == "Filter":
+      let a0 = arg_of(c, n, 0, env)
+      if ck(c, a0) != ast.N_IDENT:
+        cerr(&c, a0, "only named function args are supported")
+        return 0
+      c.unsupported = true
+      let a = fnew(&c, F_FUNC_REF, cname(c, a0), 0, [])
+      return fnew(&c, F_VAR_FILTER, o.var_name, 0, [a])
+    # (a local macro function)
+    let f = c.t.a[n]
+    if ck(c, f) == ast.N_IDENT:
+      for mi in 0..c.macros.len:
+        if c.macros[mi].name == cname(c, f): return expand_macro(&c, mi, n, env)
+    var args: [Int] = []
+    for i in 0..ast.count(c.t, c.t.b[n]):
+      let a = convert_filter(&c, ast.item(c.t, c.t.b[n], i), env)
+      if c.err.len > 0: return 0
+      args.push(a)
+    var op = F_INVALID
+    if p == "Value.Int": op = F_VALUE_INT
+    elif p == "Text.Matches": op = F_TEXT_MATCHES
+    elif p == "Node.Is": op = F_NODE_IS
+    elif p == "Node.Parent.Is":
+      if o.var_name != "$$":
+        cerr(&c, ast.item(c.t, c.t.b[n], 0), "only $$ parent nodes are implemented")
+        return 0
+      return fnew(&c, F_PARENT_IS, "", 0, args)
+    elif p == "Object.Is": op = F_OBJECT_IS
+    elif p == "Object.IsGlobal": return fnew(&c, F_OBJECT_IS_GLOBAL, o.var_name, 0, [])
+    elif p == "Object.IsVariadicParam": return fnew(&c, F_OBJECT_IS_VARIADIC, o.var_name, 0, [])
+    elif p == "SinkType.Is":
+      if o.var_name != "$$":
+        cerr(&c, ast.item(c.t, c.t.b[n], 0), "sink type is only implemented for $$ var")
+        return 0
+      op = F_SINK_TYPE_IS
+    elif p == "Type.HasPointers": return fnew(&c, F_TYPE_HAS_POINTERS, o.var_name, 0, [])
+    elif p == "Type.Is": op = F_TYPE_IS
+    elif p == "Type.Underlying.Is": op = F_TYPE_UNDERLYING_IS
+    elif p == "Type.OfKind": op = F_TYPE_OF_KIND
+    elif p == "Type.Underlying.OfKind": op = F_TYPE_UNDERLYING_OF_KIND
+    elif p == "Type.ConvertibleTo": op = F_TYPE_CONVERTIBLE
+    elif p == "Type.AssignableTo": op = F_TYPE_ASSIGNABLE
+    elif p == "Type.Implements": op = F_TYPE_IMPLEMENTS
+    elif p == "Type.HasMethod": op = F_TYPE_HAS_METHOD
+    return fnew(&c, op, o.var_name, 0, args)
+  return fnew(&c, F_INVALID, "", 0, [])
+
+fn is_safe_arg(c: Conv, a0: Int) -> Bool:
+  let a = unparen(c, a0)
+  let k = ck(c, a)
+  if k == ast.N_BASICLIT or k == ast.N_IDENT: return true
+  if k == ast.N_INDEX:
+    let m = unparen(c, c.t.a[a])
+    if ck(c, m) != ast.N_IDENT or cname(c, m) != c.mname: return false
+    let key = unparen(c, ast.item(c.t, c.t.b[a], 0))
+    return ck(c, key) == ast.N_BASICLIT and c.t.f[key] == T_STRING
+  return false
+
+fn expand_macro(var c: Conv, mi: Int, call: Int, env: {Str: Int}) -> Int:
+  var nenv: {Str: Int} = {}
+  var params: [Str] = []
+  for x in c.macros[mi].params: params.push(x + "")
+  let tmpl = c.macros[mi].tmpl
+  let args = its(c, c.t.b[call])
+  for i in 0..args.len:
+    var a = unparen(c, args[i])
+    if ck(c, a) == ast.N_IDENT and cname(c, a) in env: a = env[cname(c, a)]
+    let pname = params[i] if i < params.len else ""
+    if not is_safe_arg(c, a):
+      cerr(&c, args[i], "unsupported/too complex " + pname + " argument")
+      return 0
+    nenv[pname] = unparen(c, a)
+  return convert_filter(&c, tmpl, nenv)
+
+# ---- loading (ir_loader)
+
+type Ld:
+  file: Str
+  err: Str
+  import_err: Bool
+  itab: [{Str: Str}]
+  std: {Str: Str}
+  rs: RS
+
+fn lerr(var l: Ld, line: Int, msg: Str):
+  if l.err.len == 0: l.err = l.file + ":{line}: " + msg
+
+fn itab_lookup(l: Ld, name: Str) -> Str:
+  var i = l.itab.len - 1
+  while i >= 0:
+    if name in l.itab[i]: return l.itab[i][name] + ""
+    i -= 1
+  return ""
+
+# the options a group is loaded with (go-critic's GroupFilter)
+type GF:
+  all: Bool
+  enabled: {Str: Bool}
+  disabled: {Str: Bool}
+  en_tags: {Str: Bool}
+  dis_tags: {Str: Bool}
+
+fn group_ok(gf: GF, name: Str, tags: [Str]) -> Bool:
+  var enabled = gf.all or (name in gf.enabled)
+  if not enabled:
+    for t in tags:
+      if t in gf.en_tags: enabled = true
+  if not enabled: return false
+  if name in gf.disabled: return false
+  for t in tags:
+    if t in gf.dis_tags: return false
+  return true
+
+type LoadResult:
+  rs: RS
+  err: Str
+  import_err: Bool
+
+# Loads one rules file (its own rule set; prev: the groups earlier files defined, name -> "file:line").
+# importable tells whether a package path can be imported ("" yes, else go/build's error).
+fn load_file(filename: Str, src: Str, gf: GF, prev: {Str: Str}, importable: fn(Str) -> Str) -> LoadResult:
+  let es = perr.errors(src, filename, false)
+  if es.len > 0: return LoadResult(new_rs(), "parse file error: " + perr.list_text(es), false)
+  var ps = parse.parser(scan.scanner(src + "", scan.keywords()), ast.new_ast(), 0)
+  let root = parse.parse_file(&ps)
+  var t = ast.new_ast()
+  swap(&t, &ps.t)
+  # (the type check: the imports must be importable)
+  for imp in ast.items(t, t.b[root]):
+    let path = tc.unquote(t.names[t.s[t.b[imp]]])
+    let e = importable(path)
+    if e.len > 0:
+      let pos = t.pos[t.b[imp]]
+      var col = 1
+      var i = pos
+      while i > 0 and src[i - 1] != '\n':
+        i -= 1
+        col += 1
+      return LoadResult(new_rs(), "typechecker error: " + filename + ":{line_of(src, pos)}:{col}: could not import " + path + " (" + e + ")", false)
+  var c = Conv(ast.new_ast(), src + "", filename + "", "", "dsl", {}, [], [], "", new_rs(), false)
+  swap(&c.t, &t)
+  convert(&c, root)
+  if c.err.len > 0: return LoadResult(new_rs(), "irconv error: " + c.err, false)
+  if c.unsupported:
+    var u = new_rs()
+    u.unsupported = true
+    u.why = filename
+    return LoadResult(u, "", false)
+  var l = Ld(filename + "", "", false, [rg_data.path_by_name()], rg_data.gogrep_std(), new_rs())
+  swap(&l.rs, &c.rs)
+  for gi in 0..c.groups.len:
+    let grp = c.groups[gi]
+    if not group_ok(gf, grp.name, grp.tags): continue
+    let g_id = l.rs.gname.len
+    l.rs.gname.push(grp.name + "")
+    l.rs.gfile.push(filename + "")
+    l.rs.gline.push(grp.line)
+    var scope: {Str: Str} = {}
+    var imports: {Str: Str} = {}
+    for i in 0..grp.imp_names.len:
+      scope[grp.imp_names[i] + ""] = grp.imp_paths[i] + ""
+      imports[grp.imp_names[i] + ""] = grp.imp_paths[i] + ""
+    l.itab.push(scope)
+    for r in grp.rules:
+      load_rule(&l, g_id, r, imports, importable)
+      if l.err.len > 0: break
+    l.itab.pop()
+    if l.err.len > 0: break
+  if l.err.len > 0: return LoadResult(new_rs(), l.err + "", l.import_err)
+  # (mergeRuleSets: a group an earlier file defined)
+  for i in 0..l.rs.gname.len:
+    let nm = l.rs.gname[i]
+    if nm in prev: return LoadResult(new_rs(), filename + ":{l.rs.gline[i]}: redefinition of " + nm + "(), previously defined at " + prev[nm], false)
+  var out = new_rs()
+  swap(&out, &l.rs)
+  return LoadResult(out, "", false)
+
+fn load_rule(var l: Ld, g_id: Int, r: IRule, imports: {Str: Str}, importable: fn(Str) -> Str):
+  var vars: [Str] = []
+  if r.where >= 0:
+    new_filter(&l, r.where, &vars, imports, importable)
+    if l.err.len > 0: return
+  if r.comment:
+    for i in 0..r.pats.len:
+      let p = r.pats[i]
+      var ce = resyntax.check(p)
+      if ce.len == 0: ce = rx.check(p)
+      if ce.len > 0:
+        lerr(&l, r.line, "compile regexp: " + ce)
+        return
+      l.rs.crules.push(CRule(g_id, r.line, rx.compile(p), p + "", group_names(p), has_groups(p), r.report + "", r.sugg + "", r.loc + "", r.where))
+    return
+  for i in 0..r.pats.len:
+    var err = ""
+    let pat = rg_gogrep.compile(r.pats[i], imports, l.std, &err)
+    if err.len > 0:
+      lerr(&l, r.line, "parse match pattern: " + err)
+      return
+    for v in vars:
+      if v == "$$": continue
+      if not rg_gogrep.has_var(pat, v):
+        lerr(&l, r.line, "filter refers to a non-existing var " + v)
+        return
+    let tag = rg_gogrep.tag_of(pat)
+    var tags: [Int] = []
+    if tag == rg_gogrep.TG_UNKNOWN:
+      lerr(&l, r.line, "can't infer a tag of " + r.pats[i])
+      return
+    if tag == rg_gogrep.TG_NODE:
+      lerr(&l, r.line, r.pats[i] + " pattern is too general")
+      return
+    if tag == rg_gogrep.TG_STMT_LIST: tags = [rg_gogrep.TG_BLOCK_STMT, rg_gogrep.TG_CASE_CLAUSE, rg_gogrep.TG_COMM_CLAUSE]
+    elif tag == rg_gogrep.TG_EXPR_LIST: tags = [rg_gogrep.TG_CALL_EXPR, rg_gogrep.TG_COMPOSITE_LIT, rg_gogrep.TG_RETURN_STMT]
+    else: tags = [tag]
+    let ri = l.rs.rules.len
+    l.rs.rules.push(Rule(g_id, r.plines[i], pat, r.report + "", r.sugg + "", r.loc + "", r.where))
+    for tg in tags:
+      if not (tg in l.rs.by_tag): l.rs.by_tag[tg] = []
+      l.rs.by_tag[tg].push(ri)
+
+# Go regexp's capturing groups: their names ("" for an unnamed one), in order
+fn group_names(p: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  var in_class = false
+  while i < p.len:
+    let ch = p[i]
+    if ch == '\\':
+      i += 2
+      continue
+    if in_class:
+      if ch == ']': in_class = false
+      i += 1
+      continue
+    if ch == '[':
+      in_class = true
+      i += 1
+      if i < p.len and p[i] == '^': i += 1
+      if i < p.len and p[i] == ']': i += 1
+      continue
+    if ch == '(':
+      if i + 1 < p.len and p[i + 1] == '?':
+        var st = -1
+        if p[i + 2..p.len].startswith("P<"): st = i + 4
+        elif i + 2 < p.len and p[i + 2] == '<': st = i + 3
+        if st >= 0:
+          let e = p[st..p.len].find(">")
+          if e >= 0: out.push(p[st..st + e])
+      else: out.push("")
+    i += 1
+  return out
+
+fn has_groups(p: Str) -> Bool:
+  return group_names(p).len > 0
+
+fn fstr(l: Ld, f: Int) -> Str:
+  if l.rs.fop[f] == F_STRING: return l.rs.fsv[f] + ""
+  return ""
+
+fn new_filter(var l: Ld, f: Int, var vars: [Str], imports: {Str: Str}, importable: fn(Str) -> Str):
+  let op = l.rs.fop[f]
+  if has_var(op):
+    let v = l.rs.fsv[f]
+    var seen = false
+    for x in vars:
+      if x == v: seen = true
+    if not seen: vars.push(v + "")
+  let line = l.rs.fline[f]
+  let src = l.rs.fsrc[f] + ""
+  var args: [Int] = []
+  for x in l.rs.fargs[f]: args.push(x)
+  if is_binary(op):
+    new_binary(&l, f, &vars, imports, importable)
+    return
+  if op == F_NOT:
+    new_filter(&l, args[0], &vars, imports, importable)
+    return
+  if op == F_TEXT_MATCHES or op == F_FILE_PKGPATH_MATCHES or op == F_FILE_NAME_MATCHES:
+    var p = ""
+    if op == F_TEXT_MATCHES:
+      p = fstr(l, args[0])
+      if p == "":
+        lerr(&l, line, "expected a non-empty regexp pattern argument")
+        return
+    else: p = l.rs.fsv[f] + ""
+    var ce = resyntax.check(p)
+    if ce.len == 0: ce = rx.check(p)
+    if ce.len > 0:
+      lerr(&l, line, "compile regexp: " + ce)
+      return
+    l.rs.frx[f] = rx.compile(p)
+    return
+  if op == F_OBJECT_IS:
+    let s = fstr(l, args[0])
+    if s == "":
+      lerr(&l, line, "expected a non-empty string argument")
+      return
+    if not (s in ["Func", "Var", "Const", "TypeName", "Label", "PkgName", "Builtin", "Nil"]):
+      lerr(&l, line, s + " is not a valid go/types object name")
+      return
+    l.rs.fkind[f] = s
+    return
+  if op == F_PARENT_IS or op == F_NODE_IS:
+    let s = fstr(l, args[0])
+    if s == "":
+      lerr(&l, line, "expected a non-empty string argument")
+      return
+    let tag = rg_gogrep.tag_from_string(s)
+    if tag == rg_gogrep.TG_UNKNOWN:
+      lerr(&l, line, s + " is not a valid go/ast type name")
+      return
+    l.rs.ftag[f] = tag
+    return
+  if op == F_SINK_TYPE_IS or op == F_TYPE_IS or op == F_TYPE_UNDERLYING_IS:
+    let s = fstr(l, args[0])
+    if s == "":
+      lerr(&l, line, "expected a non-empty string argument")
+      return
+    var err = ""
+    let root = tm_parse(&l, s, &err)
+    if err.len > 0:
+      lerr(&l, line, "parse type expr: " + err)
+      return
+    l.rs.ftm[f] = root
+    return
+  if op == F_TYPE_OF_KIND or op == F_TYPE_UNDERLYING_OF_KIND:
+    let s = fstr(l, args[0])
+    if s == "":
+      lerr(&l, line, "expected a non-empty string argument")
+      return
+    if not (s in ["signed", "int", "uint", "integer", "unsigned", "float", "complex", "untyped", "numeric"]):
+      lerr(&l, line, "unknown kind " + s)
+      return
+    l.rs.fkind[f] = s
+    return
+  if op == F_TYPE_CONVERTIBLE or op == F_TYPE_ASSIGNABLE:
+    let s = fstr(l, args[0])
+    if s == "":
+      lerr(&l, line, "expected a non-empty type string")
+      return
+    let ts = s.replace("?", "__any")
+    if not type_string_ok(ts):
+      if not rg_gogrep.parses("package p; var _ = (" + ts + ")"):
+        lerr(&l, line, "parse type expr: " + parse_expr_err(ts))
+        return
+      lerr(&l, line, "can't convert " + s + " into a type constraint yet")
+      return
+    l.rs.ftype[f] = ts
+    return
+  if op == F_TYPE_IMPLEMENTS:
+    let s = fstr(l, args[0])
+    if s == "":
+      lerr(&l, line, "expected a non-empty type name string")
+      return
+    if s == "error":
+      l.rs.ftype[f] = "error"
+      return
+    # (FindType: a fully qualified name; else pkg.Name through the imports table)
+    let dot = s.rfind(".")
+    if dot > 0:
+      let path = s[0..dot]
+      if importable(path).len == 0:
+        l.rs.ftype[f] = s + ""
+        return
+    if not rg_gogrep.parses("package p; var _ = (" + s + ")"):
+      lerr(&l, line, "parse " + s + " type expr: " + parse_expr_err(s))
+      return
+    let d2 = s.find(".")
+    if d2 < 0 or s[d2 + 1..s.len].find(".") >= 0 or not is_ident_text(s[0..d2]):
+      lerr(&l, line, "can't resolve " + s + " type; try a fully-qualified name")
+      return
+    let pkgname = s[0..d2]
+    let path = itab_lookup(l, pkgname)
+    if path == "":
+      lerr(&l, line, "package " + pkgname + " is not imported")
+      return
+    let ie = importable(path)
+    if ie.len > 0:
+      lerr(&l, line, "can't load " + path)
+      l.import_err = true
+      return
+    l.rs.ftype[f] = path + "." + s[d2 + 1..s.len]
+    return
+  if op == F_TYPE_HAS_METHOD:
+    let s = fstr(l, args[0])
+    if s == "":
+      lerr(&l, line, "expected a non-empty func ref string")
+      return
+    # (pkg.Iface.Method: only interfaces)
+    let parts = s.split(".")
+    if parts.len < 3:
+      lerr(&l, line, "invalid selector expression")
+      return
+    let head = parts[0..parts.len - 1]
+    let fqn = ".".join(head)
+    let path = fqn[0..fqn.rfind(".")]
+    if importable(path).len > 0:
+      lerr(&l, line, "can't find " + fqn + " type")
+      return
+    l.rs.ftype[f] = s + ""
+    return
+  if op == F_CONTAINS:
+    let s = l.rs.fsv[args[0]] + ""
+    var err = ""
+    let pat = rg_gogrep.compile(s, imports, l.std, &err)
+    if err.len > 0:
+      lerr(&l, line, "parse contains pattern: " + err)
+      return
+    l.rs.fpat[f] = pat
+    return
+  if op >= F_GOVER_EQ and op <= F_GOVER_GE:
+    let ve = go_version_err(l.rs.fsv[f])
+    if ve.len > 0:
+      lerr(&l, line, "parse Go version: " + ve)
+      return
+    return
+  if op == F_TYPE_HAS_POINTERS or op == F_PURE or op == F_CONST or op == F_OBJECT_IS_GLOBAL or op == F_OBJECT_IS_VARIADIC or op == F_CONST_SLICE or op == F_ADDRESSABLE or op == F_COMPARABLE or op == F_FILE_IMPORTS or op == F_DEADCODE or op == F_TYPE_IDENTICAL:
+    return
+  lerr(&l, line, "unsupported expr: " + src + " (" + op_name(op) + ")")
+
+fn is_ident_text(s: Str) -> Bool:
+  if s.len == 0: return false
+  for i in 0..s.len:
+    let ch = s[i]
+    if not ((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_' or (i > 0 and ch >= '0' and ch <= '9')): return false
+  return true
+
+fn parse_expr_err(s: Str) -> Str:
+  let es = perr.errors("package p; var _ = " + s, "", false)
+  if es.len == 0: return "invalid expression"
+  var fixed: [perr.PErr] = []
+  for e in es:
+    var col = e.col
+    if e.line == 1: col -= 19
+    fixed.push(perr.PErr(e.off, "", e.line, col, e.msg + ""))
+  return perr.list_text(fixed)
+
+# typeFromString's forms: basic names, []T, [N]T, map[K]V, *T, (T), interface{}
+fn type_string_ok(s: Str) -> Bool:
+  let t = s.strip()
+  if t in ["error", "bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "string", "float32", "float64", "complex64", "complex128", "byte", "rune", "interface{{}}"]: return true
+  if t.startswith("*"): return type_string_ok(t[1..t.len])
+  if t.startswith("(") and t.endswith(")"): return type_string_ok(t[1..t.len - 1])
+  if t.startswith("[]"): return type_string_ok(t[2..t.len])
+  if t.startswith("["):
+    let e = t.find("]")
+    if e < 0: return false
+    let n = t[1..e]
+    if n.len == 0: return false
+    for i in 0..n.len:
+      if n[i] < '0' or n[i] > '9': return false
+    return type_string_ok(t[e + 1..t.len])
+  if t.startswith("map["):
+    var depth = 0
+    for i in 3..t.len:
+      if t[i] == '[': depth += 1
+      if t[i] == ']':
+        depth -= 1
+        if depth == 0: return type_string_ok(t[4..i]) and type_string_ok(t[i + 1..t.len])
+    return false
+  return false
+
+# ParseGoVersion: "" when it parses, else its error
+fn go_version_err(v: Str) -> Str:
+  if v == "": return ""
+  let parts = v.split(".")
+  if parts.len != 2: return "invalid format: " + v
+  if not is_atoi(parts[0]): return "invalid major version part: " + parts[0] + ": strconv.Atoi: parsing " + go_q(parts[0]) + ": invalid syntax"
+  if not is_atoi(parts[1]): return "invalid minor version part: " + parts[1] + ": strconv.Atoi: parsing " + go_q(parts[1]) + ": invalid syntax"
+  return ""
+
+fn is_atoi(s: Str) -> Bool:
+  var i = 0
+  if s.len > 0 and (s[0] == '+' or s[0] == '-'): i = 1
+  if i >= s.len: return false
+  while i < s.len:
+    if s[i] < '0' or s[i] > '9': return false
+    i += 1
+  return true
+
+fn go_q(s: Str) -> Str:
+  return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn new_binary(var l: Ld, f: Int, var vars: [Str], imports: {Str: Str}, importable: fn(Str) -> Str):
+  let op = l.rs.fop[f]
+  var args: [Int] = []
+  for x in l.rs.fargs[f]: args.push(x)
+  if op == F_AND or op == F_OR:
+    new_filter(&l, args[0], &vars, imports, importable)
+    if l.err.len > 0: return
+    new_filter(&l, args[1], &vars, imports, importable)
+    return
+  if is_basic_lit(l.rs.fop[args[0]]) and not is_basic_lit(l.rs.fop[args[1]]) and (op == F_EQ or op == F_NEQ):
+    l.rs.fargs[f] = [args[1], args[0]]
+    args = [args[1], args[0]]
+  var tok = 0
+  if op == F_EQ: tok = T_EQL
+  elif op == F_NEQ: tok = T_NEQ
+  elif op == F_GT: tok = T_GTR
+  elif op == F_GTEQ: tok = T_GEQ
+  elif op == F_LT: tok = T_LSS
+  elif op == F_LTEQ: tok = T_LEQ
+  l.rs.ftok[f] = tok
+  let lhs = args[0]
+  let rhs = args[1]
+  let lop = l.rs.fop[lhs]
+  let rop = l.rs.fop[rhs]
+  let rconst = rop == F_STRING or rop == F_INT
+  var ok = false
+  if lop == F_LINE or lop == F_VALUE_INT or lop == F_TEXT: ok = rconst or rop == lop
+  elif lop == F_TYPE_SIZE: ok = true
+  # (the vars on both sides count as the filter's)
+  if has_var(lop):
+    var seen = false
+    for x in vars:
+      if x == l.rs.fsv[lhs]: seen = true
+    if not seen: vars.push(l.rs.fsv[lhs] + "")
+  if not ok:
+    lerr(&l, l.rs.fline[f], "unsupported binary expr: " + l.rs.fsrc[f])
+    return
+
+# ---- typematch.Parse
+
+fn tm_new(var l: Ld, op: Int, i: Int, s: Str, s2: Str, subs: [Int]) -> Int:
+  let id = l.rs.tmop.len
+  l.rs.tmop.push(op)
+  l.rs.tmi.push(i)
+  l.rs.tms.push(s + "")
+  l.rs.tms2.push(s2 + "")
+  var c: [Int] = []
+  for x in subs: c.push(x)
+  l.rs.tmsub.push(c)
+  return id
+
+const TM_VAR_PREFIX = "ᐸvarᐳ"
+const TM_SEQ_PREFIX = "ᐸvar_seqᐳ"
+
+fn tm_parse(var l: Ld, s: Str, var err: Str) -> Int:
+  let src = s.replace("$*", TM_SEQ_PREFIX).replace("$", TM_VAR_PREFIX)
+  let full = "package p; var _ " + src
+  let es = perr.errors(full, "", false)
+  if es.len > 0:
+    err = parse_expr_err(src)
+    return -1
+  var ps = parse.parser(scan.scanner(full + "", scan.keywords()), ast.new_ast(), 0)
+  let root = parse.parse_file(&ps)
+  var t = ast.new_ast()
+  swap(&t, &ps.t)
+  let d = ast.item(t, t.c[root], 0)
+  let vs = ast.item(t, t.a[d], 0)
+  let r = tm_expr(&l, t, t.b[vs])
+  if r < 0: err = "can't convert " + s + " type expression"
+  return r
+
+fn tname(t: ast.Ast, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn tm_expr(var l: Ld, t: ast.Ast, e: Int) -> Int:
+  if e <= 0: return -1
+  let k = t.k[e]
+  if k == ast.N_IDENT:
+    let nm = tname(t, e)
+    if nm in ["bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32", "float64", "complex64", "complex128", "string", "error", "byte", "rune"]:
+      return tm_new(&l, TM_BUILTIN, 0, nm, "", [])
+    if nm.startswith(TM_VAR_PREFIX): return tm_new(&l, TM_VAR, 0, nm[TM_VAR_PREFIX.len..nm.len], "", [])
+    if nm.startswith(TM_SEQ_PREFIX):
+      let v = nm[TM_SEQ_PREFIX.len..nm.len]
+      if v == "_": return tm_new(&l, TM_VAR_SEQ, 0, v, "", [])
+    return -1
+  if k == ast.N_SELECTOR:
+    let x = t.a[e]
+    if t.k[x] != ast.N_IDENT: return -1
+    let pk = tname(t, x)
+    let sel = tname(t, t.b[e])
+    if pk == "unsafe" and sel == "Pointer": return tm_new(&l, TM_BUILTIN, 0, "unsafe.Pointer", "", [])
+    let path = itab_lookup(l, pk)
+    if path == "": return -1
+    return tm_new(&l, TM_NAMED, 0, path, sel, [])
+  if k == ast.N_STAR:
+    let el = tm_expr(&l, t, t.a[e])
+    if el < 0: return -1
+    return tm_new(&l, TM_POINTER, 0, "", "", [el])
+  if k == ast.N_ARRAYTYPE:
+    let el = tm_expr(&l, t, t.b[e])
+    if el < 0: return -1
+    let ln = t.a[e]
+    if ln <= 0: return tm_new(&l, TM_SLICE, 0, "", "", [el])
+    if t.k[ln] == ast.N_IDENT and tname(t, ln).startswith(TM_VAR_PREFIX):
+      let nm = tname(t, ln)
+      return tm_new(&l, TM_ARRAY, -1, nm[TM_VAR_PREFIX.len..nm.len], "", [el])
+    if t.k[ln] != ast.N_BASICLIT or t.f[ln] != T_INT: return -1
+    let n = int(tname(t, ln)) else -1
+    if n < 0: return -1
+    return tm_new(&l, TM_ARRAY, n, "", "", [el])
+  if k == ast.N_MAPTYPE:
+    let kt = tm_expr(&l, t, t.a[e])
+    if kt < 0: return -1
+    let vt = tm_expr(&l, t, t.b[e])
+    if vt < 0: return -1
+    return tm_new(&l, TM_MAP, 0, "", "", [kt, vt])
+  if k == ast.N_CHANTYPE:
+    let vt = tm_expr(&l, t, t.a[e])
+    if vt < 0: return -1
+    return tm_new(&l, TM_CHAN, t.f[e], "", "", [vt])
+  if k == ast.N_PAREN: return tm_expr(&l, t, t.a[e])
+  if k == ast.N_FUNCTYPE:
+    var seq = false
+    var subs: [Int] = []
+    var np = 0
+    for f in ast.items(t, t.b[e]):
+      let p = tm_expr(&l, t, t.b[f])
+      if p < 0 or ast.count(t, t.a[f]) != 0: return -1
+      if l.rs.tmop[p] == TM_VAR_SEQ: seq = true
+      subs.push(p)
+      np += 1
+    if t.c[e] > 0:
+      for f in ast.items(t, t.c[e]):
+        let p = tm_expr(&l, t, t.b[f])
+        if p < 0 or ast.count(t, t.a[f]) != 0: return -1
+        if l.rs.tmop[p] == TM_VAR_SEQ: seq = true
+        subs.push(p)
+    return tm_new(&l, TM_FUNC if seq else TM_FUNC_NOSEQ, np, "", "", subs)
+  if k == ast.N_STRUCTTYPE:
+    var seq = false
+    var subs: [Int] = []
+    for f in ast.items(t, t.a[e]):
+      let p = tm_expr(&l, t, t.b[f])
+      if p < 0 or ast.count(t, t.a[f]) != 0: return -1
+      if l.rs.tmop[p] == TM_VAR_SEQ: seq = true
+      subs.push(p)
+    return tm_new(&l, TM_STRUCT if seq else TM_STRUCT_NOSEQ, 0, "", "", subs)
+  if k == ast.N_IFACETYPE:
+    let ms = ast.items(t, t.a[e])
+    if ms.len == 0: return tm_new(&l, TM_BUILTIN, 0, "interface{{}}", "", [])
+    if ms.len == 1:
+      let p = tm_expr(&l, t, t.b[ms[0]])
+      if p < 0 or l.rs.tmop[p] != TM_VAR_SEQ: return -1
+      return tm_new(&l, TM_ANY_IFACE, 0, "", "", [])
+    return -1
+  return -1

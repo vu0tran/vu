@@ -1,0 +1,73 @@
+# attack: assertions over the merged classes: \b \B (word and non-word classes kept apart only when the pattern has assertions), ^ $ \A \Z, $ before a final newline (NL_LAST), a newline class of its own; search, prefix and finditer agree with Python's re
+# expect: output 0:3 0:3 5 20 0:3 21:24 / 0:2 0:2 4 8 0:2 10:12 / 1:2 - 15 15 1:2 23:24 / 1:2 - 4 4 1:2 11:12 / 0:1 0:1 5 5 0:1 21:22 / 0:1 0:1 4 4 0:1 10:11 / 2:3 - 4 4 2:3 23:24 / - - 0 0 - / 21:24 - 1 3 21:24 21:24 / 10:12 - 1 2 10:12 10:12 / 0:3 0:3 1 3 0:3 0:3 / 0:2 0:2 1 2 0:2 0:2 / - - 0 0 - / - - 0 0 - / 24:24 - 2 0 24:24 25:25 / 12:12 - 2 0 12:12 13:13 / 24:25 - 1 1 24:25 24:25 / 12:13 - 1 1 12:13 12:13 / 23:24 - 1 1 23:24 23:24 / 11:12 - 1 1 11:12 11:12 / 23:24 - 2 2 23:24 24:25 / 11:12 - 2 2 11:12 12:13 / 15:16 - 1 1 15:16 15:16 / 1:2 - 4 4 1:2 11:12 / - - 0 0 - / - - 0 0 - / 0:3 0:3 2 6 0:3 21:24 / - - 0 0 - / 12:16 - 1 4 12:16 12:16 / - - 0 0 - / - - 0 0 - / - - 0 0 - / - - 0 0 - / 0:1 0:1 1 1 0:1 0:1 / 0:3 0:3 6 18 0:3 21:24 / - - 0 0 - / 3:4 - 3 3 3:4 16:17 / 2:3 - 2 2 2:3 9:10 / 24:25 - 1 1 24:25 24:25 / 12:13 - 1 1 12:13 12:13
+import re
+
+fn spans(r: re.Regex, m: re.Match) -> Str:
+  var parts = ["{m.start}:{m.end}"]
+  for k in 1..r.ngroups + 1:
+    parts.push("{m.groups[2 * k - 2]}:{m.groups[2 * k - 1]}")
+  return ",".join(parts)
+
+fn one(pat: Str, s: Str, ops: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var out: [Str] = []
+  if ops.find("s") >= 0:
+    if m = re.search(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("p") >= 0:
+    if m = re.prefix(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("f") >= 0:
+    if m = re.fullmatch(r, s): out.push(spans(r, m))
+    else: out.push("-")
+  if ops.find("i") >= 0:
+    let ms = re.finditer(r, s)
+    var tot = 0
+    for m in ms: tot += m.end - m.start
+    if ms.len == 0: out.push("{ms.len} {tot} -")
+    else: out.push("{ms.len} {tot} {ms[0].start}:{ms[0].end} {ms[ms.len - 1].start}:{ms[ms.len - 1].end}")
+  return " ".join(out)
+
+fn main():
+  var out: [Str] = []
+  out.push(one("\\b\\w+\\b", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\b\\w+\\b", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\B\\w", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\B\\w", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\b[a-z]", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\b[a-z]", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("[a-z]\\b", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("[a-z]\\b", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\w+$", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\w+$", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("^\\w+", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("^\\w+", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("^$", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("^$", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("$", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("$", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\n$", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\n$", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one(".$", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one(".$", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("[^x]$", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("[^x]$", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\d\\b", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\d\\b", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\b\\d", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\b\\d", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("(?:foo|bar)\\b", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("(?:foo|bar)\\b", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\bqux\\d\\b", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\bqux\\d\\b", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("end\\Z", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("end\\Z", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\Aa", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\Aa", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("[a-z]+\\B[a-z]", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("[a-z]+\\B[a-z]", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\b \\b", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\b \\b", "a1 b2\n\nc3 d4\n", "spi"))
+  out.push(one("\\s$", "foo bar_baz qux9 end\nfoo\n", "spi"))
+  out.push(one("\\s$", "a1 b2\n\nc3 d4\n", "spi"))
+  print(" / ".join(out))

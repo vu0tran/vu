@@ -1,0 +1,18 @@
+# attack: re.check (compile's error without building the DFAs, as vgolint's config checks use it): for good patterns, patterns compile refuses (parse errors, unsupported lookaround and backreferences, a repeat count over 1000, a program over 20,000 steps), patterns that are texts (no DFA), patterns with loops that can match nothing (no DFA either), it gives "" exactly when compile succeeds and compile's message otherwise
+# expect: output ok "" | ok "" | ok "" | ok "missing ), unterminated subpattern at position 3" | ok "unbalanced parenthesis at position 1" | ok "lookaround (position 0) isn't supported" | ok "min repeat greater than max repeat at position 6" | ok "bad character range at position 4" | ok "backreferences (\\1 at position 6) aren't supported: they can't run in linear time" | ok "multiple repeat at position 2" | ok "unterminated character set at position 0" | ok "repeat counts above 1000 aren't supported" | ok "the pattern is too big (more than 20000 steps once repeats are expanded)" | ok "" | ok "" | ok "" | ok "nothing to repeat at position 0"
+import re
+
+fn err_of(p: Str) -> Str:
+  match re.compile(p):
+    ok(r): return ""
+    err(e): return e
+  return ""
+
+fn main():
+  var out: [Str] = []
+  for p in ["G104|G304", "(a*)*b", "\\bfoo\\b$", "a(b", "a)b", "(?=x)", "a{{2,1}}", "[z-a]", "(a)(b)\\1", "a**", "[", "a{{1001}}", "(?:(?:a{{1,1000}}){{1,1000}}){{1,20}}", "", "((x))", "(?:x{{1,1000}}){{9}}", "*a"]:
+    let c = re.check(p)
+    var same = "ok"
+    if c != err_of(p): same = "DIFFERENT"
+    out.push(same + " \"" + c + "\"")
+  print(" | ".join(out))

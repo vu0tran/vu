@@ -1,0 +1,28 @@
+# attack: Game of Life with the 3x3 neighbour loops written out (dr == 1 and dc == 1 folded away), wrapped reads proven at the column loop and the count added unchecked; 7x9 torus, 5 generations against Python
+# expect: output 010000011011000011010000001010000010100000010110000110110000010
+fn main():
+  let h = 7
+  let w = 9
+  var g = [0] * (h * w)
+  for i in 0..h * w:
+    if (i * 13) % 5 < 2: g[i] = 1
+  var nx = [0] * (h * w)
+  for gen in 0..5:
+    for r in 0..h:
+      for c in 0..w:
+        var cnt = 0
+        for dr in 0..3:
+          for dc in 0..3:
+            if dr == 1 and dc == 1: continue
+            let rr = (r + dr - 1 + h) % h
+            let cc = (c + dc - 1 + w) % w
+            cnt += g[rr * w + cc]
+        let alive = g[r * w + c] == 1
+        var v = 0
+        if alive and (cnt == 2 or cnt == 3): v = 1
+        if (not alive) and cnt == 3: v = 1
+        nx[r * w + c] = v
+    swap(&g, &nx)
+  var s = ""
+  for x in g: s += "{x}"
+  print(s)

@@ -1,0 +1,64 @@
+# attack: helpers' results bounded by early returns (if x < 0: return 0), an or's both sides false, a branch's condition, beside ones that must stay unbounded: a var passed with &, one assigned after the test, a loop's break, a while's
+# expect: output 221516168 5000 40000 3000 0 113 70000 100
+fn bump(var x: Int):
+  x += 5000
+
+fn c1(x: Int) -> Int:
+  if x < 0: return 0
+  if x > 100: return 100
+  return x
+
+fn c2(v: Int) -> Int:
+  var y = v
+  if y > 100: return 100
+  bump(&y)
+  return y
+
+fn c3(v: Int) -> Int:
+  var y = v
+  if y < 0 or y > 50: return 1
+  y = y * 1000
+  return y
+
+fn c4(n: Int) -> Int:
+  var r = 0
+  for i in 0..n:
+    if i > 10: break
+    r = i * 300
+  return r
+
+fn c5(x: Int) -> Int:
+  if x >= 0: return x % 256
+  return x % 200
+
+fn c6(x: Int, lim: Int) -> Int:
+  if x > lim: return lim
+  return x
+
+fn c7(x: Int) -> Int:
+  var k = x
+  while true:
+    if k > 3: break
+    k += 100
+  return k
+
+fn main():
+  let n = 400
+  var a: [Int] = [0] * n
+  var b: [Int] = [0] * n
+  var c: [Int] = [0] * n
+  var d: [Int] = [0] * n
+  var e: [Int] = [0] * n
+  var f: [Int] = [0] * n
+  var h: [Int] = [0] * n
+  for i in 0..n:
+    a[i] = c1(i - 50)
+    b[i] = c2(i)
+    c[i] = c3(i % 60)
+    d[i] = c4(i % 20)
+    e[i] = c5(i * 7 - 1400)
+    f[i] = c6(i * 1000, 70000)
+    h[i] = c7(i - 300)
+  var s = 0
+  for i in 0..n: s = (s * 31 + a[i] + b[i] + c[i] + d[i] + e[i] + f[i] + h[i]) % 1000000007
+  print("{s} {b[0]} {c[40]} {d[19]} {e[0]} {e[n - 1]} {f[n - 1]} {h[0]}")

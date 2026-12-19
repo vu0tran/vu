@@ -1,0 +1,38 @@
+# attack: two nested loops whose bodies are both past the size where the outer one is unrolled whole, in a copy for length 16: the build stays bounded and the result right
+# expect: output -846996
+type W:
+  a, b, c: Int
+
+fn mk() -> [W]:
+  return [W(0, 0, 0), W(1, 3, 5), W(2, 6, 10), W(3, 2, 4), W(4, 5, 9), W(5, 1, 3), W(6, 4, 8), W(7, 0, 2), W(8, 3, 7), W(9, 6, 1), W(10, 2, 6), W(11, 5, 0), W(12, 1, 5), W(13, 4, 10), W(14, 0, 4), W(15, 3, 9)]
+
+fn big(var ws: [W], k: Int) -> Int:
+  var t = 0
+  for i in 0..ws.len:
+    var w = ws[i]
+    let p0 = (w.a * 3 + w.b * 5 - w.c * 1 + k * 0) % 97 + (w.a - w.b * 2) % 13
+    let p1 = (w.a * 4 + w.b * 6 - w.c * 2 + k * 1) % 99 + (w.a - w.b * 3) % 14
+    let p2 = (w.a * 5 + w.b * 7 - w.c * 3 + k * 2) % 101 + (w.a - w.b * 4) % 15
+    let p3 = (w.a * 6 + w.b * 8 - w.c * 4 + k * 3) % 103 + (w.a - w.b * 5) % 16
+    let p4 = (w.a * 7 + w.b * 9 - w.c * 5 + k * 4) % 105 + (w.a - w.b * 6) % 17
+    let p5 = (w.a * 8 + w.b * 10 - w.c * 6 + k * 5) % 107 + (w.a - w.b * 7) % 18
+    for j in 0..ws.len:
+      let r0 = (ws[j].a * 2 + p0 - ws[j].c * 1 + j * 7) % 89 + (ws[j].b - p0) % 17
+      let r1 = (ws[j].a * 3 + p1 - ws[j].c * 2 + j * 8) % 91 + (ws[j].b - p1) % 18
+      let r2 = (ws[j].a * 4 + p2 - ws[j].c * 3 + j * 9) % 93 + (ws[j].b - p2) % 19
+      let r3 = (ws[j].a * 5 + p3 - ws[j].c * 4 + j * 10) % 95 + (ws[j].b - p3) % 20
+      let r4 = (ws[j].a * 6 + p4 - ws[j].c * 5 + j * 11) % 97 + (ws[j].b - p4) % 21
+      let r5 = (ws[j].a * 7 + p5 - ws[j].c * 6 + j * 12) % 99 + (ws[j].b - p5) % 22
+      ws[j].b += (r0 + r1 + r2 + r3 + r4 + r5) % 5
+      t += r0 - r1 - r2 - r3 - r4 - r5
+    w.a += (p0 + p1 + p2 + p3 + p4 + p5) % 7
+    ws[i] = w
+  return t
+
+fn main():
+  var s = 0
+  for k in 0..20:
+    var ws = mk()
+    s += big(&ws, k)
+    s += ws[15].b + ws[3].a
+  print("{s}")

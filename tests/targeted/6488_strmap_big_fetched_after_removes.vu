@@ -1,0 +1,38 @@
+# attack: the loops that fetch lookups ahead in a map past 8 MB, after a third of its keys were removed (slots shifted back), and a count that grows a map past that size inside its loop
+# expect: output 4756267767197144864
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn lookups(m: {Str: Int}, ks: [Str]) -> Int:
+  var t = 0
+  for k in ks:
+    t = mix(t, m.get(k, -1))
+  return t
+
+fn counts(ks: [Str]) -> {Str: Int}:
+  var c: {Str: Int} = {}
+  for k in ks:
+    c[k] = c.get(k, 0) + 1
+  return c
+
+# a map big enough for the loops that fetch ahead (index and entries past 8 MB), after removes have
+# shifted its index slots back; then a count that grows a map past that size in the loop
+fn main():
+  let n = 260000
+  var m: {Str: Int} = {}
+  for i in 0..n: m["key{i}"] = i
+  for i in 0..n:
+    if i % 3 == 0: m.remove("key{i}")
+  var ks: [Str] = []
+  for i in 0..n * 2: ks.push("key{(i * 7919) % (n + 1000)}")
+  var h = lookups(m, ks)
+  let c = counts(ks)
+  h = mix(h, c.len)
+  var at = 0
+  for k, v in c:
+    if at % 1000 == 0: h = mix(mix(h, k.len), v)
+    at += 1
+  for i in 0..n:
+    if i % 3 == 0: m["key{i}"] = -i
+  h = mix(h, lookups(m, ks))
+  print("{h}")

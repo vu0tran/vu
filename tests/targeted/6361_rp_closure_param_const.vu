@@ -1,0 +1,11 @@
+# attack: a closure's parameter named like a const, used as an index: the bounds check stays
+# expect: panic index 12 out of bounds for a list of length 10
+const K = 3
+
+fn main():
+  let ys = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  var s = 0
+  for i in 0..3:
+    let f = fn(K: Int) => ys[K]
+    s += f(i * 6)
+  print("{s}")

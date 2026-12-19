@@ -84,6 +84,9 @@ truncates, reserves, sorts, loops over, measures and passes to functions that do
 may be kept at 1, 2 or 4 bytes an element: once it has 2^20 elements (8 MB as 8-byte Ints) and every
 value it holds fits, and widened in place by the first value that doesn't. What every operation gives
 is the same (values, lengths, checks, their messages and their order); only time and memory change.
+When every value the list can be given is known to fit (`[0] * n` written only with constants, `x % k`,
+`min`/`max` with a constant and the like, and moved or `swap`ped only with lists that fit too: a Game of
+Life's two grids), it is kept at that width from the start, whatever its size.
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
 
 `vu build app.vu --explain` prints the application loop report on stderr while building.
@@ -1056,8 +1059,8 @@ the threads in turn, and each task stays on its thread. A task runs until it wai
 a channel, a timer or a call that can block (below); then another task that's ready on that thread
 runs. Tasks share nothing but
 channels: the arguments move into the new task, so every
-parameter of `f` that isn't plain data or a capability must be `own`. (On macOS, at most 2 threads open a file for `fs.read`
-at once, since its kernel serializes `open`: `VU_OPEN_GATE=n` changes the number, 0 lifts it.) `f` returns nothing and
+parameter of `f` that isn't plain data or a capability must be `own`. (On macOS, at most 2 threads open a file or folder for `fs.read`
+or `fs.list` at once, since its kernel serializes `open`: `VU_OPEN_GATE=n` changes the number, 0 lifts it.) `f` returns nothing and
 can't fail (no caller would receive the result or the error). When `main` returns, the program
 ends, whatever its tasks are doing.
 
@@ -1160,7 +1163,12 @@ let h = share(own fn(req: Request) => answer(req, base))   # closures too: h.val
   `s.share()`, a task's) stops the program. A value read by tasks and filled by one owner first
   can then be one `Shared` field from the start.
 - Passing a `Shared` value to an `own` parameter (or `spawn`) gives the callee another handle, as
-  for channels; `s.share()` makes one to store. `let t = s` moves the handle.
+  for channels; `s.share()` makes one to store. `let t = s` moves the handle. `copy()` of a `Shared`
+  value gives another handle to the same value, wherever the `Shared` sits (a field, a list, a map,
+  an optional, an enum variant; the rest is copied), when what it holds could be copied itself: a
+  task's copy of a big state shares its read-only tables instead of copying them. One holding a
+  `SharedMap`, a channel, a function value or anything else `copy` refuses is refused too (adds or
+  sends through the copy would reach the original): `S.t.value.ids is a SharedMap[Str, Int]`.
 - A `Shared` value can't hold a connection, a listener or a C handle (using one from several tasks
   at once isn't safe), nor a closure that borrows local variables. Channels inside are fine,
   whatever they carry: a task takes a value out of a channel to own, so a `Chan[Conn]` is too.
@@ -2056,8 +2064,11 @@ let snapshot = copy(state.items)        # a field, an element, a view: any value
 ```
 
 Values that hold something that can't be copied are rejected, naming the path to it as `==` does:
-a function value, a channel, an interface value, a `Shared` value, a capability or a C handle
-(`can't copy Job values: Job.done is a function value (fn(Int)), which can't be copied`). Plain
+a function value, a channel, a `SharedMap`, an interface value, a capability or a C handle
+(`can't copy Job values: Job.done is a function value (fn(Int)), which can't be copied`). A `Shared`
+value is copied as another handle to the same value when what it holds could be copied itself, and
+refused otherwise, with the path through it (`S.t.value.ids is a SharedMap[Str, Int]`; see Shared
+values). Plain
 values (numbers, plain-data structs) are the value itself, and a call's result is used as it is
 (nobody else has it). Each type copied gets one C function, so recursive types work (a linked list
 of 3,000,000 nodes copies; one of 30,000,000 stops with "stack overflow"), and the copy costs no
@@ -2751,8 +2762,12 @@ fn main(net: Net, os: Os, fs: Fs) throws:
 `re.split`, `re.group`), run as RE2 does: time linear in the text whatever the pattern, so no
 pattern can be made to take exponential time. A DFA built when the pattern is compiled finds where
 each match ends, another run backwards finds where it starts, and only groups need more work; patterns
-the DFAs can't express (loops whose body can match nothing), or would make too big, run on a Pike VM. Backreferences and lookaround aren't
+the DFAs can't express (loops whose body can match nothing), or would make too big (a DFA over 4,096
+states or 50,000 cells), run on a Pike VM. A pattern that is text, or `|` between texts, builds no DFA:
+memmem finds it. Backreferences and lookaround aren't
 supported (they can't run in linear time); `\d \w \s` are ASCII. Offsets are byte offsets.
+`re.check(pattern)` is `""` when the pattern compiles and compile's error message when it doesn't,
+without building the DFAs (most of a compile's work), for patterns that are only checked.
 `tests/run_re.sh` compares it with Python's `re` on thousands of random patterns.
 
 ```

@@ -1,0 +1,26 @@
+# attack: pieces a helper returns from a split's places, kept in a list and a struct after the text and its places are gone, compared and changed later
+# expect: output 4 beta|gamma!|delta|alpha 5 true
+type Box:
+  w: Str
+
+fn piece(tk: [Str], i: Int) -> Str:
+  return tk[i]
+
+fn keep(src: Str) -> [Str]:
+  let text = src + " delta"
+  let tk = text.split()
+  var out: [Str] = []
+  for i in 1..tk.len: out.push(piece(tk, i))
+  out.push(piece(tk, 0))
+  return out
+
+fn boxed(src: Str) -> Box:
+  let text = src + ""
+  let tk = text.split(",")
+  return Box(piece(tk, 1))
+
+fn main():
+  var ws = keep("alpha beta gamma")
+  ws[1] += "!"
+  let b = boxed("x,hello,y")
+  print("{ws.len} {"|".join(ws)} {b.w.len} {piece(ws, 3) == "alpha"}")

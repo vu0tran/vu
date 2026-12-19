@@ -1,0 +1,14 @@
+package p_test
+
+import (
+	"testing"
+
+	"example.com/undefxsel/p"
+)
+
+func TestNew(t *testing.T) {
+	v := p.New()
+	if p.Make() != v {
+		t.Fatal("bad")
+	}
+}

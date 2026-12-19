@@ -1,0 +1,18 @@
+package c
+
+import "net/http"
+
+type inner struct{ c *http.Client }
+
+func (in inner) do(req *http.Request) error {
+	_, err := in.c.Do(req)
+	return err
+}
+
+// Outer is exported.
+type Outer struct{ inner }
+
+func (o *Outer) get() error {
+	req, _ := http.NewRequest("GET", "http://x", nil)
+	return o.inner.do(req)
+}

@@ -143,6 +143,8 @@ def main():
         # its own; every copy still decides correctly, whatever its record says)
         if full not in ALLOWED and full.endswith(".vu_rs_") and ty == "vu_rsite":
             ALLOWED[full] = "a par site's record of its tries (vu_rsite): each part's copy learns on its own"
+        if full not in ALLOWED and ".vu_lh_" in full and ty == "int64_t":
+            ALLOWED[full] = "a list site's capacity hint (lh_site): only speed depends on it, each part's copy learns on its own"
         ok = full in ALLOWED
         if not ok: bad += 1
         if not ok or verbose:

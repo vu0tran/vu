@@ -1,0 +1,19 @@
+# attack: the callee of 6382 called from a while loop (wrong on vu-agent-k too: 2820 for 7498500)
+# expect: output 7498500 1
+fn h(v: Int) -> Int:
+  var nv = v % 2
+  nv = 1000 + v
+  return nv
+
+fn main():
+  let n = 3000
+  var xs: [Int] = [0] * n
+  var nv = 0
+  var i = 0
+  while i < n:
+    if i % 3 == 0: nv = 1
+    xs[i] = h(i)
+    i += 1
+  var s = 0
+  for j in 0..n: s += xs[j]
+  print("{s} {nv}")

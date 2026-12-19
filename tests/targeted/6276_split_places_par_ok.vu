@@ -1,0 +1,29 @@
+# attack: a split's list read inside par loops only at an index main accepts (the loop's own, and from the end, which the places as an [Int] allow), and passed to a helper inside one (the list kept as pieces): accepted and computed as before
+# expect: output 577450 97500989
+fn num(p: [Str], i: Int) -> Int:
+  return int(p[i]) else -1
+
+fn run2(t: Str) -> Int:
+  let ps = t.split(",")
+  var r: [Int] = []
+  for i in 0..ps.len: r.push(0)
+  par for i in 0..ps.len:
+    r[i] = ps[ps.len - 1 - i].len
+  var s = 0
+  for x in r: s += x
+  return s
+
+fn run3(t: Str) -> Int:
+  let ps = t.split(",")
+  var r: [Int] = []
+  for i in 0..ps.len: r.push(0)
+  par for i in 0..ps.len:
+    r[i] = num(ps, i)
+  var s = 0
+  for x in r: s += x
+  return s
+
+fn main():
+  var u = ""
+  for i in 0..200000: u += "{i % 977}" + ("," if i % 500 != 0 else ",,")
+  print("{run2(u)} {run3(u)}")

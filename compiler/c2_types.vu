@@ -25,6 +25,7 @@ type Var:
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
+  lh: Str = ""   # var xs: [T] = [] filled by pushes: the C static holding its site's capacity hint (lh_site)
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
   take: Int = 0   # a for loop's element whose list the loop consumes (each_take): moved out by a move
                   # in the loop's own body (g.loops.len + 1 equal to this), the list's slot left empty; or
@@ -200,18 +201,37 @@ type Bw:
   code, ty, gcode, tv: Str
   p: Place
 
-type G:
-  ctx: Ctx
-  hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
-  unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
+# What the passes before build's queue work out (collect, gen_consts, autopar_info, the *_prepare
+# passes) and the queue only reads, kept in one Shared value (g.ro[0]): pcheck's and pbuild's parts each
+# copy g, and copy() of a Shared value is another handle to it, not a copy (these were most of what a
+# part's copy of g copied: a function's params node for each function, each file's text, ...). Written
+# through .unique, while g's is the only handle (never while parts run: a write then stops the program).
+type GRo:
   ap_exits: {Str: Bool} = {}   # autopar: functions that can reach exit or eprint (not forked: fj_find)
   ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)
   ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
   ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
-  opfns: {Str: Str} = {}
   pscan: PureScan = PureScan()  # the purity scan of the program (pure_scan), made once by autopar_info
+  pw_false: {Str: Str} = {}     # pure_from(pscan, false)
+  memo_cg: {Str: [Str]} = {}     # the call graph memo_first_prepare made, for memo_pass
+  ftext: [Str] = []
+  fstart: [[Int]] = []
+  bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
+  self_free: {Int: Bool} = {}   # fn node ids whose body has no name token spelled as the function (load_program)
+  chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
+  ce_fns: {Str: Node} = {}
+  fn_nodes: {Str: Node} = {}   # the functions that have a tried copy: their definitions, to look inside
+  str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
+  fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
+  psigs: {Str: Node} = {}   # a function's or interface function's params node (defaults in kids): method_call's np_fill
+
+type G:
+  ctx: Ctx
+  ro: [Shared[GRo]] = []   # (one: see GRo)
+  hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
+  unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
+  opfns: {Str: Str} = {}       # operators on types: "add|V|V" (or "neg|V") -> the function
   pscan_on: Bool = false
-  pw_false: {Str: Str} = {}     # pure_from(pscan, false)        # operators on types: "add|V|V" (or "neg|V") -> the function
   ap_structs: {Str: Bool} = {}  # struct types (pure_guarded)
   ap_bfields: {Str: Bool} = {}  # field names whose type holds a handle (pure_bfield)
   ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
@@ -251,12 +271,15 @@ type G:
   nl_fn_copies: Int = 0   # the loop copies nl_versions has made in the function being made (at most NL_FN_COPIES)
   nl_prog_copies: Int = 0   # ... and in the whole program (at most NL_PROG_COPIES)
   nl_ks_copies: Int = 0   # ... and in the program's copies of functions for their closures (kspec: at most NL_KS_COPIES)
+  nl_wanted: Bool = false   # a loop that would have made copies had the budget not been spent (nl_versions; pbuild)
   nl_cur: Int = -4611686018427387904   # the loop whose copies are being made (its node's id)
   nl_pok: {Str: Bool} = {}     # "f#j": f's j-th parameter, a borrowed [Int], may take one kept narrow (nl_prepare)
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
   nlbind: {Str: [Int]} = {}    # a function's copy (name__N<tag>: copy_tag) -> the parameters it takes kept narrow
   nl_fix: {Int: Str} = {}      # ... the width the loop copy being made is for ("3": 8 bytes; "g1": guessed)
+  nl_fc: {Str: Bool} = {}   # (while a block's lists are scanned, nl_uses) the names of those whose element facts fit 1, 2 or 4 bytes: a par loop may read them (nl_par_reads)
   nl_ok: {Int: Bool} = {}   # var xs: [Int] the rest of its block only indexes, pushes to, sorts and loops over (nl_uses)
+  nl_fixw: {Int: Int} = {}   # ... of those, the ones every value of which is proven to fit in 1, 2 or 4 bytes: the width (0, 1, 2), fixed (nl_fixed)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
   small: {Str: Bool} = {}   # functions that make a bounded number of things (small_scan): no region
@@ -301,7 +324,6 @@ type G:
   cse_on: Bool = false
   cse: {Str: Str} = {}   # the current statement's repeated pure calls: "f(a,b)" -> its slot (cse_scan, c4_stmt.vu)
   memo_first: {Str: Bool} = {}
-  memo_cg: {Str: [Str]} = {}     # the call graph memo_first_prepare made, for memo_pass   # recursions the default cache will take, not forked (memo_first_prepare)
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
   memo_inv: {Str: [Int]} = {}   # a recursion cached by default within each outer call: the parameters its own calls pass on as they are, left out of the key (memo_inv_find)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime
@@ -336,10 +358,7 @@ type G:
   cpaths: [Str] = [] # each file's path as a C string literal, by file index
   files: [Ctx] = [] # each file (path and lines), by file index, for error reports
   # (while pcheck's and pbuild's parts run, each copying g: files without their lines, and each file's
-  # text in one Str with its lines' offsets, so a copy is a few allocations a file, not one a line:
-  # cut_files)
-  ftext: [Str] = []
-  fstart: [[Int]] = []
+  # text in one Str with its lines' offsets, in g.ro (ftext, fstart), which the copies share: cut_files)
   synth: Int = 0  # ids for nodes the compiler makes itself (min(a, b, c)): negative, so never a parser id
   own_str: Bool = false # some function has an 'own' Str parameter: blocks then track each name's last use
   prefix: Str = "" # the module prefix of the function being generated (geo__ for geo__area)
@@ -455,7 +474,6 @@ type G:
   # Functions that put an own parameter, unchanged, at one path of what they return on every return
   # (wo_prepare: fn parser(own t: Ast, ...) -> P: var p = P(t, ...) ... return p): name#j -> the path
   wo: {Str: Str} = {}
-  bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
   wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
   wsub_on: Bool = false
   args_fn: Str = ""          # (the function call_args is making the arguments of, set by call_user)
@@ -475,9 +493,9 @@ type G:
   lex_eq_id: Int = 0
   stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
   stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
-  self_free: {Int: Bool} = {}   # fn node ids whose body has no name token spelled as the function (load_program)
   sf_check: Bool = false        # (VU_SF_CHECK=1: self_free checked against the walk, for tests)
   const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
+  slice_owned: {Int: Bool} = {} # s[a..b] node id -> stored in a var, which may grow: its own buffer even for one byte (vu_str_slice_own)
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
@@ -495,12 +513,13 @@ type G:
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
   scan_on: Bool = true      # loops scan 16 bytes a step where they can (c4d_scan.vu); off with VU_SCAN=0
   scan_plans: {Int: ScanPlan} = {}  # range loop node id -> its skip, for loop_copy (c4d_scan.vu)
+  split_user: Bool = false    # the program declares something named split (rw_scan, c5_build.vu): x.split may not be Str's
+  rw_fl: [Int] = []           # (rw_scan: what each item holds that the rewrites of splits look for)
+  scan_inb: {Int: Bool} = {}   # range loops whose skip goes in their last if's else, not at the top of each pass (scan_else_ok)
   tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again
-  chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
   # compile-time evaluation (ce_*, c3b_calls.vu): the pure functions it may run, as written; its state
   ce_on: Bool = false
   ce_report: Bool = false
-  ce_fns: {Str: Node} = {}
   ce_s: CEs = CEs()
   once_fns: {Str: Bool} = {}   # pure functions whose calls with constant arguments compute once (once_prepare, c3b_calls.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
@@ -523,6 +542,7 @@ type G:
   lix_rows: {Str: Bool} = {} # row types whose field index needs the original list layout
   lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
   lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
+  ixh_skip: {Int: Bool} = {} # loops ixh_loop is generating, and searches compiled as written
   fs_skip: {Int: Bool} = {}
   am_skip: {Int: Bool} = {}   # argmin loops compiled as written (amin_loop's other copy)
   takes: [Str] = []   # the elements of the for loops being compiled that consume their lists (each_take):
@@ -536,7 +556,6 @@ type G:
   vf_fns: [Str] = []        # functions whose tried copy (fn_<name>__vf) is used, in order
   vf_set: {Str: Bool} = {}
   # range proofs (rprove in c4_stmt.vu): Int arithmetic shown not to overflow is generated unchecked
-  fn_nodes: {Str: Node} = {}   # the functions that have a tried copy: their definitions, to look inside
   nc_fns: [NcFn] = []          # copies of functions with some arithmetic unchecked (fn_<name>__nc<tag>: copy_tag)
   nc_keys: {Str: Int} = {}     # function and its arguments' ranges -> its copy in nc_fns
   const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
@@ -548,7 +567,6 @@ type G:
   elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
   field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
-  str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   agg_consts: {Str: Str} = {}  # const NAME = [...] / {...} / Struct(...): its type (a read-only variable of kind const in each function that names it)
   agg_nodes: {Str: Node} = {}  # (its expression, with the aggregate consts it names written out: what another const's expression gets)
   agg_lines: {Str: Int} = {}   # (its line)
@@ -583,8 +601,6 @@ type G:
   gifn_owner: {Str: Str} = {}
   giface_insts: {Str: [Str]} = {}
   uses_norm: Bool = false   # s.normalize(): the normalization tables (rt/norm.c)
-  fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
-  psigs: {Str: Node} = {}   # a function's or interface function's params node (defaults in kids): method_call's np_fill
   np_nid: Int = 6000 << 32  # (ids of the defaults method_call copies into calls)
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
   known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is *cvar, found once (if_chain)
@@ -614,8 +630,8 @@ fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   return g
 
 fn new_gen_one(ctx: Ctx, own cps: [Str], shared: Bool) -> G:
-  if shared: return G(ctx: Ctx(ctx.path, [], ctx.json), ret: "~void", rett: "~void", cpaths: cps, collecting: true)
-  return G(ctx: Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), ret: "~void", rett: "~void", cpaths: cps, collecting: true)
+  if shared: return G(ctx: Ctx(ctx.path, [], ctx.json), ro: [share(GRo())], ret: "~void", rett: "~void", cpaths: cps, collecting: true)
+  return G(ctx: Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), ro: [share(GRo())], ret: "~void", rett: "~void", cpaths: cps, collecting: true)
 
 fn copy_place(p: Place) -> Place:
   return Place(p.ok, p.root, p.code, p.ty, p.is_name, p.ro, p.n32)
@@ -626,9 +642,9 @@ fn no_place() -> Place:
 # The file a line is in (see ln).
 fn file_of(g: G, line: Int) -> Ctx:
   let fi = file_ix(g, line)
-  if fi >= 0 and fi < g.fstart.len and g.fstart[fi].len > 0:
-    if fi == 0: return Ctx(g.ctx.path + "", split_lines(g.ftext[0]), g.ctx.json)
-    return Ctx(g.files[fi].path + "", split_lines(g.ftext[fi]), g.files[fi].json)
+  if fi >= 0 and fi < g.ro[0].value.fstart.len and g.ro[0].value.fstart[fi].len > 0:
+    if fi == 0: return Ctx(g.ctx.path + "", split_lines(g.ro[0].value.ftext[0]), g.ctx.json)
+    return Ctx(g.files[fi].path + "", split_lines(g.ro[0].value.ftext[fi]), g.files[fi].json)
   let k = lfile(line)
   if k > 0 and k < g.files.len: return Ctx(g.files[k].path, copy_strs(g.files[k].lines), g.files[k].json)
   if g.ctx.lines.len == 0 and g.files.len > 0: return Ctx(g.ctx.path, copy_strs(g.files[0].lines), g.ctx.json)
@@ -649,18 +665,18 @@ fn file_path(g: G, line: Int) -> Str:
 
 fn file_src(g: G, line: Int) -> Str:
   let fi = file_ix(g, line)
-  if fi >= 0 and fi < g.fstart.len and g.fstart[fi].len > 0:
+  if fi >= 0 and fi < g.ro[0].value.fstart.len and g.ro[0].value.fstart[fi].len > 0:
     let n = lnum(line) - 1
-    let a = g.fstart[fi][n]
-    let b = g.fstart[fi][n + 1] - 1 if n + 1 < g.fstart[fi].len else g.ftext[fi].len
-    return g.ftext[fi][a..b]
+    let a = g.ro[0].value.fstart[fi][n]
+    let b = g.ro[0].value.fstart[fi][n + 1] - 1 if n + 1 < g.ro[0].value.fstart[fi].len else g.ro[0].value.ftext[fi].len
+    return g.ro[0].value.ftext[fi][a..b]
   let k = lfile(line)
   if k > 0 and k < g.files.len: return g.files[k].lines[lnum(line) - 1] + ""
   if g.ctx.lines.len == 0 and g.files.len > 0: return g.files[0].lines[lnum(line) - 1] + ""
   return g.ctx.lines[lnum(line) - 1] + ""
 
 # Before pcheck's or pbuild's parts copy g: g.files keep their paths, and each file's lines go into
-# g.ftext and g.fstart (file_of and file_src read them there). Returns the files as they were, for
+# g.ro's ftext and fstart (file_of and file_src read them there). Returns the files as they were, for
 # uncut_files.
 fn cut_files(var g: G) -> [Ctx]:
   var files: [Ctx] = []
@@ -675,14 +691,14 @@ fn cut_files(var g: G) -> [Ctx]:
         at += ln.len + 1
       t = "\n".join(f.lines)
     g.files.push(Ctx(f.path + "", [], f.json))
-    g.ftext.push(t)
-    g.fstart.push(st)
+    g.ro[0].unique.ftext.push(t)
+    g.ro[0].unique.fstart.push(st)
   return files
 
 fn uncut_files(var g: G, own files: [Ctx]):
   g.files = files
-  g.ftext = []
-  g.fstart = []
+  g.ro[0].unique.ftext = []
+  g.ro[0].unique.fstart = []
 
 fn err(g: G, line: Int, msg: Str):
   report(file_of(g, line), line, msg + g.note)
@@ -1221,7 +1237,7 @@ fn is_builtin(n: Str) -> Bool:
 
 # (a parallel map's pieces: parmap_wrap in c1_front.vu, pm_builtin in c3b_calls.vu)
 fn is_pm_builtin(n: Str) -> Bool:
-  return n == "spans__make" or n == "spans__lo" or n == "spans__hi" or n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
+  return n == "spans__make" or n == "spans__pack" or n == "spans__at" or n == "spans__n" or n == "spans__lo" or n == "spans__hi" or n == "parpipe__empty" or n == "parmap__lib" or n == "parmap__solo" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join" or n == "parmap__presize" or n == "parmap__window" or n == "parmap__wjoin"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"
@@ -1319,9 +1335,9 @@ fn collect(var g: G, items: [Node]):
         if not have: g.links.push(l + "")
     elif it.k == "exttype": g.exttypes[it.name] = it.v + ""
   for it in items:
-    if it.k == "fn": g.psigs[it.name] = copy_node(it.kids[0])
+    if it.k == "fn": g.ro[0].unique.psigs[it.name] = copy_node(it.kids[0])
     elif it.k == "iface":
-      for sg in it.kids: g.psigs[sg.name] = copy_node(sg.kids[0])
+      for sg in it.kids: g.ro[0].unique.psigs[sg.name] = copy_node(sg.kids[0])
     if it.k == "extern" or it.k == "impl": continue
     define(&g, it.name, it.line)
     if it.k == "iface" and it.names.len > 0:
@@ -1385,7 +1401,7 @@ fn collect(var g: G, items: [Node]):
         seen[f.name] = true
         let ft = field_resolve(&g, it.name, f)
         g.structs[it.name].fields.push(Fld(f.name, ft))
-        if f.kids.len > 0: g.fdefs[it.name + "." + f.name] = copy_node(f.kids[0])
+        if f.kids.len > 0: g.ro[0].unique.fdefs[it.name + "." + f.name] = copy_node(f.kids[0])
     elif it.k == "enum":
       for vn in it.kids:
         var seen: {Str: Bool} = {}
@@ -2328,11 +2344,11 @@ fn local_drop(g: G, v: Int) -> Str:
   if v in g.spare_of:
     # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)
     let sp = g.vars[g.spare_of[v]].cname
-    if g.vars[v].nlw != "": return "{{ int64_t *vu_sp_d; int64_t vu_sp_c; if (vu_nl_spare_put(&" + lv + ", " + g.vars[v].nlw + ", " + sp + ".data != NULL, &vu_sp_d, &vu_sp_c)) {{ " + sp + ".data = vu_sp_d; " + sp + ".len = 0; " + sp + ".cap = vu_sp_c; }} }}"
+    if g.vars[v].nlw != "": return "{{ int64_t *vu_sp_d; int64_t vu_sp_c; if (vu_nl_spare_put(&" + lv + ", " + nl_sz(g.vars[v].nlw) + ", " + sp + ".data != NULL, &vu_sp_d, &vu_sp_c)) {{ " + sp + ".data = vu_sp_d; " + sp + ".len = 0; " + sp + ".cap = vu_sp_c; }} }}"
     if g.vars[v].ty == "Str": return "vu_spare_put_str(&" + sp + ", &" + lv + ");"
     return "vu_spare_put_" + mg(g, g.vars[v].ty) + "(&" + sp + ", &" + lv + ");"
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
-  if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + g.vars[v].nlw + ");"
+  if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + nl_sz(g.vars[v].nlw) + ");"
   let dc = drop_code(g, g.vars[v].ty, lv)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + rgn_root(g, g.vars[v].ty, lv) + ", " + dc[0..dc.len - 1] + ");"
   return dc

@@ -1,0 +1,26 @@
+package a
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+const nl = "x\n"
+
+// S holds a pointer.
+type S struct{ p *int }
+
+// P prints.
+func P(n int, p unsafe.Pointer, s S, m map[*int]int) {
+	fmt.Println("a\n")
+	fmt.Println("\n" + nl)
+	fmt.Printf("%d\n", &n)
+	fmt.Printf("%x\n", &n)
+	fmt.Printf("%c\n", &n)
+	fmt.Printf("%c\n", p)
+	fmt.Printf("%d\n", p)
+	fmt.Printf("%U\n", s)
+	fmt.Printf("%d\n", m)
+	fmt.Printf("%d\n", []*int{})
+	fmt.Printf("%s\n", &n)
+}

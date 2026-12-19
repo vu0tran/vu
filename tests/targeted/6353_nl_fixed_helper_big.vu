@@ -1,0 +1,27 @@
+# attack: a grid whose values come from a helper that returns x % 3 and, on some cells, one that returns r * 1000, swapped each step: not fixed, the values survive
+# expect: output 250048955 299000 2
+fn small(x: Int) -> Int:
+  return x % 3
+
+fn big(x: Int) -> Int:
+  return x * 1000
+
+fn main():
+  let h = 300
+  let w = 300
+  var g: [Int] = [0] * (h * w)
+  var n: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for c in 0..w:
+      g[r * w + c] = small(r + c)
+  for step in 0..3:
+    for r in 0..h:
+      for c in 0..w:
+        let v = g[r * w + c]
+        if v == 2: n[r * w + c] = big(r)
+        else: n[r * w + c] = v + 1
+    swap(&g, &n)
+  var s = 0
+  for r in 0..h:
+    for c in 0..w: s = (s * 31 + g[r * w + c]) % 1000000007
+  print("{s} {g[299 * w + 1]} {n[299 * w + 1]}")

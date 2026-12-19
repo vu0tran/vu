@@ -1,0 +1,14 @@
+# attack: a split's list read at another index than the par loop's inside it: rejected as before the places were packed
+# expect: reject is split between the threads of the par loop on line 7
+fn run(t: Str) -> Int:
+  let ps = t.split()
+  var out: [Int] = []
+  for i in 0..ps.len: out.push(0)
+  par for i in 0..ps.len:
+    out[i] = ps[i].len + ps[0].len
+  var s = 0
+  for x in out: s += x
+  return s
+
+fn main():
+  print("{run("a bb ccc" + "")}")

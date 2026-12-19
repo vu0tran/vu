@@ -1,0 +1,11 @@
+# attack: negated literals fold to constants (field defaults, expressions, Int bounds); a negated variable keeps its check
+# expect: output -1 -9223372036854775807 -3 -9223372036854775808 -3 7
+type P:
+  a: Int = -1
+  b: Int = -9223372036854775807
+fn f(x: Int) -> Int:
+  return -x
+fn main():
+  let p = P()
+  let m = -9223372036854775807 - 1
+  print("{p.a} {p.b} {-5 + 2} {m} {f(3)} {-(-7)}")

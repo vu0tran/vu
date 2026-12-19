@@ -2094,6 +2094,8 @@ fn needs_pairs(var g: tc.Prog, fs: Fs, sl: Sl, pi: Int, o: Int, i: Int) -> Bool:
   let dep0 = g.opkg[o]
   if dep0 < 0 or g.pk[dep0].lkey.len == 0 or not depbody.has_body(g, o): return false
   let key = "E\n" + g.pk[dep0].lkey
+  let dpath = g.pk[dep0].path + ""
+  if tc.in_cycle(&g, fs, dpath): return false
   let t = g.pfacts.get(key) else pairs_of(&g, fs, dep0)
   return t.value.get(errcheck.full_name(&g, fs, o) + ":{i}", 0) == 1
 

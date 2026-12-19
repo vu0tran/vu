@@ -1,0 +1,8 @@
+# attack: copy() of a Shared channel itself (no struct around it): a send through the copy reaches the original's receiver, so it is refused as a channel is
+# expect: reject can't copy Shared[Chan[Int]] values: Shared[Chan[Int]] holds a channel (Chan[Int]), which can't be copied; copy the parts you mean
+fn main():
+  let ch: Chan[Int] = chan(4)
+  let q = share(ch)
+  let c: Shared[Chan[Int]] = copy(q)
+  c.value.send(5)
+  print("{q.value.recv() else -1}")

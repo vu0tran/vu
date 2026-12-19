@@ -395,7 +395,7 @@ fn pre_one(g: G, node: Node, name: Str, ef_on: Bool, nn_on: Bool, lenf: Bool) ->
     if not named:
       var iv: {Str: IV} = {}
       var lets: {Str: Node} = {}
-      ef_compute(g, body, &iv, &lets)
+      ef_compute(g, node, &iv, &lets)
       swap(&r.elem_iv, &iv)
       swap(&r.lets, &lets)
       r.ef_ok = true
@@ -418,7 +418,7 @@ fn pre_take(var g: G, pi: Int, node: Node, params: [Param]):
     swap(&hc, &g.pre[pi].hc)
     g.hc_names = hc
     return
-  elem_facts(&g, node.kids[1])
+  elem_facts(&g, node)
   g.hc_names = hc_names_of(node.kids[1])
   if g.pre_check:
     let nm = node.name
@@ -558,7 +558,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   if not g.lean:
     if pi >= 0: pre_take(&g, pi, node, params)
     else:
-      elem_facts(&g, node.kids[1])
+      elem_facts(&g, node)
       g.hc_names = hc_names_of(node.kids[1])
   g.nl_fn_copies = 0
   g.loops = []
@@ -586,7 +586,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.stack_budget = 1024
   # (a function whose body has no name spelled like its own can't name itself: not walked in a lean
   # build, where no pass makes functions or renames calls before this)
-  let sf = g.lean and g.memo == "" and node.id in g.self_free
+  let sf = g.lean and g.memo == "" and node.id in g.ro[0].value.self_free
   if pi >= 0 and not g.pre_check:
     if g.pre[pi].self_ref: g.stack_budget = 256
   elif node.kids.len > 1 and not sf and mentions_name(node.kids[1], node.name): g.stack_budget = 256
@@ -1751,7 +1751,7 @@ fn bp_prepare(var g: G, items: [Node]):
     let body = it.kids[1]
     if body.kids.len != 1 or body.kids[0].k != "return" or body.kids[0].kids.len != 1: continue
     if bp_ok(g, body.kids[0].kids[0], ps): found[name] = copy_node(body.kids[0].kids[0])
-  swap(&g.bpred, &found)
+  swap(&g.ro[0].unique.bpred, &found)
 
 fn bp_ok(g: G, e: Node, ps: [Str]) -> Bool:
   if e.k == "bool" or e.k == "char": return true
@@ -2333,7 +2333,7 @@ fn nl_prepare(var g: G, items: [Node]):
     if items[f.item].op == "extern" or items[f.item].k != "fn": continue
     # (one whose calls a loop may run several at a time, chase_loop, takes its lists as lists, and so
     # does one that takes a function, which a call may specialize for the closure it passes, kspec)
-    if name in g.chase_fns: continue
+    if name in g.ro[0].value.chase_fns: continue
     # (nor one whose two calls in a row fork (fj_find): its copies for narrow lists would have no sites)
     if fj_could(g, name, items[f.item].kids[1]): continue
     var takes_fn = false
@@ -2528,7 +2528,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if (cty == "" or cty == "Str") and str_const_expr(g, it.kids[0]):
       # text: each use is the literal itself (so it's also text written into the program, for const parameters)
       g.consts[it.name] = "Str"
-      g.str_consts[it.name] = copy_node(it.kids[0])
+      g.ro[0].unique.str_consts[it.name] = copy_node(it.kids[0])
       continue
     if it.kids[0].k == "str": err(g, it.line, "a const string can't interpolate: its text is fixed when the program is written ({{{{ for a literal brace)")
     if agg_const_expr(g, it.kids[0]) or (cty != "" and agg_kind(g, cty)):
@@ -2555,7 +2555,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
   for sn in g.struct_order:
     if not (sn in g.structs): continue
     for f in g.structs[sn].fields:
-      if (sn + "." + f.name) in g.fdefs:
+      if (sn + "." + f.name) in g.ro[0].value.fdefs:
         dsn.push(sn + "")
         dfn.push(f.name + "")
         dty.push(f.ty + "")
@@ -2563,19 +2563,19 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
   if g.agg_nodes.len > 0:
     for i in 0..dsn.len:
       let key = dsn[i] + "." + dfn[i]
-      g.fdefs[key] = agg_expand(g, g.fdefs[key])
+      g.ro[0].unique.fdefs[key] = agg_expand(g, g.ro[0].value.fdefs[key])
   # (a default that builds a struct whose defaults build it again would never end)
   var deps: {Str: [Str]} = {}
   for i in 0..dsn.len:
     let key = dsn[i] + "." + dfn[i]
-    let d = copy_node(g.fdefs[key])
+    let d = copy_node(g.ro[0].value.fdefs[key])
     var cs: [Str] = []
     default_builds(g, d, &cs)
     if not (dsn[i] in deps): deps[dsn[i]] = []
     for c in cs: deps[dsn[i]].push(c + "")
   for i in 0..dsn.len:
     let key = dsn[i] + "." + dfn[i]
-    let d = copy_node(g.fdefs[key])
+    let d = copy_node(g.ro[0].value.fdefs[key])
     var cs: [Str] = []
     default_builds(g, d, &cs)
     for c in cs:
@@ -2584,7 +2584,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
       if default_reaches(deps, c, dsn[i], &seen): err(g, d.line, "the default of field '" + dfn[i] + "' of " + disp(dsn[i]) + " builds " + disp(c) + ", whose defaults build " + disp(dsn[i]) + " again, without end (make one of them nil)")
   for i in 0..dsn.len:
     let key = dsn[i] + "." + dfn[i]
-    let d = copy_node(g.fdefs[key])
+    let d = copy_node(g.ro[0].value.fdefs[key])
     if not default_const(g, d): err(g, d.line, "the default of field '" + dfn[i] + "' of " + disp(dsn[i]) + " must be a constant: a literal, a const, [] or {{}}, shared_map(), or a struct or variant built from those")
     # (its type, checked even when no construction uses it; the code is thrown away)
     var saved: [Str] = []
@@ -2594,9 +2594,9 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
   # parameters' defaults: constants too, of the parameter's type (np_fill copies one into each call
   # that leaves its argument out; a type parameter's is checked at each call)
   var pfs: [Str] = []
-  for pf, _ in g.psigs: pfs.push(pf + "")
+  for pf, _ in g.ro[0].value.psigs: pfs.push(pf + "")
   for pf in pfs:
-    let ps = copy_node(g.psigs[pf])
+    let ps = copy_node(g.ro[0].value.psigs[pf])
     for j in 0..ps.kids.len:
       if ps.kids[j].kids.len == 0: continue
       default_check(&g, ps.kids[j], pf + "()", np_param_ty(g, pf, j))
@@ -2704,8 +2704,8 @@ fn agg_const(var g: G, it: Node, cty: Str):
     err(g, it.line, "const '" + disp(name) + "' must be built from constants (literals, other consts, lists, maps, and structs or variants of those), but it uses " + what + "; compute it in a function instead")
   # (a default it leaves out may name an aggregate const made before it: written out, as in gen_consts)
   var dkeys: [Str] = []
-  for k, d in g.fdefs: dkeys.push(k + "")
-  for k in dkeys: g.fdefs[k] = agg_expand(g, g.fdefs[k])
+  for k, d in g.ro[0].value.fdefs: dkeys.push(k + "")
+  for k in dkeys: g.ro[0].unique.fdefs[k] = agg_expand(g, g.ro[0].value.fdefs[k])
   var lines: [Str] = []
   swap(&lines, &g.lines)
   let c = value(&g, e, cty)
@@ -2818,7 +2818,7 @@ fn default_const(g: G, e: Node) -> Bool:
 fn str_const_expr(g: G, e: Node) -> Bool:
   if e.k == "str": return all_text(e)
   if e.k == "bin" and e.op == "+": return str_const_expr(g, e.kids[0]) and str_const_expr(g, e.kids[1])
-  if e.k == "name": return e.name in g.str_consts
+  if e.k == "name": return e.name in g.ro[0].value.str_consts
   return false
 
 # (and those the defaults of the structs it builds use: const C = Opts() with tags: [Str] = LETTERS)
@@ -2829,7 +2829,7 @@ fn const_refs(g: G, e: Node, consts: {Str: Int}, var out: [Int], var built: {Str
     built[sn] = true
     for f in g.structs[sn].fields:
       let key = sn + "." + f.name
-      if key in g.fdefs: const_refs(g, g.fdefs[key], consts, &out, &built)
+      if key in g.ro[0].value.fdefs: const_refs(g, g.ro[0].value.fdefs[key], consts, &out, &built)
   for k in e.kids: const_refs(g, k, consts, &out, &built)
 
 # A constant comes after the constants it uses, wherever (and in whichever module) they are.
@@ -3192,7 +3192,7 @@ fn fj_find(var g: G, node: Node, name: Str):
   if g.memo == "train" or name in g.memo_picks or name in g.memo_first: return
   # (an Int or a Float: either way the results are added in order, the first call's then the second's)
   # (or a list: then only at two lets, whose results are moved back, fj_lets)
-  if not (name in g.fns) or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float" and tkind(g, g.fns[name].ret) != "list") or name in g.fn_inst or g.ap_fns.get(name, "?") != "" or name in g.ap_exits: return
+  if not (name in g.fns) or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float" and tkind(g, g.fns[name].ret) != "list") or name in g.fn_inst or g.ro[0].value.ap_fns.get(name, "?") != "" or name in g.ro[0].value.ap_exits: return
   let params = copy_params(g.fns[name].params)
   if params.len == 0 or params.len > 7: return
   for pa in params:
@@ -3341,7 +3341,7 @@ fn fj_split_call(e: Node, name: Str) -> Bool:
 # Whether fj_find would give function name sites without a tree: an Int result, parameters it only
 # reads that are numbers, Bools or lists, and two statements n += name(...) in a row somewhere in body
 fn fj_could(g: G, name: Str, body: Node) -> Bool:
-  if not g.fj_on or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float" and tkind(g, g.fns[name].ret) != "list") or g.ap_fns.get(name, "?") != "" or name in g.ap_exits: return false
+  if not g.fj_on or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float" and tkind(g, g.fns[name].ret) != "list") or g.ro[0].value.ap_fns.get(name, "?") != "" or name in g.ro[0].value.ap_exits: return false
   let params = g.fns[name].params
   if params.len == 0 or params.len > 7: return false
   var lists = false
@@ -3736,14 +3736,18 @@ fn pcheck(var g: G, items: [Node]) -> Int:
 # the C is the same, byte for byte. What a function's C depends on beyond itself is the same in any part:
 # copies are named by what they're made for (copy_tag), closures' C names within their function
 # (fname_seq), and closures' numbers are given again here. One thing isn't: the program's budget of
-# narrow lists' copies (nl_versions), spent first come. So the functions that may keep a list narrow
-# (pb_nl) are generated a second time by one part of their own, in the queue's order, which sees the
-# budget as in order; their C is taken from it. The other parts still generate them, for their errors.
+# narrow lists' copies (nl_versions), spent first come. So the parts generate every function as if the
+# budget were spent, noting the functions with a loop that would have made copies had it not been
+# (g.nl_wanted): only their C can depend on it. Those are generated a second time, after the parts, by
+# one part of their own, in the queue's order, which sees the budget as in order, until it is spent;
+# their C is taken from it. (Before, every function with an [Int] that may be kept narrow went to that
+# part: 800 of vlint's, most of them spending nothing, while the budget was spent by its 48th.)
 const PB_PARTS = 17
 const PB_LINES = 3000
 
 type PBRes:
   ws: [G]              # the part's copy of g (none before it runs)
+  nw: [Int]            # the queue's functions it generated that noted g.nl_wanted
   ln: [[Int]]          # ln[j]: the tracked lengths (pb_lens) before the part's j-th function, and after
   ks: [[Str]]          # each tracked map's new keys, in order (pb_keys)
   ki: [[Int]]
@@ -3764,25 +3768,22 @@ fn pbuild_ok(g: G) -> Bool:
 fn pb_lens(g: G) -> [Int]:
   return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs]
 
-# Whether a function may keep a list narrow (a var nl_init takes: nl_let), and so spend the program's
-# budget of copies
-fn pb_nl(g: G, e: Node) -> Bool:
-  if e.k == "let" and nl_init(g, e): return true
-  for c in e.kids:
-    if pb_nl(g, c): return true
-  return false
-
 # The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
 fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
   var w = copy(g)
   w.synth = synth
   w.np_nid = nid
-  # (nl 1: the narrow lists' part, which stops where the budget is spent; 2: a part whose functions'
-  # narrow lists are taken from it only after that, as in order, with nothing left: nl_versions)
+  # (nl 1: the narrow lists' part, which stops where the budget is spent (where the queue's copies for
+  # closures, kbase, if any of its functions is one, spent theirs too); 2: a part generating as if
+  # nothing were left, noting the functions that would have spent some (nl_versions))
   if nl == 2:
     w.nl_prog_copies = NL_PROG_COPIES
     w.nl_ks_copies = NL_KS_COPIES
-  var r = PBRes([], [], [], [])
+  var anyks = false
+  if nl == 1:
+    for qi in qs:
+      if w.fn_queue[qi] in w.kbase: anyks = true
+  var r = PBRes([], [], [], [], [])
   let l0 = pb_lens(w)
   r.ln.push(copy_ints(l0))
   for qi in qs:
@@ -3793,9 +3794,11 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
     if pi >= 0:
       w.pre = [copy(pre[pi])]
       w.pre_of[name] = 0
+    w.nl_wanted = false
     gen_entry(&w, items, name)
     r.ln.push(pb_lens(w))
-    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES and w.nl_ks_copies >= NL_KS_COPIES: break
+    if w.nl_wanted: r.nw.push(qi)
+    if nl == 1 and w.nl_prog_copies >= NL_PROG_COPIES and (w.nl_ks_copies >= NL_KS_COPIES or not anyks): break
   # (the maps' new keys: a map keeps its keys in the order they came)
   var a: [Str] = []
   var i = 0
@@ -3834,19 +3837,11 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
   w.scache = {}
   if not w.c_later: w.ety = {}
   w.files = []
-  w.ftext = []
-  w.fstart = []
-  w.psigs = {}
-  w.fdefs = {}
-  w.fn_nodes = {}
+  # (its handle to g.ro let go, so that g's is the only one again once the loop is over: uncut_files
+  # writes there, through .unique)
+  w.ro = []
   w.pre_of = {}
   w.top = {}
-  w.ap_fns = {}
-  w.ap_varself = {}
-  w.ap_exits = {}
-  w.pw_false = {}
-  w.pscan = PureScan()
-  w.self_free = {}
   w.wp = {}
   w.wo = {}
   w.consts = {}
@@ -3862,31 +3857,16 @@ fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, n
 fn pbuild(var g: G, items: [Node]) -> Int:
   let n0 = g.fn_queue.len
   var wts: [Int] = []
-  var nlf: [Bool] = []
   var total = 0
-  var nnl = 0
-  var iis: [Int] = []
   for qi in 0..n0:
     let ii = g.fns[g.fn_queue[qi]].item
-    iis.push(ii)
     var w = 1
     if items[ii].kids.len >= 2 and items[ii].kids[1].ival > 0: w = 1 + lnum(items[ii].kids[1].ival) - lnum(items[ii].line)
     wts.push(w)
     total += w
-    nlf.push(false)
-  # (each body walked on its own, on the pool's threads past PAR_MIN: most have no such let, so each
-  # walk reads the whole body, 27 ms of vlint's build in order)
-  if g.nl_on:
-    if n0 < PAR_MIN:
-      for qi in 0..n0: nlf[qi] = items[iis[qi]].kids.len >= 2 and pb_nl(g, items[iis[qi]].kids[1])
-    else:
-      par for qi in 0..n0:
-        nlf[qi] = items[iis[qi]].kids.len >= 2 and pb_nl(g, items[iis[qi]].kids[1])
-    for qi in 0..n0:
-      if nlf[qi]: nnl += 1
   if total < PB_LINES and not g.pb_all: return 0
   # (the parts: runs of the queue, the first a twentieth (it runs alone, timed, before the others go to
-  # the pool); then, last, the functions that may keep a list narrow, if any)
+  # the pool); then, after them, the functions whose loops wanted the narrow lists' budget, if any)
   var parts: [[Int]] = []
   var qi = 0
   let np = g.pc_parts
@@ -3906,41 +3886,38 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for j in 0..parts[k].len:
       src.push(k)
       pos.push(j)
-  let rsrc = copy_ints(src)
-  let rpos = copy_ints(pos)
-  if nnl > 0:
-    var qs: [Int] = []
-    for q in 0..n0:
-      if nlf[q]:
-        src[q] = np
-        pos[q] = qs.len
-        qs.push(q)
-    parts.push(qs)
-  let npt = parts.len
   var res: [PBRes] = []
-  for i in 0..npt * PCHK_GAP: res.push(PBRes([], [], [], []))
+  for i in 0..np * PCHK_GAP: res.push(PBRes([], [], [], [], []))
   # (each part's nodes made by the compiler get ids of their own: synth_node)
   let s0 = g.synth
   var pre: [PreFn] = []
   swap(&pre, &g.pre)
   let files = cut_files(&g)
-  for i in 0..npt * PCHK_GAP:
+  let nlp = 2 if g.nl_on else 0
+  for i in 0..np * PCHK_GAP:
     if i % PCHK_GAP == 0:
       let k = i / PCHK_GAP
-      res[i] = pb_part(g, pre, items, parts[k], s0 - (k + 1) * (1 << 40), g.np_nid + k * (1 << 26), 0 if nnl == 0 else (1 if k == np else 2))
-  uncut_files(&g, files)
+      res[i] = pb_part(g, pre, items, parts[k], s0 - (k + 1) * (1 << 40), g.np_nid + k * (1 << 26), nlp)
   var rs: [PBRes] = []
-  for k in 0..npt:
-    var r = PBRes([], [], [], [])
+  for k in 0..np:
+    var r = PBRes([], [], [], [], [])
     swap(&r, &res[k * PCHK_GAP])
     rs.push(r)
-  # (the narrow lists' functions after the one that spent the budget: as their parts made them)
-  if nnl > 0:
+  # (the functions that wanted the narrow lists' budget, in the queue's order, by a part of their own
+  # that spends it as in order; their C is taken from it up to the one that spent it, and the rest's as
+  # their parts made it, with nothing left)
+  var nqs: [Int] = []
+  for k in 0..np:
+    for q in rs[k].nw: nqs.push(q)
+  if nqs.len > 0:
+    rs.push(pb_part(g, pre, items, nqs, s0 - (np + 1) * (1 << 40), g.np_nid + np * (1 << 26), 1))
     let done = rs[np].ln.len - 1
-    for q in 0..n0:
-      if nlf[q] and pos[q] >= done:
-        src[q] = rsrc[q]
-        pos[q] = rpos[q]
+    for j in 0..done:
+      src[nqs[j]] = np
+      pos[nqs[j]] = j
+    parts.push(nqs)
+  uncut_files(&g, files)
+  let npt = parts.len
   # (limits the queue in order would reach at some function: in order instead, from the start)
   var kn: {Str: Bool} = {}
   var inn: {Str: Bool} = {}
@@ -3994,6 +3971,7 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for id, x in w.pm_pick: g.pm_pick[id] = x
     for id, x in w.bits_ok: g.bits_ok[id] = x
     for id, x in w.nl_ok: g.nl_ok[id] = x
+    for id, x in w.nl_fixw: g.nl_fixw[id] = x
     for id, x in w.rgn_ok: g.rgn_ok[id] = x
     for id, x in w.par_elems: g.par_elems[id] = x
     for id, x in w.hoisted: g.hoisted[id] = x + ""
@@ -4696,7 +4674,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   var hashes = g.has_extern
   for i in 0..out.len:
     if i != rt_at and not hashes:
-      for pat in ["vu_hash_int", "vu_siphash", "vu_fhash", "vu_lix", "vu_sip_k", "vu_hk"]:
+      for pat in ["vu_hash_int", "vu_siphash", "vu_fhash", "vu_lix", "vu_sip_k", "vu_hk", "vu_fk"]:
         if not hashes and out[i].find(pat, 0) >= 0: hashes = true
   if not hashes: out[rt_at] = "#define VU_NO_SEED 1   /* (nothing hashes: no per-run key to make) */\n" + out[rt_at]
   return out
@@ -5349,18 +5327,33 @@ fn lsh_declares(e: Node, hs: {Str: Node}) -> Bool:
   return false
 
 fn lsh_block(var g: G, var b: Node, hs: {Str: Node}):
+  # (statements walked in place, and the block rebuilt only once a call expands: copying every
+  # statement's tree at every level of nesting cost more than the rest of the pass)
   var out: [Node] = []
   var changed = false
   for i in 0..b.kids.len:
+    if not lsh_cand(b.kids[i], hs):
+      for j in 0..b.kids[i].kids.len: lsh_block(&g, &b.kids[i].kids[j], hs)
+      if changed: out.push(copy_node(b.kids[i]))
+      continue
     var st = copy_node(b.kids[i])
     let ex = lsh_expand(&g, st, hs)
     if ex.len > 0:
+      if not changed:
+        for k in 0..i: out.push(copy_node(b.kids[k]))
+        changed = true
       for x in ex: out.push(copy_node(x))
-      changed = true
     else:
       for j in 0..st.kids.len: lsh_block(&g, &st.kids[j], hs)
-      out.push(st)
-  if changed or b.kids.len > 0: b.kids = out
+      if changed: out.push(st)
+      else: b.kids[i] = st
+  if changed: b.kids = out
+
+# (the start of lsh_expand's test: let x = f(...) for a helper f)
+fn lsh_cand(st: Node, hs: {Str: Node}) -> Bool:
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]"): return false
+  let c = st.kids[0]
+  return c.k == "call" and c.kids.len == 2 and c.kids[0].k == "name" and c.kids[0].name in hs
 
 # let x = f(a) for a helper f: its body's statements for this call, or none
 fn lsh_expand(var g: G, st: Node, hs: {Str: Node}) -> [Node]:
@@ -5402,10 +5395,11 @@ fn lsh_rename(var e: Node, p: Str, a: Str, l: Str, x: Str, line: Int):
 # `for line in text.split(sep)` stopping at the last piece when D holds (each_split, op "droplast").
 # bench/llm brackets: 1.5M lines of 16 bytes, a list of their views took 36 MB beside the text.
 fn lfl_inline(var g: G, var items: [Node]):
+  if g.split_user: return
   # (VU_WORKLOAD=off: the lists as written, as for stream_pair in c4_stmt.vu)
   if g.workload_off: return
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: lfl_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): lfl_block(&g, &items[i].kids[1])
 
 # T.len == 0 or T.endswith(SEP)
 fn lfl_ends_cond(var g: G, t: Str, sep: Node, line: Int) -> Node:
@@ -5440,6 +5434,21 @@ fn lfl_names(e: Node, n: Str) -> Bool:
   for x in e.kids:
     if lfl_names(x, n): return true
   return false
+
+# `if A: if B: S` (neither with an else) as `if A and B: S`: lines_of's `if lines.len > 0:` around
+# its test of the last line (Opus's in bench/llm)
+fn lfl_flat(st: Node) -> Node:
+  if st.k != "if" or st.kids.len != 2 or st.op != "" or st.flag2 or st.kids[1].k != "block" or st.kids[1].kids.len != 1: return copy_node(st)
+  let inner = lfl_flat(st.kids[1].kids[0])
+  if inner.k != "if" or inner.kids.len != 2 or inner.op != "" or inner.flag2: return copy_node(st)
+  var c = anode("bin", st.line)
+  c.op = "and"
+  c.kids.push(copy_node(st.kids[0]))
+  c.kids.push(copy_node(inner.kids[0]))
+  var r = copy_node(st)
+  r.kids[0] = c
+  r.kids[1] = copy_node(inner.kids[1])
+  return r
 
 # (the truncate's condition: 1 one that doesn't name ls, 2 a test that the last piece is empty, below)
 fn lfl_trunc_kind(st: Node, ls: Str) -> Int:
@@ -5487,9 +5496,22 @@ fn lfl_trunc(st: Node, ls: Str) -> Bool:
   let f = m.kids[0]
   return f.k == "field" and f.name == "len" and f.kids.len == 1 and f.kids[0].k == "name" and f.kids[0].name == ls
 
+# (a let of a name's split, the start of the shapes lfl_block, hdr_at and spl_at rewrite: tested on
+# the statement in place, before anything is copied)
+fn split_let_cand(st: Node) -> Bool:
+  if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return false
+  let e = st.kids[0]
+  return e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name"
+
 fn lfl_block(var g: G, var b: Node):
   for j in 0..b.kids.len: lfl_block(&g, &b.kids[j])
   if b.k != "block": return
+  # (a block with no split let is left as it is: rebuilding it copied every statement's tree, at every
+  # level of nesting, 9% of a check of the compiler's own source)
+  var any = false
+  for k in 0..b.kids.len:
+    if split_let_cand(b.kids[k]): any = true
+  if not any: return
   var out: [Node] = []
   var i = 0
   while i < b.kids.len:
@@ -5502,7 +5524,9 @@ fn lfl_block(var g: G, var b: Node):
         var tr = -1
         var tk = 0
         # (only a var's: on a let, the truncate is an error the checker must still report)
-        if j < b.kids.len and st.flag: tk = lfl_trunc_kind(b.kids[j], st.name)
+        var tst = blank_node()
+        if j < b.kids.len: tst = lfl_flat(b.kids[j])
+        if j < b.kids.len and st.flag: tk = lfl_trunc_kind(tst, st.name)
         # (a last-empty test needs a literal separator, and the text a name: `T.len == 0 or T.endswith(SEP)`)
         let sepn = e.kids[1].kids[0]
         if tk == 2 and not (sepn.k == "str" and all_text(sepn) and text_of(sepn) != ""): tk = 0
@@ -5511,26 +5535,38 @@ fn lfl_block(var g: G, var b: Node):
           j += 1
         # (without the truncate, the loop next to the split is stream_pair's, c4_stmt.vu: it streams it)
         if tr >= 0 and j < b.kids.len:
-          let f = b.kids[j]
+          # (the loop as written, or inside a parallel form: then that form stays for when the loop
+          # can run on several threads, and the loop over the split runs when it can't: spl_solo)
+          let wrapped = spl_wrapped(b.kids[j])
+          var f = copy_node(b.kids[j])
+          if wrapped: f = hdr_unwrap(b.kids[j])
           if f.k == "each" and f.kids.len == 2 and not f.flag and f.name2 == "" and f.op == "" and not f.is_par and f.kids[0].k == "name" and f.kids[0].name == st.name and not lfl_names(f.kids[1], st.name) and f.name != st.name:
             var later = false
             for k in j + 1..b.kids.len:
               if lfl_names(b.kids[k], st.name): later = true
             if not later:
               var nf = copy_node(f)
+              if wrapped: renumber(&g, &nf)
               var src = copy_node(e)
               renumber(&g, &src)
               nf.kids[0] = src
+              var sts: [Node] = []
               if tr >= 0:
                 let dn = "lines__D{g.lfl_n}"
                 g.lfl_n += 1
-                var cond = copy_node(b.kids[tr].kids[0])
+                var cond = copy_node(tst.kids[0])
                 if tk == 2: cond = lfl_ends_cond(&g, e.kids[0].kids[0].name, sepn, st.line)
                 renumber(&g, &cond)
-                out.push(alet(dn, false, cond, st.line))
+                sts.push(alet(dn, false, cond, st.line))
                 nf.op = "droplast"
                 nf.v = dn
-              out.push(nf)
+              sts.push(nf)
+              if wrapped:
+                var orig: [Node] = []
+                for k in i..j + 1: orig.push(copy_node(b.kids[k]))
+                out.push(spl_solo(&g, sts, orig, st.line))
+              else:
+                for x in sts: out.push(copy_node(x))
               used = j + 1 - i
     if used > 0: i += used
     else:
@@ -5553,9 +5589,10 @@ fn lfl_block(var g: G, var b: Node):
 # list's would. text must not be named from the split to the loop's end. Opus's csvsum:
 # 1M lines, a list of 16 MB beside the 28 MB text.
 fn hdr_inline(var g: G, var items: [Node]):
+  if g.split_user: return
   if g.workload_off: return
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: hdr_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): hdr_block(&g, &items[i].kids[1])
 
 fn hdr_is_len(e: Node, ls: Str) -> Bool:
   return e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == ls
@@ -5637,6 +5674,7 @@ fn hdr_block(var g: G, var b: Node):
 
 # The rewrite at b.kids[i], if it applies there (b.kids changed in place)
 fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
+  if not split_let_cand(b.kids[i]): return false
   let st = copy_node(b.kids[i])
   if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return false
   let e = st.kids[0]
@@ -5648,7 +5686,10 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
   if t == ls: return false
   var j = i + 1
   var tk = 0
-  if j < b.kids.len and st.flag: tk = lfl_trunc_kind(b.kids[j], ls)
+  # (`if A: if B: truncate` read as `if A and B:`, lfl_flat)
+  var tst = blank_node()
+  if j < b.kids.len: tst = lfl_flat(b.kids[j])
+  if j < b.kids.len and st.flag: tk = lfl_trunc_kind(tst, ls)
   let tr = j
   if tk > 0: j += 1
   # (the loop: the first statement after that names ls)
@@ -5686,7 +5727,7 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
   var dn = ""
   if tk > 0:
     dn = "lines__D{id}"
-    var cond = copy_node(b.kids[tr].kids[0])
+    var cond = copy_node(tst.kids[0])
     if tk == 2: cond = lfl_ends_cond(&g, t, sepn, line)
     out.push(alet(dn, false, cond, line))
   var hn = ""
@@ -5767,16 +5808,167 @@ fn hdr_at(var g: G, var b: Node, i: Int) -> Bool:
 # lsh_inline), then of the places. T must not be named after the split (moved or changed, the places would point at nothing), e only
 # names, numbers and arithmetic (it's computed twice), T read only by len, endswith, startswith, find and count, and no function named split may exist (x.split()
 # would be it for a type that has no split of its own).
+# One walk of each item (rw_scan), after lsh_inline (the one rewrite before them that copies a split
+# into another function):
+# - whether the program (every module) declares a function, method, interface function, struct field or
+#   enum variant named split (g.split_user): the passes below rewrite x.split(...) before types are
+#   known, as Str's split (lfl, hdr, stx, sps, spl), and with one of these x.split may be the program's
+#   own, whose effects (a print) must stay where they are written. (A method or a module's function is
+#   checked by its last part: D__split, D.split.)
+# - what those passes look for (each starts at a let of x.split(...)), and vsl (at an assignment
+#   `b = t[x..y]`, which spl's rewrite may also make), in each item (g.rw_fl): 1 its tree has a field or
+#   method named split, 2 an assignment of a slice. A pass walks only the functions it may change (each
+#   walked every function's whole tree, about 2% of a check of vlint apiece); none of them adds either
+#   to a function that had neither.
+fn rw_scan(var g: G, items: [Node]):
+  var user = false
+  var fl: [Int] = []
+  for it in items:
+    var f = 0
+    rw_walk(it, &f, &user)
+    fl.push(f)
+  g.split_user = user
+  g.rw_fl = fl
+
+fn rw_walk(n: Node, var f: Int, var user: Bool):
+  if n.k == "field":
+    if n.name == "split": f = f | 1
+  elif n.k == "assign":
+    if n.kids.len == 2 and n.kids[1].k == "slice": f = f | 2
+  elif (n.k == "fn" or n.k == "variant") and su_name(n.name): user = true
+  elif n.k == "type":
+    for x in n.kids:
+      if su_name(x.name): user = true
+  # (a leaf tested here, without a call of its own)
+  for x in n.kids:
+    if x.kids.len > 0: rw_walk(x, &f, &user)
+    elif x.k == "field" and x.name == "split": f = f | 1
+    elif (x.k == "fn" or x.k == "variant") and su_name(x.name): user = true
+
+# Whether item i may hold what a rewrite looks for (rw_scan's bits m)
+fn rw_may(g: G, i: Int, m: Int) -> Bool:
+  return i >= g.rw_fl.len or g.rw_fl[i] & m != 0
+
+fn su_name(n: Str) -> Bool:
+  return n == "split" or n.endswith("__split") or n.endswith(".split")
+
+# lfl_inline and hdr_inline again, for the functions where stx_inline named a call's text (`var lines
+# = read_all(os).split("\n")`, then the truncate and the loop: Haiku's brackets in bench/llm, 61 ->
+# 26 MB; its lru, `let lines = read_all(os).split("\n")` read as a header and rows, 103 -> 80 MB),
+# which they need named
+fn stx_again(var g: G, var items: [Node]):
+  if g.workload_off or g.split_user: return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1) and stx_named(items[i].kids[1]):
+      lfl_block(&g, &items[i].kids[1])
+      hdr_block(&g, &items[i].kids[1])
+
+fn stx_named(e: Node) -> Bool:
+  if e.k == "let" and e.name.startswith("split__t"): return true
+  for x in e.kids:
+    if stx_named(x): return true
+  return false
+
+# Whether st is the parser's parallel form of a loop (an `if` with op "parmap", c1_front.vu, maybe
+# around another) around the loop as written, a for loop (hdr_unwrap finds it)
+fn spl_wrapped(st: Node) -> Bool:
+  return st.k == "if" and st.op == "parmap" and hdr_unwrap(st).k == "each"
+
+# if parmap__solo(): SOLO else: ORIG. A loop over a split's list that the parser made a pipeline (or
+# a parallel map) needs the list, which a pipeline reads by index; when it can't run on several
+# threads anyway (one thread, VU_THREADS=1, or inside another parallel loop: vu_par_solo in the
+# runtime), the loop over the split itself runs instead, with no list: the same passes in the same
+# order over the same pieces. (bench/llm's brackets and roman, lines_of(text) then a loop printing a
+# pure function of each line: the list of 1.5M views was 36 MB of brackets' 61; the loop over the
+# split had made it 26 before the pipelines came.)
+fn spl_solo(var g: G, solo: [Node], orig: [Node], line: Int) -> Node:
+  var n = synth_node(&g, "if", line)
+  var c = pm_call("parmap__solo", [], line)
+  renumber(&g, &c)
+  n.kids.push(c)
+  var a = synth_node(&g, "block", line)
+  for x in solo: a.kids.push(copy_node(x))
+  n.kids.push(a)
+  var b = synth_node(&g, "block", line)
+  for x in orig: b.kids.push(copy_node(x))
+  n.kids.push(b)
+  return n
+
+# A split walked once by a for loop, with statements between that name neither the list nor the text
+# (stream_pair in c4_stmt.vu streams the loop right after the split; this one runs after stx_inline,
+# so the text of `read_all(os).split()` has a name):
+#   let ls = T.split(SEP)       (SEP a non-empty literal, or none: on whitespace; a let, no type)
+#   S1 ... Sk                   (name neither ls nor T)
+#   for x in ls: BODY           (BODY names neither; nothing after names ls)
+# becomes S1 ... Sk, then the loop over the split itself: no list. The split can't fail and changes
+# nothing, so making its pieces after S1 ... Sk, one at a time as the loop takes them, is the same
+# program. When the loop is a parallel form, spl_solo: that form stays for several threads.
+# (bench/llm's topo: `let toks = read_all(os).split()`, `var a: [Int] = []`, `for t in toks:
+# a.push(num(t))`, a parallel map; 2M views in a list of 48 MB.)
+fn sps_inline(var g: G, var items: [Node]):
+  if g.workload_off: return
+  if g.split_user: return
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): sps_block(&g, &items[i].kids[1])
+
+fn sps_block(var g: G, var b: Node):
+  for j in 0..b.kids.len: sps_block(&g, &b.kids[j])
+  if b.k != "block": return
+  var i = 0
+  while i < b.kids.len:
+    let _ = sps_at(&g, &b, i)
+    i += 1
+
+fn sps_at(var g: G, var b: Node, i: Int) -> Bool:
+  # (the cheap tests first, on the statement in place: most statements aren't a split's let)
+  if b.kids[i].k != "let" or b.kids[i].kids.len != 1 or b.kids[i].kids[0].k != "call" or b.kids[i].kids[0].kids.len == 0 or b.kids[i].kids[0].kids[0].k != "field" or b.kids[i].kids[0].kids[0].name != "split": return false
+  let st = copy_node(b.kids[i])
+  if st.k != "let" or st.flag or st.ty != "" or st.op != "" or st.name == "" or st.kids.len != 1: return false
+  let e = st.kids[0]
+  if e.k != "call" or e.kids.len > 2 or e.kids[0].k != "field" or e.kids[0].name != "split" or e.kids[0].kids.len != 1 or e.kids[0].kids[0].k != "name": return false
+  let t = e.kids[0].kids[0].name
+  if t == st.name: return false
+  if e.kids.len == 2:
+    let a = e.kids[1]
+    if a.k != "arg" or a.name != "" or a.kids.len != 1: return false
+    let sep = a.kids[0]
+    if sep.k != "str" or not all_text(sep) or text_of(sep) == "": return false
+  var j = i + 1
+  while j < b.kids.len and not lfl_names(b.kids[j], st.name) and not lfl_names(b.kids[j], t):
+    if b.kids[j].k == "each" or spl_wrapped(b.kids[j]): break
+    j += 1
+  # (right after the split and not a parallel form: stream_pair's)
+  if j >= b.kids.len or (j == i + 1 and not spl_wrapped(b.kids[j])): return false
+  let wrapped = spl_wrapped(b.kids[j])
+  var f = copy_node(b.kids[j])
+  if wrapped: f = hdr_unwrap(b.kids[j])
+  if f.k != "each" or f.kids.len != 2 or f.flag or f.name2 != "" or f.op != "" or f.is_par or f.kids[0].k != "name" or f.kids[0].name != st.name: return false
+  if f.name == st.name or f.name == t or lfl_names(f.kids[1], st.name) or lfl_names(f.kids[1], t): return false
+  for k in j + 1..b.kids.len:
+    if lfl_names(b.kids[k], st.name): return false
+  var nf = copy_node(f)
+  renumber(&g, &nf)
+  var src = copy_node(e)
+  renumber(&g, &src)
+  nf.kids[0] = src
+  var out: [Node] = []
+  for k in 0..i: out.push(copy_node(b.kids[k]))
+  for k in i + 1..j: out.push(copy_node(b.kids[k]))
+  if wrapped: out.push(spl_solo(&g, [nf], [copy_node(st), copy_node(b.kids[j])], st.line))
+  else: out.push(nf)
+  for k in j + 1..b.kids.len: out.push(copy_node(b.kids[k]))
+  b.kids = out
+  return true
+
 # let x = CALL.split(...), the text a call's (let lines = read_all(os).split("\n")): the text named
 # first, let split__tN = CALL, then let x = split__tN.split(...), so x's pieces can be views of it (and a
 # loop over x streamed: vu_split_view) as for a variable's text, not each copied into a buffer of its own
 # while the text is freed. The text lives to the end of the block instead. bench/llm's Haiku calc on 174
 # MB of input: 653 -> 169 MB. (Not when a function named split exists: x.split() could be it.)
 fn stx_inline(var g: G, var items: [Node]):
-  for it in items:
-    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
+  if g.split_user: return
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: stx_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): stx_block(&g, &items[i].kids[1])
 
 fn stx_block(var g: G, var b: Node):
   for j in 0..b.kids.len: stx_block(&g, &b.kids[j])
@@ -5805,21 +5997,469 @@ fn stx_ok(n: Node) -> Bool:
   if e.kids[0].kids.len != 1: return false
   return e.kids[0].kids[0].k == "call"
 
+# ---- small loops of a known count written out (unr_inline). Loop copies (versioned in c4_stmt.vu)
+# are made for three levels of nesting at most, so a stencil's `for dr in 0..3: for dc in 0..3:` inside
+# its gen, row and column loops got none, and every read and sum in it stayed checked (bench/llm's
+# Sonnet life: rr and cc wrapped lets of dr and dc). A range loop inside another loop whose bounds are
+# Int literals, with at most UNR_TRIPS passes, is written out instead: one `if true:` block a pass (its
+# own scope: a local is dropped, and a view frees what it froze, where the pass ended), its counter
+# replaced by a const holding that pass's value (x__urkN: typed Int exactly as the counter was, not
+# a literal some contexts would take as a Byte or Float; known to range proofs, g.const_ival), the
+# body's own lets renamed apart (name__urN, so each is declared once and the enclosing loop's proofs read
+# it: vaff_mod_index), every node a fresh id. The enclosing loop then proves its reads, as for loops
+# written out by hand. Not when the body has a break, a continue other than a first-level `if C:
+# continue` (no elif or else; C folded when the counters decide it, else the rest of the pass becomes
+# `if not C:`), a closure, a spawn, a select, a comprehension, a par or other special loop or if, or
+# names the parser made ($); nor when the copies would pass UNR_NODES nodes. Release builds only
+# (versions): vu check and debug builds generate the loop as written. A compile error names them as
+# written (unr_demangle in c1_front.vu); the counter is never assigned or passed with &.
+const UNR_TRIPS = 8
+const UNR_NODES = 400
+
+type Unr:
+  nid: Int                 # the next fresh node id (above every id in the program)
+  seq: Int                 # renamed passes so far
+  vals: {Str: Int}         # each const made -> its value
+
+fn unr_inline(var g: G, var items: [Node]):
+  var top = 0
+  for it in items: top = max(top, unr_maxid(it))
+  var u = Unr(top + 1, 0, {})
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: unr_walk(&u, &items[i].kids[1], false)
+  let made = copy(u.vals)
+  for name, v in made:
+    var c = blank_node()
+    c.k = "const"
+    c.name = name + ""
+    c.id = u.nid
+    u.nid += 1
+    var lit = ai(v, 0)
+    lit.id = u.nid
+    u.nid += 1
+    if v < 0:
+      lit.ival = 0 - v
+      var neg = blank_node()
+      neg.k = "un"
+      neg.op = "-"
+      neg.id = u.nid
+      u.nid += 1
+      neg.kids.push(lit)
+      c.kids.push(neg)
+    else: c.kids.push(lit)
+    items.push(c)
+
+fn unr_maxid(n: Node) -> Int:
+  var m = n.id
+  for k in n.kids: m = max(m, unr_maxid(k))
+  return m
+
+fn unr_walk(var u: Unr, var n: Node, inloop: Bool):
+  if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn": return
+  let lp = inloop or n.k == "range" or n.k == "each" or n.k == "while"
+  if n.k != "block":
+    for j in 0..n.kids.len: unr_walk(&u, &n.kids[j], lp)
+    return
+  var any = false
+  for st in n.kids:
+    if inloop and unr_ok(st): any = true
+  if not any:
+    for j in 0..n.kids.len: unr_walk(&u, &n.kids[j], lp)
+    return
+  var out: [Node] = []
+  for j in 0..n.kids.len:
+    var st = copy_node(n.kids[j])
+    if inloop and unr_ok(st):
+      var cs: [Node] = []
+      if unr_copies(&u, st, &cs):
+        for ci in 0..cs.len: out.push(copy_node(cs[ci]))
+        continue
+    unr_walk(&u, &st, lp)
+    out.push(st)
+  n.kids = out
+
+# an Int literal's value (-1 - UNR_LIM when it isn't one)
+const UNR_LIM = 1099511627776
+fn unr_lit(e: Node) -> Int:
+  if e.k == "int" and not e.big and e.ival <= UNR_LIM: return e.ival
+  if e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int" and not e.kids[0].big and e.kids[0].ival <= UNR_LIM: return 0 - e.kids[0].ival
+  return -1 - UNR_LIM
+
+fn unr_trips(n: Node) -> Int:
+  let a = unr_lit(n.kids[0])
+  let b = unr_lit(n.kids[1])
+  if a < 0 - UNR_LIM or b < 0 - UNR_LIM: return 0
+  if n.flag: return b - a + 1
+  return b - a
+
+# for x in A..B (or A..=B), A and B Int literals, a few passes, a plain body
+fn unr_ok(n: Node) -> Bool:
+  if n.k != "range" or n.flag2 or n.kids.len != 3 or n.is_par or n.op != "" or n.kids[2].k != "block": return false
+  if n.name.startswith("$") or n.name.contains("__"): return false
+  let t = unr_trips(n)
+  if t < 1 or t > UNR_TRIPS: return false
+  if unr_count(n.kids[2]) * t > UNR_NODES: return false
+  for st in n.kids[2].kids:
+    if unr_cont_if(st): continue
+    if not unr_plain(st, false): return false
+  return true
+
+fn unr_count(n: Node) -> Int:
+  var c = 1
+  for k in n.kids: c += unr_count(k)
+  return c
+
+# if C: continue (no binding, elif or else)
+fn unr_cont_if(st: Node) -> Bool:
+  return st.k == "if" and st.name == "" and st.op == "" and not st.is_par and st.kids.len == 2 and st.kids[1].k == "block" and st.kids[1].kids.len == 1 and st.kids[1].kids[0].k == "continue" and unr_plain(st.kids[0], false)
+
+# nothing in e stops a written-out copy: nested says e is inside a loop of the body (whose break and
+# continue are its own)
+fn unr_plain(e: Node, nested: Bool) -> Bool:
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "compr" or e.is_par: return false
+  if (k == "break" or k == "continue") and not nested: return false
+  if (k == "if" or k == "range" or k == "each" or k == "while") and e.op != "": return false
+  if e.name.startswith("$") or e.name2.startswith("$"): return false
+  let inner = nested or k == "range" or k == "each" or k == "while"
+  for c in e.kids:
+    if not unr_plain(c, inner): return false
+  return true
+
+fn unr_kname(x: Str, v: Int) -> Str:
+  if v < 0: return x + "__urkm{0 - v}"
+  return x + "__urk{v}"
+
+# loop n's passes, each an `if true:` block (none for a pass a folded continue skips), into out; false
+# when they'd be too big
+fn unr_copies(var u: Unr, n: Node, var out: [Node]) -> Bool:
+  let a = unr_lit(n.kids[0])
+  let t = unr_trips(n)
+  let body0 = n.kids[2]
+  if not unr_names_only(body0, n.name) or not unr_read_only(body0, n.name): return false
+  var lets: [Str] = []
+  for si in 0..body0.kids.len:
+    let st = body0.kids[si]
+    if st.k == "let" and unr_rename_ok(body0, si, st.name): lets.push(st.name + "")
+  var made: [Node] = []
+  var size = 0
+  for p in 0..t:
+    let v = a + p
+    let kname = unr_kname(n.name, v)
+    u.vals[kname] = v
+    u.seq += 1
+    var ren: {Str: Str} = {}
+    for l in lets: ren[l] = l + "__ur{u.seq}"
+    ren[n.name] = kname
+    var body = copy_node(body0)
+    unr_subst(&u, &body, ren, lets)
+    let vs = copy(u.vals)
+    let sts = unr_cont(&u, body.kids, vs, n.line)
+    if sts.len == 0: continue
+    var blk = unr_node(&u, "block", n.line)
+    blk.kids = sts
+    unr_walk(&u, &blk, true)
+    var w = unr_node(&u, "if", n.line)
+    var tr = unr_node(&u, "bool", n.line)
+    tr.flag = true
+    w.kids.push(tr)
+    w.kids.push(blk)
+    size += unr_count(w)
+    made.push(w)
+  if size > UNR_NODES: return false
+  for wi in 0..made.len: out.push(copy_node(made[wi]))
+  return true
+
+# nm is never assigned, passed with & or a method's receiver (the counter's errors stay its own)
+fn unr_read_only(e: Node, nm: Str) -> Bool:
+  if (e.k == "assign" or e.k == "ref") and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == nm: return false
+  # (nor a method's receiver, which a var self would change: d.bump())
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == nm: return false
+  for c in e.kids:
+    if not unr_read_only(c, nm): return false
+  return true
+
+# every node naming nm (name or name2) is a name, a let, a field or an argument's label
+fn unr_names_only(e: Node, nm: Str) -> Bool:
+  if ((e.name == nm or e.name2 == nm) and not (e.k in ["name", "let", "field", "arg"])) or has_str(e.names, nm): return false
+  if e.k == "let" and e.name == nm and (e.name2 != "" or e.names.len > 0): return false
+  for c in e.kids:
+    if not unr_names_only(c, nm): return false
+  return true
+
+fn unr_node(var u: Unr, k: Str, line: Int) -> Node:
+  var n = blank_node()
+  n.k = k + ""
+  n.line = line
+  n.id = u.nid
+  u.nid += 1
+  return n
+
+# names renamed (the counter to its const everywhere; each renamed let from its statement on, where
+# every mention is it: unr_rename_ok), every node a fresh id. b is the pass's body.
+fn unr_subst(var u: Unr, var b: Node, ren: {Str: Str}, lets: [Str]):
+  var seen: {Str: Bool} = {}
+  b.id = u.nid
+  u.nid += 1
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and has_str(lets, b.kids[i].name): seen[b.kids[i].name] = true
+    var on: {Str: Str} = {}
+    for x, y in ren:
+      if not has_str(lets, x) or x in seen: on[x] = y + ""
+    unr_ren(&u, &b.kids[i], on)
+
+fn unr_ren(var u: Unr, var e: Node, ren: {Str: Str}):
+  e.id = u.nid
+  u.nid += 1
+  if (e.k == "name" or e.k == "let") and e.name in ren: e.name = ren[e.name] + ""
+  for i in 0..e.kids.len: unr_ren(&u, &e.kids[i], ren)
+
+# A first-level let of the body (statement si) may be renamed: no statement before it mentions its name
+# in any way (a function, a const, a binding of the same name), and from it on every mention is a name,
+# a field or an argument's label, nothing binds it again (a match arm's or an if's binding, a let) and
+# no call names it as its function.
+fn unr_rename_ok(b: Node, si: Int, nm: Str) -> Bool:
+  for i in 0..si:
+    if unr_mentions(b.kids[i], nm): return false
+  let lt = b.kids[si]
+  if lt.name2 != "" or lt.names.len > 0: return false
+  for k in lt.kids:
+    if unr_mentions(k, nm): return false
+  for i in si + 1..b.kids.len:
+    if not unr_names_only(b.kids[i], nm) or unr_binds(b.kids[i], nm): return false
+  return true
+
+fn unr_mentions(e: Node, nm: Str) -> Bool:
+  if e.name == nm or e.name2 == nm or has_str(e.names, nm): return true
+  for c in e.kids:
+    if unr_mentions(c, nm): return true
+  return false
+
+fn unr_binds(e: Node, nm: Str) -> Bool:
+  if e.k == "let" and e.name == nm: return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == nm: return true
+  if e.k != "name" and e.k != "field" and e.k != "arg" and (e.name == nm or e.name2 == nm): return true
+  if has_str(e.names, nm): return true
+  for c in e.kids:
+    if unr_binds(c, nm): return true
+  return false
+
+# a pass's statements with its first-level `if C: continue`s gone: C folded true ends the pass there,
+# false drops the if, unknown puts the rest in `if not C:`
+fn unr_cont(var u: Unr, sts: [Node], vals: {Str: Int}, line: Int) -> [Node]:
+  var out: [Node] = []
+  for i in 0..sts.len:
+    let st = sts[i]
+    if unr_cont_if(st):
+      let f = unr_bool(st.kids[0], vals)
+      if f == 1: return out
+      if f == 0: continue
+      var rest: [Node] = []
+      for j in i + 1..sts.len: rest.push(copy_node(sts[j]))
+      var nf = unr_node(&u, "if", st.line)
+      var nt = unr_node(&u, "un", st.line)
+      nt.op = "not"
+      nt.kids.push(copy_node(st.kids[0]))
+      nf.kids.push(nt)
+      var nb = unr_node(&u, "block", st.line)
+      nb.kids = unr_cont(&u, rest, vals, line)
+      nf.kids.push(nb)
+      out.push(nf)
+      return out
+    out.push(copy_node(st))
+  return out
+
+# e's value when the counters decide it: 1 true, 0 false, -1 unknown (only parts that are never computed
+# are skipped: `false and f()` is false, `f() and false` unknown)
+fn unr_bool(e: Node, vals: {Str: Int}) -> Int:
+  if e.k == "bool": return 1 if e.flag else 0
+  if e.k == "un" and e.op == "not" and e.kids.len == 1:
+    let x = unr_bool(e.kids[0], vals)
+    if x < 0: return -1
+    return 1 - x
+  if e.k != "bin" or e.kids.len != 2: return -1
+  if e.op == "and" or e.op == "or":
+    let l = unr_bool(e.kids[0], vals)
+    if l < 0: return -1
+    if e.op == "and" and l == 0: return 0
+    if e.op == "or" and l == 1: return 1
+    return unr_bool(e.kids[1], vals)
+  if not (e.op in ["==", "!=", "<", "<=", ">", ">="]): return -1
+  let a = unr_int(e.kids[0], vals)
+  let b = unr_int(e.kids[1], vals)
+  if a < 0 - UNR_LIM or b < 0 - UNR_LIM or a > UNR_LIM or b > UNR_LIM: return -1
+  var r = false
+  if e.op == "==": r = a == b
+  elif e.op == "!=": r = a != b
+  elif e.op == "<": r = a < b
+  elif e.op == "<=": r = a <= b
+  elif e.op == ">": r = a > b
+  else: r = a >= b
+  return 1 if r else 0
+
+# e's Int value from literals and the counters' consts (-1 - UNR_LIM when unknown or too large)
+fn unr_int(e: Node, vals: {Str: Int}) -> Int:
+  let bad = -1 - UNR_LIM
+  if e.k == "name": return vals.get(e.name, bad)
+  if e.k == "int" or (e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int"):
+    let l = unr_lit(e)
+    return l
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-"):
+    let a = unr_int(e.kids[0], vals)
+    let b = unr_int(e.kids[1], vals)
+    if a < 0 - UNR_LIM or b < 0 - UNR_LIM or a > UNR_LIM or b > UNR_LIM: return bad
+    let r = a + b if e.op == "+" else a - b
+    if r < 0 - UNR_LIM or r > UNR_LIM: return bad
+    return r
+  return bad
+
 fn spl_inline(var g: G, var items: [Node]):
   if g.workload_off: return
+  if g.split_user: return
+  # (no versions of helpers where the program's functions are listed or reported: vu check --index,
+  # whose list the editor shows, and --checks, which would report a helper's checks twice)
+  var cs: {Str: Int} = {}
+  if not g.index_on and not g.rep_on: cs = spl_cands(items)
+  var need: {Str: SplNeed} = {}
+  var order: [Str] = []
+  let n0 = items.len
+  for i in 0..n0:
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1) and not spl_declares(items[i], cs): spl_block(&g, &items[i].kids[1], false, cs, &need, &order)
+  # (the versions of the helpers the places were passed to, after every caller: each made once)
+  for cn in order:
+    let nd = need[cn]
+    var at = -1
+    for i in 0..n0:
+      if items[i].k == "fn" and items[i].name == nd.f: at = i
+    if at < 0: continue
+    var f = copy_node(items[at])
+    f.name = cn + ""
+    let p = f.kids[0].kids[nd.j].name + ""
+    let id = g.lfl_n
+    g.lfl_n += 1
+    let txn = "spans__T{id}"
+    let spn = "spans__S{id}"
+    var pt = copy_node(f.kids[0].kids[nd.j])
+    pt.name = txn
+    pt.ty = "Str"
+    var ps = copy_node(pt)
+    ps.name = spn
+    ps.ty = "Str" if nd.cm else "[Int]"
+    var pl: [Node] = []
+    for k in 0..f.kids[0].kids.len:
+      if k == nd.j:
+        pl.push(copy_node(pt))
+        pl.push(copy_node(ps))
+      else: pl.push(copy_node(f.kids[0].kids[k]))
+    f.kids[0].kids = pl
+    let none: {Str: Int} = {}
+    var nn: {Str: SplNeed} = {}
+    var no: [Str] = []
+    for k in 0..f.kids[1].kids.len: spl_replace(&f.kids[1].kids[k], p, txn, spn, nd.sep, nd.has_sep, nd.cm, f.line, none, &nn, &no)
+    renumber(&g, &f)
+    items.push(f)
+
+# A helper a split's list may be passed to as its text and places (spl_inline): a top-level function
+# defined once, not generic, an operator or extern, whose [Str] parameter (not var, own or const) its
+# body only indexes and measures, as spl_uses_ok asks of the list itself (its text "-", no name), and
+# doesn't pass on. The call `f(a, t, b)` then calls a version of f made for the places,
+# `f__spl_1_p_w(a, T, t__P, b)`: Sonnet's topo and dijkstra in bench/llm read every token through
+# `num(tk, i)`, which kept the 24-byte pieces (2M tokens, 48 MB of 83). Not where the functions are
+# listed or reported (vu check --index, --checks). Value: a bit for each such parameter (the first 62).
+fn spl_cands(items: [Node]) -> {Str: Int}:
+  var seen: {Str: Int} = {}
   for it in items:
-    if it.k == "fn" and (it.name == "split" or it.name.endswith("__split")): return
-  for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: spl_block(&g, &items[i].kids[1], false)
+    if it.k == "fn": seen[it.name] = seen.get(it.name, 0) + 1
+  var out: {Str: Int} = {}
+  for it in items:
+    if it.k != "fn" or it.kids.len < 2 or it.op == "extern" or it.names.len > 0 or seen[it.name] != 1 or it.name.startswith("__op__") or find_sub(it.name, "__spl_", 0) >= 0: continue
+    var bits = 0
+    let ps = it.kids[0].kids
+    for j in 0..ps.len:
+      if j >= 62: break
+      let pn = ps[j]
+      if pn.ty != "[Str]" or pn.flag or pn.flag2 or pn.op == "const" or pn.kids.len > 0: continue
+      var other = false
+      for k in 0..ps.len:
+        if k != j and ps[k].name == pn.name: other = true
+      if other: continue
+      var ok = true
+      var used = false
+      let none: {Str: Int} = {}
+      for st in it.kids[1].kids:
+        if not spl_uses_ok(st, pn.name, "-", false, none): ok = false
+        if lfl_names(st, pn.name): used = true
+      if ok and used: bits = bits | (1 << j)
+    if bits != 0: out[it.name] = bits
+  return out
+
+# (a function where a helper's name appears other than as the name a call is made through (or a
+# parallel map's record of it): bound by a let, a parameter, a loop, a match arm, an if or while
+# binding, a closure's parameter, or used as a value; its calls may not be the helper's, so none of its splits' lists are passed as places. Every
+# name a node carries counts, whatever binds it, rather than a list of the binding forms)
+fn spl_declares(e: Node, cs: {Str: Int}) -> Bool:
+  for k in 0..e.kids.len:
+    let x = e.kids[k]
+    if e.k == "call" and k == 0 and x.k == "name":
+      continue
+    # (a parallel map's node keeps the name of the function its passes call: not a binding)
+    if not (x.k == "if" and x.op == "parmap") and (x.name in cs or x.name2 in cs): return true
+    for nm in x.names:
+      if nm in cs: return true
+    if spl_declares(x, cs): return true
+  return false
+
+# (t named inside a par loop the program wrote (par for, unordered for): its ownership is checked
+# there as an [Str] or an [Int] of places, as before; packed places or a helper's version would change
+# which loops are accepted. Not the loops the front end makes parallel itself (auto, try, pipe, a
+# parallel map's chunks), which keep the places packed)
+fn spl_in_par(e: Node, t: Str) -> Bool:
+  if e.k == "range" and e.is_par and e.op != "auto" and e.op != "try" and e.op != "pipe" and not e.name.startswith("parmap__") and lfl_names(e, t): return true
+  for k in e.kids:
+    if spl_in_par(k, t): return true
+  return false
+
+# (call e passes list t, by its name alone and once, as an argument a helper takes as places: its index
+# among the parameters, else -1)
+fn spl_call_at(e: Node, t: Str, cs: {Str: Int}) -> Int:
+  if e.k != "call" or e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in cs): return -1
+  var at = -1
+  for a in 1..e.kids.len:
+    let x = e.kids[a]
+    if x.k != "arg" or x.kids.len != 1 or x.name != "": return -1
+    if lfl_names(x, t):
+      if at >= 0 or x.kids[0].k != "name" or x.kids[0].name != t: return -1
+      at = a - 1
+  if at < 0 or at >= 62: return -1
+  if ((cs[e.kids[0].name] >> at) & 1) == 0: return -1
+  return at
+
+type SplNeed:
+  f: Str
+  j: Int
+  sep: Node
+  has_sep: Bool
+  cm: Bool
+
+# (the helper's version for the places of a split on sep: one for each helper, parameter and separator,
+# and form of the places, packed (p) or an [Int] (l), named f__spl_J_FORM_SEP, shown as f: disp in
+# c1_front.vu)
+fn spl_vname(f: Str, j: Int, sep: Node, has_sep: Bool, cm: Bool) -> Str:
+  var s = f + "__spl_{j}_" + ("p_" if cm else "l_")
+  if has_sep:
+    let tx = text_of(sep)
+    for i in 0..tx.len: s += "{tx[i]}x"
+  else: s += "w"
+  return s
 
 # (not in a loop's body: a split made on each pass is one line's pieces, a few views in a buffer the next
 # pass reuses (vu_spare_take), against places in a list made new each pass, a piece's end found again at
 # each read, and a strip of one copied: bench/lib/textops 3.40G -> 3.98G instructions with them)
-fn spl_block(var g: G, var b: Node, inloop: Bool):
+fn spl_block(var g: G, var b: Node, inloop: Bool, cs: {Str: Int}, var need: {Str: SplNeed}, var order: [Str]):
   let lp = inloop or b.k == "each" or b.k == "range" or b.k == "while"
-  for j in 0..b.kids.len: spl_block(&g, &b.kids[j], lp)
+  for j in 0..b.kids.len: spl_block(&g, &b.kids[j], lp, cs, &need, &order)
   if b.k != "block" or inloop: return
-  for i in 0..b.kids.len: spl_at(&g, &b, i)
+  for i in 0..b.kids.len: spl_at(&g, &b, i, cs, &need, &order)
 
 fn spl_line(var e: Node, line: Int):
   e.line = line
@@ -5837,20 +6477,26 @@ fn spl_pure(e: Node) -> Bool:
   return false
 
 # (every mention of t an index read t[e] or t.len; T, shadowing and closures not at all)
-fn spl_uses_ok(e: Node, t: Str, tx: Str, tr: Bool) -> Bool:
+fn spl_uses_ok(e: Node, t: Str, tx: Str, tr: Bool, cs: {Str: Int}) -> Bool:
   # (a var's only change: t.truncate(n), of the places)
-  if tr and e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "truncate" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == t and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1: return spl_uses_ok(e.kids[1].kids[0], t, tx, tr)
+  if tr and e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "truncate" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == t and e.kids[1].k == "arg" and e.kids[1].name == "" and e.kids[1].kids.len == 1: return spl_uses_ok(e.kids[1].kids[0], t, tx, tr, cs)
   if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param" or e.k == "fnstmt") and (e.name == t or e.name2 == t or e.name == tx or e.name2 == tx): return false
   if (e.k == "lambda" or e.k == "spawn" or e.k == "fnstmt") and (lfl_names(e, t) or lfl_names(e, tx)): return false
   # (T only read, by a method that can't change or keep it)
   if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == tx and tx != "" and e.name in ["len", "endswith", "startswith", "find", "count"]: return true
+  # (t passed to a helper that only indexes and measures it: the other arguments as any expression)
+  if spl_call_at(e, t, cs) >= 0:
+    for a in 1..e.kids.len:
+      let x = e.kids[a].kids[0]
+      if not (x.k == "name" and x.name == t) and not spl_uses_ok(x, t, tx, tr, cs): return false
+    return true
   if e.k == "name": return e.name != t and e.name != tx
   if e.k == "assign" and e.kids.len > 0 and lfl_names(e.kids[0], t): return false
   if e.k == "ref" and lfl_names(e, t): return false
-  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t: return spl_pure(e.kids[1]) and spl_uses_ok(e.kids[1], t, tx, tr)
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t: return spl_pure(e.kids[1]) and spl_uses_ok(e.kids[1], t, tx, tr, cs)
   if hdr_is_len(e, t): return true
   for x in e.kids:
-    if not spl_uses_ok(x, t, tx, tr): return false
+    if not spl_uses_ok(x, t, tx, tr, cs): return false
   return true
 
 fn spl_zero(var e: Node):
@@ -5866,7 +6512,32 @@ fn spl_call(f: Str, args: [Node], line: Int) -> Node:
     c.kids.push(ar)
   return c
 
-fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, base: Int):
+fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, cm: Bool, base: Int, cs: {Str: Int}, var need: {Str: SplNeed}, var order: [Str]):
+  # (t passed to a helper: its version for the places, given T and the places where t was)
+  let cj = spl_call_at(e, t, cs)
+  if cj >= 0:
+    let f = e.kids[0].name + ""
+    let vn = spl_vname(f, cj, sep, has_sep, cm)
+    if not (vn in need):
+      var sp = copy_node(sep)
+      spl_zero(&sp)
+      need[vn] = SplNeed(f, cj, sp, has_sep, cm)
+      order.push(vn)
+    var nk: [Node] = [an(vn, e.line)]
+    for a in 1..e.kids.len:
+      if a - 1 == cj:
+        var x1 = anode("arg", e.line)
+        x1.kids.push(an(tx, e.line))
+        nk.push(x1)
+        var x2 = anode("arg", e.line)
+        x2.kids.push(an(pn, e.line))
+        nk.push(x2)
+      else:
+        var x = copy_node(e.kids[a])
+        spl_replace(&x, t, tx, pn, sep, has_sep, cm, base, cs, &need, &order)
+        nk.push(x)
+    e.kids = nk
+    return
   # (let p = t[e].split(...): the piece named first, a view of T (str_slice_let), so p's pieces are
   # views too (split_let), as they were of the list's element; split on the slice itself, a value,
   # copied it and every piece: bench/llm's lru, 0.636G -> 0.792G)
@@ -5890,11 +6561,12 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, 
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == t:
     let line = e.line
     var ix = copy_node(e.kids[1])
-    spl_replace(&ix, t, tx, pn, sep, has_sep, base)
+    spl_replace(&ix, t, tx, pn, sep, has_sep, cm, base, cs, &need, &order)
     spl_zero(&ix)
     var at = anode("index", line)
     at.kids.push(an(pn, line))
-    at.kids.push(ix)
+    if cm: at = spl_call("spans__at", [an(pn, line), ix], line)
+    else: at.kids.push(ix)
     var sp = copy_node(sep)
     spl_zero(&sp)
     var ha = [an(tx, line), copy_node(at)]
@@ -5906,14 +6578,18 @@ fn spl_replace(var e: Node, t: Str, tx: Str, pn: Str, sep: Node, has_sep: Bool, 
     e = sl
     return
   if hdr_is_len(e, t):
+    if cm:
+      e = spl_call("spans__n", [an(pn, e.line)], e.line)
+      return
     e.kids[0].name = pn + ""
     return
   if e.k == "field" and e.name == "truncate" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == t:
     e.kids[0].name = pn + ""
     return
-  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep, base)
+  for i in 0..e.kids.len: spl_replace(&e.kids[i], t, tx, pn, sep, has_sep, cm, base, cs, &need, &order)
 
-fn spl_at(var g: G, var b: Node, i: Int):
+fn spl_at(var g: G, var b: Node, i: Int, cs: {Str: Int}, var need: {Str: SplNeed}, var order: [Str]):
+  if not split_let_cand(b.kids[i]): return
   let st = copy_node(b.kids[i])
   if st.k != "let" or st.kids.len != 1 or not (st.ty == "" or st.ty == "[Str]") or st.name == "": return
   var e = copy_node(st.kids[0])
@@ -5928,9 +6604,15 @@ fn spl_at(var g: G, var b: Node, i: Int):
   let t = st.name + ""
   let tx = e.kids[0].kids[0].name + ""
   if t == tx or tx.startswith("lines__") or tx.startswith("parmap__") or tx.startswith("parpipe__"): return
+  var inpar = false
+  for k in i + 1..b.kids.len:
+    if spl_in_par(b.kids[k], t): inpar = true
+  var cs2: {Str: Int} = {}
+  if not inpar:
+    for k, v in cs: cs2[k] = v
   var used = false
   for k in i + 1..b.kids.len:
-    if not spl_uses_ok(b.kids[k], t, tx, st.flag): return
+    if not spl_uses_ok(b.kids[k], t, tx, st.flag, cs2): return
     if lfl_names(b.kids[k], t): used = true
   if not used: return
   let id = g.lfl_n
@@ -5940,13 +6622,15 @@ fn spl_at(var g: G, var b: Node, i: Int):
   var sp = copy_node(sep)
   spl_zero(&sp)
   if has_sep: ma.push(sp)
-  var nl = alet(pn, st.flag, spl_call("spans__make", ma, st.line), st.line)
+  # (a let's places packed, 4 bytes each where they fit; a var's, which truncate changes, an [Int])
+  let cm = not st.flag and not inpar
+  var nl = alet(pn, st.flag, spl_call("spans__pack" if cm else "spans__make", ma, st.line), st.line)
   hdr_ids(&g, &nl)
   if st.kids[0].id in g.lsh_ids: g.lsh_ids[nl.kids[0].id] = true
   b.kids[i] = nl
   for k in i + 1..b.kids.len:
     var x = copy_node(b.kids[k])
-    spl_replace(&x, t, tx, pn, sep, has_sep, st.line)
+    spl_replace(&x, t, tx, pn, sep, has_sep, cm, st.line, cs2, &need, &order)
     hdr_ids(&g, &x)
     b.kids[k] = x
 
@@ -5968,7 +6652,7 @@ fn spl_at(var g: G, var b: Node, i: Int):
 fn vsl_inline(var g: G, var items: [Node]):
   if g.workload_off: return
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: vsl_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 3): vsl_block(&g, &items[i].kids[1])
 
 fn vsl_block(var g: G, var b: Node):
   for j in 0..b.kids.len: vsl_block(&g, &b.kids[j])
@@ -6062,7 +6746,12 @@ fn vsl_rw(var g: G, e: Node, bn: Str, tx: Str, an_: Str, bn_: Str) -> [Node]:
   out.push(c)
   return out
 
+# (vsl_at's start, tested in place before the statement is copied)
+fn vsl_cand(st: Node) -> Bool:
+  return st.k == "let" and st.flag and st.kids.len == 1 and st.kids[0].k == "name"
+
 fn vsl_at(var g: G, var b: Node, i: Int):
+  if not vsl_cand(b.kids[i]): return
   let st = copy_node(b.kids[i])
   if st.k != "let" or not st.flag or st.kids.len != 1 or not (st.ty == "" or st.ty == "Str") or st.name == "": return
   if st.kids[0].k != "name": return
@@ -6751,7 +7440,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
   swap(&g.inc_restore, &sk.frestore)
-  swap(&g.self_free, &self_free)
+  swap(&g.ro[0].unique.self_free, &self_free)
   g.sf_check = os.env("VU_SF_CHECK") == "1"
   g.pre_check = os.env("VU_PRE_CHECK") == "1"
   g.pc_off = os.env("VU_PCHECK") == "0"
@@ -6791,11 +7480,16 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.pf_on = pf_on and not c_off
   memo_setup(&g, memo)
   lsh_inline(&g, &items)
+  rw_scan(&g, items)
   lfl_inline(&g, &items)
   hdr_inline(&g, &items)
   stx_inline(&g, &items)
+  stx_again(&g, &items)
+  sps_inline(&g, &items)
+  if versions and not lean: unr_inline(&g, &items)
   spl_inline(&g, &items)
   vsl_inline(&g, &items)
+  g.rw_fl = []
   if not lean: autopar_info(&g, items)
   collect(&g, items)
   if auto_path != "" and g.files.len >= 12 and auto_state.state == "":
@@ -6840,11 +7534,16 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
         g2.tile_mute = 1000
       memo_setup(&g2, memo)
       lsh_inline(&g2, &items2)
+      rw_scan(&g2, items2)
       lfl_inline(&g2, &items2)
       hdr_inline(&g2, &items2)
       stx_inline(&g2, &items2)
+      stx_again(&g2, &items2)
+      sps_inline(&g2, &items2)
+      if versions: unr_inline(&g2, &items2)
       spl_inline(&g2, &items2)
       vsl_inline(&g2, &items2)
+      g2.rw_fl = []
       autopar_info(&g2, items2)
       collect(&g2, items2)
       clines = build(&g2, items2)
@@ -7358,55 +8057,58 @@ fn pure_from(ps: PureScan, local: Bool, eprint_ok: Bool) -> {Str: Str}:
 # and the chunk runs again in order on the loop's own thread, where it takes effect (vu_ap_effect in
 # the runtime). Parallel recursion still leaves out those that can reach exit or eprint (ap_exits).
 fn autopar_info(var g: G, items: [Node]):
-  g.pscan = pure_scan(items)
+  g.ro[0].unique.pscan = pure_scan(items)
   g.pscan_on = true
-  let pw = pure_from(g.pscan, false, true)
+  let pw = pure_from(g.ro[0].value.pscan, false, true)
   var names: [Str] = []
   var idx: {Str: Int} = {}
   var exits: [Bool] = []
-  for i in 0..g.pscan.names.len:
-    let cs = g.pscan.calls[i]
-    idx[g.pscan.names[i]] = names.len
-    names.push(g.pscan.names[i] + "")
+  for i in 0..g.ro[0].value.pscan.names.len:
+    let cs = g.ro[0].value.pscan.calls[i]
+    idx[g.ro[0].value.pscan.names[i]] = names.len
+    names.push(g.ro[0].value.pscan.names[i] + "")
     exits.push("(exit)" in cs or "(eprint)" in cs)
   for it in items:
     if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
-      g.ap_varself[it.name] = it.kids[0].kids.len > 0 and it.kids[0].kids[0].flag
+      g.ro[0].unique.ap_varself[it.name] = it.kids[0].kids.len > 0 and it.kids[0].kids[0].flag
     elif it.k == "impl":
       for m in it.kids:
         if m.k != "fn" or m.kids.len < 2: continue
-        g.ap_varself[it.ty + "." + m.name] = m.kids[0].kids.len > 0 and m.kids[0].kids[0].flag
+        g.ro[0].unique.ap_varself[it.ty + "." + m.name] = m.kids[0].kids.len > 0 and m.kids[0].kids[0].flag
   var changed = true
   while changed:
     changed = false
     for i in 0..names.len:
       if exits[i]: continue
-      for c in g.pscan.calls[i]:
+      for c in g.ro[0].value.pscan.calls[i]:
         if c in idx and exits[idx[c]]:
           exits[i] = true
           changed = true
           break
   for i in 0..names.len:
     let w = pw.get(names[i], "?")
-    if exits[i]: g.ap_exits[names[i]] = true
-    if w == "" or w.startswith("has var") or w.startswith("aborts"): g.ap_fns[names[i]] = ""
-    else: g.ap_fns[names[i]] = w + ""
+    if exits[i]: g.ro[0].unique.ap_exits[names[i]] = true
+    if w == "" or w.startswith("has var") or w.startswith("aborts"): g.ro[0].unique.ap_fns[names[i]] = ""
+    else: g.ro[0].unique.ap_fns[names[i]] = w + ""
   for it in items:
-    if (it.k == "type" or it.k == "enum") and not (it.name in g.ap_fns): g.ap_fns[it.name] = ""
+    if (it.k == "type" or it.k == "enum") and not (it.name in g.ro[0].value.ap_fns): g.ro[0].unique.ap_fns[it.name] = ""
   # (the scan's held and methods aren't read again: pure_from needs only its names and calls)
   var tm: {Str: [Str]} = {}
-  swap(&tm, &g.pscan.methods)
-  swap(&g.ap_methods, &tm)
+  swap(&tm, &g.ro[0].unique.pscan.methods)
+  swap(&g.ro[0].unique.ap_methods, &tm)
   var th: {Str: Str} = {}
-  swap(&th, &g.pscan.held)
+  swap(&th, &g.ro[0].unique.pscan.held)
   swap(&g.ap_held, &th)
   var tst: {Str: Bool} = {}
-  swap(&tst, &g.pscan.structs)
+  swap(&tst, &g.ro[0].unique.pscan.structs)
   swap(&g.ap_structs, &tst)
   var tbf: {Str: Bool} = {}
-  swap(&tbf, &g.pscan.bfields)
+  swap(&tbf, &g.ro[0].unique.pscan.bfields)
   swap(&g.ap_bfields, &tbf)
-  g.pw_false = pw
+  # (the others' purity, strict: an eprint without exit is output there, not an abort. A call computed
+  # once (once_call), at compile time (ce_fns) or shared by cse_key would print once where the program
+  # printed at each call)
+  g.ro[0].unique.pw_false = pure_from(g.ro[0].value.pscan, false, false)
 
 fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
   let pw = pure_why(items, false)
@@ -7612,7 +8314,7 @@ fn memo_one(g: G, i: Int, pw: {Str: Str}, ids: {Str: Int}, pats: [Str]) -> MwOne
 
 fn memo_why(g: G, items: [Node]) -> {Str: Str}:
   var pw: {Str: Str} = {}
-  if g.pscan_on: pw = pure_from(g.pscan, true, false)
+  if g.pscan_on: pw = pure_from(g.ro[0].value.pscan, true, false)
   else: pw = pure_why(items, true)
   var ids: {Str: Int} = {}
   for i in 0..g.sigs.len:
@@ -7740,7 +8442,7 @@ fn memo_pass(var g: G, items: [Node]):
   # when its hits are too few to pay for its lookups)
   if g.memo == "auto":
     var cg: {Str: [Str]} = {}
-    swap(&cg, &g.memo_cg)
+    swap(&cg, &g.ro[0].unique.memo_cg)
     if cg.len == 0: cg = memo_calls(g, items)
     for name, why in mw:
       # (a Str key: 512 entries, so the first window, 4 lookups an entry, ends after 4,096: a cache that
@@ -8060,7 +8762,7 @@ fn memo_first_prepare(var g: G, items: [Node]):
   var invs: {Str: [Int]} = {}
   for name, f in g.fns:
     if name == "main" or f.item < 0 or f.item >= items.len or f.fails or name in g.fn_inst or name in g.fj_fns: continue
-    if g.pw_false.get(name, "?") != "" or not memo_ret_ok_g(g, f.ret): continue
+    if g.ro[0].value.pw_false.get(name, "?") != "" or not memo_ret_ok_g(g, f.ret): continue
     let iv = memo_inv_find(g, items, name)
     if iv.len > 0: invs[name] = iv
   swap(&invs, &g.memo_inv)
@@ -8071,7 +8773,7 @@ fn memo_first_prepare(var g: G, items: [Node]):
   var found: [Str] = []
   for name, f in g.fns:
     if name == "main" or f.item < 0 or f.item >= items.len or f.fails or name in g.fn_inst: continue
-    if g.pw_false.get(name, "?") != "": continue
+    if g.ro[0].value.pw_false.get(name, "?") != "": continue
     if not memo_ret_ok_g(g, f.ret): continue
     var ok = true
     for k in 0..f.params.len:
@@ -8084,7 +8786,7 @@ fn memo_first_prepare(var g: G, items: [Node]):
     if not memo_overlap(g, items[f.item].kids[1], name, pn, &calls) or calls < 2: continue
     if memo_auto_why(g, items, name, cg) == "": found.push(name + "")
   for n in found: g.memo_first[n] = true
-  swap(&cg, &g.memo_cg)
+  swap(&cg, &g.ro[0].unique.memo_cg)
 
 # Whether every call of name in e passes arguments a cache sees again: a parameter as it is, a parameter
 # plus or minus a literal, a literal, or a variant (calls: how many there are).
@@ -11484,16 +12186,21 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
   let late = pdir + "/timed-out"
   # (the shell's own notices about the job go nowhere; the run's errors still reach stderr, fd 3)
   let watch = "exec 3>&2 2> /dev/null\nset -m\n{{ LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null "
-  # Non-interactive dash can ignore set -m. Cancel the watchdog by PID
-  # and have it reap its own timer. Neither process may hold the caller's
+  # Non-interactive dash can ignore set -m. Neither the watchdog nor its timer may hold the caller's
   # stderr pipe (fd 3) open after a successful training run.
-  let timer = "set +m\ntrap 'kill \"$timer\" 2>/dev/null; wait \"$timer\"; exit 0' TERM\nsleep \"$1\" &\ntimer=$!\nwait \"$timer\" || exit 0\n"
+  # (the timer counts seconds one sleep at a time and stops at the done file "$3", written when the run
+  # ends: no trap, no background sleep to cancel. With one `sleep "$1" &` cancelled by a trap, a run that
+  # ended at once sometimes waited out the whole limit on Linux (run_cli: 61 s of a 60 s limit, twice in
+  # CI); now a stray sleep lasts a second at most and holds nothing but /dev/null)
+  let timer = "set +m\ni=0\nwhile [ \"$i\" -lt \"$1\" ]; do\n[ -e \"$3\" ] && exit 0\nsleep 1 < /dev/null > /dev/null 2>&1\ni=$((i + 1))\ndone\n[ -e \"$3\" ] && exit 0\n"
   let expire = ": > \"$2\"; kill -KILL -\"$p\" || {{ pkill -KILL -P \"$p\"; kill -KILL \"$p\"; }}\n"
-  let watch_end = "\n}} 2>&3 &\np=$!\n(\n" + timer + expire + ") 3>&- > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\nkill -TERM \"$w\"\nwait \"$w\"\nexit $rc\n"
+  let watch_end = "\n}} 2>&3 &\np=$!\n(\n" + timer + expire + ") 3>&- > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\n: > \"$3\"\nkill -TERM \"$w\" 2> /dev/null\nwait \"$w\"\nexit $rc\n"
   for r in runs:
     if why != "": break
     # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)
-    let rc = os.run(["sh", "-c", watch + r + watch_end, bin + "", "{limit}", late]) else 127
+    let done = pdir + "/run-done"
+    fs.remove(done) else 0
+    let rc = os.run(["sh", "-c", watch + r + watch_end, bin + "", "{limit}", late, done]) else 127
     if fs.exists(late): why = "the training run --pgo \"" + r + "\" took more than {limit} s (VU_PGO_TIMEOUT)"
     elif rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
   if why == "":

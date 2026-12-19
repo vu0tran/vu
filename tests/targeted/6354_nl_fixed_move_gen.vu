@@ -1,0 +1,32 @@
+# attack: grids moved each generation (g = ng, ng declared in the loop), then g given a list of values to 209997 by a move and another given a small one: the pair's facts are shared
+# expect: output 0 34965000 69720 209997
+fn main():
+  let h = 280
+  let w = 250
+  var g: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for c in 0..w:
+      if (r * 7 + c * 3) % 5 < 2: g[r * w + c] = 1
+  for step in 0..4:
+    var ng: [Int] = [0] * (h * w)
+    for r in 0..h:
+      for c in 0..w:
+        let up = g[((r + h - 1) % h) * w + c]
+        let dn = g[((r + 1) % h) * w + c]
+        let me = g[r * w + c]
+        if up + dn + me == 2: ng[r * w + c] = 1
+    g = ng
+  var big: [Int] = [0] * (h * w)
+  for i in 0..h * w: big[i] = i * 3
+  var cnt = 0
+  for i in 0..h * w: cnt += g[i]
+  g = big
+  var s = 0
+  for i in 0..h * w: s += g[i] % 1000
+  var small: [Int] = [0] * (h * w)
+  for r in 0..h:
+    for c in 0..w: small[r * w + c] = c % 3
+  big = small
+  var u = 0
+  for i in 0..h * w: u += big[i]
+  print("{cnt} {s} {u} {g[h * w - 1]}")

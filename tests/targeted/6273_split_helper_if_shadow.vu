@@ -1,0 +1,14 @@
+# attack: a helper's name bound by if NAME = optional (a closure): the call inside is the closure's, not a version of the helper for the split's places
+# expect: output closure:b3 helper:x
+fn get(p: [Str], i: Int) -> Str:
+  return "helper:" + p[i]
+
+fn run(o: (fn([Str], Int) -> Str)?, t: Str) -> Str:
+  let ps = t.split(",")
+  if get = o:
+    return get(ps, 1)
+  return get(ps, 0)
+
+fn main():
+  let c: (fn([Str], Int) -> Str)? = fn(p: [Str], i: Int) -> Str => "closure:" + p[i] + "{p.len}"
+  print(run(c, "a,b,c" + "") + " " + run(nil, "x,y" + ""))

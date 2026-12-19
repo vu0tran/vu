@@ -1,7 +1,8 @@
 # unqueryvet (MirrexOne/unqueryvet v1.5.4): SELECT * in string literals, concatenations, format
 # strings and SQL builders, with the settings golangci-lint passes. The N+1, SQL injection and
-# transaction leak detectors (check-n1-queries, check-sql-injection, check-tx-leaks, off by
-# default) are not here: missing() names them when they're on.
+# transaction leak detectors (check-n1, check-sql-injection, check-tx-leaks, off by default) are in
+# t2_unqdet.vu. custom-rules is read by unqueryvet's rules language (internal/dsl), which only its
+# LSP server uses: the analyzer golangci-lint runs never reads it.
 #
 # golangci-lint loads unqueryvet in syntax mode: pass.TypesInfo is nil unless another enabled
 # linter needs types, and the SQL builder checkers only apply with types.
@@ -15,6 +16,7 @@ import vet
 import rx
 import resyntax
 import t2
+import t2_unqdet
 import printer
 from scan import T_ADD, T_STRING, K_CONST, K_VAR
 
@@ -40,18 +42,17 @@ type Set:
   sqlboiler: Bool
   jet: Bool
   types: Bool
+  n1: Bool
+  sqli: Bool
+  tx: Bool
 
 fn sub_bool(c: cfg.Cfg, key: Str, dflt: Bool) -> Bool:
   let s = doc.get(c.d, cfg.lsettings(c, "unqueryvet"), "sql-builders")
   return doc.bool_of(c.d, doc.get(c.d, s, key), dflt)
 
-# The settings not ported, when set (for VGOLINT_REQUIRE_ALL).
+# The settings not ported, when set (for VGOLINT_REQUIRE_ALL): none.
 fn missing(c: cfg.Cfg) -> [Str]:
   var out: [Str] = []
-  for k in ["check-n1", "check-sql-injection", "check-tx-leaks"]:
-    if t2.sbool(c, "unqueryvet", k, false): out.push(k)
-  let cr = doc.get(c.d, cfg.lsettings(c, "unqueryvet"), "custom-rules")
-  if cr >= 0 and c.d.kind[cr] == doc.K_SEQ and c.d.kids[cr].len > 0: out.push("custom-rules")
   return out
 
 # The linters golangci-lint 2.14.0 loads in syntax mode (goanalysis.LoadModeSyntax).
@@ -83,10 +84,17 @@ fn settings(c: cfg.Cfg) -> Set:
   for p in t2.sstrs(c, l, "ignored-functions"):
     if resyntax.check(p) != "": filter = false
     irx.push(rx.compile(p))
-  return Set(t2.sbool(c, l, "check-sql-builders", true), t2.sbool(c, l, "check-aliased-wildcard", true), t2.sbool(c, l, "check-string-concat", true), t2.sbool(c, l, "check-format-strings", true), t2.sbool(c, l, "check-subqueries", true), allowed, arx, aok, irx, filter, sub_bool(c, "squirrel", true), sub_bool(c, "gorm", true), sub_bool(c, "sqlx", true), sub_bool(c, "ent", true), sub_bool(c, "pgx", true), sub_bool(c, "bun", true), sub_bool(c, "sqlboiler", true), sub_bool(c, "jet", true), types_loaded(c))
+  return Set(t2.sbool(c, l, "check-sql-builders", true), t2.sbool(c, l, "check-aliased-wildcard", true), t2.sbool(c, l, "check-string-concat", true), t2.sbool(c, l, "check-format-strings", true), t2.sbool(c, l, "check-subqueries", true), allowed, arx, aok, irx, filter, sub_bool(c, "squirrel", true), sub_bool(c, "gorm", true), sub_bool(c, "sqlx", true), sub_bool(c, "ent", true), sub_bool(c, "pgx", true), sub_bool(c, "bun", true), sub_bool(c, "sqlboiler", true), sub_bool(c, "jet", true), types_loaded(c), t2.sbool(c, l, "check-n1", false), t2.sbool(c, l, "check-sql-injection", false), t2.sbool(c, l, "check-tx-leaks", false))
 
 fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, w: vet.Walk, var out: [pkg.Issue]):
   let s = settings(c)
+  # (the inspector visits each ast.File before its other nodes)
+  var roots: [Int] = []
+  for r0 in g.pk[pi].roots: roots.push(r0)
+  for r in roots:
+    if s.n1: t2_unqdet.n1(g, pi, r, &out)
+    if s.sqli: t2_unqdet.sqli(&g, fs, pi, p, w, s.types, r, &out)
+    if s.tx: t2_unqdet.txleaks(g, pi, r, &out)
   for n in w.nodes:
     let kk = g.pk[pi].t.k[n]
     if kk == ast.N_ASSIGN:

@@ -137,12 +137,14 @@ fn nl_place(var g: G, e: Node, b: Place, i: Str) -> Place:
   if k != "":
     wk = w + ", " + k
     sfx = "k"
+  # (an unsigned width, read by vu_natf: nl_sz)
+  if nl_sz(w) != w: sfx = "f"
   rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
   if e.id in g.plain_idx:
     var at = g.plain_idx[e.id] + ""
     if at == "*": at = i + ""
     return Place(true, b.root, "vu_nat" + sfx + "(" + b.code + ".p, " + wk + ", " + at + ")", "Int", false, b.ro, "", "", w, b.code, at, true, k)
-  if g.spec: return Place(true, b.root, "vu_vf_nget(&" + b.code + ", " + w + ", " + i + ", " + g.spec_flag + ")", "Int", false, b.ro, "", "", w, b.code, i, false, k)
+  if g.spec: return Place(true, b.root, "vu_vf_nget" + sfx + "(&" + b.code + ", " + w + ", " + i + ", " + g.spec_flag + ")", "Int", false, b.ro, "", "", w, b.code, i, false, k)
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
   return Place(true, b.root, "vu_nget" + sfx + "(&" + b.code + ", " + wk + ", " + i + ", {lnc(e.line)})", "Int", false, b.ro, "", "", w, b.code, i, false, k)
 
@@ -267,6 +269,13 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
   if not (v in g.par_owned): g.par_owned[v] = e.line
   let l = var_lv(g, v)
   let ix = g.vars[i].cname + ""
+  # (an [Int] kept at a fixed width, which a par loop's passes only read, nl_par_reads: its element read
+  # as nl_place reads it, unchecked when the loop's check before its threads start passed)
+  if g.vars[v].nlw != "":
+    let w = g.vars[v].nlw + ""
+    if not nl_const(w): err(g, e.line, "internal error: a par loop reads a list kept narrow")
+    let rf = "f" if nl_sz(w) != w else ""
+    return Place(true, pv, "(" + g.par_ok + " ? vu_nat" + rf + "((" + l + ").p, " + w + ", " + ix + ") : vu_nget" + rf + "(&" + l + ", " + w + ", " + ix + ", {lnc(e.line)}))", "Int", false, false, "", "", w, l, ix, false, "")
   if g.par_row: return Place(true, pv, "(" + l + ").data[" + ix + "]", inner_of(vty), false, false)
   return Place(true, pv, "(*(" + g.par_ok + " ? &(" + l + ").data[" + ix + "] : vu_at_" + mg(g, vty) + "(&" + l + ", " + ix + ", {lnc(e.line)})))", inner_of(vty), false, false)
 
@@ -682,8 +691,8 @@ fn g_name(var g: G, e: Node, expect: Str) -> CT:
       err(g, e.line, disp(e.name) + " holds values; create it with " + disp(e.name) + "(...)")
     return CT("((T_" + en + "){{.tag = {k}}})", en)
   if e.name in g.enums or (e.name in g.gtype_nodes and g.gtype_nodes[e.name].k == "enum"): err(g, e.line, "'" + disp(e.name) + "' is an enum type; use one of its variants")
-  if e.name in g.str_consts:
-    let lit = copy_node(g.str_consts[e.name])
+  if e.name in g.ro[0].value.str_consts:
+    let lit = copy_node(g.ro[0].value.str_consts[e.name])
     return value(&g, lit, "Str")
   if e.name in g.consts: return CT("C_" + e.name, g.consts[e.name])
   if e.name in g.fns or e.name in g.gfn_nodes: return fn_value(&g, e, expect)
@@ -1000,6 +1009,9 @@ fn g_un(var g: G, e: Node, expect: Str) -> CT:
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "can't negate a " + tn(c.ty))
     if c.ty == "Int":
       if g.plain_idx.get(e.id, "") == "#": return CT("(-(int64_t)" + c.code + ")", c.ty)
+      # (a literal 0..2^63-1 negates without overflow: no check, and no line number that would tie a
+      # function's C to where a struct field's default was written; split builds key parts on their C)
+      if e.kids[0].k == "int" and e.kids[0].ival >= 0: return CT("(-(int64_t)" + c.code + ")", c.ty)
       if g.spec: return CT("vu_vf_neg(" + c.code + ", " + g.spec_flag + ")", c.ty)
       rep_check(&g, e.line, "'-' overflow")
       return CT("vu_neg(" + c.code + ", {lnc(e.line)})", c.ty)
@@ -1181,15 +1193,18 @@ fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
 # a check that could fail: each mark is a consequence of the test the loop itself just made.
 fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
   var out: {Int: Int} = {}
-  lr_facts(body, params, &out)
-  let loops = lt_has_loop(body)
-  let slices = lt_has_slice(body)
-  if not loops and not slices: return out
+  # (what the body has, found in one walk (lt_has), and the names' bindings counted once for all three)
+  let has = lt_has(body, 0)
+  if has == 0: return out
   var binds: {Str: Int} = {}
   var lets: {Str: Bool} = {}
   var lam: {Str: Bool} = {}
   for pa in params: binds[pa.name] = binds.get(pa.name, 0) + 1
   lt_binds(body, &binds, &lets, &lam, false)
+  if has & 1 != 0: lr_find(body, binds, lam, &out)
+  let loops = has & 2 != 0
+  let slices = has & 4 != 0
+  if not loops and not slices: return out
   if loops:
     let nn = lt_nonneg(g, body, binds, lets)
     lt_find(g, body, binds, lam, nn, &out)
@@ -1213,23 +1228,6 @@ fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
 # may change: x stays below (above) the value e had when tested. A range loop `for i in a..e` (no ..=,
 # no by, not par, its body binding no other i) holds i < e at the start of its body the same way.
 # Nothing else here removes a check.
-fn lr_facts(body: Node, params: [Param], var out: {Int: Int}):
-  if not lr_has_step(body): return
-  var binds: {Str: Int} = {}
-  var lets: {Str: Bool} = {}
-  var lam: {Str: Bool} = {}
-  for pa in params: binds[pa.name] = binds.get(pa.name, 0) + 1
-  lt_binds(body, &binds, &lets, &lam, false)
-  lr_find(body, binds, lam, &out)
-
-# (any `x += 1`, `x -= 1`, `x + 1` or `x - 1` on a name)
-fn lr_has_step(e: Node) -> Bool:
-  if e.k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): return true
-  if e.k == "bin" and (e.op == "+" or e.op == "-") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): return true
-  for c in e.kids:
-    if lr_has_step(c): return true
-  return false
-
 fn lr_one(e: Node) -> Bool:
   return e.k == "int" and not e.big and e.ival == 1
 
@@ -1309,17 +1307,19 @@ fn lr_stmt(s: Node, v: Str, d: Str, st: Int, var out: {Int: Int}) -> Int:
   if k == "return" or k == "fail": return 2
   return st
 
-fn lt_has_slice(e: Node) -> Bool:
-  if e.k == "slice": return true
+# Whether e has a step (`x += 1`, `x -= 1`, `x + 1` or `x - 1` on a name: lr_find), a while or range
+# loop, a slice: bits 1, 2 and 4, or'd into has
+fn lt_has(e: Node, has: Int) -> Int:
+  var h = has
+  if h & 1 == 0:
+    if e.k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): h = h | 1
+    elif e.k == "bin" and (e.op == "+" or e.op == "-") and e.kids.len == 2 and e.kids[0].k == "name" and lr_one(e.kids[1]): h = h | 1
+  if e.k == "while" or e.k == "range": h = h | 2
+  if e.k == "slice": h = h | 4
   for c in e.kids:
-    if lt_has_slice(c): return true
-  return false
-
-fn lt_has_loop(e: Node) -> Bool:
-  if e.k == "while" or e.k == "range": return true
-  for c in e.kids:
-    if lt_has_loop(c): return true
-  return false
+    if h == 7: return h
+    h = lt_has(c, h)
+  return h
 
 # binds: how many times each name is bound (every node naming something that isn't a use counts:
 # more is only more careful); lets: names bound by let (immutable); lam: names used in closures
@@ -1448,7 +1448,9 @@ fn lt_find(g: G, e: Node, binds: {Str: Int}, lam: {Str: Bool}, nn: {Str: Bool}, 
 # load in it safe. The C compiler can then turn
 # an if on it into a select: bench/llm life by Opus, `if s == 3 or (s == 2 and cur[mid + c] == 1)`
 # on a random grid, 0.173G -> 0.063G cycles (branch mispredictions), Rust 0.139G.
-fn eager_side(l: Node, r: Node, rc: Str) -> Bool:
+fn eager_side(l: Node, r: Node, rc0: Str) -> Bool:
+  # (an unchecked read of a list kept at a fixed width, vu_nat(xs.p, 0, i), is a load as xs.data[i] is)
+  let rc = nl_fixed_loads(rc0)
   if rc.len > 240 or rc.find("vu_", 0) >= 0 or rc.find("fn_", 0) >= 0 or rc.find("({{", 0) >= 0: return false
   if rc.find("/", 0) >= 0 or rc.find("%", 0) >= 0 or rc.find("?", 0) >= 0 or rc.find("<<", 0) >= 0 or rc.find(">>", 0) >= 0: return false
   # (nor a short-circuit of its own: computing one eagerly adds its branches, it doesn't remove one;
@@ -1472,6 +1474,46 @@ fn eager_side(l: Node, r: Node, rc: Str) -> Bool:
   for n, _ in rn:
     if n in ln: return false
   return true
+
+# rc with each unchecked read of a list kept at a fixed width (vu_nat(NAME.p, W, I), W 0, 1 or 2:
+# nl_place) written as the load it is, NAME.p[I] (for eager_side, which reads only its shape)
+fn nl_fixed_loads(rc: Str) -> Str:
+  if rc.find("vu_nat(", 0) < 0 and rc.find("vu_natf(", 0) < 0: return rc
+  var out = ""
+  var i = 0
+  while i < rc.len:
+    var at = rc.find("vu_nat(", i)
+    var fl = 7
+    let atf = rc.find("vu_natf(", i)
+    if atf >= 0 and (at < 0 or atf < at):
+      at = atf
+      fl = 8
+    if at < 0:
+      out += rc[i..rc.len]
+      break
+    out += rc[i..at]
+    var j = at + fl
+    while j < rc.len and (is_name_start(rc[j]) or (rc[j] >= '0' and rc[j] <= '9')): j += 1
+    # (its width a digit, 0, 1 or 2, or 8, 9 or 10 for the unsigned ones: nl_sz)
+    var we = j + 5
+    if j + 6 <= rc.len and rc[j + 4..j + 6] == "10": we = j + 6
+    let ok = j > at + fl and we + 2 <= rc.len and rc[j..j + 4] == ".p, " and nl_const(rc[j + 4..we]) and rc[we..we + 2] == ", "
+    if not ok: return rc
+    out += rc[at + fl..j] + ".p["
+    i = we + 2
+    # (the index, to the parenthesis that closes the call)
+    var depth = 0
+    var k = i
+    while k < rc.len:
+      if rc[k] == '(': depth += 1
+      elif rc[k] == ')':
+        if depth == 0: break
+        depth -= 1
+      k += 1
+    if k >= rc.len: return rc
+    out += rc[i..k] + "]"
+    i = k + 1
+  return out
 
 fn eager_names(e: Node, var out: {Str: Bool}):
   if e.k == "name": out[e.name] = true
@@ -2363,6 +2405,7 @@ fn g_slice(var g: G, e: Node) -> CT:
   let hc = lt_hi(&g, e, b.code, hi.code)
   var f = "vu_str_slice"
   if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
+  elif e.id in g.slice_owned: f = "vu_str_slice_own"
   let lc = lt_lo(&g, e, lo.code, hi.code)
   return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})", "Str")
 
@@ -2386,7 +2429,7 @@ fn lit_const(g: G, e: Node) -> Bool:
   let k = e.k
   if k == "int" or k == "float" or k == "char" or k == "bool": return true
   if k == "str": return all_text(e)
-  if k == "name": return lookup(g, e.name) < 0 and (e.name in g.consts or e.name in g.str_consts)
+  if k == "name": return lookup(g, e.name) < 0 and (e.name in g.consts or e.name in g.ro[0].value.str_consts)
   if k == "un" and e.op == "-" and e.kids.len == 1: return e.kids[0].k == "int" or e.kids[0].k == "float"
   return false
 
@@ -2987,14 +3030,14 @@ fn method_call(var g: G, e: Node) -> Node?:
   c.kids.push(a0)
   for i in 1..e.kids.len: c.kids.push(copy_node(e.kids[i]))
   # (named arguments and defaults, as np_items fills calls by name)
-  if target in g.psigs:
-    if g.psigs[target].kids.len > 0:
-      let p0 = g.psigs[target].kids[0].name
+  if target in g.ro[0].value.psigs:
+    if g.ro[0].value.psigs[target].kids.len > 0:
+      let p0 = g.ro[0].value.psigs[target].kids[0].name
       for i in 1..e.kids.len:
         if e.kids[i].flag and e.kids[i].name == p0: err(g, e.kids[i].line, "'" + p0 + "' is the value x." + disp(f.name) + "() is called on (x), so it can't be named too")
     var nid = g.np_nid
     var line = 0
-    let msg = np_fill(&c, g.psigs[target], disp(target) + "()", &nid, &line)
+    let msg = np_fill(&c, g.ro[0].value.psigs[target], disp(target) + "()", &nid, &line)
     g.np_nid = nid
     if msg != "": err(g, line, msg)
     for a in c.kids:
@@ -3719,7 +3762,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
       given[a.name] = true
     var missing: [Str] = []
     for f in names:
-      if not (f in given) and not ((name + "." + f) in g.fdefs): missing.push(f)
+      if not (f in given) and not ((name + "." + f) in g.ro[0].value.fdefs): missing.push(f)
     if missing.len > 0: err(g, e.line, "missing field(s) for " + name + ": " + join(missing, ", "))
     for i in 1..e.kids.len:
       onames.push(e.kids[i].name)
@@ -3734,16 +3777,16 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
     var short = na > names.len
     if not short:
       for i in na..names.len:
-        if not ((name + "." + names[i]) in g.fdefs): short = true
+        if not ((name + "." + names[i]) in g.ro[0].value.fdefs): short = true
     if short:
       var nd = 0
       for f in names:
-        if (name + "." + f) in g.fdefs: nd += 1
+        if (name + "." + f) in g.ro[0].value.fdefs: nd += 1
       var also = ""
       if nd > 0 and na < names.len:
         var nodef: [Str] = []
         for i in na..names.len:
-          if not ((name + "." + names[i]) in g.fdefs): nodef.push(names[i] + "")
+          if not ((name + "." + names[i]) in g.ro[0].value.fdefs): nodef.push(names[i] + "")
         also = "; only fields with defaults at the end can be left off (no default: " + join(nodef, ", ") + ")"
       err(g, e.line, name + " has {names.len} field(s) (" + join(names, ", ") + ") but got {na} value(s)" + also)
     for i in 0..names.len:
@@ -3773,7 +3816,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
     elif oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
     else:
       let dk = name + "." + fname
-      let d = copy_node(g.fdefs[dk])
+      let d = copy_node(g.ro[0].value.fdefs[dk])
       default_unhidden(g, d, "field '" + fname + "'", disp(name), e.line)
       c = value(&g, d, ftypes[fname])
     var code = c.code + ""
@@ -3786,7 +3829,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
       if oidx[j] >= 0: code = n32_store(&g, e.kids[oidx[j]].kids[0], code, w)
       else:
         let dk = name + "." + fname
-        let dn = copy_node(g.fdefs[dk])
+        let dn = copy_node(g.ro[0].value.fdefs[dk])
         code = n32_store(&g, dn, code, w)
     res.inits.push("." + cf(fname) + " = " + code)
   return res

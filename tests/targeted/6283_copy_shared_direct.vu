@@ -1,0 +1,36 @@
+# attack: copy() of a Shared value itself, of an optional and a map of them, and of an enum holding one: each another handle to the same frozen value, read after the original is dropped (values from a Python model: 3 + 3 + 3 + 3, then 4)
+# expect: output 12 4 x
+type Tab:
+  xs: [Int] = []
+  name: Str = ""
+
+type Box:
+  Has(t: Shared[Tab])
+  Empty
+
+fn sum(t: Shared[Tab]) -> Int:
+  var s = 0
+  for x in t.value.xs: s += x
+  return s
+
+fn main():
+  var keep: [Shared[Tab]] = []
+  var m: {Str: Shared[Tab]} = {}
+  var b = Empty
+  var o: Shared[Tab]? = nil
+  if true:
+    let s = share(Tab([1, 2], "x"))
+    keep.push(copy(s))
+    m["k"] = s.share()
+    b = Has(s.share())
+    o = s.share()
+  let k2 = copy(keep)
+  let m2 = copy(m)
+  let b2 = copy(b)
+  let o2 = copy(o)
+  var t = sum(k2[0]) + sum(m2["k"])
+  match b2:
+    Has(x): t += sum(x)
+    Empty: t += 0
+  if x = o2: t += sum(x)
+  print("{t} {k2.len + m2.len + keep.len + m.len} " + keep[0].value.name)

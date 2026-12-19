@@ -1,0 +1,7 @@
+# attack: negating Int's minimum through a variable still stops
+# expect: panic integer overflow
+fn f(x: Int) -> Int:
+  return -x
+fn main():
+  let m = -9223372036854775807 - 1
+  print("{f(m)}")

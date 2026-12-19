@@ -1,0 +1,12 @@
+# attack: a written-out pass calls a function t before its let t (shadowing the function from there on): the let isn't renamed, the call stays the function's
+# expect: output 30
+fn t(x: Int) -> Int:
+  return x + 1
+fn main():
+  var s = 0
+  for r in 0..2:
+    for d in 0..3:
+      s += t(d)
+      let t = d * 3
+      s += t
+  print("{s}")

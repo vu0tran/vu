@@ -1,0 +1,22 @@
+# attack: a callee's var passed with & to a function that adds 70000, named like the caller's literal-only var
+# expect: output 209231500 70001 1
+fn bump(var x: Int):
+  x += 70000
+
+fn h(v: Int) -> Int:
+  var nv = v % 2
+  if v > 10: bump(&nv)
+  return nv
+
+fn main():
+  let n = 3000
+  var xs: [Int] = [0] * n
+  var nv = 0
+  var i = 0
+  while i < n:
+    if i % 3 == 0: nv = 1
+    xs[i] = h(i)
+    i += 1
+  var s = 0
+  for j in 0..n: s += xs[j]
+  print("{s} {xs[11]} {nv}")

@@ -610,6 +610,26 @@ oa=$("$cw/a1"); ob=$("$cw/a2")
 [ -n "$i1" ] && [ "$i1" = "$i2" ] && [ "$oa" = one ] && [ "$ob" = two ] && [ $rn -eq 0 ] && [ -c /dev/null ]
 check "VU_CACHE: a hit is a link to the cached binary; building onto it leaves the cache as it was" $? "inodes=[$i1/$i2] out=[$oa/$ob] rc=$rn"
 rm -rf "$cw"
+# a function that eprints and goes on prints at every call: not computed once (once_call), at compile
+# time (ce_fns) or shared between calls (cse_key), with constant arguments, in a written-out loop or not
+cat > "$work/ep.vu" <<'EOF'
+fn f(n: Int) -> Int:
+  var s = 0
+  for i in 0..n: s += i
+  if n == 3: eprint("three")
+  return s
+
+fn main():
+  var s = 0
+  for r in 0..3:
+    s += f(3)
+  for r in 0..2:
+    for d in 2..4:
+      s += f(d) + f(d)
+  print("{s}")
+EOF
+$VU build "$work/ep.vu" -o "$work/ep" >/dev/null 2>&1; eo=$("$work/ep" 2>"$work/ep.err"); en=$(grep -c three "$work/ep.err")
+[ "$eo" = 25 ] && [ "$en" = 7 ]; check "build: a function that eprints and goes on runs at every call (constant arguments, written-out loops, twice in one expression)" $? "out=[$eo] eprints=$en (want 25, 7)"
 # macOS: CC naming the Mac's own compiler (clang, /usr/bin/clang, gcc) still finds Homebrew's OpenSSL
 if [ "$(uname -s)" = Darwin ] && [ -n "$(ls /opt/homebrew/opt/openssl*/include/openssl/ssl.h /usr/local/opt/openssl*/include/openssl/ssl.h 2>/dev/null)" ]; then
   printf 'import web\nfn main():\n  print("tls")\n' > "$work/tls.vu"

@@ -1,0 +1,12 @@
+a/a.go:1: : # example.com/deepsyntax/a
+a/a.go:2010:17: syntax error: unexpected }, expected expression (typecheck)
+package a
+a/a.go:1004:5: exceeded max scope depth during object resolution (typecheck)
+_ = func() {
+    ^
+a/a.go:2010:17: expected operand, found '}' (typecheck)
+func H() { x := }
+                ^
+3 issues:
+* typecheck: 3
+rc=1

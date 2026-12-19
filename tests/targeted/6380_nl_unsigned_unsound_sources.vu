@@ -1,0 +1,40 @@
+# attack: values that must not be proven small: a list written through a var parameter, a nested function's result, a value changed through & after its bound, a par loop's +1 of 255, a negative %, a large >>
+# expect: output 569779682 -5 -5001 70000 256 -1 74750
+fn neg(var xs: [Int], i: Int):
+  xs[i] = -5
+
+fn big(var x: Int):
+  x = 70000
+
+fn main():
+  let n = 300
+  # written through a var parameter: no width it can't hold
+  var a: [Int] = [0] * n
+  for i in 0..n: a[i] = i % 200
+  neg(&a, 3)
+  # a nested function's result stored
+  var b: [Int] = [0] * n
+  for i in 0..n: b[i] = i % 100
+  fn k(i: Int) -> Int:
+    return -1 - i * 1000
+  b[5] = k(5)
+  # a value changed through & after the test that bounds it
+  var c: [Int] = [0] * n
+  for i in 0..n:
+    var v = i % 50
+    if v > 40: v = 40
+    big(&v)
+    c[i] = v
+  # a par loop's writes of a value it reads
+  var d: [Int] = [0] * n
+  for i in 0..n: d[i] = 255
+  par for i in 0..n:
+    d[i] = d[i] + 1
+  # negative %, // and >> of a value never negative
+  var e: [Int] = [0] * n
+  for i in 0..n: e[i] = (0 - i) % 256
+  var h: [Int] = [0] * n
+  for i in 0..n: h[i] = (i * 1000) >> 2
+  var s = 0
+  for i in 0..n: s = (s * 31 + a[i] + b[i] + c[i] + d[i] + e[i] + h[i]) % 1000000007
+  print("{s} {a[3]} {b[5]} {c[0]} {d[0]} {e[1]} {h[n - 1]}")
