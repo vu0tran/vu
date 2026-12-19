@@ -4813,20 +4813,55 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
 /* A split walked in batches by a parallel loop (spl_batch in the compiler): where the n-th piece from
    pos ends (the piece that starts at pos counted first), or s's end when fewer are left. s[pos..end]
    split the same way gives exactly those pieces; the next batch starts past the separator at end. For
-   sep NULL (words), pos may be in the whitespace before a word. */
+   sep NULL (words), pos may be in the whitespace before a word. A text too short to hold n pieces
+   (n words take 2n - 1 bytes, n pieces n - 1 separators) is one batch, with no scan. */
 static int64_t vu_split_bend(const vu_str *s, const vu_str *sep, int64_t pos, int64_t n, int line) {
     if (pos >= s->len) return s->len;
     int64_t k = 0;
     if (!sep) {
-        int64_t i = pos;
-        for (;;) {
-            i = vu_ws_skip(s->data, i, s->len, true);
+        if (s->len - pos < 2 * n - 1) return s->len;
+        /* (pos is 0 or just past a word: the words' starts, a byte that isn't whitespace after one that
+           is, counted 1 KB at a time as vu_split_count does, then found a byte at a time) */
+        const uint8_t *d = s->data;
+        int64_t need = n, i = pos + 1;
+        if (!vu_is_ws(d[pos]) && --need == 0) i = pos;
+        else {
+            while (s->len - i >= 1024) {
+                vu_b16 acc = vu_b16_splat(0);
+                for (int b = 0; b < 64; b++)
+                    acc -= vu_ws_mask(vu_b16_load(d + i + 16 * b - 1)) & ~vu_ws_mask(vu_b16_load(d + i + 16 * b));
+                int64_t m = vu_b16_sum(acc);
+                if (m >= need) break;
+                need -= m;
+                i += 1024;
+            }
+            for (; i < s->len; i++)
+                if (vu_is_ws(d[i - 1]) && !vu_is_ws(d[i]) && --need == 0) break;
             if (i >= s->len) return s->len;
-            i = vu_ws_skip(s->data, i, s->len, false);
-            if (++k >= n || i >= s->len) return i;
         }
+        return vu_ws_skip(d, i, s->len, false);   /* (the n-th word's end) */
     }
     if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
+    if (s->len - pos < (n - 1) * sep->len) return s->len;
+    if (sep->len == 1) {
+        /* (one byte: the n-th one from pos, counted 1 KB at a time, then found a byte at a time; a call
+           a piece cost 2M lines of 72 MB about 20 ms on the loop's thread: 0.15 s on 10 threads, 0.13 so) */
+        const uint8_t *d = s->data;
+        uint8_t c = sep->data[0];
+        vu_b16 cc = vu_b16_splat(c);
+        int64_t i = pos, need = n;
+        while (s->len - i >= 1024) {
+            vu_b16 acc = vu_b16_splat(0);
+            for (int b = 0; b < 64; b++) acc -= (vu_b16)(vu_b16_load(d + i + 16 * b) == cc);
+            int64_t m = vu_b16_sum(acc);
+            if (m >= need) break;
+            need -= m;
+            i += 1024;
+        }
+        for (; i < s->len; i++)
+            if (d[i] == c && --need == 0) return i;
+        return s->len;
+    }
     int64_t i = pos;
     for (;;) {
         int64_t end = vu_split_end(s, sep, i);
