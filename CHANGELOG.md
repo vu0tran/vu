@@ -7,6 +7,122 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Sorts with half the scratch: sort(by:) of big lists, sort(key:) of wide records (mem/points -22% resident memory, lib/sort -9%)
+
+**Survey.** Resident peak (`/usr/bin/time -l`, the most of 3 runs), instructions (best of 3) and, for
+Vu built with `--malloc` under a malloc interposer, allocation calls, bytes and the live peak, against
+the lowest-memory program in another language with the same output (md5): bench/llm (60 programs, on
+agent_q's scaled inputs), bench/workloads, bench/lib, bench/design, bench/mem, the root pairs, and 22
+probes of everyday code (14 from the previous round, 8 new: a map of records, a list of strings
+sorted, an adjacency list, a group-by, records with a Str field, word counts, enums with payloads,
+lines split and kept, phases that build and drop). One thread (`VU_THREADS=1`), on an M1 Max shared
+with other agents: resident sizes of a few MB move by 1-3 MB from run to run here.
+
+Of the 133 programs with a reference, 100 were at or under it before this round; 26 were over 1.1x,
+23 after. The rows over 1.1x, and those this round changed:
+
+| program | before | after | reference | cause |
+|---|---|---|---|---|
+| llm lru (6 programs) | 1.7-3.1x | the same | Rust 1.9 MB | the programs' own unbounded queues, and a 24-byte view of each input line; 3-6 MB in all |
+| root binarytrees | 1.53x (26.7 MB) | 1.06x (18.6 MB) | C 17.5 MB | noise: 19.5 MB on a repeat of the old binary |
+| mem/shapes | 1.45x | the same (7.7 MB both, `cmp`) | Rust 5.4 MB | small: the carving reservation's first slabs |
+| **mem/points** | **1.40x (100.6 MB)** | **1.09x (78.0 MB)** | Rust 71.9 MB | sort(key:)'s scratch: this round |
+| mprobe strlist | 1.35x | the same | Rust 102.5 MB | a sort of 2M Strs: the radix keys' block, 32 bytes a string (tried below) |
+| **probe sortby** | **1.35x (116.2 MB)** | **1.18x (101.1 MB)** | Rust 86.0 MB | sort(by:)'s buffer of the whole list: this round |
+| llm bst (6) | 1.09-1.31x | the same | Rust 4.3 MB | 1-2 MB |
+| mprobe enums | 1.24x | the same | Rust 59.2 MB | an enum is a tag and a union (32 bytes), Rust's niche makes it 24 |
+| mem/bt | 1.21x | the same | Rust's arena 15.7 MB | a box a node against an arena |
+| llm dijkstra (5) | 1.13-1.20x | the same | Rust 2.7 MB | under 1 MB |
+| **lib/sort** | **1.15x (161.9 MB)** | **1.04x (146.8 MB)** | Rust 140.5 MB | sort(key:)'s scratch: this round |
+| mprobe lines | 1.14x | the same | Rust 640 MB | the parallel loop's list of line views, built even on one thread |
+| **probe tuples** | **1.13x (32.0 MB)** | **1.01x (28.6 MB)** | Rust 28.2 MB | sort(by:): this round |
+| **workloads sortrecs** | 0.56x (111.4 MB) | **0.47x (93.3 MB)** | Rust 199 MB | sort(by:): this round |
+
+Everything else stayed where it was: 147 Vu programs measured before and after, outputs identical, no
+program's instructions more than 1.5% higher (the ones at 1-1.5% and soa_branchy's 6.7% in the
+survey were the same binaries' noise: soa_branchy, chain, shapes and bst rebuilt with both compilers
+and run side by side measured within 0.1%).
+
+With default threads (not changed here, noted for a later round): automatic parallel loops raise the
+resident peak of some programs a lot, against one thread: mem/recs 64 -> 415 MB (its outer loop runs
+in parallel, each thread with its own working set), mem/bt 18 -> 91 MB, root binarytrees 26 -> 87 MB,
+llm brackets 9 -> 26 MB (the parallel path's list of 24-byte line views: 2 threads already add 12.6 MB).
+
+A probe found one gap far beyond the others, in no benchmark: lists of 128 different sizes, each size's
+batch built and dropped in turn (20,000 lists a batch), held 1.33 GB against Rust's 132 MB. Carved
+buffers are kept on free lists by their exact size and never given back (rt/runtime.c, "Carving"), so a
+program's memory is the sum of each size's peak, not the peak of them all. Not fixed: giving a slab back
+needs a count of its live buffers, kept on every allocation and free.
+
+**sort(by:)** (VU_SORT_RUNS) merged through a buffer as big as the list. A list of more than 4096
+elements is now sorted as two halves, each through a buffer of half the list (its blocks of 2048 merged
+back and forth between the half and the buffer), the first half ending in the list and the second in
+the buffer, then the two merged from the back into the list. The scratch is half the elements:
+
+| program | resident before | after | instructions |
+|---|---|---|---|
+| probe sortby | 116.2 MB | 101.0 MB | 1122.5 -> 1117.9 M |
+| probe tuples | 32.6 MB | 28.6 MB | 455.8 -> 456.3 M |
+| workloads sortrecs | 111.3 MB | 93.3 MB | -0.5% |
+| sort of 1M Ints, by: (t/sortb) | 154.7 MB | 116.6 MB | 902 -> 879 M |
+| sort of 1M 40-byte records, by: (sortbs) | 62.4 MB | 51.0 MB | 973.7 -> 976.7 M |
+
+**sort(key:) of records wider than 24 bytes.** The keys' radix block takes 32 bytes an element; the
+records were then copied into their order through a copy of all of them, in the room past the order
+(when they fit, up to 24 bytes) or in a block of their own: a key sort of 1M 48-byte records held
+max(32n, n x (48 + 8)) = 56 MB. Now the order is kept in 4-byte indexes (where n fits), leaving 28 bytes
+an element of room, and where all the records don't fit there, half do: the first half of the order is
+copied out, the rest moved to the front of the list (in their places' order), copied into the second
+half in their order (each found by its place's rank among those left: a bitmap of the places copied out,
+counted by words), and the first half copied back. Each record is still copied twice, the scratch for
+records up to 56 bytes is the keys' block alone, and over that half of them. `sort(key:)` with a Str key
+frees the keys before the records move. A key sort of 1M 56-byte records held 64 MB of scratch, now 32.
+
+| program | resident before | after | instructions |
+|---|---|---|---|
+| mem/points | 100.5 MB | 77.9 MB | 758.5 -> 763.3 M (+0.6%) |
+| lib/sort | 161.8 MB | 146.8 MB | 1988.2 -> 1989.5 M |
+| key sorts of 1M 40-byte records (t/sortk, sorts only) | 85.3 MB | 70.3 MB | 161.7 -> 174.1 M (+7.7%) |
+
+The cost shows only in a program that does nothing but key-sort records: the compaction copies them
+one by one where the full copy was one memcpy.
+
+**Attack rounds** (tests/targeted/6700-6707, each through tests/try.sh: run, ASan/UBSan/LSan, C audited):
+
+1. sort(by:) at 4095-4097 elements and past the two halves' block edges, odd and even, with runs of
+   equal keys (stability), by a comparison that panics midway (6701: the list must stay whole for its
+   drop), records of 72 bytes, Str fields, on par threads, and of split views (6700-6704). Nothing found.
+2. The same with reverse comparisons, nearly sorted inputs, and the half and the buffer left in either
+   place by an odd number of passes. Nothing found.
+3. sort(key:) with the half path: 32-, 56- and 72-byte records, numeric and Str keys, reverse,
+   duplicates, already sorted input; computed (owned) Str keys freed before the records move; keys with
+   1-3 distinct values (6705, 6706). One mistake of mine in a test (stability checked against an order
+   the previous sort had changed), none in the compiler.
+4. The 4-byte order and the rank lookup: 56- and 64-byte records (half of them fit beside the order, or
+   not), n at the bitmap's word edges (4096, 4097, 4159-4161, 8191), on par threads (6707). Nothing found.
+
+Suites at the end: run_targeted 2372 passed; `CC=clang run_mt.sh` 146 passed; run_memory 16 passed;
+run_split 2486 passed, 1 failed (5450_solo_overflow_flush timed out at 120 s with the machine at load 26;
+run alone, split and whole both panic as expected in 0.6 s); split and whole the same on 1822 programs.
+
+tests/memory/sort_scratch.vu bounds the growth of the resident peak (VmHWM, reset with clear_refs before
+each sort) for both sorts of 1M 56-byte records. It reads /proc, so it checks only on Linux: on this Mac
+it builds and prints ok without measuring, and it wasn't run on Linux here.
+
+**Tried, didn't pay:**
+- Putting key-sorted records in order by following the permutation's cycles (no scratch): 22% less
+  resident memory on mem/points, 30% more cycles (each step a dependent cache miss).
+- A half-size buffer for sort(by:) merged in place at every pass: 7% more instructions; the two halves
+  above cost none.
+- The first half-path of the key sort noted each moved record's new place (4 bytes, over the used half
+  of the order): +11.5M instructions on t/sortk; copying records by words inline, then compacting to the
+  front and gathering straight into the second half, brought that to about +6M, and the rank lookup let
+  the order itself shrink to 4 bytes.
+- Sorting a big list of Strs as two halves, then merging, to halve the radix keys' block: strlist 139 ->
+  108 MB but 20% more instructions and 38% more cycles (the merge compares strings). Reverted.
+- Packed spans for the parallel loops' lists of line views, and a niche for enums: both deep changes,
+  left for a round of their own.
+
 ## Closures with scalar captures computed in place in tried loops; folds summed as sums (bench/design hof -20% instructions, -21% cycles)
 
 **Survey.** Every benchmark in the repository with a reference in another language, plus fourteen new
