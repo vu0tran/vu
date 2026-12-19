@@ -7,6 +7,28 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Lent strings: only the parameters a lent return reads are roots (pipeline generate -1.1G)
+
+A lending function's view in its caller (`let region = pick(&rng, REGIONS)`, pick returning `xs[i]`)
+counted every non-scalar argument as a place the string might point into, so each later statement
+that changed `rng` (every `below(&rng, n)`) re-checked every lent view (78 such lines in
+bench/pipeline's gen_body, for 5 picks), and the pointers' addresses escaped, so clang kept them all.
+A parameter that no lent return reads (vr_lend_paths finds none: "-" in vr_path) is no longer a root:
+the views of pick's result depend only on `xs`, a constant list here, so nothing re-checks them.
+Functions that lend through another lending function's call (wrappers) keep every parameter.
+
+bench/pipeline at 1M orders, VU_THREADS=1: generate stage 6.68G -> 5.55G, total 26.98G -> 25.84G
+instructions, same checksum. A cut-down gen_body (two picks, 1M bodies) 163M -> 119M. bench/llm,
+workloads and mem: the C is the same for every program. (Measured against vu-agent-r 5bfcdca2c;
+instructions, best of 3.)
+
+**Attack rounds.** Targeted tests 6909-6911: views from pick(&rng, xs) with xs then changed every way
+(an element assigned, pushed past capacity, truncated and refilled, replaced, sorted, swapped, popped,
+changed by a callee given &xs, its holder replaced), in loops whose next pass changes it, before an
+early return, through a wrapper, two list parameters of which one is lent, a par loop picking from a
+shared list (TSan clean), and a var counter beside a lent Str, slice or field. Round 1: nothing
+(outputs from Python, ASan/UBSan clean); round 2: nothing.
+
 ## The pipeline benchmark: the rules and sort stages (held list headers, lent slices)
 
 `bench/pipeline` at 1M orders, against origin/vu-agent-p (a9161a684) as built by its own compiler:

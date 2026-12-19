@@ -5680,7 +5680,7 @@ type G:
   rs_done: {Str: Bool} = {}
   rs_out: Int = 0            # making such a copy: its returns write vu_o[0..n]
   vr_ok: {Str: Bool} = {}    # a function returning Str that returns a parameter's string somewhere (vr_prepare)
-  vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown)
+  vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown, "-" none: no lent return reads it)
   vr_want: [Str] = []        # those whose lending copy is used (fn_f__v: gen_vr_copies)
   vr_done: {Str: Bool} = {}
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
@@ -20438,7 +20438,7 @@ fn vr_soft_paths(var g: G, e: Node, roots: [Int]) -> [Str]:
   if ok:
     let f = e.kids[0].name
     for k in 1..e.kids.len:
-      if is_scalar(g.fns[f].params[k - 1].ty): continue
+      if is_scalar(g.fns[f].params[k - 1].ty) or vr_unlent(g, f, k - 1): continue
       var a = copy_node(e.kids[k].kids[0])
       if a.k == "ref" and a.kids.len > 0: a = copy_node(a.kids[0])
       var sp = "?"
@@ -21419,6 +21419,10 @@ fn vr_syn_place(e: Node) -> Bool:
 
 # The variables (by base) whose strings call a may lend, when a calls a function with a lending copy
 # (vr_ok) and each argument of a that isn't a plain value is a variable or a part of one; else none.
+# Whether parameter j of lending function f is one no lent return reads (vr_prepare's "-")
+fn vr_unlent(g: G, f: Str, j: Int) -> Bool:
+  return f in g.vr_path and j < g.vr_path[f].len and g.vr_path[f][j] == "-"
+
 fn vr_roots(var g: G, a: Node) -> [Int]:
   var out: [Int] = []
   if not g.par_on and a.k == "call" and a.kids.len == 3 and a.kids[0].k == "field" and a.kids[0].name == "get": return vr_get_roots(&g, a)
@@ -21429,7 +21433,7 @@ fn vr_roots(var g: G, a: Node) -> [Int]:
   var roots: [Int] = []
   for k in 1..a.kids.len:
     if a.kids[k].k != "arg" or a.kids[k].name != "" or a.kids[k].kids.len == 0: return out
-    if is_scalar(g.fns[f].params[k - 1].ty): continue
+    if is_scalar(g.fns[f].params[k - 1].ty) or vr_unlent(g, f, k - 1): continue
     var rn = ""
     if a.kids[k].kids[0].k == "ref":
       if a.kids[k].kids[0].kids.len > 0 and vr_syn_place(a.kids[k].kids[0].kids[0]): rn = root_name_node(a.kids[k].kids[0].kids[0])
@@ -35276,8 +35280,11 @@ fn vr_prepare(var g: G, items: [Node]):
         names.push(pa.name + "")
         paths.push("#")
       if vr_lend_paths(g, it.kids[1], ps, names, &paths):
+        # ("-": a parameter no lent return reads, pick(&rng, xs) lending from xs only: its argument isn't
+        # a root of the caller's view, which then needn't copy itself before every call that changes
+        # rng: bench/pipeline's gen_body checked its 5 lent picks before every later statement)
         for j in 0..paths.len:
-          if paths[j] == "#": paths[j] = "?"
+          if paths[j] == "#": paths[j] = "-"
         g.vr_path[it.name] = paths
   # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
   # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)

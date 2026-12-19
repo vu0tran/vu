@@ -1272,8 +1272,11 @@ fn vr_prepare(var g: G, items: [Node]):
         names.push(pa.name + "")
         paths.push("#")
       if vr_lend_paths(g, it.kids[1], ps, names, &paths):
+        # ("-": a parameter no lent return reads, pick(&rng, xs) lending from xs only: its argument isn't
+        # a root of the caller's view, which then needn't copy itself before every call that changes
+        # rng: bench/pipeline's gen_body checked its 5 lent picks before every later statement)
         for j in 0..paths.len:
-          if paths[j] == "#": paths[j] = "?"
+          if paths[j] == "#": paths[j] = "-"
         g.vr_path[it.name] = paths
   # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
   # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)

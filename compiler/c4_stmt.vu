@@ -3711,7 +3711,7 @@ fn vr_soft_paths(var g: G, e: Node, roots: [Int]) -> [Str]:
   if ok:
     let f = e.kids[0].name
     for k in 1..e.kids.len:
-      if is_scalar(g.fns[f].params[k - 1].ty): continue
+      if is_scalar(g.fns[f].params[k - 1].ty) or vr_unlent(g, f, k - 1): continue
       var a = copy_node(e.kids[k].kids[0])
       if a.k == "ref" and a.kids.len > 0: a = copy_node(a.kids[0])
       var sp = "?"
@@ -4692,6 +4692,10 @@ fn vr_syn_place(e: Node) -> Bool:
 
 # The variables (by base) whose strings call a may lend, when a calls a function with a lending copy
 # (vr_ok) and each argument of a that isn't a plain value is a variable or a part of one; else none.
+# Whether parameter j of lending function f is one no lent return reads (vr_prepare's "-")
+fn vr_unlent(g: G, f: Str, j: Int) -> Bool:
+  return f in g.vr_path and j < g.vr_path[f].len and g.vr_path[f][j] == "-"
+
 fn vr_roots(var g: G, a: Node) -> [Int]:
   var out: [Int] = []
   if not g.par_on and a.k == "call" and a.kids.len == 3 and a.kids[0].k == "field" and a.kids[0].name == "get": return vr_get_roots(&g, a)
@@ -4702,7 +4706,7 @@ fn vr_roots(var g: G, a: Node) -> [Int]:
   var roots: [Int] = []
   for k in 1..a.kids.len:
     if a.kids[k].k != "arg" or a.kids[k].name != "" or a.kids[k].kids.len == 0: return out
-    if is_scalar(g.fns[f].params[k - 1].ty): continue
+    if is_scalar(g.fns[f].params[k - 1].ty) or vr_unlent(g, f, k - 1): continue
     var rn = ""
     if a.kids[k].kids[0].k == "ref":
       if a.kids[k].kids[0].kids.len > 0 and vr_syn_place(a.kids[k].kids[0].kids[0]): rn = root_name_node(a.kids[k].kids[0].kids[0])
