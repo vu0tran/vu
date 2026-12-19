@@ -1,0 +1,44 @@
+# Sort scratch (rt/runtime.c VU_SORT_RUNS, vu_apply_order): sort(by:) of a big list merges through a
+# buffer of half its elements, and sort(key:) of records wider than its 32-byte key entries puts them in
+# order through room for half of them. 1M 56-byte records (56 MB): by: held 56 MB more, now 28; key:
+# held 64 MB more, now 32 (the keys' block). Measured as the growth of the resident peak (VmHWM),
+# reset to the resident memory before each sort (clear_refs 5).
+type R:
+  k: Int
+  a, b, c, d: Int
+  t: Str
+
+fn peak_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmHWM:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn reset_peak(fs: Fs) -> Int:
+  fs.write("/proc/self/clear_refs", "5") else return 0
+  return 1
+
+fn main(fs: Fs):
+  let n = 1000000
+  var rs: [R] = []
+  rs.reserve(n)
+  var x = 7
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    rs.push(R((x >>> 33) % 1000000, i, -i, 2 * i, 3 * i, ""))
+  reset_peak(fs)
+  let first = peak_kb(fs)
+  rs.sort(by: fn(p, q) => p.k < q.k)
+  let aby = peak_kb(fs)
+  reset_peak(fs)
+  let second = peak_kb(fs)
+  rs.sort(key: fn(r) => r.a)
+  let key = peak_kb(fs)
+  var bad = ""
+  for i in 0..n:
+    if rs[i].a != i or rs[i].b != -i: bad = "out of order at {i}; "
+  if aby > first + 40000: bad += "sort(by:): the peak grew from {first} KB to {aby} KB; "
+  if key > second + 45000: bad += "sort(key:): the peak grew from {second} KB to {key} KB; "
+  print("ok" if bad == "" else bad)

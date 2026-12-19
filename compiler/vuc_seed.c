@@ -5831,14 +5831,6 @@ static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev, size_t *r
     }
     return ix;
 }
-/* Moves the elements (sz bytes each) into the order ix gives (ix's second half is written over). The
-   copy goes in the room left in ix's block past its end when it fits (the radix keys' block, 32 bytes
-   an element where ix takes 8): a sort of 1M strings held 56 MB of scratch at once with a block of its
-   own, 32 MB without. Where all of them don't fit, half do: the first half of the order is copied out,
-   the elements left (the second half's) are moved to the list's front, then copied in order into its
-   second half, and the first half copied back. Each element is still copied twice, and the scratch is
-   half the elements, not all of them: a key sort of 1M 48-byte records held 56 MB of scratch, now the
-   keys' block of 32 MB. */
 /* one element of sz bytes copied: by 8-byte words inline where sz is a multiple of 8 up to 64 (a
    record's usual size), as a call of memcpy for each took about 25 instructions */
 static inline __attribute__((always_inline)) void vu_cp1(char *d, const char *s, size_t sz) {
@@ -5846,48 +5838,66 @@ static inline __attribute__((always_inline)) void vu_cp1(char *d, const char *s,
         for (size_t o = 0; o < sz; o += 8) { uint64_t w; memcpy(&w, s + o, 8); memcpy(d + o, &w, 8); }
     } else memcpy(d, s, sz);
 }
-static void vu_apply_order(void *base, int64_t n, size_t sz, int64_t *ix, size_t room) {
+/* Moves the elements (sz bytes each) into the order ix gives: 8-byte indexes, or 4-byte ones (w32).
+   The copy goes in the room left in the order's block past its end when it fits (the radix keys' block,
+   32 bytes an element where the order takes 8, or 4): a sort of 1M strings held 56 MB of scratch at once
+   with a block of its own, 32 MB without. Where all of them don't fit, half do: the first half of the
+   order is copied out, the elements left (the second half's) are moved to the list's front, then copied
+   in order into its second half (each one found by its place's rank among those left, counted in a
+   bitmap of the places copied out), and the first half copied back. Each element is still copied twice,
+   and the scratch is half the elements, not all of them: a key sort of 1M 56-byte records held 64 MB of
+   scratch, now the keys' block of 32 MB. */
+static inline __attribute__((always_inline)) void vu_apply_ord(void *base, int64_t n, size_t sz, const void *ixv, bool w32, size_t room) {
     char *a = (char *)base;
-    if (room >= (size_t)n * sz || n < 4096 || n > (int64_t)UINT32_MAX) {
+    const int64_t *ix64 = (const int64_t *)ixv;
+    const uint32_t *ix32 = (const uint32_t *)ixv;
+#define VU_IX(i) (w32 ? (int64_t)ix32[i] : ix64[i])
+    if (room >= (size_t)n * sz || n < 4096) {
         bool own = room < (size_t)n * sz;
-        char *buf = own ? (char *)vu_scratch((size_t)n * sz) : (char *)(void *)(ix + n);
-        for (int64_t i = 0; i < n; i++) vu_cp1(buf + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
+        char *buf = own ? (char *)vu_scratch((size_t)n * sz) : (char *)ixv + (size_t)n * (w32 ? 4 : 8);
+        for (int64_t i = 0; i < n; i++) vu_cp1(buf + (size_t)i * sz, a + (size_t)VU_IX(i) * sz, sz);
         memcpy(a, buf, (size_t)n * sz);
         if (own) free(buf);
         return;
     }
     int64_t h = (n + 1) / 2, m = n - h, nw = (n + 63) / 64;
     bool own = room < (size_t)h * sz;
-    char *buf = own ? (char *)vu_scratch((size_t)h * sz) : (char *)(void *)(ix + n);
-    /* (taken: the elements copied out) */
-    uint64_t *taken = (uint64_t *)calloc((size_t)nw, sizeof(uint64_t));
+    char *buf = own ? (char *)vu_scratch((size_t)h * sz) : (char *)ixv + (size_t)n * (w32 ? 4 : 8);
+    /* (taken: the places copied out; before: how many places left come before each word's) */
+    uint64_t *taken = (uint64_t *)calloc((size_t)nw, sizeof(uint64_t) + sizeof(int64_t));
     if (!taken) vu_oom();
+    int64_t *before = (int64_t *)(void *)(taken + nw);
     for (int64_t i = 0; i < h; i++) {
-        int64_t s = ix[i];
+        int64_t s = VU_IX(i);
         vu_cp1(buf + (size_t)i * sz, a + (size_t)s * sz, sz);
         taken[s >> 6] |= (uint64_t)1 << (s & 63);
     }
-    /* (the others moved to the front, in their places' order, where each went noted over the order's
-       first half, done with: 4 bytes an element there fit in its 8 bytes for half of them. Then put in
-       order straight into the second half, which no source reaches: there are no more of them than h) */
-    uint32_t *to = (uint32_t *)(void *)ix;
     int64_t w = 0;
     for (int64_t k = 0; k < nw; k++) {
+        before[k] = w;
         uint64_t left = ~taken[k];
         if (k == nw - 1 && (n & 63)) left &= ((uint64_t)1 << (n & 63)) - 1;
+        taken[k] = left;
         while (left) {
             int64_t s = k * 64 + __builtin_ctzll(left);
             left &= left - 1;
             if (w != s) vu_cp1(a + (size_t)w * sz, a + (size_t)s * sz, sz);
-            to[s] = (uint32_t)w;
             w++;
         }
     }
+    /* (the second half's sources are in a[0, m), its places a[h, n): m <= h, so none is written over) */
+    for (int64_t r = 0; r < m; r++) {
+        int64_t s = VU_IX(h + r);
+        int64_t at = before[s >> 6] + __builtin_popcountll(taken[s >> 6] & (((uint64_t)1 << (s & 63)) - 1));
+        vu_cp1(a + (size_t)(h + r) * sz, a + (size_t)at * sz, sz);
+    }
+#undef VU_IX
     free(taken);
-    for (int64_t r = 0; r < m; r++) vu_cp1(a + (size_t)(h + r) * sz, a + (size_t)to[ix[h + r]] * sz, sz);
     memcpy(a, buf, (size_t)h * sz);
     if (own) free(buf);
 }
+static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix, size_t room) { vu_apply_ord(base, n, sz, ix, false, room); }
+static void vu_apply_order32(void *base, int64_t n, size_t sz, const uint32_t *ix, size_t room) { vu_apply_ord(base, n, sz, ix, true, room); }
 /* One sorted batch followed by another needs only a stable merge. Keys
    are either Str headers (possibly fields of the rows) or vu_kix entries
    whose numeric keys already reflect reverse. Stop at the second descent
@@ -5952,8 +5962,8 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
     if (n < 2) return;
     if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
     /* (one block holds the keys, 2n entries for the radix passes, then the order at its start and the
-       elements' copy after it: all of them up to 24 bytes an element, half of them up to 48, see
-       vu_apply_order. A key sort of 1M 48-byte records took 80 MB of scratch with a block for each, 56
+       elements' copy after it: all of them up to 28 bytes an element, half of them up to 56, see
+       vu_apply_order. A key sort of 1M 56-byte records took 88 MB of scratch with a block for each, 64
        with the copy beside the order in one, now 32) */
     size_t kb = (size_t)n * 2 * sizeof(vu_kix);
     char *blk = (char *)vu_scratch(kb);
@@ -5967,9 +5977,17 @@ static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(vo
     }
     if (!sorted && !vu_merge_runs(base, n, sz, p, sizeof(*p), false, false)) {
         vu_radix_kix(p, p + n, n, false);
-        int64_t *ix = (int64_t *)p;
-        for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
-        vu_apply_order(base, n, sz, ix, kb - (size_t)n * sizeof(int64_t));
+        /* (the order in 4-byte indexes where they hold n, written over the entries already read: 28 bytes
+           an element of room, half of the elements up to 56 bytes) */
+        if (n <= (int64_t)UINT32_MAX) {
+            uint32_t *ix = (uint32_t *)(void *)p;
+            for (int64_t i = 0; i < n; i++) ix[i] = (uint32_t)p[i].i;
+            vu_apply_order32(base, n, sz, ix, kb - (size_t)n * sizeof(uint32_t));
+        } else {
+            int64_t *ix = (int64_t *)(void *)p;
+            for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
+            vu_apply_order(base, n, sz, ix, kb - (size_t)n * sizeof(int64_t));
+        }
     }
     free(blk);
 }
@@ -180949,4 +180967,4 @@ VU_FN VU_CLONE bool fn_stmts(T_G *restrict v_g, T_Node *restrict v_b) {
     #line 17785 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1978973512 */
+#include "vuc_seed_tail.h" /* 2075107191 */
