@@ -1,0 +1,35 @@
+# attack: removes take their index slots out (backward shift): an LRU-style churn of removes and adds at sizes 9 to 5,000 with every key looked up as it goes, and a Set[Str] toggled the same way, against Python's dict
+# expect: output 4805515350668247731
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn main():
+  var h = 0
+  for size in [9, 17, 50, 200, 1000, 5000]:
+    var m: {Str: Int} = {}
+    for i in 0..size: m["k{i}"] = i
+    for i in 0..size:
+      if i % 3 == 1: m.remove("k{i}")
+    for i in 0..size: h = mix(h, m.get("k{i}", -1))
+    for r in 0..size * 6:
+      let a = (r * 7919 + r / 3) % (size * 2)
+      let k = "k{a}"
+      if k in m:
+        h = mix(h, m[k])
+        m.remove(k)
+      else:
+        m[k] = r
+      if r % 97 == 0:
+        for i in 0..size * 2: h = mix(h, m.get("k{i}", -2))
+    for k, v in m: h = mix(mix(h, k.len), v)
+    h = mix(h, m.len)
+    var s: Set[Str] = {}
+    for i in 0..size: s.add("s{i * 3}")
+    for i in 0..size * 4:
+      let k = "s{(i * 31) % (size * 3)}"
+      if not s.add(k): s.remove(k)
+    for k in s: h = mix(h, k.len)
+    for i in 0..size * 3:
+      if "s{i}" in s: h = mix(h, i)
+    h = mix(h, s.len)
+  print("{h}")
