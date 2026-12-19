@@ -73,6 +73,18 @@ DFA run back from the end to find the start and one backtracking run from there 
 reversed DFA over the address costs more than the failed candidates it saves). Checked: run_re.py
 seeds 2 and 3 (3000 each), `--san` seed 5 (600), targeted 6820-6822 and 1051-1053.
 
+**Probe fusion for keys that are fields** (a third push). Probe fusion (one probe for `k in m` then
+`m[k]` in the rest of a block) took only a variable as the key; it now takes a chain of fields of one
+too (`if it.sku not in sku_index: return 4` then `sku_index[it.sku]`, bench/pipeline's validate). A
+write to the chain's variable (any field of it, through `&`, or a method called on it) turns the kept
+entry off, as a write to a key variable did. Pipeline stage 1: 17.19G -> 16.93G (stop-1 cumulative).
+Attack: targeted 6824 (a pass's own entry, the key's field changed directly and through a var
+parameter between the test and the read, the map growing past a rehash, updates in place, an Int key
+field, a removed entry read with .get, two reads in one expression; expected from Python) and 6825 (an
+entry removed between the test and the read must still stop the program). Nothing found. run_targeted.sh: 2391 passed, 0 failed. Breaking the
+check on purpose (writes to the key's variable ignored) fails 6824, and also makes the compiler,
+which uses the fusion on its own source, build a stage that never finishes.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19

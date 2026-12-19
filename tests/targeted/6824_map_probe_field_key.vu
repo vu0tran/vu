@@ -1,0 +1,56 @@
+# attack: one probe for a map key that is a field of a variable (if it.k not in m: continue, then m[it.k]): a found entry per loop pass, the key's field changed between the test and the read (directly and through a var parameter), the map growing past a rehash in between, updates in place, an Int key field, an entry removed before a .get, two reads in one expression (expected values from Python)
+# expect: output a=1 miss z b=2 c=3 r 2 q 40 b 3 204 c 26 id two gone -1 false a:2 b:4
+type It:
+  k: Str
+  n: Int
+
+type Box:
+  it: It
+  id: Int
+
+fn bump(var x: It):
+  x.k = x.k + "!"
+
+fn main():
+  var m: {Str: Int} = {"a": 1, "b": 2, "c": 3, "a!": 40}
+  var ids: {Int: Str} = {1: "one", 2: "two"}
+  var out: [Str] = []
+  let items = [It("a", 1), It("z", 2), It("b", 3), It("c", 4)]
+  # the key of each loop pass: a found entry is per pass
+  for it in items:
+    if it.k not in m:
+      out.push("miss {it.k}")
+      continue
+    out.push("{it.k}={m[it.k]}")
+  # the key's field changes between the test and the read
+  var r = It("a", 0)
+  if r.k in m:
+    r.k = "b"
+    out.push("r {m[r.k]}")
+  # the key changed through a var parameter
+  var q = It("a", 0)
+  if q.k in m:
+    bump(&q)
+    out.push("q {m[q.k]}")
+  # the map grows (a rehash may move every entry) between the test and the read
+  let b = Box(It("c", 0), 2)
+  if b.it.k in m:
+    for i in 0..200: m["x{i}"] = i
+    out.push("b {m[b.it.k]} {m.len}")
+  # an update in place after the test, then a read
+  if b.it.k in m:
+    m[b.it.k] += 10
+    m[b.it.k] *= 2
+    out.push("c {m[b.it.k]}")
+  # an Int key that is a field
+  if b.id in ids:
+    out.push("id {ids[b.id]}")
+  # the entry removed between the test and a read with .get
+  if b.it.k in m:
+    m.remove(b.it.k)
+    out.push("gone {m.get(b.it.k, -1)} {b.it.k in m}")
+  # the same key read twice in one expression after a negative test
+  for it in items:
+    if it.k not in m: continue
+    out.push("{it.k}:{m[it.k] + m[it.k]}")
+  print(" ".join(out))
