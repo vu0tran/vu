@@ -531,6 +531,39 @@ std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%).
 tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
 whose only file is a `_test.go`.
 - A relocation to a bare section with no symbol at its start (`.rodata.str1.1`, as `-ffunction-sections -fdata-sections` objects have on Linux) panicked the scan: it read the sign after the target's name past its end (CI part 7, vgolint's split build). The sign is read only when there is one; tests/ffi/elf/bare_x64 is the saved object.
+## The bounded-memory tests measure on macOS
+
+Every `tests/memory/*.vu` read `/proc/self/status`, which macOS doesn't have: `rss_kb` returned 0 and
+each test printed "ok" without measuring (a real memory bug passed locally and only Linux CI caught it).
+Now `tests/memory/memrss.vu` holds the one `rss_kb(fs, os)`: the same VmRSS read on Linux, and where
+`/proc` is missing `os.output(["sh", "-c", "ps -o rss= -p $PPID"])` (the shell's parent is the program:
+`os.output` starts it directly). No language change; every test takes `os: Os` too. Linux's bounds and
+sample points are unchanged (a test's macOS allowance is chosen by `no_proc(fs)`). Checked here, not on
+Linux: a leak control (every round's lists kept) read 2.4 GB growth in list_par, and keeping the 64 MB
+buffer in spare_shrink read 64 MB, both far past their bounds.
+
+Run on a 10-core Mac (release builds), 15 of 15 pass, after these findings (first run: 13 of 15):
+
+- **macOS's malloc keeps freed big blocks resident** (its large cache): a 64 MB block malloc'd,
+  touched and freed leaves the process at 69 MB (C program, `ps`); glibc's threshold gave that memory
+  back, and `run_memory.sh` already fixes it for Linux. `MallocLargeCache=0` (set by `run_memory.sh` on
+  Darwin only; not in `man malloc`, but measured: 69 MB to 3.5 MB, and `MallocSpaceEfficient=1` does the
+  same with more side effects; `MallocNanoZone=0` and `MallocLargeCacheSize=0` did nothing) makes it
+  mean the same. Without it spare_shrink's Str pass read 97 MB.
+- **list_par (threshold too early on macOS)**: 35 MB at round 4, 66 MB at round 24, 78 MB at round 184;
+  800 rounds give 76, 78, 81, 82, 83, 83, 83 MB at every hundred: a plateau, not a leak (a leak is 12 MB a
+  round). On macOS the baseline is taken at round 24; the 20 MB bound is as on Linux.
+- **spare_shrink (macOS design, bound 48 MB there, 30 MB on Linux)**: after one 64 MB list the loop
+  holds 31 MB (Str: 34 MB), not the whole buffer: the big-buffer slots (`VU_BG`, rt/runtime.c) keep a
+  freed slot's pages for the next big buffer, within the most the live ones have had, on purpose.
+  The failure it guards against, 64 MB held through the passes, still reads 64 MB and fails.
+- No real memory bug found: nothing here also fails on Linux as far as can be told without Linux (not run).
+- `memory/sort_scratch.vu` (PR #221, branch vu-agent-v) reads the peak (VmHWM, reset with clear_refs):
+  neither exists on macOS and `ru_maxrss` can't be reset, so a macOS version runs the program three times
+  under `/usr/bin/time -l` (records only; one sort by; one sort key) and compares peaks, with the same
+  bounds. Against the sort code before #221: sort(by:) +61 MB, sort(key:) +71 MB, both fail; with #221's
+  last commit (c68d8a7de): +32 and +34 MB, pass. It isn't in this change (the file isn't on main yet).
+
 ## Split builds: runtime functions compiled once, not in every part (C compiler -2.2 to -4.0% instructions)
 
 Where the time of `vu build` goes, measured on vlint, vtsc, vknip, vgolint and the compiler (cold
