@@ -10688,6 +10688,13 @@ fn glue_scan(fs: Fs, os: Os, set: GlueSet, xf: [Str], tu: Str, work: Str, cfile:
   let msg = os.output(argv) else "failed"
   let pp = fs.read(of) else ""
   fs.remove(of) else 0
+  # (gcc: no attribute pragma, and its inline keywords made noinline leave the runtime's other static
+  # functions to be inlined into the glue (vu_str_from, vu_free_any at -O2), where their code is judged
+  # as the glue's: -fno-inline keeps every call a call, but for always_inline functions (the C library's
+  # fortified wrappers; the runtime's are made noinline))
+  if pp.find("#define __GNUC__ ", 0) >= 0 and pp.find("#define __clang__ ", 0) < 0:
+    oargv.push("-fno-inline")
+    rargv.push("-fno-inline")
   var ocw = ""
   var oxw = ""
   var made = false
@@ -11150,7 +11157,7 @@ fn gs_x28_sym(n: Str) -> Bool:
     for c in bytes(s):
       if not ((c >= 'a' and c <= 'z') or is_digit(c) or c == '_'): ok = false
     if ok: return true
-  return s in ["bzero", "__bzero", "bcopy", "bcmp", "explicit_bzero", "index", "rindex", "ffs", "ffsl", "ffsll", "fls", "flsl", "flsll", "tolower", "toupper", "__tolower", "__toupper", "__maskrune", "__istype", "__isctype", "_DefaultRuneLocale", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "__mb_cur_max", "___mb_cur_max", "__mb_cur_max_func", "digittoint", "mblen", "mbtowc", "wctomb", "mbrtowc", "wcrtomb", "mbrlen", "btowc", "wctob", "towlower", "towupper", "wcwidth", "wcswidth", "atoi", "atol", "atoll", "atof", "abs", "labs", "llabs", "div", "ldiv", "lldiv", "imaxabs", "malloc", "calloc", "valloc", "aligned_alloc", "posix_memalign", "free", "realloc", "reallocf", "reallocarray", "malloc_size", "malloc_usable_size", "malloc_good_size", "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf", "asprintf", "vasprintf", "dprintf", "vdprintf", "puts", "fputs", "fputc", "putc", "putchar", "fgets", "fgetc", "getc", "getchar", "ungetc", "fread", "fwrite", "fopen", "fdopen", "freopen", "fclose", "fflush", "fseek", "fseeko", "ftell", "ftello", "rewind", "fileno", "feof", "ferror", "clearerr", "setvbuf", "setbuf", "setlinebuf", "perror", "sscanf", "fscanf", "scanf", "vsscanf", "vfscanf", "tmpfile", "mkstemp", "mkstemps", "mkdtemp", "mktemp", "remove", "rename", "renameat", "popen", "pclose", "fmemopen", "open_memstream", "flockfile", "funlockfile", "getc_unlocked", "putc_unlocked", "fgetln", "getline", "getdelim", "__stderrp", "__stdoutp", "__stdinp", "stderr", "stdout", "stdin", "__sF", "__swbuf", "__srget", "__stack_chk_fail", "__stack_chk_guard", "__chkstk_darwin", "__error", "__errno_location", "errno", "__assert_rtn", "__assert_fail", "__assert", "abort", "exit", "_exit", "_Exit", "open", "openat", "close", "read", "write", "pread", "pwrite", "readv", "writev", "lseek", "fstat", "stat", "lstat", "fstatat", "stat64", "fstat64", "lstat64", "access", "faccessat", "unlink", "unlinkat", "mkdir", "mkdirat", "rmdir", "chdir", "fchdir", "getcwd", "realpath", "readlink", "readlinkat", "symlink", "symlinkat", "link", "linkat", "truncate", "ftruncate", "fsync", "fdatasync", "dup", "dup2", "dup3", "pipe", "pipe2", "fcntl", "ioctl", "isatty", "ttyname", "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "getpgrp", "setsid", "setpgid", "getpgid", "sysconf", "pathconf", "fpathconf", "getpagesize", "sleep", "usleep", "nanosleep", "chmod", "fchmod", "chown", "fchown", "lchown", "utimes", "futimes", "utimensat", "futimens", "umask", "opendir", "fdopendir", "readdir", "readdir_r", "closedir", "rewinddir", "dirfd", "telldir", "seekdir", "mmap", "munmap", "madvise", "posix_madvise", "msync", "mlock", "munlock", "getrlimit", "setrlimit", "getrusage", "uname", "gethostname", "sysctl", "sysctlbyname", "sysctlnametomib", "statfs", "fstatfs", "statvfs", "fstatvfs", "getmntinfo", "getenv", "secure_getenv", "setenv", "unsetenv", "putenv", "environ", "_NSGetEnviron", "_NSGetExecutablePath", "_NSGetArgc", "_NSGetArgv", "getprogname", "__progname", "fnmatch", "wordexp", "wordfree", "glob", "globfree", "confstr", "kill", "killpg", "raise", "select", "pselect", "poll", "kqueue", "kevent", "kevent64", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "eventfd", "socket", "bind", "listen", "accept", "accept4", "connect", "send", "sendto", "sendmsg", "recv", "recvfrom", "recvmsg", "shutdown", "setsockopt", "getsockopt", "getsockname", "getpeername", "socketpair", "getaddrinfo", "freeaddrinfo", "gai_strerror", "getnameinfo", "htons", "htonl", "ntohs", "ntohl", "if_nametoindex", "if_indextoname", "getifaddrs", "freeifaddrs", "waitpid", "wait", "wait3", "wait4", "execve", "execvp", "execv", "execl", "execlp", "fork", "time", "clock_gettime", "clock_gettime_nsec_np", "clock_getres", "gettimeofday", "localtime", "localtime_r", "gmtime", "gmtime_r", "mktime", "timegm", "strftime", "strptime", "difftime", "clock", "asctime", "asctime_r", "ctime", "ctime_r", "tzset", "rand", "srand", "rand_r", "random", "srandom", "arc4random", "arc4random_buf", "arc4random_uniform", "getentropy", "getrandom", "drand48", "erand48", "lrand48", "srand48", "qsort", "qsort_r", "bsearch", "heapsort", "mergesort", "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigismember", "sigprocmask", "pthread_sigmask", "pthread_self", "pthread_equal", "pthread_join", "pthread_detach", "pthread_kill", "pthread_getspecific", "pthread_setspecific", "pthread_setname_np", "pthread_getname_np", "pthread_threadid_np", "pthread_main_np", "pthread_get_stacksize_np", "pthread_get_stackaddr_np", "pthread_yield_np", "pthread_getattr_np", "sched_yield", "setlocale", "localeconv", "newlocale", "freelocale", "uselocale", "duplocale", "nl_langinfo", "iconv_open", "iconv", "iconv_close", "regcomp", "regexec", "regfree", "regerror", "openpty", "posix_openpt", "grantpt", "unlockpt", "ptsname", "getpwuid", "getpwuid_r", "getpwnam", "getpwnam_r", "getgrgid", "getgrgid_r", "getlogin", "getlogin_r", "proc_pidpath", "proc_pidinfo", "proc_name", "task_info", "host_statistics", "host_statistics64", "vm_page_size", "vm_kernel_page_size", "getloadavg", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "pow", "sqrt", "cbrt", "hypot", "floor", "ceil", "round", "lround", "llround", "trunc", "rint", "lrint", "llrint", "nearbyint", "fabs", "fmod", "remainder", "fmin", "fmax", "fdim", "fma", "frexp", "ldexp", "modf", "scalbn", "ilogb", "logb", "copysign", "nextafter", "erf", "erfc", "lgamma", "tgamma", "sinf", "cosf", "tanf", "expf", "logf", "powf", "sqrtf", "floorf", "ceilf", "roundf", "truncf", "fabsf", "fmodf", "fminf", "fmaxf", "__sincos_stret", "__sincosf_stret", "__exp10", "__exp10f", "nan", "nanf", "_tlv_bootstrap", "__tlv_bootstrap", "__tls_get_addr", "__emutls_get_address", "getopt", "optarg", "optind", "opterr", "optopt", "strtonum", "tcgetattr", "tcsetattr", "cfmakeraw", "ttyslot", "getdtablesize", "flock", "lockf", "fts_open", "fts_read", "fts_close", "fts_set", "fts_children", "dirname", "basename", "dirname_r", "basename_r", "fpclassify", "__fpclassifyd", "__fpclassifyf", "__isnand", "__isinfd", "__isfinited", "__signbitd", "__inline_isnand", "sigwait", "sigpending", "mincore", "vm_deallocate", "task_threads", "malloc_zone_pressure_relief", "malloc_zone_statistics", "_dyld_get_image_header", "proc_pid_rusage", "thread_selfcounts", "renameatx_np", "renamex_np", "clonefile", "copyfile", "fcopyfile", "getattrlistbulk", "getattrlist", "fgetattrlist", "getdirentries", "getdirentries64", "__getdirentries64"]
+  return s in ["bzero", "__bzero", "bcopy", "bcmp", "explicit_bzero", "index", "rindex", "ffs", "ffsl", "ffsll", "fls", "flsl", "flsll", "tolower", "toupper", "__tolower", "__toupper", "__maskrune", "__istype", "__isctype", "_DefaultRuneLocale", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "__mb_cur_max", "___mb_cur_max", "__mb_cur_max_func", "digittoint", "mblen", "mbtowc", "wctomb", "mbrtowc", "wcrtomb", "mbrlen", "btowc", "wctob", "towlower", "towupper", "wcwidth", "wcswidth", "atoi", "atol", "atoll", "atof", "abs", "labs", "llabs", "div", "ldiv", "lldiv", "imaxabs", "malloc", "calloc", "valloc", "aligned_alloc", "posix_memalign", "free", "realloc", "reallocf", "reallocarray", "malloc_size", "malloc_usable_size", "malloc_good_size", "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf", "asprintf", "vasprintf", "dprintf", "vdprintf", "puts", "fputs", "fputc", "putc", "putchar", "fgets", "fgetc", "getc", "getchar", "ungetc", "fread", "fwrite", "fopen", "fdopen", "freopen", "fclose", "fflush", "fseek", "fseeko", "ftell", "ftello", "rewind", "fileno", "feof", "ferror", "clearerr", "setvbuf", "setbuf", "setlinebuf", "perror", "sscanf", "fscanf", "scanf", "vsscanf", "vfscanf", "tmpfile", "mkstemp", "mkstemps", "mkdtemp", "mktemp", "remove", "rename", "renameat", "popen", "pclose", "fmemopen", "open_memstream", "flockfile", "funlockfile", "getc_unlocked", "putc_unlocked", "fgetln", "getline", "getdelim", "__stderrp", "__stdoutp", "__stdinp", "stderr", "stdout", "stdin", "__sF", "__swbuf", "__srget", "__stack_chk_fail", "__stack_chk_guard", "__chkstk_darwin", "__error", "__errno_location", "errno", "__assert_rtn", "__assert_fail", "__assert", "abort", "exit", "_exit", "_Exit", "open", "openat", "close", "read", "write", "pread", "pwrite", "readv", "writev", "lseek", "fstat", "stat", "lstat", "fstatat", "stat64", "fstat64", "lstat64", "access", "faccessat", "unlink", "unlinkat", "mkdir", "mkdirat", "rmdir", "chdir", "fchdir", "getcwd", "realpath", "readlink", "readlinkat", "symlink", "symlinkat", "link", "linkat", "truncate", "ftruncate", "fsync", "fdatasync", "dup", "dup2", "dup3", "pipe", "pipe2", "fcntl", "ioctl", "isatty", "ttyname", "getpid", "getppid", "getuid", "geteuid", "getgid", "getegid", "getpgrp", "setsid", "setpgid", "getpgid", "sysconf", "pathconf", "fpathconf", "getpagesize", "sleep", "usleep", "nanosleep", "chmod", "fchmod", "chown", "fchown", "lchown", "utimes", "futimes", "utimensat", "futimens", "umask", "opendir", "fdopendir", "readdir", "readdir_r", "closedir", "rewinddir", "dirfd", "telldir", "seekdir", "mmap", "munmap", "msync", "mlock", "munlock", "getrlimit", "setrlimit", "getrusage", "uname", "gethostname", "sysctl", "sysctlbyname", "sysctlnametomib", "statfs", "fstatfs", "statvfs", "fstatvfs", "getmntinfo", "getenv", "secure_getenv", "setenv", "unsetenv", "putenv", "environ", "_NSGetEnviron", "_NSGetExecutablePath", "_NSGetArgc", "_NSGetArgv", "getprogname", "__progname", "fnmatch", "wordexp", "wordfree", "glob", "globfree", "confstr", "kill", "killpg", "raise", "select", "pselect", "poll", "kqueue", "kevent", "kevent64", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "eventfd", "socket", "bind", "listen", "accept", "accept4", "connect", "send", "sendto", "sendmsg", "recv", "recvfrom", "recvmsg", "shutdown", "setsockopt", "getsockopt", "getsockname", "getpeername", "socketpair", "getaddrinfo", "freeaddrinfo", "gai_strerror", "getnameinfo", "htons", "htonl", "ntohs", "ntohl", "if_nametoindex", "if_indextoname", "getifaddrs", "freeifaddrs", "waitpid", "wait", "wait3", "wait4", "execve", "execvp", "execv", "execl", "execlp", "fork", "time", "clock_gettime", "clock_gettime_nsec_np", "clock_getres", "gettimeofday", "localtime", "localtime_r", "gmtime", "gmtime_r", "mktime", "timegm", "strftime", "strptime", "difftime", "clock", "asctime", "asctime_r", "ctime", "ctime_r", "tzset", "rand", "srand", "rand_r", "random", "srandom", "arc4random", "arc4random_buf", "arc4random_uniform", "getentropy", "getrandom", "drand48", "erand48", "lrand48", "srand48", "qsort", "qsort_r", "bsearch", "heapsort", "mergesort", "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigismember", "sigprocmask", "pthread_sigmask", "pthread_self", "pthread_equal", "pthread_join", "pthread_detach", "pthread_kill", "pthread_getspecific", "pthread_setspecific", "pthread_setname_np", "pthread_getname_np", "pthread_threadid_np", "pthread_main_np", "pthread_get_stacksize_np", "pthread_get_stackaddr_np", "pthread_yield_np", "pthread_getattr_np", "sched_yield", "setlocale", "localeconv", "newlocale", "freelocale", "uselocale", "duplocale", "nl_langinfo", "iconv_open", "iconv", "iconv_close", "regcomp", "regexec", "regfree", "regerror", "openpty", "posix_openpt", "grantpt", "unlockpt", "ptsname", "getpwuid", "getpwuid_r", "getpwnam", "getpwnam_r", "getgrgid", "getgrgid_r", "getlogin", "getlogin_r", "proc_pidpath", "proc_pidinfo", "proc_name", "task_info", "host_statistics", "host_statistics64", "vm_page_size", "vm_kernel_page_size", "getloadavg", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "pow", "sqrt", "cbrt", "hypot", "floor", "ceil", "round", "lround", "llround", "trunc", "rint", "lrint", "llrint", "nearbyint", "fabs", "fmod", "remainder", "fmin", "fmax", "fdim", "fma", "frexp", "ldexp", "modf", "scalbn", "ilogb", "logb", "copysign", "nextafter", "erf", "erfc", "lgamma", "tgamma", "sinf", "cosf", "tanf", "expf", "logf", "powf", "sqrtf", "floorf", "ceilf", "roundf", "truncf", "fabsf", "fmodf", "fminf", "fmaxf", "__sincos_stret", "__sincosf_stret", "__exp10", "__exp10f", "nan", "nanf", "_tlv_bootstrap", "__tlv_bootstrap", "__tls_get_addr", "__emutls_get_address", "getopt", "optarg", "optind", "opterr", "optopt", "strtonum", "tcgetattr", "tcsetattr", "cfmakeraw", "ttyslot", "getdtablesize", "flock", "lockf", "fts_open", "fts_read", "fts_close", "fts_set", "fts_children", "dirname", "basename", "dirname_r", "basename_r", "fpclassify", "__fpclassifyd", "__fpclassifyf", "__isnand", "__isinfd", "__isfinited", "__signbitd", "__inline_isnand", "sigwait", "sigpending", "mincore", "vm_deallocate", "task_threads", "malloc_zone_pressure_relief", "malloc_zone_statistics", "_dyld_get_image_header", "proc_pid_rusage", "thread_selfcounts", "renameatx_np", "renamex_np", "clonefile", "copyfile", "fcopyfile", "getattrlistbulk", "getattrlist", "fgetattrlist", "getdirentries", "getdirentries64", "__getdirentries64"]
 
 fn gs_branch(kind: Str) -> Bool:
   return kind == "BR26" or kind == "R_AARCH64_CALL26" or kind == "R_AARCH64_JUMP26" or kind == "ARM64_RELOC_BRANCH26"
@@ -11391,7 +11398,7 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
   let main_text = "__TEXT,__text" if macho else ".text"
   for s, _ in code:
     # (and gcc's own parts of the text when it optimizes: cold paths, startup code)
-    if s != main_text and not s.endswith("vucb" + tag) and not (not macho and s in [".text.unlikely", ".text.hot", ".text.startup", ".text.exit"]):
+    if s != main_text and not s.endswith("vucb" + tag) and not (not macho and s in [".text.unlikely", ".text.hot", ".text.startup", ".text.exit"]) and not (macho and s in ["__TEXT,__text_cold", "__TEXT,__text_hot", "__TEXT,__text_startup", "__TEXT,__text_exit"]):
       if cwhy == "": cwhy = "code in a section of its own, " + s
       if xwhy == "": xwhy = "code in a section of its own, " + s
   # (the symbols)
@@ -11541,6 +11548,15 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
   var prev1 = ""
   var prev2 = ""
   var prev3 = ""
+  # (mmap's calls: the protection a constant without PROT_EXEC put in w2 since the last branch, then
+  # no branch into that stretch (checked after, against every branch's target))
+  var win: [Str] = []
+  var win_at: [Int] = []
+  var win_fn = -2
+  var targets: {Str: Int} = {}
+  var mm_lo: [Int] = []
+  var mm_hi: [Int] = []
+  var mm_sec: [Str] = []
   var prev2_at = -1
   var prev1_at = -1
   for ln in dl:
@@ -11571,6 +11587,37 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
             let r = ins[1]
             jt = prev1.startswith("add\t" + r + ", " + r + ", ") and (prev2.startswith("adr\t" + r + ",") or prev3.startswith("adr\t" + r + ","))
           if mine and not probe and not tlv and not jt: xwhy = "an indirect " + ("call" if ins[0].startswith("bl") else "jump") + ", in " + (syms[ci].name if ci >= 0 else cs)
+        if want_x28 and ins.len > 0:
+          # (each branch's target within this object: `b.ne 0x1234 <_f+0x10>`, `cbz w0, 0x...`, `tbz w0,
+          # #3, 0x...`; not a call, nor a branch with a relocation, whose address is a placeholder)
+          if ((ins[0] == "b" or ins[0].startswith("b.") or ins[0].startswith("cb") or ins[0].startswith("tb")) and not ((cs + "|{here}") in rel_at)):
+            for w in ins:
+              if w.startswith("0x"): targets[cs + "|{gs_hex(w)}"] = 1
+          if ci != win_fn:
+            win = []
+            win_at = []
+            win_fn = ci
+          if (ins[0] == "bl" or ins[0] == "b") and rel_at.get(cs + "|{here}", "") == "mmap" and (ci < 0 or own[ci] == 0) and xwhy == "":
+            var ok = false
+            var k = win.len - 1
+            while k >= 0:
+              let sc = win[k].find(";", 0)
+              let f = gs_fields((win[k][0..sc] if sc >= 0 else win[k]).replace(",", " "))
+              if f.len > 0 and (f[0].startswith("b") or f[0].startswith("cb") or f[0].startswith("tb") or f[0] == "ret"): break
+              if f.len >= 2 and (f[1] == "w2" or f[1] == "x2"):
+                var imm = -1
+                if f.len == 3 and f[0] == "mov" and f[2].startswith("#"): imm = gs_imm(f[2])
+                elif f.len == 4 and f[0] == "orr" and (f[2] == "wzr" or f[2] == "xzr") and f[3].startswith("#"): imm = gs_imm(f[3])
+                if imm >= 0 and (imm & 4) == 0:
+                  ok = true
+                  mm_lo.push(win_at[k])
+                  mm_hi.push(here)
+                  mm_sec.push(cs + "")
+                break
+              k -= 1
+            if not ok: xwhy = "mmap with a protection that isn't a plain constant, in " + (syms[ci].name if ci >= 0 else cs)
+          win.push(ln[co + 1..ln.len].strip())
+          win_at.push(here)
         prev3 = prev2
         prev2 = prev1
         prev2_at = prev1_at
@@ -11583,6 +11630,11 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
             x28fn[ci] = 1
         elif ci < 0 and ins.len > 0 and gs_x28_op(ln[co + 1..ln.len]) != 0 and xwhy == "": xwhy = "an instruction that sets x28, in " + cs
     dsym.push(ci)
+  for q in 0..mm_lo.len:
+    var a = mm_lo[q] + 4
+    while a <= mm_hi[q] and xwhy == "":
+      if (mm_sec[q] + "|{a}") in targets: xwhy = "mmap with a protection that isn't a plain constant (a branch to its call)"
+      a += 4
   var pure: {Str: Int} = {}
   for j in 0..rl.len:
     let r = rl[j]
@@ -11611,6 +11663,7 @@ fn gs_judge(tab: Str, rels: Str, heads: Str, dis: Str, want_x28: Bool, rtdefs: {
           if cwhy == "": cwhy = "the runtime's " + tc + ", not for glue"
           if xwhy == "": xwhy = "the runtime's " + tc + ", not for glue"
         continue
+      if tc == "mmap" and not gs_branch(r.kind) and xwhy == "": xwhy = "mmap as a value"
       if gs_carve_sym(tc) and cwhy == "": cwhy = tc
       if not gs_carve_ok(tc) and not (tc in out.unknownc): out.unknownc.push(tc + "")
       if not gs_x28_sym(tc) and not (tc in out.unknown): out.unknown.push(tc + "")
@@ -11702,6 +11755,16 @@ fn gs_x28_frame(ins: [Str]) -> Bool:
     let t = gs_fields(ins[j])
     if not (t.len >= 1 and (t[0] == "ret" or t[0] == "retaa" or t[0] == "retab" or t[0] == "b" or t[0] == "br")): return false
   return true
+
+# (an immediate as objdump writes it: `#0x3`, `#3`)
+fn gs_imm(w: Str) -> Int:
+  var t = w[1..w.len] if w.startswith("#") else w
+  if t.startswith("0x"): return gs_hex(t)
+  var v = 0
+  for c in bytes(t):
+    if c >= '0' and c <= '9': v = v * 10 + int(c - '0')
+    else: return -1
+  return v
 
 # (the runtime's functions C glue may use: SPEC.md's "Calling C" (strings, errors, panics, threads and
 # exit functions through the wrappers, the drops of Vu's types) and what the standard library's glue
@@ -11831,8 +11894,8 @@ fn gs_carve(toks: [GlueTok]) -> Str:
 # own code had, x28 among them. asm is fine unless its text names the register, x28 or w28, which any
 # string that does turns the mode off for: asm that changes a register it doesn't name is wrong anyway.)
 fn gs_x28_name(w: Str) -> Bool:
-  if w in ["pthread_create", "atexit", "at_quick_exit", "on_exit", "signal", "sigaction", "sigset", "sigvec", "bsd_signal", "sysv_signal", "ssignal", "timer_create", "clone", "__clone", "makecontext", "swapcontext", "setcontext", "getcontext", "dlopen", "dlmopen", "dlsym", "dlvsym", "pthread_once", "pthread_key_create", "pthread_atfork", "thrd_create", "tss_create", "call_once", "constructor", "destructor", "__constructor__", "__destructor__", "__routine", "__cancel_routine"]: return true
-  for p in ["pthread_create", "thrd_create", "__cxa_", "sigev", "dispatch_", "objc_", "Block_", "CFRunLoop", "omp_", "__kmpc_", "pthread_cleanup", "__pthread_cleanup", "_pthread_cleanup", "__pthread_register_cancel"]:
+  if w in ["pthread_create", "atexit", "at_quick_exit", "on_exit", "signal", "sigaction", "sigset", "sigvec", "bsd_signal", "sysv_signal", "ssignal", "timer_create", "clone", "__clone", "makecontext", "swapcontext", "setcontext", "getcontext", "__builtin_longjmp", "__builtin_setjmp", "__builtin_unwind_init", "__builtin_eh_return", "madvise", "posix_madvise", "vm_protect", "mach_vm_protect", "vm_allocate", "mach_vm_allocate", "vm_remap", "mach_vm_remap", "shm_open", "memfd_create", "pkey_mprotect", "mprotect", "dlopen", "dlmopen", "dlsym", "dlvsym", "pthread_once", "pthread_key_create", "pthread_atfork", "thrd_create", "tss_create", "call_once", "constructor", "destructor", "__constructor__", "__destructor__", "__routine", "__cancel_routine"]: return true
+  for p in ["pthread_create", "thrd_create", "__cxa_", "_Unwind_", "sigev", "dispatch_", "objc_", "Block_", "CFRunLoop", "omp_", "__kmpc_", "pthread_cleanup", "__pthread_cleanup", "_pthread_cleanup", "__pthread_register_cancel"]:
     if w.startswith(p): return true
   return false
 

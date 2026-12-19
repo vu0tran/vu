@@ -394,10 +394,66 @@ Fixed by class:
   differ by which mode the runs landed in. Its minimum over 5 runs, -1.6% (cycles -9.0%, 75.5 -> 75.4
   MB), is the comparable number.
 
+**The seventh round: two rules tightened by design, and the Linux gate's findings.** The seventh
+review couldn't run, so two rules were made stricter without a crash to show for them:
+- mmap: x28 is kept only if, in both scan objects, every call of mmap from the glue is a direct call
+  (`bl`/`b` with a relocation to mmap) whose protection is a constant put in the third argument register
+  just before it (`mov w2, #imm`, or `orr` of the zero register and an immediate), with no branch,
+  call or other write of that register between, no branch from anywhere in the object to an
+  instruction in that stretch, and no PROT_EXEC bit. A protection from a variable, a parameter, a
+  load or a call, and mmap's address taken (any relocation to it that isn't a branch) turn x28 off.
+  The token rule stays as well (it can't see `(mmap)(...)`; the object rule can). madvise and
+  posix_madvise left the list of known library functions and now turn x28 off by name, with
+  vm_protect, mach_vm_protect, vm_allocate, mach_vm_allocate, vm_remap, mach_vm_remap, shm_open,
+  memfd_create, pkey_mprotect and mprotect (none was on a list before: as unknown names they
+  already turned it off; now it's by design). vlint and vtsc still keep x28: their tables pass
+  `PROT_READ | PROT_WRITE`, materialized as `mov w2, #0x3` at -O0 and -O2.
+- Functions that load registers: getcontext, setcontext, makecontext and swapcontext (by name, as
+  before), and now `__builtin_longjmp`, `__builtin_setjmp`, `__builtin_unwind_init`,
+  `__builtin_eh_return` (builtins, which leave no relocation: the token scan) and any `_Unwind_*` or
+  `__cxa_*` name turn x28 off.
+- New ffi tests: 114 (mmap's protection from a variable, through `(mmap)(...)`: mode 1 on ab935077d's
+  compiler, 0 now) and 115 (getcontext: mode 0; it already was, by name).
+
+The Linux gate (PR #213 at ab935077d, parts 11, 13, 14):
+- A real regression: on Linux, glue that only calls malloc, realloc and free (ffi 48, 56) lost
+  carving. The sixth round dropped the line-table exemption for runtime code inlined into the glue
+  and relied on the runtime being compiled noinline; clang's attribute pragma does that, but gcc's
+  `inline` keywords made noinline leave the runtime's other static functions free to be inlined at
+  -O2. Reproduced on macOS with Homebrew's gcc-14 and inlining pushed up: vu_free_any inlined into
+  keep_clear, whose object then called the runtime's vu_bg_free, "not for glue". Fixed: under gcc
+  (the -dD output has `__GNUC__` and no `__clang__`) both scan objects are compiled with
+  -fno-inline; with it, the same forced build keeps carving. gcc on macOS also puts cold code in
+  `__TEXT,__text_cold` (and `__text_hot`, `__text_startup`, `__text_exit`), which now count as code
+  as `.text.unlikely` and its kin do on ELF. Not verified on Linux itself (no Linux toolchain here).
+- Tests that couldn't build on Linux: 97 (a Mach-O section name: `.text.sccmp` off Apple), 98 (the
+  same, and the arm64 encodings only under `__aarch64__`), 100 (its encodings only on arm64), 99
+  (malloc_default_zone is macOS's: elsewhere the buffer is freed through a pointer to free, which
+  turns carving off too) and 91 (the raw string only on Apple, where x28 is; clang off Apple rejects
+  it in C). Every glue file in tests/ffi/glue was then compiled for x86_64-linux-gnu and
+  aarch64-linux-gnu with clang (macOS's headers standing in for glibc's, the runtime part compiled
+  as Apple's, the glue as Linux's): no other error but five that come from that setup (getctx.c's
+  ucontext.h, mallocfirst.c's malloc/malloc.h, quotedhelper.c's helper from its test's folder,
+  alloc_ops.c's member named free under the harness's macros, vxforeign.c, built on macOS arm64
+  only). What that can't check: GNU as's syntax, glibc's own headers, and gcc's warnings.
+- Part 11 (run_tls.sh, "3 MB echoed" got 16384 bytes back): tls_echo.vu has no C glue, so no glue
+  scan runs for it, and this branch's runtime changes touch only vu_atexit, the glue's free macros
+  and comments; taken as the Python client's flake (its sender thread, retried for would-block before).
+- Attack round 13 (the new rules against the four tools): found `;` comments in objdump's
+  instructions (`mov w2, #0x3 ; =3`) read as operands, and a call's own branch (`bl`) counted as a
+  branch into the stretch before it: both fixed; vlint and vtsc then kept x28. A second pass found
+  nothing.
+- Measured against origin/main 6eabe47fd's compiler, this branch's tool source, 3 interleaved runs,
+  outputs identical, all four keeping both modes: vlint -1.7% instructions (minimums -3.0%; cycles
+  -10.1%, 74.5 -> 74.9 MB), vtsc -4.4% (cycles -4.2%, 274.0 -> 257.2 MB), vknip -9.5% (cycles -6.8%,
+  163.1 -> 151.2 MB), vgolint +0.0% (cycles +2.6% on a loaded machine, 71.3 -> 71.7 MB).
+- run_tls.sh here: "3 MB echoed" passes; a later check (the 2 MB send before a reset) times out on
+  this Mac, the same with origin/main's tree.
+
 Not covered: `one_thread` (whether a program's Vu state can be static) still reads the glue's raw text
 for thread words, as on main; glue that starts threads by a pasted name could fool it.
 
-tests/run_targeted.sh: 2319 passed, 0 failed. `CC=clang tests/run_mt.sh`: 143 passed, 0 failed (after the sixth review and the merges of main). tests/run_ffi.py: 197 passed (after the sixth review; 182 after the fifth, 174 after the fourth, 153 after the third, 139 before it) with
+tests/run_targeted.sh: 2319 passed, 0 failed. `CC=clang tests/run_mt.sh`: 143 passed, 0 failed (after the seventh round). tests/run_ffi.py: 201 passed (after the seventh round; 197 after the sixth review; 182 after the fifth, 174 after the fourth, 153 after the third, 139 before it) with
 leak checks off (LeakSanitizer doesn't run on this macOS; with it on, every sanitizer case fails to
 start there, as on origin/main). The full gate wasn't run.
 

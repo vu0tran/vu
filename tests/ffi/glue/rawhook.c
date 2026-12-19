@@ -27,7 +27,7 @@ static int64_t hook_threads(void) {
 #ifdef __APPLE__
     const char *rh_quote = R"(")"; pthread_introspection_hook_install(rh_hook);
 #else
-    const char *rh_quote = R"(")";
+    const char *rh_quote = "\""; /* (the raw string only where x28 is: clang off Apple rejects it in C) */
 #endif
     for (int i = 0; i < 4; i++) {
         pthread_t t;

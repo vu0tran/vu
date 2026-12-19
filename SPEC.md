@@ -1354,19 +1354,22 @@ compile that includes it, and reads their symbols and relocations: one at -O0 (w
 macros of the build's own level), so nothing of the glue's is inlined away, and one at the build's own
 level, which is the code that runs (what only optimization keeps, such as a branch on
 `__builtin_constant_p` in an inline function, is there). In both, the functions defined before the
-glue (the runtime's, the generated code's) are kept out of line, so the glue's uses of them are calls,
-judged by name. Each mode needs both objects to allow it. An LTO build's objects are
+glue (the runtime's, the generated code's) are kept out of line (clang's noinline attribute over
+them; with gcc, -fno-inline), so the glue's uses of them are calls, judged by name. Each mode needs both objects to allow it. An LTO build's objects are
 compiled without LTO: what LTO might bring together across the glue and other libraries is covered
 only by the lists of library functions. Both are allowlists: carving stays only if
 every C library function the glue refers to is one known never to free, reallocate or keep a buffer
 it's given (not free under any name, realloc, getline, setvbuf, the zone functions, hdestroy...), and
 the register mode only if each is known not to call back on another thread nor to load registers from
-memory (setjmp and longjmp and their kin turn it off), the glue has no constructor or destructor,
+memory (setjmp and longjmp and their kin, the ucontext functions, `__builtin_longjmp`,
+`__builtin_unwind_init`, `_Unwind_*` and `__cxa_throw` turn it off), the glue has no constructor or destructor,
 names x28 in no instruction but the C compiler's own save at entry and restore at each exit, makes no
 call or jump through a pointer (a switch's jump table, a thread-local's lookup and the stack probe
 aside; no computed `goto`), hands a library function that calls back (qsort, bsearch, pthread_once...)
-only its own functions by name, maps no memory executable (mmap's protection is read and write bits
-alone; mprotect, MAP_JIT's write switch and cache flushes turn it off), and takes no function's address
+only its own functions by name, maps no memory executable (in both objects, every call to mmap is a direct call whose protection
+is a constant without PROT_EXEC put in the third argument register just before it; a protection from
+a variable, mmap's address taken, mprotect, madvise, the Mach VM calls, shm_open, memfd_create,
+pkey_mprotect, MAP_JIT's write switch and cache flushes turn it off), and takes no function's address
 but for the wrappers, `VU_CALLBACK`, or a pure function (one that calls only leaf functions such as
 memcmp, nothing through a pointer), in this compile or another part of a split build. Of the runtime,
 glue may use only its interface: the string functions (`vu_str_from`, `vu_str_from_c`, `vu_cstr`,

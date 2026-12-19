@@ -14933,6 +14933,7 @@ VU_FN M3_StrInt fn_gs_code_secs(vu_str *restrict v_heads, bool v_macho, M3_StrIn
 VU_FN bool fn_is_hex_word(vu_str *restrict v_w);
 VU_FN VU_CLONE T_GObjOut fn_gs_judge(vu_str *restrict v_tab, vu_str *restrict v_rels, vu_str *restrict v_heads, vu_str *restrict v_dis, bool v_want_x28, M3_StrInt *restrict v_rtdefs, vu_str *restrict v_rt, L_Str *restrict v_keep, vu_str *restrict v_tag, M3_StrInt *restrict v_asmfns, bool v_asmtop);
 VU_FN VU_CLONE bool fn_gs_x28_frame(L_Str *restrict v_ins);
+VU_FN int64_t fn_gs_imm(vu_str *restrict v_w);
 VU_FN bool fn_gs_glue_api(vu_str *restrict v_n);
 VU_FN vu_str fn_gs_glue_base(vu_str *restrict v_n);
 VU_FN bool fn_gs_carve_ok(vu_str *restrict v_n);
@@ -180075,4 +180076,4 @@ VU_FN void fn_fj_begin(T_G *restrict v_g, T_Node *restrict v_s1, T_Node *restric
     #line 17806 "vuc.vu"
     drop_Str(&_t1);
 }
-#include "vuc_seed_tail.h" /* 894923920 */
+#include "vuc_seed_tail.h" /* 3972100662 */

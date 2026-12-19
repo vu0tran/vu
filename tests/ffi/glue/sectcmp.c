@@ -22,7 +22,12 @@ static int sc_key(const void *a) {
     return k;
 }
 static void sc_real(void) { if (sc_g.a) sc_g.r = sc_key(sc_g.a) - sc_key(sc_g.b); }  /* (at exit too: vu_atexit's) */
-__attribute__((section("__TEXT,__sccmp"))) static int sc_cmp(const void *a, const void *b) {
+#if defined(__APPLE__)
+#define SC_SECT "__TEXT,__sccmp"
+#else
+#define SC_SECT ".text.sccmp"  /* (ELF: a text section of its own there too) */
+#endif
+__attribute__((section(SC_SECT))) static int sc_cmp(const void *a, const void *b) {
     sc_g.a = a;
     sc_g.b = b;
     sc_g.sc_helper();

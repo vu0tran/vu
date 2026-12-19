@@ -15,7 +15,7 @@ static int64_t xw_key(int64_t k) {
 #define XW_SAN 1
 #endif
 #endif
-#ifdef XW_SAN
+#if defined(XW_SAN) && defined(__aarch64__)
 __attribute__((noinline)) static int64_t xw_foreign(int64_t k) {
     static uint64_t xw_saved;
     int64_t r;

@@ -9,7 +9,13 @@ static int64_t xw_key(int64_t k) {
     drop_Str(&x);
     return r;
 }
-__attribute__((noinline, section("__TEXT,__xwcode"))) static int64_t xw_foreign(int64_t k) {
+#if defined(__APPLE__)
+#define XW_SECT "__TEXT,__xwcode"
+#else
+#define XW_SECT ".text.xwcode"  /* (ELF) */
+#endif
+#if defined(__aarch64__)
+__attribute__((noinline, section(XW_SECT))) static int64_t xw_foreign(int64_t k) {
     static uint64_t xw_saved;
     int64_t r;
     { register uint64_t *p __asm__("x10") = &xw_saved;
@@ -22,6 +28,10 @@ __attribute__((noinline, section("__TEXT,__xwcode"))) static int64_t xw_foreign(
                        : : "r"(p) : "memory"); }
     return r;
 }
+#else
+/* (elsewhere no x28: the same code in its own section, without the encodings) */
+__attribute__((noinline, section(XW_SECT))) static int64_t xw_foreign(int64_t k) { return xw_key(k); }
+#endif
 static int64_t xw_call(int64_t k) { return xw_foreign(k); }
 static int64_t xw_mode(void) {
 #if defined(VU_FTL_X28)
