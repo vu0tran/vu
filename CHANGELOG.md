@@ -151,6 +151,23 @@ parameter, a step of 2, a reassigned counter). Breaking the pre-test (one past e
 rule on purpose fails 6941-6943 under the sanitizer builds the targeted suite uses. Nothing found in
 the change itself.
 
+**Drops without the stack check, where nothing can nest.** Dropping an optional box or a list of
+owned items went through VU_NEST, the check that turns a drop deeper than 64 KB of stack into a later
+one (so a million-long linked list can't overflow it): a thread-local load, a stack-pointer compare
+and two stores, 19 instructions a drop in a micro program. It is now left out when the type can't
+hold another of itself (drop_flat in c5_build.vu): only Strs, lists, optionals and maps of such, and
+structs and enums of them with no cycle among their types; anything else (closures, channels, Shared
+values, interfaces, C handles) keeps it. Such a drop nests a bounded depth however big the value. A
+`Match?` from std/re is one: a micro program of 3M `re.fullmatch` calls 1.046G -> 1.019G; the
+pipeline 26.82G -> 26.73G (best of 3, load 90-120). bench/workloads, llm and mem (34 programs whose C
+changed, instructions): par_tasks -9.4%, mem/rays -2.0%, the rest within the noise this machine
+shows for one program run twice (up to +-7% on the small llm programs, whose counts are mostly
+start-up). Attack: targeted 6946, chains 100000 deep through an optional field, a list, a map value,
+an enum payload, two structs holding each other and a generic struct, with flat parts in every node,
+dropped in main and 1000000 deep in a task (an 8 MB stack). Taking the check out of the chain's own
+drop in the C makes the task's drop overflow the stack ("panic: stack overflow"), so the test sees a
+type wrongly called flat. Nothing found.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19

@@ -15081,6 +15081,7 @@ VU_FN int64_t fn_oc_bit(M3_StrInt *restrict v_ps, T_Node *restrict v_x);
 VU_FN void fn_oc_walk(T_G *restrict v_g, T_Node *restrict v_e, M3_StrInt *restrict v_ps, int64_t *restrict v_m);
 VU_FN int64_t fn_oc_args(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN VU_CLONE vu_str fn_oc_copy(T_G *restrict v_g, vu_str *restrict v_name, int64_t v_m);
+VU_FN bool fn_drop_flat(T_G *restrict v_g, vu_str *restrict v_t, M3_StrBool *restrict v_path);
 VU_FN VU_CLONE void fn_vr_prepare(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN bool fn_vr_wraps(T_G *restrict v_g, T_Node *restrict v_e, M3_StrBool *restrict v_ps, T_Node *restrict v_f);
 VU_FN VU_CLONE bool fn_vr_wrap_ok(T_G *restrict v_g, T_Node *restrict v_x, M3_StrBool *restrict v_ps, T_Node *restrict v_f);
@@ -47406,7 +47407,7 @@ VU_ONCE void vu_freeitems_L_Str(void *v, int64_t n) { vu_dropitems_L_Str((vu_str
 #endif
 VU_ONCE void drop_L_Str(L_Str *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_Str(L_Str *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_Str(p->data, p->len); vu_lfi_L_Str(p->data, (size_t)p->cap * sizeof(vu_str)); }, vu_freeitems_L_Str, p->data, p->len); }
+VU_ONCE void drop_L_Str(L_Str *p) { if (!p->data) return; vu_dropitems_L_Str(p->data, p->len); vu_lfi_L_Str(p->data, (size_t)p->cap * sizeof(vu_str)); }
 #endif
 static inline L_S_Node vu_spare_take_L_S_Node(L_S_Node *s) { L_S_Node r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Node(T_Node *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Node(&d[i]); }
@@ -47428,7 +47429,7 @@ VU_ONCE void vu_freeitems_L_S_Tok(void *v, int64_t n) { vu_dropitems_L_S_Tok((T_
 #endif
 VU_ONCE void drop_L_S_Tok(L_S_Tok *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Tok(L_S_Tok *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Tok(p->data, p->len); vu_lfi_L_S_Tok(p->data, (size_t)p->cap * sizeof(T_Tok)); }, vu_freeitems_L_S_Tok, p->data, p->len); }
+VU_ONCE void drop_L_S_Tok(L_S_Tok *p) { if (!p->data) return; vu_dropitems_L_S_Tok(p->data, p->len); vu_lfi_L_S_Tok(p->data, (size_t)p->cap * sizeof(T_Tok)); }
 #endif
 static inline L_Int vu_spare_take_L_Int(L_Int *s) { L_Int r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void drop_L_Int(L_Int *p) { vu_lfi_L_Int(p->data, (size_t)p->cap * sizeof(int64_t)); }
@@ -47442,7 +47443,7 @@ VU_ONCE void vu_freeitems_L_S_Frz(void *v, int64_t n) { vu_dropitems_L_S_Frz((T_
 #endif
 VU_ONCE void drop_L_S_Frz(L_S_Frz *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Frz(L_S_Frz *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Frz(p->data, p->len); vu_lfi_L_S_Frz(p->data, (size_t)p->cap * sizeof(T_Frz)); }, vu_freeitems_L_S_Frz, p->data, p->len); }
+VU_ONCE void drop_L_S_Frz(L_S_Frz *p) { if (!p->data) return; vu_dropitems_L_S_Frz(p->data, p->len); vu_lfi_L_S_Frz(p->data, (size_t)p->cap * sizeof(T_Frz)); }
 #endif
 static inline L_S_Fld vu_spare_take_L_S_Fld(L_S_Fld *s) { L_S_Fld r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Fld(T_Fld *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Fld(&d[i]); }
@@ -47453,7 +47454,7 @@ VU_ONCE void vu_freeitems_L_S_Fld(void *v, int64_t n) { vu_dropitems_L_S_Fld((T_
 #endif
 VU_ONCE void drop_L_S_Fld(L_S_Fld *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Fld(L_S_Fld *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Fld(p->data, p->len); vu_lfi_L_S_Fld(p->data, (size_t)p->cap * sizeof(T_Fld)); }, vu_freeitems_L_S_Fld, p->data, p->len); }
+VU_ONCE void drop_L_S_Fld(L_S_Fld *p) { if (!p->data) return; vu_dropitems_L_S_Fld(p->data, p->len); vu_lfi_L_S_Fld(p->data, (size_t)p->cap * sizeof(T_Fld)); }
 #endif
 static inline L_S_Variant vu_spare_take_L_S_Variant(L_S_Variant *s) { L_S_Variant r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Variant(T_Variant *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Variant(&d[i]); }
@@ -47464,7 +47465,7 @@ VU_ONCE void vu_freeitems_L_S_Variant(void *v, int64_t n) { vu_dropitems_L_S_Var
 #endif
 VU_ONCE void drop_L_S_Variant(L_S_Variant *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Variant(L_S_Variant *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Variant(p->data, p->len); vu_lfi_L_S_Variant(p->data, (size_t)p->cap * sizeof(T_Variant)); }, vu_freeitems_L_S_Variant, p->data, p->len); }
+VU_ONCE void drop_L_S_Variant(L_S_Variant *p) { if (!p->data) return; vu_dropitems_L_S_Variant(p->data, p->len); vu_lfi_L_S_Variant(p->data, (size_t)p->cap * sizeof(T_Variant)); }
 #endif
 static inline L_S_Param vu_spare_take_L_S_Param(L_S_Param *s) { L_S_Param r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Param(T_Param *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Param(&d[i]); }
@@ -47475,7 +47476,7 @@ VU_ONCE void vu_freeitems_L_S_Param(void *v, int64_t n) { vu_dropitems_L_S_Param
 #endif
 VU_ONCE void drop_L_S_Param(L_S_Param *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Param(L_S_Param *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Param(p->data, p->len); vu_lfi_L_S_Param(p->data, (size_t)p->cap * sizeof(T_Param)); }, vu_freeitems_L_S_Param, p->data, p->len); }
+VU_ONCE void drop_L_S_Param(L_S_Param *p) { if (!p->data) return; vu_dropitems_L_S_Param(p->data, p->len); vu_lfi_L_S_Param(p->data, (size_t)p->cap * sizeof(T_Param)); }
 #endif
 static inline L_S_Snap vu_spare_take_L_S_Snap(L_S_Snap *s) { L_S_Snap r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Snap(T_Snap *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Snap(&d[i]); }
@@ -47486,7 +47487,7 @@ VU_ONCE void vu_freeitems_L_S_Snap(void *v, int64_t n) { vu_dropitems_L_S_Snap((
 #endif
 VU_ONCE void drop_L_S_Snap(L_S_Snap *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Snap(L_S_Snap *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Snap(p->data, p->len); vu_lfi_L_S_Snap(p->data, (size_t)p->cap * sizeof(T_Snap)); }, vu_freeitems_L_S_Snap, p->data, p->len); }
+VU_ONCE void drop_L_S_Snap(L_S_Snap *p) { if (!p->data) return; vu_dropitems_L_S_Snap(p->data, p->len); vu_lfi_L_S_Snap(p->data, (size_t)p->cap * sizeof(T_Snap)); }
 #endif
 static inline L_L_Int vu_spare_take_L_L_Int(L_L_Int *s) { L_L_Int r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_Int(L_Int *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_Int(&d[i]); }
@@ -47497,7 +47498,7 @@ VU_ONCE void vu_freeitems_L_L_Int(void *v, int64_t n) { vu_dropitems_L_L_Int((L_
 #endif
 VU_ONCE void drop_L_L_Int(L_L_Int *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_L_Int(L_L_Int *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_L_Int(p->data, p->len); vu_lfi_L_L_Int(p->data, (size_t)p->cap * sizeof(L_Int)); }, vu_freeitems_L_L_Int, p->data, p->len); }
+VU_ONCE void drop_L_L_Int(L_L_Int *p) { if (!p->data) return; vu_dropitems_L_L_Int(p->data, p->len); vu_lfi_L_L_Int(p->data, (size_t)p->cap * sizeof(L_Int)); }
 #endif
 static void drop_H_S_GRo(vu_sh_S_GRo **p) { vu_sh_S_GRo *q = *p; if (!q) return; *p = NULL; if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) == 0) { drop_S_GRo(&q->v); free(q); } }
 static inline L_H_S_GRo vu_spare_take_L_H_S_GRo(L_H_S_GRo *s) { L_H_S_GRo r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
@@ -47520,7 +47521,7 @@ VU_ONCE void vu_freeitems_L_S_Scope(void *v, int64_t n) { vu_dropitems_L_S_Scope
 #endif
 VU_ONCE void drop_L_S_Scope(L_S_Scope *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Scope(L_S_Scope *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Scope(p->data, p->len); vu_lfi_L_S_Scope(p->data, (size_t)p->cap * sizeof(T_Scope)); }, vu_freeitems_L_S_Scope, p->data, p->len); }
+VU_ONCE void drop_L_S_Scope(L_S_Scope *p) { if (!p->data) return; vu_dropitems_L_S_Scope(p->data, p->len); vu_lfi_L_S_Scope(p->data, (size_t)p->cap * sizeof(T_Scope)); }
 #endif
 static inline L_S_Loop vu_spare_take_L_S_Loop(L_S_Loop *s) { L_S_Loop r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Loop(T_Loop *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Loop(&d[i]); }
@@ -47531,7 +47532,7 @@ VU_ONCE void vu_freeitems_L_S_Loop(void *v, int64_t n) { vu_dropitems_L_S_Loop((
 #endif
 VU_ONCE void drop_L_S_Loop(L_S_Loop *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Loop(L_S_Loop *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Loop(p->data, p->len); vu_lfi_L_S_Loop(p->data, (size_t)p->cap * sizeof(T_Loop)); }, vu_freeitems_L_S_Loop, p->data, p->len); }
+VU_ONCE void drop_L_S_Loop(L_S_Loop *p) { if (!p->data) return; vu_dropitems_L_S_Loop(p->data, p->len); vu_lfi_L_S_Loop(p->data, (size_t)p->cap * sizeof(T_Loop)); }
 #endif
 static inline L_S_Rest vu_spare_take_L_S_Rest(L_S_Rest *s) { L_S_Rest r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Rest(T_Rest *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Rest(&d[i]); }
@@ -47542,7 +47543,7 @@ VU_ONCE void vu_freeitems_L_S_Rest(void *v, int64_t n) { vu_dropitems_L_S_Rest((
 #endif
 VU_ONCE void drop_L_S_Rest(L_S_Rest *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Rest(L_S_Rest *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Rest(p->data, p->len); vu_lfi_L_S_Rest(p->data, (size_t)p->cap * sizeof(T_Rest)); }, vu_freeitems_L_S_Rest, p->data, p->len); }
+VU_ONCE void drop_L_S_Rest(L_S_Rest *p) { if (!p->data) return; vu_dropitems_L_S_Rest(p->data, p->len); vu_lfi_L_S_Rest(p->data, (size_t)p->cap * sizeof(T_Rest)); }
 #endif
 static inline L_S_Var vu_spare_take_L_S_Var(L_S_Var *s) { L_S_Var r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Var(T_Var *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Var(&d[i]); }
@@ -47553,7 +47554,7 @@ VU_ONCE void vu_freeitems_L_S_Var(void *v, int64_t n) { vu_dropitems_L_S_Var((T_
 #endif
 VU_ONCE void drop_L_S_Var(L_S_Var *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Var(L_S_Var *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Var(p->data, p->len); vu_lfi_L_S_Var(p->data, (size_t)p->cap * sizeof(T_Var)); }, vu_freeitems_L_S_Var, p->data, p->len); }
+VU_ONCE void drop_L_S_Var(L_S_Var *p) { if (!p->data) return; vu_dropitems_L_S_Var(p->data, p->len); vu_lfi_L_S_Var(p->data, (size_t)p->cap * sizeof(T_Var)); }
 #endif
 static inline L_S_Ctx vu_spare_take_L_S_Ctx(L_S_Ctx *s) { L_S_Ctx r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Ctx(T_Ctx *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Ctx(&d[i]); }
@@ -47564,7 +47565,7 @@ VU_ONCE void vu_freeitems_L_S_Ctx(void *v, int64_t n) { vu_dropitems_L_S_Ctx((T_
 #endif
 VU_ONCE void drop_L_S_Ctx(L_S_Ctx *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Ctx(L_S_Ctx *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Ctx(p->data, p->len); vu_lfi_L_S_Ctx(p->data, (size_t)p->cap * sizeof(T_Ctx)); }, vu_freeitems_L_S_Ctx, p->data, p->len); }
+VU_ONCE void drop_L_S_Ctx(L_S_Ctx *p) { if (!p->data) return; vu_dropitems_L_S_Ctx(p->data, p->len); vu_lfi_L_S_Ctx(p->data, (size_t)p->cap * sizeof(T_Ctx)); }
 #endif
 static inline L_S_NcFn vu_spare_take_L_S_NcFn(L_S_NcFn *s) { L_S_NcFn r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_NcFn(T_NcFn *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_NcFn(&d[i]); }
@@ -47575,7 +47576,7 @@ VU_ONCE void vu_freeitems_L_S_NcFn(void *v, int64_t n) { vu_dropitems_L_S_NcFn((
 #endif
 VU_ONCE void drop_L_S_NcFn(L_S_NcFn *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_NcFn(L_S_NcFn *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_NcFn(p->data, p->len); vu_lfi_L_S_NcFn(p->data, (size_t)p->cap * sizeof(T_NcFn)); }, vu_freeitems_L_S_NcFn, p->data, p->len); }
+VU_ONCE void drop_L_S_NcFn(L_S_NcFn *p) { if (!p->data) return; vu_dropitems_L_S_NcFn(p->data, p->len); vu_lfi_L_S_NcFn(p->data, (size_t)p->cap * sizeof(T_NcFn)); }
 #endif
 static inline L_S_RepLoop vu_spare_take_L_S_RepLoop(L_S_RepLoop *s) { L_S_RepLoop r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_RepLoop(T_RepLoop *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_RepLoop(&d[i]); }
@@ -47586,7 +47587,7 @@ VU_ONCE void vu_freeitems_L_S_RepLoop(void *v, int64_t n) { vu_dropitems_L_S_Rep
 #endif
 VU_ONCE void drop_L_S_RepLoop(L_S_RepLoop *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_RepLoop(L_S_RepLoop *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_RepLoop(p->data, p->len); vu_lfi_L_S_RepLoop(p->data, (size_t)p->cap * sizeof(T_RepLoop)); }, vu_freeitems_L_S_RepLoop, p->data, p->len); }
+VU_ONCE void drop_L_S_RepLoop(L_S_RepLoop *p) { if (!p->data) return; vu_dropitems_L_S_RepLoop(p->data, p->len); vu_lfi_L_S_RepLoop(p->data, (size_t)p->cap * sizeof(T_RepLoop)); }
 #endif
 static inline L_S_IndexEntry vu_spare_take_L_S_IndexEntry(L_S_IndexEntry *s) { L_S_IndexEntry r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_IndexEntry(T_IndexEntry *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_IndexEntry(&d[i]); }
@@ -47597,7 +47598,7 @@ VU_ONCE void vu_freeitems_L_S_IndexEntry(void *v, int64_t n) { vu_dropitems_L_S_
 #endif
 VU_ONCE void drop_L_S_IndexEntry(L_S_IndexEntry *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_IndexEntry(L_S_IndexEntry *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_IndexEntry(p->data, p->len); vu_lfi_L_S_IndexEntry(p->data, (size_t)p->cap * sizeof(T_IndexEntry)); }, vu_freeitems_L_S_IndexEntry, p->data, p->len); }
+VU_ONCE void drop_L_S_IndexEntry(L_S_IndexEntry *p) { if (!p->data) return; vu_dropitems_L_S_IndexEntry(p->data, p->len); vu_lfi_L_S_IndexEntry(p->data, (size_t)p->cap * sizeof(T_IndexEntry)); }
 #endif
 static inline L_S_PreFn vu_spare_take_L_S_PreFn(L_S_PreFn *s) { L_S_PreFn r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_PreFn(T_PreFn *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_PreFn(&d[i]); }
@@ -47619,7 +47620,7 @@ VU_ONCE void vu_freeitems_L_S_VIdx(void *v, int64_t n) { vu_dropitems_L_S_VIdx((
 #endif
 VU_ONCE void drop_L_S_VIdx(L_S_VIdx *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_VIdx(L_S_VIdx *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_VIdx(p->data, p->len); vu_lfi_L_S_VIdx(p->data, (size_t)p->cap * sizeof(T_VIdx)); }, vu_freeitems_L_S_VIdx, p->data, p->len); }
+VU_ONCE void drop_L_S_VIdx(L_S_VIdx *p) { if (!p->data) return; vu_dropitems_L_S_VIdx(p->data, p->len); vu_lfi_L_S_VIdx(p->data, (size_t)p->cap * sizeof(T_VIdx)); }
 #endif
 static inline L_S_VAcc vu_spare_take_L_S_VAcc(L_S_VAcc *s) { L_S_VAcc r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_VAcc(T_VAcc *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_VAcc(&d[i]); }
@@ -47641,7 +47642,7 @@ VU_ONCE void vu_freeitems_L_S_RCall(void *v, int64_t n) { vu_dropitems_L_S_RCall
 #endif
 VU_ONCE void drop_L_S_RCall(L_S_RCall *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_RCall(L_S_RCall *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_RCall(p->data, p->len); vu_lfi_L_S_RCall(p->data, (size_t)p->cap * sizeof(T_RCall)); }, vu_freeitems_L_S_RCall, p->data, p->len); }
+VU_ONCE void drop_L_S_RCall(L_S_RCall *p) { if (!p->data) return; vu_dropitems_L_S_RCall(p->data, p->len); vu_lfi_L_S_RCall(p->data, (size_t)p->cap * sizeof(T_RCall)); }
 #endif
 static inline L_S_IV vu_spare_take_L_S_IV(L_S_IV *s) { L_S_IV r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_IV(T_IV *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_IV(&d[i]); }
@@ -47652,7 +47653,7 @@ VU_ONCE void vu_freeitems_L_S_IV(void *v, int64_t n) { vu_dropitems_L_S_IV((T_IV
 #endif
 VU_ONCE void drop_L_S_IV(L_S_IV *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_IV(L_S_IV *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_IV(p->data, p->len); vu_lfi_L_S_IV(p->data, (size_t)p->cap * sizeof(T_IV)); }, vu_freeitems_L_S_IV, p->data, p->len); }
+VU_ONCE void drop_L_S_IV(L_S_IV *p) { if (!p->data) return; vu_dropitems_L_S_IV(p->data, p->len); vu_lfi_L_S_IV(p->data, (size_t)p->cap * sizeof(T_IV)); }
 #endif
 static inline L_S_RIdx vu_spare_take_L_S_RIdx(L_S_RIdx *s) { L_S_RIdx r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_RIdx(T_RIdx *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_RIdx(&d[i]); }
@@ -47663,7 +47664,7 @@ VU_ONCE void vu_freeitems_L_S_RIdx(void *v, int64_t n) { vu_dropitems_L_S_RIdx((
 #endif
 VU_ONCE void drop_L_S_RIdx(L_S_RIdx *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_RIdx(L_S_RIdx *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_RIdx(p->data, p->len); vu_lfi_L_S_RIdx(p->data, (size_t)p->cap * sizeof(T_RIdx)); }, vu_freeitems_L_S_RIdx, p->data, p->len); }
+VU_ONCE void drop_L_S_RIdx(L_S_RIdx *p) { if (!p->data) return; vu_dropitems_L_S_RIdx(p->data, p->len); vu_lfi_L_S_RIdx(p->data, (size_t)p->cap * sizeof(T_RIdx)); }
 #endif
 static inline L_Bool vu_spare_take_L_Bool(L_Bool *s) { L_Bool r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void drop_L_Bool(L_Bool *p) { vu_lfi_L_Bool(p->data, (size_t)p->cap * sizeof(bool)); }
@@ -47682,7 +47683,7 @@ VU_ONCE void vu_freeitems_L_S_TAcc(void *v, int64_t n) { vu_dropitems_L_S_TAcc((
 #endif
 VU_ONCE void drop_L_S_TAcc(L_S_TAcc *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_TAcc(L_S_TAcc *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_TAcc(p->data, p->len); vu_lfi_L_S_TAcc(p->data, (size_t)p->cap * sizeof(T_TAcc)); }, vu_freeitems_L_S_TAcc, p->data, p->len); }
+VU_ONCE void drop_L_S_TAcc(L_S_TAcc *p) { if (!p->data) return; vu_dropitems_L_S_TAcc(p->data, p->len); vu_lfi_L_S_TAcc(p->data, (size_t)p->cap * sizeof(T_TAcc)); }
 #endif
 static inline L_L_Str vu_spare_take_L_L_Str(L_L_Str *s) { L_L_Str r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_Str(L_Str *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_Str(&d[i]); }
@@ -47693,7 +47694,7 @@ VU_ONCE void vu_freeitems_L_L_Str(void *v, int64_t n) { vu_dropitems_L_L_Str((L_
 #endif
 VU_ONCE void drop_L_L_Str(L_L_Str *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_L_Str(L_L_Str *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_L_Str(p->data, p->len); vu_lfi_L_L_Str(p->data, (size_t)p->cap * sizeof(L_Str)); }, vu_freeitems_L_L_Str, p->data, p->len); }
+VU_ONCE void drop_L_L_Str(L_L_Str *p) { if (!p->data) return; vu_dropitems_L_L_Str(p->data, p->len); vu_lfi_L_L_Str(p->data, (size_t)p->cap * sizeof(L_Str)); }
 #endif
 static inline L_S_WpCall vu_spare_take_L_S_WpCall(L_S_WpCall *s) { L_S_WpCall r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_WpCall(T_WpCall *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_WpCall(&d[i]); }
@@ -47704,7 +47705,7 @@ VU_ONCE void vu_freeitems_L_S_WpCall(void *v, int64_t n) { vu_dropitems_L_S_WpCa
 #endif
 VU_ONCE void drop_L_S_WpCall(L_S_WpCall *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_WpCall(L_S_WpCall *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_WpCall(p->data, p->len); vu_lfi_L_S_WpCall(p->data, (size_t)p->cap * sizeof(T_WpCall)); }, vu_freeitems_L_S_WpCall, p->data, p->len); }
+VU_ONCE void drop_L_S_WpCall(L_S_WpCall *p) { if (!p->data) return; vu_dropitems_L_S_WpCall(p->data, p->len); vu_lfi_L_S_WpCall(p->data, (size_t)p->cap * sizeof(T_WpCall)); }
 #endif
 static inline L_S_G vu_spare_take_L_S_G(L_S_G *s) { L_S_G r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_G(T_G *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_G(&d[i]); }
@@ -47726,7 +47727,7 @@ VU_ONCE void vu_freeitems_L_M3_StrBool(void *v, int64_t n) { vu_dropitems_L_M3_S
 #endif
 VU_ONCE void drop_L_M3_StrBool(L_M3_StrBool *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_M3_StrBool(L_M3_StrBool *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_M3_StrBool(p->data, p->len); vu_lfi_L_M3_StrBool(p->data, (size_t)p->cap * sizeof(M3_StrBool)); }, vu_freeitems_L_M3_StrBool, p->data, p->len); }
+VU_ONCE void drop_L_M3_StrBool(L_M3_StrBool *p) { if (!p->data) return; vu_dropitems_L_M3_StrBool(p->data, p->len); vu_lfi_L_M3_StrBool(p->data, (size_t)p->cap * sizeof(M3_StrBool)); }
 #endif
 static inline L_M3_StrInt vu_spare_take_L_M3_StrInt(L_M3_StrInt *s) { L_M3_StrInt r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_M3_StrInt(M3_StrInt *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_M3_StrInt(&d[i]); }
@@ -47737,7 +47738,7 @@ VU_ONCE void vu_freeitems_L_M3_StrInt(void *v, int64_t n) { vu_dropitems_L_M3_St
 #endif
 VU_ONCE void drop_L_M3_StrInt(L_M3_StrInt *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_M3_StrInt(L_M3_StrInt *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_M3_StrInt(p->data, p->len); vu_lfi_L_M3_StrInt(p->data, (size_t)p->cap * sizeof(M3_StrInt)); }, vu_freeitems_L_M3_StrInt, p->data, p->len); }
+VU_ONCE void drop_L_M3_StrInt(L_M3_StrInt *p) { if (!p->data) return; vu_dropitems_L_M3_StrInt(p->data, p->len); vu_lfi_L_M3_StrInt(p->data, (size_t)p->cap * sizeof(M3_StrInt)); }
 #endif
 static inline L_S_IncFile vu_spare_take_L_S_IncFile(L_S_IncFile *s) { L_S_IncFile r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_IncFile(T_IncFile *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_IncFile(&d[i]); }
@@ -47748,7 +47749,7 @@ VU_ONCE void vu_freeitems_L_S_IncFile(void *v, int64_t n) { vu_dropitems_L_S_Inc
 #endif
 VU_ONCE void drop_L_S_IncFile(L_S_IncFile *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_IncFile(L_S_IncFile *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_IncFile(p->data, p->len); vu_lfi_L_S_IncFile(p->data, (size_t)p->cap * sizeof(T_IncFile)); }, vu_freeitems_L_S_IncFile, p->data, p->len); }
+VU_ONCE void drop_L_S_IncFile(L_S_IncFile *p) { if (!p->data) return; vu_dropitems_L_S_IncFile(p->data, p->len); vu_lfi_L_S_IncFile(p->data, (size_t)p->cap * sizeof(T_IncFile)); }
 #endif
 static inline L_S_Need vu_spare_take_L_S_Need(L_S_Need *s) { L_S_Need r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Need(T_Need *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Need(&d[i]); }
@@ -47759,7 +47760,7 @@ VU_ONCE void vu_freeitems_L_S_Need(void *v, int64_t n) { vu_dropitems_L_S_Need((
 #endif
 VU_ONCE void drop_L_S_Need(L_S_Need *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Need(L_S_Need *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Need(p->data, p->len); vu_lfi_L_S_Need(p->data, (size_t)p->cap * sizeof(T_Need)); }, vu_freeitems_L_S_Need, p->data, p->len); }
+VU_ONCE void drop_L_S_Need(L_S_Need *p) { if (!p->data) return; vu_dropitems_L_S_Need(p->data, p->len); vu_lfi_L_S_Need(p->data, (size_t)p->cap * sizeof(T_Need)); }
 #endif
 static inline L_S_RegVersion vu_spare_take_L_S_RegVersion(L_S_RegVersion *s) { L_S_RegVersion r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_RegVersion(T_RegVersion *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_RegVersion(&d[i]); }
@@ -47770,18 +47771,18 @@ VU_ONCE void vu_freeitems_L_S_RegVersion(void *v, int64_t n) { vu_dropitems_L_S_
 #endif
 VU_ONCE void drop_L_S_RegVersion(L_S_RegVersion *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_RegVersion(L_S_RegVersion *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_RegVersion(p->data, p->len); vu_lfi_L_S_RegVersion(p->data, (size_t)p->cap * sizeof(T_RegVersion)); }, vu_freeitems_L_S_RegVersion, p->data, p->len); }
+VU_ONCE void drop_L_S_RegVersion(L_S_RegVersion *p) { if (!p->data) return; vu_dropitems_L_S_RegVersion(p->data, p->len); vu_lfi_L_S_RegVersion(p->data, (size_t)p->cap * sizeof(T_RegVersion)); }
 #endif
 VU_ONCE void vu_freenode_O_Str(void *v, int64_t n);
 #ifndef VU_PART
 VU_ONCE void vu_freenode_O_Str(void *v, int64_t n) { (void)n; vu_str *q = (vu_str *)v; drop_Str(q); vu_release_Str(q); }
 #endif
-static void drop_O_Str(vu_str **p) { vu_str *q = *p; if (!q) return; VU_NEST({ drop_Str(q); vu_release_Str(q); }, vu_freenode_O_Str, q, 0); }
+static void drop_O_Str(vu_str **p) { vu_str *q = *p; if (!q) return; drop_Str(q); vu_release_Str(q); }
 VU_ONCE void vu_freenode_O_S_LspDoc(void *v, int64_t n);
 #ifndef VU_PART
 VU_ONCE void vu_freenode_O_S_LspDoc(void *v, int64_t n) { (void)n; T_LspDoc *q = (T_LspDoc *)v; drop_S_LspDoc(q); vu_release_LspDoc(q); }
 #endif
-static void drop_O_S_LspDoc(T_LspDoc **p) { T_LspDoc *q = *p; if (!q) return; VU_NEST({ drop_S_LspDoc(q); vu_release_LspDoc(q); }, vu_freenode_O_S_LspDoc, q, 0); }
+static void drop_O_S_LspDoc(T_LspDoc **p) { T_LspDoc *q = *p; if (!q) return; drop_S_LspDoc(q); vu_release_LspDoc(q); }
 static inline L_S_LspChange vu_spare_take_L_S_LspChange(L_S_LspChange *s) { L_S_LspChange r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_LspChange(T_LspChange *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_LspChange(&d[i]); }
 static inline void vu_spare_put_L_S_LspChange(L_S_LspChange *s, L_S_LspChange *x) { if (!x->data) return; vu_dropitems_L_S_LspChange(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_LspChange); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_LspChange) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_LspChange(x->data, b); }
@@ -47791,20 +47792,20 @@ VU_ONCE void vu_freeitems_L_S_LspChange(void *v, int64_t n) { vu_dropitems_L_S_L
 #endif
 VU_ONCE void drop_L_S_LspChange(L_S_LspChange *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_LspChange(L_S_LspChange *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_LspChange(p->data, p->len); vu_lfi_L_S_LspChange(p->data, (size_t)p->cap * sizeof(T_LspChange)); }, vu_freeitems_L_S_LspChange, p->data, p->len); }
+VU_ONCE void drop_L_S_LspChange(L_S_LspChange *p) { if (!p->data) return; vu_dropitems_L_S_LspChange(p->data, p->len); vu_lfi_L_S_LspChange(p->data, (size_t)p->cap * sizeof(T_LspChange)); }
 #endif
 VU_ONCE void vu_freenode_O_L_S_LspChange(void *v, int64_t n);
 #ifndef VU_PART
 VU_ONCE void vu_freenode_O_L_S_LspChange(void *v, int64_t n) { (void)n; L_S_LspChange *q = (L_S_LspChange *)v; drop_L_S_LspChange(q); vu_release_L_S_LspChange(q); }
 #endif
-static void drop_O_L_S_LspChange(L_S_LspChange **p) { L_S_LspChange *q = *p; if (!q) return; VU_NEST({ drop_L_S_LspChange(q); vu_release_L_S_LspChange(q); }, vu_freenode_O_L_S_LspChange, q, 0); }
+static void drop_O_L_S_LspChange(L_S_LspChange **p) { L_S_LspChange *q = *p; if (!q) return; drop_L_S_LspChange(q); vu_release_L_S_LspChange(q); }
 static void drop_O_S_LspPos(O_S_LspPos *p) { (void)p; }
 static void drop_O_Int(O_Int *p) { (void)p; }
 VU_ONCE void vu_freenode_O_S_LspParams(void *v, int64_t n);
 #ifndef VU_PART
 VU_ONCE void vu_freenode_O_S_LspParams(void *v, int64_t n) { (void)n; T_LspParams *q = (T_LspParams *)v; drop_S_LspParams(q); vu_release_LspParams(q); }
 #endif
-static void drop_O_S_LspParams(T_LspParams **p) { T_LspParams *q = *p; if (!q) return; VU_NEST({ drop_S_LspParams(q); vu_release_LspParams(q); }, vu_freenode_O_S_LspParams, q, 0); }
+static void drop_O_S_LspParams(T_LspParams **p) { T_LspParams *q = *p; if (!q) return; drop_S_LspParams(q); vu_release_LspParams(q); }
 static inline L_S_LspDiag vu_spare_take_L_S_LspDiag(L_S_LspDiag *s) { L_S_LspDiag r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_LspDiag(T_LspDiag *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_LspDiag(&d[i]); }
 static inline void vu_spare_put_L_S_LspDiag(L_S_LspDiag *s, L_S_LspDiag *x) { if (!x->data) return; vu_dropitems_L_S_LspDiag(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_LspDiag); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_LspDiag) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_LspDiag(x->data, b); }
@@ -47814,7 +47815,7 @@ VU_ONCE void vu_freeitems_L_S_LspDiag(void *v, int64_t n) { vu_dropitems_L_S_Lsp
 #endif
 VU_ONCE void drop_L_S_LspDiag(L_S_LspDiag *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_LspDiag(L_S_LspDiag *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_LspDiag(p->data, p->len); vu_lfi_L_S_LspDiag(p->data, (size_t)p->cap * sizeof(T_LspDiag)); }, vu_freeitems_L_S_LspDiag, p->data, p->len); }
+VU_ONCE void drop_L_S_LspDiag(L_S_LspDiag *p) { if (!p->data) return; vu_dropitems_L_S_LspDiag(p->data, p->len); vu_lfi_L_S_LspDiag(p->data, (size_t)p->cap * sizeof(T_LspDiag)); }
 #endif
 static inline L_L_S_Tok vu_spare_take_L_L_S_Tok(L_L_S_Tok *s) { L_L_S_Tok r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_S_Tok(L_S_Tok *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_S_Tok(&d[i]); }
@@ -47825,7 +47826,7 @@ VU_ONCE void vu_freeitems_L_L_S_Tok(void *v, int64_t n) { vu_dropitems_L_L_S_Tok
 #endif
 VU_ONCE void drop_L_L_S_Tok(L_L_S_Tok *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_L_S_Tok(L_L_S_Tok *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_L_S_Tok(p->data, p->len); vu_lfi_L_L_S_Tok(p->data, (size_t)p->cap * sizeof(L_S_Tok)); }, vu_freeitems_L_L_S_Tok, p->data, p->len); }
+VU_ONCE void drop_L_L_S_Tok(L_L_S_Tok *p) { if (!p->data) return; vu_dropitems_L_L_S_Tok(p->data, p->len); vu_lfi_L_L_S_Tok(p->data, (size_t)p->cap * sizeof(L_S_Tok)); }
 #endif
 static inline L_S_Parser vu_spare_take_L_S_Parser(L_S_Parser *s) { L_S_Parser r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Parser(T_Parser *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Parser(&d[i]); }
@@ -47836,7 +47837,7 @@ VU_ONCE void vu_freeitems_L_S_Parser(void *v, int64_t n) { vu_dropitems_L_S_Pars
 #endif
 VU_ONCE void drop_L_S_Parser(L_S_Parser *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Parser(L_S_Parser *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Parser(p->data, p->len); vu_lfi_L_S_Parser(p->data, (size_t)p->cap * sizeof(T_Parser)); }, vu_freeitems_L_S_Parser, p->data, p->len); }
+VU_ONCE void drop_L_S_Parser(L_S_Parser *p) { if (!p->data) return; vu_dropitems_L_S_Parser(p->data, p->len); vu_lfi_L_S_Parser(p->data, (size_t)p->cap * sizeof(T_Parser)); }
 #endif
 static inline L_S_CV vu_spare_take_L_S_CV(L_S_CV *s) { L_S_CV r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void drop_L_S_CV(L_S_CV *p) { vu_lfi_L_S_CV(p->data, (size_t)p->cap * sizeof(T_CV)); }
@@ -47850,7 +47851,7 @@ VU_ONCE void vu_freeitems_L_S_HdrHold(void *v, int64_t n) { vu_dropitems_L_S_Hdr
 #endif
 VU_ONCE void drop_L_S_HdrHold(L_S_HdrHold *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_HdrHold(L_S_HdrHold *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_HdrHold(p->data, p->len); vu_lfi_L_S_HdrHold(p->data, (size_t)p->cap * sizeof(T_HdrHold)); }, vu_freeitems_L_S_HdrHold, p->data, p->len); }
+VU_ONCE void drop_L_S_HdrHold(L_S_HdrHold *p) { if (!p->data) return; vu_dropitems_L_S_HdrHold(p->data, p->len); vu_lfi_L_S_HdrHold(p->data, (size_t)p->cap * sizeof(T_HdrHold)); }
 #endif
 static inline L_S_VlRoot vu_spare_take_L_S_VlRoot(L_S_VlRoot *s) { L_S_VlRoot r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_VlRoot(T_VlRoot *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_VlRoot(&d[i]); }
@@ -47861,7 +47862,7 @@ VU_ONCE void vu_freeitems_L_S_VlRoot(void *v, int64_t n) { vu_dropitems_L_S_VlRo
 #endif
 VU_ONCE void drop_L_S_VlRoot(L_S_VlRoot *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_VlRoot(L_S_VlRoot *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_VlRoot(p->data, p->len); vu_lfi_L_S_VlRoot(p->data, (size_t)p->cap * sizeof(T_VlRoot)); }, vu_freeitems_L_S_VlRoot, p->data, p->len); }
+VU_ONCE void drop_L_S_VlRoot(L_S_VlRoot *p) { if (!p->data) return; vu_dropitems_L_S_VlRoot(p->data, p->len); vu_lfi_L_S_VlRoot(p->data, (size_t)p->cap * sizeof(T_VlRoot)); }
 #endif
 static inline L_S_RstUse vu_spare_take_L_S_RstUse(L_S_RstUse *s) { L_S_RstUse r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_RstUse(T_RstUse *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_RstUse(&d[i]); }
@@ -47872,7 +47873,7 @@ VU_ONCE void vu_freeitems_L_S_RstUse(void *v, int64_t n) { vu_dropitems_L_S_RstU
 #endif
 VU_ONCE void drop_L_S_RstUse(L_S_RstUse *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_RstUse(L_S_RstUse *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_RstUse(p->data, p->len); vu_lfi_L_S_RstUse(p->data, (size_t)p->cap * sizeof(T_RstUse)); }, vu_freeitems_L_S_RstUse, p->data, p->len); }
+VU_ONCE void drop_L_S_RstUse(L_S_RstUse *p) { if (!p->data) return; vu_dropitems_L_S_RstUse(p->data, p->len); vu_lfi_L_S_RstUse(p->data, (size_t)p->cap * sizeof(T_RstUse)); }
 #endif
 static inline L_S_PhCall vu_spare_take_L_S_PhCall(L_S_PhCall *s) { L_S_PhCall r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_PhCall(T_PhCall *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_PhCall(&d[i]); }
@@ -47883,7 +47884,7 @@ VU_ONCE void vu_freeitems_L_S_PhCall(void *v, int64_t n) { vu_dropitems_L_S_PhCa
 #endif
 VU_ONCE void drop_L_S_PhCall(L_S_PhCall *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_PhCall(L_S_PhCall *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_PhCall(p->data, p->len); vu_lfi_L_S_PhCall(p->data, (size_t)p->cap * sizeof(T_PhCall)); }, vu_freeitems_L_S_PhCall, p->data, p->len); }
+VU_ONCE void drop_L_S_PhCall(L_S_PhCall *p) { if (!p->data) return; vu_dropitems_L_S_PhCall(p->data, p->len); vu_lfi_L_S_PhCall(p->data, (size_t)p->cap * sizeof(T_PhCall)); }
 #endif
 static inline L_M3_StrStr vu_spare_take_L_M3_StrStr(L_M3_StrStr *s) { L_M3_StrStr r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_M3_StrStr(M3_StrStr *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_M3_StrStr(&d[i]); }
@@ -47894,7 +47895,7 @@ VU_ONCE void vu_freeitems_L_M3_StrStr(void *v, int64_t n) { vu_dropitems_L_M3_St
 #endif
 VU_ONCE void drop_L_M3_StrStr(L_M3_StrStr *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_M3_StrStr(L_M3_StrStr *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_M3_StrStr(p->data, p->len); vu_lfi_L_M3_StrStr(p->data, (size_t)p->cap * sizeof(M3_StrStr)); }, vu_freeitems_L_M3_StrStr, p->data, p->len); }
+VU_ONCE void drop_L_M3_StrStr(L_M3_StrStr *p) { if (!p->data) return; vu_dropitems_L_M3_StrStr(p->data, p->len); vu_lfi_L_M3_StrStr(p->data, (size_t)p->cap * sizeof(M3_StrStr)); }
 #endif
 static inline L_S_Pkg vu_spare_take_L_S_Pkg(L_S_Pkg *s) { L_S_Pkg r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Pkg(T_Pkg *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Pkg(&d[i]); }
@@ -47905,7 +47906,7 @@ VU_ONCE void vu_freeitems_L_S_Pkg(void *v, int64_t n) { vu_dropitems_L_S_Pkg((T_
 #endif
 VU_ONCE void drop_L_S_Pkg(L_S_Pkg *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Pkg(L_S_Pkg *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Pkg(p->data, p->len); vu_lfi_L_S_Pkg(p->data, (size_t)p->cap * sizeof(T_Pkg)); }, vu_freeitems_L_S_Pkg, p->data, p->len); }
+VU_ONCE void drop_L_S_Pkg(L_S_Pkg *p) { if (!p->data) return; vu_dropitems_L_S_Pkg(p->data, p->len); vu_lfi_L_S_Pkg(p->data, (size_t)p->cap * sizeof(T_Pkg)); }
 #endif
 static inline L_L_S_Node vu_spare_take_L_L_S_Node(L_L_S_Node *s) { L_L_S_Node r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_S_Node(L_S_Node *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_S_Node(&d[i]); }
@@ -47927,7 +47928,7 @@ VU_ONCE void vu_freeitems_L_S_FnReg(void *v, int64_t n) { vu_dropitems_L_S_FnReg
 #endif
 VU_ONCE void drop_L_S_FnReg(L_S_FnReg *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_FnReg(L_S_FnReg *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_FnReg(p->data, p->len); vu_lfi_L_S_FnReg(p->data, (size_t)p->cap * sizeof(T_FnReg)); }, vu_freeitems_L_S_FnReg, p->data, p->len); }
+VU_ONCE void drop_L_S_FnReg(L_S_FnReg *p) { if (!p->data) return; vu_dropitems_L_S_FnReg(p->data, p->len); vu_lfi_L_S_FnReg(p->data, (size_t)p->cap * sizeof(T_FnReg)); }
 #endif
 static inline L_S_ModParse vu_spare_take_L_S_ModParse(L_S_ModParse *s) { L_S_ModParse r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_ModParse(T_ModParse *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_ModParse(&d[i]); }
@@ -47949,7 +47950,7 @@ VU_ONCE void vu_freeitems_L_S_Res(void *v, int64_t n) { vu_dropitems_L_S_Res((T_
 #endif
 VU_ONCE void drop_L_S_Res(L_S_Res *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Res(L_S_Res *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Res(p->data, p->len); vu_lfi_L_S_Res(p->data, (size_t)p->cap * sizeof(T_Res)); }, vu_freeitems_L_S_Res, p->data, p->len); }
+VU_ONCE void drop_L_S_Res(L_S_Res *p) { if (!p->data) return; vu_dropitems_L_S_Res(p->data, p->len); vu_lfi_L_S_Res(p->data, (size_t)p->cap * sizeof(T_Res)); }
 #endif
 static inline L_S_SpSum vu_spare_take_L_S_SpSum(L_S_SpSum *s) { L_S_SpSum r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_SpSum(T_SpSum *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_SpSum(&d[i]); }
@@ -47960,7 +47961,7 @@ VU_ONCE void vu_freeitems_L_S_SpSum(void *v, int64_t n) { vu_dropitems_L_S_SpSum
 #endif
 VU_ONCE void drop_L_S_SpSum(L_S_SpSum *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_SpSum(L_S_SpSum *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_SpSum(p->data, p->len); vu_lfi_L_S_SpSum(p->data, (size_t)p->cap * sizeof(T_SpSum)); }, vu_freeitems_L_S_SpSum, p->data, p->len); }
+VU_ONCE void drop_L_S_SpSum(L_S_SpSum *p) { if (!p->data) return; vu_dropitems_L_S_SpSum(p->data, p->len); vu_lfi_L_S_SpSum(p->data, (size_t)p->cap * sizeof(T_SpSum)); }
 #endif
 static inline L_S_GlueTok vu_spare_take_L_S_GlueTok(L_S_GlueTok *s) { L_S_GlueTok r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_GlueTok(T_GlueTok *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GlueTok(&d[i]); }
@@ -47971,7 +47972,7 @@ VU_ONCE void vu_freeitems_L_S_GlueTok(void *v, int64_t n) { vu_dropitems_L_S_Glu
 #endif
 VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GlueTok(p->data, p->len); vu_lfi_L_S_GlueTok(p->data, (size_t)p->cap * sizeof(T_GlueTok)); }, vu_freeitems_L_S_GlueTok, p->data, p->len); }
+VU_ONCE void drop_L_S_GlueTok(L_S_GlueTok *p) { if (!p->data) return; vu_dropitems_L_S_GlueTok(p->data, p->len); vu_lfi_L_S_GlueTok(p->data, (size_t)p->cap * sizeof(T_GlueTok)); }
 #endif
 static inline L_S_GObjSym vu_spare_take_L_S_GObjSym(L_S_GObjSym *s) { L_S_GObjSym r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_GObjSym(T_GObjSym *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GObjSym(&d[i]); }
@@ -47982,7 +47983,7 @@ VU_ONCE void vu_freeitems_L_S_GObjSym(void *v, int64_t n) { vu_dropitems_L_S_GOb
 #endif
 VU_ONCE void drop_L_S_GObjSym(L_S_GObjSym *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_GObjSym(L_S_GObjSym *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GObjSym(p->data, p->len); vu_lfi_L_S_GObjSym(p->data, (size_t)p->cap * sizeof(T_GObjSym)); }, vu_freeitems_L_S_GObjSym, p->data, p->len); }
+VU_ONCE void drop_L_S_GObjSym(L_S_GObjSym *p) { if (!p->data) return; vu_dropitems_L_S_GObjSym(p->data, p->len); vu_lfi_L_S_GObjSym(p->data, (size_t)p->cap * sizeof(T_GObjSym)); }
 #endif
 static inline L_S_GObjRel vu_spare_take_L_S_GObjRel(L_S_GObjRel *s) { L_S_GObjRel r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_GObjRel(T_GObjRel *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GObjRel(&d[i]); }
@@ -47993,7 +47994,7 @@ VU_ONCE void vu_freeitems_L_S_GObjRel(void *v, int64_t n) { vu_dropitems_L_S_GOb
 #endif
 VU_ONCE void drop_L_S_GObjRel(L_S_GObjRel *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_GObjRel(L_S_GObjRel *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GObjRel(p->data, p->len); vu_lfi_L_S_GObjRel(p->data, (size_t)p->cap * sizeof(T_GObjRel)); }, vu_freeitems_L_S_GObjRel, p->data, p->len); }
+VU_ONCE void drop_L_S_GObjRel(L_S_GObjRel *p) { if (!p->data) return; vu_dropitems_L_S_GObjRel(p->data, p->len); vu_lfi_L_S_GObjRel(p->data, (size_t)p->cap * sizeof(T_GObjRel)); }
 #endif
 static inline L_S_GlueSet vu_spare_take_L_S_GlueSet(L_S_GlueSet *s) { L_S_GlueSet r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_GlueSet(T_GlueSet *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_GlueSet(&d[i]); }
@@ -48004,7 +48005,7 @@ VU_ONCE void vu_freeitems_L_S_GlueSet(void *v, int64_t n) { vu_dropitems_L_S_Glu
 #endif
 VU_ONCE void drop_L_S_GlueSet(L_S_GlueSet *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_GlueSet(L_S_GlueSet *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_GlueSet(p->data, p->len); vu_lfi_L_S_GlueSet(p->data, (size_t)p->cap * sizeof(T_GlueSet)); }, vu_freeitems_L_S_GlueSet, p->data, p->len); }
+VU_ONCE void drop_L_S_GlueSet(L_S_GlueSet *p) { if (!p->data) return; vu_dropitems_L_S_GlueSet(p->data, p->len); vu_lfi_L_S_GlueSet(p->data, (size_t)p->cap * sizeof(T_GlueSet)); }
 #endif
 static inline L_S_SpJob vu_spare_take_L_S_SpJob(L_S_SpJob *s) { L_S_SpJob r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_SpJob(T_SpJob *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_SpJob(&d[i]); }
@@ -48015,7 +48016,7 @@ VU_ONCE void vu_freeitems_L_S_SpJob(void *v, int64_t n) { vu_dropitems_L_S_SpJob
 #endif
 VU_ONCE void drop_L_S_SpJob(L_S_SpJob *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_SpJob(L_S_SpJob *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_SpJob(p->data, p->len); vu_lfi_L_S_SpJob(p->data, (size_t)p->cap * sizeof(T_SpJob)); }, vu_freeitems_L_S_SpJob, p->data, p->len); }
+VU_ONCE void drop_L_S_SpJob(L_S_SpJob *p) { if (!p->data) return; vu_dropitems_L_S_SpJob(p->data, p->len); vu_lfi_L_S_SpJob(p->data, (size_t)p->cap * sizeof(T_SpJob)); }
 #endif
 static void drop_R_S_Manifest(R_S_Manifest *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_Manifest(&p->val); } }
 static inline L_S_Locked vu_spare_take_L_S_Locked(L_S_Locked *s) { L_S_Locked r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
@@ -48027,7 +48028,7 @@ VU_ONCE void vu_freeitems_L_S_Locked(void *v, int64_t n) { vu_dropitems_L_S_Lock
 #endif
 VU_ONCE void drop_L_S_Locked(L_S_Locked *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Locked(L_S_Locked *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Locked(p->data, p->len); vu_lfi_L_S_Locked(p->data, (size_t)p->cap * sizeof(T_Locked)); }, vu_freeitems_L_S_Locked, p->data, p->len); }
+VU_ONCE void drop_L_S_Locked(L_S_Locked *p) { if (!p->data) return; vu_dropitems_L_S_Locked(p->data, p->len); vu_lfi_L_S_Locked(p->data, (size_t)p->cap * sizeof(T_Locked)); }
 #endif
 static void drop_R_Void(R_Void *p) { if (p->bad) { drop_Str(&(*p).err); } }
 static inline L_S_RegPkg vu_spare_take_L_S_RegPkg(L_S_RegPkg *s) { L_S_RegPkg r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
@@ -48039,7 +48040,7 @@ VU_ONCE void vu_freeitems_L_S_RegPkg(void *v, int64_t n) { vu_dropitems_L_S_RegP
 #endif
 VU_ONCE void drop_L_S_RegPkg(L_S_RegPkg *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_RegPkg(L_S_RegPkg *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_RegPkg(p->data, p->len); vu_lfi_L_S_RegPkg(p->data, (size_t)p->cap * sizeof(T_RegPkg)); }, vu_freeitems_L_S_RegPkg, p->data, p->len); }
+VU_ONCE void drop_L_S_RegPkg(L_S_RegPkg *p) { if (!p->data) return; vu_dropitems_L_S_RegPkg(p->data, p->len); vu_lfi_L_S_RegPkg(p->data, (size_t)p->cap * sizeof(T_RegPkg)); }
 #endif
 static void drop_R_L_S_RegPkg(R_L_S_RegPkg *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_L_S_RegPkg(&p->val); } }
 static void drop_R_Int(R_Int *p) { if (p->bad) { drop_Str(&(*p).err); } }
@@ -48054,7 +48055,7 @@ VU_ONCE void vu_freeitems_L_S_FTok(void *v, int64_t n) { vu_dropitems_L_S_FTok((
 #endif
 VU_ONCE void drop_L_S_FTok(L_S_FTok *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_FTok(L_S_FTok *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_FTok(p->data, p->len); vu_lfi_L_S_FTok(p->data, (size_t)p->cap * sizeof(T_FTok)); }, vu_freeitems_L_S_FTok, p->data, p->len); }
+VU_ONCE void drop_L_S_FTok(L_S_FTok *p) { if (!p->data) return; vu_dropitems_L_S_FTok(p->data, p->len); vu_lfi_L_S_FTok(p->data, (size_t)p->cap * sizeof(T_FTok)); }
 #endif
 static inline L_S_TestFn vu_spare_take_L_S_TestFn(L_S_TestFn *s) { L_S_TestFn r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_TestFn(T_TestFn *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_TestFn(&d[i]); }
@@ -48065,7 +48066,7 @@ VU_ONCE void vu_freeitems_L_S_TestFn(void *v, int64_t n) { vu_dropitems_L_S_Test
 #endif
 VU_ONCE void drop_L_S_TestFn(L_S_TestFn *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_TestFn(L_S_TestFn *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_TestFn(p->data, p->len); vu_lfi_L_S_TestFn(p->data, (size_t)p->cap * sizeof(T_TestFn)); }, vu_freeitems_L_S_TestFn, p->data, p->len); }
+VU_ONCE void drop_L_S_TestFn(L_S_TestFn *p) { if (!p->data) return; vu_dropitems_L_S_TestFn(p->data, p->len); vu_lfi_L_S_TestFn(p->data, (size_t)p->cap * sizeof(T_TestFn)); }
 #endif
 static inline L_S_LspItem vu_spare_take_L_S_LspItem(L_S_LspItem *s) { L_S_LspItem r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_LspItem(T_LspItem *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_LspItem(&d[i]); }
@@ -48076,7 +48077,7 @@ VU_ONCE void vu_freeitems_L_S_LspItem(void *v, int64_t n) { vu_dropitems_L_S_Lsp
 #endif
 VU_ONCE void drop_L_S_LspItem(L_S_LspItem *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_LspItem(L_S_LspItem *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_LspItem(p->data, p->len); vu_lfi_L_S_LspItem(p->data, (size_t)p->cap * sizeof(T_LspItem)); }, vu_freeitems_L_S_LspItem, p->data, p->len); }
+VU_ONCE void drop_L_S_LspItem(L_S_LspItem *p) { if (!p->data) return; vu_dropitems_L_S_LspItem(p->data, p->len); vu_lfi_L_S_LspItem(p->data, (size_t)p->cap * sizeof(T_LspItem)); }
 #endif
 static inline L_Byte vu_spare_take_L_Byte(L_Byte *s) { L_Byte r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void drop_L_Byte(L_Byte *p) { vu_lfi_L_Byte(p->data, (size_t)p->cap * sizeof(uint8_t)); }
@@ -48091,7 +48092,7 @@ VU_ONCE void vu_freeitems_L_S_Bw(void *v, int64_t n) { vu_dropitems_L_S_Bw((T_Bw
 #endif
 VU_ONCE void drop_L_S_Bw(L_S_Bw *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Bw(L_S_Bw *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Bw(p->data, p->len); vu_lfi_L_S_Bw(p->data, (size_t)p->cap * sizeof(T_Bw)); }, vu_freeitems_L_S_Bw, p->data, p->len); }
+VU_ONCE void drop_L_S_Bw(L_S_Bw *p) { if (!p->data) return; vu_dropitems_L_S_Bw(p->data, p->len); vu_lfi_L_S_Bw(p->data, (size_t)p->cap * sizeof(T_Bw)); }
 #endif
 static inline L_S_Place vu_spare_take_L_S_Place(L_S_Place *s) { L_S_Place r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_Place(T_Place *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_Place(&d[i]); }
@@ -48102,7 +48103,7 @@ VU_ONCE void vu_freeitems_L_S_Place(void *v, int64_t n) { vu_dropitems_L_S_Place
 #endif
 VU_ONCE void drop_L_S_Place(L_S_Place *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_Place(L_S_Place *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_Place(p->data, p->len); vu_lfi_L_S_Place(p->data, (size_t)p->cap * sizeof(T_Place)); }, vu_freeitems_L_S_Place, p->data, p->len); }
+VU_ONCE void drop_L_S_Place(L_S_Place *p) { if (!p->data) return; vu_dropitems_L_S_Place(p->data, p->len); vu_lfi_L_S_Place(p->data, (size_t)p->cap * sizeof(T_Place)); }
 #endif
 static inline L_M3_StrS_IV vu_spare_take_L_M3_StrS_IV(L_M3_StrS_IV *s) { L_M3_StrS_IV r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_M3_StrS_IV(M3_StrS_IV *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_M3_StrS_IV(&d[i]); }
@@ -48113,7 +48114,7 @@ VU_ONCE void vu_freeitems_L_M3_StrS_IV(void *v, int64_t n) { vu_dropitems_L_M3_S
 #endif
 VU_ONCE void drop_L_M3_StrS_IV(L_M3_StrS_IV *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_M3_StrS_IV(L_M3_StrS_IV *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_M3_StrS_IV(p->data, p->len); vu_lfi_L_M3_StrS_IV(p->data, (size_t)p->cap * sizeof(M3_StrS_IV)); }, vu_freeitems_L_M3_StrS_IV, p->data, p->len); }
+VU_ONCE void drop_L_M3_StrS_IV(L_M3_StrS_IV *p) { if (!p->data) return; vu_dropitems_L_M3_StrS_IV(p->data, p->len); vu_lfi_L_M3_StrS_IV(p->data, (size_t)p->cap * sizeof(M3_StrS_IV)); }
 #endif
 static inline L_S_SoaL vu_spare_take_L_S_SoaL(L_S_SoaL *s) { L_S_SoaL r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_SoaL(T_SoaL *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_SoaL(&d[i]); }
@@ -48124,7 +48125,7 @@ VU_ONCE void vu_freeitems_L_S_SoaL(void *v, int64_t n) { vu_dropitems_L_S_SoaL((
 #endif
 VU_ONCE void drop_L_S_SoaL(L_S_SoaL *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_SoaL(L_S_SoaL *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_SoaL(p->data, p->len); vu_lfi_L_S_SoaL(p->data, (size_t)p->cap * sizeof(T_SoaL)); }, vu_freeitems_L_S_SoaL, p->data, p->len); }
+VU_ONCE void drop_L_S_SoaL(L_S_SoaL *p) { if (!p->data) return; vu_dropitems_L_S_SoaL(p->data, p->len); vu_lfi_L_S_SoaL(p->data, (size_t)p->cap * sizeof(T_SoaL)); }
 #endif
 static inline L_L_L_Str vu_spare_take_L_L_L_Str(L_L_L_Str *s) { L_L_L_Str r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_L_Str(L_L_Str *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_L_Str(&d[i]); }
@@ -48135,7 +48136,7 @@ VU_ONCE void vu_freeitems_L_L_L_Str(void *v, int64_t n) { vu_dropitems_L_L_L_Str
 #endif
 VU_ONCE void drop_L_L_L_Str(L_L_L_Str *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_L_L_Str(L_L_L_Str *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_L_L_Str(p->data, p->len); vu_lfi_L_L_L_Str(p->data, (size_t)p->cap * sizeof(L_L_Str)); }, vu_freeitems_L_L_L_Str, p->data, p->len); }
+VU_ONCE void drop_L_L_L_Str(L_L_L_Str *p) { if (!p->data) return; vu_dropitems_L_L_L_Str(p->data, p->len); vu_lfi_L_L_L_Str(p->data, (size_t)p->cap * sizeof(L_L_Str)); }
 #endif
 static inline L_L_S_WpCall vu_spare_take_L_L_S_WpCall(L_L_S_WpCall *s) { L_L_S_WpCall r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_S_WpCall(L_S_WpCall *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_S_WpCall(&d[i]); }
@@ -48146,7 +48147,7 @@ VU_ONCE void vu_freeitems_L_L_S_WpCall(void *v, int64_t n) { vu_dropitems_L_L_S_
 #endif
 VU_ONCE void drop_L_L_S_WpCall(L_L_S_WpCall *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_L_S_WpCall(L_L_S_WpCall *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_L_S_WpCall(p->data, p->len); vu_lfi_L_L_S_WpCall(p->data, (size_t)p->cap * sizeof(L_S_WpCall)); }, vu_freeitems_L_L_S_WpCall, p->data, p->len); }
+VU_ONCE void drop_L_L_S_WpCall(L_L_S_WpCall *p) { if (!p->data) return; vu_dropitems_L_L_S_WpCall(p->data, p->len); vu_lfi_L_L_S_WpCall(p->data, (size_t)p->cap * sizeof(L_S_WpCall)); }
 #endif
 static inline L_S_WpOne vu_spare_take_L_S_WpOne(L_S_WpOne *s) { L_S_WpOne r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_WpOne(T_WpOne *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_WpOne(&d[i]); }
@@ -48157,7 +48158,7 @@ VU_ONCE void vu_freeitems_L_S_WpOne(void *v, int64_t n) { vu_dropitems_L_S_WpOne
 #endif
 VU_ONCE void drop_L_S_WpOne(L_S_WpOne *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_WpOne(L_S_WpOne *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_WpOne(p->data, p->len); vu_lfi_L_S_WpOne(p->data, (size_t)p->cap * sizeof(T_WpOne)); }, vu_freeitems_L_S_WpOne, p->data, p->len); }
+VU_ONCE void drop_L_S_WpOne(L_S_WpOne *p) { if (!p->data) return; vu_dropitems_L_S_WpOne(p->data, p->len); vu_lfi_L_S_WpOne(p->data, (size_t)p->cap * sizeof(T_WpOne)); }
 #endif
 static inline L_L_L_Int vu_spare_take_L_L_L_Int(L_L_L_Int *s) { L_L_L_Int r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_L_Int(L_L_Int *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_L_Int(&d[i]); }
@@ -48168,7 +48169,7 @@ VU_ONCE void vu_freeitems_L_L_L_Int(void *v, int64_t n) { vu_dropitems_L_L_L_Int
 #endif
 VU_ONCE void drop_L_L_L_Int(L_L_L_Int *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_L_L_Int(L_L_L_Int *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_L_L_Int(p->data, p->len); vu_lfi_L_L_L_Int(p->data, (size_t)p->cap * sizeof(L_L_Int)); }, vu_freeitems_L_L_L_Int, p->data, p->len); }
+VU_ONCE void drop_L_L_L_Int(L_L_L_Int *p) { if (!p->data) return; vu_dropitems_L_L_L_Int(p->data, p->len); vu_lfi_L_L_L_Int(p->data, (size_t)p->cap * sizeof(L_L_Int)); }
 #endif
 static inline L_S_PRes vu_spare_take_L_S_PRes(L_S_PRes *s) { L_S_PRes r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_PRes(T_PRes *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_PRes(&d[i]); }
@@ -48179,7 +48180,7 @@ VU_ONCE void vu_freeitems_L_S_PRes(void *v, int64_t n) { vu_dropitems_L_S_PRes((
 #endif
 VU_ONCE void drop_L_S_PRes(L_S_PRes *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_PRes(L_S_PRes *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_PRes(p->data, p->len); vu_lfi_L_S_PRes(p->data, (size_t)p->cap * sizeof(T_PRes)); }, vu_freeitems_L_S_PRes, p->data, p->len); }
+VU_ONCE void drop_L_S_PRes(L_S_PRes *p) { if (!p->data) return; vu_dropitems_L_S_PRes(p->data, p->len); vu_lfi_L_S_PRes(p->data, (size_t)p->cap * sizeof(T_PRes)); }
 #endif
 static inline L_S_PBRes vu_spare_take_L_S_PBRes(L_S_PBRes *s) { L_S_PBRes r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_PBRes(T_PBRes *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_PBRes(&d[i]); }
@@ -48201,7 +48202,7 @@ VU_ONCE void vu_freeitems_L_M3_IntInt(void *v, int64_t n) { vu_dropitems_L_M3_In
 #endif
 VU_ONCE void drop_L_M3_IntInt(L_M3_IntInt *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_M3_IntInt(L_M3_IntInt *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_M3_IntInt(p->data, p->len); vu_lfi_L_M3_IntInt(p->data, (size_t)p->cap * sizeof(M3_IntInt)); }, vu_freeitems_L_M3_IntInt, p->data, p->len); }
+VU_ONCE void drop_L_M3_IntInt(L_M3_IntInt *p) { if (!p->data) return; vu_dropitems_L_M3_IntInt(p->data, p->len); vu_lfi_L_M3_IntInt(p->data, (size_t)p->cap * sizeof(M3_IntInt)); }
 #endif
 static inline L_S_MwOne vu_spare_take_L_S_MwOne(L_S_MwOne *s) { L_S_MwOne r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_MwOne(T_MwOne *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_MwOne(&d[i]); }
@@ -48212,7 +48213,7 @@ VU_ONCE void vu_freeitems_L_S_MwOne(void *v, int64_t n) { vu_dropitems_L_S_MwOne
 #endif
 VU_ONCE void drop_L_S_MwOne(L_S_MwOne *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_MwOne(L_S_MwOne *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_MwOne(p->data, p->len); vu_lfi_L_S_MwOne(p->data, (size_t)p->cap * sizeof(T_MwOne)); }, vu_freeitems_L_S_MwOne, p->data, p->len); }
+VU_ONCE void drop_L_S_MwOne(L_S_MwOne *p) { if (!p->data) return; vu_dropitems_L_S_MwOne(p->data, p->len); vu_lfi_L_S_MwOne(p->data, (size_t)p->cap * sizeof(T_MwOne)); }
 #endif
 static inline L_S_SrRes vu_spare_take_L_S_SrRes(L_S_SrRes *s) { L_S_SrRes r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_SrRes(T_SrRes *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_SrRes(&d[i]); }
@@ -48223,7 +48224,7 @@ VU_ONCE void vu_freeitems_L_S_SrRes(void *v, int64_t n) { vu_dropitems_L_S_SrRes
 #endif
 VU_ONCE void drop_L_S_SrRes(L_S_SrRes *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_SrRes(L_S_SrRes *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_SrRes(p->data, p->len); vu_lfi_L_S_SrRes(p->data, (size_t)p->cap * sizeof(T_SrRes)); }, vu_freeitems_L_S_SrRes, p->data, p->len); }
+VU_ONCE void drop_L_S_SrRes(L_S_SrRes *p) { if (!p->data) return; vu_dropitems_L_S_SrRes(p->data, p->len); vu_lfi_L_S_SrRes(p->data, (size_t)p->cap * sizeof(T_SrRes)); }
 #endif
 static void drop_R_L_Str(R_L_Str *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_L_Str(&p->val); } }
 static void drop_FP1_3_IntStr(vu_fn *p) { vu_fn_drop(p); }
@@ -48236,7 +48237,7 @@ VU_ONCE void vu_freeitems_L_S_SpLines(void *v, int64_t n) { vu_dropitems_L_S_SpL
 #endif
 VU_ONCE void drop_L_S_SpLines(L_S_SpLines *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_SpLines(L_S_SpLines *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_SpLines(p->data, p->len); vu_lfi_L_S_SpLines(p->data, (size_t)p->cap * sizeof(T_SpLines)); }, vu_freeitems_L_S_SpLines, p->data, p->len); }
+VU_ONCE void drop_L_S_SpLines(L_S_SpLines *p) { if (!p->data) return; vu_dropitems_L_S_SpLines(p->data, p->len); vu_lfi_L_S_SpLines(p->data, (size_t)p->cap * sizeof(T_SpLines)); }
 #endif
 static inline L_S_SpScan vu_spare_take_L_S_SpScan(L_S_SpScan *s) { L_S_SpScan r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_SpScan(T_SpScan *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_SpScan(&d[i]); }
@@ -48247,7 +48248,7 @@ VU_ONCE void vu_freeitems_L_S_SpScan(void *v, int64_t n) { vu_dropitems_L_S_SpSc
 #endif
 VU_ONCE void drop_L_S_SpScan(L_S_SpScan *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_SpScan(L_S_SpScan *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_SpScan(p->data, p->len); vu_lfi_L_S_SpScan(p->data, (size_t)p->cap * sizeof(T_SpScan)); }, vu_freeitems_L_S_SpScan, p->data, p->len); }
+VU_ONCE void drop_L_S_SpScan(L_S_SpScan *p) { if (!p->data) return; vu_dropitems_L_S_SpScan(p->data, p->len); vu_lfi_L_S_SpScan(p->data, (size_t)p->cap * sizeof(T_SpScan)); }
 #endif
 static inline L_Float vu_spare_take_L_Float(L_Float *s) { L_Float r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void drop_L_Float(L_Float *p) { vu_lfi_L_Float(p->data, (size_t)p->cap * sizeof(double)); }
@@ -48264,7 +48265,7 @@ VU_ONCE void vu_freeitems_L_S_LspEdit(void *v, int64_t n) { vu_dropitems_L_S_Lsp
 #endif
 VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_LspEdit(p->data, p->len); vu_lfi_L_S_LspEdit(p->data, (size_t)p->cap * sizeof(T_LspEdit)); }, vu_freeitems_L_S_LspEdit, p->data, p->len); }
+VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p) { if (!p->data) return; vu_dropitems_L_S_LspEdit(p->data, p->len); vu_lfi_L_S_LspEdit(p->data, (size_t)p->cap * sizeof(T_LspEdit)); }
 #endif
 static void drop_R_S_LspIdStr(R_S_LspIdStr *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_LspIdStr(&p->val); } }
 static void vu_jenc_L_Str(vu_str *o, L_Str const *v);
@@ -180039,4 +180040,4 @@ VU_FN bool fn_mentions(T_Node *restrict v_e, vu_str *restrict v_name) {
     #line 17676 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 3504436084 */
+#include "vuc_seed_tail.h" /* 788977104 */

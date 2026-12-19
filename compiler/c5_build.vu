@@ -1255,6 +1255,30 @@ fn oc_copy(var g: G, name: Str, m: Int) -> Str:
   g.fn_queue.push(cn + "")
   return cn
 
+# Whether dropping a t can't reach another t (or anything else that could nest without bound): only
+# Strs, lists, optionals and maps of such, and structs and enums of them with no cycle among their types.
+# Its drop then nests a bounded depth, and needs no VU_NEST stack check (19 instructions a drop).
+# (anything else, a closure, a channel, a Shared value, an interface, a C handle, may drop anything)
+fn drop_flat(g: G, t: Str, var path: {Str: Bool}) -> Bool:
+  if is_scalar(t) or t == "Str" or t == "~nil" or t == "~set": return true
+  if t in path: return false
+  let k = tkind(g, t)
+  if k == "cap": return true
+  path[t] = true
+  var ok = true
+  if k == "list" or k == "opt": ok = drop_flat(g, inner_of(t), &path)
+  elif k == "map": ok = drop_flat(g, map_key(t), &path) and drop_flat(g, map_val(t), &path)
+  elif k == "struct":
+    for f in g.structs[t].fields:
+      if ok and not drop_flat(g, f.ty, &path): ok = false
+  elif k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if ok and not drop_flat(g, f.ty, &path): ok = false
+  else: ok = false
+  path.remove(t)
+  return ok
+
 # Lent strings (see c4_stmt.vu): a function returning Str (not failing, not generic) with a return of
 # a string inside a parameter that isn't own (return p.name, return t.names[i] + "")
 fn vr_prepare(var g: G, items: [Node]):
@@ -4780,7 +4804,12 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push(once_fn("void vu_freenode_" + m + "(void *v, int64_t n)", "(void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q);"))
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
+      var fp: {Str: Bool} = {}
+      if drop_flat(g, it, &fp):
+        # (nothing inside can hold another of these: the drop's depth is bounded, no stack check)
+        out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; " + inner + "vu_release_" + x + "(q); }}")
+      else:
+        out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -4802,7 +4831,9 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       out.push(put)
       out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); vu_lff_" + m + "(v);"))
       let dsig = "void drop_" + m + "(" + ct(g, t) + " *p)"
-      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      var dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      var fp: {Str: Bool} = {}
+      if drop_flat(g, et, &fp): dbody = "if (!p->data) return; vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + "));"
       if drop_once(g, t): out.push(once_fn(dsig, dbody))
       else: out.push(static_fn(dsig, dbody))
   for en in g.err_enums: out.push(etext(g, en))
