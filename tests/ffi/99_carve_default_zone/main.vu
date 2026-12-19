@@ -1,0 +1,7 @@
+# attack: a string's buffer freed through malloc_default_zone()'s own table of functions, not a malloc_zone_ call: carving turns off (malloc_default_zone isn't known never to free what it's given) and the buffers are freed right
+# expect: output 36000
+extern "../glue/defzone.c":
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{take(ffi)}")

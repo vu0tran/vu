@@ -1002,6 +1002,9 @@ static inline char *vu_cold_box(size_t n) {
     if (!p) vu_oom();
     return p;
 }
+/* (the C library's free, before the runtime's macro for it: p is vu_cold_box's own malloc. Every free and
+   realloc above that macro is of a buffer the runtime got from the C library's malloc itself; C glue
+   can't reach them, as the glue scan allows it only the runtime's functions for glue, gs_glue_api) */
 static inline void vu_cold_unbox(char *p) { if (p != vu_cold_buf) free(p); }
 /* An unordered loop's chunks' results added in its fixed tree (SPEC.md, "Unordered sums"): adjacent
    pairs, level by level, an odd one out moving up a level as it is; in place, n >= 1. (Out of line:
@@ -1719,7 +1722,7 @@ static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <=
    of its size, under vu_cv_mu, which every thread takes from before it carves more, so what's carved
    stays within what was once alive at the same time. On one thread the thread's own list takes it.
    Off with exported functions, and with C glue that links a library or names free or realloc other
-   than in a call (VU_NO_CARVE, carve_ok in the compiler: C code compiled apart may free the buffers,
+   than in a call (VU_NO_CARVE, glue_choose in the compiler: C code compiled apart may free the buffers,
    and the macros below break free used as a name; the glue's own calls go through them), in --malloc
    and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
    and when the reservation can't be made. */
@@ -2056,8 +2059,21 @@ static void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
+/* (C glue that includes the allocator's header, which declares free and realloc: included here,
+   before the macros, so the glue's own include of it is skipped by its guard. glue_choose in the
+   compiler.) */
+#ifdef VU_MALLOC_H
+#if __has_include(<malloc/malloc.h>)
+#include <malloc/malloc.h>
+#endif
+#if __has_include(<malloc.h>)
+#include <malloc.h>
+#endif
+#endif
 #define free(p) vu_free_any(p)
 #define realloc(p, n) vu_realloc_any((p), (n))
+/* (said again after C glue, which could have changed them: c5_build.vu, after the glue's #includes) */
+#define VU_FREE_MACROS 1
 #endif
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
 /* string list k is empty: a buffer from the spare batch, or one from the shared stack, or malloc's (out

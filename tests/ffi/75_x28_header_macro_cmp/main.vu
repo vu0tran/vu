@@ -1,0 +1,18 @@
+# attack: a qsort comparator whose only call is a macro from a header one folder down that calls a string-making helper, called from tasks: no VU_FTL_X28 (mode 0), every sort right
+# expect: output 0 bcefhiknooqrtuwx 8
+extern "../glue/headercmp.c":
+  fn hc_mode(ffi: Ffi) -> Int
+  fn hc_sorted(ffi: Ffi, s: Str) -> Str
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  var ok = 1
+  for i in 0..50:
+    if hc_sorted(ffi, "thequickbrownfox") != "bcefhiknooqrtuwx": ok = 0
+  out.send(ok)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  print("{hc_mode(ffi)} {hc_sorted(ffi, "thequickbrownfox")} {t}")

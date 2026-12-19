@@ -1,0 +1,18 @@
+# attack: a string-making comparator stored in a table of the glue's and handed to qsort from there, called from tasks: no VU_FTL_X28 (mode 0), every sort right
+# expect: output 0 bcefhiknooqrtuwx 8
+extern "../glue/tablecmp.c":
+  fn tc_mode(ffi: Ffi) -> Int
+  fn tc_sorted(ffi: Ffi, s: Str) -> Str
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  var ok = 1
+  for i in 0..50:
+    if tc_sorted(ffi, "thequickbrownfox") != "bcefhiknooqrtuwx": ok = 0
+  out.send(ok)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  print("{tc_mode(ffi)} {tc_sorted(ffi, "thequickbrownfox")} {t}")

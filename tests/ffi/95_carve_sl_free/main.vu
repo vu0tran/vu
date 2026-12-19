@@ -1,0 +1,7 @@
+# attack: a string's buffer added to a StringList and freed by sl_free(sl, 1) (macOS): carving turns off and the buffer is freed right
+# expect: output 36
+extern "../glue/slfree.c":
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{take(ffi)}")

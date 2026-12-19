@@ -1,0 +1,10 @@
+# attack: glue that frees a Vu string's buffer through a pointer to free taken in a header two includes down: no carving (0), right in a release build
+# expect: output 0 36
+extern "../glue/deepfree.c":
+  fn df_carving(ffi: Ffi) -> Int
+  fn df_take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  var s = "abc"
+  for i in 0..20: s += "defgh{i}"
+  print("{df_carving(ffi)} {df_take(ffi)}")

@@ -1,0 +1,18 @@
+# attack: a qsort comparator with plain casts, ctype calls, memcmp and a pure helper of the glue's, called from tasks: it touches no thread state, so the program keeps VU_FTL_X28 (mode 1), and every sort is right
+# expect: output 1 aBbCcDdE 8
+extern "../glue/purecasts.c":
+  fn pc_mode(ffi: Ffi) -> Int
+  fn pc_sorted(ffi: Ffi, s: Str) -> Str
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  var ok = 1
+  for i in 0..50:
+    if pc_sorted(ffi, "dEbCcBaD") != "aBbCcDdE": ok = 0
+  out.send(ok)
+
+fn main(ffi: Ffi):
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  print("{pc_mode(ffi)} {pc_sorted(ffi, "dEbCcBaD")} {t}")

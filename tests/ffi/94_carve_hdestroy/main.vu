@@ -1,0 +1,7 @@
+# attack: a string's buffer given to hsearch as a key and freed by hdestroy (macOS frees the keys): carving turns off and the buffer is freed right
+# expect: output 36
+extern "../glue/hdestroy.c":
+  fn take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{take(ffi)}")

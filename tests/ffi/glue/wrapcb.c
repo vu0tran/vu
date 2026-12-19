@@ -7,8 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 /* 1 where the program has that mode or the machine has no such mode; 0 if it was turned off */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define VU_TEST_SAN 1   /* (a sanitizer's build: glue never keeps x28 there) */
+#endif
+#endif
 static int64_t wrap_mode(void) {
-#if defined(VU_FTL_X28) || !(defined(__APPLE__) && defined(__aarch64__))
+#if defined(VU_FTL_X28) || defined(VU_TEST_SAN) || !(defined(__APPLE__) && defined(__aarch64__))
     return 1;
 #else
     return 0;
@@ -48,30 +53,21 @@ static int64_t thread_sum(int64_t n) {
     for (int64_t i = 0; i < n; i++) { pthread_join(t[i], NULL); s = (s + jobs[i].out) % 1000000007; }
     return s;
 }
-/* Code that wasn't built with the program's flags: it puts its own value in the register the
-   program keeps its table in, as any C library may, while it calls fn back (macOS arm64; elsewhere a
-   plain call). */
-#if defined(__APPLE__) && defined(__aarch64__)
-__attribute__((naked, noinline)) static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) {
-    __asm__ volatile(
-        "stp x29, x30, [sp, #-32]!\n"
-        "str x2" "8, [sp, #16]\n"
-        "mov x16, x0\n"
-        "mov x0, x1\n"
-        "mov x2" "8, #64\n"
-        "blr x16\n"
-        "ldr x2" "8, [sp, #16]\n"
-        "ldp x29, x30, [sp], #32\n"
-        "ret\n");
-}
-#else
-__attribute__((noinline)) static int64_t vx_foreign(int64_t (*fn)(int64_t), int64_t arg) { return fn(arg); }
-#endif
-VU_CALLBACK(static, int64_t, vx_cb, (int64_t k), (k)) {
-    return vx_work(k);
+/* Code that wasn't built with the program's flags, calling back: libc's bsearch, which run_ffi.py
+   replaces (DYLD_INSERT_LIBRARIES, tests/ffi/glue/vxforeign.c) with one that puts its own value in
+   the register the program keeps its table in, as any C library may, before it calls the comparator
+   (macOS arm64; elsewhere, and in other suites, libc's own) */
+static int64_t vx_res;
+VU_CALLBACK(static, int, vx_cb, (const void *key, const void *e), (key, e)) {
+    (void)e;
+    vx_res = vx_work(*(const int64_t *)key);
+    return 0;
 }
 static int64_t foreign_call(int64_t k) {
-    return vx_foreign(vx_cb, k);
+    int64_t one = 0;
+    vx_res = -1;
+    if (!bsearch(&k, &one, 1, sizeof one, vx_cb)) return -1;
+    return vx_res;
 }
 /* the bytes of s sorted by libc's qsort, whose comparator makes Vu strings */
 VU_CALLBACK(static, int, vx_cmp, (const void *a, const void *b), (a, b)) {

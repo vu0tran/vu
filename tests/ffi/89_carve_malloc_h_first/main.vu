@@ -1,0 +1,7 @@
+# attack: glue that frees a string's buffer through a pointer set to free only when the allocator's header came before it (VU_MALLOC_H puts it there when carving stays on): the scan reads the glue once more that way, so carving turns off
+# expect: output 36
+extern "../glue/mallocfirst.c":
+  fn mf_take(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  print("{mf_take(ffi)}")

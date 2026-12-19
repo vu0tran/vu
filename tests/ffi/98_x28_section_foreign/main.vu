@@ -1,0 +1,12 @@
+# attack: code standing for a foreign library (its own value in x28, saved and restored, as .inst encodings) in a text section of its own, calling a string-making helper: no VU_FTL_X28 (mode 0), and the sums right
+# expect: output 0 10926
+extern "../glue/sectforeign.c":
+  fn xw_mode(ffi: Ffi) -> Int
+  fn xw_call(ffi: Ffi, k: Int) -> Int
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  var t = 0
+  for k in 0..100: t += xw_call(ffi, k)
+  print("{xw_mode(ffi)} {t}")
