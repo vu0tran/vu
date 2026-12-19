@@ -7,6 +7,50 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Automatic reuse, indexed record joins and streaming helper results
+
+A pure function that reads part of a small numeric record now keys its automatic cache
+on the fields it reads. The compiler follows positional forwarding through up to four
+calls checked for purity. A copy or an unproved use keeps the full key. Argument
+evaluation stays in the caller.
+
+The optimized single-threaded executable in the `vu run` cache can also reuse an
+expensive integer calculation across launches. For now this covers pure, call-free
+Int-to-Int functions with a large loop and inputs appearing as integer literals in
+direct calls from `main`. The 128-slot file beside the binary is private to its owner.
+It checks the whole build key and entry table before use, compares the full key at
+lookup and replaces the file atomically. An input outside that finite set stays in
+memory. An edited program starts fresh.
+
+A nested loop comparing immutable integer keys can build an index on a record field
+after several scans. Duplicate links preserve the source order, including when a
+different column already has an index. A direct call to a simple helper returning
+`split`, `chars` or `codes` can feed the consuming loop a piece at a time. Large
+regular-file reads ask the kernel to schedule the first 2 MiB on Linux and macOS.
+
+On an M1 Max, seven alternating runs of each executable after warmup, including
+process startup, gave these medians against 95a65b0de. Outputs matched.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| 40,000 records with nine distinct IDs and changing timestamps | 113.79 ms | 13.24 ms |
+| 10,000 users joined with 30,000 orders | 31.29 ms | 5.86 ms |
+| Early exits from four string iterators | 17.10 ms | 5.55 ms |
+| Eight reads of a warm 16 MiB file | 17.24 ms | 16.91 ms |
+
+The read difference was within the noise. Cold disk latency was not measured.
+For `bench/automatic/pipeline/repeat.vu`, plain `vu run` promoted the script after
+its second run and first reused the result on the fourth. In five alternating pairs
+with the same optimized binary, a fresh calculation took a median 1.616 s and reuse
+0.086 s. This is a repeated synthetic calculation. The compiler still checks and
+generates the program on every launch.
+
+The first test round checked field dependencies, multiple columns, ordered duplicates,
+early exits, source mutation, UTF-8 and file lengths around 4 MiB. A strict Clang audit
+flagged an existing uninitialized local whose address probes thread-local storage.
+It is now initialized. The second round checked a mutable query, an empty separator,
+changed arguments and source, and truncated and damaged cache entries.
+
 ## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
 
 A profile of bench/workloads/lru (a 5,000-key `{Str: Int}` cache that removes one key and adds one on

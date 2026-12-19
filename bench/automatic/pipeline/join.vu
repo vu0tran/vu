@@ -1,0 +1,19 @@
+type Order:
+  uid: Int
+  cost: Int
+type User:
+  id: Int
+
+fn scan(users: [User], orders: [Order]) -> Int:
+  var total = 0
+  for u in users:
+    for o in orders:
+      if o.uid == u.id: total += o.cost
+  return total
+
+fn main():
+  var users: [User] = []
+  var orders: [Order] = []
+  for i in 0..10000: users.push(User(i))
+  for i in 0..30000: orders.push(Order(i % 10001, i % 77))
+  print("{scan(users, orders)}")

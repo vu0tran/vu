@@ -954,6 +954,9 @@ fn main(fs: Fs) throws:
   let back = fs.read("out.txt") else ""
 ```
 
+On Linux and macOS, `fs.read` may request kernel read-ahead on an already-open
+regular file of at least 4 MiB. It opens paths in program order.
+
 `fs.read` and `fs.write` can fail (missing file, no permission, a zero byte in the path), so
 they are handled like calls to a `throws` function: with `?`, `else` or `match`. So can
 `fs.list(dir)` (the names in a folder, sorted, each folder's ending in `/`), `fs.mkdir(path)` (with
@@ -1470,6 +1473,21 @@ function whose keys don't repeat pays a load and a branch a call from then on. `
 without. A loop on threads summing such a function over 400,000 keys, 20,000 distinct: 0.59 s and
 5.4 cpu-s uncached, 0.05 s and 0.28 cpu-s cached.
 
+For a small numeric record, Vu can use just the fields a pure function reads as
+its automatic cache key, including through simple calls to other pure functions.
+A changed field that the calculation ignores can then reuse the result. Passing
+the whole record to an unknown reader keeps all its fields in the key.
+
+The optimized `vu run` cache can remember a slow pure integer loop across runs.
+For example, `mix(19)` in `main` can reuse its answer if `mix` takes and returns
+one Int, makes no calls and takes at least 5 ms. Vu considers up to 16 literal
+inputs per eligible function. A dynamic argument outside that set is never stored
+on disk. This applies to single-threaded programs without foreign code using
+the launcher's own cached executable. The 128 slots are shared by all such
+functions. A changed build, missing entry or damaged cache causes recomputation.
+`VU_RUN_CACHE=off` disables the run cache, including this file. Standalone
+`vu build` binaries only use the in-memory cache.
+
 `--memo-train ARGS` builds the program with every function that can be cached counted, runs it with
 those arguments, and builds it again with a cache in front of the functions where the training run's
 repeated calls cost clearly more than looking them up: the calls that would have hit, times what they
@@ -1868,6 +1886,19 @@ before using these paths. See `bench/automatic/rows.vu` for examples.
 Both `vu build` and `vu run` consider them. Use `vu build --explain` to
 see what the compiler recognized. A runtime guard may still choose the
 original loop.
+
+```
+for user in users:
+  for order in orders:
+    if order.uid == user.id: total += order.cost
+```
+
+For repeated scans like this one, Vu can index an Int field and visit every
+matching row in its original order. A mutable search key keeps the ordinary scan.
+A loop such as `for word in words(text)` can stream a helper's result when its
+only statement returns `s.split()`, `s.split("::")`, `s.chars()` or `s.codes()`
+on a borrowed string parameter. The separator must be a nonempty literal when
+present. Early exits then skip creating the remaining pieces.
 
 On a native Linux build with a supported accelerator, Vu may try an
 independent wrapping integer loop on the GPU. The compiler times its own

@@ -1,0 +1,19 @@
+# attack: regular files around the read-ahead threshold with embedded NUL, overwrite and missing path
+# expect: output 12582912
+fn main(fs: Fs) throws:
+  let dir = fs.temp_dir()?
+  let path = dir + "/data"
+  var text = "x\0yz"
+  while text.len < 4194304: text += text
+  text += "!"
+  var bytes = 0
+  for size in [4194303, 4194304, 4194305]:
+    let expected = text[0..size]
+    fs.write(path, expected)?
+    let got = fs.read(path)?
+    if got != expected: panic("contents")
+    bytes += got.len
+  fs.remove(path)?
+  let gone = fs.read(path) else ""
+  fs.remove(dir)?
+  print("{bytes + gone.len}")
