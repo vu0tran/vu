@@ -34,6 +34,14 @@ one_run() {  # a test, its folder: writes the check's name, 0 or 1, and the deta
     got=$(cd "$d" && timeout 60 ./o 2>/dev/null); rc=$?
     if [ $rc -ne 0 ] || [ "$got" != "$want" ]; then bad="run $i: exit $rc, [$got]"; break; fi
   done
+  # The first spawn can now go straight to another thread. Exercise the
+  # queued writer on the same loop as main as well, reusing the binary.
+  if [ "$b" = 5805_blk_alone_with_queued_writer ] && [ -z "$bad" ]; then
+    got=$(cd "$d" && VU_THREADS=1 timeout 60 ./o 2>"$d/err"); rc=$?
+    if [ $rc -ne 0 ] || [ "$got" != "$want" ]; then
+      bad="single thread: exit $rc, [$got], $(head -c 200 "$d/err")"
+    fi
+  fi
   printf '%s\n%s\n%s\n' "$b ($ROUNDS rounds, TSan and optimized)" "$([ -z "$bad" ] && echo 0 || echo 1)" "$(echo "$bad" | tr '\n' ' ')" > "$d/res"
 }
 export -f one_build one_run; export VU ROUNDS ARCHER supp

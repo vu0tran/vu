@@ -753,7 +753,8 @@ let counts = from_json(text, {Str: [Int]}) else {}
   that many elements.
 - A struct is an object with its fields in order. A field that is missing is an error unless
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
-  twice must be valid both times, and the last one is kept.
+  twice must be valid both times, and the last one is kept. The decoder can predict the next
+  field even in indented input. It checks the complete name and colon before taking that path.
 - An enum variant without fields is a string (`"Dot"`); one with fields is an object with one
   key: `{"Rect": {"w": 2, "h": 3}}`. Variants are named without their module.
 - `nil` is `null`. A Float that is infinite or NaN is written as `null`; reading a number too
@@ -1058,9 +1059,11 @@ let l = net.tls_listen(8443, cert: cert_pem, key: key_pem)?
 
 `spawn f(args)` runs `f` as a new task: a lightweight thread. Tasks run on every core: there is
 one task thread per core the program may use (`VU_THREADS=n` sets the number), new tasks go to
-the threads in turn, and each task stays on its thread. A task runs until it waits for the network,
-a channel, a timer or a call that can block (below); then another task that's ready on that thread
-runs. Tasks share nothing but
+the threads in turn, counting main as the first task. With multiple threads, the first
+spawn is assigned to the next thread so it can run alongside main. An idle thread can
+take a task that hasn't started. Once running, a task stays on its thread. A task runs
+until it waits for the network, a channel, a timer or a call that can block (below).
+Then another task that's ready on that thread runs. Tasks share nothing but
 channels: the arguments move into the new task, so every
 parameter of `f` that isn't plain data or a capability must be `own`. (On macOS, at most 2 threads open a file or folder for `fs.read`
 or `fs.list` at once, since its kernel serializes `open`: `VU_OPEN_GATE=n` changes the number, 0 lifts it.) `f` returns nothing and
