@@ -7662,18 +7662,16 @@ fn loop_roots(g: G, v: Int) -> [Int]:
   return out
 
 fn lr_walk(g: G, v: Int, d: Int, var out: [Int]):
-  if v < 0: return
-  if d < 8 and g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
-    let r = soft_root(g, g.vars[v].lsrc)
-    var held = false
-    for sc in g.scopes:
-      for k in 0..sc.holds.len:
-        if sc.holds[k] == r and sc.hold_roots[k] >= 0:
-          held = true
-          lr_walk(g, sc.hold_roots[k], d + 1, &out)
-    if not held: lr_walk(g, r, d + 1, &out)
+  if v < 0 or d > 8: return
+  if g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
+    lr_walk(g, soft_root(g, g.vars[v].lsrc), d + 1, &out)
     return
-  if not has_int(out, v): out.push(v)
+  if has_int(out, v): return
+  out.push(v)
+  # (a struct holding views, hold_let: its fields point into the variables it holds them from)
+  for sc in g.scopes:
+    for k in 0..sc.holds.len:
+      if sc.holds[k] == v and sc.hold_roots[k] >= 0 and sc.hold_roots[k] != v: lr_walk(g, sc.hold_roots[k], d + 1, &out)
 
 # The soft entry just pushed in scope si: when its root is a for loop's element, more entries for the
 # same view under the variables that element's bytes may belong to (loop_roots), which may change
@@ -7901,12 +7899,24 @@ fn hold_code(g: G, si: Int, k: Int) -> Str:
     return "if (" + fl + ") {{ vu_own_strs((" + lv + ").data, (" + lv + ").len); " + fl + " = false; }}"
   return "if ((" + lv + ").cap < 0) " + lv + " = vu_str_dup(&" + lv + ");"
 
+# Held field k of scope si takes its own copies: first every view of it (a slice, a split, a strip,
+# lent pieces, a lent call's result, rooted at the holder under the field's path), which points into
+# the same bytes the field did, and those may be freed next (the text a loop's line came from)
+fn hold_emit(var g: G, si: Int, k: Int):
+  let h = g.scopes[si].holds[k]
+  let path = g.scopes[si].hold_paths[k] + ""
+  let st = g.steal + ""
+  g.steal = ""
+  soft_copy_at(&g, h, path)
+  g.steal = st
+  emit(&g, hold_code(g, si, k))
+
 # Variable v is about to be moved, replaced or changed anywhere: every field held in it, or holding
 # views into it, takes its own copies
 fn hold_own_var(var g: G, v: Int):
   for si in 0..g.scopes.len:
     for k in 0..g.scopes[si].holds.len:
-      if g.scopes[si].holds[k] == v or g.scopes[si].hold_roots[k] == v: emit(&g, hold_code(g, si, k))
+      if g.scopes[si].holds[k] == v or g.scopes[si].hold_roots[k] == v: hold_emit(&g, si, k)
 
 # A write to variable v under field path w (soft_path; ws: a callee's write paths under it, when
 # use_ws): the fields held in v that it may reach take their own copies, and so does every field
@@ -7921,7 +7931,7 @@ fn hold_own_write(var g: G, v: Int, w: Str, ws: [Str], use_ws: Bool):
           for x in ws:
             if not hit and soft_overlap(hp, w + x): hit = true
         else: hit = soft_overlap(hp, w)
-      if hit: emit(&g, hold_code(g, si, k))
+      if hit: hold_emit(&g, si, k)
 
 # Whether a field under path w of v may hold views (a Str moved out of it would take them along)
 fn hold_under(g: G, v: Int, w: Str) -> Bool:
@@ -21118,6 +21128,7 @@ fn vl_hold(var g: G, e: Node, t: Str, roots: [VlRoot], name: Str, line: Int) -> 
     g.scopes[si].soft_roots.push(r.root)
     g.scopes[si].soft_owns.push("#" + ot + "|" + mg(g, t))
     g.scopes[si].soft_paths.push("@" + r.path)
+    soft_chain(&g, si)
   return vc
 
 # let x = f(...) with a lending copy, the rest of the block only reading x (vl_lets): x is a lent view.
@@ -27989,6 +28000,28 @@ fn each_split(var g: G, n: Node) -> Bool:
   g.vars[vv].loopel = true
   g.vars[vv].lsrc = root
   emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
+  # (the piece points into the bytes the split reads, which may belong to a variable the loop doesn't
+  # freeze: `let text = big[0..n]` then `big = ...` in the body, or a held field's source. The piece
+  # is then a view of those variables, copied before one changes; the loop reads on from the text's
+  # own copy, which the same write makes)
+  if root >= 0 and kind != "codes" and not n.flag:
+    let lrs = loop_roots(g, vv)
+    var need = false
+    for r in lrs:
+      if r != root: need = true
+    if need:
+      let ot = tmp(&g)
+      emit(&g, "vu_str " + ot + " = {{0}};")
+      let ov = new_var(&g, "$", "Str", ot, "local", true, false, n.line)
+      order_push(&g, ov)
+      let si = g.scopes.len - 1
+      for r in lrs:
+        if r != root:
+          while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
+          g.scopes[si].softs.push(vv)
+          g.scopes[si].soft_roots.push(r)
+          g.scopes[si].soft_owns.push(ot + "")
+          g.scopes[si].soft_paths.push("?")
   hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
@@ -35063,7 +35096,9 @@ fn vp_prepare(var g: G, items: [Node]):
         g.vp_slices[id] = true
         idm[id] = true
       # (pure: its one list gets only those pieces and literal text, and no element is replaced)
-      if lists.len == 1 and vp_pure_ok(body, lists[0], idm): g.vp_pure[it.name] = true
+      # (and every return gives that list back: another return's list, `return [s + "!"]`, holds strings
+      # of its own, which only the full drop frees)
+      if lists.len == 1 and vp_pure_ok(body, lists[0], idm) and vp_rets_only(body, lists[0]): g.vp_pure[it.name] = true
 
 # The names of the body's `var w: [Str] = []` / `var w = [Str]()` lets (lists it may fill)
 fn vp_lists(e: Node, var out: [Str]):
@@ -35102,6 +35137,14 @@ fn vp_uses(e: Node, w: Str) -> Bool:
     return true
   for k in e.kids:
     if not vp_uses(k, w): return false
+  return true
+
+# Whether every return in e (outside closures) is `return w`
+fn vp_rets_only(e: Node, w: Str) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return true
+  if e.k == "return": return e.kids.len == 1 and vp_is(e.kids[0], w)
+  for k in e.kids:
+    if not vp_rets_only(k, w): return false
   return true
 
 fn vp_pure_ok(e: Node, w: Str, ids: {Int: Bool}) -> Bool:

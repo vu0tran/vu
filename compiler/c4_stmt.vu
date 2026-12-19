@@ -4513,6 +4513,7 @@ fn vl_hold(var g: G, e: Node, t: Str, roots: [VlRoot], name: Str, line: Int) -> 
     g.scopes[si].soft_roots.push(r.root)
     g.scopes[si].soft_owns.push("#" + ot + "|" + mg(g, t))
     g.scopes[si].soft_paths.push("@" + r.path)
+    soft_chain(&g, si)
   return vc
 
 # let x = f(...) with a lending copy, the rest of the block only reading x (vl_lets): x is a lent view.
@@ -11384,6 +11385,28 @@ fn each_split(var g: G, n: Node) -> Bool:
   g.vars[vv].loopel = true
   g.vars[vv].lsrc = root
   emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
+  # (the piece points into the bytes the split reads, which may belong to a variable the loop doesn't
+  # freeze: `let text = big[0..n]` then `big = ...` in the body, or a held field's source. The piece
+  # is then a view of those variables, copied before one changes; the loop reads on from the text's
+  # own copy, which the same write makes)
+  if root >= 0 and kind != "codes" and not n.flag:
+    let lrs = loop_roots(g, vv)
+    var need = false
+    for r in lrs:
+      if r != root: need = true
+    if need:
+      let ot = tmp(&g)
+      emit(&g, "vu_str " + ot + " = {{0}};")
+      let ov = new_var(&g, "$", "Str", ot, "local", true, false, n.line)
+      order_push(&g, ov)
+      let si = g.scopes.len - 1
+      for r in lrs:
+        if r != root:
+          while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
+          g.scopes[si].softs.push(vv)
+          g.scopes[si].soft_roots.push(r)
+          g.scopes[si].soft_owns.push(ot + "")
+          g.scopes[si].soft_paths.push("?")
   hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()

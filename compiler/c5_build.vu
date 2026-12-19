@@ -1404,7 +1404,9 @@ fn vp_prepare(var g: G, items: [Node]):
         g.vp_slices[id] = true
         idm[id] = true
       # (pure: its one list gets only those pieces and literal text, and no element is replaced)
-      if lists.len == 1 and vp_pure_ok(body, lists[0], idm): g.vp_pure[it.name] = true
+      # (and every return gives that list back: another return's list, `return [s + "!"]`, holds strings
+      # of its own, which only the full drop frees)
+      if lists.len == 1 and vp_pure_ok(body, lists[0], idm) and vp_rets_only(body, lists[0]): g.vp_pure[it.name] = true
 
 # The names of the body's `var w: [Str] = []` / `var w = [Str]()` lets (lists it may fill)
 fn vp_lists(e: Node, var out: [Str]):
@@ -1443,6 +1445,14 @@ fn vp_uses(e: Node, w: Str) -> Bool:
     return true
   for k in e.kids:
     if not vp_uses(k, w): return false
+  return true
+
+# Whether every return in e (outside closures) is `return w`
+fn vp_rets_only(e: Node, w: Str) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return true
+  if e.k == "return": return e.kids.len == 1 and vp_is(e.kids[0], w)
+  for k in e.kids:
+    if not vp_rets_only(k, w): return false
   return true
 
 fn vp_pure_ok(e: Node, w: Str, ids: {Int: Bool}) -> Bool:

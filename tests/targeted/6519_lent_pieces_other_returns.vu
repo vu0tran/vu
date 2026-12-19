@@ -1,0 +1,22 @@
+# attack: a tokenizer lending its pieces that also returns a literal list of built strings and another list with a non-empty start: its result is not dropped as all views (those strings leaked in 7a8da8c07; LeakSanitizer)
+# expect: output 100 fabcdef?abfabcdef?abfabcdef?abfabcdef?abfabcdef?abfabcdef?abfabcdef?abfabcdef?abfabcdef?abfabcdef?ab
+fn tok(s: Str, k: Int) -> [Str]:
+  var out: [Str] = []
+  if k == 1: return [s + "!", s + "?"]
+  var other = ["x" + s]
+  if k == 2:
+    other.push(s[0..2])
+    return other
+  for i in 0..s.len: out.push(s[i..i + 1])
+  return out
+
+fn main():
+  let line = "abcdef" + ""
+  var n = 0
+  var res = ""
+  for i in 0..30:
+    let t = tok(line, i % 3)
+    n += t.len
+    res += t[t.len - 1]
+    if n == -1: break
+  print("{n} {res}")

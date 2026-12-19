@@ -2461,18 +2461,16 @@ fn loop_roots(g: G, v: Int) -> [Int]:
   return out
 
 fn lr_walk(g: G, v: Int, d: Int, var out: [Int]):
-  if v < 0: return
-  if d < 8 and g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
-    let r = soft_root(g, g.vars[v].lsrc)
-    var held = false
-    for sc in g.scopes:
-      for k in 0..sc.holds.len:
-        if sc.holds[k] == r and sc.hold_roots[k] >= 0:
-          held = true
-          lr_walk(g, sc.hold_roots[k], d + 1, &out)
-    if not held: lr_walk(g, r, d + 1, &out)
+  if v < 0 or d > 8: return
+  if g.vars[v].kind == "ref" and g.vars[v].loopel and not g.vars[v].mutable and g.vars[v].lsrc >= 0:
+    lr_walk(g, soft_root(g, g.vars[v].lsrc), d + 1, &out)
     return
-  if not has_int(out, v): out.push(v)
+  if has_int(out, v): return
+  out.push(v)
+  # (a struct holding views, hold_let: its fields point into the variables it holds them from)
+  for sc in g.scopes:
+    for k in 0..sc.holds.len:
+      if sc.holds[k] == v and sc.hold_roots[k] >= 0 and sc.hold_roots[k] != v: lr_walk(g, sc.hold_roots[k], d + 1, &out)
 
 # The soft entry just pushed in scope si: when its root is a for loop's element, more entries for the
 # same view under the variables that element's bytes may belong to (loop_roots), which may change
@@ -2700,12 +2698,24 @@ fn hold_code(g: G, si: Int, k: Int) -> Str:
     return "if (" + fl + ") {{ vu_own_strs((" + lv + ").data, (" + lv + ").len); " + fl + " = false; }}"
   return "if ((" + lv + ").cap < 0) " + lv + " = vu_str_dup(&" + lv + ");"
 
+# Held field k of scope si takes its own copies: first every view of it (a slice, a split, a strip,
+# lent pieces, a lent call's result, rooted at the holder under the field's path), which points into
+# the same bytes the field did, and those may be freed next (the text a loop's line came from)
+fn hold_emit(var g: G, si: Int, k: Int):
+  let h = g.scopes[si].holds[k]
+  let path = g.scopes[si].hold_paths[k] + ""
+  let st = g.steal + ""
+  g.steal = ""
+  soft_copy_at(&g, h, path)
+  g.steal = st
+  emit(&g, hold_code(g, si, k))
+
 # Variable v is about to be moved, replaced or changed anywhere: every field held in it, or holding
 # views into it, takes its own copies
 fn hold_own_var(var g: G, v: Int):
   for si in 0..g.scopes.len:
     for k in 0..g.scopes[si].holds.len:
-      if g.scopes[si].holds[k] == v or g.scopes[si].hold_roots[k] == v: emit(&g, hold_code(g, si, k))
+      if g.scopes[si].holds[k] == v or g.scopes[si].hold_roots[k] == v: hold_emit(&g, si, k)
 
 # A write to variable v under field path w (soft_path; ws: a callee's write paths under it, when
 # use_ws): the fields held in v that it may reach take their own copies, and so does every field
@@ -2720,7 +2730,7 @@ fn hold_own_write(var g: G, v: Int, w: Str, ws: [Str], use_ws: Bool):
           for x in ws:
             if not hit and soft_overlap(hp, w + x): hit = true
         else: hit = soft_overlap(hp, w)
-      if hit: emit(&g, hold_code(g, si, k))
+      if hit: hold_emit(&g, si, k)
 
 # Whether a field under path w of v may hold views (a Str moved out of it would take them along)
 fn hold_under(g: G, v: Int, w: Str) -> Bool:
