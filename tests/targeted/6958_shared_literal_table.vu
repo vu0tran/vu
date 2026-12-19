@@ -1,0 +1,13 @@
+# attack: one immutable literal table read in a parallel loop and outside it, including split builds
+# expect: output cat0 doe0 hen3 17215
+const WORDS = ["cat", "doe", "fox", "hen", "ibis"]
+
+fn main():
+  let n = 4099
+  var rows: [Str] = []
+  for i in 0..n: rows.push("")
+  par for i in 0..n:
+    rows[i] = "{WORDS[i % WORDS.len]}{i % 7}"
+  var size = 0
+  for row in rows: size += row.len
+  print("{WORDS[0]}0 {rows[511]} {rows[n - 1]} {size}")

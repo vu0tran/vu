@@ -678,6 +678,18 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
+  # A split part only sees declarations of other parts' literals.
+  # Restate the layout of a nonempty static string table from agg_const
+  # so indexing and length checks still fold without a private header.
+  if not g.lean and g.literal_strings.len > 0:
+    var facts: [Str] = []
+    for table, _ in g.literal_strings:
+      let v = lookup(g, table)
+      if v >= 0 and g.vars[v].kind == "const" and g.agg_nodes[table].kids.len > 0:
+        let arr = "VCd_" + table
+        let ptr = "C_" + table
+        facts.push("if (" + ptr + "->len != (int64_t)(sizeof(" + arr + ") / sizeof(*" + arr + ")) || " + ptr + "->data != " + arr + ") __builtin_unreachable();")
+    for fact in facts: emit(&g, fact)
   if g.main_fn and g.const_decls.len > 0: emit(&g, "vu_consts_init();")
   for pa in params:
     if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
@@ -3015,10 +3027,10 @@ fn agg_const(var g: G, it: Node, cty: Str):
       g.const_decls.push("VU_G " + tc + " VC_" + name + ";")
     else:
       g.const_decls.push("VU_G " + ec + " const VCd_" + name + "[{elems.len}] VU_GI({{" + join(elems, ", ") + "}});")
-      # One backing array shared by the parts. Keep the small immutable
-      # header visible in each part so indexing and length checks fold.
-      g.const_decls.push("static const " + tc + " VC_" + name + " = {{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}};")
-      g.const_decls.push("static " + tc + " *const C_" + name + " = (" + tc + " *)&VC_" + name + ";")
+      # Keep one definition of the literal array, its immutable list
+      # header and its address across all parts of a split build.
+      g.const_decls.push("VU_G const " + tc + " VC_" + name + " VU_GI({{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}});")
+      g.const_decls.push("VU_G " + tc + " *const C_" + name + " VU_GI((" + tc + " *)&VC_" + name + ");")
       return
   else:
     # (used: a const that only other consts' values name is written here and never read, and gcc

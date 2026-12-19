@@ -15,8 +15,8 @@ wall time of three runs independently, plus the last run's peak memory.
 
 | Implementation | Retired instructions | Wall time | Peak |
 |---|---:|---:|---:|
-| Vu | 12.87 G | 2.02 s | 667 MB |
-| Rust | 26.80 G | 2.69 s | 794 MB |
+| Vu | 12.81 G | 1.81 s | 664 MB |
+| Rust | 26.87 G | 2.95 s | 797 MB |
 
 The first version of Vu ran this job in 45.4 G instructions. Earlier rounds
 reached 19.73 G and 16.35 G. All ten stage digests matched the Rust reference
@@ -29,9 +29,10 @@ invalidate a string borrowed from a different argument. The compiler now
 uses the same type test when finding owners and recording their field paths.
 This removed 108 repeated ownership tests in a single function that advances
 a numeric generator. A read from a constant list of literal strings has
-static bytes. Each part of a split build sees the list length and shares the
-same backing array. A short interpolated argument to a borrowed parameter
-can use a 128-byte buffer under the existing stack budget.
+static bytes. Parts of a split build share one header and backing array.
+The compiler retains the known length and data pointer for local checks.
+A short interpolated argument to a borrowed parameter can use a 128-byte
+buffer under the existing stack budget.
 
 **Tree traversal.** A recursive walk can pass the address of an immutable
 row to the branch that needs it, after the tag read checks the index. It
@@ -69,6 +70,14 @@ on 12,500 records including malformed input, escapes, duplicate keys,
 truncations and numeric limits. An additional 7,000 suffix cases agreed
 with Python, along with the standard regex suites. Local sanitizer runs
 on macOS did not check for leaks. Linux CI covers those.
+
+The first Linux gate detected more than one definition of an immutable
+list header in the split build of vgolint. The compiler now emits one
+shared definition. A first attempt with a macro collided with parameters
+of parallel loops, so the address keeps its own typed declaration. The
+unchanged vgolint check and the new parallel literal-table regression
+passed locally with the revised compiler. The latter passed in single-file
+and split builds and under sanitizers. GCC 14 reported no warnings.
 
 The independent audio renderer in [#230](https://github.com/vu0tran/vu/pull/230)
 used a median 3.9247 G instructions over five runs. Rust used 5.0378 G.
