@@ -1,0 +1,18 @@
+# attack: a partition (two outputs, each pushed on some passes) through a whitespace split, a batch at a time: each output gets its elements in order across the batches
+# expect: output 53336 106664 461612702
+fn val(w: Str) -> Int:
+  return int(w) else -1
+
+fn main():
+  var rows: [Str] = []
+  for i in 0..160000: rows.push("{i * 7919 % 100003}")
+  let text = " ".join(rows)
+  var good: [Int] = []
+  var bad: [Int] = []
+  for w in text.split():
+    if val(w) % 3 == 0: good.push(val(w) * 2)
+    else: bad.push(w.len)
+  var h = 0
+  for x in good: h = (h * 31 + x) % 1000000007
+  for x in bad: h = (h * 31 + x) % 1000000007
+  print("{good.len} {bad.len} {h}")

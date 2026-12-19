@@ -1,0 +1,25 @@
+# attack: a parallel filter through a split on a two-byte separator ("ab") whose pieces end in "a" and start with "b" ("xa" "ab" "b": the scan takes the first match), a batch at a time: each batch ends at a separator found as the whole split finds it
+# expect: output 503158811
+fn fold(s: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  return h
+
+fn bang(p: Str) -> Str:
+  return p + "!"
+
+fn main():
+  let kinds = ["xa", "b", "aab", "", "a", "ba"]
+  var h = 0
+  for n in [5, 65535, 65536, 65537, 140000]:
+    var pieces: [Str] = []
+    for i in 0..n:
+      if i % 7 == 0: pieces.push("")
+      else: pieces.push(kinds[i % 6] + "{i % 10}")
+    var text = "ab".join(pieces)
+    if n % 2 == 1: text += "ab"
+    var out: [Str] = []
+    for p in text.split("ab"):
+      if p.len != 1: out.push(bang(p))
+    h = (h * 1000003 + out.len * 7 + fold("|".join(out), 0)) % 1000000007
+  print("{h}")

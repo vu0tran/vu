@@ -1,0 +1,22 @@
+# attack: parallel maps through splits inside a par for's chunks (where they run as written, walking the split with no list) and on the loop's own thread, the same pieces either way
+# expect: output 5027120
+fn grow(l: Str, k: Int) -> Int:
+  return l.len + k
+
+fn one(k: Int) -> Int:
+  var rows: [Str] = []
+  for i in 0..20000 + k * 9000: rows.push("r{k}x{i}")
+  let text = "\n".join(rows)
+  var out: [Int] = []
+  for line in text.split("\n"): out.push(grow(line, k))
+  var s = 0
+  for x in out: s += x
+  return s
+
+fn main():
+  var res = [0] * 8
+  par for k in 0..8:
+    res[k] = one(k)
+  var t = 0
+  for x in res: t += x
+  print("{t}")

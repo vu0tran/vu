@@ -1,0 +1,26 @@
+# attack: a parallel filter through text.split("\n") (the list of pieces made a batch of 65536 at a time on several threads, walked with no list on one): sizes at the batch edges, a last empty piece, the pieces in order
+# expect: output 925945219
+fn tag(s: Str) -> Str:
+  return "{s.len}:{s}"
+
+fn fold(s: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  return h
+
+fn run(n: Int, nl: Bool) -> [Int]:
+  var parts: [Str] = []
+  for i in 0..n: parts.push("r{i % 97}k{i}")
+  var text = "\n".join(parts)
+  if nl: text += "\n"
+  var keep: [Str] = []
+  for line in text.split("\n"):
+    if line.len % 3 != 1: keep.push(tag(line))
+  return [keep.len, fold("|".join(keep), 0)]
+
+fn main():
+  var h = 0
+  for n in [10, 4097, 65535, 65536, 65537, 131072, 140001]:
+    for nl in [false, true]:
+      for x in run(n, nl): h = (h * 1000003 + x) % 1000000007
+  print("{h}")

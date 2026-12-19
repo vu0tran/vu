@@ -1,0 +1,24 @@
+# attack: a parallel filter that keeps the split's pieces themselves (views of the text, a batch's list of them gone after each batch), the text then replaced: what was kept must be the pieces the text had
+# expect: output 71818 911835880 gone
+fn fold(s: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  return h
+
+fn even(s: Str) -> Bool:
+  var n = 0
+  for i in 0..s.len: n += 1
+  return n % 2 == 0
+
+fn main():
+  var rows: [Str] = []
+  for i in 0..150000:
+    var v = ""
+    for k in 0..i % 5: v += "v"
+    rows.push("k{i}:{v}")
+  var text = "\n".join(rows)
+  var keep: [Str] = []
+  for line in text.split("\n"):
+    if even(line): keep.push(line)
+  text = "gone"
+  print("{keep.len} {fold("".join(keep), 0)} {text}")

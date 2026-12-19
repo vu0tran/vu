@@ -1724,6 +1724,41 @@ fn s_parmap(var g: G, n: Node) -> Bool:
   # (the selector is the form's last statement: after the variables of a value or ends computed first)
   let si = f.kids.len - 1
   if f.kids[si].kids[1].kids.len == 0: f.kids[si].kids[1].kids.push(pm_loop_of(n.kids[1].kids[0]))
+  # (a map through a text's split, `for x in T.split(SEP)`, its list made first by pm_bound: the list a
+  # batch of pieces at a time (spl_batch_core), and where the map can't use threads anyway (one thread,
+  # inside another parallel loop, a library's function that can fail) the loop as written, which walks
+  # the split with no list. The whole list was made first even on one thread: 24 bytes a line, 48 MB
+  # for 2M lines.)
+  let bt0 = spl_batch_text(f.kids[0])
+  if f.kids.len >= 2 and bt0 != "" and f.kids[0].name.startswith("parmap__X"):
+    let lpw = hdr_unwrap(n.kids[1].kids[0])
+    if lpw.k == "each" and lpw.kids.len == 2 and lpw.name != bt0 and not lfl_names(lpw.kids[1], bt0):
+      var rest: [Node] = []
+      for k in 1..f.kids.len: rest.push(copy_node(f.kids[k]))
+      g.splb_k = "G"
+      let bt = spl_batch_core(&g, f.kids[0], [], rest, n.line)
+      var sel = synth_node(&g, "if", n.line)
+      var c1 = synth_node(&g, "call", n.line)
+      var f1 = synth_node(&g, "name", n.line)
+      f1.name = "parmap__solo"
+      c1.kids.push(f1)
+      var c2 = synth_node(&g, "call", n.line)
+      var f2 = synth_node(&g, "name", n.line)
+      f2.name = "parmap__lib"
+      c2.kids.push(f2)
+      var oc = synth_node(&g, "bin", n.line)
+      oc.op = "or"
+      oc.kids.push(c1)
+      oc.kids.push(c2)
+      sel.kids.push(oc)
+      sel.kids.push(copy_node(n.kids[1]))
+      sel.kids.push(bt)
+      var ob = synth_node(&g, "block", n.line)
+      ob.kids.push(sel)
+      open(&g, "{{")
+      let dv = block(&g, ob, false)
+      close(&g)
+      return dv
   let lw = n.kids[1].kids[0]
   if lw.k == "if" and lw.op == "parmap":
     # (inside a library's function that can fail, whose panics go back to its caller, a map's chunks
