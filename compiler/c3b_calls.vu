@@ -1076,6 +1076,25 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       pre.push(ct(g, pt[1..pt.len - 1]) + " " + tb + "[{cnt}]; " + rs_call_code(&g, a, tb) + " " + ct(g, lt) + " " + th + " = {{ " + tb + ", {cnt}, {cnt} }};")
       codes[j] = "&" + th
       continue
+    elif a.k == "list" and tkind(g, pt) == "list" and lit_arg_et(&g, a, pt) != "":
+      # a list literal lent to this call ([a, b] to a parameter the function only borrows): its
+      # elements in a C array, stored in order, the list's header pointing at them, nothing to free,
+      # as a literal result above (lit_arg_et: plain elements or Str literals, within the budget)
+      let et = lit_arg_et(&g, a, pt)
+      let cnt = a.kids.len
+      # (the literal's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
+      if g.ety_on: ety_put(&g, a, pt)
+      g.stack_bytes += cnt * csize(g, et)
+      let lt = reg(&g, pt)
+      let tb = tmp(&g)
+      let th = tmp(&g)
+      var lc = ct(g, et) + " " + tb + "[{cnt}];"
+      for i in 0..cnt:
+        let ev = value(&g, a.kids[i], et)
+        lc += " " + tb + "[{i}] = " + ev.code + ";"
+      pre.push(lc + " " + ct(g, lt) + " " + th + " = {{ " + tb + ", {cnt}, {cnt} }};")
+      codes[j] = "&" + th
+      continue
     else:
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
       var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)

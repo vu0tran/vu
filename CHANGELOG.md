@@ -7,6 +7,88 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Int-key map header 152 -> 104 bytes, list literals lent to a call on the stack (vtsc -2% memory, bench/lib idmap -3.2% instructions)
+
+A look at where vtsc (the TypeScript checker in ts/, the heaviest Vu program) spends its time and
+memory, for fixes in the compiler and runtime that every program gets. vtsc's own source is
+unchanged.
+
+**Where it goes.** All 1,425 files of ts/vtests in one run (`--jobs 1`): 5.9 G instructions, 300 MB
+peak. macOS `sample` gives a flat profile: about 80% in vtsc's own functions and its C tables
+(ctab.h), Int-key map lookups 5-7%, opening and reading files a noticeable share, malloc about 2.4%.
+No Vu construct dominates: struct copies, enum and optional boxes, closure calls, bounds checks and
+drops are each under 1%. An instrumented build counted 1.07 M list literals made on the heap, 398 K
+list buffers allocated, 4.7 M Int-map finds, 279 K list grows and 346 K string grows. The 300 MB:
+two 42 MB node arrays vtsc reserves itself, its C tables (31 MB), a `{Int: {Int: Int}}` of scope
+names (10 MB, 2^16 buckets of a key and a 152-byte map header) and 25 K small Int-key maps, copies of
+the files' text (about 20 MB), and about 35 MB of large blocks macOS malloc keeps after they're freed
+(see below). Page faults are a real cost: each takes about 7 K kernel instructions, so the 19 K of a
+run are about 2% of its instructions, and 8% of one small file's.
+
+**Int-key map header, 152 -> 104 bytes** (rt/map_ic.c, map_io.c, c5_build.vu). The header of a
+`{Int: V}` map (and Byte, Bool keys, and sets of them) had fields that only one of its layouts ever
+reads. Now the dense layouts' bits share their place with the hashed table's control bytes, and the
+dense range and peak (dlo, dhi, dpeak) with the hashed countdowns (grow, dnext); dval and dstep,
+which always held ents and the size of a value, are gone, so a dense lookup indexes the values array
+with a constant stride. Every change of layout reads what it needs of the old layout before it
+writes the new one's fields (vu_mtodense, vu_mdpre, vu_mundense), and no longer writes grow or dnext
+into a dense map. The same size as the Str-key header.
+
+**List literals lent to a call** (call_args, c3b_calls.vu; lit_arg_et, c4_stmt.vu). `f([a, b, 7])`
+to a parameter f only borrows built the list on the heap (vu_litres), passed it, and freed it after
+the call. Now, when the elements are plain data (Int, Float, Bool, Byte, plain structs) or Str
+literals, 1 to 128 of them and within the function's stack budget, they go in a C array in the
+call's own block and the list's header points at it: nothing to allocate or free, as for a literal a
+function returns (rs_count). Elements are evaluated in order, before the call, as before. Lists
+passed to `own` parameters (and so `spawn`), `var` parameters, and literals of anything else are
+unchanged. vtsc makes 45% fewer heap literals (1.07 M -> 0.62 M); the rest are `var xs: [Int] = [x]`
+lists that grow, and lists pushed into other lists.
+
+Instructions and peak memory, min of 5 runs (min of 3 for bench/), same outputs (md5) everywhere:
+
+| program | before | after | change |
+|---|---:|---:|---:|
+| vtsc, ts/vtests (1,425 files, 1 job; 7 runs) | 6,124 M, 304 MB, 19.7 K faults | 6,104 M, 298 MB, 19.3 K faults | -0.3%, -2% memory |
+| vtsc, one file (accessor-variance) | 572.0 M, 96 MB | 571.8 M, 93 MB | -0.03%, -3% memory |
+| vlint -D all, ts/vtests + probes, 1 thread | 3,076 M, 91.4 MB | 3,062 M, 89.4 MB | -0.45%, -2% memory |
+| vknip (ts/vtests + probes copied into a project) | 535 M, 21.7 MB | 529 M, 21.9 MB | -1.2% (its runs vary) |
+| vgolint run --default=all, golint/tools/synth | 825.3 M, 72.3 MB | 824.9 M, 72.4 MB | -0.04% |
+| vuc check compiler/vuc.vu | 2,135.5 M | 2,136.2 M | +0.03% (noise) |
+| bench/lib idmap 2M | 366.0 M | 354.2 M | -3.2% (cycles -6%) |
+| bench/lib intmap 2M | 283.6 M | 277.5 M | -2.2% |
+| bench/lib, the other 10 | | | -0.37% to +0.05% |
+| bench/workloads (13 programs) | | | -0.33% to +0.42% (log_size; the same C but for the map header) |
+| bench/llm v2_vu (10 tasks, their largest generated input; wordfreq also on words.txt) | | | -0.8% to +0.35% (one +3.6% was noise: the C is the same, 9 runs give +0.04%) |
+
+**Attack rounds.** 1: map transitions with an order checksum, removes and put-backs, growth up and
+down, too sparse (6600), owned values, sets and copies (6601), list literal arguments of every plain
+element type, Str literals, structs, generics, interfaces, function values, recursion, a loop, a par
+loop and a 130-element literal (6602): found only a mistake of mine (Vu's `%` of a negative number is
+negative, Python's isn't). 2: element conversions, calls that print in order, a variable another
+argument changes (6603), maps made dense before a loop fills them, grown past the sample, a semi-join
+filter, colliding keys after a dense spell (6604), each layout change checked to happen with
+fprintf in the emitted C; type errors in literal arguments (12 programs) give the same messages as
+before: nothing. 3: a literal kept by a callee's copy, `while` conditions, if expressions, lambdas,
+`spawn` with a borrowed list (still rejected): nothing. 4 (tests/run_targeted.sh): one failure,
+834_opt_plain_struct_inline: a literal of plain structs lent to a function whose `[P]` parameter the
+struct-of-arrays rewrite splits. The rewrite reads each expression's type from the first pass, and
+the stack path skipped the literal's gen(), so the rewrite didn't see it and split the parameter but
+not the literal ("expected P_soa, found [P]"). The stack path now records the type as gen() does
+(ety_put, as stack_list_ok already did); 6605. Then run_targeted (2,322), run_split (2,436) and
+`CC=clang` run_mt (143) passed. Every program under ASan/UBSan with
+tests/try.sh, and its C audited with the gate's warnings.
+
+**Ideas that didn't pay, or were left.**
+- macOS malloc keeps freed large blocks resident ("MALLOC_LARGE (empty)" in vmmap): with
+  `MallocLargeCache=0` vtsc's peak fell 313 -> 283 MB. madvise(MADV_FREE) before free and
+  malloc_zone_pressure_relief changed nothing in a C test, and a zone of our own caches the same
+  way. vtsc, vlint and vknip build without carving, so their big buffers are malloc's; changing
+  that is the carving decision, which isn't this round's.
+- Int-map probing: Round 23B measured it on vtsc and kept nothing; the profile here agrees.
+- `var xs: [Int] = [x]` on the stack until it grows needs a list that knows its buffer isn't the
+  heap's (as strings do with a negative capacity); not done (vtsc's 600 K left are about 0.1%).
+- Freeing nothing at exit: vtsc's munmap of its tables is its own extern drop.
+
 ## Str-key maps: removes leave no stale slots, lookups without a stack frame (lru -9% instructions, Str-key ops -2 to -30%)
 
 A profile of bench/workloads/lru (a 5,000-key `{Str: Int}` cache that removes one key and adds one on

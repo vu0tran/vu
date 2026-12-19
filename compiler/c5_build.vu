@@ -4306,9 +4306,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       out.push("typedef struct vu_sh_" + sm + " vu_sh_" + sm + ";")
     elif tk == "map":
       let m = mg(g, t)
-      # (an Int, Byte or Bool key: the dense layouts' bits, value places, range and the most keys held, rt/map_ic.c)
+      # (an Int, Byte or Bool key: the dense layouts' bits, range and the most keys held, rt/map_ic.c; fields only
+      # one layout reads share their place with the other's, 104 bytes, as a Str key's)
       if map_key(t) == "Str": out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; }} " + m + ";")
-      else: out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ uint8_t dmode; bool sip; int64_t nidx; uint8_t *ctrl; ME_" + m + " *ents; int64_t dbase; uint64_t *bits; uint8_t *dval; int64_t dstep; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; int64_t grow, dlo, dhi, dpeak, dnext; }} " + m + ";")
+      else: out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ uint8_t dmode; bool sip; int64_t nidx; union {{ uint8_t *ctrl; uint64_t *bits; }}; ME_" + m + " *ents; int64_t dbase; int64_t nents, cap, live; uint32_t *idx; uint32_t *ord; union {{ struct {{ int64_t grow, dnext; }}; struct {{ int64_t dlo, dhi, dpeak; }}; }}; }} " + m + ";")
   # Plain-data types first (they contain only each other), each followed by its optional when that's
   # kept in place, which the other types may hold.
   var plain_opts: {Str: [Str]} = {}

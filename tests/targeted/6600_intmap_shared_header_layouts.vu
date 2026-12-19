@@ -1,0 +1,51 @@
+# attack: Int-key maps whose header shares places between layouts (ctrl/bits, grow+dnext/dlo+dhi+dpeak): every change of layout, with removes, put-backs, growth down and up, and a checksum of the order
+# expect: output 14262260300 442130339301 889761931253 344457711453 232660577237 759594815438 99088520638 983084573836 475622844837 785093221 40
+fn sig(m: {Int: Int}) -> Int:
+  var h = 7
+  var i = 1
+  for k, v in m:
+    h = ((h * 31 + k * 7 + v * 13 + i) % 1000000007 + 1000000007) % 1000000007
+    i += 1
+  return h * 1000 + m.len % 1000
+
+fn main():
+  var x = 12345
+  var out = ""
+  # values only (increasing keys), then a key below the first: dense with an order list
+  var a: {Int: Int} = {}
+  for i in 0..300: a[i * 2] = i
+  out += "{sig(a)} "
+  a[-5] = 1
+  out += "{sig(a)} "
+  # removes and keys put back (idx), then growth upward and downward
+  for i in 0..100: a.remove(i * 4)
+  for i in 0..50: a[i * 4] = i + 1000
+  a[700] = 3
+  a[-200] = 4
+  out += "{sig(a)} "
+  # too sparse: hashed for good
+  a[100000000] = 5
+  for i in 0..200: a[i * 1000003] = i
+  out += "{sig(a)} "
+  # random keys in a small range: hashed, then dense (vu_mdcheck), then sparse again
+  var b: {Int: Int} = {}
+  for r in 0..4:
+    for i in 0..400:
+      x = (x * 1103515245 + 12345) % 2147483648
+      let k = x % (500 * (r + 1)) - 100
+      if x % 7 == 0: b.remove(k)
+      else: b[k] = b.get(k, 0) + i
+    out += "{sig(b)} "
+  b[-9000000000] = 1
+  out += "{sig(b)} "
+  # a map of maps: headers as values, each through its own layouts
+  var mm: {Int: {Int: Int}} = {}
+  for i in 0..600:
+    x = (x * 1103515245 + 12345) % 2147483648
+    let o = x % 40
+    if not (o in mm): mm[o] = {}
+    mm[o][x % (30 + o * o * 50)] = i
+  var t = 0
+  for k, v in mm: t = (t * 17 + k + sig(v)) % 1000000007
+  out += "{t} {mm.len}"
+  print(out)

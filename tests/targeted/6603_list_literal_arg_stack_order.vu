@@ -1,0 +1,37 @@
+# attack: list literals lent on the stack whose elements convert (Int literals to Float and Byte), call functions that print (in order), or read a variable another argument changes
+# expect: output 3.5 313 123 45006 137 103 <1><2><3><4><6>
+fn ftot(xs: [Float]) -> Float:
+  var t = 0.0
+  for v in xs: t += v
+  return t
+
+fn bsum(xs: [Byte]) -> Int:
+  var n = 0
+  for b in xs: n = n * 7 + int(b)
+  return n
+
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for v in xs: t = t * 10 + v
+  return t
+
+fn noisy(var log: Str, n: Int) -> Int:
+  log += "<{n}>"
+  return n
+
+fn bump(xs: [Int], var x: Int) -> Int:
+  x += 100
+  return total(xs) + x
+
+fn two(a: [Int], b: [Int]) -> Int:
+  return total(a) * 1000 + total(b)
+
+fn main():
+  var log = ""
+  var x = 3
+  let r1 = ftot([1, 2, 0.5])
+  let r2 = bsum([1, 2, 250])
+  let r3 = total([noisy(&log, 1), noisy(&log, 2), noisy(&log, 3)])
+  let r4 = two([noisy(&log, 4), 5], [noisy(&log, 6)])
+  let r5 = bump([x, x + 1], &x)
+  print("{r1} {r2} {r3} {r4} {r5} {x} {log}")

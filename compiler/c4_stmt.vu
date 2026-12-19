@@ -11876,6 +11876,24 @@ fn stack_strs(st: Node) -> Bool:
     if not (x.k == "str" and all_text(x)): return false
   return true
 
+# A list literal passed to a parameter of list type pt that the function only borrows (call_args): the
+# element type when its elements may sit on the stack for the call, else "". Plain elements (as
+# stack_elem_type allows) or Str literals (never freed), 1 to 128 of them, at most 1 KB, and within the
+# function's stack budget. (vtsc: a million [a, b] arguments in a run over its tests, each made on the
+# heap and freed after the call.)
+fn lit_arg_et(var g: G, a: Node, pt: Str) -> Str:
+  if a.kids.len == 0 or a.kids.len > 128: return ""
+  var et = ""
+  var strs = true
+  for x in a.kids:
+    if not (x.k == "str" and all_text(x)): strs = false
+  if strs and pt == "[Str]": et = "Str"
+  else: et = stack_elem_type(&g, pt, a.kids)
+  if et == "" or et != pt[1..pt.len - 1]: return ""
+  let bytes = a.kids.len * csize(g, et)
+  if bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return ""
+  return et
+
 fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
   # (w = [n elements] or w = f(...) of n (rs_count): the elements written into w's own (stack_assign))
   if e.k == "assign" and e.op == "=" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == w:
