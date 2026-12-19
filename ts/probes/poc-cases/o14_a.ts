@@ -1,0 +1,14 @@
+export {};
+type T = { x?: { y?: { z: number } }; id: number };
+declare const t: T;
+declare const tu: T | undefined;
+declare const tv: T | undefined;
+const b1 = !tu || !tu.x || !t.x || !t.x.y;
+const b2 = !t.x || !t.x.y;
+const b3 = !tu || !tu.x || !tv || !tv.x;
+const b4 = !t.x || !t.x.y || !tu || !tu.x;
+const b5 = tu == null || tu.x == null || t.x == null || t.x.y == null;
+const b6 = tu && tu.x && t.x && t.x.y;
+const b7 = t.x && t.x.y && tu && tu.x;
+const b8 = !tu || !tu.x || x();
+declare function x(): boolean;

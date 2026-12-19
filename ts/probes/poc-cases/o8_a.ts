@@ -1,0 +1,11 @@
+export {};
+type O = { a?: { b?: number }; n: number };
+declare const o: O | undefined;
+declare const x: { y?: { z: number } } | undefined;
+const r1 = o && o.a && x && x.y;
+const r2 = (o || {}).a;
+const r3 = (o ?? {}).n;
+const r4 = ((o || {}).a || {}).b;
+const r5 = o && o.a && (x && x.y);
+const r6 = (o && o.a) && x && x.y;
+const r7 = x && x.y && x.y.z && o && o.a;
