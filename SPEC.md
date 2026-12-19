@@ -760,6 +760,11 @@ let counts = from_json(text, {Str: [Int]}) else {}
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
   twice must be valid both times, and the last one is kept. The decoder can predict the next
   field even in indented input. It checks the complete name and colon before taking that path.
+  A compact object in declaration order can take this shortcut for several fields in a row.
+  Whitespace, other keys and changes of order resume the ordinary decoder at the first difference.
+- When a helper returns an optional decoded value and a caller only reads it inside an
+  `if` binding, the compiler may borrow unescaped strings from the input for that block.
+  Retained strings remain valid after the input goes out of scope.
 - An enum variant without fields is a string (`"Dot"`); one with fields is an object with one
   key: `{"Rect": {"w": 2, "h": 3}}`. Variants are named without their module.
 - `nil` is `null`. A Float that is infinite or NaN is written as `null`; reading a number too

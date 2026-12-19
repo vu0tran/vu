@@ -1,0 +1,29 @@
+# attack: lend a nested JSON string for a read-only use in an iterator, keep it when returned or stored via an alias or a list, and decode an owned temporary
+# expect: output alpha:6 βeta:12 two last alpha βeta
+type Message:
+  label: Str
+  tags: [Str]
+
+fn parse(text: Str) -> Message?:
+  let msg = from_json(text, Message) else return nil
+  if msg.tags.len == 0: return nil
+  return msg
+
+fn summarize(data: Str, var out: [Str]):
+  for line in data.split("\n"):
+    if msg = parse(line):
+      var n = 0
+      for t in msg.tags: n += t.len
+      out.push("{msg.label}:{n}")
+  for line in data.split("\n"):
+    if msg = parse(line):
+      let tags = msg.tags
+      out.push(tags[tags.len - 1])
+  for line in data.split("\n"):
+    if msg = parse(line + ""):
+      out.push(msg.label)
+
+fn main() throws:
+  var out: [Str] = []
+  summarize(from_hex("7b226c6162656c223a22616c706861222c2274616773223a5b226f6e65222c2274776f225d7d0a7b226c6162656c223a22ceb2657461222c2274616773223a5b226e65775c6e6c696e65222c226c617374225d7d0a7b226c6162656c223a226f6d6974746564222c2274616773223a5b5d7d")?, &out)
+  print(" ".join(out))
