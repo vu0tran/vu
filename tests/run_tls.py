@@ -6,6 +6,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import select
 import threading
 import time
 
@@ -76,8 +77,8 @@ def tls_conn(port, host='localhost'):
 def recv_n(s, n):
     buf = b''
     while len(buf) < n:
-        # (the 3 MB check sends on another thread at the same time; Python's SSL socket then sometimes
-        # reports a read that would block (SSL_ERROR_WANT_READ) instead of waiting: read again)
+        # (Python's SSL socket can report a read that would block (SSL_ERROR_WANT_READ) instead of
+        # waiting: read again)
         try:
             d = s.recv(1 << 20)
         except (BlockingIOError, ssl.SSLWantReadError):
@@ -89,18 +90,35 @@ def recv_n(s, n):
     return buf
 
 
-def send_all(s, data):
-    # (sendall on one thread while another reads: Python's SSL socket then sometimes reports a write that
-    # would block (SSL_ERROR_WANT_WRITE, or BlockingIOError from sendall) instead of waiting, and the
-    # thread died with part of the data unsent: send the rest again)
+def echo_both(s, data):
+    # (sends and reads interleaved on one thread, the socket non-blocking: the server still gets writes
+    # while its replies wait to be read. Two threads on one SSL socket, as this check did before, isn't
+    # safe in Python: CPython crashed with SIGSEGV in CI (run_tls.sh exit 139 after every check passed).)
+    s.setblocking(False)
     view = memoryview(data)
-    while view:
+    back = bytearray()
+    deadline = time.time() + 60
+    while len(back) < len(data) and time.time() < deadline:
+        moved = False
+        if view:
+            try:
+                n = s.send(view[:1 << 16])
+                view = view[n:]
+                moved = n > 0
+            except (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError):
+                pass
         try:
-            n = s.send(view)
-        except (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError):
-            time.sleep(0.001)
-            continue
-        view = view[n:]
+            d = s.recv(1 << 20)
+            if not d:
+                break
+            back += d
+            moved = True
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            pass
+        if not moved:
+            select.select([s], [s] if view else [], [], 0.05)
+    s.settimeout(10)
+    return bytes(back)
 
 
 def quit_server(srv):
@@ -125,10 +143,7 @@ try:
     # 3 MB echoed while the client sends and reads at the same time
     data = os.urandom(3 << 20)
     s = tls_conn(srv.port)
-    t = threading.Thread(target=send_all, args=(s, data))
-    t.start()
-    back = recv_n(s, len(data))
-    t.join()
+    back = echo_both(s, data)
     check('3 MB echoed', back == data, f'{len(back)} bytes back')
     s.close()
 

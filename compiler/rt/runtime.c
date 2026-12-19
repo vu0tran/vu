@@ -2055,7 +2055,7 @@ __attribute__((noinline)) VU_ONCE void vu_bg_free(void *p) {
 #endif
 #endif
 static void vu_free_any(void *p);
-static void *vu_realloc_any(void *p, size_t n);
+VU_ONCE void *vu_realloc_any(void *p, size_t n);
 /* (every free and realloc after this point, in the runtime, its templates and the program: a carved
    buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
    call the C library's as (free) and (realloc), which these don't touch.) */
@@ -2421,7 +2421,9 @@ static void vu_free_any(void *p) {
     (free)(p);
 }
 /* realloc for any buffer: a carved one is moved to a malloc'd one, a big one (VU_BG) to another */
-static void *vu_realloc_any(void *p, size_t n) {
+VU_ONCE void *vu_realloc_any(void *p, size_t n);
+#ifndef VU_PART
+VU_ONCE void *vu_realloc_any(void *p, size_t n) {
 #ifdef VU_BG
     if (__builtin_expect(p != NULL && vu_bg_in(p), 0)) {
         if (vu_bg_extend(p, n)) return p;
@@ -2442,6 +2444,7 @@ static void *vu_realloc_any(void *p, size_t n) {
     }
     return (realloc)(p, n);
 }
+#endif
 #endif
 /* vu_lalloc and vu_lfree with their usual case (a buffer on, or room on, this thread's list) inlined,
    for the sites that run most: a list literal's buffer, a closure's environment and a list type's drop
@@ -3112,7 +3115,7 @@ static void vu_str_cat_int(vu_str *s, long long v) {
     if (v < 0) *--p = '-';
     s->len += n;
 }
-static char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
+VU_ONCE char *vu_shortest_to(double v, char *o);   /* (pow10.c) */
 /* A Float as vu_shortest writes it: straight into s's buffer when it has room for 40 bytes (a normal
    number), else through a buffer here (so that a new string's first allocation stays its size) */
 static void vu_str_cat_float(vu_str *s, double v) {
@@ -4678,12 +4681,15 @@ static bool vu_endswith(const vu_str *s, const vu_str *p) {
    substring search, which switches filters on repeated false matches.
    (That part out of line: with it inline, clang stopped inlining the whole helper, and a CSV split
    on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) */
-__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
+__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
     if (vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
     int64_t i = hit - s->data + 1;
     hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
     return hit ? (int64_t)(hit - s->data) : s->len;
 }
+#endif
 static inline __attribute__((always_inline)) int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
     if (sep->len > s->len - i) return s->len;
     const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
@@ -5728,7 +5734,9 @@ static inline int vu_str_cmp_from(const vu_str *a, const vu_str *b, int64_t d) {
 }
 /* p[0..n) (their .i index keys) put in the stable order of those strings, whose first d bytes are
    the same; t: room for n. */
-static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth) {
+VU_ONCE void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth);
+#ifndef VU_PART
+VU_ONCE void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth) {
     if (n <= 16 || depth > 32) {
         /* insertion, or a merge sort for a big group of long strings alike for 256+ bytes */
         if (n > 16) {
@@ -5772,6 +5780,7 @@ static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, in
         a = b;
     }
 }
+#endif
 /* Stable counting sort for large, low-cardinality string columns. One byte
    per row instead of two arrays of vu_kix. Borrow keys, never retain them
    across a move. A failed probe budget or a 65th key abandons the encoding
@@ -8845,8 +8854,10 @@ static void vu_open_leave(bool held) {
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
 #endif
-static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
-static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
+VU_ONCE bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err);
+#ifndef VU_PART
+VU_ONCE bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
@@ -8860,8 +8871,11 @@ static bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *e
     bool known = fstat(fd, &st) == 0;
     return vu_fs_read_fd(fd, p, known ? &st : NULL, out, err);
 }
+#endif
 /* The read itself, of fd opened from p (both given up here); st is fd's, or NULL */
-static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err) {
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
+#ifndef VU_PART
+VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err) {
     vu_str s = {0};
     struct stat st;
     if (pst) st = *pst;
@@ -8910,6 +8924,7 @@ static bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, 
     *out = s;
     return true;
 }
+#endif
 #ifdef VU_MT
 typedef struct { vu_cap fs; const vu_str *path; vu_str *out; vu_str *err; bool r; int fd; char *p; } vu_fs_read_job;
 #ifndef VU_READ_HERE
