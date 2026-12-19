@@ -1807,6 +1807,15 @@ static inline void *vu_cv_new(char **cur, char **end, int pool, int k, size_t si
 #ifndef VU_MD_KEEP
 #define VU_MD_KEEP ((size_t)1 << 16)
 #endif
+/* (how many buffers of class k a thread's list keeps before the older half goes to the shared list:
+   VU_MD_KEEP bytes, or 16 buffers when that is fewer. It was 64 at least, and a refill took 32: with a
+   pool of 10 threads each could hold 64 buffers of 16 KB, 1 MB, of every class it had used, while the
+   others carved more (bench/workloads/calc, 3 MB alive at once: 14 MB resident on 10 threads, 9 MB with
+   16); a thread working with up to 8 at once still never takes the lock) */
+static inline int64_t vu_md_lim(size_t sz) {
+    int64_t lim = (int64_t)(VU_MD_KEEP / sz);
+    return lim < 16 ? 16 : lim;
+}
 static inline int vu_md_class(size_t n) {   /* (256 < n <= VU_MD_MAX) */
     size_t s = n - 1;
     int e = 63 - __builtin_clzll((unsigned long long)s);
@@ -1835,7 +1844,10 @@ __attribute__((noinline)) VU_ONCE void *vu_md_alloc(size_t n, int64_t *real) {
         if (p) {
             void *q;
             memcpy(&q, p, sizeof(void *));
-            for (int i = 0; i < 31 && q; i++) {
+            /* (half a full list at most, the one returned included: what a full list's give leaves) */
+            int64_t take = vu_md_lim(vu_md_size(k)) / 2 - 1;
+            if (take > 31) take = 31;
+            for (int64_t i = 0; i < take && q; i++) {
                 void *nx;
                 memcpy(&nx, q, sizeof(void *));
                 memcpy(q, &sp->mfree[k], sizeof(void *));
@@ -1862,14 +1874,13 @@ static void vu_md_free(void *p, int k) {
     size_t sz = vu_md_size(k);
     vu_spool *sp = vu_sp_p();
 #ifdef VU_CV_MT
-    /* (a list keeps VU_MD_KEEP bytes or 64 buffers, whichever is more, so always more than the 32 a
-       refill takes; past that, the older half goes, under one lock, and the newer half stays. Before,
+    /* (a list keeps vu_md_lim's buffers, so always more than a refill takes; past that, the older half
+       goes, under one lock, and the newer half stays. Before,
        the whole list went at VU_MD_KEEP bytes, four 16 KB buffers: a thread working with four or five
        of them gave them all away and took them back on its next allocations, a lock each time, and
        calc's parallel evaluation spent a third of its time waiting on that lock, 4.04G -> 4.46G
        instructions, 8 -> 14 MB.) */
-    int64_t lim = (int64_t)(VU_MD_KEEP / sz);
-    if (lim < 64) lim = 64;
+    int64_t lim = vu_md_lim(sz);
     if (__builtin_expect(sp->mnum[k] >= lim, 0)) {
         int64_t keep = lim / 2;
         void *last = sp->mfree[k], *nx;
@@ -4896,6 +4907,65 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = end < s->len ? end + sep->len : -1;
     return true;
 }
+/* A split walked in batches by a parallel loop (spl_batch in the compiler): where the n-th piece from
+   pos ends (the piece that starts at pos counted first), or s's end when fewer are left. s[pos..end]
+   split the same way gives exactly those pieces; the next batch starts past the separator at end. For
+   sep NULL (words), pos may be in the whitespace before a word. A text too short to hold n pieces
+   (n words take 2n - 1 bytes, n pieces n - 1 separators) is one batch, with no scan. */
+static int64_t vu_split_bend(const vu_str *s, const vu_str *sep, int64_t pos, int64_t n, int line) {
+    if (pos >= s->len) return s->len;
+    int64_t k = 0;
+    if (!sep) {
+        if (s->len - pos < 2 * n - 1) return s->len;
+        /* (pos is 0 or just past a word: the words' starts, a byte that isn't whitespace after one that
+           is, counted 1 KB at a time as vu_split_count does, then found a byte at a time) */
+        const uint8_t *d = s->data;
+        int64_t need = n, i = pos + 1;
+        if (!vu_is_ws(d[pos]) && --need == 0) i = pos;
+        else {
+            while (s->len - i >= 1024) {
+                vu_b16 acc = vu_b16_splat(0);
+                for (int b = 0; b < 64; b++)
+                    acc -= vu_ws_mask(vu_b16_load(d + i + 16 * b - 1)) & ~vu_ws_mask(vu_b16_load(d + i + 16 * b));
+                int64_t m = vu_b16_sum(acc);
+                if (m >= need) break;
+                need -= m;
+                i += 1024;
+            }
+            for (; i < s->len; i++)
+                if (vu_is_ws(d[i - 1]) && !vu_is_ws(d[i]) && --need == 0) break;
+            if (i >= s->len) return s->len;
+        }
+        return vu_ws_skip(d, i, s->len, false);   /* (the n-th word's end) */
+    }
+    if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
+    if (s->len - pos < (n - 1) * sep->len) return s->len;
+    if (sep->len == 1) {
+        /* (one byte: the n-th one from pos, counted 1 KB at a time, then found a byte at a time; a call
+           a piece cost 2M lines of 72 MB about 20 ms on the loop's thread: 0.15 s on 10 threads, 0.13 so) */
+        const uint8_t *d = s->data;
+        uint8_t c = sep->data[0];
+        vu_b16 cc = vu_b16_splat(c);
+        int64_t i = pos, need = n;
+        while (s->len - i >= 1024) {
+            vu_b16 acc = vu_b16_splat(0);
+            for (int b = 0; b < 64; b++) acc -= (vu_b16)(vu_b16_load(d + i + 16 * b) == cc);
+            int64_t m = vu_b16_sum(acc);
+            if (m >= need) break;
+            need -= m;
+            i += 1024;
+        }
+        for (; i < s->len; i++)
+            if (d[i] == c && --need == 0) return i;
+        return s->len;
+    }
+    int64_t i = pos;
+    for (;;) {
+        int64_t end = vu_split_end(s, sep, i);
+        if (++k >= n || end >= s->len) return end;
+        i = end + sep->len;
+    }
+}
 /* A piece of s as its place in it (spl_inline in the compiler): start << 32 | length when the start is
    under 2^31 and the length under 2^32, else the start alone with the top bit set, the end found again
    when it's asked for (vu_span_hi: a text of 2 GB or more) */
@@ -7404,7 +7474,7 @@ VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
         vu_top = top;
 #endif
         __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
-        j->fc = c0;
+        __atomic_store_n(&j->fc, c0, __ATOMIC_RELAXED);   /* (two of a pool's chunks may fail at once) */
         __atomic_store_n(&j->failed, 1, __ATOMIC_RELEASE);
         vu_ps_p()->rt_caught = true;
         return;
@@ -7452,7 +7522,7 @@ VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
         /* (in order, here: chunk fc failed. The chunks up to it run again as the loop as written would
            (vu_rt_det): its panic is the loop's, and the loop as written, which may make its calls on
            the pool (a pipeline), won't wait behind a later pass that never ends) */
-        if (how < 2) { vu_ap_job a = {0}; a.rt = &j; vu_rt_det(&a, j.fc); }
+        if (how < 2) { vu_ap_job a = {0}; a.rt = &j; vu_rt_det(&a, __atomic_load_n(&j.fc, __ATOMIC_RELAXED)); }
         vu_red_failed = true;
     }
     else if (s && how) vu_rsite_note(s, how == 2, dt, cnt, np);

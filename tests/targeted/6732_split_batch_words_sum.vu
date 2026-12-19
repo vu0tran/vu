@@ -1,0 +1,38 @@
+# attack: an Int sum through a whitespace split with statements between the split and the loop (sps_inline), a batch of words at a time: runs of mixed whitespace across the batch edges, leading and trailing whitespace, no words, words of 1,500 bytes and whitespace runs of 1,100 across the 1 KB blocks the end of a batch is counted in
+# expect: output 657248508
+fn score(w: Str) -> Int:
+  var s = 0
+  for i in 0..w.len: s = (s * 3 + int(w[i])) % 1000000007
+  return s
+
+fn run(n: Int) -> Int:
+  let ws = [" ", "\t", "\n  ", "   ", " \r\n"]
+  var text = "  " if n % 2 == 0 else ""
+  for i in 0..n: text += "w{i % 1000}" + ws[i % 5]
+  let toks = text.split()
+  var total = 0
+  var count = 0
+  for t in toks: total += score(t)
+  for t in text.split(): count += 1
+  return total + count
+
+fn long_run(n: Int) -> Int:
+  var text = ""
+  for i in 0..n:
+    let wl = 1500 if i % 100 == 7 else i % 9 + 1
+    let sp = 1100 if i % 97 == 3 else i % 3 + 1
+    let c = chr(97 + i % 26)
+    for k in 0..wl: text += c
+    for k in 0..sp: text += " " if k % 2 == 0 else "\n"
+  let toks = text.split()
+  var total = 0
+  for t in toks: total += score(t)
+  return total + toks.len
+
+fn main():
+  var h = 0
+  for n in [0, 1, 65535, 65536, 65537, 200001]:
+    h = (h * 1000003 + run(n)) % 1000000007
+  for n in [65536, 65537, 140000]:
+    h = (h * 1000003 + long_run(n)) % 1000000007
+  print("{h}")

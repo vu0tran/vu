@@ -1,0 +1,14 @@
+# attack: strings of 300 B to 16 KB (medium buffers, in size classes) made by a parallel map on the pool's threads and freed on the main thread, 40 rounds: each thread's lists keep 16 buffers of a class (or 64 KB) and hand the rest on, refills of half that; the strings' bytes as made
+# expect: output 140676562
+fn mk(i: Int, r: Int) -> Str:
+  var s = ""
+  for k in 0..300 + (i * 37 + r) % 16000: s += "x"
+  return s + "{i}"
+
+fn main():
+  var h = 0
+  for r in 0..40:
+    var strs: [Str] = []
+    for i in 0..5000: strs.push(mk(i, r))
+    for s in strs: h = (h * 31 + s.len + int(s[s.len - 1])) % 1000000007
+  print("{h}")

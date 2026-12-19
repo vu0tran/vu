@@ -1,0 +1,26 @@
+# attack: a filter through a split whose test and value call closures capturing a local limit (run as written), beside the same filter with functions given the limit (parallel, a batch of pieces at a time): the same values in the same order
+# expect: output 75000 45881602 75000 45881602
+fn key2(l: Str, lim: Int) -> Bool:
+  return (int(l.split(",")[0]) else 99) < lim
+
+fn val2(l: Str) -> Int:
+  return (int(l.split(",")[1]) else 0) * 3
+
+fn main():
+  var rows: [Str] = []
+  for i in 0..150000: rows.push("{i % 50},{i}")
+  let text = "\n".join(rows)
+  let lim = 25
+  let key = fn(l: Str) => int(l.split(",")[0]) else 99
+  let val = fn(l: Str) => (int(l.split(",")[1]) else 0) * 3
+  var out: [Int] = []
+  for l in text.split("\n"):
+    if key(l) < lim: out.push(val(l))
+  var s = 0
+  for x in out: s = (s * 31 + x) % 1000000007
+  var out2: [Int] = []
+  for l in text.split("\n"):
+    if key2(l, lim): out2.push(val2(l))
+  var s2 = 0
+  for x in out2: s2 = (s2 * 31 + x) % 1000000007
+  print("{out.len} {s} {out2.len} {s2}")

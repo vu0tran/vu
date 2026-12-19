@@ -1,0 +1,33 @@
+# attack: a parallel filter with a continue, through lines_of's split with a truncate whose test doesn't read the list (text.endswith), a batch at a time: the continue skips to the next piece of the batch, the truncate drops the last piece of the last batch only; an empty text
+# expect: output 724286689
+fn fold(s: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  return h
+
+fn hash(l: Str) -> Str:
+  return l + "#"
+
+fn lines_of(text: Str) -> [Str]:
+  var lines = text.split("\n")
+  if text.endswith("\n"): lines.truncate(lines.len - 1)
+  return lines
+
+fn run(text: Str) -> [Int]:
+  var out: [Str] = []
+  let lines = lines_of(text)
+  for l in lines:
+    if l.len % 4 == 1: continue
+    out.push(hash(l))
+  return [out.len, fold("".join(out), 0)]
+
+fn main():
+  var h = 0
+  for n in [0, 1, 70000, 140001]:
+    for nl in [false, true]:
+      var rows: [Str] = []
+      for i in 0..n: rows.push("q{i}")
+      var text = "\n".join(rows)
+      if nl: text += "\n"
+      for x in run(text): h = (h * 1000003 + x) % 1000000007
+  print("{h}")

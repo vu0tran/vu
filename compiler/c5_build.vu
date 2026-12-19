@@ -521,6 +521,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # the copies and functions this one makes)
   let pi = g.pre_cur
   g.pre_cur = -1
+  g.splb_n = 0   # (and split batches, spl_batch_core)
   g.tmpn = 0   # (temporaries are numbered within a function, so a change to one leaves the others' C as it was)
   # (and the names it makes for C of its own: fname_seq)
   let s_fcur = g.fcur
@@ -5612,8 +5613,11 @@ fn lfl_inline(var g: G, var items: [Node]):
   if g.split_user: return
   # (VU_WORKLOAD=off: the lists as written, as for stream_pair in c4_stmt.vu)
   if g.workload_off: return
+  g.splb_k = "L"
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): lfl_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1):
+      g.splb_n = 0
+      lfl_block(&g, &items[i].kids[1])
 
 # T.len == 0 or T.endswith(SEP)
 fn lfl_ends_cond(var g: G, t: Str, sep: Node, line: Int) -> Node:
@@ -6104,9 +6108,145 @@ fn spl_solo(var g: G, solo: [Node], orig: [Node], line: Int) -> Node:
   for x in solo: a.kids.push(copy_node(x))
   n.kids.push(a)
   var b = synth_node(&g, "block", line)
-  for x in orig: b.kids.push(copy_node(x))
+  let bt = spl_batch(&g, orig, line)
+  if bt.k != "":
+    for x in bt.kids: b.kids.push(copy_node(x))
+  else:
+    for x in orig: b.kids.push(copy_node(x))
   n.kids.push(b)
   return n
+
+# A split's pieces a batch at a time for a parallel loop over them. The list of all of a text's pieces
+# was made at once for the parallel form, 24 bytes a piece while the loop runs: bench/llm's brackets,
+# 383,160 lines, 9 MB of resident memory on one thread and 25 MB on two or more. Now the list holds
+# SPL_B pieces at most, and the parallel form runs once a batch, in order:
+#   var P = 0
+#   var M = true
+#   while M:
+#     let E = parmap__splitend(T, P, SEP)       (where the SPL_B-th piece from P ends, or T's end)
+#     M = E < T.len
+#     let S = T[P..E]                            (a view: its split gives exactly those pieces)
+#     let LS = S.split(SEP)                      (or var, as written)
+#     if not M: <the truncate as written>        (lfl_inline's: the last piece is the last batch's)
+#     <the parallel form over LS, as written>
+#     P = E + SEP.len                            (past the separator; words: from E)
+# The same passes in the same order over the same pieces, each batch's outputs pushed after the one
+# before's. Only for forms whose loop has no break (a break would leave the batch, not the loop): maps
+# and filters, pipelines, Int sums (searches stay as they are), a body that doesn't name T, and a
+# separator that is a literal (or none). blank_node() when it doesn't apply.
+const SPL_B = 65536
+
+fn spl_batch(var g: G, orig: [Node], line: Int) -> Node:
+  if orig.len < 2 or orig.len > 3: return blank_node()
+  let st = orig[0]
+  let t = spl_batch_text(st)
+  if t == "": return blank_node()
+  let form = orig[orig.len - 1]
+  if not spl_batch_form(form): return blank_node()
+  let lp = hdr_unwrap(form)
+  if lp.k != "each" or lp.kids.len != 2 or lp.name == t or lfl_names(lp.kids[1], t) or has_kind(lp.kids[1], "break"): return blank_node()
+  var tr: [Node] = []
+  if orig.len == 3: tr.push(copy_node(orig[1]))
+  return spl_batch_core(&g, st, tr, [copy_node(form)], line)
+
+# The text T of `let LS = T.split(SEP)` (SEP a non-empty literal, or none) when spl_batch_core can
+# walk it a batch at a time, else ""
+fn spl_batch_text(st: Node) -> Str:
+  if st.k != "let" or st.kids.len != 1 or st.name == "": return ""
+  let e = st.kids[0]
+  if e.k != "call" or e.kids.len > 2 or e.kids[0].k != "field" or e.kids[0].name != "split" or e.kids[0].kids.len != 1 or e.kids[0].kids[0].k != "name": return ""
+  if e.kids.len == 2:
+    let a = e.kids[1]
+    if a.k != "arg" or a.name != "" or a.kids.len != 1: return ""
+    let sep = a.kids[0]
+    if sep.k != "str" or not all_text(sep) or text_of(sep) == "": return ""
+  if e.kids[0].kids[0].name == st.name: return ""
+  return e.kids[0].kids[0].name + ""
+
+# The while loop above around split let st (spl_batch_text's), the truncate tr (none, or lfl_inline's,
+# run on the last batch) and the statements body, which read the batch's list (st's name)
+fn spl_batch_core(var g: G, st: Node, tr: [Node], body: [Node], line: Int) -> Node:
+  let e = st.kids[0]
+  let t = e.kids[0].kids[0].name + ""
+  var seplen = 0
+  if e.kids.len == 2: seplen = text_of(e.kids[1].kids[0]).len
+  # (numbered within the function and the pass, in source order: the same in a build in parts, and
+  # an edit elsewhere leaves this function's names, and its C, as they were)
+  let n = "{g.splb_k}{g.splb_n}"
+  g.splb_n += 1
+  let pn = "splb__P{n}"
+  let mn = "splb__M{n}"
+  let en = "splb__E{n}"
+  let sn = "splb__S{n}"
+  var blk = anode("block", line)
+  blk.kids.push(alet(pn, true, ai(0, line), line))
+  var tru = anode("bool", line)
+  tru.flag = true
+  blk.kids.push(alet(mn, true, tru, line))
+  var wl = anode("while", line)
+  wl.kids.push(an(mn, line))
+  var wb = anode("block", line)
+  var eargs = [an(t, line), an(pn, line)]
+  if e.kids.len == 2: eargs.push(copy_node(e.kids[1].kids[0]))
+  wb.kids.push(alet(en, false, pm_call("parmap__splitend", eargs, line), line))
+  var tl = anode("field", line)
+  tl.name = "len"
+  tl.kids.push(an(t, line))
+  wb.kids.push(aasg("=", an(mn, line), ab("<", an(en, line), tl, line), line))
+  var sl = anode("slice", line)
+  sl.kids.push(an(t, line))
+  sl.kids.push(an(pn, line))
+  sl.kids.push(an(en, line))
+  wb.kids.push(alet(sn, false, sl, line))
+  var b0: [Node] = []
+  for x in wb.kids: b0.push(copy_node(x))
+  for i in 0..b0.len: renumber(&g, &b0[i])
+  wb.kids = b0
+  # (the let as written, its text the batch's view: the ids of what was moved are kept, lsh_ids)
+  var st2 = copy_node(st)
+  st2.kids[0].kids[0].kids[0].name = sn
+  wb.kids.push(st2)
+  for x in tr:
+    var gi = anode("if", line)
+    var nt = anode("un", line)
+    nt.op = "not"
+    nt.kids.push(an(mn, line))
+    gi.kids.push(nt)
+    var gb = anode("block", line)
+    gb.kids.push(copy_node(x))
+    g.synth -= 1
+    gb.id = g.synth
+    gi.kids.push(gb)
+    renumber(&g, &gi.kids[0])
+    g.synth -= 1
+    gi.id = g.synth
+    wb.kids.push(gi)
+  for x in body: wb.kids.push(copy_node(x))
+  var nx = aasg("=", an(pn, line), ab("+", an(en, line), ai(seplen, line), line), line)
+  renumber(&g, &nx)
+  wb.kids.push(nx)
+  g.synth -= 1
+  wb.id = g.synth
+  wl.kids.push(wb)
+  g.synth -= 1
+  wl.id = g.synth
+  g.synth -= 1
+  wl.kids[0].id = g.synth
+  blk.kids.push(wl)
+  renumber(&g, &blk.kids[0])
+  renumber(&g, &blk.kids[1])
+  g.synth -= 1
+  blk.id = g.synth
+  return blk
+
+# Whether a parallel form (maybe around another) is one spl_batch can run a batch at a time: a map or
+# filter, a pipeline or an Int sum, not a search
+fn spl_batch_form(e: Node) -> Bool:
+  if e.k == "if" and e.op == "parmap":
+    if e.name2 != "" and e.name2 != "pipe" and e.name2 != "red": return false
+    if e.kids.len >= 2 and e.kids[1].k == "block" and e.kids[1].kids.len == 1: return spl_batch_form(e.kids[1].kids[0])
+    return false
+  return e.k == "each"
 
 # A split walked once by a for loop, with statements between that name neither the list nor the text
 # (stream_pair in c4_stmt.vu streams the loop right after the split; this one runs after stx_inline,
@@ -6122,8 +6262,11 @@ fn spl_solo(var g: G, solo: [Node], orig: [Node], line: Int) -> Node:
 fn sps_inline(var g: G, var items: [Node]):
   if g.workload_off: return
   if g.split_user: return
+  g.splb_k = "S"
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1): sps_block(&g, &items[i].kids[1])
+    if items[i].k == "fn" and items[i].kids.len >= 2 and rw_may(g, i, 1):
+      g.splb_n = 0
+      sps_block(&g, &items[i].kids[1])
 
 fn sps_block(var g: G, var b: Node):
   for j in 0..b.kids.len: sps_block(&g, &b.kids[j])

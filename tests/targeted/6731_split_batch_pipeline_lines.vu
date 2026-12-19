@@ -1,0 +1,41 @@
+# attack: a pipeline (a pure call on every line, folded in order) through lines_of's split and its truncate of a last empty line, a batch at a time: the truncate on the last batch only, at the batch edges, with empty lines
+# expect: output 912546073
+fn check(line: Str) -> Int:
+  var s = 0
+  for i in 0..line.len: s = (s * 7 + int(line[i])) % 10007
+  return s
+
+fn lines_of(text: Str) -> [Str]:
+  var lines = text.split("\n")
+  if lines.len > 0:
+    if lines[lines.len - 1] == "": lines.truncate(lines.len - 1)
+  return lines
+
+fn run(text: Str) -> Int:
+  var g = 0
+  var n = 0
+  let lines = lines_of(text)
+  for line in lines:
+    g = (g * 31 + check(line)) % 1000000007
+    n += 1
+  return (g * 7 + n) % 1000000007
+
+fn piece(i: Int, blank: Bool) -> Str:
+  if blank and i % 5 == 0: return ""
+  var s = "("
+  for k in 0..i % 4: s += "["
+  s += "{i}"
+  for k in 0..i % 3: s += "]"
+  return s + ")"
+
+fn main():
+  var h = 0
+  for n in [3, 65535, 65536, 65537, 131073]:
+    for nl in [false, true]:
+      for blank in [false, true]:
+        var parts: [Str] = []
+        for i in 0..n: parts.push(piece(i, blank))
+        var text = "\n".join(parts)
+        if nl: text += "\n"
+        h = (h * 1000003 + run(text)) % 1000000007
+  print("{h}")

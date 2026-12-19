@@ -1,0 +1,27 @@
+# attack: a parallel map through a split on "\r\n" with pieces that end in "\r" (a "\r\r\n" run: the separator found after the first "\r"), a text ending in a lone "\r", piece counts that are exact multiples of a batch (65,536 and 131,072) and one past
+# expect: output 541591649
+fn fold(s: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  return h
+
+fn desc(p: Str) -> Str:
+  if p.len == 0: return "0-"
+  return "{p.len}" + p[p.len - 1..p.len]
+
+fn main():
+  var res: [Int] = []
+  for n in [65536, 131072, 131073]:
+    for tail in ["", "\r\n", "\r"]:
+      var parts: [Str] = []
+      for i in 0..n:
+        if i % 11 == 0: parts.push("c{i}\r")
+        else: parts.push("c{i}")
+      let text = "\r\n".join(parts) + tail
+      var out: [Str] = []
+      for p in text.split("\r\n"): out.push(desc(p))
+      res.push(out.len)
+      res.push(fold(",".join(out), 0))
+  var h = 0
+  for x in res: h = (h * 1000003 + x) % 1000000007
+  print("{h}")

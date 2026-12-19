@@ -1,0 +1,14 @@
+# attack: a parallel map through a split whose body reads the text itself (text.len): left out of the batches, the loop still gives every piece in order
+# expect: output 100000 684790000
+fn mix(a: Int, b: Int) -> Int:
+  return a * 1000 + b % 997
+
+fn main():
+  var rows: [Str] = []
+  for i in 0..100000: rows.push("n{i}")
+  let text = "\n".join(rows)
+  var out: [Int] = []
+  for line in text.split("\n"): out.push(mix(line.len, text.len))
+  var s = 0
+  for x in out: s = (s + x) % 1000000007
+  print("{out.len} {s}")
