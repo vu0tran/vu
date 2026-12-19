@@ -5231,6 +5231,14 @@ Attack rounds:
    headers over 8 KB, 1,001 parts, no boundary parameter, another content type, a boundary run into
    the next text, a part that isn't form-data): all right the first time.
 
+**Later** — The web suite sends the same 409 multipart cases to one process per build.
+In five alternating runs on an M1 Max, the ordinary multipart check including generation
+and process startup took a median 25.4 ms, down from 2,456 ms. Every input and answer
+matched byte for byte. The old harness could accept a failed process with the expected
+stdout. The new one checks exit status, stderr and answer count. A second round checked
+empty forms, binary data and a batch crossing the 1 MiB read boundary in ordinary,
+ASan/UBSan and TSan builds. All matched the original fixture.
+
 ## Round 20: a model writes Vu
 
 The claim the site leads with, that a model writes correct Vu from the spec alone, had never been
