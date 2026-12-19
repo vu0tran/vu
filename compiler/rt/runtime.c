@@ -3025,7 +3025,12 @@ static inline void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
 }
 /* s += a + b + ... (append_fused): room for extra more bytes, with the common case (an owned buffer
    with room) inline; then each piece is put with no check of its own. */
-static inline void vu_str_room(vu_str *s, int64_t extra) { vu_str_reserve(s, extra); }
+static inline void vu_str_room(vu_str *s, int64_t extra) {
+    /* (the first allocation of a string being appended to, when small: room for twice what it will
+       hold, which its next append would grow to anyway, without that growth's copy) */
+    if (__builtin_expect(s->cap == 0, 0) && extra > 0 && extra <= 64 && s->len <= 64) extra = 2 * (s->len + extra) - s->len;
+    vu_str_reserve(s, extra);
+}
 static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
     vu_copy_small(s->data + s->len, p, n);
     s->len += n;

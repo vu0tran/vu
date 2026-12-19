@@ -764,7 +764,11 @@ fn str_build_sized(var g: G, e: Node) -> CT:
   let nv = tmp(&g)
   let seed = str_seed_take(&g, e)
   let r = sized_run(&g, e, 0, e.kids.len, sv, nv)
-  let core = r[1] + " vu_str " + sv + " = " + seed + "; vu_str_reserve(&" + sv + ", " + nv + "); " + r[2] + " " + rv + " = " + sv + ";"
+  var room = nv + ""
+  # (a var appended to later: twice its size, up to the small-string sizes; past them the size classes
+  # leave room of their own)
+  if e.id == g.str_slack_id and seed == "{{0}}": room = "(" + nv + " <= 128 ? " + nv + " * 2 : " + nv + ")"
+  let core = r[1] + " vu_str " + sv + " = " + seed + "; vu_str_reserve(&" + sv + ", " + room + "); " + r[2] + " " + rv + " = " + sv + ";"
   return CT("({{ vu_str " + rv + "; " + r[0] + core + r[3] + "; " + rv + "; }})", "Str")
 
 # The C of sized pieces e.kids[lo..hi] (text, or piece_sized) put into the Str sv, their total length summed in
