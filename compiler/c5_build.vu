@@ -4684,7 +4684,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   var hashes = g.has_extern
   for i in 0..out.len:
     if i != rt_at and not hashes:
-      for pat in ["vu_hash_int", "vu_siphash", "vu_fhash", "vu_lix", "vu_sip_k", "vu_hk"]:
+      for pat in ["vu_hash_int", "vu_siphash", "vu_fhash", "vu_lix", "vu_sip_k", "vu_hk", "vu_fk"]:
         if not hashes and out[i].find(pat, 0) >= 0: hashes = true
   if not hashes: out[rt_at] = "#define VU_NO_SEED 1   /* (nothing hashes: no per-run key to make) */\n" + out[rt_at]
   return out
