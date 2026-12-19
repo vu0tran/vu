@@ -736,26 +736,71 @@ fn bulk_range(n: Node) -> Bool:
 fn bulk_at(n: Node, i: Str) -> Bool:
   return n.k == "index" and n.kids.len == 2 and n.kids[0].k == "name" and nl_is(n.kids[1], i)
 
-# On success the decoder returns an empty list. Only the immediately
-# following addition could have observed its elements.
-fn bulk_decode(var g: G, b: Node, i: Int) -> Int:
+# Recognize only the same grouping key on both sides of the assignment.
+fn bulk_json_key(put: Node, row: Str, dst: Str) -> Str:
+  if not bulk_op(put, "="): return ""
+  let lhs = put.kids[0]
+  let rhs = put.kids[1]
+  if lhs.k != "index" or not nl_is(lhs.kids[0], dst): return ""
+  let key = lhs.kids[1]
+  if key.k != "field" or not nl_is(key.kids[0], row): return ""
+  if rhs.k != "bin" or rhs.op != "+": return ""
+  let val = rhs.kids[1]
+  if val.k != "field" or not nl_is(val.kids[0], row): return ""
+  let get = rhs.kids[0]
+  if get.k != "call" or get.kids.len != 3 or get.kids[1].flag or get.kids[2].flag: return ""
+  let f = get.kids[0]
+  if f.k != "field" or f.name != "get" or not nl_is(f.kids[0], dst): return ""
+  let k = get.kids[1].kids[0]
+  if k.k != "field" or k.name != key.name or not nl_is(k.kids[0], row) or not bulk_num(get.kids[2].kids[0], 0): return ""
+  return key.name
+
+# On success the decoder returns an empty list. Keep the original loop for
+# fallback. A fresh accumulator declared after the decode gets its result
+# through a temporary so neither scope nor error ordering changes.
+fn bulk_decode(var g: G, b: Node, i: Int, var pending: Str) -> Int:
   let s = b.kids[i]
   if i + 1 >= b.kids.len or not bulk_init(s) or s.flag or s.kids[0].k != "try": return 0
   let c = s.kids[0].kids[0]
   if c.k != "call" or c.id <= 0 or c.kids.len != 3 or not nl_is(c.kids[0], "from_json") or c.kids[1].kids[0].k != "name": return 0
-  let loop = b.kids[i + 1]
+  let init = b.kids[i + 1]
+  var at = i + 1
+  var ty = ""
+  if init.k == "let" and init.flag and init.op == "" and init.name != "_" and init.kids.len == 1:
+    if init.id in g.spare_lets or init.id in g.stack_lets: return 0
+    if (init.ty == "" or init.ty == "Int") and bulk_num(init.kids[0], 0): ty = "Int"
+    elif init.ty == "{{Str: Int}}" and init.kids[0].k == "map" and init.kids[0].kids.len == 0: ty = init.ty + ""
+    else: return 0
+    at += 1
+  if at >= b.kids.len: return 0
+  let loop = b.kids[at]
   if not bulk_each(loop) or not nl_is(loop.kids[0], s.name) or loop.kids[1].kids.len != 1: return 0
-  let add = loop.kids[1].kids[0]
-  if not bulk_op(add, "+="): return 0
-  let dst = bulk_var(g, add.kids[0], "Int", true)
-  if dst == "": return 0
-  let val = add.kids[1]
-  var field = ""
-  if val.k == "field" and nl_is(val.kids[0], loop.name): field = val.name + ""
-  elif not nl_is(val, loop.name): return 0
-  for j in i + 2..b.kids.len:
+  for j in at + 1..b.kids.len:
     if mentions(b.kids[j], s.name): return 0
-  g.bulk_json[c.id] = dst + "|" + field
+  let add = loop.kids[1].kids[0]
+  var dst = ""
+  var field = ""
+  var key = ""
+  if ty == "{{Str: Int}}":
+    key = bulk_json_key(add, loop.name, init.name)
+    if key == "": return 0
+    field = add.kids[1].kids[1].name + ""
+  else:
+    if not bulk_op(add, "+="): return 0
+    if ty == "Int":
+      if not nl_is(add.kids[0], init.name): return 0
+    else:
+      dst = bulk_var(g, add.kids[0], "Int", true)
+      if dst == "": return 0
+    let val = add.kids[1]
+    if val.k == "field" and nl_is(val.kids[0], loop.name): field = val.name + ""
+    elif not nl_is(val, loop.name): return 0
+  if ty != "":
+    dst = tmp(&g)
+    if ty != "Int": reg(&g, ty)
+    emit(&g, ct(g, ty) + " " + dst + " = {{0}};")
+    pending = dst + ""
+  g.bulk_json[c.id] = dst + "|" + field + "|" + key
   return c.id
 
 # Independent dot products can share the vector load. Each lane adds its
@@ -1057,12 +1102,13 @@ fn dense_group(g: G, b: Node, i: Int) -> Str:
   let insert = "VU_DENSE_MARK" if sum == "false" else "vu_mset_" + mg(g, ty)
   return "VU_BULK_DENSE(" + m + ", " + size + ", " + key + ", " + val + ", " + sum + ", " + insert + ", " + lnc(put.line) + ")"
 
-# Only exact schemas of compact records. Include the punctuation in
-# each literal so a field comparison validates the separator as well.
-fn bulk_schema(g: G, el: Str, selected: Str) -> Str:
+# Field order and types must match exactly. A rejected spelling retries
+# the ordinary decoder, including duplicate fields and escaped keys.
+fn bulk_schema(g: G, el: Str, selected: Str, key: Str) -> Str:
   let read = "vu_bulk_int(&vu_p, vu_json_end, &vu_v)"
-  if el == "Int" and selected == "": return read
+  if el == "Int" and selected == "" and key == "": return read
   if not (el in g.structs) or is_tuple_name(el) or struct_field(g, el, selected) != "Int": return ""
+  if key != "" and struct_field(g, el, key) != "Str": return ""
   let fields = g.structs[el].fields
   if fields.len > 8: return ""
   var parts: [Str] = []
@@ -1072,7 +1118,9 @@ fn bulk_schema(g: G, el: Str, selected: Str) -> Str:
     parts.push("vu_bulk_token(&vu_p, vu_json_end, " + jlit(token) + ")")
     if f.ty == "Int" and not is_n32(g, el, f.name):
       parts.push(read + "" if f.name == selected else "vu_bulk_int(&vu_p, vu_json_end, &(int64_t){{0}})")
-    elif f.ty == "Str": parts.push("vu_bulk_ascii(&vu_p, vu_json_end)")
+    elif f.ty == "Str":
+      let out = "&vu_key" if f.name == key else "NULL"
+      parts.push("vu_bulk_str(&vu_p, vu_json_end, " + out + ")")
     else: return ""
   parts.push("vu_bulk_token(&vu_p, vu_json_end, " + jlit("}}") + ")")
   return join(parts, " && ")

@@ -140,6 +140,10 @@ def generated(name):
     return emitted.read_text()
 
 
+rollup = generated('6530_json_rollup')
+assert rollup.count(' = (VU_BULK_JSON(') == 1
+assert rollup.count(' = (VU_BULK_JSON_GROUP(') == 1
+assert ' = (VU_BULK_JSON' not in generated('6531_json_rollup_guards')
 cost = generated('6501_record_dependency')
 mix = [line for line in cost.splitlines() if 'vu_am_mix(vu_h,' in line and 'v_r->' in line]
 assert mix and all('f_id' in line and 'f_stamp' not in line for line in mix), mix
@@ -193,4 +197,4 @@ fn main():
 
 
 check_values()
-print('14 passed, 0 failed')
+print('15 passed, 0 failed')
