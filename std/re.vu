@@ -53,7 +53,8 @@ type Regex:
   # for character b; none for an instruction that doesn't consume), for groups_of's fast path
   amask: [Int]
   # with the DFAs: for each instruction, its number among the places a jump, a split or the start leads
-  # to (-1 for the others, which only the instruction before them leads to); nentry: how many
+  # to (for the others, which only the instruction before them leads to: -2 if it consumes a character,
+  # else -1); nentry: how many
   entry: [Int]
   nentry: Int
   # with the DFAs: for each instruction, whether it's a SPLIT that starts a greedy loop over one character
@@ -791,6 +792,7 @@ fn search_from(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, fu
       if end >= 0: start = dfa_start(r, s, from, end)
     if end < 0: return nil
     if start < 0: return vm_search(r, s, from, no_empty_at, anchored, full)   # (never expected)
+    if r.ngroups == 0: return Match(start, end, [])
     var ne = -1
     if no_empty_at == start: ne = start
     return with_groups(r, s, start, end, ne, false)
@@ -799,6 +801,7 @@ fn search_from(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, fu
     # end, finds one starting at from (it reads every way through, none cut off by an earlier one)
     if r.bol_only and from > 0: return nil
     if rev_start(r, r.rev, s, from, s.len) != from: return nil
+    if r.ngroups == 0: return Match(from, s.len, [])
     return with_groups(r, s, from, s.len, -1, true)
   return vm_search(r, s, from, no_empty_at, anchored, full)
 
@@ -1065,6 +1068,9 @@ fn build_dfas(var r: Regex, tree: Node) throws:
     if entry[pc] == 0:
       entry[pc] = ne
       ne += 1
+    else:
+      let op = r.prog[pc].op
+      if op == CHAR or op == ANY or op == CLASS: entry[pc] = -2
   var star = [false] * r.prog.len
   for pc in 0..r.prog.len - 2:
     let ins = r.prog[pc]
@@ -1771,6 +1777,18 @@ fn bt_run(r: Regex, s: Str, start: Int, end: Int, at_end: Bool, base: Int, span:
           if not accepts(r, ins, decode_at(s, pos)): break
           pos +%= char_len_at(s, pos)
         pc +%= 1
+        # (on through the consuming instructions after it that nothing jumps to, ASCII ones a byte at a
+        # time: they have no marks)
+        var dead = false
+        while r.entry[pc] == -2 and pos < end:
+          let c = int(s[pos])
+          if c >= 128: break
+          if ((r.amask[2 *% pc +% (c >> 6)] >> (c & 63)) & 1) == 0:
+            dead = true
+            break
+          pos +%= 1
+          pc +%= 1
+        if dead: break
         continue
       if op == MATCH:
         if at_end and pos != end: break
