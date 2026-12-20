@@ -4697,14 +4697,13 @@ fn pl_ret_block(var g: G, own call: Node, line: Int, ival: Int) -> Node:
 
 fn peel_prepare(var g: G, items: [Node]):
   if g.peel_off or g.lean or g.c_off or g.rep_on or g.index_on: return
-  if g.memo != "" and g.memo != "auto": return
   var cg: {Str: [Str]} = {}
   var cg_made = false
   for ii in 0..items.len:
     let it = items[ii]
     if it.k != "fn" or it.op != "" or it.names.len > 0 or it.kids.len < 2: continue
     let name = it.name
-    if name == "main" or name.find("__", 0) >= 0 or not (name in g.fns) or name in g.gfn_nodes or name in g.fn_inst: continue
+    if name == "main" or name.find("__", 0) >= 0 or name + "__lp" in g.fns or name + "__lr" in g.fns or not (name in g.fns) or name in g.gfn_nodes or name in g.fn_inst: continue
     if g.fns[name].item != ii or g.fns[name].fails or not is_scalar(g.fns[name].ret): continue
     if name in g.memo_first or name in g.memo_inv or name in g.jv_callers or name in g.fj_fns or name in g.onecall: continue
     let ps = copy_params(g.fns[name].params)
@@ -4763,12 +4762,15 @@ fn peel_prepare(var g: G, items: [Node]):
       if pl_reaches(g, items, body.kids[j], name): recurs = true
     if g.peel_dbg: eprint("peel " + name + " end={end} mi={mi} recurs={recurs} cost={cost}")
     if not recurs: continue
-    if g.memo == "auto":
-      if not cg_made:
-        swap(&cg, &g.ro[0].unique.memo_cg)
-        if cg.len == 0: cg = memo_calls(g, items)
-        cg_made = true
-      if memo_auto_why(g, items, name, cg) == "": continue
+    # (what adaptive memoization would cache by default, whatever this build's memo mode: a build with
+    # VU_MEMO=off then has the C of the default build but for the caches, as run_memo checks; and what
+    # --memo names)
+    if name in g.memo_picks or memo_inv_find(g, items, name).len > 0: continue
+    if not cg_made:
+      swap(&cg, &g.ro[0].unique.memo_cg)
+      if cg.len == 0: cg = memo_calls(g, items)
+      cg_made = true
+    if memo_auto_why(g, items, name, cg) == "": continue
     let line = body.kids[end].line if end < body.kids.len else body.kids[end - 1].line
     var lp = copy_node(it)
     lp.name = name + "__lp"
