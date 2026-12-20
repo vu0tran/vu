@@ -7,6 +7,34 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Checked integer loops and parsing in the field development suite
+
+An index formed in an immutable local can now share the loop's endpoint checks. The compiler
+substitutes the initializer only in the proof. The original loop remains available if a
+subscript or an intermediate operation could go out of range.
+
+A tried sum of products of Int list elements can use widening multiplication. An OR of the
+operand magnitudes bounds both inputs. The check after the loop uses the square of that
+bound and the trip count to cover every partial sum. If the bound is too large the loop
+restarts with checks. The line marker in automatic worker chunks now allows the same
+tried loops as the serial marker. A whitespace loop starting with `int(word)?` can also
+decode short decimals while finding the word, preserving the word and the regular parser's
+errors and handling of long tokens.
+
+On the [15 field development cases](docs/field-v1/README.md) the paired repeat retired
+7.2% fewer instructions overall on macOS arm64. Transit, classify and sheet fell 33.7%,
+29.6% and 20.3% respectively. Peak RSS rose 0.2% overall. Wall time fell 10.9% for Vu
+and 12.5% for the unchanged Rust references. The comparison uses geometric means of
+per-case median ratios over five trials per language. Machine load varied too much to
+infer an overall time gain.
+
+**Attack rounds.** The first 14 targeted programs passed. Generated C showed that the
+worker line marker blocked the tried copy, which prompted the marker change. The second
+round passed 51 programs, including automatic workers with a wide operand, retained
+word views, mutable indices, cancellation after overflow and a last-pass bounds failure.
+Both rounds used ASan and UBSan on macOS. GCC 14 accepted the generated C for new tests
+6880 through 6889 with the differential audit flags.
+
 ## The pipeline benchmark: building strings (generate and text stages)
 
 The two stages that build text, measured on a scratch copy of `bench/pipeline/vu/pipeline.vu` that exits
