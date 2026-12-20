@@ -150,6 +150,44 @@ generate 5.30G -> 5.17G, the rank stage (4) 0.94G -> 0.87G, text 2.68G -> 2.67G,
   compiler, 6 with main's) nor in the full section with either; its three FFI x28 split failures (102,
   106, 115) happen the same with main's compiler. run_ffi.py: 207 passed, 0 failed.
 
+**Third and fourth rounds: the generate stage** (base: vu-agent-g with main's #227; 1M orders,
+`VU_THREADS=1`, best of 3): generate **5.175G -> 4.951G**, the whole run 23.54G -> 23.33G; checksums the
+same at N=1000 and N=1M.
+- *Where an order's 5.2 k instructions went* (cut-down copies of gen_order returning at each step, and a
+  profile from the emitted C built with `clang -O3 -g` under macOS `sample`): the body 2.0 k, of which
+  1.4 k was lending's re-checks of the five picked strings (a line before every later statement, 78 in
+  gen_body: the same C without them, 1.69G -> 0.30G for 1M bodies; that fix is R's, in vr_*), the random
+  draws 0.3 k (13 instructions each: `%` and `*%` aren't worth more) and two small `[Int]` lists 0.3 k;
+  the timestamp 0.37 k; copies of region, status, payment and the skus 0.5 k; the address 0.50 k; the
+  items 0.67 k; the JSON line 0.78 k; the append to the output 0.23 k.
+- *Strings appended to start with room for twice their size.* A `var` made from an interpolation that
+  the function appends to later (`app_vars`, `str_slack_id`) reserves twice its size, up to 128 bytes
+  (past that the size classes leave room, and twice a 280-byte line made it slower); the first small
+  append (64 bytes at most) to an empty or literal string (`vu_str_room`) reserves twice what it needs.
+  Either way the next append's growth and its copy are skipped. An order's address 0.50 k -> 0.38 k,
+  its items 0.67 k -> 0.55 k; micro (1M calls): an address built in three appends 377M -> 285M, a list of
+  1-5 JSON items 562M -> 454M. Other programs (36 of the 37; best of 3): within 1% after repeats.
+- *No cliff at 256 bytes.* A 280-byte line had looked 430 instructions dearer than a 155-byte one, as if
+  the medium allocator were slow. It isn't: a string of L bytes built and freed, instructions each
+  (1M):
+
+  | L | 100 | 200 | 250 | 260 | 300 | 500 | 1000 |
+  |---|---|---|---|---|---|---|---|
+  | instructions | 83 | 101 | 113 | 113 | 119 | 161 | 251 |
+
+  The step is in the copy of each Str piece: up to 16 bytes inline, past that the C library's memcpy, the
+  same line with its eight pieces of 8, 16, 17, 24, 32 and 40 bytes taking 545, 544, 716, 792, 825 and 857
+  instructions. A copy of 17-64 bytes in 16-byte blocks, called only for the sized runs' Str pieces, made
+  those lines 9-21% cheaper but pieces of 16 bytes or less 1.6% dearer (inline, 9%), lines with pieces
+  over 64 bytes 4% dearer, generate -0.8% and the whole pipeline the same (23.325G -> 23.325G), and the
+  benchmarks the same: not kept.
+- Attack round 7 (tests 6880-6881: lengths around 64, 128 and 256, appends in a branch and a loop, a
+  moved var, a nested function, a literal start, a template appending into an empty string): nothing
+  found.
+- `tests/run_split.sh`: a FAIL line ends with both sides' first 200 bytes of stderr when they differ
+  (1348_parmap_nesting failed twice in the 40-line parts with the same stdout and exit code, and never
+  in 46 direct runs).
+
 **What didn't pay or wasn't done.** A bigger stack buffer for long interpolations was the first idea; the
 measured form makes it unneeded. A template call in `a + f(x)` outside an append still makes its string
 and copies it (bench/pipeline has no such expression, so it wasn't done). The text stage barely moved in

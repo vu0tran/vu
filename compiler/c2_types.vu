@@ -534,6 +534,10 @@ type G:
   str_seed: Str = ""
   str_seed_id: Int = 0
   str_seed_used: Bool = false
+  # the names the function being generated appends to (s += ...): a var of those made from an
+  # interpolation starts at twice its size (str_slack_id, the interpolation's node; str_build_sized)
+  app_vars: {Str: Bool} = {}
+  str_slack_id: Int = 0
   # a < b or (a == b and ...) on Strs (lex_or in c3_expr.vu): the C int holding the one comparison, the
   # id of the < (which stores into it) and of the == (which reads it)
   lex_tmp: Str = ""
