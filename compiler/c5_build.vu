@@ -321,7 +321,7 @@ fn etext(g: G, n: Str) -> Str:
       else: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\"...\", 3);")
     if fs.len > 0: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\")\", 1);")
     cases.push("case {k}: " + join(parts, " ") + " break;")
-  return "static vu_str vu_etext_" + n + "(const T_" + n + " *v) {{ vu_str s = {{0}}; switch (v->tag) {{ " + join(cases, " ") + " default: break; }} return s; }}"
+  return "static vu_str vu_etext_" + n + "(const T_" + n + " *v) {{ vu_str s = {{0}}; switch (" + etag(g, n, "v") + ") {{ " + join(cases, " ") + " default: break; }} return s; }}"
 
 # ---- What gen_fn_node finds in a function's body before generating it (round 15C)
 # For each plain function in build's queue (not a generic instance, an extern or a copy), the facts
@@ -3029,8 +3029,8 @@ fn opt_def(g: G, t: Str) -> Str:
   return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
 
 # A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
-# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
-# always named in the C, so a wrong guess costs bytes, never correctness.)
+# an Int32 field, 1 for Bool, Byte and an enum's tag (2 past 256 variants). (Only the layout depends on
+# it: fields are always named in the C, so a wrong guess costs bytes, never correctness.)
 fn c_align(g: G, t: Str) -> Int:
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
@@ -3042,7 +3042,8 @@ fn c_align(g: G, t: Str) -> Int:
       else: a = max(a, c_align(g, f.ty))
     return a
   if k == "enum":
-    var a = 4
+    var a = etag_size(g, t)
+    if t in g.enum_niche: a = 8
     let nv = g.enums[t].variants.len
     for i in 0..nv:
       if boxed_key(t, i) in g.boxed: a = 8
@@ -3125,7 +3126,7 @@ fn rgn_fam(g: G, b: Str) -> Str:
       if cb.len == 0: continue
       if boxed_key(b, k) in g.boxed: cases.push("case {k}: if (p->u.b{k}) {{ " + join(cb, " ") + " }} break;")
       else: cases.push("case {k}: " + join(cb, " ") + " break;")
-    body.push("switch (p->tag) {{ " + join(cases, " ") + " default: break; }}")
+    body.push("switch (" + etag(g, b, "p") + ") {{ " + join(cases, " ") + " default: break; }}")
   var walk = ""
   var c = "#ifdef VU_RGN\ntypedef struct {{ " + join(flds, " ") + " bool skip; }} vu_rgnf_" + b + ";\n"
   if strs:
@@ -4173,6 +4174,8 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for n, x in w.fj_fns: g.fj_fns[n] = x
     for n, x in w.boxed: g.boxed[n] = x
     for n, x in w.enum_size: g.enum_size[n] = x
+    for n, x in w.enum_align: g.enum_align[n] = x
+    for n, x in w.enum_niche: g.enum_niche[n] = x + ""
     for n, x in w.n32: g.n32[n] = x
     for n, x in w.rgn_used: g.rgn_used[n] = x
     for n, x in w.rl_used: g.rl_used[n] = x + ""
@@ -4543,7 +4546,19 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
         else: parts.push("struct {{ " + field_decls(g, "", g.enums[n].variants[k].fields) + " }} v{k};")
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
-      out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in g.enum_niche:
+        # (the tag in variant D's capacity: niche_at in c2_types.vu)
+        out.push("struct T_" + n + " {{ " + u + "}};")
+        let d = niche_d(g, n)
+        let at = "__builtin_offsetof(T_" + n + ", " + niche_cap(g, n)[1..niche_cap(g, n).len] + ")"
+        for k in 0..nv:
+          if k == d or g.enums[n].variants[k].fields.len == 0: continue
+          var m = "u.v{k}"
+          if boxed_key(n, k) in g.boxed: m = "u.b{k}"
+          out.push("_Static_assert(__builtin_offsetof(T_" + n + ", " + m + ") + sizeof(((T_" + n + " *)0)->" + m + ") <= " + at + ", \"a variant overlaps the niche\");")
+        out.push("_Static_assert(sizeof(T_" + n + ") == sizeof(((T_" + n + " *)0)->u.v{d}), \"the niche's variant is the largest\");")
+        out.push("static inline int vu_etag_" + n + "(const T_" + n + " *p) {{ uint32_t x = 0xFFFFFFFEu - (uint32_t)((uint64_t)p->" + niche_cap(g, n)[1..niche_cap(g, n).len] + " >> 32); return x < {nv}u ? (int)x : {d}; }}")
+      else: out.push("struct T_" + n + " {{ " + etag_ty(g, n) + " tag; " + u + "}};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
   if not ifaces_out: iface_structs(g, &out)
@@ -4735,7 +4750,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       let body = join(parts, " ")
       if bx: cases.push("case {k}: if (p->u.b{k}) {{ " + body + " vu_release_{k}_" + n + "(p->u.b{k}); }} break;")
       else: cases.push("case {k}: " + body + " break;")
-    out.push("static void drop_E_" + n + "(T_" + n + " *p) {{ switch (p->tag) {{ " + join(cases, " ") + " default: break; }} }}")
+    out.push("static void drop_E_" + n + "(T_" + n + " *p) {{ switch (" + etag(g, n, "p") + ") {{ " + join(cases, " ") + " default: break; }} }}")
   for t in g.types:
     let m = mg(g, t)
     let tk = tkind(g, t)

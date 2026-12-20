@@ -1,0 +1,38 @@
+# attack: a niche enum whose dataful variant holds a list of Strs (the list's capacity is the tag): lists of them built, grown, cleared with truncate, replaced, moved out with pop and dropped
+# expect: output -208084873 20
+type Res:
+  Good(v: [Str])
+  Bad(code: Int)
+  Pending
+
+fn cnt(r: Res) -> Int:
+  match r:
+    Good(v):
+      var t = 0
+      for s in v: t += s.len
+      return t * 10 + v.len
+    Bad(c): return -c
+    Pending: return 0
+
+fn main():
+  var rs: [Res] = []
+  for i in 0..80:
+    if i % 3 == 0:
+      var v: [Str] = []
+      for j in 0..i % 6: v.push("s{i}-{j}")
+      rs.push(Good(v))
+    elif i % 3 == 1: rs.push(Bad(i))
+    else: rs.push(Pending)
+  for i in 0..80:
+    if i % 9 == 0:
+      match var rs[i]:
+        Good(v):
+          if v.len > 1: v.truncate(1)
+          v.push("added")
+        _: rs[i] = Good(["fresh"])
+  var t = 0
+  while rs.len > 20:
+    let r = rs.pop()
+    t = (t * 7 + cnt(r)) % 1000000007
+  for r in rs: t = (t * 7 + cnt(r)) % 1000000007
+  print("{t} {rs.len}")

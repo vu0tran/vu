@@ -1,0 +1,38 @@
+# attack: a niche enum as a typed error (throws E): failed with each variant, passed on with ?, turned into a message in a plain throws function, and matched in err arms
+# expect: output ok43;miss:zz;eof;at21; -1 At(21)
+type PErr:
+  Missing(key: Str)
+  Eof
+  At(pos: Int)
+
+fn get(m: {Str: Int}, k: Str) -> Int throws PErr:
+  if k == "": fail Eof
+  if k == "pos": fail At(k.len * 7)
+  if not (k in m): fail Missing(k)
+  return m[k]
+
+fn sum2(m: {Str: Int}, a: Str, b: Str) -> Int throws PErr:
+  return get(m, a)? + get(m, b)?
+
+fn plain(m: {Str: Int}, a: Str) -> Int throws:
+  return get(m, a)?
+
+fn main():
+  var m: {Str: Int} = {}
+  m["x"] = 3
+  m["y"] = 40
+  var out = ""
+  for pair in [["x", "y"], ["x", "zz"], ["", "x"], ["pos", "x"]]:
+    match sum2(m, pair[0], pair[1]):
+      ok(v): out = out + "ok{v};"
+      err(e):
+        match e:
+          Missing(k): out = out + "miss:" + k + ";"
+          Eof: out = out + "eof;"
+          At(p): out = out + "at{p};"
+  let msg = plain(m, "nope") else -1
+  var t = ""
+  match plain(m, "pos"):
+    ok(v): t = "{v}"
+    err(e): t = e
+  print(out + " {msg} " + t)
