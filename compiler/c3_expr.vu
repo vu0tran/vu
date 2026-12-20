@@ -2066,6 +2066,12 @@ fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
   if g.spec: return "vu_vfat_" + mg(g, mt) + "(&" + b + ", " + i + ", " + g.spec_flag + ")"
   if g.lt_ids.get(e.id, 0) == 1: return "(&(" + b + ").data[" + i + "])"   # (in range: lt_facts)
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  if e.kids.len == 2 and i.startswith("vu_add("):
+    let x = e.kids[1]
+    if x.k == "bin" and x.op == "+":
+      for arg in x.kids:
+        if arg.k == "int" and not arg.big and arg.ival >= 0:
+          return "vu_at_add_" + mg(g, mt) + "(&" + b + ", " + i[7..i.len - 1] + ", {lnc(e.line)})"
   if e.kids.len == 2 and nn_expr(g, e.kids[1], g.nn): return "vu_atn_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
   return "vu_at_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
 

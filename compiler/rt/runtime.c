@@ -5485,6 +5485,14 @@ static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
     for (; i < s->len; i++) total += vu_is_ws(d[i - 1]) && !vu_is_ws(d[i]);
     return total;
 }
+/* Reserve for 80% of the word count estimated from the first 4 KiB.
+   Presizing rounds up to a power of two, and an underestimate is safe.
+   Avoid speculating on very large or tiny inputs. */
+static inline int64_t vu_word_hint(const vu_str *s, int line) {
+    if (s->len < 16384 || s->len > 16777216) return 0;
+    vu_str sample = {s->data, 4096, -1};
+    return vu_split_count(&sample, NULL, line) * s->len / 5120;
+}
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
 }
@@ -9441,13 +9449,22 @@ typedef struct { int64_t value; bool valid; } vu_word_int;
 static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, int64_t *pos, vu_str *word, vu_word_int *num) {
     uint8_t *d = s->data;
     int64_t i = *pos, n = s->len;
-    while (i < n && vu_is_ws(d[i])) ++i;
     if (i == n) return false;
-    int64_t start = i;
-    bool neg = d[i] == '-';
-    if (neg || d[i] == '+') ++i;
-    int64_t digits = i;
-    uint64_t v = 0;
+    int64_t start = i, digits = i;
+    bool neg = false;
+    /* After a single separator the next byte often starts the next
+       decimal. Consume that digit before checking for extra space or a sign. */
+    uint64_t v = (unsigned)d[i] - '0';
+    if (v <= 9) ++i;
+    else {
+        while (i < n && vu_is_ws(d[i])) ++i;
+        if (i == n) return false;
+        start = i;
+        neg = d[i] == '-';
+        if (neg || d[i] == '+') ++i;
+        digits = i;
+        v = 0;
+    }
     while (i < n) {
         unsigned c = (unsigned)d[i] - '0';
         if (c > 9) break;
@@ -9948,11 +9965,15 @@ static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
     vu_str s = {0};
     uint8_t buf[65536];
     for (;;) {
-        ssize_t k = read(0, buf, sizeof buf);
+        /* Fill spare capacity directly. Keep the buffered read at a
+           growth boundary so EOF never causes a speculative doubling. */
+        bool direct = s.cap - s.len >= (int64_t)sizeof buf && s.len <= INT64_MAX / 2 - (int64_t)sizeof buf;
+        ssize_t k = read(0, direct ? s.data + s.len : buf, sizeof buf);
         if (k < 0 && errno == EINTR) continue;
         if (k < 0) { drop_Str(&s); *err = vu_errf("can't read standard input: %s", strerror(errno)); return false; }
         if (k == 0) break;
-        vu_str_cat_bytes(&s, buf, k);
+        if (direct) s.len += k;
+        else vu_str_cat_bytes(&s, buf, k);
     }
     *out = s;
     return true;

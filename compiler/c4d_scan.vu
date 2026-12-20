@@ -925,7 +925,7 @@ fn bulk_edges(var g: G, b: Node, i: Int, var after: Str) -> Str:
   pm_note(&g, n.line, "build final read-only adjacency rows in one compact edge buffer")
   return "VU_BULK_EDGES(" + mem + ", " + adj + ", " + bulk_data(g, ix.kids[0], src) + ", " + src + ".len, " + bulk_data(g, val.kids[0], dst) + ", " + dst + ".len)"
 
-# A numeric key sort whose only later observations are its length and a
+# A sort whose only later observations are its length and a
 # bounded prefix. Vu still runs every key function, in order, and the
 # stable prefix heap keeps equal keys in their original order. The backing
 # list must die in this block, since its unobserved suffix is unspecified.

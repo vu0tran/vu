@@ -6071,7 +6071,15 @@ fn cpu_range(var g: G, n: Node) -> Bool:
       let pb = n.kids[n.kids.len - 1]
       let pid = pb.kids[push_at(pb)].kids[0].id
       g.plain_idx[pid] = "^" + dv + "[" + cn + " - " + ta + "]"
+      let source = reverse_source(g, pb, recv, lt)
+      if source != "":
+        open(&g, "if (" + trips + " <= (uint64_t)" + source + ".len) {{")
+        emit(&g, "for (int64_t vu_j = 0; vu_j < (int64_t)" + trips + "; vu_j++) " + dv + "[vu_j] = " + source + ".data[" + source + ".len - 1 - vu_j];")
+        emit(&g, source + ".len -= (int64_t)" + trips + ";")
+        close(&g)
+        open(&g, "else {{")
       versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+      if source != "": close(&g)
       g.plain_idx.remove(pid)
       emit(&g, "(" + lv + ").len += (int64_t)" + trips + ";")
       close(&g)
@@ -8680,6 +8688,21 @@ fn plain_on(var g: G, plan: VPlan):
 
 fn plain_off(var g: G, plan: VPlan):
   for id, c in plan.ids: g.plain_idx.remove(id)
+
+# A pop followed by a push of that value between distinct plain lists.
+# The checked copy still handles an empty source or a short suffix.
+fn reverse_source(g: G, b: Node, dest: Node, lt: Str) -> Str:
+  if b.kids.len != 2 or dest.k != "name" or not bulk_init(b.kids[0]) or not pz_push(b.kids[1]): return ""
+  if lt != "[Byte]" and lt != "[Int]" and lt != "[Float]": return ""
+  if g.vars[lookup(g, dest.name)].nlw != "": return ""
+  let first = b.kids[0]
+  let pop = first.kids[0]
+  if pop.k != "call" or pop.kids.len != 1 or pop.kids[0].k != "field" or pop.kids[0].name != "pop": return ""
+  let src = pop.kids[0].kids[0]
+  if src.k != "name" or src.name == dest.name or not nl_is(b.kids[1].kids[0].kids[1].kids[0], first.name): return ""
+  let v = lookup(g, src.name)
+  if v < 0 or g.vars[v].ty != lt or g.vars[v].nlw != "" or not g.vars[v].mutable: return ""
+  return "(" + var_lv(g, v) + ")"
 
 # The list a range loop's body only pushes to (for i in a..b: xs.push(e)), or "": the body is that
 # statement, after at most three lets; neither names xs; xs is a list of plain values.
@@ -11608,6 +11631,18 @@ fn each_split(var g: G, n: Node) -> Bool:
   let wsit = sep == "NULL" and call.kids[0].name == "split"
   var parse = 0
   if wsit: parse = word_parse_id(n)
+  # Estimate capacity from a short prefix of a large input. The hint
+  # only affects allocation. Each push still checks for room.
+  if parse != 0 and n.kids[1].kids.len == 1 and pz_push(n.kids[1].kids[0]) and recv.k == "name":
+    let dest = n.kids[1].kids[0].kids[0].kids[0].kids[0]
+    let v = lookup(g, dest.name)
+    if dest.k == "name" and v >= 0 and g.vars[v].kind == "local" and g.vars[v].ty == "[Int]" and g.vars[v].mutable and not g.vars[v].ptr and g.vars[v].frozen.len == 0:
+      let lv = var_lv(g, v)
+      let hint = "vu_word_hint(&(" + rc + "), {lnc(n.line)})"
+      if g.vars[v].nlw != "":
+        emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
+      elif g.vars[v].lh != "":
+        emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
   if wsit and parse == 0: emit(&g, "vu_wsit " + pos + " = VU_WSIT_INIT;")
   else: emit(&g, "int64_t " + pos + " = 0;")
   let before = snapshot(g)

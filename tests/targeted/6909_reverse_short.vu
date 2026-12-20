@@ -1,0 +1,10 @@
+# attack: more pops than remaining elements must run the original checked loop
+# expect: panic pop() from an empty list
+fn shift(var src: [Byte], var dst: [Byte], n: Int):
+  for i in 0..n:
+    let val = src.pop()
+    dst.push(val)
+fn main():
+  var a = ['a', 'b']
+  var b: [Byte] = []
+  shift(&a, &b, 3)

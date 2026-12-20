@@ -1,0 +1,17 @@
+# attack: a sampled prefix overestimates or underestimates the words, pushes grow and preserve all values
+# expect: output 20001 17 20001 42 bad bad
+fn count(text: Str) -> Str throws:
+  var xs: [Int] = []
+  for word in text.split(): xs.push(int(word)?)
+  return "{xs.len} {xs[xs.len-1]}"
+fn main():
+  var digits = ""
+  var spaces = ""
+  for i in 0..20000:
+    digits += "1 "
+    spaces += " "
+  let a = count(spaces + digits + "17") else "error"
+  let b = count(digits + spaces + "42") else "error"
+  let c = count(digits + "92x") else "bad"
+  let d = count("1 9223372036854775808") else "bad"
+  print("{a} {b} {c} {d}")

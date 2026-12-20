@@ -1,0 +1,12 @@
+# attack: a first digit, a sign, trailing whitespace, long leading zeros and a final word without a delimiter
+# expect: output 0 1 -2 3 9223372036854775807 -9223372036854775808 42
+fn parse(text: Str) -> Str throws:
+  var xs: [Int] = []
+  for word in text.split(): xs.push(int(word)?)
+  var out = ""
+  for i, n in xs:
+    if i > 0: out += " "
+    out += "{n}"
+  return out
+fn main():
+  print(parse("0 1 -2\t+3 9223372036854775807   -9223372036854775808 00000000000000000000042") else "bad")
