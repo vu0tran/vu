@@ -1105,7 +1105,26 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       if lend_fields_ok(g, e, params, a): g.lend_lit = a.id
       let rb = rgn_pick(&g, a, pt)
       let rv = g.rgn_spec[rb.len + 2..g.rgn_spec.len] if rb != "" else ""
+      # (an interpolation passed to a borrowed Str parameter: built in a buffer on this call's stack,
+      # VU_BUILD_BUF bytes, growing onto the heap only past it, and dropped after the call as before:
+      # no allocation for a short one, as feed(&d, "{x};"). str_seed, saved around it for a let's.)
+      var sbuf = ""
+      let s0 = g.str_seed + ""
+      let s0id = g.str_seed_id
+      let s0u = g.str_seed_used
+      if pt == "Str" and a.k == "str" and a.kids.len >= 2 and not all_text(a) and rb == "" and not vr and not vl and not g.lean and g.stack_bytes + 128 <= g.stack_budget:
+        sbuf = tmp(&g)
+        g.str_seed = "{{" + sbuf + ", 0, -VU_BUILD_BUF - 1}}"
+        g.str_seed_id = a.id
+        g.str_seed_used = false
       let r = gen(&g, a, pt)
+      if sbuf != "":
+        if g.str_seed_used:
+          pre.push("uint8_t " + sbuf + "[VU_BUILD_BUF];")
+          g.stack_bytes += 128
+        g.str_seed = s0
+        g.str_seed_id = s0id
+        g.str_seed_used = s0u
       g.lend_lit = 0
       g.rgn_at = 0
       if vr:
@@ -1148,6 +1167,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
         elif by_value(g, pt):
           c = r.p.code + ""
           cty = ct(g, pt)
+        elif r.p.code in g.hdr_orig:
+          # (a held parameter lent on: the caller's pointer, the same header, so the copy's address is
+          # never taken: under AddressSanitizer's detect_stack_use_after_return a local whose address
+          # goes to a call gets a frame on the fake stack, at every level of a recursion such as
+          # std/re's closure2: Linux gcc ran 6439 in 245 s instead of 42)
+          c = g.hdr_orig[r.p.code]
+          cty = ct(g, pt) + "*"
         else:
           c = "&" + r.p.code
           cty = ct(g, pt) + "*"

@@ -129,6 +129,106 @@ single runs of the threaded ones).
   map and a Str, recurse, are generic, panic): no wrong output. The benchmark check found
   bench/workloads/life +2% from held headers in a function with a par loop: fixed.
 - Round 2 (more of the same under TSan: tasks and par loops with lent slices): nothing.
+## The pipeline benchmark: building strings (generate and text stages)
+
+The two stages that build text, measured on a scratch copy of `bench/pipeline/vu/pipeline.vu` that exits
+after a given stage (1M orders, instructions retired, best of 2, load average 20-60; the program itself
+unchanged): **generate 6.81G -> 5.48G, text 4.77G -> 2.74G** (Rust: 7.04G and 6.73G), the whole run
+**27.54G -> 24.05G**, against main with the first pipeline round (std/re, from_json). Checksums are the
+same at N=1000 and N=1M. Four changes, each a commit of its own:
+
+| change | generate | text | whole run |
+|---|---|---|---|
+| before (main + the first round) | 6.81G | 4.77G | 27.54G |
+| template functions append into the caller's string | 6.72G | 3.83G | 26.43G |
+| zero-padded Ints written in place | 6.10G | 3.15G | 25.17G |
+| interpolations measured, then written once | 5.63G | 3.17G | 24.61G |
+| Ints of 0 to 9999 written inline | 5.48G | 2.74G | 24.05G |
+
+(The first row of the change table after "before" was measured on main before the merge of the first
+round and then again after it: 6.71G/3.77G and 6.72G/3.83G.)
+
+**Where they went.** Cut-down copies of `gen_order` (returning early at each step) put a million orders
+at about 6.2 k instructions each: 2.1 k drawing the body (25 or so random numbers, picks, two lists), 1.0 k
+the timestamp, 0.7 k the address, 0.9 k the items, 1.1 k the JSON line. An invoice cost about 5 k:
+`money` (nine calls an invoice) made, copied and freed a string each time (1.2 k an invoice), `date`
+another, and every `{n:02}` went through a buffer, `memset` and `memcpy` (45 instructions more than
+`{n}`).
+
+**Template functions.** A function returning Str whose every return is a string literal (one at least
+interpolated) and whose body has no loop, closure, nested function or task (`money(c) ->
+"{c / 100}.{c % 100:02}"`, `date(d)`) gets a copy `fn_f__tf(vu_str *vu_out, ...)` whose returns append
+their pieces to the caller's string (`tf_prepare`, `gen_tf_copies`, `s_return` under `tf_on`). A call of
+it that is a piece of an interpolation, of `s += ...`, `s += f(x)` or `s += a + f(x) + ...` calls the
+copy (`tf_piece`: the call's own C made as usual, then renamed; any other form of the call, such as a
+constant call cached once, appends the string it returns and frees it). Invoices (micro copy, 740k):
+4.27G -> 3.28G.
+
+**Zero-padded Ints.** `vu_str_cat_intw` is inlined with the compiler's constant width: a value of at
+most W digits (W up to 8) zero-padded to W is W digits written from the end, two at a time from a table;
+anything else goes to the general writer. Three `{x:02}` a line, 10M lines: 2.58G -> 1.14G.
+
+**Interpolations measured first.** `let s = "..."` of text, Strs and Ints (at most a width), up to 64
+pieces: each value taken in order (a Str borrowed as before, an Int into a temporary), the lengths
+summed (`vu_ilen`, `vu_ilenw`), one allocation at that size (or the let's spare buffer), then every piece
+put with no check of room (`str_build_sized`). Before, the pieces went into a 128-byte stack buffer, each
+behind a check, then were copied out; a 270-byte JSON line spilled to the heap and grew there. That line,
+a million times: 0.62G -> 0.47G.
+
+**Small Ints inline.** `vu_str_cat_int`, `vu_ilen` and `vu_str_put_int` write 0 to 9999 inline (the length
+by three compares, two digit pairs), the rest through `vu_ndigits` and `vu_utoa` as before. Three
+`s += "{k}"` of one digit in a function: 314 -> 104 instructions a call.
+
+**Other programs** (base: main with the first round; best of 3; outputs compared): bench/llm (10),
+bench/workloads (14) and bench/mem (13) are within 1% except wl_lru -13.1%, wl_hof -4.5%, wl_csvroll
+-3.3%, wl_sortrecs -3.0%, llm_topo -1.2%, llm_roman -1.1%. wl_par_tasks and wl_tasks_skew moved +5% and
++4% with all threads, but their own runs vary by 30% (idle task threads spinning); with `VU_THREADS=1`
+they are +0.02% and +0.02%.
+
+**Attack rounds.** Tests 6860-6871. Round 1 (template functions: nested and recursive templates,
+`var` and `own` parameters, a local shadowing the function, a panic part way through the caller's
+string, calls from a par loop under ThreadSanitizer): nothing found. Round 2 (padded and aligned Str
+pieces inside templates, match and if-expression bodies, a const, the function passed as a value):
+nothing found. Round 3 (padded Ints at every width edge 1-9 and 12, negative and extreme values,
+spilling a stack buffer mid-number; measured interpolations: side effects in order through `var`
+parameters and a Str call that changes what a later Int reads, a string made from itself, spare-buffer
+reuse, the first of two failing pieces reporting, temporaries freed, 300-byte lines): nothing found.
+Round 4 (Ints at the 0-9999 edges, appended, measured and padded): nothing found. Expected values came
+from Python, and the outputs were also compared with the compiler before these changes.
+
+**Second round, after merging main (#223).** Measured with `VU_THREADS=1` (the parallel stages' counts
+moved by 2x under a load average of 40-70 with all threads), base = this branch at the merge:
+generate 5.30G -> 5.17G, the rank stage (4) 0.94G -> 0.87G, text 2.68G -> 2.67G, the whole run
+23.77G -> 23.53G. Checksums the same at N=1000 and N=1M.
+- *Sized runs everywhere.* `s += "..."`, a template function's returns and a new interpolation with
+  pieces of other kinds (a template call, a padded Str, a float) are now runs of measurable pieces (text,
+  Strs, Ints with at most a width): each run's values taken in order, one reserve for its total, then
+  every piece put with no check (`interp_stmts`, `append_run`, `sized_run`); any other piece is appended
+  on its own between runs, and a run holds at most 64 values. Micro (`s += "{nm}:{i},{i % 97};"` and
+  `s += row(i, nm)` of a template, 1M each): 355M -> 296M.
+- *Interpolations passed to a borrowed Str parameter* are built in a 128-byte buffer on the call's
+  stack (`call_args`, through `str_seed`), growing onto the heap only past it, dropped after the call as
+  before: no allocation for `feed(&d, "{x};")`. 10M such calls: 2.18G -> 1.14G.
+- Other programs (same 37, best of 3, outputs compared): wl_csvroll -9.0%, wl_wordfreq -4.5%; wl_lru
+  +1.1% and llm_brackets +1.2% on the first run, where lru's only change in C is its final print (run
+  once) and brackets' repeat runs come out -0.4%: layout, not code. The rest within 1%.
+- Attack rounds (tests 6872-6879). Round 5 (runs broken by padded Strs, template calls and floats, Ints
+  at the edges, more than 64 values, a panic after a temporary was taken, list-element and field targets,
+  template returns in a par loop under ThreadSanitizer): nothing found. Round 6 (stack-built arguments the
+  callee keeps in a list, a field or its result, 127-130 and 383 bytes, nested in each other, 200-deep
+  recursion, inside a let that takes a spare buffer, through a closure and a `var` method): nothing
+  found. Every expected value came from Python and matched the compiler before the round.
+- The run_split failure of 1348_parmap_nesting (40-line parts) didn't reproduce in 12 runs (6 with this
+  compiler, 6 with main's) nor in the full section with either; its three FFI x28 split failures (102,
+  106, 115) happen the same with main's compiler. run_ffi.py: 207 passed, 0 failed.
+
+**What didn't pay or wasn't done.** A bigger stack buffer for long interpolations was the first idea; the
+measured form makes it unneeded. A template call in `a + f(x)` outside an append still makes its string
+and copies it (bench/pipeline has no such expression, so it wasn't done). The text stage barely moved in
+round two: its remaining cost is mostly the FNV loop and the line pieces already measured. The FNV loops (0.93G of the
+text stage) and the random-number arithmetic of the body (about 0.6 k instructions an order) were left
+alone: per-byte loops belong to another round. Instruments' CPU Profiler gave unsymbolicated addresses
+here, so the breakdown above came from cut-down copies and instruction counts, not a profile.
 
 ## The pipeline benchmark, first round: regexes and small JSON objects
 
@@ -195,6 +295,109 @@ nothing). Micro programs: address search 2.99G -> 2.82G, SKU fullmatch 1.26G -> 
 DFA run back from the end to find the start and one backtracking run from there (2.82G -> 2.86G: the
 reversed DFA over the address costs more than the failed candidates it saves). Checked: run_re.py
 seeds 2 and 3 (3000 each), `--san` seed 5 (600), targeted 6820-6822 and 1051-1053.
+
+**Probe fusion for keys that are fields** (a third push). Probe fusion (one probe for `k in m` then
+`m[k]` in the rest of a block) took only a variable as the key; it now takes a chain of fields of one
+too (`if it.sku not in sku_index: return 4` then `sku_index[it.sku]`, bench/pipeline's validate). A
+write to the chain's variable (any field of it, through `&`, or a method called on it) turns the kept
+entry off, as a write to a key variable did. Pipeline stage 1: 17.19G -> 16.93G (stop-1 cumulative).
+Attack: targeted 6824 (a pass's own entry, the key's field changed directly and through a var
+parameter between the test and the read, the map growing past a rehash, updates in place, an Int key
+field, a removed entry read with .get, two reads in one expression; expected from Python) and 6825 (an
+entry removed between the test and the read must still stop the program). Nothing found. run_targeted.sh: 2391 passed, 0 failed. Breaking the
+check on purpose (writes to the key's variable ignored) fails 6824, and also makes the compiler,
+which uses the fusion on its own source, build a stage that never finishes.
+
+**Loops counting down, checked once** (loop versioning, while_hoist). `while j > lo` (or `lo < j`) that
+reads `xs[j - 1]` or `s[j - 1]` before the pass's only `j -= 1`, with lo left alone and xs not resized,
+now gets the hoisted copy: one test before the loop (`lo >= j`, or `lo >= 0` and `j <= len`), then
+unchecked reads, as `while a < b` reading `xs[a]`/`xs[b]` already had. The read must come before the
+step in the source (node ids; nodes the compiler made are refused), so a read after the step, which can
+be `xs[-1]` on the last pass, stays checked. std/re's reversed-DFA loop (rev_start) is this shape: a
+micro program of 3M rev_start calls 0.77G -> 0.70G; bench/re 18 of 20 patterns 0.1-3.3% fewer
+instructions (`\w+` -3.3%), two +0.1/+0.4%; the pipeline 26.89G -> 26.80G (best of 3). Of 254 other
+programs compiled (bench/workloads, llm, mem and every other bench/*), only bench/re's C changes.
+Attack: targeted 6940 (results against Python, including a second step that is left checked), 6941
+(the step before the read: xs[-1] must stop the program), 6942 (a negative low end), 6943 (a start
+past the string's end), 6944 (a conditional step before the read), 6945 (a list shrunk through a var
+parameter, a step of 2, a reassigned counter). Breaking the pre-test (one past each end) or the order
+rule on purpose fails 6941-6943 under the sanitizer builds the targeted suite uses. Nothing found in
+the change itself.
+
+**Drops without the stack check, where nothing can nest.** Dropping an optional box or a list of
+owned items went through VU_NEST, the check that turns a drop deeper than 64 KB of stack into a later
+one (so a million-long linked list can't overflow it): a thread-local load, a stack-pointer compare
+and two stores, 19 instructions a drop in a micro program. It is now left out when the type can't
+hold another of itself (drop_flat in c5_build.vu): only Strs, lists, optionals and maps of such, and
+structs and enums of them with no cycle among their types; anything else (closures, channels, Shared
+values, interfaces, C handles) keeps it. Such a drop nests a bounded depth however big the value. A
+`Match?` from std/re is one: a micro program of 3M `re.fullmatch` calls 1.046G -> 1.019G; the
+pipeline 26.82G -> 26.73G (best of 3, load 90-120). bench/workloads, llm and mem (34 programs whose C
+changed, instructions): par_tasks -9.4%, mem/rays -2.0%, the rest within the noise this machine
+shows for one program run twice (up to +-7% on the small llm programs, whose counts are mostly
+start-up). Attack: targeted 6946, chains 100000 deep through an optional field, a list, a map value,
+an enum payload, two structs holding each other and a generic struct, with flat parts in every node,
+dropped in main and 1000000 deep in a task (an 8 MB stack). Taking the check out of the chain's own
+drop in the C makes the task's drop overflow the stack ("panic: stack overflow"), so the test sees a
+type wrongly called flat. Nothing found.
+
+**std/re: search and fullmatch go straight to their usual way.** `re.search` and `re.fullmatch` called
+search_from, a 700-node function that tests a dozen cases before it picks one; its prologue alone saved 12
+registers. Now they check the common cases first: fullmatch with the DFAs runs rev_start itself
+(then the Match, or with_groups), and search of a short text with groups calls bt_search itself, the
+same tests search_from makes in the same order. Anything else still goes through search_from. A micro
+program of 3M fullmatch calls (`[A-Z]{2}-[0-9]{5}`): 1.020G -> 0.880G; 1M address searches 3.05G ->
+3.02G; the pipeline 26.73G -> 26.60G. Attack: targeted 6947, 12 patterns (groups that are fixed, whole,
+nested, optional or alternatives; ^, $ and \b) on texts of 0 to 6000 bytes in 5 alphabets (one
+non-ASCII), every search and fullmatch span and group hashed against Python's re (re.ASCII, as the spec
+says); run_re and run_re_inner against Python. Breaking the new paths (bt_search anchored, rev_start's
+answer taken as found when it is past 0) fails 6947. Passing with_groups `full` false instead of true
+was not caught: it only matters for a match too long for the backtracker (the VM's fallback), which
+6947 doesn't reach.
+
+**Optional structs into the caller's slot.** `if m = f(...)` (or `while`), where f returns an optional
+struct, got a box from f's thread-local free list and gave it back after the block. Now the caller
+declares the struct zeroed in its frame and calls f's copy fn_f__o with its address: a return of a
+struct made there writes it into the slot (no box), a return of another such function's call passes
+the slot on, and anything else (a local, a parameter's copy) moves its box's contents into the slot and
+releases the box. The slot is the hidden variable that owns the result and is dropped as a struct after
+the block; m points into it as it pointed into the box, and a binding is never moved, so nothing else
+can own it. Only for structs whose zeroed value drops to nothing (Strs, lists, optionals, structs and
+enums with no cycle and no map: what a nil result leaves there is dropped as it is), functions that
+don't fail, aren't generic or C, and are at most 200 nodes (os_prepare: the copy is a second copy of
+the function; std/re's vm_search and search_from stay out). A box the copy returns anyway is moved in by
+the caller too. The pipeline 26.60G -> 26.49G (re.search, re.fullmatch and the JSON decoder's
+parse_line); the micro program's 3M fullmatch calls 0.880G -> 0.799G and 1M searches 3.02G -> 3.01G. Of the other 218 bench programs
+only the pipeline uses it (their C is the same but for file paths). Attack: targeted 6948 (every kind
+of return; if, if var changing it in place, while, with a condition, else, break, continue; nested
+and recursive; in a task and a par loop; Strs, lists, an optional struct and an enum inside; against
+Python), 6949 (copied out into a list, an outer variable and a return; a generic struct; a method-style
+call; a closure reading the binding; the same function in its own argument), memory/opt_struct_slot
+(80 rounds of 4000 calls on the main thread and in a par loop: resident memory must not grow). Taking
+out both moves of a returned box into the slot made memory/opt_struct_slot grow from 30 MB to 378 MB
+(the leak; this Mac's sanitizers have no LeakSanitizer); declaring the slot without zeroing it made 6948
+crash under ASan. Nothing found in the change itself.
+
+**6439 under gcc's AddressSanitizer: held list parameters off the fake stack.** On Linux arm64 CI
+(Ubuntu gcc, whose ASan has detect_stack_use_after_return on by default) 6439 took 245 s instead of
+main's 42 (limit 120), most of it in `__asan::FakeStack::Allocate` under std/re's closure2. std/re's
+closure2, st_add and build_dfa were the same as main's; the change was the compiler's held parameter
+headers (param_hdrs: a read-only list parameter's header copied into a local `vp_xs`). gcc's ASan gives
+such a local a frame of its own as soon as its address reaches anything, even an inline accessor
+(`vu_at_(&vp_prog, i)`) or a recursive call (`closure2(&vp_prog, ...)`), and with the check on that
+frame is on the fake stack, at every level of the recursion (gcc-14 -O2 -fsanitize=address -S: closure2
+and closure called `__asan_stack_malloc_1`, main's didn't). Now (1) a held parameter lent to a call
+passes the parameter's own pointer (the same header: nothing can change it while the function runs), in
+every build, and (2) under gcc's ASan (`__SANITIZE_ADDRESS__`) the name is a macro for the parameter's
+header instead of a copy (`#define vp_xs (*v_xs)`, undefined at the function's end); clang keeps the
+copy in registers once the accessor is inlined and is unchanged. With gcc-14 -S the std/re functions
+that allocate fake frames are main's again, but for new functions that don't recurse (bt_run, bt_work,
+with_groups, inner_literal, ascii_masks). This Mac's clang never showed the slowdown (--san 6439 with
+detect_stack_use_after_return=1: main 85.0G instructions, the branch before 84.4G), so the Linux time is
+not measured here. Attack: targeted 6950 (held lists lent on: recursion with the two lists swapped, a
+tree walk 50,000 deep, a reader beside a closure and a nested function, against Python); the C under
+gcc-14 -fsanitize=address with the gate's warning flags warns about nothing new (its 5 warnings are the
+runtime's, on main too). targeted 2483/0, run_re 3102/0, run_re_inner 3812/0.
 
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can

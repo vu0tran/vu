@@ -1,0 +1,21 @@
+# attack: zero-padded Ints written in place at a string's growth points: a stack-built string that spills to the heap mid-number, a long append loop, and print's buffer
+# expect: output 690000 ef4137481a704d9c 1-2-3-4-5-6-7-8-9-10
+fn fnv(s: Str) -> Int:
+  var h = -3750763034362895579
+  for i in 0..s.len:
+    h = (h ^ int(s[i])) *% 1099511628211
+  return h
+
+fn main():
+  var s = ""
+  for i in 0..100000:
+    s += "{i % 97:02}{i:04}"
+  var t = ""
+  for i in 1..11:
+    let w = "{t}-{i:01}"
+    t = w
+  let k = 7
+  var xs = ""
+  for i in 0..120: xs += "x"
+  let long = "{xs}{k:08}{k * 3:03}"
+  print("{s.len} {fnv(s + long):016x} {t[1..t.len]}")

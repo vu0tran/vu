@@ -1,0 +1,28 @@
+# attack: template functions called from a par loop's iterations, each appending into its own iteration's string (no shared buffer): the same strings as a plain loop
+# expect: output 20000 284142 5fc9b089b95fe907 284142 ok
+fn money(c: Int) -> Str:
+  return "{c / 100}.{c % 100:02}"
+
+fn line(i: Int) -> Str:
+  return "#{i:05} {money(i * 7)};"
+
+fn fnv(s: Str) -> Int:
+  var h = -3750763034362895579
+  for i in 0..s.len:
+    h = (h ^ int(s[i])) *% 1099511628211
+  return h
+
+fn hex(h: Int) -> Str:
+  return "{h:016x}"
+
+fn main():
+  let n = 20000
+  var out: [Str] = []
+  for i in 0..n: out.push("")
+  par for i in 0..n:
+    out[i] = "{line(i)}"
+  var all = ""
+  for s in out: all += s
+  var seq = ""
+  for i in 0..n: seq += line(i)
+  print("{out.len} {all.len} {hex(fnv(all))} {seq.len} {"ok" if seq == all else "bad"}")
