@@ -39215,7 +39215,7 @@ fn gen_entry(var g: G, items: [Node], name: Str):
 # with those statements (the match with those arms and an arm _ for the rest) and then a call of
 # f__lr; and f__lr, the body without the peeled ifs (the lets and the whole match kept), whose calls of
 # f call f__lp. A call reaching a leaf then answers it in the caller, without a call or a frame of its
-# own: bench/pipeline's rules stage 3.66 G -> 3.35 G instructions, an enum evaluator 14% fewer. Only
+# own: bench/pipeline's rules stage 3.66 G -> 3.31 G instructions, an enum evaluator 14% fewer. Only
 # when the lets and conditions can run twice (pl_ty: no calls), the result is a plain value, the
 # parameters aren't var, own or const, and the adaptive cache wouldn't take f (it wraps f's C name).
 # Optimized builds only; VU_PEEL=0 turns it off, VU_PEEL=debug lists what it looked at.

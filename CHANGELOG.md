@@ -7,6 +7,84 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Leaf peeling: a recursive function's leaf cases answered in its caller (pipeline rules -0.35G)
+
+bench/pipeline's rules stage is a tree-walking evaluator, `ev(nodes, i, o)`: 75M calls at 1M orders,
+34M of them on leaves (a number or a field) that do three loads and return. Measured on the emitted C
+built with `clang -O3 -g` under macOS `sample`, and by swapping hand-written versions of `fn_ev` into
+it: the C per node was already tight (one bounds check, the header held, a binary tree of compares
+on the kind, no copies, the string comparison of lent views), and what was left per leaf was the
+call itself, with the frame of a function whose other cases save six registers. Hand experiments
+(instructions per stage, from 3.66G): the kind dispatch as a `switch`, no change; the string branch
+moved into a function of its own, -0.13G alone and -0.04G on top of peeling (not done); the leaf
+cases answered in the caller, -0.31G (as built, -0.35G).
+
+**Leaf peeling** (peel_prepare, gen_peeled in c5_build.vu; optimized builds). A function that recurses
+(calls itself, or a function whose body calls it: `eval` through `eval_o`) and starts with lets of
+plain values and `if c: return e` cases that don't recurse, or with a match whose arms that only
+return a value don't, is generated as three C functions: `f`, which calls `f__lp`; `f__lp`, inlined
+wherever it's called (`always_inline`), with those statements (the match keeps only those arms, and
+an arm `_` calls the rest) and then `return f__lr(...)`; `f__lr`, the body without the peeled ifs (its
+lets, and the whole match, kept), whose calls of `f` call `f__lp`. A child that is a leaf is then
+answered inside its parent's code, with no call. The lets and conditions run again in `f__lr`, so they
+must be free of effects and calls (pl_ty: names, consts, fields, list and string elements,
+arithmetic, comparisons, nil tests); the result must be a plain value; no `var`, `own` or `const`
+parameter; not a function the adaptive cache would take (it renames f's C function), nor one
+parallel recursion may fork (pl_fj_may: its sites must call f by name), nor a generic one or a
+module's. VU_PEEL=0 turns it off, VU_PEEL=debug lists what it looked at. An earlier attempt (the
+rules and sort stages round) inlined an entry that let the rest test the peeled cases again and took
+any let; it cost a small-frame evaluator 1-3.5% and one with a string let 18%. Here the rest skips
+the peeled ifs and only plain lets qualify; the small-frame evaluator below gains 16%.
+
+Measured (instructions retired, best of 3, VU_THREADS=1, load average 20-60, same output each way):
+
+| program | before | after | |
+|---|---|---|---|
+| bench/pipeline rules stage (cut copies) | 3.66G | 3.31G | -9.5% |
+| bench/pipeline, whole run (N=1M, same checksum) | 19.23G | 18.87G | -1.8% |
+| an Int-only evaluator over a node list (small frame) | 846M | 708M | -16.4% |
+| an enum evaluator by match (Lit, Var leaves) | 1016M | 868M | -14.5% |
+| a rules engine with string leaves and comparisons | 2659M | 2536M | -4.6% |
+| an optional tree's sum and depth (nil base case) | 18.1M | 17.6M | -2.7% |
+| bench/mem/expr (eval and size through eval_o) | 1178M | 1176M | -0.2% |
+| a range split that parallel recursion forks (not peeled) | 2208M | 2209M | +0.0% |
+| recursive binary search, an opcode match by Int literals | | | -0.05%, -0.02% |
+
+bench/workloads and the rest of bench/mem: the same C (calc's peeled `eval` is not the copy its loop
+calls, which keeps `env` narrow: -0.00%). The deepest recursion that fits is the same (a list walk:
+8M frames fit and 9M overflow, both ways).
+
+**Attack rounds.** Targeted tests 6970-6978.
+- Round 1 (6970-6976: a node-list evaluator with a field read through another function, string
+  leaves and a string comparison branch with owned temporaries; enum matches with alternatives and a
+  recursing `_`; Int, Byte and Str matches with ranges; out-of-range and division-by-zero panics in a
+  peeled case reached from the rest, same line; a let shadowing a const, a `var` let the rest
+  changes, nil tests, Float, Bool and Byte results; calls from par loops, tasks and closures): one
+  finding, a match peeled whose arms were all "leaves" because they recursed only through another
+  function (`eval` -> `eval_o`), so the rest never ran it; fixed by asking the same reach question of
+  arms and cases (pl_reaches). My own mistakes, not counted: Python models of `..` in a match
+  (exclusive) and of `%`.
+- Round 2 (6977: statements peeling must not take: a let calling a function with an effect, a Str
+  let, a condition that calls, an if with an else, a case after an effectful statement): nothing.
+  Checked that it catches the fault: with calls let into pl_ty, the ASan run printed 29 calls for 23.
+- Round 3 (the benchmarks and the suites): two findings. Peeling a recursion that parallel
+  recursion forks (a range split whose two calls fj_split makes lets) removed the fork, since `f__lr`'s
+  calls are of `f__lp`: fixed with pl_fj_may, which asks fj_find's and fj_scan's own questions first
+  (6978; the fork's presence was checked in the C, not by the output). And run_memo's zero-overhead
+  check failed for 11 programs: a VU_MEMO=off build peeled what the default build caches, so their C
+  differed by more than the caches; peeling now asks the default cache's question (memo_auto_why,
+  memo_inv_find) in every memo mode and never peels a `--memo` name.
+- Round 4 (mutual recursion through two peeled functions with a map lookup and an `and` of lets, a
+  Str scan by Byte with `s.len`, Float recursion; `--profile`, which names `f__lp` and `f__lr` as f;
+  the peeled tests built optimized in parts of 40 lines, where `f__lp` is inlined across parts): nothing.
+
+Suites: run_targeted 2528 passed, 1 failed (6749, killed after 20 s at load average 400; passes run
+alone), run_memo 33/33, run_memory passed, run_differential 1549 identical and 1 different (6749 again,
+a timeout of the debug build; passes alone), `CC=clang run_mt` 156/156, run_split 2641 passed, 3 failed:
+the x28 ffi programs 102/106/115 (known), three stack-overflow programs timed out in one build (quick
+builds, which never peel; same output and exit run alone), and 1348 lost its precompiled header file
+in one run (passes alone).
+
 ## from_json's strings as views through a function that returns the value (pipeline -1.2G)
 
 from_json already decoded a string with no escapes as a view of its text (no copy, nothing to free)
