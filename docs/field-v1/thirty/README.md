@@ -135,3 +135,15 @@ I alternated the previous and retained Vu binaries for 15 work trials each, usin
 ## Validation
 
 Every experiment reached a compiler fixed point. The final build produced 477,873 lines of C. The first attack round passed 58 tests. Checking the generated C showed that some examples used a different list representation, so I added three tests and confirmed that the default compiler emitted the guarded dot product and the bulk fill in the intended cases. The revised candidate passed all 61 selected tests under sanitizers and all 11 new tests in default builds. The macOS toolchain warned about overriding the deployment target. GCC 14 accepted generated C for the 34 tests from 6890 through 6923 with the differential warning flags. The byte-stream check passed on 13 binary inputs in default and sanitizer builds, and all three field protocol tests passed.
+
+### Linux gate and retries
+
+The full Ubuntu 24.04 arm64 gate **failed** on an isolated archive of `1bdc8833d` with skips disallowed. The Linux seed rebuild also reached a fixed point at 477,873 lines of C. All 2,526 targeted tests passed, 1,539 differential builds matched with zero C warnings, and all 300 loop tests and 2,641 split-build checks passed. The gate reported two failing suites and one missing reference comparison.
+
+| Suite | Result and follow-up |
+|---|---|
+| Self-host | The GCC build hit a stack overflow checking `r22_13_chain_20000.vu` in both parser modes. Both failed again in isolation on Linux and passed the check on macOS. This Linux failure remains unresolved. |
+| ARM64 | 3,022 checks passed. The debug build of `6749_medium_churn_threads.vu` exceeded the 120-second QEMU limit. In an isolated retry it printed the expected `140676562` natively in 13.13 seconds and under QEMU in 190.43 seconds with a 600-second limit. The gate timeout was unchanged. |
+| MCP filesystem | The first container lacked Node and npm and ran only a smoke test. I reran the suite alone with skips disallowed on the same compiler revision, Node 24.19.0, npm 11.17.0 and the pinned filesystem server 2.0.1. The full comparison passed. |
+
+The [previous candidate's Linux run](../fifteen/README.md#linux-gate) recorded the same stack overflow and QEMU timeout. The tests ran locally in Docker. No hosted CI run was started.
