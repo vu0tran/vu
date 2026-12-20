@@ -559,6 +559,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.hc_names = {}
   elif pi >= 0 and not g.pre[pi].jz and not g.pre_check: g.jview = {}
   else: jview_scan(&g, node, params)
+  # (a function holding a value whose strings may be views made by a function it calls (jv_scan): what
+  # jview turns off, a string moved instead of copied, stays off; the key is no from_json call's)
+  if not g.lean and g.kbase.get(name, name) in g.jv_callers: g.jview[JV_HOLDER] = true
   g.scopes = []
   g.live = {}
   var am: {Str: Bool} = {}
@@ -4552,7 +4555,9 @@ fn build(var g: G, items: [Node]) -> [Str]:
         if k.startswith(g.wp_dump): eprint("WO " + k + " " + q)
     bp_prepare(&g, items)
     field_ranges(&g, items)
-  if not g.lean: pre_scan(&g, items)
+  if not g.lean:
+    pre_scan(&g, items)
+    jv_scan(&g, items)
   if not g.c_off: stack_rec_prepare(&g, items)
   var qi = 0
   g.oc_live = g.oc_mask.len > 0
