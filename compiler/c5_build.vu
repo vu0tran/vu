@@ -4624,6 +4624,45 @@ fn pl_reaches(g: G, items: [Node], e: Node, f: Str) -> Bool:
       if it >= 0 and it < items.len and items[it].k == "fn" and items[it].kids.len >= 2 and mentions_name(items[it].kids[1], f): return true
   return false
 
+# Whether parallel recursion may fork f: fj_find's own tests of f, then fj_scan's of its body's
+# statements in a row (a site calls f by name, and f__lr's calls would be of f__lp, which isn't one).
+# Then f isn't peeled.
+fn pl_fj_may(g: G, b: Node, name: Str) -> Bool:
+  if not g.fj_on or g.memo == "train" or name in g.memo_picks or name in g.memo_first: return false
+  let ret = g.fns[name].ret
+  if ret != "Int" and ret != "Float": return false
+  if g.ro[0].value.ap_fns.get(name, "?") != "" or name in g.ro[0].value.ap_exits: return false
+  let params = copy_params(g.fns[name].params)
+  if params.len == 0 or params.len > 7: return false
+  for pa in params:
+    if pa.is_var or pa.is_own: return false
+  let base = params[0].ty + ""
+  var links: {Str: Bool} = {}
+  var first = 1
+  if tkind(g, base) == "struct":
+    for f in g.structs[base].fields:
+      if f.ty == base + "?": links[f.name] = true
+    if links.len == 0: first = 0
+  else: first = 0
+  for i in first..params.len:
+    let t = params[i].ty
+    if t != "Int" and t != "Float" and t != "Bool" and not (first == 0 and fj_shared(g, t)): return false
+  var i = 0
+  while i + 1 < b.kids.len:
+    let tree = links.len > 0
+    var n1 = ""
+    var n2 = ""
+    if tree:
+      n1 = fj_stmt(b.kids[i], name, params, links)
+      n2 = fj_stmt(b.kids[i + 1], name, params, links)
+    else:
+      n1 = fj_stmt_s(b.kids[i], name, params, false)
+      n2 = fj_stmt_s(b.kids[i + 1], name, params, true)
+    let lpair = not tree and (fj_let_pair(b.kids[i], b.kids[i + 1], name, params) or (i + 2 < b.kids.len and fj_mid_triple(b.kids[i], b.kids[i + 1], b.kids[i + 2], name, params)))
+    if (n1 != "" and n1 == n2) or lpair: return true
+    i += 1
+  return false
+
 # Calls of f in e made calls of to
 fn pl_rename(var e: Node, f: Str, to: Str):
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == f: e.kids[0].name = to + ""
@@ -4676,7 +4715,7 @@ fn peel_prepare(var g: G, items: [Node]):
       env[pa.name] = pa.ty + ""
     if not ok: continue
     let body = it.kids[1]
-    if body.k != "block" or node_declares(body, name) or pl_has(body, "lambda", name) or pl_has(body, "fnstmt", name): continue
+    if body.k != "block" or pl_fj_may(g, body, name) or node_declares(body, name) or pl_has(body, "lambda", name) or pl_has(body, "fnstmt", name): continue
     # (the prefix: lets of plain values and peelable ifs, up to the last if)
     var k = 0
     var end = 0

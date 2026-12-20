@@ -15393,6 +15393,7 @@ VU_FN int64_t fn_pl_size(T_Node *restrict v_e);
 VU_FN bool fn_pl_has(T_Node *restrict v_e, vu_str *restrict v_k, vu_str *restrict v_name);
 VU_FN void fn_pl_callees(T_Node *restrict v_e, M3_StrBool *restrict v_out);
 VU_FN bool fn_pl_reaches(T_G *restrict v_g, L_S_Node *restrict v_items, T_Node *restrict v_e, vu_str *restrict v_f);
+VU_FN VU_CLONE bool fn_pl_fj_may(T_G *restrict v_g, T_Node *restrict v_b, vu_str *restrict v_name);
 VU_FN VU_CLONE void fn_pl_rename(T_Node *restrict v_e, vu_str *restrict v_f, vu_str *restrict v_to);
 VU_FN T_Node fn_pl_call(T_G *restrict v_g, vu_str *restrict v_f, L_S_Param *restrict v_ps, int64_t v_line);
 VU_FN T_Node fn_pl_ret_block(T_G *restrict v_g, T_Node v_call, int64_t v_line, int64_t v_ival);
@@ -180059,4 +180060,4 @@ VU_FN void fn_nl_swaps(T_G *restrict v_g, T_Node *restrict v_e, M3_StrInt *restr
     #line 17758 "vuc.vu"
     drop_Str(&v_pr);
 }
-#include "vuc_seed_tail.h" /* 1446410668 */
+#include "vuc_seed_tail.h" /* 2451859088 */
