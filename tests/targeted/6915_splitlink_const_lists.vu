@@ -1,0 +1,50 @@
+# attack: const lists made static and const in every part (their length and elements folded where read): Str (empty, short, 37 bytes), Int with a negative, Float, Bool and empty consts, read through borrowed parameters, index_of and in, a copy changed, a view, a closure, a par loop, whole and in parts of 40 lines
+# expect: output 27977447 24 141 2 8 7 -0.25 2 15 10 726 0 0 37
+const NAMES = ["ann", "bob", "cy", "dee", "", "a much longer name than sixteen bytes"]
+const PRIMES = [2, 3, 5, 7, 11, 13, -17]
+const WEIGHTS = [0.5, 1.25, -2.0]
+const FLAGS = [true, false, true]
+const NONE: [Int] = []
+
+fn index_of(xs: [Str], s: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == s: return i
+  return -1
+
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn pick(xs: [Str], i: Int) -> Str:
+  return xs[i % xs.len]
+
+fn longest(xs: [Str]) -> Int:
+  var best = 0
+  for x in xs:
+    if x.len > best: best = x.len
+  return best
+
+fn main():
+  var h = 0
+  for i in 0..2000:
+    let w = pick(NAMES, i * 7)
+    h = (h * 31 + index_of(NAMES, w) + 2) % 1000000007
+    h = (h * 31 + (1 if w in NAMES else 0)) % 1000000007
+  h = (h * 31 + index_of(NAMES, "zed") + 2) % 1000000007
+  var mine = PRIMES[0..PRIMES.len]
+  mine.push(19)
+  mine[0] = 100
+  var s = 0.0
+  for x in WEIGHTS: s += x
+  var nf = 0
+  for f in FLAGS:
+    if f: nf += 1
+  let part = PRIMES[1..4]
+  var ps = 0
+  for p in part: ps += p
+  let add = fn(k: Int) -> Int => k + PRIMES[k % PRIMES.len]
+  var sums = [0] * 8
+  par for k in 0..8:
+    sums[k] = total(PRIMES) * k + NAMES[k % NAMES.len].len
+  print("{h} {total(PRIMES)} {total(mine)} {PRIMES[0]} {mine.len} {PRIMES.len} {s} {nf} {ps} {add(3)} {total(sums)} {NONE.len} {total(NONE)} {longest(NAMES)}")

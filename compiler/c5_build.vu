@@ -1348,8 +1348,11 @@ fn vr_prepare(var g: G, items: [Node]):
         names.push(pa.name + "")
         paths.push("#")
       if vr_lend_paths(g, it.kids[1], ps, names, &paths):
+        # ("-": a parameter no lent return reads, pick(&rng, xs) lending from xs only: its argument isn't
+        # a root of the caller's view, which then needn't copy itself before every call that changes
+        # rng: bench/pipeline's gen_body checked its 5 lent picks before every later statement)
         for j in 0..paths.len:
-          if paths[j] == "#": paths[j] = "?"
+          if paths[j] == "#": paths[j] = "-"
         g.vr_path[it.name] = paths
   # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
   # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)
@@ -3001,11 +3004,19 @@ fn agg_const(var g: G, it: Node, cty: Str):
           let xc = value(&g, x, et)
           elems.push(xc.code)
         swap(&ls, &g.lines)
+    # (static in every build, a split build's parts too, each with its own copy, rather than state of part
+    # 0's (VU_G) that the other parts see through extern declarations: never written, so the C compiler
+    # folds its length and elements where it's read, as in one file. bench/pipeline's index_of(REGIONS,
+    # ...) and pick(&rng, CITIES): 0.09G instructions of the split build's 0.41G more than one file's)
+    # (const, so it's known never to change even where its address goes to a function the C compiler
+    # can't see: nothing writes a const's list, whose capacity 0 also keeps it from being freed)
     if elems.len == 0:
-      g.const_decls.push("VU_G " + tc + " VC_" + name + ";")
+      g.const_decls.push("static " + tc + " const VC_" + name + ";")
     else:
-      g.const_decls.push("VU_G " + ec + " const VCd_" + name + "[{elems.len}] VU_GI({{" + join(elems, ", ") + "}});")
-      g.const_decls.push("VU_G " + tc + " VC_" + name + " VU_GI({{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}});")
+      g.const_decls.push("static " + ec + " const VCd_" + name + "[{elems.len}] = {{" + join(elems, ", ") + "}};")
+      g.const_decls.push("static " + tc + " const VC_" + name + " = {{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}};")
+    g.const_decls.push("static " + tc + " *const C_" + name + " = (" + tc + " *)&VC_" + name + ";")
+    return
   else:
     # (used: a const that only other consts' values name is written here and never read, and gcc
     # drops such a static along with the only pointer to what it holds, a leak to LeakSanitizer)
@@ -10972,12 +10983,25 @@ fn sp_copyable(f: Str, lines: Int) -> Bool:
   if not f.startswith("VU_FN ") or f.find("/* vu-extern */", 0) >= 0: return false
   let nl = f.find("\n", 0)
   if nl < 0 or f[0..nl].find("noinline", 0) >= 0 or f[0..nl].find("VU_CLONE_NI", 0) >= 0: return false
-  if f.count("\n") > lines: return false
+  # (the held headers' #if/#define/#else/#endif/#undef (hdr_hold) don't count: they made functions of a
+  # held list parameter, bench/pipeline's index_of, too big to copy, so it stayed extern, a call)
+  if f.count("\n") - sp_directives(f) > lines: return false
   var s = f.find("static ", 0)
   while s >= 0:
     if not f[s + 7..f.len].startswith("const "): return false
     s = f.find("static ", s + 7)
   return true
+
+# The preprocessor lines of function text f other than #line
+fn sp_directives(f: Str) -> Int:
+  var n = 0
+  var i = f.find("#", 0)
+  while i >= 0:
+    var j = i - 1
+    while j >= 0 and f[j] == ' ': j -= 1
+    if (j < 0 or f[j] == '\n') and not f[i..f.len].startswith("#line "): n += 1
+    i = f.find("#", i + 1)
+  return n
 
 # The lines of function text f that aren't #line or VU_AT lines
 fn sp_code_lines(f: Str) -> Int:
@@ -11070,13 +11094,14 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
   for r in hscan.refs: href[r] = true
   # (each function's text scanned alone, on the par pool's threads: sp_scan)
   var scans: [SpScan] = []
-  for c in 0..nc: scans.push(SpScan([], [], false, false))
+  for c in 0..nc: scans.push(SpScan([], [], [], false, false))
   par for c in 0..nc:
     # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
     # as it was)
     scans[c] = sp_scan(texts[c], idx, proto[c] != "", copy_lines, ai_lines)
   var refs: [[Int]] = []
   var calls: [[Int]] = []
+  var bare: [[Int]] = []
   var small = [false] * nc
   var shared = [false] * nc
   var fit = [false] * nc
@@ -11087,12 +11112,20 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
     var cc: [Int] = []
     swap(&cc, &scans[c].calls)
     calls.push(cc)
+    var bb: [Int] = []
+    swap(&bb, &scans[c].bare)
+    bare.push(bb)
     small[c] = scans[c].small
     fit[c] = scans[c].fit
     shared[c] = href[c] or proto[c] == "" or not texts[c].startswith("VU_FN ")
+  # (named from another part, or from a small function, whose copies other parts have: a small function
+  # only ever called there needn't be, since those parts call their own copy of it, vu_cp_...; left
+  # extern, it was inlined less (no bonus for the last call of a static function, and calls of it seen
+  # from outside): bench/pipeline's index_of, called in only its own part, stayed a call there)
   for c in 0..nc:
     for r in refs[c]:
-      if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+      if r != c and (pid[r] != pid[c] or small[c]):
+        if not small[r] or fni[c] or r in bare[c]: shared[r] = true
   # A copy of at most ai_lines lines of code (#line and VU_AT lines not counted) is always inlined
   # where it's copied, when it calls no copy but leaf ones (copies that call no copy: no recursion,
   # which gcc refuses to inline). Left to clang, calls of small accessors in hot loops stayed calls
@@ -11262,12 +11295,14 @@ fn sp_nolines(t: Str) -> Str:
 type SpScan:
   refs: [Int]
   calls: [Int]
+  bare: [Int]   # (the refs it names other than by a call: a function value, an address)
   small: Bool
   fit: Bool
 
 fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) -> SpScan:
-  var out = SpScan([], [], false, false)
+  var out = SpScan([], [], [], false, false)
   var seen: {Int: Bool} = {}
+  var bared: {Int: Bool} = {}
   var i = sp_next(t, 0)
   while i < t.len:
     let j = sp_end(t, i)
@@ -11285,6 +11320,9 @@ fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) 
       if (j < t.len and t[j] == '(') or (i >= 16 and t[i - 16..i] == "(void (*)(void))"):
         out.calls.push(i)
         out.calls.push(k)
+      elif not (k in bared):
+        bared[k] = true
+        out.bare.push(k)
     i = sp_next(t, j)
   out.small = decl and sp_copyable(t, copy_lines)
   out.fit = out.small and ai_lines > 0 and sp_code_lines(t) <= ai_lines and t.count(sp_name(t) + "(") == 1 and t.find("jmp", 0) < 0

@@ -55,11 +55,11 @@ static inline int64_t vu_msmall_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_@@M@@(const @@M@@ *m, const @@KC@@ *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_@@M@@(const @@M@@ *m, const @@KC@@ *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_msmall_@@M@@(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_@@M@@(const @@M@@ *m, const @@KC@@ *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_@@M@@(const @@M@@ *m, const @@KC@@ *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     int64_t r = vu_mprobe_@@M@@(m, k, vu_siphash(k->data, (size_t)k->len));

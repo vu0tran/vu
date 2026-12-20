@@ -7,6 +7,119 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
+
+bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than
+the same program in one file (VU_SPLIT=off), even in one part (VU_SPLIT_LINES=10000000), so it wasn't
+the cuts between parts but what a part sees of the rest. Measured by compiling the one-file C with
+groups of its static functions and globals made extern (hidden), as a part sees them:
+
+- **Const lists** (`const REGIONS = ["NA", ...]`) were part 0's state (VU_G), which the other parts saw
+  as extern declarations, so every `index_of(REGIONS, s)` or `CITIES[i]` loaded the length and data
+  pointer and couldn't fold the elements: 0.09G in that experiment. A const list of literals is now
+  `static const` in every build and every part (each part its own copy of the few it reads), and its
+  header is const too, so the C compiler knows it never changes even where its address goes to a
+  function it can't see. That also helps one file: there the header wasn't const, so a call it
+  couldn't see might have changed it.
+- **vu_grow, vu_growh and vu_split_end_long** were VU_ONCE: compiled once in part 0, declarations
+  elsewhere, so the parts could neither inline vu_grow nor tell what the calls leave alone (made extern
+  in one file: +0.085G, +0.06G and +0.08G). They're static in each part that uses them now.
+- Also: the held headers' five preprocessor lines (`#if defined(__SANITIZE_ADDRESS__)` ...) no longer
+  get a `#line` each and don't count toward split_link's copy size (SPLIT_COPY_LINES, which counts
+  every line): they had pushed small functions of a held list parameter, such as the pipeline's
+  index_of, past it, so it stayed extern, a call. No measurable change on its own.
+
+bench/pipeline at 1M orders, VU_THREADS=1, against vu-agent-r3 883e71d42 built the same way (best of
+3, load average 8-30, same checksum): split 21.44G -> 20.95G, one file 21.02G -> 20.80G. The rest of
+the gap (0.15G) is functions that stay extern (par loop bodies, std/re's shared helpers: 0.06G in the
+same experiment) and the cuts. The compiler checking itself: 2.295G -> 2.276G instructions; building
+the pipeline from cold parts: the same CPU time. bench/workloads and bench/mem (one file): within
+0.4% (mem/recs varies 1.59-1.67G between runs).
+
+Tried and not kept: `s.split(",")` with a one-byte literal compiled as a separate vu_split_view1 with
+no separator checks, so it inlines everywhere: -0.03G split, +0.02G one file.
+
+**Attack rounds.** Tests 6915-6916 (run_split runs them optimized in parts of 40 lines): const lists of
+Str (empty, short, 37 bytes), Int with a negative, Float, Bool and an empty one, through borrowed
+parameters, `in`, a changed copy, a view, a closure and a par loop; lists of Int, Str, structs, Floats
+and lists grown in several functions, a reserve, splits on "::", ", " and "," with empty pieces. Every
+way of changing a const list is still refused by the checker (push, index assignment, sort, truncate,
+swap, `&`, a move into a var or an own parameter), so nothing writes the now read-only header. An
+unused const list leaves the C audit clean. Round 1: nothing.
+
+## Split builds: static functions called only through copies, pure map lookups (pipeline -0.18G)
+
+Two things a split build (programs over 12,000 lines of C, in parts) lost against one file:
+
+- A small function that a small function of its own part calls was kept extern, since that caller's
+  copies go to other parts. Those copies call their part's own copy of it (vu_cp_...), so it's extern
+  now only when something else needs it: a function value or an address naming it (sp_scan's `bare`),
+  a tried copy (VU_FNI) calling it, or a function that isn't small. An extern function inlines less
+  well (cost 255 against 240 for the same body, static): bench/pipeline's index_of stayed a call in
+  validate, its only part.
+- The out-of-line map lookups (vu_msmalln, vu_mfinds) and vu_siphash, compiled once in part 0
+  (VU_ONCE), were plain declarations in the other parts, so clang couldn't tell they only read memory
+  and kept both lookups of `if not (k in m): return ...` then `m[k]`: they're declared
+  `__attribute__((pure))` now. In one file clang worked that out itself.
+  Each was checked for writes, with everything it calls: vu_msmall (vu_small_key, vu_str_eq,
+  memcmp) and vu_mprobe (vu_str_eqn) only read the map and the key, with no counters, caches,
+  move-to-front or clean-up; vu_siphash reads vu_sip_k0/k1, which vu_seed_init sets once at startup
+  (not on first use), and its only static is a constant.
+
+bench/pipeline at 1M orders, VU_THREADS=1: 25.49G -> 25.31G instructions (a variant that stops after
+validate: 15.59G -> 15.30G, where VU_SPLIT=off gives 14.99G). The compiler checking itself: 2.330G ->
+2.327G. bench/strmap (dict, groups, join, wc) and bench/intent/distinct (one file): within 0.4%, both
+ways. (Against vu-agent-r2 cccaa2ea6, built the same way; best of 3, load average 8-20.)
+
+**Attack rounds.** Tests 6912-6914, which run_split now also runs optimized in parts of 40 lines
+(any test named `*_splitlink_*`): small functions called only in their part from small callers,
+ones also used as function values (still extern), recursive and memoized ones; lookups of the same
+key again after updates through a var parameter, removes and re-adds, in small and big Str maps;
+lookups between writes to the same map (insert, lookup, remove, lookup) in a part other than part 0.
+Round 1: nothing. run_split and run_targeted on the change: only the known 5450 timeout and ffi x28
+102/106/115 (as on main).
+
+## Checks that only give up are unlikely (pipeline parse and validate -0.31G)
+
+`if c: return nil` and `if c: fail "..."` now compile as `if (__builtin_expect(c, 0))`. clang's static
+branch odds count each such check at a function's start as an even chance, so after a few of them the
+rest of the function looked cold, and calls there got the cold call threshold for inlining (45, not
+250). bench/pipeline's parse_ts (six `return nil` checks, then `digits(ts, 0, 4)` and five more calls)
+left all six calls out of line; they're inlined now. bench/pipeline at 1M orders: 27.15G -> 26.86G
+instructions, stages 1-2 17.04G -> 16.73G; a loop of 1M parse_ts calls 182M -> 171M. bench/llm,
+workloads and mem: the C differs for llm calc, workloads log_size and mem rays only, all within
+0.2%. (Against vu-agent-r 5bfcdca2c, best of 3; checksums the same.)
+
+Also tried: the same hint for `x else return` / `else fail` (an optional or a failing call's
+fallback that leaves): no measurable change on the pipeline or the compiler checking itself. Not kept.
+
+**Attack rounds.** Tests 6907-6908: give-up checks taken on most calls, conditions with calls that
+print (once each, in order), and/or chains, checks in loops, nested blocks, generic functions, calls
+through a function value, a recursion giving up from deep inside, failures caught by else and by
+match. Round 1 and round 2: nothing.
+
+## Lent strings: only the parameters a lent return reads are roots (pipeline generate -1.1G)
+
+A lending function's view in its caller (`let region = pick(&rng, REGIONS)`, pick returning `xs[i]`)
+counted every non-scalar argument as a place the string might point into, so each later statement
+that changed `rng` (every `below(&rng, n)`) re-checked every lent view (78 such lines in
+bench/pipeline's gen_body, for 5 picks), and the pointers' addresses escaped, so clang kept them all.
+A parameter that no lent return reads (vr_lend_paths finds none: "-" in vr_path) is no longer a root:
+the views of pick's result depend only on `xs`, a constant list here, so nothing re-checks them.
+Functions that lend through another lending function's call (wrappers) keep every parameter.
+
+bench/pipeline at 1M orders, VU_THREADS=1: generate stage 6.68G -> 5.55G, total 26.98G -> 25.84G
+instructions, same checksum. A cut-down gen_body (two picks, 1M bodies) 163M -> 119M. bench/llm,
+workloads and mem: the C is the same for every program. (Measured against vu-agent-r 5bfcdca2c;
+instructions, best of 3.)
+
+**Attack rounds.** Targeted tests 6909-6911: views from pick(&rng, xs) with xs then changed every way
+(an element assigned, pushed past capacity, truncated and refilled, replaced, sorted, swapped, popped,
+changed by a callee given &xs, its holder replaced), in loops whose next pass changes it, before an
+early return, through a wrapper, two list parameters of which one is lent, a par loop picking from a
+shared list (TSan clean), and a var counter beside a lent Str, slice or field. Round 1: nothing
+(outputs from Python, ASan/UBSan clean); round 2: nothing.
+
 ## The pipeline benchmark: the rules and sort stages (held list headers, lent slices)
 
 `bench/pipeline` at 1M orders, against origin/vu-agent-p (a9161a684) as built by its own compiler:
