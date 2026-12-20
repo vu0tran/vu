@@ -1454,6 +1454,46 @@ static inline int64_t vu_vf_product(int64_t a, int64_t b, uint64_t *bound) {
             | (b < 0 ? 0 - (uint64_t)b : (uint64_t)b);
     return (int64_t)(int32_t)a * (int32_t)b;
 }
+/* Unit-stride dot product inside an already guarded trial. Accumulate
+   modulo 2^64. The same magnitude check as vu_vf_product decides whether
+   any intermediate could have overflowed and requires checked replay. */
+static inline uint64_t vu_vf_dot(const int64_t *a, const int64_t *b, int64_t n, uint64_t *bound) {
+    uint64_t sum = 0;
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint64_t U2 __attribute__((vector_size(16)));
+    typedef int64_t I2 __attribute__((vector_size(16)));
+    typedef int32_t I4 __attribute__((vector_size(16)));
+    U2 acc = {0,0}, bits = {0,0};
+    U2 acc2 = {0,0}, bits2 = {0,0};
+    for (; i <= n - 8; i += 8) {
+        for (int j = 0; j < 8; j += 4) {
+            U2 x, y, u, v;
+            memcpy(&x, a+i+j, 16); memcpy(&y, a+i+j+2, 16);
+            memcpy(&u, b+i+j, 16); memcpy(&v, b+i+j+2, 16);
+            U2 sx = -(x >> 63), sy = -(y >> 63), su = -(u >> 63), sv = -(v >> 63);
+            U2 mag = ((x ^ sx) - sx) | ((y ^ sy) - sy) | ((u ^ su) - su) | ((v ^ sv) - sv);
+            I4 p = __builtin_shufflevector((I4)x, (I4)y, 0,2,4,6);
+            I4 q = __builtin_shufflevector((I4)u, (I4)v, 0,2,4,6);
+            I2 pl = __builtin_convertvector(__builtin_shufflevector(p,p,0,1), I2);
+            I2 ph = __builtin_convertvector(__builtin_shufflevector(p,p,2,3), I2);
+            I2 ql = __builtin_convertvector(__builtin_shufflevector(q,q,0,1), I2);
+            I2 qh = __builtin_convertvector(__builtin_shufflevector(q,q,2,3), I2);
+            U2 product = (U2)(pl * ql) + (U2)(ph * qh);
+            if (j == 0) { bits |= mag; acc += product; }
+            else { bits2 |= mag; acc2 += product; }
+        }
+    }
+    bits |= bits2;
+    acc += acc2;
+    sum = acc[0] + acc[1];
+    *bound |= bits[0] | bits[1];
+    /* At most seven elements remain. */
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    return sum;
+}
 static inline int64_t vu_vf_neg(int64_t a, uint64_t *f) {
     *f |= (uint64_t)(a == INT64_MIN);
     return (int64_t)(0 - (uint64_t)a);
@@ -9456,7 +9496,11 @@ static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, 
        decimal. Consume that digit before checking for extra space or a sign. */
     uint64_t v = (unsigned)d[i] - '0';
     if (v <= 9) ++i;
-    else {
+    else if (d[i] == '-') {
+        neg = true;
+        digits = ++i;
+        v = 0;
+    } else {
         while (i < n && vu_is_ws(d[i])) ++i;
         if (i == n) return false;
         start = i;
@@ -9465,21 +9509,41 @@ static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, 
         digits = i;
         v = 0;
     }
+    /* Reuse the byte that stopped the decimal scan. The end of
+       input needs neither whitespace validation nor an extra advance. */
     while (i < n) {
         unsigned c = (unsigned)d[i] - '0';
-        if (c > 9) break;
+        if (c > 9) {
+            if (!vu_is_ws(d[i])) {
+                i = vu_ws_skip(d, i, n, false);
+                digits = i;
+            }
+            break;
+        }
         v = v * 10 + c;
         ++i;
     }
-    bool valid = i != digits && i - digits <= 18;
-    if (i < n && !vu_is_ws(d[i])) {
-        valid = false;
-        i = vu_ws_skip(d, i, n, false);
-    }
+    uint64_t count = (uint64_t)(i - digits);
+    bool valid = count - 1 < 18;
     *word = (vu_str){d + start, i - start, -1};
     *pos = i + (i < n);
     *num = (vu_word_int){(int64_t)(neg ? 0 - v : v), valid};
     return true;
+}
+/* Fill spare capacity without reallocating. On an unusual token, resume the
+   regular checked loop at its start with the successful prefix intact. */
+static inline int64_t vu_fill_words(const vu_str *s, int64_t *a, int64_t *len, int64_t cap) {
+    int64_t pos = 0, n = *len;
+    while (n < cap) {
+        vu_word_int num;
+        vu_str word;
+        int64_t next = pos;
+        if (!vu_word_next(s, &next, &word, &num) || !num.valid) break;
+        a[n++] = num.value;
+        pos = next;
+    }
+    *len = n;
+    return pos;
 }
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {

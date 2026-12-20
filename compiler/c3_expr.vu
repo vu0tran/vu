@@ -2178,6 +2178,31 @@ fn lex_path(e: Node) -> Bool:
   if e.k == "name": return true
   return e.k == "field" and lex_path(e.kids[0])
 
+# Two equality tests on the same list with simple independent
+# indices. The predicate can read both only after checking both bounds.
+fn eager_pair(g: G, e: Node) -> Str:
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if l.k != "bin" or r.k != "bin" or l.op != r.op: return ""
+  if not ((l.op == "==" and e.op == "or") or (l.op == "!=" and e.op == "and")): return ""
+  let a = l.kids[0]
+  let b = r.kids[0]
+  if a.k != "index" or b.k != "index" or a.kids[0].k != "name" or not nl_is(b.kids[0], a.kids[0].name): return ""
+  let v = lookup(g, a.kids[0].name)
+  if v < 0 or g.vars[v].ty != "[Int]" or b.id in g.plain_idx: return ""
+  let x = a.kids[1]
+  let y = b.kids[1]
+  if x.k != "name" or y.k != "name" or x.name == y.name: return ""
+  let i = lookup(g, x.name)
+  let j = lookup(g, y.name)
+  if i < 0 or j < 0 or g.vars[i].ty != "Int" or g.vars[j].ty != "Int": return ""
+  for c in e.kids:
+    let t = c.kids[1]
+    if t.k == "name" or t.k == "int": continue
+    if t.k != "bin" or t.op != "+" or t.kids[0].k != "name" or t.kids[1].k != "int" or g.plain_idx.get(t.id, "") != "#": return ""
+  let len = "(uint64_t)(" + var_lv(g, v) + ").len"
+  return "((uint64_t)" + var_lv(g, i) + " < " + len + " && (uint64_t)" + var_lv(g, j) + " < " + len + ")"
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   let op = e.op
   if op == "or":
@@ -2193,6 +2218,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if op == "or": cop = "||"
     # (both sides computed, & or |, when the right one can't fail or change anything: the C compiler
     # then makes `if a or (b and c): x = 1 else: x = 0` a select, not a branch: eager_side)
+    if not g.spec:
+      let guard = eager_pair(g, e)
+      if guard != "":
+        return CT("(__builtin_expect(" + guard + ", 1) ? (" + l.code + " " + cop[0..1] + " " + r.code + ") : (" + l.code + " " + cop + " " + r.code + "))", "Bool")
     if eager_side(e.kids[0], e.kids[1], r.code):
       cop = "&"
       if op == "or": cop = "|"

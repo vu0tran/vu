@@ -8451,9 +8451,14 @@ fn vaffine_index(g: G, n: Node, s: VScan, e: Node, ix: Node, v: Int, ta: Str, la
     let ts = [ta, last]
     vaff_ops(g, s, ix, n.name, ts, true, &conds, &plan)
     let len = "(__int128)(" + var_lv(g, v) + ").len"
-    for t in ts:
-      let c = vaff_c(g, s, ix, n.name, t)
-      conds.push(c + " >= 0 && " + c + " < " + len)
+    # A constant offset plus the counter increases on every iteration.
+    # Its first value proves the lower bound and its last proves the upper.
+    if ix.k == "bin" and ix.op == "+" and nl_is(ix.kids[1], n.name) and not mentions(ix.kids[0], n.name):
+      conds.push(vaff_c(g, s, ix, n.name, ta) + " >= 0 && " + vaff_c(g, s, ix, n.name, last) + " < " + len)
+    else:
+      for t in ts:
+        let c = vaff_c(g, s, ix, n.name, t)
+        conds.push(c + " >= 0 && " + c + " < " + len)
     plan.ids[e.id] = "*"
   elif e.kids[1].k == "bin" and e.kids[1].op == "+" and e.kids[1].kids.len == 2:
     vaff_mod_index(g, n, s, e, v, ta, last, &conds, &plan)
@@ -8799,6 +8804,36 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   for id, _ in plan.always: g.plain_idx.remove(id)
   return d
 
+# Unit-stride reads in a tried dot product. The existing loop guard
+# proves both endpoints and all address arithmetic before this runs.
+fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
+  if e.k != "index" or e.kids.len != 2: return ""
+  let checked = g.plain_idx.get(e.id, "")
+  if checked != "*" and not (checked == cn and nl_is(e.kids[1], ctr)): return ""
+  let base = e.kids[0]
+  if base.k != "name": return ""
+  let v = lookup(g, base.name)
+  if v < 0 or g.vars[v].ty != "[Int]" or g.vars[v].nlw != "": return ""
+  let ix = e.kids[1]
+  if not nl_is(ix, ctr):
+    if ix.k != "bin" or ix.op != "+" or not nl_is(ix.kids[1], ctr) or mentions(ix.kids[0], ctr): return ""
+    var a = VAff(true, false, 0)
+    vaff(g, s, ix, ctr, &a)
+    if not a.ok: return ""
+  let start = vaff_c(g, s, ix, ctr, "(__int128)" + ta)
+  return "&(" + var_lv(g, v) + ").data[(int64_t)(" + start + ")]"
+
+fn dot_code(g: G, n: Node, s: VScan, cn: Str, ta: Str, tb: Str) -> Str:
+  if n.k != "range" or n.flag or n.flag2 or n.is_par or n.kids.len != 3 or n.kids[2].kids.len != 1: return ""
+  let st = n.kids[2].kids[0]
+  if st.k != "assign" or not (st.id in g.dot_acc) or st.kids[0].k != "name": return ""
+  let first = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta)
+  if first == "": return ""
+  let second = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta)
+  if second == "": return ""
+  let x = var_lv(g, lookup(g, st.kids[0].name))
+  return "if (" + ta + " < " + tb + ") " + x + " = (int64_t)((uint64_t)" + x + " " + st.op[0..1] + " vu_vf_dot(" + first + ", " + second + ", " + tb + " - " + ta + ", &" + g.dot_acc[st.id] + "));"
+
 # versioned's copies of loop n, for plan
 fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop) -> Bool:
   if g.spec:
@@ -8897,7 +8932,11 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
     g.spec = true
     g.spec_flag = "&" + fv
     plain_on(&g, plan)
+    let dot = dot_code(g, n, s, cn, ta, tb)
     loop_copy(&g, n, header, cn, "", &lp)
+    if dot != "" and spec_clean(g.lines, mark) > 0:
+      while g.lines.len > mark: g.lines.pop()
+      emit(&g, dot)
     plain_off(&g, plan)
     g.spec = false
     g.spec_flag = ""
@@ -11631,6 +11670,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   let wsit = sep == "NULL" and call.kids[0].name == "split"
   var parse = 0
   if wsit: parse = word_parse_id(n)
+  var initial = "0"
   # Estimate capacity from a short prefix of a large input. The hint
   # only affects allocation. Each push still checks for room.
   if parse != 0 and n.kids[1].kids.len == 1 and pz_push(n.kids[1].kids[0]) and recv.k == "name":
@@ -11639,12 +11679,17 @@ fn each_split(var g: G, n: Node) -> Bool:
     if dest.k == "name" and v >= 0 and g.vars[v].kind == "local" and g.vars[v].ty == "[Int]" and g.vars[v].mutable and not g.vars[v].ptr and g.vars[v].frozen.len == 0:
       let lv = var_lv(g, v)
       let hint = "vu_word_hint(&(" + rc + "), {lnc(n.line)})"
+      let fill = n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on
       if g.vars[v].nlw != "":
         emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
+        if fill and nl_wv(g, v) == "3":
+          initial = "vu_fill_words(&(" + rc + "), (int64_t *)" + lv + ".p, &" + lv + ".len, " + lv + ".cap)"
       elif g.vars[v].lh != "":
         emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
+        if fill:
+          initial = "vu_fill_words(&(" + rc + "), " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
   if wsit and parse == 0: emit(&g, "vu_wsit " + pos + " = VU_WSIT_INIT;")
-  else: emit(&g, "int64_t " + pos + " = 0;")
+  else: emit(&g, "int64_t " + pos + " = " + initial + ";")
   let before = snapshot(g)
   # (for i, w in s.split(): i counts the pieces)
   var pix = ""
