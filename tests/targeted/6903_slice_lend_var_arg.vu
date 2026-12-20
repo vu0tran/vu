@@ -1,0 +1,23 @@
+# attack: a lent piece s[a..b] passed beside the variable it points into as a var argument, which the callee changes before reading the piece: the call must get a copy (or be refused), never a view of bytes the callee replaced
+# expect: output ab|xyzw-ab|cd|p:qq-cd
+type Box:
+  name: Str
+
+fn mid(s: Str, a: Int, b: Int) -> Str:
+  return s[a..b]
+
+fn grow(x: Str, var t: Str) -> Str:
+  t = "xyzw"
+  t += "-"
+  return x + "|" + t + x
+
+fn rename(x: Str, var b: Box) -> Str:
+  b.name = "p:qq"
+  return x + "|" + b.name + "-" + x
+
+fn main():
+  var t = "abcd"
+  let r1 = grow(mid(t, 0, 2), &t)
+  var bx = Box("abcdef")
+  let r2 = rename(mid(bx.name, 2, 4), &bx)
+  print(r1 + "|" + r2)
