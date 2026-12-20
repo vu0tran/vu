@@ -1514,6 +1514,14 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vl_done[name] = true
       g.vl_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and cn == name and g.probing == 0 and e.id in g.os_ids and os_struct(g, name) != "":
+    # (its optional struct goes into the caller's slot: the copy writing it there, os_slot)
+    if not (name in g.os_done):
+      g.os_done[name] = true
+      g.os_want.push(name + "")
+    codes.push(g.os_ids[e.id] + "")
+    g.os_hit = e.id
+    return wrap(&g, pre, "fn_" + name + "__o(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
 
 # The tail of a copy's name, from what it's made for (kspec, nl_spec, rp_plan's __nc copies): the same

@@ -1,0 +1,13 @@
+# attack: lo < j reading s[j - 1] where j starts one past the string's end: the first read is out of range and must stop the program
+# expect: panic index 3 out of bounds for a string of length 3
+fn f(s: Str, lo: Int, hi: Int) -> Int:
+  var j = hi
+  var t = 0
+  while lo < j:
+    t += int(s[j - 1])
+    j -= 1
+  return t
+
+fn main():
+  print("{f("abc", 0, 3)}")
+  print("{f("abc", 0, 4)}")

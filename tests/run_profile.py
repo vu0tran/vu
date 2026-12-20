@@ -59,7 +59,10 @@ txt = open(os.path.join(work, 'hot.txt')).read() if os.path.exists(os.path.join(
 check('vu-profile.txt has every function and line', 'hot' in txt and 'warm' in txt and 'hot.vu:' in txt, txt[:300])
 folded = open(os.path.join(work, 'hot.folded')).read().split('\n') if os.path.exists(os.path.join(work, 'hot.folded')) else []
 stacks = [l for l in folded if l]
-check('vu-profile.folded has one stack per sample, from main down', len(stacks) == n and all(re.fullmatch(r'main(;\w+)* hot\.vu:\d+ 1', l) for l in stacks), stacks[:5])
+# (a sample with no Vu frame, taken before main starts or after it returns, is written "(runtime) 1": about
+# 2% of them on macOS, the same with main's compiler (13 of 649) as with later ones (12 of 654); up to 5%)
+rt = [l for l in stacks if l == '(runtime) 1']
+check(f'vu-profile.folded has one stack per sample, from main down ({len(rt)} of {n} in the runtime)', len(stacks) == n and len(rt) <= max(2, n // 20) and all(l == '(runtime) 1' or re.fullmatch(r'main(;\w+)* hot\.vu:\d+ 1', l) for l in stacks), [l for l in stacks if l != '(runtime) 1'][:3] + rt[:2])
 
 leaf = build('leaf')
 r = run(leaf, '4000000')

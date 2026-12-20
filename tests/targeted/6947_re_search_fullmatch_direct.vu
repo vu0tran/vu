@@ -1,0 +1,40 @@
+# attack: std/re's search and fullmatch going straight to the backtracker or the reversed DFA (no search_from): patterns with groups of every kind (fixed, whole, nested, optional, alternatives), ^ and $ and \b, non-ASCII text, and texts from 0 to 6000 bytes across the backtracker's size limit, every match's span and groups against Python's re
+# expect: output 1584 51312035
+import re
+
+fn text_of(seed: Int, n: Int, abc: [Str]) -> Str:
+  var x = seed
+  var t = ""
+  while t.len < n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    t += abc[(x >> 8) % abc.len]
+  return t
+
+fn main():
+  let pats = ["(a+)(b*)c", "([a-z]+)@([a-z]+)\\.com", "^(ab|a)(c?)", "(\\w+) (\\d+)$", "(x)(y)?z\\b", "[A-Z]{{2}}-[0-9]{{5}}", "((ab)+)", "(a)(b)(c)", "(?:ab|cd)+e", "(a|ab)(c|bcd)(d*)", "(a|ab)(c?)", "(a|ab)(b*)(c*)"]
+  let abcs = [["a", "b", "c", "x", "y", "z", "@", ".", "com", " ", "1", "2"], ["a", "b", "c", "d", "e", " "], ["A", "B", "C", "D", "-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], ["a", " ", "b", "c", "1", "2", "x", "y", "z"], ["a", "é", "b", " ", "c", "x", "z"], ["ab", "c", "a", "b"]]
+  let lens = [0, 1, 2, 3, 4, 5, 6, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181, 6000]
+  var n = 0
+  var h = 0
+  for pi in 0..pats.len:
+    let r = re.compile(pats[pi]) else return
+    for ai in 0..abcs.len:
+      for li in 0..lens.len:
+        let t = text_of(pi * 1000 + ai * 100 + li, lens[li], abcs[ai])
+        var parts: [Int] = []
+        if m = re.search(r, t):
+          parts.push(m.start)
+          parts.push(m.end)
+          for g in m.groups: parts.push(g)
+        else:
+          parts.push(-9)
+        if m = re.fullmatch(r, t):
+          parts.push(m.start)
+          parts.push(m.end)
+          for g in m.groups: parts.push(g)
+        else:
+          parts.push(-8)
+        for v in parts:
+          h = (h * 31 + v + 17) % 1000000007
+        n += 1
+  print("{n} {h}")
