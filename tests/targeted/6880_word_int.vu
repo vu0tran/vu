@@ -1,0 +1,18 @@
+# attack: decimal split iterator handles six separators, signs, long zeros, both limits and errors on the full token
+# expect: output 17|0|-999999999999999999|3|9223372036854775807|-9223372036854775808|not an Int: '12x456'|not an Int: '-'|'9223372036854775808' is too large for an Int
+fn parse_line(text: Str) -> [Int] throws:
+  var ns: [Int] = []
+  for word in text.split(): ns.push(int(word)?)
+  return ns
+
+fn describe(text: Str) -> Str:
+  match parse_line(text):
+    ok(ns):
+      var s = ""
+      for n in ns: s += "{n}|"
+      return s
+    err(e): return e
+
+fn main():
+  let s = "  +17\t-0\n-999999999999999999\r 00000000000000000000003{chr(11)}9223372036854775807{chr(12)}-9223372036854775808"
+  print(describe("   ") + describe(s) + describe("4 12x456 3") + "|" + describe("- ") + "|" + describe("9223372036854775808"))

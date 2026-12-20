@@ -1,0 +1,13 @@
+# attack: the same word is parsed, retained and used after its source changes, with an index and repeated whitespace
+# expect: output 0:-2:-2|1:4:4|2:67:+67|3:1:001|
+fn show(text: Str) -> Str throws:
+  var source = text + ""
+  var result = ""
+  for i, w in source.split():
+    let value = int(w)?
+    source = ""
+    result += "{i}:{value}:{w}|"
+  return result
+
+fn main():
+  print(show(" -2  4\t+67 001 ") else "error")

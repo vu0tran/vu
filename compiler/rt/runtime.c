@@ -1432,6 +1432,15 @@ static inline int64_t vu_vf_mul(int64_t a, int64_t b, uint64_t *f) {
     }
     return (int64_t)((uint64_t)a * (uint64_t)b);
 }
+/* A tried sum of products. The OR bounds every operand magnitude, including
+   INT64_MIN. The caller rejects the trial if that bound exceeds INT32_MAX
+   or if |start| + count * bound^2 could overflow. This permits widening
+   multiplies even on targets without SIMD 64-bit integer multiplication. */
+static inline int64_t vu_vf_product(int64_t a, int64_t b, uint64_t *bound) {
+    *bound |= (a < 0 ? 0 - (uint64_t)a : (uint64_t)a)
+            | (b < 0 ? 0 - (uint64_t)b : (uint64_t)b);
+    return (int64_t)(int32_t)a * (int32_t)b;
+}
 static inline int64_t vu_vf_neg(int64_t a, uint64_t *f) {
     *f |= (uint64_t)(a == INT64_MIN);
     return (int64_t)(0 - (uint64_t)a);
@@ -9389,6 +9398,37 @@ static bool vu_parse_int(const vu_str *s, int64_t *out, vu_str *err) {
 static void vu_slice_check(const vu_str *s, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > s->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+}
+/* When int(word) consumes each whitespace-delimited word, decode its
+   digits during the scan. Keep a normal Str view too. Leave unusual
+   words to vu_parse_int, including 19 digits, signs alone and embedded
+   junk, to preserve the full range, leading zeros and diagnostics. */
+typedef struct { int64_t value; bool valid; } vu_word_int;
+static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, int64_t *pos, vu_str *word, vu_word_int *num) {
+    uint8_t *d = s->data;
+    int64_t i = *pos, n = s->len;
+    while (i < n && vu_is_ws(d[i])) ++i;
+    if (i == n) return false;
+    int64_t start = i;
+    bool neg = d[i] == '-';
+    if (neg || d[i] == '+') ++i;
+    int64_t digits = i;
+    uint64_t v = 0;
+    while (i < n) {
+        unsigned c = (unsigned)d[i] - '0';
+        if (c > 9) break;
+        v = v * 10 + c;
+        ++i;
+    }
+    bool valid = i != digits && i - digits <= 18;
+    if (i < n && !vu_is_ws(d[i])) {
+        valid = false;
+        i = vu_ws_skip(d, i, n, false);
+    }
+    *word = (vu_str){d + start, i - start, -1};
+    *pos = i + (i < n);
+    *num = (vu_word_int){(int64_t)(neg ? 0 - v : v), valid};
+    return true;
 }
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {

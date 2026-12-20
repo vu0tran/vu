@@ -1,0 +1,9 @@
+# attack: an overflowing intermediate sum must panic even when later products cancel
+# expect: panic integer overflow
+fn calc(xs: [Int], ys: [Int], initial: Int) -> Int:
+  var s = initial
+  for i in 0..xs.len: s += xs[i] * ys[i]
+  return s
+
+fn main():
+  print("{calc([2,-2], [3,3], 9223372036854775804)}")

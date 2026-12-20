@@ -2875,6 +2875,10 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", NULL, " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
       return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
+    if t == "Int" and call.id in g.word_int:
+      let num = g.word_int[call.id]
+      let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; if (" + num + ".valid) " + r + ".val = " + num + ".value; else " + r + ".bad = !vu_parse_int(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      return bw_end(&g, a, b, code, rt)
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
     return bw_end(&g, a, b, code, rt)
   if call.kids[0].name in g.gfn_nodes:
