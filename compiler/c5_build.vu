@@ -1078,6 +1078,55 @@ fn rs_returns(e: Node, var n: Int, var ok: Bool):
     n = e.kids[0].kids.len
   for c in e.kids: rs_returns(c, &n, &ok)
 
+# ---- Template functions
+# A function returning Str (not failing, generic, extern or main) whose every return is a string
+# literal, at least one of them with {interpolations}, and whose body has no loop, closure, nested
+# function or task (date(d) -> "{y:04}-{m:02}-{dd:02}", money(c) -> "{c / 100}.{c % 100:02}"). Where
+# a call of it is a piece of another interpolation or of s += ..., its copy fn_f__tf(vu_str *vu_out,
+# f's parameters) is called instead: its returns append their pieces to the caller's string (tf_on:
+# s_return), so no string of its own is made, copied and freed (tf_piece).
+const TF_MAX_NODES = 300
+
+fn tf_prepare(var g: G, items: [Node]):
+  if g.memo == "train": return
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii: continue
+    if g.fns[it.name].fails or g.fns[it.name].ret != "Str": continue
+    var count = 0
+    var interp = false
+    if tf_body_ok(it.kids[1], &count, &interp) and interp and count <= TF_MAX_NODES: g.tf_ok[it.name] = true
+
+fn tf_body_ok(e: Node, var count: Int, var interp: Bool) -> Bool:
+  count += 1
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "while" or k == "range" or k == "each" or k == "select" or k == "compr" or k == "try" or k == "fail" or k == "break" or k == "continue": return false
+  if k == "return":
+    if e.kids.len != 1 or e.kids[0].k != "str": return false
+    if not all_text(e.kids[0]): interp = true
+  for c in e.kids:
+    if not tf_body_ok(c, &count, &interp): return false
+  return true
+
+# fn_f__tf(vu_str *vu_out, f's parameters): f with its returns appending to *vu_out (tf_on: s_return)
+fn gen_tf_copies(var g: G, items: [Node], var ti: Int):
+  while ti < g.tf_want.len:
+    let name = g.tf_want[ti] + ""
+    ti += 1
+    g.tf_on = true
+    gen_fn(&g, items, name)
+    g.tf_on = false
+    let sig = g.sigs.pop()
+    let body = g.bodies.pop()
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    let ps = sig[at + head.len..sig.len - 1]
+    var np = "vu_str *vu_out"
+    if ps != "void": np = np + ", " + ps
+    g.sigs.push("static void fn_" + name + "__tf(" + np + ")")
+    g.bodies.push(body)
+
 # fn_f__rs(T *vu_o, f's parameters): f with its returns writing into vu_o (rs_out: s_return)
 fn gen_rs_copies(var g: G, items: [Node], var ri: Int):
   while ri < g.rs_want.len:
@@ -3900,9 +3949,10 @@ fn pbuild_ok(g: G) -> Bool:
 # The lengths of what build's queue grows, merged by pbuild: [sigs, bodies, types, cp_types, jtypes,
 # vf_fns, rs_want, vl_want, vr_want, spawned, fn_queue, nc_keys, struct_order, lam_ids, kspecs, fgen,
 # lam_syms, thunks, eq_types, err_enums], and the program's counts of functions made from blocks
-# (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq)
+# (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq),
+# then tf_want
 fn pb_lens(g: G) -> [Int]:
-  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs]
+  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.tf_want.len]
 
 # The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
 fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
@@ -4213,6 +4263,10 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vf_fns[k] in g.vf_set):
       g.vf_set[w.vf_fns[k]] = true
       g.vf_fns.push(w.vf_fns[k] + "")
+  for k in a[24]..b[24]:
+    if not (w.tf_want[k] in g.tf_done):
+      g.tf_done[w.tf_want[k]] = true
+      g.tf_want.push(w.tf_want[k] + "")
   for k in a[6]..b[6]:
     if not (w.rs_want[k] in g.rs_done):
       g.rs_done[w.rs_want[k]] = true
@@ -4319,6 +4373,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     len_prepare(&g, items)
     nl_prepare(&g, items)
     rs_prepare(&g, items)
+    tf_prepare(&g, items)
     onecall_prepare(&g, items)
     vr_prepare(&g, items)
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
@@ -4353,15 +4408,19 @@ fn build(var g: G, items: [Node]) -> [Str]:
   var ri = 0
   var wi = 0
   var li = 0
+  var ti = 0
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
   gen_tried_copies(&g, items, &vi)
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
+  gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)

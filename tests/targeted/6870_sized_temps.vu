@@ -1,0 +1,19 @@
+# attack: measured interpolations with Str pieces made on the spot (a sum, a method's result, a slice: each freed after its bytes are put), lines past the small-string sizes (300 bytes, malloc'd), and a let in a loop reusing its spare buffer while lengths go up and down
+# expect: output 15000 b79e65e3051df87b
+fn fnv(s: Str) -> Int:
+  var h = -3750763034362895579
+  for i in 0..s.len:
+    h = (h ^ int(s[i])) *% 1099511628211
+  return h
+
+fn main():
+  var pad = ""
+  for i in 0..290: pad += "p"
+  var h = 0
+  var n = 0
+  for i in 0..15000:
+    let w = "w{i % 13}"
+    let line = "{i}:{w + "!"}:{w.upper()}:{pad[0..(i * 7) % 291]}:{i % 97:03}"
+    h = h +% fnv(line)
+    n += 1
+  print("{n} {h:016x}")

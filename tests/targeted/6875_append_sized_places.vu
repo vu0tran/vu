@@ -1,0 +1,16 @@
+# attack: sized s += into a list element and a struct field, a temporary Str among the pieces and the other place read in them
+# expect: output at0/0/3;t2/2000/3; bt1/1000/3;t3/3000/3; p8,t08,t118,t218,t3
+type P:
+  name: Str
+  n: Int
+
+fn mk(i: Int) -> Str:
+  return "t{i}"
+
+fn main():
+  var xs = ["a", "b"]
+  var p = P("p", 3)
+  for i in 0..4:
+    xs[i % 2] += "{mk(i)}/{i * 1000}/{p.n};"
+    p.name += "{xs[0].len},{mk(i)}"
+  print(xs[0] + " " + xs[1] + " " + p.name)

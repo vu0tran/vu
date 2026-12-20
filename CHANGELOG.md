@@ -7,6 +7,204 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The pipeline benchmark: building strings (generate and text stages)
+
+The two stages that build text, measured on a scratch copy of `bench/pipeline/vu/pipeline.vu` that exits
+after a given stage (1M orders, instructions retired, best of 2, load average 20-60; the program itself
+unchanged): **generate 6.81G -> 5.48G, text 4.77G -> 2.74G** (Rust: 7.04G and 6.73G), the whole run
+**27.54G -> 24.05G**, against main with the first pipeline round (std/re, from_json). Checksums are the
+same at N=1000 and N=1M. Four changes, each a commit of its own:
+
+| change | generate | text | whole run |
+|---|---|---|---|
+| before (main + the first round) | 6.81G | 4.77G | 27.54G |
+| template functions append into the caller's string | 6.72G | 3.83G | 26.43G |
+| zero-padded Ints written in place | 6.10G | 3.15G | 25.17G |
+| interpolations measured, then written once | 5.63G | 3.17G | 24.61G |
+| Ints of 0 to 9999 written inline | 5.48G | 2.74G | 24.05G |
+
+(The first row of the change table after "before" was measured on main before the merge of the first
+round and then again after it: 6.71G/3.77G and 6.72G/3.83G.)
+
+**Where they went.** Cut-down copies of `gen_order` (returning early at each step) put a million orders
+at about 6.2 k instructions each: 2.1 k drawing the body (25 or so random numbers, picks, two lists), 1.0 k
+the timestamp, 0.7 k the address, 0.9 k the items, 1.1 k the JSON line. An invoice cost about 5 k:
+`money` (nine calls an invoice) made, copied and freed a string each time (1.2 k an invoice), `date`
+another, and every `{n:02}` went through a buffer, `memset` and `memcpy` (45 instructions more than
+`{n}`).
+
+**Template functions.** A function returning Str whose every return is a string literal (one at least
+interpolated) and whose body has no loop, closure, nested function or task (`money(c) ->
+"{c / 100}.{c % 100:02}"`, `date(d)`) gets a copy `fn_f__tf(vu_str *vu_out, ...)` whose returns append
+their pieces to the caller's string (`tf_prepare`, `gen_tf_copies`, `s_return` under `tf_on`). A call of
+it that is a piece of an interpolation, of `s += ...`, `s += f(x)` or `s += a + f(x) + ...` calls the
+copy (`tf_piece`: the call's own C made as usual, then renamed; any other form of the call, such as a
+constant call cached once, appends the string it returns and frees it). Invoices (micro copy, 740k):
+4.27G -> 3.28G.
+
+**Zero-padded Ints.** `vu_str_cat_intw` is inlined with the compiler's constant width: a value of at
+most W digits (W up to 8) zero-padded to W is W digits written from the end, two at a time from a table;
+anything else goes to the general writer. Three `{x:02}` a line, 10M lines: 2.58G -> 1.14G.
+
+**Interpolations measured first.** `let s = "..."` of text, Strs and Ints (at most a width), up to 64
+pieces: each value taken in order (a Str borrowed as before, an Int into a temporary), the lengths
+summed (`vu_ilen`, `vu_ilenw`), one allocation at that size (or the let's spare buffer), then every piece
+put with no check of room (`str_build_sized`). Before, the pieces went into a 128-byte stack buffer, each
+behind a check, then were copied out; a 270-byte JSON line spilled to the heap and grew there. That line,
+a million times: 0.62G -> 0.47G.
+
+**Small Ints inline.** `vu_str_cat_int`, `vu_ilen` and `vu_str_put_int` write 0 to 9999 inline (the length
+by three compares, two digit pairs), the rest through `vu_ndigits` and `vu_utoa` as before. Three
+`s += "{k}"` of one digit in a function: 314 -> 104 instructions a call.
+
+**Other programs** (base: main with the first round; best of 3; outputs compared): bench/llm (10),
+bench/workloads (14) and bench/mem (13) are within 1% except wl_lru -13.1%, wl_hof -4.5%, wl_csvroll
+-3.3%, wl_sortrecs -3.0%, llm_topo -1.2%, llm_roman -1.1%. wl_par_tasks and wl_tasks_skew moved +5% and
++4% with all threads, but their own runs vary by 30% (idle task threads spinning); with `VU_THREADS=1`
+they are +0.02% and +0.02%.
+
+**Attack rounds.** Tests 6860-6871. Round 1 (template functions: nested and recursive templates,
+`var` and `own` parameters, a local shadowing the function, a panic part way through the caller's
+string, calls from a par loop under ThreadSanitizer): nothing found. Round 2 (padded and aligned Str
+pieces inside templates, match and if-expression bodies, a const, the function passed as a value):
+nothing found. Round 3 (padded Ints at every width edge 1-9 and 12, negative and extreme values,
+spilling a stack buffer mid-number; measured interpolations: side effects in order through `var`
+parameters and a Str call that changes what a later Int reads, a string made from itself, spare-buffer
+reuse, the first of two failing pieces reporting, temporaries freed, 300-byte lines): nothing found.
+Round 4 (Ints at the 0-9999 edges, appended, measured and padded): nothing found. Expected values came
+from Python, and the outputs were also compared with the compiler before these changes.
+
+**Second round, after merging main (#223).** Measured with `VU_THREADS=1` (the parallel stages' counts
+moved by 2x under a load average of 40-70 with all threads), base = this branch at the merge:
+generate 5.30G -> 5.17G, the rank stage (4) 0.94G -> 0.87G, text 2.68G -> 2.67G, the whole run
+23.77G -> 23.53G. Checksums the same at N=1000 and N=1M.
+- *Sized runs everywhere.* `s += "..."`, a template function's returns and a new interpolation with
+  pieces of other kinds (a template call, a padded Str, a float) are now runs of measurable pieces (text,
+  Strs, Ints with at most a width): each run's values taken in order, one reserve for its total, then
+  every piece put with no check (`interp_stmts`, `append_run`, `sized_run`); any other piece is appended
+  on its own between runs, and a run holds at most 64 values. Micro (`s += "{nm}:{i},{i % 97};"` and
+  `s += row(i, nm)` of a template, 1M each): 355M -> 296M.
+- *Interpolations passed to a borrowed Str parameter* are built in a 128-byte buffer on the call's
+  stack (`call_args`, through `str_seed`), growing onto the heap only past it, dropped after the call as
+  before: no allocation for `feed(&d, "{x};")`. 10M such calls: 2.18G -> 1.14G.
+- Other programs (same 37, best of 3, outputs compared): wl_csvroll -9.0%, wl_wordfreq -4.5%; wl_lru
+  +1.1% and llm_brackets +1.2% on the first run, where lru's only change in C is its final print (run
+  once) and brackets' repeat runs come out -0.4%: layout, not code. The rest within 1%.
+- Attack rounds (tests 6872-6879). Round 5 (runs broken by padded Strs, template calls and floats, Ints
+  at the edges, more than 64 values, a panic after a temporary was taken, list-element and field targets,
+  template returns in a par loop under ThreadSanitizer): nothing found. Round 6 (stack-built arguments the
+  callee keeps in a list, a field or its result, 127-130 and 383 bytes, nested in each other, 200-deep
+  recursion, inside a let that takes a spare buffer, through a closure and a `var` method): nothing
+  found. Every expected value came from Python and matched the compiler before the round.
+- The run_split failure of 1348_parmap_nesting (40-line parts) didn't reproduce in 12 runs (6 with this
+  compiler, 6 with main's) nor in the full section with either; its three FFI x28 split failures (102,
+  106, 115) happen the same with main's compiler. run_ffi.py: 207 passed, 0 failed.
+
+**What didn't pay or wasn't done.** A bigger stack buffer for long interpolations was the first idea; the
+measured form makes it unneeded. A template call in `a + f(x)` outside an append still makes its string
+and copies it (bench/pipeline has no such expression, so it wasn't done). The text stage barely moved in
+round two: its remaining cost is mostly the FNV loop and the line pieces already measured. The FNV loops (0.93G of the
+text stage) and the random-number arithmetic of the body (about 0.6 k instructions an order) were left
+alone: per-byte loops belong to another round. Instruments' CPU Profiler gave unsymbolicated addresses
+here, so the breakdown above came from cut-down copies and instruction counts, not a profile.
+
+## The pipeline benchmark, first round: regexes and small JSON objects
+
+`bench/pipeline/run.sh` at 1M orders went from **Vu 45.4G instructions to 27.85G** (Rust 26.85G, so from
+1.68x Rust to 1.04x), with `bench/pipeline/vu/pipeline.vu` unchanged: every gain is in std/re and in the
+code from_json generates, and helps any program written that way. Checksums are the same at N=1000 and
+N=1M. (Load average 18-40 while measuring; instructions retired, macOS `/usr/bin/time -l`.)
+
+**Where the instructions went.** A scratch copy of pipeline.vu that exits after each stage (cumulative
+counts, differences shown), against the Rust version cut the same way:
+
+| stage | Vu before | Vu after | Rust | cause (before) |
+|---|---|---|---|---|
+| generate | 6.79G | 6.84G | 7.04G | |
+| parse (from_json) + validate | 28.01G | 10.61G | 7.16G | `re.fullmatch` on every SKU ran the Pike VM (about 13 k instructions a call); `re.search` with groups on every address ran the DFAs, then the Pike VM over the match for its groups |
+| group, ship, weekly | 0.51G | 0.45G | 0.97G | |
+| sort and rank | 0.91G | 0.98G | 0.77G | |
+| stats | 0.32G | 0.32G | 0.35G | |
+| text | 4.79G | 4.77G | 6.73G | |
+| rules | 3.90G | 3.85G | 3.54G | each string leaf of a rule returns a copy (`ev_str`, `field_str`): not changed |
+| output | 0.04G | 0.00G | 0.33G | |
+
+What is left of the parse stage's gap (about 3.4G): the regexes still cost about 3.7G (the address
+search with two groups about 2.9 k instructions a line, the SKU fullmatch about 400), from_json about
+4.4G against Rust's 4.35G for its whole parse.
+
+**std/re: fullmatch by the reversed DFA.** `fullmatch` used the Pike
+VM. Now, when the pattern has DFAs, the reversed DFA runs back from the end of the text: a match of all
+of `s[from..]` exists exactly when it finds a start at `from` (it reads every way through, none cut off
+by an earlier, shorter match, so `a|ab` on `ab` is found). Groups, when there are any, then come from the
+backtracker below with the match's end fixed. A micro program (3M SKU-shaped fullmatches): 13.05G ->
+1.24G instructions.
+
+**std/re: a bit-state backtracker for groups of short texts.** Groups of a match (`search` with groups,
+and fullmatch's groups) came from the Pike VM run over the match. Now `bt_search` finds the leftmost
+match and its groups at once by backtracking from each byte the pattern may start with (the `first`
+table skips the others), when the program's entries times the text's length is at most 4096
+(`BT_SEARCH_MAX`); longer texts keep the DFA path, then the backtracker or Pike VM over the match alone.
+It has Python's priorities (it tries ways in the VM's order and stops at the first match) and stays
+linear: each (entry instruction, position) is visited once. Inside it: ASCII characters tested against a
+two-word bit mask per instruction (`amask`), visits marked only at instructions a jump or split leads to
+(`entry`, numbered, so the visited bits are entries x positions, not instructions x positions), a greedy
+loop over one character run in place with its ways out pushed as it goes (`star`), and a run of
+consuming instructions that nothing jumps to taken a byte at a time. Micro program (1M searches of
+pipeline-shaped addresses with `, ([A-Z][a-z]+(?: [A-Z][a-z]+)*) ([0-9]{5}(?:-[0-9]{4})?)$`, both groups
+read): 3.93G -> 2.90G; an earlier micro with longer addresses 8.11G -> 3.77G, step by step: masks 5.49G,
+jobs as pairs with room kept 5.15G, entry-only marks 4.76G, the fused star 4.48G, search and groups in
+one pass 3.77G. Also: a match without groups returns at once (no `with_groups`), `group_text` slices
+once instead of twice, and `char_len_at` answers 1 for an ASCII byte before its loop.
+
+**from_json: the next key guessed for objects of one or two fields.** Structs of 3 to 64 fields already
+guessed the next key from a per-thread table and compared `"name":` in place; smaller ones read every
+key into a string and looked it up. Now one- and two-field structs guess the type's own order (no
+table), and every struct's decoder takes a `}` right after a value itself instead of calling
+`vu_jobj_key`. Micro program (1M order lines like the pipeline's, items as two-field objects): 2.96G ->
+2.47G (-16.5%); the pipeline -0.4G.
+
+**std/re: one buffer for the backtracker, wrapping index arithmetic in the DFA loops** (a second push).
+The backtracker's capture slots, marks (now bits in Ints) and job stack share one list, made with its
+room in one allocation, instead of three lists; the DFA loops index their tables with `*%` and `+%`
+(the index is in range or the list access stops the program anyway, so the overflow checks bought
+nothing). Micro programs: address search 2.99G -> 2.82G, SKU fullmatch 1.26G -> 1.15G, rev_start alone
+0.85G -> 0.76G; pipeline stage 1 10.61G -> 10.36G. Didn't pay: for patterns ending in `$`, the reversed
+DFA run back from the end to find the start and one backtracking run from there (2.82G -> 2.86G: the
+reversed DFA over the address costs more than the failed candidates it saves). Checked: run_re.py
+seeds 2 and 3 (3000 each), `--san` seed 5 (600), targeted 6820-6822 and 1051-1053.
+
+**Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
+compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
+move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19
+patterns within ±1%, except `\d+ ms$` +1.4% and `[a-z]+\n` +1.5% (not chased).
+
+**Attack rounds.** Round 1: targeted tests 6820 (fullmatch: `a|ab`, lazy repeats, `$` before a final
+newline, `\Z`, `\b`/`\B` at the ends, empty text, non-ASCII, a text past the backtracker's limit), 6821
+(search with groups: failing candidates before a match, empty matches, unset groups, last-iteration
+groups, non-ASCII before and inside matches, a long text on the DFA path), 6822 (the fused loops and
+runs), 6823 (from_json keys of small structs: either order, repeated, missing, extra, escaped and
+prefix-like keys, `}` after a trailing comma, cut-off texts, 1500 objects in a row); expected outputs from
+Python's `re` and `json` (and 6823's messages from the compiler before the change). Nothing found.
+Round 2, after breaking the code on purpose to see which tests notice: a run that ignores its masks was
+caught only by the address case, a fullmatch backtracker that accepted an end one byte short by none,
+a `}` that didn't leave its nesting level by none; added cases (literal runs after a loop that fail on
+their last byte, lazy fullmatch groups, 1500 objects in a row) catch all three, and found nothing. A
+search stepping one byte instead of one character is harmless (no pattern's first-byte table holds a
+UTF-8 continuation byte), so it has no test. Also: run_re.py against Python (seeds 2-10, 12, 13, 3000
+patterns each; `--san` seeds 5-7, 600 each), run_re_inner.py (3006 and, with `--san`, 806 each), and
+run_json.sh (109 passed). Nothing is concurrent, so no TSan round beyond run_mt.sh.
+
+**What didn't pay.** One backtracker function keeping its lists local (narrow lists) instead of taking
+them as `var` parameters: slower (3.70G against 2.94G on the address micro). Time profiles of the
+pipeline (`--profile`, xctrace) put the time in page faults and allocation; per-variant instruction
+counts and llvm-cov execution counts were what found the causes.
+
+**Suites.** run_targeted.sh 2381 passed, 0 failed; `CC=clang run_mt.sh` 147/0; run_memory.sh 16/0;
+run_ffi.py (leak checks off) 207/0; run_re.sh 3102/0; run_re_inner.sh 3812/0; run_split.sh 2493 passed (1831
+programs in the first section), 3 failed: 1183_autopar_stack_overflow (a timeout under load) and
+728_pbkdf2_yields (a timing check), both the same split and whole when run again, and three ffi x28 programs
+(102, 106, 115) that fail the same way with the compiler from before this change on this Mac.
 ## Smaller enums: a one-byte tag, and the tag in a Str's or list's capacity (branch vu-agent-e)
 
 An enum was `struct { int32_t tag; union { ... } u; }`: 4 bytes for a payload-less enum (Rust: 1),

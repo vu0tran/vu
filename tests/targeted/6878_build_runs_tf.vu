@@ -1,0 +1,17 @@
+# attack: a new interpolation with template calls among sized runs (ints, Strs), a padded Str and a float, as a let value (past the 128-byte stack buffer), a print, and a borrowed argument
+# expect: output 32010 id=00399 n8|147.63|    n8|159201|-3.-99n8n8n8n8n8n8n8n8n8n8|2.5|399
+fn two(n: Int) -> Str:
+  return "{n / 100}.{n % 100:02}"
+
+fn total(s: Str) -> Int:
+  return s.len
+
+fn main():
+  var acc = 0
+  var last = ""
+  for i in 0..400:
+    let name = "n{i % 17}"
+    let s = "id={i:05} {name}|{two(i * 37)}|{name:>6}|{i * i}|{two(-i)}{name}{name}{name}{name}{name}{name}{name}{name}{name}{name}|{2.5}|{i}"
+    acc += s.len + total("{i}:{two(i)}:{name}")
+    if i == 399: last = s
+  print("{acc} {last}")

@@ -1,0 +1,45 @@
+# attack: template functions whose pieces are aligned and padded (the padding counted from where the piece starts in the caller's string, after what is already there), chosen by match and if expressions, reading a const, and also passed as a function value
+# expect: output head:ab    |  7|xyz|*5*|N:north|S:south|?:9|=3=|p1.00
+const SEP = "|"
+
+type Dir:
+  North
+  South
+  Other(n: Int)
+
+fn left(s: Str) -> Str:
+  return "{s:<6}{SEP}"
+
+fn num(n: Int) -> Str:
+  return "{n:>3}{SEP}"
+
+fn cut(s: Str) -> Str:
+  return "{s:.3}{SEP}"
+
+fn star(n: Int) -> Str:
+  return "{"*" if n > 0 else "-"}{n}{"*" if n > 0 else "-"}"
+
+fn name(d: Dir) -> Str:
+  match d:
+    North: return "N:north"
+    South: return "S:south"
+    Other(n): return "?:{n}"
+
+fn eq(n: Int) -> Str:
+  return "={n}="
+
+fn apply(f: fn(Int) -> Str, x: Int) -> Str:
+  return f(x)
+
+fn money(c: Int) -> Str:
+  return "{c / 100}.{c % 100:02}"
+
+fn main():
+  var s = "head:{left("ab")}"
+  s += num(7)
+  s += "{cut("xyzzy")}{star(5)}|"
+  s += name(North) + "|" + name(South) + "|{name(Other(9))}|"
+  let f = eq
+  s += f(3)
+  s += "|p{apply(money, 100)}"
+  print(s)
