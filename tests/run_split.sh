@@ -78,9 +78,9 @@ bad=$(echo "$res" | grep '^FAIL')
 [ -z "$bad" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 echo "split and whole the same: $n programs"
 # optimized, in parts of 40 lines, where a part gets copies of the small functions of other parts it
-# calls (split_link): the tests written for that (3000-3049) and every 25th of the others
+# calls (split_link): the tests written for that (3000-3049 and *_splitlink_*) and every 25th of the others
 if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
-  oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || NR % 25 == 0' | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+  oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || $2 ~ /_splitlink_/ || NR % 25 == 0' | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
   res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 'one "$2" "$1"' _ "$work/oruns")
   n=$(echo "$res" | grep -c '^ok')
   bad=$(echo "$res" | grep '^FAIL')

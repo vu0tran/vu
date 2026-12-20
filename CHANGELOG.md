@@ -7,6 +7,38 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Split builds: static functions called only through copies, pure map lookups (pipeline -0.18G)
+
+Two things a split build (programs over 12,000 lines of C, in parts) lost against one file:
+
+- A small function that a small function of its own part calls was kept extern, since that caller's
+  copies go to other parts. Those copies call their part's own copy of it (vu_cp_...), so it's extern
+  now only when something else needs it: a function value or an address naming it (sp_scan's `bare`),
+  a tried copy (VU_FNI) calling it, or a function that isn't small. An extern function inlines less
+  well (cost 255 against 240 for the same body, static): bench/pipeline's index_of stayed a call in
+  validate, its only part.
+- The out-of-line map lookups (vu_msmalln, vu_mfinds) and vu_siphash, compiled once in part 0
+  (VU_ONCE), were plain declarations in the other parts, so clang couldn't tell they only read memory
+  and kept both lookups of `if not (k in m): return ...` then `m[k]`: they're declared
+  `__attribute__((pure))` now. In one file clang worked that out itself.
+  Each was checked for writes, with everything it calls: vu_msmall (vu_small_key, vu_str_eq,
+  memcmp) and vu_mprobe (vu_str_eqn) only read the map and the key, with no counters, caches,
+  move-to-front or clean-up; vu_siphash reads vu_sip_k0/k1, which vu_seed_init sets once at startup
+  (not on first use), and its only static is a constant.
+
+bench/pipeline at 1M orders, VU_THREADS=1: 25.49G -> 25.31G instructions (a variant that stops after
+validate: 15.59G -> 15.30G, where VU_SPLIT=off gives 14.99G). The compiler checking itself: 2.330G ->
+2.327G. bench/strmap (dict, groups, join, wc) and bench/intent/distinct (one file): within 0.4%, both
+ways. (Against vu-agent-r2 cccaa2ea6, built the same way; best of 3, load average 8-20.)
+
+**Attack rounds.** Tests 6912-6914, which run_split now also runs optimized in parts of 40 lines
+(any test named `*_splitlink_*`): small functions called only in their part from small callers,
+ones also used as function values (still extern), recursive and memoized ones; lookups of the same
+key again after updates through a var parameter, removes and re-adds, in small and big Str maps;
+lookups between writes to the same map (insert, lookup, remove, lookup) in a part other than part 0.
+Round 1: nothing. run_split and run_targeted on the change: only the known 5450 timeout and ffi x28
+102/106/115 (as on main).
+
 ## Checks that only give up are unlikely (pipeline parse and validate -0.31G)
 
 `if c: return nil` and `if c: fail "..."` now compile as `if (__builtin_expect(c, 0))`. clang's static

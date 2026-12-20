@@ -8689,7 +8689,7 @@ static void vu_seed_init(void) {
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
     v3 = VU_ROTL(v3, 16); v3 ^= v2; v0 += v3; v3 = VU_ROTL(v3, 21); v3 ^= v0; v2 += v1; v1 = VU_ROTL(v1, 17); \
     v1 ^= v2; v2 = VU_ROTL(v2, 32); } while (0)
-VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
+__attribute__((pure)) VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
 #ifndef VU_PART
 VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len) {
     static const uint8_t empty[1];
@@ -13159,7 +13159,7 @@ struct T_IncOpts { M3_StrStr f_bufs; vu_str f_focus; vu_str f_state; vu_str f_mo
 struct T_IncFile { vu_str f_path; vu_str f_caps; vu_str f_text; vu_str f_face; vu_str f_tface; };
 struct T_SpSum { vu_str f_name; vu_str f_sum; int64_t f_lines; };
 struct T_SpLines { vu_str f_text; int64_t f_base; };
-struct T_SpScan { L_Int f_refs; L_Int f_calls; bool f_small; bool f_fit; };
+struct T_SpScan { L_Int f_refs; L_Int f_calls; L_Int f_bare; bool f_small; bool f_fit; };
 struct T_GlueTok { int64_t f_k; vu_str f_t; };
 struct T_GObjOut { vu_str f_cwhy; vu_str f_xwhy; L_Str f_unknown; L_Str f_unknownc; L_Str f_xvals; L_Str f_gdefs; L_Str f_gfns; L_Str f_gpure; vu_str f_note; bool f_ok; };
 struct T_GlueScan { L_Str f_deps; T_GObjOut f_obj; bool f_ran; bool f_x28; bool f_carve; bool f_malloc_h; };
@@ -15556,13 +15556,13 @@ VU_FN bool fn_sp_copyable(vu_str *restrict v_f, int64_t v_lines);
 VU_FN int64_t fn_sp_code_lines(vu_str *restrict v_f);
 VU_FN __attribute__((noinline)) void fn_vu_par_split_link_2(L_Str v_texts, L_Int v_keys, L_Bool v_named, L_S_SpLines v_relt, int64_t _t169, bool _t174, uint64_t _t176, uint64_t _t177);
 VU_FN void fn_vu_par_split_link_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN __attribute__((noinline)) void fn_vu_par_split_link_3(int64_t v_copy_lines, int64_t v_ai_lines, L_Str v_texts, M3_StrInt v_idx, L_Str v_proto, L_S_SpScan v_scans, int64_t _t316, bool _t321, uint64_t _t323, uint64_t _t324);
+VU_FN __attribute__((noinline)) void fn_vu_par_split_link_3(int64_t v_copy_lines, int64_t v_ai_lines, L_Str v_texts, M3_StrInt v_idx, L_Str v_proto, L_S_SpScan v_scans, int64_t _t318, bool _t323, uint64_t _t325, uint64_t _t326);
 VU_FN void fn_vu_par_split_link_3_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_split_link_4(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, int64_t _t407, bool _t412, uint64_t _t414, uint64_t _t415);
+VU_FN VU_CLONE_NI void fn_vu_par_split_link_4(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, int64_t _t431, bool _t436, uint64_t _t438, uint64_t _t439);
 VU_FN void fn_vu_par_split_link_4_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_split_link_5(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, L_Bool v_tiny, int64_t _t437, bool _t442, uint64_t _t444, uint64_t _t445);
+VU_FN VU_CLONE_NI void fn_vu_par_split_link_5(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, L_Bool v_tiny, int64_t _t461, bool _t466, uint64_t _t468, uint64_t _t469);
 VU_FN void fn_vu_par_split_link_5_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN __attribute__((noinline)) void fn_vu_par_split_link_6(L_L_Str v_parts, L_Str v_texts, L_Str v_nms, L_Bool v_fni, L_Str v_proto, L_Bool v_href, L_L_Int v_refs, L_L_Int v_calls, L_Bool v_small, L_Bool v_shared, L_Bool v_tiny, L_Int v_starts, L_Int v_ends, L_Str v_texts_out, int64_t _t544, bool _t549, uint64_t _t551, uint64_t _t552);
+VU_FN __attribute__((noinline)) void fn_vu_par_split_link_6(L_L_Str v_parts, L_Str v_texts, L_Str v_nms, L_Bool v_fni, L_Str v_proto, L_Bool v_href, L_L_Int v_refs, L_L_Int v_calls, L_Bool v_small, L_Bool v_shared, L_Bool v_tiny, L_Int v_starts, L_Int v_ends, L_Str v_texts_out, int64_t _t568, bool _t573, uint64_t _t575, uint64_t _t576);
 VU_FN void fn_vu_par_split_link_6_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_split_link(vu_str *restrict v_head, vu_str *restrict v_glue, L_L_Str v_parts, L_Str v_fnis, int64_t v_copy_lines, int64_t v_ai_lines, bool v_rel);
 VU_FN T_SpLines fn_sp_lines(vu_str *restrict v_t, int64_t v_key);
@@ -17924,11 +17924,11 @@ static inline int64_t vu_msmall_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrInt(const M3_StrInt *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrInt(const M3_StrInt *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrInt(const M3_StrInt *m, const vu_str *k) { return vu_msmall_M3_StrInt(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrInt(const M3_StrInt *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrInt(const M3_StrInt *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrInt(const M3_StrInt *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrInt(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -19001,11 +19001,11 @@ static inline int64_t vu_msmall_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k)
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) { return vu_msmall_M3_StrS_CV(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_CV(const M3_StrS_CV *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_CV(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -19571,11 +19571,11 @@ static inline int64_t vu_msmall_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrStr(const M3_StrStr *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrStr(const M3_StrStr *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrStr(const M3_StrStr *m, const vu_str *k) { return vu_msmall_M3_StrStr(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrStr(const M3_StrStr *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrStr(const M3_StrStr *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrStr(const M3_StrStr *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrStr(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -20197,11 +20197,11 @@ static inline int64_t vu_msmall_M3_StrBool(const M3_StrBool *m, const vu_str *k)
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrBool(const M3_StrBool *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrBool(const M3_StrBool *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrBool(const M3_StrBool *m, const vu_str *k) { return vu_msmall_M3_StrBool(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrBool(const M3_StrBool *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrBool(const M3_StrBool *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrBool(const M3_StrBool *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrBool(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -20767,11 +20767,11 @@ static inline int64_t vu_msmall_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) { return vu_msmall_M3_StrL_Str(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Str(const M3_StrL_Str *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrL_Str(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -21393,11 +21393,11 @@ static inline int64_t vu_msmall_M3_StrS_Node(const M3_StrS_Node *m, const vu_str
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) { return vu_msmall_M3_StrS_Node(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Node(const M3_StrS_Node *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_Node(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -24317,11 +24317,11 @@ static inline int64_t vu_msmall_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) { return vu_msmall_M3_StrL_Int(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_Int(const M3_StrL_Int *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrL_Int(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -24774,11 +24774,11 @@ static inline int64_t vu_msmall_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_s
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_SInfo(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SInfo(const M3_StrS_SInfo *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_SInfo(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -25231,11 +25231,11 @@ static inline int64_t vu_msmall_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_s
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_EInfo(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_EInfo(const M3_StrS_EInfo *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_EInfo(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -25688,11 +25688,11 @@ static inline int64_t vu_msmall_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) { return vu_msmall_M3_StrS_FnInfo(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnInfo(const M3_StrS_FnInfo *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_FnInfo(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -26990,11 +26990,11 @@ static inline int64_t vu_msmall_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) { return vu_msmall_M3_StrS_Inst(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_Inst(const M3_StrS_Inst *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_Inst(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -30624,11 +30624,11 @@ static inline int64_t vu_msmall_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) { return vu_msmall_M3_StrS_IFn(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IFn(const M3_StrS_IFn *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_IFn(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -32309,11 +32309,11 @@ static inline int64_t vu_msmall_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k)
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) { return vu_msmall_M3_StrS_IV(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_IV(const M3_StrS_IV *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_IV(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -35177,11 +35177,11 @@ static inline int64_t vu_msmall_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) { return vu_msmall_M3_StrS_RIdx(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_RIdx(const M3_StrS_RIdx *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_RIdx(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -39431,11 +39431,11 @@ static inline int64_t vu_msmall_M3_StrS_VRange(const M3_StrS_VRange *m, const vu
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) { return vu_msmall_M3_StrS_VRange(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_VRange(const M3_StrS_VRange *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_VRange(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -40226,11 +40226,11 @@ static inline int64_t vu_msmall_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const 
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) { return vu_msmall_M3_StrS_SplNeed(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_SplNeed(const M3_StrS_SplNeed *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_SplNeed(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -43218,11 +43218,11 @@ static inline int64_t vu_msmall_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry 
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) { return vu_msmall_M3_StrL_S_IndexEntry(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_S_IndexEntry(const M3_StrL_S_IndexEntry *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrL_S_IndexEntry(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -46210,11 +46210,11 @@ static inline int64_t vu_msmall_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_s
     return -1;
 }
 /* (out of line, so vu_mfind reaches them in tail position) */
-__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) { return vu_msmall_M3_StrS_FnReg(m, k); }
 #endif
-__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k);
+__attribute__((noinline, pure)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrS_FnReg(const M3_StrS_FnReg *m, const vu_str *k) {
     int64_t r = vu_mprobe_M3_StrS_FnReg(m, k, vu_siphash(k->data, (size_t)k->len));
@@ -47376,7 +47376,7 @@ static void drop_S_IncOpts(T_IncOpts *p) { drop_M3_StrStr(&p->f_bufs); drop_Str(
 static void drop_S_IncFile(T_IncFile *p) { drop_Str(&p->f_path); drop_Str(&p->f_caps); drop_Str(&p->f_text); drop_Str(&p->f_face); drop_Str(&p->f_tface); }
 static void drop_S_SpSum(T_SpSum *p) { drop_Str(&p->f_name); drop_Str(&p->f_sum); }
 static void drop_S_SpLines(T_SpLines *p) { drop_Str(&p->f_text); }
-static void drop_S_SpScan(T_SpScan *p) { drop_L_Int(&p->f_refs); drop_L_Int(&p->f_calls); }
+static void drop_S_SpScan(T_SpScan *p) { drop_L_Int(&p->f_refs); drop_L_Int(&p->f_calls); drop_L_Int(&p->f_bare); }
 static void drop_S_GlueTok(T_GlueTok *p) { drop_Str(&p->f_t); }
 static void drop_S_GObjOut(T_GObjOut *p) { drop_Str(&p->f_cwhy); drop_Str(&p->f_xwhy); drop_L_Str(&p->f_unknown); drop_L_Str(&p->f_unknownc); drop_L_Str(&p->f_xvals); drop_L_Str(&p->f_gdefs); drop_L_Str(&p->f_gfns); drop_L_Str(&p->f_gpure); drop_Str(&p->f_note); }
 static void drop_S_GlueScan(T_GlueScan *p) { drop_L_Str(&p->f_deps); drop_S_GObjOut(&p->f_obj); }
@@ -180042,4 +180042,4 @@ VU_FN VU_CLONE bool fn_rgn_reads(T_G *restrict v_g, T_Node *restrict v_e, vu_str
     #line 17765 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2428303607 */
+#include "vuc_seed_tail.h" /* 1792420725 */

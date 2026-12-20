@@ -8688,7 +8688,7 @@ static void vu_seed_init(void) {
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
     v3 = VU_ROTL(v3, 16); v3 ^= v2; v0 += v3; v3 = VU_ROTL(v3, 21); v3 ^= v0; v2 += v1; v1 = VU_ROTL(v1, 17); \
     v1 ^= v2; v2 = VU_ROTL(v2, 32); } while (0)
-VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
+__attribute__((pure)) VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
 #ifndef VU_PART
 VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len) {
     static const uint8_t empty[1];

@@ -1,0 +1,37 @@
+# attack: map lookups the C compiler may merge now that a split build declares the out-of-line ones pure (small-map scan, SipHash probe, siphash): the same key looked up again after an update through a var parameter, a remove, a re-add, in small and big Str maps and a set-like map
+# expect: output 209772700 409 4 613
+fn bump(var m: {Str: Int}, k: Str):
+  m[k] = m.get(k, 0) + 1
+
+fn drop_key(var m: {Str: Int}, k: Str) -> Bool:
+  return m.remove(k)
+
+fn probe(m: {Str: Int}, k: Str) -> Int:
+  if not (k in m): return -1
+  return m[k]
+
+fn main():
+  var small: {Str: Int} = {}
+  var big: {Str: Int} = {}
+  var seen: {Str: Bool} = {}
+  var h = 0
+  for i in 0..20000:
+    let k = "k{(i * 7919) % 613}"
+    let s = "s{i % 5}"
+    # (the same key looked up again after each kind of change between)
+    if k in big: h = (h * 31 + big[k]) % 1000000007
+    bump(&big, k)
+    h = (h * 31 + big[k]) % 1000000007
+    if i % 3 == 0:
+      if drop_key(&big, k): h = (h * 31 + 7) % 1000000007
+    h = (h * 31 + probe(big, k) + 2) % 1000000007
+    if s in small: small[s] = small[s] * 3 % 1009
+    else: small[s] = i
+    h = (h * 31 + small[s]) % 1000000007
+    if not (k in seen):
+      seen[k] = true
+      h = (h * 31 + seen.len) % 1000000007
+    if i % 1000 == 999:
+      small.remove(s)
+      h = (h * 31 + probe(small, s) + 2) % 1000000007
+  print("{h} {big.len} {small.len} {seen.len}")

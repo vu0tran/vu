@@ -10987,13 +10987,14 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
   for r in hscan.refs: href[r] = true
   # (each function's text scanned alone, on the par pool's threads: sp_scan)
   var scans: [SpScan] = []
-  for c in 0..nc: scans.push(SpScan([], [], false, false))
+  for c in 0..nc: scans.push(SpScan([], [], [], false, false))
   par for c in 0..nc:
     # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
     # as it was)
     scans[c] = sp_scan(texts[c], idx, proto[c] != "", copy_lines, ai_lines)
   var refs: [[Int]] = []
   var calls: [[Int]] = []
+  var bare: [[Int]] = []
   var small = [false] * nc
   var shared = [false] * nc
   var fit = [false] * nc
@@ -11004,12 +11005,20 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
     var cc: [Int] = []
     swap(&cc, &scans[c].calls)
     calls.push(cc)
+    var bb: [Int] = []
+    swap(&bb, &scans[c].bare)
+    bare.push(bb)
     small[c] = scans[c].small
     fit[c] = scans[c].fit
     shared[c] = href[c] or proto[c] == "" or not texts[c].startswith("VU_FN ")
+  # (named from another part, or from a small function, whose copies other parts have: a small function
+  # only ever called there needn't be, since those parts call their own copy of it, vu_cp_...; left
+  # extern, it was inlined less (no bonus for the last call of a static function, and calls of it seen
+  # from outside): bench/pipeline's index_of, called in only its own part, stayed a call there)
   for c in 0..nc:
     for r in refs[c]:
-      if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+      if r != c and (pid[r] != pid[c] or small[c]):
+        if not small[r] or fni[c] or r in bare[c]: shared[r] = true
   # A copy of at most ai_lines lines of code (#line and VU_AT lines not counted) is always inlined
   # where it's copied, when it calls no copy but leaf ones (copies that call no copy: no recursion,
   # which gcc refuses to inline). Left to clang, calls of small accessors in hot loops stayed calls
@@ -11179,12 +11188,14 @@ fn sp_nolines(t: Str) -> Str:
 type SpScan:
   refs: [Int]
   calls: [Int]
+  bare: [Int]   # (the refs it names other than by a call: a function value, an address)
   small: Bool
   fit: Bool
 
 fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) -> SpScan:
-  var out = SpScan([], [], false, false)
+  var out = SpScan([], [], [], false, false)
   var seen: {Int: Bool} = {}
+  var bared: {Int: Bool} = {}
   var i = sp_next(t, 0)
   while i < t.len:
     let j = sp_end(t, i)
@@ -11202,6 +11213,9 @@ fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) 
       if (j < t.len and t[j] == '(') or (i >= 16 and t[i - 16..i] == "(void (*)(void))"):
         out.calls.push(i)
         out.calls.push(k)
+      elif not (k in bared):
+        bared[k] = true
+        out.bare.push(k)
     i = sp_next(t, j)
   out.small = decl and sp_copyable(t, copy_lines)
   out.fit = out.small and ai_lines > 0 and sp_code_lines(t) <= ai_lines and t.count(sp_name(t) + "(") == 1 and t.find("jmp", 0) < 0
