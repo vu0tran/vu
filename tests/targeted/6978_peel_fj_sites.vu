@@ -1,0 +1,26 @@
+# attack: recursions that parallel recursion forks, with leading cases leaf peeling could take: a range split whose two calls fj_split makes lets, and a tree count over two links behind a guard on the node's value; they stay forkable (not peeled) and give the same sums
+# expect: output 4999950000 5000050000 2047 1023
+type Node:
+  v: Int
+  left, right: Node?
+
+fn sum(lo: Int, hi: Int) -> Int:
+  if hi - lo == 1: return lo
+  if hi <= lo: return 0
+  let m = (lo + hi) / 2
+  return sum(lo, m) + sum(m, hi)
+
+fn cnt(t: Node, lim: Int) -> Int:
+  if t.v < lim: return 0
+  var n = 1
+  if l = t.left: n += cnt(l, lim)
+  if r = t.right: n += cnt(r, lim)
+  return n
+
+fn make(d: Int) -> Node?:
+  if d == 0: return nil
+  return Node(d, make(d - 1), make(d - 1))
+
+fn main():
+  let t = make(11) else Node(0, nil, nil)
+  print("{sum(0, 100000)} {sum(1, 100001)} {cnt(t, 1)} {cnt(t, 2)}")
