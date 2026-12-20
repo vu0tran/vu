@@ -7,6 +7,24 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Guarded integer dot products and decimal input
+
+Vu can use widening products on arm64 Clang when it proves contiguous reads safe.
+An uncertain overflow bound sends the computation back through the checked loop.
+The compiler also simplifies increasing index checks, guards paired comparisons
+and fills spare capacity in ordinary integer lists from whitespace-separated input.
+
+Nine of [rounds 16–30](docs/field-v1/thirty/README.md) were kept. The 15 development
+programs used 5.0% fewer instructions and 4.4% less time by geometric mean of
+five-trial medians. A longer alternating repeat measured reductions of 4.3% and
+2.4%. Memory was nearly unchanged. Extending bulk fill to variable-width lists
+slowed transit by 17.1% in the repeat. Removing the extension eliminated that slowdown.
+
+**Attack rounds.** The first 58 tests passed, including partial-sum overflow,
+out-of-bounds reads and short-circuit evaluation. Reviewing generated C prompted
+three more cases to exercise the intended fast paths. All 61 passed after the
+rollback, including malformed input, signed limits and a negative dot-product offset.
+
 ## Checked distances, bounded prefixes, input and list transfers
 
 Vu combines compatible overflow checks in absolute differences and positive literal scales.
