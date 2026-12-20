@@ -1,0 +1,46 @@
+# attack: template functions that recurse, call each other inside their own templates, keep Str locals, take var and own parameters, and are shadowed by a local
+# expect: output <3:<2:<1:.>>>|t=[x-y]:9|c1c2c3|own:hello world!|[0][1][2]|fmt:   ab|ok
+type C:
+  n: Int
+
+fn rep(n: Int) -> Str:
+  if n == 0: return "."
+  return "<{n}:{rep(n - 1)}>"
+
+fn pair(a: Str, b: Str) -> Str:
+  let t = a + "-" + b
+  let u = "{t}"
+  return "[{u}]"
+
+fn tagged(a: Str, b: Str, k: Int) -> Str:
+  return "t={pair(a, b)}:{k * 3}"
+
+fn bump(var c: C) -> Str:
+  c.n += 1
+  return "c{c.n}"
+
+fn keep(own s: Str) -> Str:
+  return "own:{s}!"
+
+fn idx(i: Int) -> Str:
+  return "[{i}]"
+
+fn right(s: Str) -> Str:
+  return "fmt:{s:>5}"
+
+fn main():
+  var c = C(0)
+  var out = rep(3)
+  out += "|{tagged("x", "y", 3)}"
+  out += "|{bump(&c)}"
+  out += bump(&c)
+  out = out + "{bump(&c)}"
+  var big = "hello"
+  big += " world"
+  out += "|" + keep(big)
+  out += "|"
+  for i in 0..3: out += idx(i)
+  out += "|{right("ab")}"
+  let idx = "ok"
+  out += "|{idx}"
+  print(out)

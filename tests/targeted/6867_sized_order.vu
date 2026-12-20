@@ -1,0 +1,35 @@
+# attack: interpolations measured before they're written (Strs and Ints only): pieces with side effects run once each, left to right (var parameters, a Str call that changes what a later Int piece reads), empty pieces, a string made from itself, a let reused in a loop, negative and extreme Ints with widths narrower and wider than them, space padding, Bytes
+# expect: output 1-x2-2:3|c=1,n=1|[]|abab|L0;L1;L2;|-5|-0005|  -5|123456|-9223372036854775808|9223372036854775807|00000|    7|65|ok
+type C:
+  n: Int
+
+fn bump(var c: C) -> Int:
+  c.n += 1
+  return c.n
+
+fn named(var c: C) -> Str:
+  c.n += 1
+  return "c={c.n}"
+
+fn main():
+  var c = C(0)
+  let a = "{bump(&c)}-x{bump(&c)}-{c.n}:{bump(&c)}"
+  var d = C(0)
+  let b = "{named(&d)},n={d.n}"
+  let e = ""
+  let f = "[{e}{e}]"
+  var s = "ab"
+  s = "{s}{s}"
+  var acc = ""
+  for i in 0..3:
+    let line = "L{i};"
+    acc += line
+  let neg = -5
+  let lo = -9223372036854775807 - 1
+  let hi = 9223372036854775807
+  let z = 0
+  let sev = 7
+  let bt: Byte = 65
+  let big = 123456
+  let r = "{a}|{b}|{f}|{s}|{acc}|{neg:02}|{neg:05}|{neg:4}|{big:03}|{lo:05}|{hi:3}|{z:05}|{sev:5}|{bt}|ok"
+  print(r)

@@ -1,0 +1,9 @@
+# attack: a template function that panics part way through appending to the caller's string (a slice out of range after earlier pieces went in): the message and line are the plain call's
+# expect: panic slice 2..9 out of bounds for a string of length 5
+fn cut(s: Str, n: Int) -> Str:
+  return "<{s.len}:{s[2..n]}>"
+
+fn main():
+  var out = "a{cut("hello", 4)}"
+  out += "b{cut("hello", 9)}"
+  print(out)

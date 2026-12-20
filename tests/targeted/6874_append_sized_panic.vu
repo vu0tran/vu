@@ -1,0 +1,11 @@
+# attack: a panic in a later piece of a sized s += run, after earlier pieces' values were taken (a temporary Str among them)
+# expect: panic index 3 out of bounds for a list of length 3
+fn mk(i: Int) -> Str:
+  return "m{i}"
+
+fn main():
+  let xs = [1, 2, 3]
+  var s = "a"
+  for i in 0..10:
+    s += "{mk(i)}:{i}:{xs[i + 3]}"
+  print(s)
