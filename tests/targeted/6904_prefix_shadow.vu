@@ -1,0 +1,11 @@
+# attack: a local function named min that returns the full length makes the suffix observable
+# expect: output 0
+type Row:
+  key: Int
+fn main():
+  let min = fn(x: Int, y: Int) => y + x - x
+  var rows: [Row] = []
+  for i in 0..100: rows.push(Row(99-i))
+  rows.sort(by: fn(a,b) => a.key < b.key)
+  for i in 0..min(1,rows.len):
+    if i == 99: print("{rows[i].key - i}")

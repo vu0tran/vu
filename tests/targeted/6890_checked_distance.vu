@@ -1,0 +1,7 @@
+# attack: both directions of the largest representable distance and equal minimum endpoints
+# expect: output 9223372036854775807 9223372036854775807 0
+fn distance(a: Int, b: Int) -> Int:
+  return abs(a - b)
+fn main():
+  let lo = (-9223372036854775807 - 1)
+  print("{distance(lo, -1)} {distance(-1, lo)} {distance(lo, lo)}")

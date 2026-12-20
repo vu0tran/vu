@@ -1161,7 +1161,21 @@ fn int_call(var g: G, fname: Str, l: Str, r: Str, line: Int) -> Str:
   if g.spec and fname.startswith("vu_") and not fname.startswith("vu_b"):
     return "vu_vf_" + fname[3..fname.len] + "(" + l + ", " + r + ", " + g.spec_flag + ")"
   rep_check(&g, line, op_check_desc(fname))
+  # Fold a positive literal scale into the distance check. Both operations
+  # must report overflow at the same source location.
+  if fname == "vu_mul" and (l.startswith("vu_idist(") or r.startswith("vu_idist(")):
+    let tail = ", {lnc(line)})"
+    if l.startswith("vu_idist(") and l.endswith(tail) and positive_scale(r):
+      return "vu_scaled_dist(" + r + ", " + l[9..]
+    if r.startswith("vu_idist(") and r.endswith(tail) and positive_scale(l):
+      return "vu_scaled_dist(" + l + ", " + r[9..]
   return fname + "(" + l + ", " + r + ", {lnc(line)})"
+
+fn positive_scale(s: Str) -> Bool:
+  if s.len == 0 or s[0] < '1' or s[0] > '9': return false
+  for i in 1..s.len:
+    if not is_digit(s[i]): return false
+  return true
 
 fn op_check_desc(fname: Str) -> Str:
   if fname == "vu_add" or fname == "vu_badd": return "'+' overflow"

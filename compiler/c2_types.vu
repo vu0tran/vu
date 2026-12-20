@@ -471,6 +471,8 @@ type G:
   hold_got_p: Str = ""       # (a held [Str] field of nothing but views: pdrop)
   vp_hit: Int = 0   # the call node whose lending copy (fn_f__vp) was really emitted: vp_let checks it
   vp_ids: {Int: Bool} = {}   # call node ids whose result's pieces may be views (vp_let)
+  split_caps: {Int: Int} = {}   # immutable split read only at small literal indices
+  split_slots: {Int: Str} = {}  # variable -> views flag for a stack array of pieces
   split_vars: {Int: Bool} = {}   # var parts = s.split(...) whose block never passes &parts: views as for a let (split_var_ok)
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
   stack_vars: {Int: Bool} = {}
@@ -2495,6 +2497,9 @@ fn local_drop(g: G, v: Int) -> Str:
   # each_str_pf, is dropped through it when the loop returns)
   let lv = var_lv(g, v)
   # (a lending copy's result: a view, never freed, has no capacity)
+  if v in g.split_slots:
+    # The source may have changed, giving the pieces their own strings.
+    return "if (!" + g.split_slots[v] + ") {{ for (int64_t vu_j = 0; vu_j < " + lv + ".len; vu_j++) drop_Str(&" + lv + ".data[vu_j]); }}"
   if v in g.cond_drops: return "if (" + lv + ".cap) " + drop_code(g, g.vars[v].ty, lv)
   if v in g.spare_of:
     # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)

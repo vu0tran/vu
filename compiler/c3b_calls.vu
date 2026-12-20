@@ -1882,6 +1882,11 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "abs() needs an Int or Float, not " + tn(c.ty))
     if c.ty == "Int":
       if g.spec: return CT("vu_vf_iabs(" + c.code + ", " + g.spec_flag + ")", "Int")
+      # Only a direct checked subtraction on this line. g_bin keeps
+      # effectful operands in a statement expression with ordered temporaries.
+      let arg = e.kids[1].kids[0]
+      if arg.k == "bin" and arg.op == "-" and arg.line == e.line and c.code.startswith("vu_sub("):
+        return CT("vu_idist" + c.code[6..], "Int")
       return CT("vu_iabs(" + c.code + ", {lnc(e.line)})", "Int")
     return CT("fabs(" + c.code + ")", "Float")
   if n == "min" or n == "max":
@@ -2301,6 +2306,37 @@ fn sort_method(var g: G, e: Node) -> CT:
   if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nsort(&" + p.code + ", " + nl_wv(g, p.root) + ", " + rev + ")", "~void")
   return CT("vu_sort_" + sf + "((" + p.code + ").data, (" + p.code + ").len, " + rev + ")", "~void")
 
+# A prefix sort changes which comparisons run. Only accept a strict
+# lexicographic order on primitive fields with no effects or traps.
+fn rank_field(g: G, et: Str, e: Node, a: Str, b: Str) -> Str:
+  if e.k != "bin": return ""
+  let x = e.kids[0]
+  let y = e.kids[1]
+  if x.k != "field" or y.k != "field" or x.name != y.name: return ""
+  if not nl_is(x.kids[0], a) or not nl_is(y.kids[0], b): return ""
+  let t = struct_field(g, et, x.name)
+  if t == "Int" or t == "Byte" or t == "Str": return x.name
+  return ""
+
+fn rank_order(g: G, et: Str, e: Node, a: Str, b: Str) -> Bool:
+  if e.k != "bin": return false
+  if e.op == "<" or e.op == ">": return rank_field(g, et, e, a, b) != ""
+  if e.op != "or": return false
+  let first = e.kids[0]
+  let more = e.kids[1]
+  if first.k != "bin" or (first.op != "<" and first.op != ">") or more.k != "bin" or more.op != "and": return false
+  let tie = more.kids[0]
+  let field = rank_field(g, et, first, a, b)
+  if field == "" or tie.k != "bin" or tie.op != "==" or rank_field(g, et, tie, a, b) != field: return false
+  return rank_order(g, et, more.kids[1], a, b)
+
+fn rank_comparison(g: G, et: Str, fe: Node) -> Bool:
+  if fe.k != "lambda" or fe.is_par or fe.kids[0].kids.len != 2 or tkind(g, et) != "struct": return false
+  # Reordering the discarded tail must not change resource cleanup.
+  for f in g.structs[et].fields:
+    if f.ty != "Str" and not is_copy(g, f.ty): return false
+  return rank_order(g, et, fe.kids[1], fe.kids[0].kids[0].name, fe.kids[0].kids[1].name)
+
 # xs.sort(by: fn(a, b) -> Bool): sorted so that a comes before b where the function says so (stable:
 # elements it doesn't order keep their order), any element type; reverse: true as well.
 fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
@@ -2328,7 +2364,10 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   # (the sort is written out here, VU_SORT_BY in the runtime, so the comparison can be inlined)
   var deref = ""
   if by_value(g, et): deref = "*"
-  return CT("({{ vu_fn " + fv + " = " + r.code + "; VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
+  var sort = "VU_SORT_BY("
+  if p.is_name and e.id in g.sort_keep and g.sort_keep[e.id] <= 64 and rank_comparison(g, et, fe):
+    sort = "VU_SORT_BY_PREFIX({g.sort_keep[e.id]}, "
+  return CT("({{ vu_fn " + fv + " = " + r.code + "; " + sort + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
 # xs.sift_up(i, by: f) and xs.sift_down(i, by: f): the moves of a heap kept in xs (std/heap.vu), where
 # by says whether a goes before b. sift_up moves the element at i up while it goes before its parent;

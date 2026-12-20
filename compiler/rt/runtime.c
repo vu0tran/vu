@@ -1395,6 +1395,19 @@ static inline int64_t vu_ftoi(double f, int line) {
     if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0)) vu_fail(line, "%g does not fit in an Int", f);
     return (int64_t)f;
 }
+/* abs(a - b), with the same error location for both operations.
+   Their combined domain is exactly the differences of magnitude <= INT64_MAX.
+   Unsigned subtraction also covers the full distance from INT64_MIN to INT64_MAX. */
+static inline int64_t vu_scaled_dist(int64_t scale, int64_t a, int64_t b, int line) {
+    uint64_t diff = (uint64_t)a - (uint64_t)b;
+    uint64_t mag = a < b ? 0 - diff : diff;
+    /* The compiler supplies a strictly positive constant. */
+    if (__builtin_expect(mag > (uint64_t)(INT64_MAX / scale), 0)) VU_OVF(line);
+    return (int64_t)mag * scale;
+}
+static inline int64_t vu_idist(int64_t a, int64_t b, int line) {
+    return vu_scaled_dist(1, a, b, line);
+}
 static inline int64_t vu_iabs(int64_t a, int line) { return a < 0 ? vu_neg(a, line) : a; }
 static inline int64_t vu_imin(int64_t a, int64_t b) { return a < b ? a : b; }
 static inline int64_t vu_imax(int64_t a, int64_t b) { return a > b ? a : b; }
@@ -6772,6 +6785,27 @@ static void vu_sort_cycles(void *base, int64_t n, size_t sz, int64_t *ix) {
             if (vu_i >= 0) memcpy(vu_a, vu_buf, (size_t)(vu_i + 1) * sizeof(T)); \
         } \
         free(vu_buf); \
+    } \
+} while (0)
+/* Keep a short stable prefix. Insert after equals, swapping the displaced
+   row into the suffix so that every owned value is still dropped once. */
+#define VU_SORT_BY_PREFIX(K, T, DATA, LEN, REV, CALL, F, DEREF) do { \
+    T *vu_items = (DATA); int64_t vu_count = (LEN); bool vu_back = (REV); \
+    int64_t vu_keep = vu_count < 16 * (K) ? vu_count : (K); \
+    VU_SORT_BY(T, vu_items, vu_keep, vu_back, CALL, F, DEREF); \
+    bool vu_rev = vu_back; \
+    for (int64_t vu_i = vu_keep; vu_i < vu_count; vu_i++) { \
+        T *vu_last = &vu_items[vu_keep - 1]; \
+        if (!VU_SBEFORE(CALL, F, DEREF, VU_SORT_DIRECT, &vu_items[vu_i], vu_last)) continue; \
+        int64_t vu_lo = 0, vu_hi = vu_keep - 1; \
+        while (vu_lo < vu_hi) { \
+            int64_t vu_mid = (vu_lo + vu_hi) / 2; \
+            if (VU_SBEFORE(CALL, F, DEREF, VU_SORT_DIRECT, &vu_items[vu_i], &vu_items[vu_mid])) vu_hi = vu_mid; \
+            else vu_lo = vu_mid + 1; \
+        } \
+        T vu_row = vu_items[vu_i]; vu_items[vu_i] = *vu_last; \
+        memmove(vu_items + vu_lo + 1, vu_items + vu_lo, (size_t)(vu_keep - 1 - vu_lo) * sizeof(T)); \
+        vu_items[vu_lo] = vu_row; \
     } \
 } while (0)
 #define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \

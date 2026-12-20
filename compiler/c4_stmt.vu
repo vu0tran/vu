@@ -1226,6 +1226,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.rest[g.rest.len - 1].ifm = (st.k == "if" and (st.op == "" or st.op == "likely")) or st.k == "match"
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
+    if not st.flag and split_let_cand(st) and st.kids[0].kids.len == 1:
+      let cap = split_slots(b, i)
+      if cap > 0: g.split_caps[st.id] = cap
     if st.k == "let" and st.flag and split_var_ok(b, i): g.split_vars[st.id] = true
     if st.k == "let" and hold_ok(g, b, i): g.hold_lets[st.id] = true
     var counts: {Str: Int} = {}
@@ -3794,6 +3797,31 @@ fn sv_uses_ok(e: Node, w: Str) -> Bool:
     if not sv_uses_ok(k, w): return false
   return true
 
+# A list observed only through literal indices needs no later pieces.
+# A missing index still sees the true length and fails at the original use.
+fn split_needed(n: Node, xs: Str) -> Int:
+  if n.k == "name": return -1 if n.name == xs else 0
+  if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn" or n.k == "ref":
+    return -1 if mentions(n, xs) else 0
+  if n.k == "index" and nl_is(n.kids[0], xs):
+    let at = n.kids[1]
+    if at.k == "int" and not at.big and at.ival >= 0 and at.ival < 16: return at.ival + 1
+    return -1
+  var need = 0
+  for kid in n.kids:
+    let k = split_needed(kid, xs)
+    if k < 0: return -1
+    need = max(need, k)
+  return need
+
+fn split_slots(b: Node, i: Int) -> Int:
+  var need = 0
+  for j in i + 1..b.kids.len:
+    let k = split_needed(b.kids[j], b.kids[i].name)
+    if k < 0: return 0
+    need = max(need, k)
+  return need
+
 # let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
 # nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
 # pieces are copied just before (soft_copy, own_list_views), once (a flag says whether it's done).
@@ -3821,19 +3849,30 @@ fn split_let(var g: G, n: Node) -> Bool:
   # (made on each pass of a loop: the list starts in the buffer the pass before gave back, spare_prep)
   var init = "{{0}}"
   var spare = -1
-  if n.id in g.spare_lets and not (n.id in g.stack_lets):
+  let cap = g.split_caps.get(n.id, 0)
+  let bytes = cap * csize(g, "Str")
+  let slots = cap > 0 and sep == "NULL" and g.stack_bytes + bytes <= g.stack_budget
+  if slots:
+    g.stack_bytes += bytes
+    let buf = tmp(&g)
+    emit(&g, "vu_str " + buf + "[{cap}];")
+    init = "{{.data = " + buf + "}}"
+  elif n.id in g.spare_lets and not (n.id in g.stack_lets):
     let sv = g.spare_lets[n.id]
     if lookup(g, g.vars[sv].name) == sv and g.vars[sv].ty == lt:
       spare = sv
       init = "vu_spare_take_" + mg(g, lt) + "(&" + g.vars[sv].cname + ")"
   # (on whitespace: vu_ws_next, the words a 16-byte block's mask at a time)
-  if sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  if slots:
+    emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; while (" + cname + ".len < {cap} && vu_ws_next(&" + pos + ", &(" + b.code + "), &" + cname + ".data[" + cname + ".len])) " + cname + ".len++; }}")
+  elif sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   else: emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   if spare >= 0:
     g.spare_of[v] = spare
     spare_note(&g, n)
+  elif slots: g.split_slots[v] = fl
   elif not n.flag: g.vars[v].pdrop = fl + "|"
   let si = g.scopes.len - 1
   g.scopes[si].softs.push(v)
