@@ -1,0 +1,31 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let w = a[0]
+  let h = a[1]
+  let area = w * h
+  var bg = [0] * area
+  for t in 0.. ((a.len - 2) / area):
+    var lx = w
+    var ly = h
+    var rx = -1
+    var ry = -1
+    var count = 0
+    for y in 1..h - 1:
+      for x in 1..w - 1:
+        let k = y * w + x
+        var sum = 0
+        for dy in -1..2:
+          let p = 2 + t * area + k + dy * w
+          sum += a[p - 1] + a[p] + a[p + 1]
+        let v = sum / 9
+        if t == 0: bg[k] = v
+        if abs(bg[k] - v) > 32:
+          count += 1
+          lx = min(lx, x)
+          ly = min(ly, y)
+          rx = max(rx, x)
+          ry = max(ry, y)
+        bg[k] = (7 * bg[k] + v) / 8
+    print("{count} {lx} {ly} {rx} {ry}")

@@ -1,0 +1,23 @@
+type Entry:
+  path: Str
+  size, files: Int
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var dirs: {Str: Entry} = {}
+  for line in text.split("\n"):
+    if line.len == 0: continue
+    let parts = line.split()
+    let path = parts[0]
+    let size = int(parts[1])?
+    for i in 0..path.len:
+      if path[i] != '/': continue
+      let dir = path[..max(i, 1)]
+      if dir not in dirs: dirs[dir] = Entry(dir, 0, 0)
+      dirs[dir].files += 1
+      dirs[dir].size += size
+  var top: [Entry] = []
+  for dir, e in dirs: top.push(Entry(dir, e.size, e.files))
+  top.sort(by: fn(a, b) => a.size > b.size or (a.size == b.size and a.path < b.path))
+  for i in 0..min(25, top.len):
+    print("{top[i].path} {top[i].size} {top[i].files}")
