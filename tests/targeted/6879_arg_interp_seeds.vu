@@ -1,0 +1,25 @@
+# attack: stack-built interpolation arguments inside a let that takes a loop's spare buffer, through a closure call and a method, next to a var argument, and the let's own string kept across iterations
+# expect: output 74447 74407:<<1999-5997>/1999<1999-5997>/1999> 72596 <0-0>/0 <1500-4500>/1500
+type Acc:
+  n: Int
+  s: Str
+
+fn add(var a: Acc, t: Str):
+  a.n += t.len
+  a.s = t
+
+fn wrap(t: Str) -> Str:
+  return "<{t}>"
+
+fn main():
+  var a = Acc(0, "")
+  var keep: [Str] = []
+  let f = fn(t: Str) => t.len * 2
+  var tot = 0
+  for i in 0..2000:
+    let s = "{wrap("{i}-{i * 3}")}/{i}"
+    let u = wrap("{s}{s}")
+    add(&a, "{a.n}:{u}")
+    tot += f("{i}{s}")
+    if i % 500 == 0: keep.push(s)
+  print("{a.n} {a.s} {tot} {keep[0]} {keep[3]}")

@@ -478,6 +478,10 @@ type G:
   rs_want: [Str] = []        # those whose copy writing into the caller's buffer is used (fn_f__rs: gen_rs_copies)
   rs_done: {Str: Bool} = {}
   rs_out: Int = 0            # making such a copy: its returns write vu_o[0..n]
+  tf_ok: {Str: Bool} = {}    # a template function: returns Str, every return a string literal, one interpolated (tf_prepare)
+  tf_want: [Str] = []        # those whose copy appending to the caller's string is used (fn_f__tf: gen_tf_copies)
+  tf_done: {Str: Bool} = {}
+  tf_on: Bool = false        # making such a copy: its returns append to *vu_out
   vr_ok: {Str: Bool} = {}    # a function returning Str that returns a parameter's string somewhere (vr_prepare)
   vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown)
   vr_want: [Str] = []        # those whose lending copy is used (fn_f__v: gen_vr_copies)

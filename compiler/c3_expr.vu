@@ -711,6 +711,7 @@ fn str_build(var g: G, e: Node) -> CT:
 # print=true: the string is built in a buffer on the stack (a Str that grows onto the heap only past
 # VU_PRINT_BUF bytes) and printed (vu_print_tmp), and the code is a statement
 fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
+  if not print and e.kids.len >= 2 and str_sized_ok(&g, e): return str_build_sized(&g, e)
   let tv = tmp(&g)
   var sl: [Str] = []
   # (a new string of several pieces is built on the stack and copied out once at its final size,
@@ -726,24 +727,130 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
       sl.push("uint8_t " + sb + "[VU_BUILD_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_BUILD_BUF - 1}};")
       stacked = true
     else: sl.push("vu_str " + tv + " = " + seed + ";")
-  for part in e.kids:
-    if part.k == "text":
-      sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
-      continue
-    let x = part.kids[0]
-    if fmt_padded(&g, part):
-      sl.push(fmt_pad_piece(&g, part, tv))
-      continue
-    if probe_type(&g, x) == "Str":
-      let b = bw_begin(&g, x, "")
-      let r = bw_end(&g, x, b, "vu_str_cat(&" + tv + ", &" + b.code + ")", "~void")
-      sl.push(r.code + ";")
-    else:
-      let fo = fmt_one(&g, x, part)
-      sl.push(fmt_cat(tv, fo.code, fo.ty))
+  # (the pieces put in runs of sized ones, interp_stmts)
+  var plain: [Bool] = []
+  for part in e.kids: plain.push(part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str")
+  for st in interp_stmts(&g, e, tv, plain): sl.push(st)
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
+
+# Whether interpolation e is made of pieces whose lengths are known before any is written: text, Strs
+# (not padded, not a template call) and integers with at most a width ({n}, {n:5}, {n:05}), at most
+# APPEND_PIECES_MAX of them (each one's value is a level of ({ ... }) in the C)
+fn str_sized_ok(var g: G, e: Node) -> Bool:
+  var n = 0
+  for part in e.kids:
+    if part.k == "text": continue
+    n += 1
+    if not piece_sized(&g, part): return false
+  return n > 0 and n <= APPEND_PIECES_MAX
+
+# Whether interpolation piece part (not text) has a length known before it's written (str_sized_ok)
+fn piece_sized(var g: G, part: Node) -> Bool:
+  let x = part.kids[0]
+  if part.v != "" or part.prec != -1 or part.op != "": return false
+  let t = probe_type(&g, x)
+  if t == "Str": return part.name2 == "" and part.name == "" and not tf_call(g, x)
+  return is_integer(t)
+
+# str_build_to of a sized interpolation (str_sized_ok): each piece's value taken in order (a Str
+# borrowed as usual, an integer into a temporary), then the total length summed, the string allocated
+# once at that size (or the let's spare buffer used), and every piece put with no check of room: no
+# stack buffer copied out, nor a check before each piece. (bench/pipeline's order lines and invoices)
+fn str_build_sized(var g: G, e: Node) -> CT:
+  let rv = tmp(&g)
+  let sv = tmp(&g)
+  let nv = tmp(&g)
+  let seed = str_seed_take(&g, e)
+  let r = sized_run(&g, e, 0, e.kids.len, sv, nv)
+  let core = r[1] + " vu_str " + sv + " = " + seed + "; vu_str_reserve(&" + sv + ", " + nv + "); " + r[2] + " " + rv + " = " + sv + ";"
+  return CT("({{ vu_str " + rv + "; " + r[0] + core + r[3] + "; " + rv + "; }})", "Str")
+
+# The C of sized pieces e.kids[lo..hi] (text, or piece_sized) put into the Str sv, their total length summed in
+# nv: [the values taken in order (each Str's borrow opened), "int64_t nv = ...; " with every length
+# added, the puts (no check of room: reserve nv first), the borrows closed]
+fn sized_run(var g: G, e: Node, lo: Int, hi: Int, sv: Str, nv: Str) -> [Str]:
+  var pre = ""
+  var post: [Str] = []
+  var lens: [Str] = []
+  var puts: [Str] = []
+  var text_len = 0
+  for pi in lo..hi:
+    let part = e.kids[pi]
+    if part.k == "text":
+      if part.v.len > 0:
+        text_len += part.v.len
+        puts.push("vu_str_put(&" + sv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+      continue
+    let x = part.kids[0]
+    let pv = tmp(&g)
+    if probe_type(&g, x) == "Str":
+      let b = bw_begin(&g, x, "")
+      let w = bw_end(&g, x, b, "\0", "~void").code
+      let at = w.find("\0")
+      pre += w[0..at] + "vu_str " + pv + " = (" + b.code + "); "
+      post.push(w[at + 1..w.len])
+      lens.push(nv + " += " + pv + ".len;")
+      puts.push("vu_str_put(&" + sv + ", " + pv + ".data, " + pv + ".len);")
+      continue
+    let fo = fmt_one(&g, x, part)
+    let lv = tmp(&g)
+    pre += "long long " + pv + " = " + fo.ty + "; "
+    if part.name2 == "":
+      lens.push("int64_t " + lv + " = vu_ilen(" + pv + "); " + nv + " += " + lv + ";")
+      puts.push("vu_str_put_int(&" + sv + ", " + pv + ", " + lv + ");")
+    else:
+      lens.push("int64_t " + lv + " = vu_ilenw(" + pv + ", " + part.name2 + "); " + nv + " += " + lv + ";")
+      puts.push("vu_str_put_intw(&" + sv + ", " + pv + ", " + lv + ", " + part.name2 + ", " + ("true" if part.name != "" else "false") + ");")
+  var tail = ""
+  var k = post.len - 1
+  while k >= 0:
+    tail += post[k]
+    k -= 1
+  return [pre, "int64_t " + nv + " = {text_len}; " + join(lens, " "), join(puts, " "), tail]
+
+# Whether x calls a template function (tf_prepare in c5_build.vu) by its name, with plain arguments
+fn tf_call(g: G, x: Node) -> Bool:
+  if g.tf_ok.len == 0 or x.k != "call" or x.kids.len == 0 or x.kids[0].k != "name": return false
+  let f = x.kids[0].name
+  if not (f in g.tf_ok) or lookup(g, f) >= 0: return false
+  for k in 1..x.kids.len:
+    if x.kids[k].k != "arg" or x.kids[k].name != "" or x.kids[k].flag: return false
+  return true
+
+# The statement appending template call x's string to target: its copy fn_f__tf(&target, ...) called
+# with the arguments the call's own C passes (that C made as usual, then its call renamed), or, when
+# the call's C isn't a plain call of fn_f (another copy of it was picked), the string made, appended
+# and dropped.
+fn tf_piece(var g: G, x: Node, target: Str) -> Str:
+  let f = x.kids[0].name + ""
+  let code = value(&g, x, "Str").code
+  let call = "fn_" + f + "("
+  var lead = "fn_" + f + "__tf(&" + target
+  var out = ""
+  if code.startswith(call) and code.endswith(")"):
+    let rest = code[call.len..code.len]
+    if not rest.startswith(")"): lead += ", "
+    out = lead + rest + ";"
+  elif code.startswith("({{") and code.endswith("; }})"):
+    # ({ ... vu_str _tR = fn_f(args); ... _tR; })
+    let body = code[0..code.len - 4]
+    let sp = find_last(body, " ")
+    let tr = body[sp + 1..body.len]
+    let pat = "vu_str " + tr + " = " + call
+    let at = find_last(code, pat)
+    if at > 0 and tr.len > 0 and is_name_start(tr[0]):
+      let rest = code[at + pat.len..sp + 1]
+      if not rest.startswith(")"): lead += ", "
+      out = code[0..at] + lead + rest + "}});"
+  if out != "":
+    if not (f in g.tf_done):
+      g.tf_done[f] = true
+      g.tf_want.push(f)
+    return out
+  let tv = tmp(&g)
+  return "{{ vu_str " + tv + " = " + code + "; vu_str_cat(&" + target + ", &" + tv + "); drop_Str(&" + tv + "); }}"
 
 # Whether interpolation part is aligned or padded by characters (vu_str_fmt_at): a Str with a width or
 # a precision, or anything with an alignment ({s:>8}, {n:*^9}). Other specs are printf's (fmt_one).

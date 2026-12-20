@@ -1,0 +1,12 @@
+# attack: s += "..." of sized runs (one reserve each) broken by padded Strs, a template call and floats, ints at the edges
+# expect: output start[0|00000|  ab|<0>|  0|abab|1.5][-1|-0001|  ab|<-1>| -1|abab|1.5][9|00009|  ab|<2>|  9|abab|1.5][10|00010|  ab|<3>| 10|abab|1.5][9999|09999|  ab|<3>|9999|abab|1.5][10000|10000|  ab|<4>|10000|abab|1.5][-10000|-10000|  ab|<-4>|-10000|abab|1.5][123456789|123456789|  ab|<1>|123456789|abab|1.5][-9223372036854775808|-9223372036854775808|  ab|<-1>|-9223372036854775808|abab|1.5]
+fn tag(k: Int) -> Str:
+  return "<{k}>"
+
+fn main():
+  let lo = -9223372036854775807 - 1
+  var s = "start"
+  let w = "ab"
+  for i in [0, -1, 9, 10, 9999, 10000, -10000, 123456789, lo]:
+    s += "[{i}|{i:05}|{w:>4}|{tag(i % 7)}|{i:3}|{w}{w}|{1.5}]"
+  print(s)

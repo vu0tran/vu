@@ -56,6 +56,106 @@ single runs of the threaded ones).
   map and a Str, recurse, are generic, panic): no wrong output. The benchmark check found
   bench/workloads/life +2% from held headers in a function with a par loop: fixed.
 - Round 2 (more of the same under TSan: tasks and par loops with lent slices): nothing.
+## The pipeline benchmark: building strings (generate and text stages)
+
+The two stages that build text, measured on a scratch copy of `bench/pipeline/vu/pipeline.vu` that exits
+after a given stage (1M orders, instructions retired, best of 2, load average 20-60; the program itself
+unchanged): **generate 6.81G -> 5.48G, text 4.77G -> 2.74G** (Rust: 7.04G and 6.73G), the whole run
+**27.54G -> 24.05G**, against main with the first pipeline round (std/re, from_json). Checksums are the
+same at N=1000 and N=1M. Four changes, each a commit of its own:
+
+| change | generate | text | whole run |
+|---|---|---|---|
+| before (main + the first round) | 6.81G | 4.77G | 27.54G |
+| template functions append into the caller's string | 6.72G | 3.83G | 26.43G |
+| zero-padded Ints written in place | 6.10G | 3.15G | 25.17G |
+| interpolations measured, then written once | 5.63G | 3.17G | 24.61G |
+| Ints of 0 to 9999 written inline | 5.48G | 2.74G | 24.05G |
+
+(The first row of the change table after "before" was measured on main before the merge of the first
+round and then again after it: 6.71G/3.77G and 6.72G/3.83G.)
+
+**Where they went.** Cut-down copies of `gen_order` (returning early at each step) put a million orders
+at about 6.2 k instructions each: 2.1 k drawing the body (25 or so random numbers, picks, two lists), 1.0 k
+the timestamp, 0.7 k the address, 0.9 k the items, 1.1 k the JSON line. An invoice cost about 5 k:
+`money` (nine calls an invoice) made, copied and freed a string each time (1.2 k an invoice), `date`
+another, and every `{n:02}` went through a buffer, `memset` and `memcpy` (45 instructions more than
+`{n}`).
+
+**Template functions.** A function returning Str whose every return is a string literal (one at least
+interpolated) and whose body has no loop, closure, nested function or task (`money(c) ->
+"{c / 100}.{c % 100:02}"`, `date(d)`) gets a copy `fn_f__tf(vu_str *vu_out, ...)` whose returns append
+their pieces to the caller's string (`tf_prepare`, `gen_tf_copies`, `s_return` under `tf_on`). A call of
+it that is a piece of an interpolation, of `s += ...`, `s += f(x)` or `s += a + f(x) + ...` calls the
+copy (`tf_piece`: the call's own C made as usual, then renamed; any other form of the call, such as a
+constant call cached once, appends the string it returns and frees it). Invoices (micro copy, 740k):
+4.27G -> 3.28G.
+
+**Zero-padded Ints.** `vu_str_cat_intw` is inlined with the compiler's constant width: a value of at
+most W digits (W up to 8) zero-padded to W is W digits written from the end, two at a time from a table;
+anything else goes to the general writer. Three `{x:02}` a line, 10M lines: 2.58G -> 1.14G.
+
+**Interpolations measured first.** `let s = "..."` of text, Strs and Ints (at most a width), up to 64
+pieces: each value taken in order (a Str borrowed as before, an Int into a temporary), the lengths
+summed (`vu_ilen`, `vu_ilenw`), one allocation at that size (or the let's spare buffer), then every piece
+put with no check of room (`str_build_sized`). Before, the pieces went into a 128-byte stack buffer, each
+behind a check, then were copied out; a 270-byte JSON line spilled to the heap and grew there. That line,
+a million times: 0.62G -> 0.47G.
+
+**Small Ints inline.** `vu_str_cat_int`, `vu_ilen` and `vu_str_put_int` write 0 to 9999 inline (the length
+by three compares, two digit pairs), the rest through `vu_ndigits` and `vu_utoa` as before. Three
+`s += "{k}"` of one digit in a function: 314 -> 104 instructions a call.
+
+**Other programs** (base: main with the first round; best of 3; outputs compared): bench/llm (10),
+bench/workloads (14) and bench/mem (13) are within 1% except wl_lru -13.1%, wl_hof -4.5%, wl_csvroll
+-3.3%, wl_sortrecs -3.0%, llm_topo -1.2%, llm_roman -1.1%. wl_par_tasks and wl_tasks_skew moved +5% and
++4% with all threads, but their own runs vary by 30% (idle task threads spinning); with `VU_THREADS=1`
+they are +0.02% and +0.02%.
+
+**Attack rounds.** Tests 6860-6871. Round 1 (template functions: nested and recursive templates,
+`var` and `own` parameters, a local shadowing the function, a panic part way through the caller's
+string, calls from a par loop under ThreadSanitizer): nothing found. Round 2 (padded and aligned Str
+pieces inside templates, match and if-expression bodies, a const, the function passed as a value):
+nothing found. Round 3 (padded Ints at every width edge 1-9 and 12, negative and extreme values,
+spilling a stack buffer mid-number; measured interpolations: side effects in order through `var`
+parameters and a Str call that changes what a later Int reads, a string made from itself, spare-buffer
+reuse, the first of two failing pieces reporting, temporaries freed, 300-byte lines): nothing found.
+Round 4 (Ints at the 0-9999 edges, appended, measured and padded): nothing found. Expected values came
+from Python, and the outputs were also compared with the compiler before these changes.
+
+**Second round, after merging main (#223).** Measured with `VU_THREADS=1` (the parallel stages' counts
+moved by 2x under a load average of 40-70 with all threads), base = this branch at the merge:
+generate 5.30G -> 5.17G, the rank stage (4) 0.94G -> 0.87G, text 2.68G -> 2.67G, the whole run
+23.77G -> 23.53G. Checksums the same at N=1000 and N=1M.
+- *Sized runs everywhere.* `s += "..."`, a template function's returns and a new interpolation with
+  pieces of other kinds (a template call, a padded Str, a float) are now runs of measurable pieces (text,
+  Strs, Ints with at most a width): each run's values taken in order, one reserve for its total, then
+  every piece put with no check (`interp_stmts`, `append_run`, `sized_run`); any other piece is appended
+  on its own between runs, and a run holds at most 64 values. Micro (`s += "{nm}:{i},{i % 97};"` and
+  `s += row(i, nm)` of a template, 1M each): 355M -> 296M.
+- *Interpolations passed to a borrowed Str parameter* are built in a 128-byte buffer on the call's
+  stack (`call_args`, through `str_seed`), growing onto the heap only past it, dropped after the call as
+  before: no allocation for `feed(&d, "{x};")`. 10M such calls: 2.18G -> 1.14G.
+- Other programs (same 37, best of 3, outputs compared): wl_csvroll -9.0%, wl_wordfreq -4.5%; wl_lru
+  +1.1% and llm_brackets +1.2% on the first run, where lru's only change in C is its final print (run
+  once) and brackets' repeat runs come out -0.4%: layout, not code. The rest within 1%.
+- Attack rounds (tests 6872-6879). Round 5 (runs broken by padded Strs, template calls and floats, Ints
+  at the edges, more than 64 values, a panic after a temporary was taken, list-element and field targets,
+  template returns in a par loop under ThreadSanitizer): nothing found. Round 6 (stack-built arguments the
+  callee keeps in a list, a field or its result, 127-130 and 383 bytes, nested in each other, 200-deep
+  recursion, inside a let that takes a spare buffer, through a closure and a `var` method): nothing
+  found. Every expected value came from Python and matched the compiler before the round.
+- The run_split failure of 1348_parmap_nesting (40-line parts) didn't reproduce in 12 runs (6 with this
+  compiler, 6 with main's) nor in the full section with either; its three FFI x28 split failures (102,
+  106, 115) happen the same with main's compiler. run_ffi.py: 207 passed, 0 failed.
+
+**What didn't pay or wasn't done.** A bigger stack buffer for long interpolations was the first idea; the
+measured form makes it unneeded. A template call in `a + f(x)` outside an append still makes its string
+and copies it (bench/pipeline has no such expression, so it wasn't done). The text stage barely moved in
+round two: its remaining cost is mostly the FNV loop and the line pieces already measured. The FNV loops (0.93G of the
+text stage) and the random-number arithmetic of the body (about 0.6 k instructions an order) were left
+alone: per-byte loops belong to another round. Instruments' CPU Profiler gave unsymbolicated addresses
+here, so the breakdown above came from cut-down copies and instruction counts, not a profile.
 
 ## The pipeline benchmark, first round: regexes and small JSON objects
 
