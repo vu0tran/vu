@@ -1,0 +1,50 @@
+# attack: lending functions with a var counter parameter beside the lent one: the string parameter itself returned, a slice of it, a field of a struct parameter; the caller changes the counter (no copy needed) and then the source (copy needed): the source replaced, appended to, its struct's field replaced, and the source moved into a list
+# expect: output first,bc,rec-name,moved-away,empty,20
+type Counter:
+  n: Int
+
+type Rec:
+  name: Str
+  tag: Str
+
+fn label(var c: Counter, s: Str) -> Str:
+  c.n += 1
+  if s.len == 0: return "empty"
+  return s
+
+fn mid(var c: Counter, s: Str) -> Str:
+  c.n += 2
+  return s[1..3]
+
+fn rname(var c: Counter, r: Rec) -> Str:
+  c.n += 3
+  return r.name
+
+fn main():
+  var c = Counter(0)
+  var out: [Str] = []
+  var name = "first"
+  let a = label(&c, name)
+  c.n += 10
+  name = "second"
+  out.push(a)
+  var t = "abcdef"
+  let b = mid(&c, t)
+  c.n += 1
+  t += "ghi"
+  t = "zzzzzz"
+  out.push(b)
+  var r = Rec("rec-name", "x")
+  let d = rname(&c, r)
+  c.n += 1
+  r.name = "other"
+  out.push(d)
+  var keep: [Str] = []
+  var s2 = "moved-away"
+  let e = label(&c, s2)
+  keep.push(s2)
+  keep[0] = "gone"
+  out.push(e)
+  out.push(label(&c, ""))
+  out.push("{c.n}")
+  print(",".join(out))

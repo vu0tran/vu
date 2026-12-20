@@ -5124,16 +5124,16 @@ static bool vu_endswith(const vu_str *s, const vu_str *p) {
 /* Keep the one-byte split inline. For longer delimiters reuse the
    substring search, which switches filters on repeated false matches.
    (That part out of line: with it inline, clang stopped inlining the whole helper, and a CSV split
-   on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) */
-__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit);
-#ifndef VU_PART
-__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
+   on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) (Static in every part of
+   a split build, not VU_ONCE: made extern in one file, bench/pipeline, whose splits are on one byte,
+   ran 0.08G more instructions.) */
+__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit);
+__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
     if (vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
     int64_t i = hit - s->data + 1;
     hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
     return hit ? (int64_t)(hit - s->data) : s->len;
 }
-#endif
 static inline __attribute__((always_inline)) int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
     if (sep->len > s->len - i) return s->len;
     const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
@@ -8786,7 +8786,7 @@ static void vu_seed_init(void) {
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
     v3 = VU_ROTL(v3, 16); v3 ^= v2; v0 += v3; v3 = VU_ROTL(v3, 21); v3 ^= v0; v2 += v1; v1 = VU_ROTL(v1, 17); \
     v1 ^= v2; v2 = VU_ROTL(v2, 32); } while (0)
-VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
+__attribute__((pure)) VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
 #ifndef VU_PART
 VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len) {
     static const uint8_t empty[1];

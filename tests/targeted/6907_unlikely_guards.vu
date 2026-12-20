@@ -1,0 +1,53 @@
+# attack: checks that only give up (`if c: return nil`, `if c: fail "..."`) are compiled as unlikely: taken on most calls anyway, conditions with calls that print (once each, in order), and/or chains, a guard inside a loop and in a nested block, a guard whose condition reads an optional, failures caught by else and by match, and the helpers called after the guards
+# expect: output <0><1><1><2><2><3><3><4><4><5><5><6><6><7><8> 123,-1,-1,-1,0,42,0,2,-1,6,8,-1,-1,14,116/2,99,5 -1
+fn noisy(x: Int) -> Bool:
+  write("<{x}>")
+  return x % 3 == 0
+
+fn digit(s: Str, i: Int) -> Int?:
+  if i < 0 or i >= s.len: return nil
+  let c = s[i]
+  if c < '0' or c > '9': return nil
+  return int(c) - 48
+
+fn num(s: Str) -> Int?:
+  if s.len == 0: return nil
+  if s.len > 18: return nil
+  var n = 0
+  for i in 0..s.len:
+    let d = digit(s, i) else return nil
+    n = n * 10 + d
+  return n
+
+fn pick(x: Int) -> Int?:
+  if noisy(x) and x > 4: return nil
+  if noisy(x + 1) or x < 0: return nil
+  return x * 2
+
+fn checked(x: Int) -> Int throws:
+  if x < 0: fail "negative {x}"
+  if x > 100:
+    if x % 2 == 0: fail "big even {x}"
+  return x + 1
+
+fn first_big(xs: [Int], lim: Int) -> Int?:
+  for x in xs:
+    if x > lim: return x
+  return nil
+
+fn main():
+  var parts: [Str] = []
+  for s in ["123", "", "12a", "9999999999999999999", "0", "42"]:
+    parts.push("{num(s) else -1}")
+  for x in 0..8:
+    parts.push("{pick(x) else -1}")
+  var errs = 0
+  var tot = 0
+  for x in [-3, 5, 101, 102, 7]:
+    match checked(x):
+      ok(v): tot += v
+      err(e): errs += 1
+  parts.push("{tot}/{errs}")
+  parts.push("{(checked(-1) else 99)}")
+  parts.push("{first_big([1, 5, 9], 4) else -1} {first_big([1], 4) else -1}")
+  print(" " + ",".join(parts))

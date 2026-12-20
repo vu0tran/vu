@@ -65,17 +65,17 @@ static @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {
 /* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
    test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
    many short lists; fasta is 17% better with it out of line, but still 21% better than before the
-   push was inlined) */
-VU_ONCE void vu_grow_@@M@@(@@L@@ *l);
-#ifndef VU_PART
-VU_ONCE void vu_grow_@@M@@(@@L@@ *l) {
+   push was inlined. Static in every part of a split build too, not VU_ONCE: there the parts saw only
+   a declaration, so the C compiler could neither inline it nor tell what it leaves alone, as it can in
+   one file: made extern in one file, the two cost bench/pipeline 0.15G instructions) */
+static void vu_grow_@@M@@(@@L@@ *l);
+static void vu_grow_@@M@@(@@L@@ *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();
     int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(@@E@@));
     @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));
     l->data = d;
     l->cap = c;
 }
-#endif
 /* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
    sizes come from the free lists, but in one allocation. */
 static inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {
@@ -123,9 +123,8 @@ static inline __attribute__((always_inline)) void vu_pushl_@@M@@(@@L@@ *l, @@E@@
    calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
    +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
    tokens each, -11% instructions on top of the one-byte strings.) */
-__attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h);
-#ifndef VU_PART
-__attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h) {
+__attribute__((noinline)) static void vu_growh_@@M@@(@@L@@ *l, int64_t *h);
+__attribute__((noinline)) static void vu_growh_@@M@@(@@L@@ *l, int64_t *h) {
     int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
     if (c > l->cap && !l->data) {
 #if defined(VU_RGN) && defined(VU_RGNL_@@M@@)
@@ -139,7 +138,6 @@ __attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h) {
     vu_grow_@@M@@(l);
     vu_lh_note(h, l->cap, sizeof(@@E@@));
 }
-#endif
 static inline __attribute__((always_inline)) void vu_pushh_@@M@@(@@L@@ *l, @@E@@ v, int64_t *h) {
     if (l->len == l->cap) vu_growh_@@M@@(l, h);
     l->data[l->len++] = v;

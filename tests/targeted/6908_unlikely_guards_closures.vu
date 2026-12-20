@@ -1,0 +1,45 @@
+# attack: give-up checks in a generic function, in a function returning an optional struct and an optional Str, in one called through a function value, and in a recursion that gives up from deep inside (every level returning nil)
+# expect: output 3|-|x:7|-|ab|-|6|-|3|-
+type P:
+  x: Int
+
+fn find[T](xs: [T], f: fn(T) -> Bool) -> Int?:
+  if xs.len == 0: return nil
+  for i in 0..xs.len:
+    if f(xs[i]): return i
+  return nil
+
+fn mk(x: Int) -> P?:
+  if x < 0: return nil
+  return P(x)
+
+fn head(s: Str, n: Int) -> Str?:
+  if n > s.len: return nil
+  return s[0..n]
+
+fn half(x: Int) -> Int?:
+  if x % 2 != 0: return nil
+  return x / 2
+
+fn sum_down(n: Int) -> Int?:
+  if n == 3: return nil
+  if n <= 0: return 0
+  let r = sum_down(n - 1) else return nil
+  return r + n
+
+fn main():
+  var out: [Str] = []
+  out.push("{find([4, 5, 6, 7], fn(v) => v > 6) else -1}")
+  let none: [Str] = []
+  out.push("{find(none, fn(v) => v == "a") else -1}".replace("-1", "-"))
+  if p = mk(7): out.push("x:{p.x}")
+  if p = mk(-1): out.push("bad")
+  else: out.push("-")
+  out.push(head("abc", 2) else "?")
+  out.push((head("abc", 4) else "-"))
+  let h = half
+  out.push("{h(12) else -1}")
+  out.push("{h(13) else -1}".replace("-1", "-"))
+  out.push("{sum_down(2) else -1}")
+  out.push("{sum_down(9) else -1}".replace("-1", "-"))
+  print("|".join(out))
