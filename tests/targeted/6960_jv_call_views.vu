@@ -1,0 +1,50 @@
+# attack: a function returning from_json's value of its text parameter (parse_line) whose every call keeps the text past the result: views of the text, read in the caller over a split loop, a list loop, a let made by a call and a borrowed parameter, with fields copied out (+ "", a push of a copy, an interpolation) before the text goes away
+# expect: output r0-long-name-for-the-heap/7/a-long-tag-0,r1-long-name-for-the-heap/8/a-long-tag-1,r2-long-name-for-the-heap/9/a-long-tag-2|r5-long-name-for-the-heap:12|r6-long-name-for-the-heap:13|r7-long-name-for-the-heap=14 a-long-tag-7|r8-long-name-for-the-heap 15|3 7 r0-long-name-for-the-heap
+type Item:
+  tag: Str
+  n: Int
+
+type Rec:
+  name: Str
+  n: Int
+  items: [Item]
+  note: Str?
+
+fn parse_line(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  if r.items.len == 0: return nil
+  return r
+
+fn doc(i: Int) -> Str:
+  return "{{\"name\": \"r{i}-long-name-for-the-heap\", \"n\": {i + 7}, \"items\": [{{\"tag\": \"a-long-tag-{i}\", \"n\": {i}}}], \"note\": \"note-{i}\"}}"
+
+fn from_param(text: Str) -> Str:
+  if r = parse_line(text): return r.name + " {r.n}"
+  return "?"
+
+fn main():
+  var text = ""
+  for i in 0..3: text += doc(i) + "\n"
+  text += "not json\n"
+  var parts: [Str] = []
+  var names: [Str] = []
+  for line in text.split("\n"):
+    if r = parse_line(line):
+      parts.push("{r.name}/{r.n}/{r.items[0].tag}")
+      names.push(r.name + "")
+      if c = r.note:
+        if c.len == 0: parts.push("empty note")
+  var out = ",".join(parts)
+  var docs: [Str] = []
+  for i in 5..7: docs.push(doc(i))
+  for d in docs:
+    if r = parse_line(d): out += "|" + r.name + ":{r.n}"
+  let t = doc(7)
+  let r7 = parse_line(t) else return
+  out += "|{r7.name}={r7.n} {r7.items[0].tag}"
+  out += "|" + from_param(doc(8))
+  text = ""
+  var junk: [Str] = []
+  for i in 0..50: junk.push(doc(i + 100))
+  out += "|{names.len} {junk[0].len % 10} {names[0]}"
+  print(out)

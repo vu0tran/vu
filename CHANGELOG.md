@@ -7,6 +7,54 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## from_json's strings as views through a function that returns the value (pipeline -1.2G)
+
+from_json already decoded a string with no escapes as a view of its text (no copy, nothing to free)
+when the function calling it could prove the text outlives the value (jview_scan). A function that
+only decodes and returns, as bench/pipeline's `parse_line(line) -> JOrder?` does, never qualified:
+its result leaves by `return`. Now the proof crosses the call (jv_scan in c3b_calls.vu, before the
+build queue): a function whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str
+parameter x, where T is a struct, the function returns T or T?, and o leaves only by `return o`,
+makes views when every mention of its name in the program is a call that keeps its argument past the
+result: `let r = f(a)` (with ? or else, or neither) or `if r = f(a):`, r not var, in a function of the
+same module, where a is a borrowed Str parameter, a let made by a call, or a for loop's variable over
+a name, a name's split or lines, or a slice of one (the parallel forms of a loop read a chunk that
+way), and r and a pass jview_scan's rules in that function (nothing that may hold r's strings is
+stored, returned, moved, captured or sent). Which binding a names is resolved by scope, so a name
+declared in several blocks (bench/pipeline's `line`) is fine. Any other mention (a function value, a
+method call, another module's call, a call in a closure, a recursive `return f(...)`) keeps copies
+everywhere. A function holding such a result keeps jview's other rule too: its strings are never
+moved instead of copied (JV_HOLDER in g.jview).
+
+bench/pipeline at 1M orders, VU_THREADS=1, against the comb of #235, #236 and #228 (133379a24) built
+the same way (best of 3 on a busy machine, same checksum): 20.40G -> 19.21G instructions (-5.9%),
+peak memory the same (639 MB). Its 1M order lines each had five strings and every item's sku copied
+out of the text and freed again. bench/workloads, bench/mem, examples and the other programs using
+from_json in bench (rows, http servers, lib/json, next, rtscan, railway): the same C as before. Building
+the pipeline (C generation only): 0.738G -> 0.753G instructions; the compiler generating its own C:
+the same (8.35G, no function qualifies).
+
+Profiled first (stage cut-offs of a scratch copy, instructions each): generate 3.48G, parse and
+validate 9.0G (of which from_json and its frees 4.2G, the sku regex 0.73G, the address regex 0.82G),
+group 0.36G, rank 0.84G, stats 0.32G, text 2.72G, rules 3.66G. Setting views by hand in the emitted
+C gave the same 1.25G before the compiler did it.
+
+**Attack rounds.** Round 1, tests 6960-6962: views through the split loop, a list loop, a let made by
+a call and a borrowed parameter, fields copied out before the text is freed; a failing function read
+with ? and with else, a plain let of a non-optional result, a split loop whose body replaces the text
+after the call (still clean under ASan: the loop splits the text as it was), two calls on one text;
+and 6961: one function per escape (result pushed to an outer list, returned, kept in an outer var or a
+struct, captured by an own closure, sent to a task, the function used as a value, its text a var
+changed after the call, moved to an own parameter, a slice, a name held one way in one block and as
+a var in the next), each with a safe call beside it, so each escape alone must keep its function's
+copies (checked: without the escapes all twelve make views). Found: nothing wrong, but two misses,
+both fixed: calls in a loop's parallel forms (each over a slice of the iterable) weren't recognized,
+and a result or text name declared twice in the function turned it off. Round 2, test 6963: a var
+parameter, a map's keys, a call in a closure, a recursive function returning its own call on a local
+text (views there would dangle: it keeps copies), a text in the second parameter, a while loop whose
+text is a var: nothing. With the check that every mention is a safe call turned off, 6961 and 6963
+fail under ASan (heap-use-after-free), so they do test it.
+
 ## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
 
 bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than
