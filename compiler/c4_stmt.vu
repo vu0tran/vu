@@ -11679,14 +11679,11 @@ fn each_split(var g: G, n: Node) -> Bool:
     if dest.k == "name" and v >= 0 and g.vars[v].kind == "local" and g.vars[v].ty == "[Int]" and g.vars[v].mutable and not g.vars[v].ptr and g.vars[v].frozen.len == 0:
       let lv = var_lv(g, v)
       let hint = "vu_word_hint(&(" + rc + "), {lnc(n.line)})"
-      let fill = n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on
       if g.vars[v].nlw != "":
         emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
-        if fill and nl_wv(g, v) == "3":
-          initial = "vu_fill_words(&(" + rc + "), (int64_t *)" + lv + ".p, &" + lv + ".len, " + lv + ".cap)"
       elif g.vars[v].lh != "":
         emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
-        if fill:
+        if n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on:
           initial = "vu_fill_words(&(" + rc + "), " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
   if wsit and parse == 0: emit(&g, "vu_wsit " + pos + " = VU_WSIT_INIT;")
   else: emit(&g, "int64_t " + pos + " = " + initial + ";")
