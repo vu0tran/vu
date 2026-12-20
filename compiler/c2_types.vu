@@ -491,6 +491,7 @@ type G:
   os_done: {Str: Bool} = {}
   os_out: Str = ""           # making such a copy: the struct its returns write into *vu_out
   os_small: {Str: Bool} = {}   # the functions small enough for such a copy (os_prepare)
+  hdr_orig: {Str: Str} = {}    # a held list parameter's header copy -> the parameter's pointer (param_hdrs)
   # Consumed parameters (oc_prepare): a function -> the read-only Str parameters (bits) its body keeps
   # (stores, returns, passes on to be kept); a call moving such arguments in calls its copy taking them
   # 'own' (fn_f__O<bits>), which keeps them without copying

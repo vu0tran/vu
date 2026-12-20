@@ -205,6 +205,27 @@ out both moves of a returned box into the slot made memory/opt_struct_slot grow 
 (the leak; this Mac's sanitizers have no LeakSanitizer); declaring the slot without zeroing it made 6948
 crash under ASan. Nothing found in the change itself.
 
+**6439 under gcc's AddressSanitizer: held list parameters off the fake stack.** On Linux arm64 CI
+(Ubuntu gcc, whose ASan has detect_stack_use_after_return on by default) 6439 took 245 s instead of
+main's 42 (limit 120), most of it in `__asan::FakeStack::Allocate` under std/re's closure2. std/re's
+closure2, st_add and build_dfa were the same as main's; the change was the compiler's held parameter
+headers (param_hdrs: a read-only list parameter's header copied into a local `vp_xs`). gcc's ASan gives
+such a local a frame of its own as soon as its address reaches anything, even an inline accessor
+(`vu_at_(&vp_prog, i)`) or a recursive call (`closure2(&vp_prog, ...)`), and with the check on that
+frame is on the fake stack, at every level of the recursion (gcc-14 -O2 -fsanitize=address -S: closure2
+and closure called `__asan_stack_malloc_1`, main's didn't). Now (1) a held parameter lent to a call
+passes the parameter's own pointer (the same header: nothing can change it while the function runs), in
+every build, and (2) under gcc's ASan (`__SANITIZE_ADDRESS__`) the name is a macro for the parameter's
+header instead of a copy (`#define vp_xs (*v_xs)`, undefined at the function's end); clang keeps the
+copy in registers once the accessor is inlined and is unchanged. With gcc-14 -S the std/re functions
+that allocate fake frames are main's again, but for new functions that don't recurse (bt_run, bt_work,
+with_groups, inner_literal, ascii_masks). This Mac's clang never showed the slowdown (--san 6439 with
+detect_stack_use_after_return=1: main 85.0G instructions, the branch before 84.4G), so the Linux time is
+not measured here. Attack: targeted 6950 (held lists lent on: recursion with the two lists swapped, a
+tree walk 50,000 deep, a reader beside a closure and a nested function, against Python); the C under
+gcc-14 -fsanitize=address with the gate's warning flags warns about nothing new (its 5 warnings are the
+runtime's, on main too). targeted 2483/0, run_re 3102/0, run_re_inner 3812/0.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19

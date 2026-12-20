@@ -1148,6 +1148,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
         elif by_value(g, pt):
           c = r.p.code + ""
           cty = ct(g, pt)
+        elif r.p.code in g.hdr_orig:
+          # (a held parameter lent on: the caller's pointer, the same header, so the copy's address is
+          # never taken: under AddressSanitizer's detect_stack_use_after_return a local whose address
+          # goes to a call gets a frame on the fake stack, at every level of a recursion such as
+          # std/re's closure2: Linux gcc ran 6439 in 245 s instead of 42)
+          c = g.hdr_orig[r.p.code]
+          cty = ct(g, pt) + "*"
         else:
           c = "&" + r.p.code
           cty = ct(g, pt) + "*"

@@ -527,6 +527,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let s_fcur = g.fcur
   let s_fseq = g.fseq
   let s_rpn = g.rpn
+  var s_hdr: {Str: Str} = {}
+  swap(&s_hdr, &g.hdr_orig)
   # (a copy of a function, generated under its name, numbered after it: name__2; no name has a '__' and
   # digits)
   let ng = g.fgen.get(name, 0) + 1
@@ -703,6 +705,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     # (every path returns, as the checker found; the C compiler may not see it, when a return is behind
     # a flag (an if-let with a condition: 2783, -Wreturn-type under gcc 13). Also lets it drop the end.)
     emit(&g, "__builtin_unreachable();")
+  if g.hdr_orig.len > 0:
+    var und: [Str] = []
+    for hn in g.hdr_orig: und.push("#undef " + hn)
+    for u in und: emit(&g, u)
   g.src_line = 0
   g.known = {}
   g.nn = {}
@@ -718,6 +724,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fcur = s_fcur
   g.fseq = s_fseq
   g.rpn = s_rpn
+  swap(&s_hdr, &g.hdr_orig)
   # (vu check throws the C away, never reading a function's body: the lines aren't joined)
   if g.c_off:
     g.bodies.push("")
@@ -748,7 +755,17 @@ fn param_hdrs(var g: G, node: Node, params: [Param]):
     if v < 0 or g.vars[v].kind != "param" or not g.vars[v].ptr or g.vars[v].nlw != "" or g.vars[v].bits: continue
     if not indexes_name(node.kids[1], pa.name): continue
     let hn = "vp_" + pa.name
+    # (Not with gcc's AddressSanitizer: it gives a local whose address reaches even an inline accessor,
+    # vu_at_(&vp_xs, i), a frame of its own, and under detect_stack_use_after_return (Ubuntu's default)
+    # that frame is on the fake stack, at every level of a recursion: std/re's closure2 made 6439 run
+    # 245 s instead of 42 on Linux arm64. There the name means the parameter's own header; clang drops
+    # the copy's address once the accessor is inlined, and keeps it in registers.)
+    emit(&g, "#if defined(__SANITIZE_ADDRESS__)")
+    emit(&g, "#define " + hn + " (*" + g.vars[v].cname + ")")
+    emit(&g, "#else")
     emit(&g, ct(g, pa.ty) + " " + hn + " = *" + g.vars[v].cname + ";")
+    emit(&g, "#endif")
+    g.hdr_orig[hn] = g.vars[v].cname + ""
     g.vars[v].cname = hn
     g.vars[v].ptr = false
 
