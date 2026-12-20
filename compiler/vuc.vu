@@ -5692,6 +5692,12 @@ type G:
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
   vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
   vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
+  os_ids: {Int: Str} = {}    # call node ids whose optional struct may go into the caller's slot (this C pointer to it): os_slot
+  os_hit: Int = 0            # (the last such call that did: its function's copy fn_f__o was called)
+  os_want: [Str] = []        # those copies used (gen_os_copies)
+  os_done: {Str: Bool} = {}
+  os_out: Str = ""           # making such a copy: the struct its returns write into *vu_out
+  os_small: {Str: Bool} = {}   # the functions small enough for such a copy (os_prepare)
   hdr_orig: {Str: Str} = {}    # a held list parameter's header copy -> the parameter's pointer (param_hdrs)
   # Consumed parameters (oc_prepare): a function -> the read-only Str parameters (bits) its body keeps
   # (stores, returns, passes on to be kept); a call moving such arguments in calls its copy taking them
@@ -11837,6 +11843,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.vr_on = false
   let s_vl = g.vl_on
   g.vl_on = false
+  let s_os = g.os_out + ""
+  g.os_out = ""
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -11870,6 +11878,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.ret = s_ret
   g.rett = s_rett
   g.boxret = s_boxret
+  g.os_out = s_os
   g.is_main = s_main
   g.main_fn = s_main_fn
   g.run_once = s_run_once
@@ -14009,6 +14018,14 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vl_done[name] = true
       g.vl_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and cn == name and g.probing == 0 and e.id in g.os_ids and os_struct(g, name) != "":
+    # (its optional struct goes into the caller's slot: the copy writing it there, os_slot)
+    if not (name in g.os_done):
+      g.os_done[name] = true
+      g.os_want.push(name + "")
+    codes.push(g.os_ids[e.id] + "")
+    g.os_hit = e.id
+    return wrap(&g, pre, "fn_" + name + "__o(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
 
 # The tail of a copy's name, from what it's made for (kspec, nl_spec, rp_plan's __nc copies): the same
@@ -21398,6 +21415,7 @@ fn s_return(var g: G, n: Node) -> Bool:
       let c = value(&g, x, "Str")
       g.vr_ids.remove(x.id)
       lent = c.code
+  if g.os_out != "" and lent == "" and not g.fails and g.boxret == "" and g.rs_out == 0 and tkind(g, ret) == "opt" and inner_of(ret) == g.os_out: return os_return(&g, n)
   var lty = "Str"
   if g.vl_on and lent == "" and tkind(g, ret) == "list" and not g.fails and g.boxret == "":
     # (a lending copy, gen_vl_copies: a slice is a view of the parameter's list, a lending function's
@@ -21423,6 +21441,58 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
   elif g.boxret != "": emit(&g, "VU_SLOT_LATE(" + g.boxret + ", vu_bn); *vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
+  close(&g)
+  return true
+
+# ---- Results into the caller's slot
+# `if v = f(...)` (or while) where f returns an optional struct that os_struct (c5_build.vu) allows:
+# the struct goes into a slot here, declared zeroed (T s = {0}), through f's copy fn_f__o, which writes
+# it to *vu_out and returns vu_out, or NULL for nil, instead of a pointer to a box of its own. The slot is
+# the hidden variable that owns the result and is dropped as a struct after the block (a zeroed one drops
+# nothing). v points into it as it would into the box: it's a binding, never moved, so the struct stays
+# there. A box the copy returns anyway (a return of something else) moves into the slot and is released.
+# The slot's C name, or "" when the call isn't one (then nothing is declared).
+fn os_slot(var g: G, call: Node) -> Str:
+  if call.k != "call" or g.probing > 0: return ""
+  let t = probe_type(&g, call)
+  if tkind(g, t) != "opt" or opt_inline(g, t): return ""
+  let s = inner_of(t)
+  if tkind(g, s) != "struct": return ""
+  var path: {Str: Bool} = {}
+  if not drop_flat(g, s, &path) or os_has_map(g, s, 0): return ""
+  let slot = tmp(&g)
+  emit(&g, ct(g, s) + " " + slot + " = {{0}};")
+  g.os_ids[call.id] = "&" + slot
+  g.os_hit = 0
+  return slot
+
+# A return in a function's fn_f__o copy (gen_os_copies): a struct made here goes straight into *vu_out;
+# a call of another such function hands it vu_out; anything else that is a box moves into *vu_out
+fn os_return(var g: G, n: Node) -> Bool:
+  let ret = g.ret + ""
+  let s = g.os_out + ""
+  let x = n.kids[0]
+  let rv = tmp(&g)
+  if x.k == "call" and probe_type(&g, x) == s:
+    let c = stmt_value(&g, x, s)
+    open(&g, "{{")
+    emit(&g, ct(g, s) + " " + rv + " = " + c.code + ";")
+    g.main_exit = g.run_once
+    emit_drops_from(&g, 0)
+    g.main_exit = false
+    emit(&g, "*vu_out = " + rv + "; return vu_out;")
+    close(&g)
+    return true
+  if x.k == "call": g.os_ids[x.id] = "vu_out"
+  let c = stmt_value(&g, x, ret)
+  if x.k == "call": g.os_ids.remove(x.id)
+  open(&g, "{{")
+  emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
+  g.main_exit = g.run_once
+  emit_drops_from(&g, 0)
+  g.main_exit = false
+  emit(&g, "if (" + rv + " && " + rv + " != vu_out) {{ *vu_out = *" + rv + "; vu_release_" + box_name(g, s) + "(" + rv + "); " + rv + " = vu_out; }}")
+  emit(&g, "return " + rv + ";")
   close(&g)
   return true
 
@@ -21948,7 +22018,7 @@ fn pf_ivars(c: Str) -> [Str]:
 # declared again in an inner block ("" when one isn't a variable here)
 fn pf_key_of(g: G, mc: Str, kn: Str) -> Str:
   let rv = lookup(g, pf_root(mc))
-  let kv = lookup(g, kn)
+  let kv = lookup(g, pf_root(kn))
   if rv < 0 or kv < 0: return ""
   var key = "{rv}|"
   for s in pf_steps(mc):
@@ -21957,17 +22027,20 @@ fn pf_key_of(g: G, mc: Str, kn: Str) -> Str:
       if iv < 0: return ""
       key = key + "[{iv}]"
     else: key = key + s
-  return key + "|{kv}"
+  return key + "|{kv}" + kn[pf_root(kn).len..kn.len]
 
 # The pairs e reads ("chain|key" -> uses; w: the weight of one, 2 inside a loop)
 fn pf_count(e: Node, w: Int, var out: {Str: Int}):
   if e.k == "lambda" or e.k == "fnstmt": return
-  if e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name":
+  # (the key: a variable, or a chain of fields of one, `it.sku`)
+  if e.k == "bin" and e.op == "in" and e.kids.len == 2 and key_chain(e.kids[0]) != "":
     let c = pf_chain(e.kids[1])
-    if c != "": out[c + "|" + e.kids[0].name] = out.get(c + "|" + e.kids[0].name, 0) + w
-  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name":
+    let kc = key_chain(e.kids[0])
+    if c != "": out[c + "|" + kc] = out.get(c + "|" + kc, 0) + w
+  if e.k == "index" and e.kids.len == 2 and key_chain(e.kids[1]) != "":
     let c = pf_chain(e.kids[0])
-    if c != "": out[c + "|" + e.kids[1].name] = out.get(c + "|" + e.kids[1].name, 0) + w
+    let kc = key_chain(e.kids[1])
+    if c != "": out[c + "|" + kc] = out.get(c + "|" + kc, 0) + w
   if e.k == "assign" and e.op == "=" and e.kids.len == 2 and e.kids[0].k == "index":
     # (m[k] = v: an insert does its own probe; only what's inside the target is read)
     for x in e.kids[0].kids: pf_count(x, w, &out)
@@ -22005,7 +22078,7 @@ fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
   let rn = root_name_node(t)
   if rn == "": return false
   # (the key, or a variable the chain indexes a map by)
-  if rn == k or rn in pf_ivars(mc): return true
+  if rn == pf_root(k) or rn in pf_ivars(mc): return true
   if rn != r: return false
   # (the accessors from the root: ".f" fields, "[n]" for an index by name n, "[" any other)
   var path: [Str] = []
@@ -22044,7 +22117,7 @@ fn pf_w(g: G, e: Node, r: Str, mc: Str, k: Str, kd: Str) -> Bool:
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
     let x = e.kids[0].kids[0]
     let rn = root_name_node(x)
-    if rn != "" and (rn == r or rn == k or rn in pf_ivars(mc)):
+    if rn != "" and (rn == r or rn == pf_root(k) or rn in pf_ivars(mc)):
       var ro = false
       if pf_chain(x) == mc: ro = pf_ro_call(g, e.kids[0], "map")
       elif x.k == "name" and rn == k: ro = pf_ro_call(g, e.kids[0], kd)
@@ -22095,9 +22168,12 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     let mc = p[0..bar]
     let kn = p[bar + 1..p.len]
     let rv = lookup(g, pf_root(mc))
-    let kv = lookup(g, kn)
+    let kv = lookup(g, pf_root(kn))
     if rv < 0 or kv < 0: continue
-    let kd = tkind(g, g.vars[kv].ty)
+    # (a key that is a chain of fields: its type through them; only a variable's methods may read it)
+    let kt = g.vars[kv].ty + "" if pf_root(kn) == kn else pf_type(g, kv, kn)
+    if kt == "": continue
+    let kd = tkind(g, kt) if pf_root(kn) == kn else ""
     # (not at a statement whose lookups would be plain: a later one may open it)
     if pf_stmt_w(g, st, pf_root(mc), mc, kn, kd) == 2: continue
     let key = pf_key_of(g, mc, kn)
@@ -22106,7 +22182,7 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     # while it runs) doesn't stop a fresh one for this block, whose statements come after that change)
     if pf_live(g, key): continue
     let mt = pf_type(g, rv, mc)
-    if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_key(mt) != g.vars[kv].ty: continue
+    if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_key(mt) != kt: continue
     let ev = tmp(&g)
     let vt = ct(g, map_val(mt))
     emit(&g, vt + " *" + ev + " = (" + vt + " *)1;")
@@ -22123,10 +22199,12 @@ fn pf_live(g: G, key: Str) -> Bool:
 
 # The entry pointer for m[k] (map node me, key node ke), "" when none is kept or it is off here
 fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
-  if g.pf_key.len == 0 or g.par_on or ke.k != "name": return ""
+  if g.pf_key.len == 0 or g.par_on: return ""
+  let kc = key_chain(ke)
+  if kc == "": return ""
   let mc = pf_chain(me)
   if mc == "": return ""
-  let key = pf_key_of(g, mc, ke.name)
+  let key = pf_key_of(g, mc, kc)
   if key == "": return ""
   for i in 0..g.pf_key.len:
     if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
@@ -22175,15 +22253,34 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   # (if v = opt and cond: kids[0] is a "letand": the optional, then the condition, read with v bound)
   let la = n.kids[0].k == "letand"
   var r = GR("", "", no_place())
-  if la: r = gen(&g, n.kids[0].kids[0], "")
-  else: r = gen(&g, n.kids[0], "")
+  # (a call whose optional struct can go into a slot here: os_slot)
+  var os = ""
+  var cid = n.kids[0].id
+  if la:
+    cid = n.kids[0].kids[0].id
+    os = os_slot(&g, n.kids[0].kids[0])
+    r = gen(&g, n.kids[0].kids[0], "")
+  else:
+    os = os_slot(&g, n.kids[0])
+    r = gen(&g, n.kids[0], "")
+  if os != "": g.os_ids.remove(cid)
   let t = r.ty
   var word = "if"
   if n.op == "while": word = "while"
   if tkind(g, t) != "opt": err(g, n.line, "'" + word + " " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
   let inl = opt_inline(g, t)
-  if not r.p.ok:
+  if not r.p.ok and os != "" and g.os_hit == cid:
+    # (the call wrote its result into the slot, which owns it, or returned nil; a box it returned
+    # anyway moves in)
+    let st = inner_of(t)
+    let hv = new_var(&g, "$", st, os, "local", false, false, n.line)
+    order_push(&g, hv)
+    subj = tmp(&g)
+    emit(&g, ct(g, t) + " " + subj + " = " + r.code + ";")
+    emit(&g, "if (" + subj + " && " + subj + " != &" + os + ") {{ " + os + " = *" + subj + "; vu_release_" + box_name(g, st) + "(" + subj + "); " + subj + " = &" + os + "; }}")
+  elif not r.p.ok:
+    if os != "": emit(&g, "(void)" + os + ";")
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
@@ -23658,7 +23755,8 @@ const VMAX_OFF = 1099511627776  # xs[i + c] is hoisted for |c| up to 2^40
 type VIdx:
   id: Int
   list: Str
-  kind: Int   # 0: xs[lv + off] (+ or - name, when name is set), 1: xs[off], 2: xs[name], 3: xs[e & off]
+  kind: Int   # 0: xs[lv + off] (+ or - name, when name is set), 1: xs[off], 2: xs[name], 3: xs[e & off],
+              # 4: xs[name - 1] in a while loop (while_hoist)
   off: Int
   name: Str
   sign: Int
@@ -23771,6 +23869,8 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
     elif ix.k == "int" and not ix.big and ix.ival <= VMAX_OFF: s.idx.push(VIdx(e.id, ln + "", 1, ix.ival, "", 0))
     elif ix.k == "name": s.idx.push(VIdx(e.id, ln + "", 2, 0, ix.name + "", 0))
     elif m >= 0: s.idx.push(VIdx(e.id, ln + "", 3, m, "", 0))
+    elif lv == "" and ix.k == "bin" and ix.op == "-" and ix.kids.len == 2 and ix.kids[0].k == "name" and lr_one(ix.kids[1]):
+      s.idx.push(VIdx(e.id, ln + "", 4, 0, ix.kids[0].name + "", 0))
     # (other indexes stay checked)
     vscan(ix, lv, depth, &s)
     return
@@ -23935,7 +24035,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
   var lnames: {Str: Str} = {}
   var consts: [Str] = []
   for x in s.idx:
-    if x.kind == 2 or not stable_list(g, s, x.list): continue
+    if x.kind == 2 or x.kind == 4 or not stable_list(g, s, x.list): continue
     # (already unchecked in every copy: for x in xs's own index, each_as_range)
     if g.plain_idx.get(x.id, "") == "*": continue
     # (a row by the counter changes every pass)
@@ -24313,9 +24413,13 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
   var a = ""
   var b = ""
   let cond = n.kids[0]
-  if cond.k == "bin" and cond.op == "<" and cond.kids[0].k == "name" and cond.kids[1].k == "name":
-    a = cond.kids[0].name + ""
-    b = cond.kids[1].name + ""
+  # (`while b > a` is `while a < b`)
+  var lo = -1
+  if cond.k == "bin" and cond.op == "<": lo = 0
+  elif cond.k == "bin" and cond.op == ">": lo = 1
+  if lo >= 0 and cond.kids[0].k == "name" and cond.kids[1].k == "name":
+    a = cond.kids[lo].name + ""
+    b = cond.kids[1 - lo].name + ""
     var ok = a != b and not (a in s.decl) and not (b in s.decl) and not (a in s.changed) and not (b in s.changed)
     ok = ok and s.inc.get(a, 0) <= 1 and s.dec.get(a, 0) == 0 and s.dec.get(b, 0) <= 1 and s.inc.get(b, 0) == 0
     let va = lookup(g, a)
@@ -24326,6 +24430,7 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
       b = ""
   var conds: [Str] = []
   var lists: [Str] = []
+  var down: [Str] = []
   for x in s.idx:
     if not stable_list(g, s, x.list): continue
     let lv = list_len(g, x.list)
@@ -24336,13 +24441,32 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
     elif x.kind == 2 and a != "" and (x.name == a or x.name == b):
       plan.ids[x.id] = var_lv(g, lookup(g, x.name))
       lists.push(x.list + "")
+    elif x.kind == 4 and a != "" and x.name == b and s.inc.get(a, 0) == 0 and dec_after(s, b, x.id):
+      # xs[b - 1] read before the pass's step of b (b goes only down, a doesn't move): at the top of
+      # each pass a < b <= b0, so b - 1 is in [a0, b0 - 1]
+      plan.ids[x.id] = "(" + var_lv(g, lookup(g, b)) + " - 1)"
+      down.push(x.list + "")
   for name in dedup(lists):
     let lv = list_len(g, name)
     let ca = var_lv(g, lookup(g, a))
     let cb = var_lv(g, lookup(g, b))
     conds.push("(" + ca + " >= " + cb + " || (" + ca + " >= 0 && " + cb + " < " + lv + "))")
+  for name in dedup(down):
+    let lv = list_len(g, name)
+    let ca = var_lv(g, lookup(g, a))
+    let cb = var_lv(g, lookup(g, b))
+    conds.push("(" + ca + " >= " + cb + " || (" + ca + " >= 0 && " + cb + " <= " + lv + "))")
   if conds.len > 0: plan.pre = join(dedup(conds), " && ")
   return plan
+
+# Whether every `b -= 1` in the loop's body (at its top level: vscan counts no other) comes after node
+# id (later in the source, so later in the pass: the body has no inner loop that steps b)
+fn dec_after(s: VScan, b: Str, id: Int) -> Bool:
+  # (nodes the compiler made itself have negative ids, out of the source's order)
+  if id < 0: return false
+  for ac in s.accs:
+    if ac.name == b and (ac.id < id or ac.id < 0): return false
+  return true
 
 # ============================================================================ range proofs
 # In a range loop, Int arithmetic whose operands' ranges are known can't overflow, and is generated
@@ -34992,6 +35116,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
+    if g.os_out != "":
+      # (the copy writing its result into the caller's slot, gen_os_copies)
+      let op = ct(g, g.os_out) + " *vu_out"
+      sig = "static " + ct(g, g.rett) + " fn_" + name + "__o(" + (op if plist == "void" else plist + ", " + op) + ")"
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
@@ -35637,6 +35765,80 @@ fn oc_copy(var g: G, name: Str, m: Int) -> Str:
   g.oc_base[cn] = name + ""
   g.fn_queue.push(cn + "")
   return cn
+
+# Whether dropping a t can't reach another t (or anything else that could nest without bound): only
+# Strs, lists, optionals and maps of such, and structs and enums of them with no cycle among their types.
+# Its drop then nests a bounded depth, and needs no VU_NEST stack check (19 instructions a drop).
+# (anything else, a closure, a channel, a Shared value, an interface, a C handle, may drop anything)
+fn drop_flat(g: G, t: Str, var path: {Str: Bool}) -> Bool:
+  if is_scalar(t) or t == "Str" or t == "~nil" or t == "~set": return true
+  if t in path: return false
+  let k = tkind(g, t)
+  if k == "cap": return true
+  path[t] = true
+  var ok = true
+  if k == "list" or k == "opt": ok = drop_flat(g, inner_of(t), &path)
+  elif k == "map": ok = drop_flat(g, map_key(t), &path) and drop_flat(g, map_val(t), &path)
+  elif k == "struct":
+    for f in g.structs[t].fields:
+      if ok and not drop_flat(g, f.ty, &path): ok = false
+  elif k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if ok and not drop_flat(g, f.ty, &path): ok = false
+  else: ok = false
+  path.remove(t)
+  return ok
+
+# ---- Results into the caller's slot (os_slot in c4_stmt.vu)
+# The struct of a function's optional-struct result (a pointer to a box), when a copy of it can write the
+# result into a slot of the caller's instead (fn_f__o): not failing, not generic, not C, and the struct one
+# whose drop of a zeroed value does nothing (what a nil result leaves in the slot is dropped as it is):
+# only Strs, lists, optionals, structs and enums, with no cycle (drop_flat) and no map. "" when not.
+fn os_struct(g: G, name: Str) -> Str:
+  if not (name in g.fns) or name in g.extern_fns or name in g.gfn_nodes or name == "main": return ""
+  if g.fns[name].fails or g.fns[name].item < 0 or not (name in g.os_small): return ""
+  let rt = g.fns[name].ret
+  if tkind(g, rt) != "opt" or opt_inline(g, rt): return ""
+  let s = inner_of(rt)
+  if tkind(g, s) != "struct": return ""
+  var path: {Str: Bool} = {}
+  if not drop_flat(g, s, &path) or os_has_map(g, s, 0): return ""
+  return s
+
+fn os_has_map(g: G, t: Str, depth: Int) -> Bool:
+  if depth > 64: return true
+  let k = tkind(g, t)
+  if k == "map": return true
+  if k == "list" or k == "opt": return os_has_map(g, inner_of(t), depth + 1)
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if os_has_map(g, f.ty, depth + 1): return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if os_has_map(g, f.ty, depth + 1): return true
+  return false
+
+# (small functions only: the copy is a second copy of the function, which pays only where the box was a
+# real part of a call's cost)
+fn os_prepare(var g: G, items: [Node]):
+  for it in items:
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or tkind(g, g.fns[it.name].ret) != "opt": continue
+    let nc = node_count(it.kids[1], 0)
+    if nc <= OS_NODES: g.os_small[it.name] = true
+
+const OS_NODES = 200
+
+# fn_f__o: f with its returns writing the struct into *vu_out and returning vu_out (or NULL for nil)
+fn gen_os_copies(var g: G, items: [Node], var wi: Int):
+  while wi < g.os_want.len:
+    let name = g.os_want[wi] + ""
+    wi += 1
+    g.os_out = os_struct(g, name)
+    gen_fn(&g, items, name)
+    g.os_out = ""
 
 # Lent strings (see c4_stmt.vu): a function returning Str (not failing, not generic) with a return of
 # a string inside a parameter that isn't own (return p.name, return t.names[i] + "")
@@ -38328,9 +38530,9 @@ fn pbuild_ok(g: G) -> Bool:
 # vf_fns, rs_want, vl_want, vr_want, spawned, fn_queue, nc_keys, struct_order, lam_ids, kspecs, fgen,
 # lam_syms, thunks, eq_types, err_enums], and the program's counts of functions made from blocks
 # (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq),
-# then tf_want
+# then os_want, tf_want
 fn pb_lens(g: G) -> [Int]:
-  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.tf_want.len]
+  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.os_want.len, g.tf_want.len]
 
 # The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
 fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
@@ -38641,7 +38843,7 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vf_fns[k] in g.vf_set):
       g.vf_set[w.vf_fns[k]] = true
       g.vf_fns.push(w.vf_fns[k] + "")
-  for k in a[24]..b[24]:
+  for k in a[25]..b[25]:
     if not (w.tf_want[k] in g.tf_done):
       g.tf_done[w.tf_want[k]] = true
       g.tf_want.push(w.tf_want[k] + "")
@@ -38657,6 +38859,10 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vr_want[k] in g.vr_done):
       g.vr_done[w.vr_want[k]] = true
       g.vr_want.push(w.vr_want[k] + "")
+  for k in a[24]..b[24]:
+    if not (w.os_want[k] in g.os_done):
+      g.os_done[w.os_want[k]] = true
+      g.os_want.push(w.os_want[k] + "")
   for k in a[9]..b[9]:
     if not has_str(g.spawned, w.spawned[k]): g.spawned.push(w.spawned[k] + "")
   for k in a[17]..b[17]:
@@ -38754,6 +38960,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     tf_prepare(&g, items)
     onecall_prepare(&g, items)
     vr_prepare(&g, items)
+    os_prepare(&g, items)
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
     vl_prepare(&g, items)
     vp_prepare(&g, items)
@@ -38786,22 +38993,26 @@ fn build(var g: G, items: [Node]) -> [Str]:
   var ri = 0
   var wi = 0
   var li = 0
+  var oi = 0
   var ti = 0
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   gen_tried_copies(&g, items, &vi)
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
   # (vu check: every error has been found; the rest only puts the C together. c_later: the program
@@ -39188,7 +39399,12 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push(once_fn("void vu_freenode_" + m + "(void *v, int64_t n)", "(void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q);"))
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
+      var fp: {Str: Bool} = {}
+      if drop_flat(g, it, &fp):
+        # (nothing inside can hold another of these: the drop's depth is bounded, no stack check)
+        out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; " + inner + "vu_release_" + x + "(q); }}")
+      else:
+        out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -39210,7 +39426,9 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       out.push(put)
       out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); vu_lff_" + m + "(v);"))
       let dsig = "void drop_" + m + "(" + ct(g, t) + " *p)"
-      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      var dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      var fp: {Str: Bool} = {}
+      if drop_flat(g, et, &fp): dbody = "if (!p->data) return; vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + "));"
       if drop_once(g, t): out.push(once_fn(dsig, dbody))
       else: out.push(static_fn(dsig, dbody))
   for en in g.err_enums: out.push(etext(g, en))
