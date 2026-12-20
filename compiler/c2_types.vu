@@ -2335,8 +2335,11 @@ fn emit(var g: G, own line: Str):
     for i in 0..d: pad += "    "
     g.pads.push(pad)
   # Every C line gets the Vu line it came from, so gdb, sanitizers and the C compiler point at the
-  # Vu source exactly, even for statements that turn into several lines of C.
-  if g.src_line > 0: g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[lfile(g.src_line)])
+  # Vu source exactly, even for statements that turn into several lines of C. (Not a preprocessor
+  # line, #if or #define, which a #line changes nothing for: the held headers' five made a small
+  # function over split_link's copy size, SPLIT_COPY_LINES, which counts every line: bench/pipeline's
+  # index_of was no longer copied or static, nor inlined)
+  if g.src_line > 0 and not (line.len > 0 and line[0] == '#'): g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[lfile(g.src_line)])
   if g.ind == 0: g.lines.push(line)
   else: g.lines.push(g.pads[g.ind] + line)
 

@@ -7,6 +7,46 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
+
+bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than
+the same program in one file (VU_SPLIT=off), even in one part (VU_SPLIT_LINES=10000000), so it wasn't
+the cuts between parts but what a part sees of the rest. Measured by compiling the one-file C with
+groups of its static functions and globals made extern (hidden), as a part sees them:
+
+- **Const lists** (`const REGIONS = ["NA", ...]`) were part 0's state (VU_G), which the other parts saw
+  as extern declarations, so every `index_of(REGIONS, s)` or `CITIES[i]` loaded the length and data
+  pointer and couldn't fold the elements: 0.09G in that experiment. A const list of literals is now
+  `static const` in every build and every part (each part its own copy of the few it reads), and its
+  header is const too, so the C compiler knows it never changes even where its address goes to a
+  function it can't see. That also helps one file: there the header wasn't const, so a call it
+  couldn't see might have changed it.
+- **vu_grow, vu_growh and vu_split_end_long** were VU_ONCE: compiled once in part 0, declarations
+  elsewhere, so the parts could neither inline vu_grow nor tell what the calls leave alone (made extern
+  in one file: +0.085G, +0.06G and +0.08G). They're static in each part that uses them now.
+- Also: the held headers' five preprocessor lines (`#if defined(__SANITIZE_ADDRESS__)` ...) no longer
+  get a `#line` each and don't count toward split_link's copy size (SPLIT_COPY_LINES, which counts
+  every line): they had pushed small functions of a held list parameter, such as the pipeline's
+  index_of, past it, so it stayed extern, a call. No measurable change on its own.
+
+bench/pipeline at 1M orders, VU_THREADS=1, against vu-agent-r3 883e71d42 built the same way (best of
+3, load average 8-30, same checksum): split 21.44G -> 20.95G, one file 21.02G -> 20.80G. The rest of
+the gap (0.15G) is functions that stay extern (par loop bodies, std/re's shared helpers: 0.06G in the
+same experiment) and the cuts. The compiler checking itself: 2.295G -> 2.276G instructions; building
+the pipeline from cold parts: the same CPU time. bench/workloads and bench/mem (one file): within
+0.4% (mem/recs varies 1.59-1.67G between runs).
+
+Tried and not kept: `s.split(",")` with a one-byte literal compiled as a separate vu_split_view1 with
+no separator checks, so it inlines everywhere: -0.03G split, +0.02G one file.
+
+**Attack rounds.** Tests 6915-6916 (run_split runs them optimized in parts of 40 lines): const lists of
+Str (empty, short, 37 bytes), Int with a negative, Float, Bool and an empty one, through borrowed
+parameters, `in`, a changed copy, a view, a closure and a par loop; lists of Int, Str, structs, Floats
+and lists grown in several functions, a reserve, splits on "::", ", " and "," with empty pieces. Every
+way of changing a const list is still refused by the checker (push, index assignment, sort, truncate,
+swap, `&`, a move into a var or an own parameter), so nothing writes the now read-only header. An
+unused const list leaves the C audit clean. Round 1: nothing.
+
 ## Split builds: static functions called only through copies, pure map lookups (pipeline -0.18G)
 
 Two things a split build (programs over 12,000 lines of C, in parts) lost against one file:

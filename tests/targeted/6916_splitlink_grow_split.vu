@@ -1,0 +1,64 @@
+# attack: list growth (vu_grow, vu_growh) and long split separators (vu_split_end_long) compiled in each part that uses them instead of once in part 0: Int, Str, struct, Float and nested lists grown in several functions, a reserve, splits on "::", ", " and "," including empty pieces and an empty text
+# expect: output 77480349 249750
+type P:
+  x: Int
+  name: Str
+
+fn ints(n: Int) -> [Int]:
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i * i % 97)
+  return xs
+
+fn strs(n: Int) -> [Str]:
+  var xs: [Str] = []
+  for i in 0..n: xs.push("s{i % 13}")
+  return xs
+
+fn recs(n: Int) -> [P]:
+  var xs: [P] = []
+  for i in 0..n: xs.push(P(i, "p{i}"))
+  return xs
+
+fn nested(n: Int) -> [[Int]]:
+  var out: [[Int]] = []
+  for i in 0..n:
+    var row: [Int] = []
+    for j in 0..i % 7: row.push(i + j)
+    out.push(row)
+  return out
+
+fn floats(n: Int) -> Float:
+  var xs: [Float] = []
+  xs.reserve(3)
+  for i in 0..n: xs.push(float(i) * 0.5)
+  var s = 0.0
+  for x in xs: s += x
+  return s
+
+fn fields(line: Str) -> Int:
+  var t = 0
+  for f in line.split("::"): t = t * 7 + f.len
+  let parts = line.split(", ")
+  return t + parts.len
+
+fn cells(line: Str) -> Int:
+  var t = 0
+  for f in line.split(","): t = t * 3 + f.len
+  return t
+
+fn main():
+  var h = 0
+  for r in 0..30:
+    let a = ints(r * 11)
+    let b = strs(r * 5)
+    let c = recs(r * 3)
+    let d = nested(r)
+    var t = 0
+    for x in a: t += x
+    for s in b: t += s.len
+    for p in c: t += p.x + p.name.len
+    for row in d: t += row.len
+    h = (h * 31 + t) % 1000000007
+  let text = "ab::c::::def, g, hi::j,k,,l"
+  h = (h * 31 + fields(text) + cells(text) + fields("") + cells("")) % 1000000007
+  print("{h} {floats(1000)}")
