@@ -1,0 +1,41 @@
+# attack: a million tokens of a niche enum (Str, Int and four plain variants) built, filtered into a second list, and folded, with the Strs shared static text and built text
+# expect: output 3240996 166667 407666
+type Tok:
+  Ident(name: Str)
+  Num(v: Int)
+  Plus
+  Times
+  LParen
+  RParen
+
+fn main():
+  let n = 1000000
+  var ts: [Tok] = []
+  for i in 0..n:
+    let r = i % 6
+    if r == 0:
+      if i % 12 == 0: ts.push(Ident("x"))
+      else: ts.push(Ident("v{i % 1000}"))
+    elif r == 1: ts.push(Num(i))
+    elif r == 2: ts.push(Plus)
+    elif r == 3: ts.push(Times)
+    elif r == 4: ts.push(LParen)
+    else: ts.push(RParen)
+  var ids: [Tok] = []
+  var acc = 0
+  for t in ts:
+    match t:
+      Ident(name):
+        acc += name.len
+        ids.push(Ident(name + ""))
+      Num(v): acc += v % 7
+      Plus: acc += 2
+      Times: acc += 3
+      LParen: acc += 4
+      RParen: acc += 5
+  var il = 0
+  for t in ids:
+    match t:
+      Ident(name): il += name.len
+      _: il -= 1
+  print("{acc} {ids.len} {il}")

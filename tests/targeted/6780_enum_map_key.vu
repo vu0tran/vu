@@ -1,0 +1,10 @@
+# attack: an enum as a map key (refused: keys are Int, Byte, Bool or Str)
+# expect: reject map keys can be Int, Byte, Bool or Str, not Name
+type Name:
+  Named(s: Str)
+  Anon
+
+fn main():
+  var m: {Name: Int} = {}
+  m[Anon] = 1
+  print("{m.len}")

@@ -1,0 +1,43 @@
+# attack: a generic enum instantiated with Str (niche), [Int] (niche), Int and Bool (a byte tag), made and read through generic functions
+# expect: output 328 6794 215555 33
+type Maybe[T]:
+  Some(v: T)
+  Nope
+
+fn get_or[T](m: Maybe[T], d: T) -> T:
+  match m:
+    Some(v): return v
+    Nope: return d
+
+fn main():
+  var ss: [Maybe[Str]] = []
+  var ls: [Maybe[[Int]]] = []
+  var is: [Maybe[Int]] = []
+  var bs: [Maybe[Bool]] = []
+  for i in 0..100:
+    if i % 3 == 0:
+      ss.push(Nope)
+      ls.push(Nope)
+      is.push(Nope)
+      bs.push(Nope)
+    else:
+      ss.push(Some("s{i}"))
+      var l: [Int] = []
+      for j in 0..i % 5: l.push(j + i)
+      ls.push(Some(l))
+      is.push(Some(i * i))
+      bs.push(Some(i % 2 == 0))
+  var a = 0
+  for m in ss: a += get_or(m, "dflt").len
+  var b = 0
+  for m in ls:
+    match m:
+      Some(v):
+        for x in v: b += x
+      Nope: b += 1
+  var c = 0
+  for m in is: c += get_or(m, -1)
+  var d = 0
+  for m in bs:
+    if get_or(m, false): d += 1
+  print("{a} {b} {c} {d}")

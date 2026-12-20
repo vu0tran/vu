@@ -1,0 +1,46 @@
+# attack: a niche enum with a Str variant, an Int variant and a plain one, where the Str variant isn't the first: every variant made, matched, copied through a struct field and a function's result, and or-patterns over the others
+# expect: output 2342555 651652995 15
+type Key:
+  Id(n: Int)
+  Plain
+  Text(s: Str)
+  Pair(a: Int, b: Int)
+
+type Holder:
+  k: Key
+  tag: Int
+
+fn make(i: Int) -> Key:
+  if i % 4 == 0: return Id(i * 1000003)
+  if i % 4 == 1: return Plain
+  if i % 4 == 2: return Text("t{i}")
+  return Pair(-i, i * i)
+
+fn score(k: Key) -> Int:
+  match k:
+    Id(n): return n % 1000
+    Text(s): return s.len * 10
+    Pair(a, b): return a + b
+    Plain: return 7
+
+fn kind(k: Key) -> Int:
+  match k:
+    Id(_), Pair(_, _): return 1
+    Plain: return 2
+    Text(_): return 3
+
+fn main():
+  var hs: [Holder] = []
+  for i in 0..300: hs.push(Holder(make(i), i))
+  var t = 0
+  var kinds = 0
+  for h in hs:
+    t += score(h.k) + h.tag
+    kinds = kinds * 3 % 1000000007 + kind(h.k)
+  var texts = 0
+  for h in hs:
+    match h.k:
+      Text(s):
+        if s.endswith("2"): texts += 1
+      _: texts += 0
+  print("{t} {kinds} {texts}")
