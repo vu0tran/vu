@@ -1,0 +1,143 @@
+# attack: an optional struct written into the caller's slot (fn_f__o): returns of a struct made there, nil, a local, a parameter's copy, a list element's copy, another such function's result (and one reached through else), from inside loops with locals to drop; bound by if, if var (changed in place), while, if with a condition, with else, break, continue and return inside, nested and recursive, in a task and a par loop; Strs, lists of Strs, an optional struct and an enum inside (expected values from Python)
+# expect: output 756947931 6794 14 4220 540 1686 0:l1:r1020:l12:7:l8:r1097:l18:10126:14:15:10614:40:21:22:10321:32:10254:28:29: 76
+type Tag:
+  name: Str
+  n: Int
+
+type Kind:
+  Small(s: Str)
+  Big(xs: [Int])
+  Nothing
+
+type R:
+  a: Int
+  s: Str
+  ws: [Str]
+  t: Tag?
+  k: Kind
+
+fn mk(i: Int) -> R:
+  var ws: [Str] = []
+  for j in 0..i % 4: ws.push("w{i}_{j}")
+  var t: Tag? = nil
+  if i % 3 == 0: t = Tag("t{i}", i * 2)
+  var k = Nothing
+  if i % 5 == 1: k = Small("s{i}")
+  elif i % 5 == 2: k = Big([i, i + 1, i + 2])
+  return R(i, "r{i}", ws, t, k)
+
+# every kind of return
+fn find(i: Int, pool: [R]) -> R?:
+  if i < 0: return nil
+  if i % 7 == 0: return R(i, "lit", ["x", "y{i}"], Tag("lt", 1), Small("lit{i}"))
+  if i % 7 == 1:
+    let r = mk(i)
+    return r
+  if i % 7 == 2:
+    for j in 0..pool.len:
+      if pool[j].a == i % 10: return mk(pool[j].a + 100)
+    return nil
+  if i % 7 == 3: return find(i - 3, pool)
+  if i % 7 == 4: return find2(i)
+  if i % 7 == 5: return (find(-1, pool) else mk(i + 1000)) if i % 2 == 0 else find(-1, pool)
+  var tmp: [Str] = ["drop", "me{i}"]
+  while tmp.len < 5: tmp.push("z")
+  if tmp.len == 5: return mk(i * 2)
+  return nil
+
+fn find2(i: Int) -> R?:
+  if i % 2 == 0: return nil
+  return mk(i + 7)
+
+fn rec(i: Int, d: Int) -> R?:
+  if d == 0: return mk(i)
+  if r = rec(i + 1, d - 1):
+    var t: Tag? = nil
+    if x = r.t: t = Tag(x.name + "", x.n + 1)
+    return R(r.a + 1, r.s + "+", [r.s + ""], t, Small(kind_text(r.k)))
+  return nil
+
+fn kind_text(k: Kind) -> Str:
+  match k:
+    Small(s): return "S" + s
+    Big(xs): return "B{xs.len}{xs[0]}"
+    Nothing: return "N"
+
+fn show(r: R) -> Str:
+  var t = "-"
+  if x = r.t: t = x.name + "{x.n}"
+  return "{r.a}:{r.s}:{r.ws.len}:{" ".join(r.ws)}:{t}:{kind_text(r.k)}"
+
+fn worker(own out: Chan[Str], own pool: [R]):
+  var acc = ""
+  for i in 0..30:
+    if r = find(i, pool): acc += show(r)[0..3]
+  out.send(acc)
+
+fn main() throws:
+  var pool: [R] = []
+  for i in 0..10: pool.push(mk(i))
+  var out: [Str] = []
+  var h = 0
+  for i in -2..60:
+    if r = find(i, pool):
+      let line = show(r)
+      for q in 0..line.len: h = (h * 31 + int(line[q])) % 1000000007
+    else:
+      h = (h * 31 + 7) % 1000000007
+  out.push("{h}")
+  # if var: changed in place
+  var total = 0
+  for i in 0..40:
+    if var r = find(i, pool):
+      r.ws.push("extra")
+      r.s += "!"
+      r.a *= 2
+      total += r.ws.len + r.s.len + r.a
+  out.push("{total}")
+  # break, continue, return-like exits
+  var cnt = 0
+  for i in 0..100:
+    if r = find(i, pool):
+      if r.a > 500: break
+      if r.ws.len == 0: continue
+      cnt += r.ws.len
+  out.push("{cnt}")
+  # a condition
+  var cc = 0
+  for i in 0..50:
+    if r = find(i, pool) and r.a % 2 == 0:
+      cc += r.a
+    else:
+      cc += 1
+  out.push("{cc}")
+  # while
+  var w = 0
+  var i = 1
+  while r = find2(i):
+    w += r.a
+    i += 2
+    if i > 40: break
+  out.push("{w}")
+  # nested and recursive
+  var nn = 0
+  for a in 0..12:
+    if x = find(a, pool):
+      if y = find(a + 1, pool):
+        if z = rec(a, 3): nn += x.a + y.a + z.a + z.s.len
+  out.push("{nn}")
+  # in a task
+  let ch: Chan[Str] = chan(1)
+  var pool2: [R] = []
+  for q in 0..10: pool2.push(mk(q))
+  spawn worker(ch, pool2)
+  let ta = ch.recv()?
+  out.push(ta)
+  # in a par loop
+  var lens = [0] * 20
+  par for k in 0..20:
+    if r = find(k, pool): lens[k] = r.s.len + r.ws.len
+  var ps = 0
+  for v in lens: ps += v
+  out.push("{ps}")
+  print(" ".join(out))

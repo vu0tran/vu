@@ -1,0 +1,62 @@
+# attack: an optional struct in the caller's slot, what the binding may do with it: copied out (into a list, an outer variable, a return), its fields read after a call that makes more of them, a generic struct, a method-style call, a while loop with continue, the same function bound twice in one condition and in its own arguments, a closure reading the binding (expected values from Python)
+# expect: output 273 1806 p19!361 30 0 2 40 p636 20
+type P:
+  name: Str
+  vals: [Int]
+
+type Pair[T]:
+  a: T
+  b: [T]
+
+fn look(i: Int) -> P?:
+  if i % 3 == 2: return nil
+  return P("p{i}", [i, i * i])
+
+fn pair(i: Int) -> Pair[Str]?:
+  if i % 2 == 1: return nil
+  return Pair("a{i}", ["b{i}", "c"])
+
+fn twice(p: P) -> Int:
+  return p.vals.len * 2 + p.name.len
+
+fn first_big(n: Int) -> P?:
+  for i in 0..n:
+    if p = look(i):
+      if p.vals[1] > 20: return P(p.name + "", [p.vals[0], p.vals[1]])
+  return nil
+
+fn main():
+  var keep: [P] = []
+  var best = P("", [])
+  var acc = 0
+  for i in 0..20:
+    if p = look(i):
+      keep.push(P(p.name + "", [p.vals[0], p.vals[1]]))
+      if p.vals[1] > best.vals.len * 10: best = P(p.name + "!", [p.vals[1]])
+      acc += p.twice()
+      if q = look(i + 1):
+        acc += q.vals[0] - p.vals[0]
+      let f = fn(k: Int) => k + p.vals[0]
+      acc += f(3)
+  var ks = 0
+  for k in keep: ks += k.vals[1] + k.name.len
+  var pr = 0
+  for i in 0..10:
+    if x = pair(i):
+      pr += x.a.len + x.b.len + x.b[0].len
+  var w = 0
+  var i = 0
+  while p = look(i):
+    i += 1
+    if p.vals[0] % 2 == 1: continue
+    w += p.vals[1]
+  var dbl = 0
+  for j in 0..12:
+    if a = look(j) and look(j + 3) != nil:
+      dbl += a.vals[0]
+  var fb = "-"
+  if b = first_big(30): fb = b.name + "{b.vals[1]}"
+  var nested = 0
+  if c = look(4):
+    if a = look(c.vals[1] % 6): nested = a.vals[1] + c.vals[0]
+  print("{acc} {ks} {best.name}{best.vals[0]} {pr} {w} {i} {dbl} {fb} {nested}")

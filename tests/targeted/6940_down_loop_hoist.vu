@@ -1,0 +1,39 @@
+# attack: loops counting down, while j > lo (or lo < j) reading xs[j - 1] / s[j - 1] before the pass's j -= 1, checked once before the loop: the low end 0, in the middle, at and past the length (no passes), a Str with spaces skipped by a second step (not hoisted) and a non-ASCII byte, an inner loop reading xs[j - 1] (expected values from Python)
+# expect: output 17243 637 0 0 1996749 100 51269 99
+fn rsum(xs: [Int], from: Int) -> Int:
+  var j = xs.len
+  var t = 0
+  while j > from:
+    t = t * 3 + xs[j - 1]
+    j -= 1
+  return t
+
+fn rscan(s: Str, from: Int, end: Int) -> Int:
+  var j = end
+  var n = 0
+  while from < j:
+    let b = int(s[j - 1])
+    if b == 32:
+      j -= 1
+      continue
+    if b > 200:
+      break
+    n = n * 7 + b
+    j -= 1
+  return n
+
+fn inner(xs: [Int]) -> Int:
+  var j = xs.len
+  var t = 0
+  while j > 0:
+    var k = 0
+    while k < 2:
+      t += xs[j - 1] * (k + 1)
+      k += 1
+    j -= 1
+  return t
+
+fn main():
+  let xs = [5, 1, 4, 1, 5, 9, 2, 6]
+  let s = "ab cd  ef"
+  print("{rsum(xs, 0)} {rsum(xs, 3)} {rsum(xs, 8)} {rsum(xs, 20)} {rscan(s, 0, s.len)} {rscan(s, 4, 7)} {rscan("xéy", 0, 4)} {inner(xs)}")

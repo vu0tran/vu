@@ -1,0 +1,124 @@
+# attack: drops without the stack check (types that can't hold themselves) next to ones that keep it: 100000-deep chains through an optional field, a list field, a map value, an enum payload, two structs holding each other, and a generic struct, each node with flat parts (Strs, a list of Strs, an optional struct of a list), dropped at the end of a block, by reassignment, at exit and in a task (1000000 deep, on its 8 MB stack), with no stack overflow
+# expect: output n7 2 7 k1 1 m1 e0 2 a1 b w2 7 ok
+type Tag:
+  name: Str
+  xs: [Int]
+
+type L:
+  next: L?
+  s: Str
+  ws: [Str]
+  t: Tag?
+
+type K:
+  kids: [K]
+  t: Tag?
+
+type M:
+  sub: {Str: M}
+  ws: [Str]
+
+type E:
+  Leaf(s: Str)
+  Cons(t: Tag?, rest: E?)
+
+type A:
+  bs: [B]
+  s: Str
+
+type B:
+  a: A?
+  t: Tag?
+
+type Box[T]:
+  v: T
+  next: Box[T]?
+
+fn mk_l(n: Int) -> L:
+  var l = L(nil, "x", ["a", "b"], Tag("t", [1, 2]))
+  for i in 0..n - 1:
+    l = L(l, "n{i % 10}", ["w", "v{i}"], Tag("u", [i]))
+  return l
+
+fn mk_k(n: Int) -> K:
+  var k = K([], Tag("leaf", []))
+  for i in 0..n - 1:
+    k = K([k], nil)
+  return k
+
+fn mk_m(n: Int) -> M:
+  var m = M({}, ["z"])
+  for i in 0..n - 1:
+    var sub: {Str: M} = {}
+    sub["k{i % 2}"] = m
+    m = M(sub, [])
+  return m
+
+fn mk_e(n: Int) -> E:
+  var e = Leaf("end")
+  for i in 0..n - 1:
+    if i % 2 == 0: e = Cons(Tag("e", [i]), e)
+    else: e = Cons(nil, e)
+  return e
+
+fn mk_a(n: Int) -> A:
+  var a = A([], "a0")
+  for i in 0..n - 1:
+    a = A([B(a, Tag("b", [i]))], "a{i % 7}")
+  return a
+
+fn mk_box(n: Int) -> Box[Str]:
+  var b = Box("v", nil)
+  for i in 0..n - 1:
+    b = Box("w{i % 3}", b)
+  return b
+
+# in a task (a small stack): the chains are built and dropped there
+fn in_task(own out: Chan[Int], n: Int):
+  var t = 0
+  if true:
+    let l = mk_l(n)
+    t += l.ws.len
+  if true:
+    let k = mk_k(n)
+    t += k.kids.len
+  if true:
+    let e = mk_e(n)
+    t += 1
+  if true:
+    let a = mk_a(n)
+    t += a.bs.len
+  if true:
+    let b = mk_box(n)
+    t += b.v.len
+  out.send(t)
+
+fn main() throws:
+  let n = 100000
+  let ch: Chan[Int] = chan(1)
+  spawn in_task(ch, 1000000)
+  let tr = ch.recv()?
+  var out: [Str] = []
+  if true:
+    let l = mk_l(n)
+    if x = l.next: out.push(x.s + " {x.ws.len} {(x.t?.name else "").len + 6}")
+  var k = mk_k(n)
+  out.push("k{k.kids.len}")
+  out.push("{k.kids[0].kids.len}")
+  k = K([], nil)
+  if true:
+    let m = mk_m(n)
+    out.push("m{m.sub.len}")
+  let e = mk_e(n)
+  match e:
+    Leaf(s): out.push(s)
+    Cons(t, rest): out.push("e{1 if t == nil else 0}")
+  out.push("2")
+  if true:
+    let a = mk_a(n)
+    out.push("a{a.bs.len}")
+    out.push(a.bs[0].t?.name else "-")
+  var b = mk_box(n)
+  out.push(b.v)
+  b = Box("", nil)
+  print(" ".join(out) + " {tr} ok")

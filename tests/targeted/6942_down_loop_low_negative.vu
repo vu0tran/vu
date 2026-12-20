@@ -1,0 +1,13 @@
+# attack: while j > lo reading xs[j - 1] with lo a parameter that is -1: the check before the loop fails, the checked copy runs and stops at xs[-1]
+# expect: panic index -1 out of bounds for a list of length 3
+fn f(xs: [Int], lo: Int, hi: Int) -> Int:
+  var j = hi
+  var t = 0
+  while j > lo:
+    t += xs[j - 1]
+    j -= 1
+  return t
+
+fn main():
+  print("{f([1, 2, 3], 0, 3)}")
+  print("{f([1, 2, 3], -1, 3)}")
