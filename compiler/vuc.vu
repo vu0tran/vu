@@ -16100,7 +16100,8 @@ fn jv_scan(var g: G, items: [Node]):
   var dup: {Str: Bool} = {}    # (short names two candidates have: neither is taken)
   for ii in 0..items.len:
     let it = items[ii]
-    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name == "main": continue
+    # (an interface's implementation is called by the interface function's name: never a candidate)
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name == "main" or impl_mark(it.name) >= 0: continue
     if not (it.name in g.fns) or it.name in g.gfn_nodes or it.name in g.fn_inst or g.fns[it.name].item != ii: continue
     if it.name in g.pre_of and not g.pre[g.pre_of[it.name]].jz: continue   # (no let reads from_json: pre_scan)
     let xi = jv_callee(&g, it)

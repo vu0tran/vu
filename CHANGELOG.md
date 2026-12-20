@@ -52,7 +52,10 @@ both fixed: calls in a loop's parallel forms (each over a slice of the iterable)
 and a result or text name declared twice in the function turned it off. Round 2, test 6963: a var
 parameter, a map's keys, a call in a closure, a recursive function returning its own call on a local
 text (views there would dangle: it keeps copies), a text in the second parameter, a while loop whose
-text is a var: nothing. With the check that every mention is a safe call turned off, 6961 and 6963
+text is a var: nothing. Round 3, test 6964: an interface function implemented for Str (called by the
+interface's name, through an interface value, and through a generic bound), whose implementation's
+name is never written at a call: it kept copies already, and implementations are now excluded by name
+so that never depends on how they're listed. With the check that every mention is a safe call turned off, 6961 and 6963
 fail under ASan (heap-use-after-free), so they do test it.
 
 ## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
