@@ -7,6 +7,28 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Checked distances, bounded prefixes, input and list transfers
+
+Vu combines compatible overflow checks in absolute differences and positive literal scales.
+A list subscript with a nonnegative literal offset can share one check with the addition.
+Stable field sorts can keep only an observed prefix. Fixed-index whitespace splits can
+stop early and keep their views on the stack. Input can fill spare capacity directly, and
+integer parsing can estimate space for a list from the first few KiB. A loop transferring
+plain items by pop and push can copy a suffix backwards after a length check.
+
+Ten of [fifteen experiments](docs/field-v1/fifteen/README.md) were kept. Compared with the
+previous candidate on the same 15 development programs, the five-trial field runner measured
+6.3% fewer instructions, 8.4% less elapsed time and 3.5% lower peak RSS. The unchanged Rust
+references moved by −0.6%, −1.5% and +0.2% respectively. These are geometric means of
+per-application median ratios. Timing varied between runs.
+
+**Attack rounds.** The first 13 cases passed, including overflow at each operation,
+stable ties, suffix reads and split views after source mutation. A second round passed
+43 cases including full-sort comparisons around the cutoff, shadowing of `min` and
+cleanup on early loop exits. The final round passed 50 cases including invalid words,
+short transfers and negative subscripts. GCC 14 accepted the generated C for tests
+6890 through 6912. An echo test preserved 13 binary inputs in default and sanitizer builds.
+
 ## Checked integer loops and parsing in the field development suite
 
 An index formed in an immutable local can now share the loop's endpoint checks. The compiler
