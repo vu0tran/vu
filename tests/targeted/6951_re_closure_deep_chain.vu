@@ -1,0 +1,17 @@
+# attack: closure2 as a loop: 9,000 optional classes in a row (a chain of splits that nests as deep as the pattern) compiled and searched on par threads, under the DFA
+# expect: output 6 6 6 6
+import re
+
+fn main():
+  var tot = [0] * 4
+  par for k in 0..4:
+    var p = ""
+    for i in 0..9: p += "(?:[ab]?){{1000}}"
+    p += "c{k}"
+    match re.compile(p):
+      ok(r):
+        var s = 0
+        for m in re.finditer(r, "xx c{k} y bac{k} z ab"): s += m.end - m.start
+        tot[k] = s
+      err(e): print(e)
+  print("{tot[0]} {tot[1]} {tot[2]} {tot[3]}")

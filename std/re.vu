@@ -1307,20 +1307,35 @@ const C_NLEND = 3
 type Marks:
   seen: [Int]
   gen: Int
+  work: [Int]   # closure2's second branches still to follow (empty between calls)
 
 fn new_marks(n: Int) -> Marks:
-  return Marks([0] * n, 0)
+  return Marks([0] * n, 0, [])
 
+# The consuming and asserting instructions reached from pc through JMP, SPLIT (a first) and SAVE, in the
+# VM's priority order, each once per generation. A loop, not recursion: it follows a chain of JMPs, SAVEs
+# and first branches in place and keeps only the second branches on a stack of its own, so a long chain
+# of splits (a{1000}, a|b|c|...) doesn't nest calls that deep.
 fn closure2(prog: [Inst], pc: Int, var out: [Int], var m: Marks):
-  if m.seen[pc] == m.gen: return
-  m.seen[pc] = m.gen
-  let ins = prog[pc]
-  if ins.op == JMP: closure2(prog, ins.a, &out, &m)
-  elif ins.op == SPLIT:
-    closure2(prog, ins.a, &out, &m)
-    closure2(prog, ins.b, &out, &m)
-  elif ins.op == SAVE: closure2(prog, pc + 1, &out, &m)
-  else: out.push(pc)
+  let base = m.work.len
+  var p = pc
+  while true:
+    if m.seen[p] != m.gen:
+      m.seen[p] = m.gen
+      let op = prog[p].op
+      if op == JMP:
+        p = prog[p].a
+        continue
+      if op == SPLIT:
+        m.work.push(prog[p].b)
+        p = prog[p].a
+        continue
+      if op == SAVE:
+        p += 1
+        continue
+      out.push(p)
+    if m.work.len == base: return
+    p = m.work.pop()
 
 # Whether assertion op holds at a position with context ctx and next symbol sym.
 fn holds(op: Int, forward: Bool, ctx: Int, sym: Int, word_sym: Bool, nl: Int, end: Int) -> Bool:

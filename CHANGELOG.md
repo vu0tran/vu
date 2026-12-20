@@ -226,6 +226,13 @@ tree walk 50,000 deep, a reader beside a closure and a nested function, against 
 gcc-14 -fsanitize=address with the gate's warning flags warns about nothing new (its 5 warnings are the
 runtime's, on main too). targeted 2483/0, run_re 3102/0, run_re_inner 3812/0.
 
+**std/re's closure2 as a loop.** It follows JMPs, SAVEs and first branches in place and keeps the second
+branches on a stack in Marks, so a chain of 9,000 splits no longer nests 9,000 calls (on a par thread's
+stack, or on ASan's fake stack). 6439 release 10.12G -> 9.98G instructions; --san with
+detect_stack_use_after_return=1 on this Mac 84.4G -> 84.8G (under gcc's ASan the loop's held header
+gives it one fake frame per call, not per level). Attack: targeted 6951 (9,000 optional classes in a row
+compiled and searched on par threads, against Python), run_re, run_re_inner.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19
