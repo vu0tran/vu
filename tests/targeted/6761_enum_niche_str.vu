@@ -1,0 +1,45 @@
+# attack: an enum whose one Str variant keeps the tag in the Str's capacity: static, owned, grown and sliced strings in it, the other variant pushed between them, lists of them moved, popped, reversed and matched, a value replaced in place
+# expect: output 46400 al-5al 126 499
+type Name:
+  Named(s: Str)
+  Anon
+
+fn mk(i: Int) -> Name:
+  if i % 4 == 0: return Anon
+  if i % 4 == 1: return Named("lit")
+  if i % 4 == 2:
+    var s = ""
+    for j in 0..i % 37: s = s + "ab"
+    return Named(s)
+  let big = "0123456789abcdefghij"
+  return Named(big[i % 7..i % 7 + 9])
+
+fn weight(n: Name) -> Int:
+  match n:
+    Named(s): return s.len * 3 + 1
+    Anon: return 2
+
+fn main():
+  var ns: [Name] = []
+  for i in 0..500: ns.push(mk(i))
+  var t = 0
+  for n in ns: t += weight(n)
+  let last = ns.pop()
+  t += weight(last) * 1000
+  let nl = ns.len
+  for i in 0..nl / 2: ns.swap(i, nl - 1 - i)
+  var firsts = ""
+  for i in 0..6:
+    match ns[i]:
+      Named(s): firsts = firsts + s[0..1]
+      Anon: firsts = firsts + "-"
+  ns[3] = Named("replaced")
+  ns[4] = Anon
+  t += weight(ns[3]) + weight(ns[4]) * 10
+  let moved = ns
+  var anon = 0
+  for n in moved:
+    match n:
+      Anon: anon += 1
+      Named(s): anon += 0
+  print("{t} {firsts} {anon} {moved.len}")

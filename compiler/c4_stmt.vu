@@ -2542,8 +2542,8 @@ fn s_match(var g: G, n: Node) -> Bool:
     var ks: [Int] = []
     for pat in pats: ks.push(variant_index(g, t, pat_key(prefix, pat.name)))
     let k = ks[0]
-    var cond = sp + "->tag == {k}"
-    for pi in 1..ks.len: cond = cond + " || " + sp + "->tag == {ks[pi]}"
+    var cond = etag_is(g, t, sp, k)
+    for pi in 1..ks.len: cond = cond + " || " + etag_is(g, t, sp, ks[pi])
     let last = idx == arms.len - 1 and dflt < 0
     if idx == 0:
       if last: open(&g, "{{")
@@ -2573,7 +2573,7 @@ fn s_match(var g: G, n: Node) -> Bool:
           at = pat_field(g, t, sp, pats[pats.len - 1], ks[pats.len - 1], b)
           var pi = pats.len - 2
           while pi >= 0:
-            at = sp + "->tag == {ks[pi]} ? " + pat_field(g, t, sp, pats[pi], ks[pi], b) + " : " + at
+            at = "(" + etag_is(g, t, sp, ks[pi]) + ") ? " + pat_field(g, t, sp, pats[pi], ks[pi], b) + " : " + at
             pi -= 1
         if copyb: emit(&g, ct(g, fields[bi].ty) + " " + cname + " = *(" + at + ");")
         else: emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = " + at + ";")

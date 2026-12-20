@@ -1,0 +1,35 @@
+# attack: a niche enum whose other variant is boxed (a 32-byte payload behind a pointer, before the Str's capacity): built, copied by a match that keeps the original, dropped, and a list of them moved between functions
+# expect: output 699105897 26475
+type Shape:
+  Label(s: Str)
+  Box4(a: Int, b: Int, c: Int, d: Int)
+  Dot
+
+fn area(s: Shape) -> Int:
+  match s:
+    Label(t): return t.len
+    Box4(a, b, c, d): return (c - a) * (d - b)
+    Dot: return 1
+
+fn mk(n: Int) -> [Shape]:
+  var out: [Shape] = []
+  for i in 0..n:
+    if i % 3 == 0: out.push(Label("L{i}"))
+    elif i % 3 == 1: out.push(Box4(i, i + 1, i * 3 + 2, i * 2 + 5))
+    else: out.push(Dot)
+  return out
+
+fn total(own xs: [Shape]) -> Int:
+  var t = 0
+  for x in xs: t = (t * 11 + area(x)) % 1000000007
+  return t
+
+fn main():
+  let a = mk(150)
+  var keep = 0
+  for x in a:
+    match x:
+      Box4(p, q, r, s): keep += p + q + r + s
+      _: keep += 0
+  let t = total(a)
+  print("{t} {keep}")
