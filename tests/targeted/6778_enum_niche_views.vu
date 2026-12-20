@@ -1,0 +1,24 @@
+# attack: niche enums made from slices of a string that then changes, from strings built on the stack by interpolation, and from a split's pieces, read after their sources are gone
+# expect: output alph|ha b|beta|a ga|one|two|three|four|_|x0-0|x1-1|x2-4|gone
+type Name:
+  Named(s: Str)
+  Anon
+
+fn wl(n: Name) -> Str:
+  match n:
+    Named(s): return s
+    Anon: return "_"
+
+fn main():
+  var src = "alpha beta gamma delta"
+  var ns: [Name] = []
+  for i in 0..4: ns.push(Named(src[i * 3..i * 3 + 4]))
+  src = src + " epsilon"
+  src = "gone"
+  let words = "one two three four".split(" ")
+  for w in words: ns.push(Named(w))
+  ns.push(Anon)
+  for i in 0..3: ns.push(Named("x{i}-{i * i}"))
+  var out = ""
+  for n in ns: out = out + wl(n) + "|"
+  print(out + src)

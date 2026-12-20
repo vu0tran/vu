@@ -1,0 +1,11 @@
+# attack: a match arm with a guard (no such syntax: refused with a message)
+# expect: reject expected ':', found 'if'
+type Name:
+  Named(s: Str)
+  Anon
+
+fn main():
+  let n = Named("x")
+  match n:
+    Named(s) if s.len > 0: print(s)
+    _: print("other")

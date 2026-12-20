@@ -1,0 +1,30 @@
+# attack: match var on niche enums: the Str grown in place past its buffer (its capacity changes, the tag must not), the list variant pushed to, and the matched element of a list swapped for another variant after the arm
+# expect: output 240305597
+type Item:
+  Text(s: Str)
+  Nums(xs: [Int])
+  Gap
+
+fn wl(it: Item) -> Int:
+  match it:
+    Text(s): return s.len * 1000 + int(s[s.len - 1])
+    Nums(xs):
+      var t = 0
+      for x in xs: t += x
+      return t
+    Gap: return -1
+
+fn main():
+  var its: [Item] = [Text("a"), Nums([]), Gap, Text(""), Nums([5])]
+  for r in 0..60:
+    let i = r % 5
+    match var its[i]:
+      Text(s): s = s + "xyz{r}"
+      Nums(xs): xs.push(r * r)
+      Gap: its[2] = Gap
+  var t = 0
+  for it in its: t = (t * 101 + wl(it)) % 1000000007
+  its[2] = Text("now")
+  its[0] = Gap
+  for it in its: t = (t * 101 + wl(it)) % 1000000007
+  print("{t}")
