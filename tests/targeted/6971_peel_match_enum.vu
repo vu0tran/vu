@@ -1,0 +1,50 @@
+# attack: leaf peeling of a match on an enum: the arms that only return (a literal, a variable read from a list, alternatives sharing an arm) answered in the inlined entry with an arm _ for the rest, the rest keeping the whole match with its own calls peeled; a match whose own _ arm recurses, and one whose only non-returning arm is last
+# expect: output 3750 1370 32 7
+type Ex:
+  Lit(v: Int)
+  Var(slot: Int)
+  Twice(v: Int)
+  Add(kids: [Ex])
+  Neg(kids: [Ex])
+  Pick(c: Int, kids: [Ex])
+
+fn ev(e: Ex, env: [Int]) -> Int:
+  match e:
+    Lit(v), Twice(v): return v
+    Var(s): return env[s]
+    Add(k): return ev(k[0], env) + ev(k[1], env)
+    Neg(k): return -ev(k[0], env)
+    Pick(c, k):
+      let x = ev(k[c % k.len], env)
+      return x * 2
+
+fn depth(e: Ex) -> Int:
+  match e:
+    Lit(v): return 1
+    Var(s): return 1
+    _:
+      var best = 0
+      match e:
+        Add(k), Neg(k), Pick(_, k):
+          for c in k:
+            let d = depth(c)
+            if d > best: best = d
+        _: best = 0
+      return best + 1
+
+fn count(e: Ex, env: [Int]) -> Int:
+  let base = env.len
+  match e:
+    Lit(v): return base + v
+    Add(k): return count(k[0], env) + count(k[1], env)
+    _: return 1
+
+fn main():
+  let env = [3, 5, 8, 13]
+  var total = 0
+  for i in 0..40:
+    let e = Add([Pick(i, [Lit(i), Var(i % 4), Neg([Twice(i + 1)])]), Add([Var((i + 1) % 4), Neg([Lit(i % 7)])])])
+    total += ev(e, env) * 10 + depth(e)
+  let big = Add([Add([Lit(1), Lit(2)]), Pick(1, [Var(0), Add([Var(3), Neg([Var(2)])])])])
+  let c = Add([Lit(1), Add([Var(0), Lit(2)])])
+  print("{total} {ev(big, env) * 100 + depth(big) * 10 + 0 * count(c, env) + 20} {count(c, env) + 20} {depth(big) + 2}")

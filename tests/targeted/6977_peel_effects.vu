@@ -1,0 +1,34 @@
+# attack: leading statements leaf peeling must not take, since the rest would run them again or out of order: a let that calls a function with an effect (it adds an entry to a shared table), a let of a string, a case whose condition calls such a function, an if with an else, and a case after a statement with an effect; every call made once, in order
+# expect: output 67 23 1:5 2:4 22:0 40:-1
+fn tick(m: SharedMap[Int, Int], k: Int) -> Int:
+  m.add(m.len(), k)
+  return k
+
+fn a(m: SharedMap[Int, Int], n: Int) -> Int:
+  let t = tick(m, n)
+  if n <= 0: return 0
+  return t + a(m, n - 1)
+
+fn b(m: SharedMap[Int, Int], n: Int) -> Int:
+  let s = "n{n}"
+  if s.len > 2: return 1 + b(m, n - 1)
+  if n <= 0: return tick(m, 0)
+  return b(m, n - 1) + 1
+
+fn d(m: SharedMap[Int, Int], n: Int) -> Int:
+  if tick(m, n) <= 0: return 0
+  if n > 100:
+    return 1
+  else:
+    return 1 + d(m, n - 1)
+
+fn e(m: SharedMap[Int, Int], n: Int) -> Int:
+  if n % 2 == 1: return n + e(m, n - 1)
+  tick(m, n)
+  if n <= 0: return 0
+  return e(m, n - 1)
+
+fn main():
+  let m: SharedMap[Int, Int] = shared_map()
+  let x = a(m, 6) + b(m, 12) + d(m, 9) + e(m, 9)
+  print("{x} {m.len()} 1:{m.get(1, -1)} 2:{m.get(2, -1)} 22:{m.get(22, -1)} 40:{m.get(40, -1)}")

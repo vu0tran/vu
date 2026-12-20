@@ -608,6 +608,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   elif pi >= 0 and not g.pre_check:
     if g.pre[pi].self_ref: g.stack_budget = 256
   elif node.kids.len > 1 and not sf and mentions_name(node.kids[1], node.name): g.stack_budget = 256
+  elif name in g.peel_of or name in g.peel_stub: g.stack_budget = 256
   if sf and g.sf_check and node.kids.len > 1 and mentions_name(node.kids[1], node.name): panic("vuc: self_free wrong for " + node.name)
   g.cur_kbase = g.kbase.get(name, "")
   if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
@@ -694,6 +695,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
+  elif name in g.peel_of: dname = g.peel_of[name] + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
   if g.main_fn and g.const_decls.len > 0: emit(&g, "vu_consts_init();")
   for pa in params:
@@ -4516,12 +4518,271 @@ fn gen_entry(var g: G, items: [Node], name: Str):
       return
     g.fj_main = true
     g.pre_cur = g.pre_of.get(name, -1)
-    gen_fn(&g, items, name)
+    if name in g.peel_stub: gen_peeled(&g, items, name)
+    else: gen_fn(&g, items, name)
     if own_ix: g.fn_ix[lnum(items[ii].line)] = [i0, g.index.len]
     g.pre_cur = -1
     g.fj_main = false
     if name in g.fj_fns: gen_fjs_fn(&g, items, name)
     if name in g.len_spec: gen_len_fn(&g, items, name)
+
+# ---- Leaf peeling
+# A recursive function (it calls itself, or a function that calls it) whose first statements are lets
+# of plain values and `if c: return e` cases that don't recurse, or a last match whose arms that only
+# return a value don't (a tree evaluator's number, variable and field nodes; a recursion's base case),
+# is generated as three C functions: f, which only calls f__lp; f__lp, inlined wherever it's called,
+# with those statements (the match with those arms and an arm _ for the rest) and then a call of
+# f__lr; and f__lr, the body without the peeled ifs (the lets and the whole match kept), whose calls of
+# f call f__lp. A call reaching a leaf then answers it in the caller, without a call or a frame of its
+# own: bench/pipeline's rules stage 3.66 G -> 3.35 G instructions, an enum evaluator 14% fewer. Only
+# when the lets and conditions can run twice (pl_ty: no calls), the result is a plain value, the
+# parameters aren't var, own or const, and the adaptive cache wouldn't take f (it wraps f's C name).
+# Optimized builds only; VU_PEEL=0 turns it off, VU_PEEL=debug lists what it looked at.
+
+# The type of e when it can be evaluated twice with the same result and no effect: no calls, only
+# numbers, Bools, nil, names of parameters and earlier lets (env), consts, fields, list elements,
+# arithmetic and comparisons of plain values. "" if it isn't one of those.
+fn pl_ty(g: G, e: Node, env: {Str: Str}, depth: Int) -> Str:
+  if depth > 12: return ""
+  if e.k == "int": return "" if e.big else "Int"
+  if e.k == "bool": return "Bool"
+  if e.k == "float": return "Float"
+  if e.k == "char": return "Byte"
+  if e.k == "nil": return "~nil"
+  if e.k == "name":
+    if e.name in env: return env[e.name] + ""
+    if e.name in g.consts:
+      let cty = g.consts[e.name]
+      if cty == "Int" or cty == "Float" or cty == "Bool": return cty + ""
+    return ""
+  if e.k == "field" and e.kids.len == 1:
+    let t = pl_ty(g, e.kids[0], env, depth + 1)
+    if t == "": return ""
+    if e.name == "len" and (t == "Str" or (t.len > 2 and t[0] == '[' and t[t.len - 1] == ']')): return "Int"
+    if t in g.structs:
+      for f in g.structs[t].fields:
+        if f.name == e.name: return f.ty + ""
+    return ""
+  if e.k == "index" and e.kids.len == 2:
+    let t = pl_ty(g, e.kids[0], env, depth + 1)
+    if pl_ty(g, e.kids[1], env, depth + 1) != "Int": return ""
+    if t.len > 2 and t[0] == '[' and t[t.len - 1] == ']': return inner_of(t)
+    if t == "Str": return "Byte"
+    return ""
+  if e.k == "un" and e.kids.len == 1:
+    let t = pl_ty(g, e.kids[0], env, depth + 1)
+    if e.op == "-" and (t == "Int" or t == "Float"): return t
+    if e.op == "not" and t == "Bool": return "Bool"
+    return ""
+  if e.k == "bin" and e.kids.len == 2:
+    let a = pl_ty(g, e.kids[0], env, depth + 1)
+    if a == "": return ""
+    let b = pl_ty(g, e.kids[1], env, depth + 1)
+    if b == "": return ""
+    let op = e.op
+    if op == "==" or op == "!=":
+      if a == b and is_scalar(a): return "Bool"
+      if b == "~nil" and a.endswith("?"): return "Bool"
+      return ""
+    if op == "<" or op == "<=" or op == ">" or op == ">=":
+      if a == b and (a == "Int" or a == "Float" or a == "Byte"): return "Bool"
+      return ""
+    if op == "and" or op == "or":
+      if a == "Bool" and b == "Bool": return "Bool"
+      return ""
+    if op == "+" or op == "-" or op == "*" or op == "/" or op == "%":
+      if a == b and (a == "Int" or a == "Float"): return a
+    return ""
+  return ""
+
+fn pl_size(e: Node) -> Int:
+  var n = 1
+  for k in e.kids: n += pl_size(k)
+  return n
+
+# Whether e holds a node of kind k, or a field named name (x.f(...) may be a call of f)
+fn pl_has(e: Node, k: Str, name: Str) -> Bool:
+  if e.k == k or (e.k == "field" and e.name == name): return true
+  for c in e.kids:
+    if pl_has(c, k, name): return true
+  return false
+
+# The names e calls
+fn pl_callees(e: Node, var out: {Str: Bool}):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name": out[e.kids[0].name] = true
+  for c in e.kids: pl_callees(c, &out)
+
+# Whether e calls f, or calls a function whose body calls f (eval(e) calling eval_o(o), which calls
+# eval)
+fn pl_reaches(g: G, items: [Node], e: Node, f: Str) -> Bool:
+  if mentions_name(e, f): return true
+  var callees: {Str: Bool} = {}
+  pl_callees(e, &callees)
+  for h, _ in callees:
+    if h in g.fns:
+      let it = g.fns[h].item
+      if it >= 0 and it < items.len and items[it].k == "fn" and items[it].kids.len >= 2 and mentions_name(items[it].kids[1], f): return true
+  return false
+
+# Calls of f in e made calls of to
+fn pl_rename(var e: Node, f: Str, to: Str):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == f: e.kids[0].name = to + ""
+  for k in 0..e.kids.len:
+    var c = blank_node()
+    swap(&c, &e.kids[k])
+    pl_rename(&c, f, to)
+    swap(&c, &e.kids[k])
+
+# The call f(p1, p2, ...) of the parameters ps
+fn pl_call(var g: G, f: Str, ps: [Param], line: Int) -> Node:
+  var c = synth_node(&g, "call", line)
+  var fnn = synth_node(&g, "name", line)
+  fnn.name = f + ""
+  c.kids.push(fnn)
+  for pa in ps:
+    var a = synth_node(&g, "arg", line)
+    var x = synth_node(&g, "name", line)
+    x.name = pa.name + ""
+    a.kids.push(x)
+    c.kids.push(a)
+  return c
+
+# A body of one statement: return call
+fn pl_ret_block(var g: G, own call: Node, line: Int, ival: Int) -> Node:
+  var b = synth_node(&g, "block", line)
+  b.ival = ival
+  var r = synth_node(&g, "return", line)
+  r.kids.push(call)
+  b.kids.push(r)
+  return b
+
+fn peel_prepare(var g: G, items: [Node]):
+  if g.peel_off or g.lean or g.c_off or g.rep_on or g.index_on: return
+  if g.memo != "" and g.memo != "auto": return
+  var cg: {Str: [Str]} = {}
+  var cg_made = false
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op != "" or it.names.len > 0 or it.kids.len < 2: continue
+    let name = it.name
+    if name == "main" or name.find("__", 0) >= 0 or not (name in g.fns) or name in g.gfn_nodes or name in g.fn_inst: continue
+    if g.fns[name].item != ii or g.fns[name].fails or not is_scalar(g.fns[name].ret): continue
+    if name in g.memo_first or name in g.memo_inv or name in g.jv_callers or name in g.fj_fns or name in g.onecall: continue
+    let ps = copy_params(g.fns[name].params)
+    var env: {Str: Str} = {}
+    var ok = true
+    for pa in ps:
+      if pa.is_var or pa.is_own or pa.is_const: ok = false
+      env[pa.name] = pa.ty + ""
+    if not ok: continue
+    let body = it.kids[1]
+    if body.k != "block" or node_declares(body, name) or pl_has(body, "lambda", name) or pl_has(body, "fnstmt", name): continue
+    # (the prefix: lets of plain values and peelable ifs, up to the last if)
+    var k = 0
+    var end = 0
+    var cost = 0
+    var mi = -1
+    var m_arms: [Int] = []
+    while k < body.kids.len:
+      let s = body.kids[k]
+      if s.k == "let" and s.kids.len == 1 and s.ty == "" and s.names.len == 0:
+        let t = pl_ty(g, s.kids[0], env, 0)
+        if not is_scalar(t): break
+        env[s.name] = t
+        k += 1
+        continue
+      if s.k == "if" and s.op == "" and not s.flag2 and s.kids.len == 2 and s.kids[1].k == "block" and s.kids[1].kids.len == 1:
+        let r = s.kids[1].kids[0]
+        if r.k != "return" or r.kids.len != 1: break
+        if pl_ty(g, s.kids[0], env, 0) != "Bool" or pl_reaches(g, items, r.kids[0], name): break
+        cost += pl_size(s.kids[0]) + pl_size(r.kids[0])
+        k += 1
+        end = k
+        continue
+      # (a match on a plain expression, last: its arms that only return a value without calling f, and
+      # an arm _ calling f__lr in f__lp; f__lr keeps the whole match)
+      if s.k == "match" and not s.flag and s.kids.len >= 3 and pl_ty(g, s.kids[0], env, 0) != "":
+        var arms: [Int] = []
+        var acost = 0
+        for a in 1..s.kids.len:
+          let arm = s.kids[a]
+          if arm.k != "arm" or arm.name == "_" or arm.kids.len == 0 or arm.kids[0].k != "block" or arm.kids[0].kids.len != 1: continue
+          let r = arm.kids[0].kids[0]
+          if r.k != "return" or r.kids.len != 1 or pl_reaches(g, items, r.kids[0], name): continue
+          arms.push(a)
+          acost += pl_size(r.kids[0])
+        if arms.len > 0 and arms.len < s.kids.len - 1:
+          mi = k
+          m_arms = arms
+          cost += acost
+          k += 1
+          end = k
+      break
+    if end == 0 or (end >= body.kids.len and mi < 0) or cost > 48: continue
+    var recurs = false
+    for j in (mi if mi >= 0 else end)..body.kids.len:
+      if pl_reaches(g, items, body.kids[j], name): recurs = true
+    if g.peel_dbg: eprint("peel " + name + " end={end} mi={mi} recurs={recurs} cost={cost}")
+    if not recurs: continue
+    if g.memo == "auto":
+      if not cg_made:
+        swap(&cg, &g.ro[0].unique.memo_cg)
+        if cg.len == 0: cg = memo_calls(g, items)
+        cg_made = true
+      if memo_auto_why(g, items, name, cg) == "": continue
+    let line = body.kids[end].line if end < body.kids.len else body.kids[end - 1].line
+    var lp = copy_node(it)
+    lp.name = name + "__lp"
+    var lb = synth_node(&g, "block", body.line)
+    lb.ival = body.ival
+    for j in 0..end:
+      if j != mi: lb.kids.push(copy_node(body.kids[j]))
+    let lrc = pl_call(&g, name + "__lr", ps, line)
+    if mi >= 0:
+      let m = body.kids[mi]
+      var pm = synth_node(&g, "match", m.line)
+      pm.kids.push(copy_node(m.kids[0]))
+      for a in m_arms: pm.kids.push(copy_node(m.kids[a]))
+      var da = synth_node(&g, "arm", m.line)
+      da.name = "_"
+      da.kids.push(pl_ret_block(&g, lrc, m.line, 0))
+      pm.kids.push(da)
+      lb.kids.push(pm)
+    else:
+      var r = synth_node(&g, "return", line)
+      r.kids.push(lrc)
+      lb.kids.push(r)
+    lp.kids[1] = lb
+    var lr = copy_node(it)
+    lr.name = name + "__lr"
+    var rb = synth_node(&g, "block", body.line)
+    rb.ival = body.ival
+    for j in 0..end:
+      if body.kids[j].k == "let" or j == mi: rb.kids.push(copy_node(body.kids[j]))
+    for j in end..body.kids.len: rb.kids.push(copy_node(body.kids[j]))
+    pl_rename(&rb, name, name + "__lp")
+    lr.kids[1] = rb
+    var st = copy_node(it)
+    let sc = pl_call(&g, name + "__lp", ps, it.line)
+    st.kids[1] = pl_ret_block(&g, sc, it.line, body.ival)
+    g.inst_nodes.push(lp)
+    g.fns[name + "__lp"] = FnInfo(copy_params(ps), g.fns[name].ret + "", false, g.fns[name].line, -g.inst_nodes.len)
+    g.inst_nodes.push(lr)
+    g.fns[name + "__lr"] = FnInfo(copy_params(ps), g.fns[name].ret + "", false, g.fns[name].line, -g.inst_nodes.len)
+    g.peel_stub[name] = st
+    g.peel_of[name + "__lp"] = name + ""
+    g.peel_of[name + "__lr"] = name + ""
+  if cg_made: swap(&cg, &g.ro[0].unique.memo_cg)
+
+# f generated from its peeled form (peel_prepare): f, f__lp (inlined), f__lr
+fn gen_peeled(var g: G, items: [Node], name: Str):
+  g.pre_cur = -1
+  var sn = copy_node(g.peel_stub[name])
+  gen_fn_node(&g, sn, name)
+  gen_fn(&g, items, name + "__lp")
+  let si = g.sigs.len - 1
+  if g.sigs[si].startswith("static "): g.sigs[si] = "static inline __attribute__((always_inline)) " + g.sigs[si][7..g.sigs[si].len]
+  gen_fn(&g, items, name + "__lr")
 
 fn build(var g: G, items: [Node]) -> [Str]:
   # (the analyses only optimizations read: none in a lean build, whose C is plain; each map they fill
@@ -4558,6 +4819,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
   if not g.lean:
     pre_scan(&g, items)
     jv_scan(&g, items)
+    peel_prepare(&g, items)
   if not g.c_off: stack_rec_prepare(&g, items)
   var qi = 0
   g.oc_live = g.oc_mask.len > 0
@@ -8007,6 +8269,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.oc_off = os.env("VU_OC") == "0"
   g.wp_dump = os.env("VU_WPDUMP")
   g.fr_off = os.env("VU_FLD_REST") == "0"
+  g.peel_off = os.env("VU_PEEL") == "0"
+  g.peel_dbg = os.env("VU_PEEL") == "debug"
   # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
   if not versions:
     g.vdepth = 1000

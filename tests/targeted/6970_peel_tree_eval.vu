@@ -1,0 +1,65 @@
+# attack: leaf peeling of a tree evaluator over a list of nodes: leading lets and `if c: return e` cases (a number, a field read through another function, a string node) answered before the call of the rest; the rest's own calls peeled again, a string comparison branch with owned temporaries, short-circuit and/or, and division by zero guarded
+# expect: output 1811 361 -540 ok
+type Nd:
+  kind, l, r, n: Int
+  s: Str
+
+type Rec:
+  a, b: Int
+  name: Str
+
+fn field(f: Int, x: Rec) -> Int:
+  if f == 0: return x.a
+  return x.b
+
+fn text(ns: [Nd], i: Int, x: Rec) -> Str:
+  if ns[i].kind == 2: return ns[i].s + ""
+  return x.name + ""
+
+fn ev(ns: [Nd], i: Int, x: Rec) -> Int:
+  let k = ns[i].kind
+  let n = ns[i].n
+  if k == 0: return n
+  if k == 1: return field(n, x)
+  if k == 2: return ns[i].s.len
+  if k == 3: return 1 if ev(ns, ns[i].l, x) != 0 and ev(ns, ns[i].r, x) != 0 else 0
+  if k == 4: return 1 if ev(ns, ns[i].l, x) != 0 or ev(ns, ns[i].r, x) != 0 else 0
+  if k == 5:
+    let p = text(ns, ns[i].l, x)
+    let q = text(ns, ns[i].r, x)
+    return 1 if p < q else 0
+  let a = ev(ns, ns[i].l, x)
+  let b = ev(ns, ns[i].r, x)
+  if k == 6: return a + b
+  if k == 7: return a - b
+  if b == 0: return 0
+  return a / b
+
+fn main():
+  var ns: [Nd] = []
+  ns.push(Nd(0, 0, 0, 7, ""))       # 0: 7
+  ns.push(Nd(1, 0, 0, 0, ""))       # 1: x.a
+  ns.push(Nd(1, 0, 0, 1, ""))       # 2: x.b
+  ns.push(Nd(6, 1, 2, 0, ""))       # 3: x.a + x.b
+  ns.push(Nd(8, 3, 0, 0, ""))       # 4: (x.a + x.b) / 7
+  ns.push(Nd(2, 0, 0, 0, "kiwi"))   # 5: "kiwi"
+  ns.push(Nd(9, 0, 0, 0, ""))       # 6: x.name
+  ns.push(Nd(5, 6, 5, 0, ""))       # 7: x.name < "kiwi"
+  ns.push(Nd(3, 7, 4, 0, ""))       # 8: 7 and 4
+  ns.push(Nd(7, 0, 2, 0, ""))       # 9: 7 - x.b
+  ns.push(Nd(8, 9, 2, 0, ""))       # 10: (7 - x.b) / x.b, 0 when x.b == 0
+  ns.push(Nd(4, 8, 10, 0, ""))      # 11: 8 or 10
+  ns.push(Nd(6, 5, 11, 0, ""))      # 12: len("kiwi") + 11
+  var s1 = 0
+  var s2 = 0
+  var s3 = 0
+  let names = ["apple", "kiwi", "lime", "fig"]
+  for i in 0..300:
+    let x = Rec(i % 23, i % 5 - 2, names[i % 4])
+    s1 += ev(ns, 4, x) + ev(ns, 12, x)
+    s2 += ev(ns, 11, x) + ev(ns, 8, x)
+    s3 += ev(ns, 10, x) - ev(ns, 9, x) % 3
+  var bad: [Nd] = []
+  bad.push(Nd(6, 0, 5, 0, ""))
+  bad.push(Nd(0, 0, 0, 1, ""))
+  print("{s1} {s2} {s3} " + ("ok" if ev(bad, 1, Rec(0, 0, "")) == 1 else "no"))
