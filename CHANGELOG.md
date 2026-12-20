@@ -223,6 +223,109 @@ DFA run back from the end to find the start and one backtracking run from there 
 reversed DFA over the address costs more than the failed candidates it saves). Checked: run_re.py
 seeds 2 and 3 (3000 each), `--san` seed 5 (600), targeted 6820-6822 and 1051-1053.
 
+**Probe fusion for keys that are fields** (a third push). Probe fusion (one probe for `k in m` then
+`m[k]` in the rest of a block) took only a variable as the key; it now takes a chain of fields of one
+too (`if it.sku not in sku_index: return 4` then `sku_index[it.sku]`, bench/pipeline's validate). A
+write to the chain's variable (any field of it, through `&`, or a method called on it) turns the kept
+entry off, as a write to a key variable did. Pipeline stage 1: 17.19G -> 16.93G (stop-1 cumulative).
+Attack: targeted 6824 (a pass's own entry, the key's field changed directly and through a var
+parameter between the test and the read, the map growing past a rehash, updates in place, an Int key
+field, a removed entry read with .get, two reads in one expression; expected from Python) and 6825 (an
+entry removed between the test and the read must still stop the program). Nothing found. run_targeted.sh: 2391 passed, 0 failed. Breaking the
+check on purpose (writes to the key's variable ignored) fails 6824, and also makes the compiler,
+which uses the fusion on its own source, build a stage that never finishes.
+
+**Loops counting down, checked once** (loop versioning, while_hoist). `while j > lo` (or `lo < j`) that
+reads `xs[j - 1]` or `s[j - 1]` before the pass's only `j -= 1`, with lo left alone and xs not resized,
+now gets the hoisted copy: one test before the loop (`lo >= j`, or `lo >= 0` and `j <= len`), then
+unchecked reads, as `while a < b` reading `xs[a]`/`xs[b]` already had. The read must come before the
+step in the source (node ids; nodes the compiler made are refused), so a read after the step, which can
+be `xs[-1]` on the last pass, stays checked. std/re's reversed-DFA loop (rev_start) is this shape: a
+micro program of 3M rev_start calls 0.77G -> 0.70G; bench/re 18 of 20 patterns 0.1-3.3% fewer
+instructions (`\w+` -3.3%), two +0.1/+0.4%; the pipeline 26.89G -> 26.80G (best of 3). Of 254 other
+programs compiled (bench/workloads, llm, mem and every other bench/*), only bench/re's C changes.
+Attack: targeted 6940 (results against Python, including a second step that is left checked), 6941
+(the step before the read: xs[-1] must stop the program), 6942 (a negative low end), 6943 (a start
+past the string's end), 6944 (a conditional step before the read), 6945 (a list shrunk through a var
+parameter, a step of 2, a reassigned counter). Breaking the pre-test (one past each end) or the order
+rule on purpose fails 6941-6943 under the sanitizer builds the targeted suite uses. Nothing found in
+the change itself.
+
+**Drops without the stack check, where nothing can nest.** Dropping an optional box or a list of
+owned items went through VU_NEST, the check that turns a drop deeper than 64 KB of stack into a later
+one (so a million-long linked list can't overflow it): a thread-local load, a stack-pointer compare
+and two stores, 19 instructions a drop in a micro program. It is now left out when the type can't
+hold another of itself (drop_flat in c5_build.vu): only Strs, lists, optionals and maps of such, and
+structs and enums of them with no cycle among their types; anything else (closures, channels, Shared
+values, interfaces, C handles) keeps it. Such a drop nests a bounded depth however big the value. A
+`Match?` from std/re is one: a micro program of 3M `re.fullmatch` calls 1.046G -> 1.019G; the
+pipeline 26.82G -> 26.73G (best of 3, load 90-120). bench/workloads, llm and mem (34 programs whose C
+changed, instructions): par_tasks -9.4%, mem/rays -2.0%, the rest within the noise this machine
+shows for one program run twice (up to +-7% on the small llm programs, whose counts are mostly
+start-up). Attack: targeted 6946, chains 100000 deep through an optional field, a list, a map value,
+an enum payload, two structs holding each other and a generic struct, with flat parts in every node,
+dropped in main and 1000000 deep in a task (an 8 MB stack). Taking the check out of the chain's own
+drop in the C makes the task's drop overflow the stack ("panic: stack overflow"), so the test sees a
+type wrongly called flat. Nothing found.
+
+**std/re: search and fullmatch go straight to their usual way.** `re.search` and `re.fullmatch` called
+search_from, a 700-node function that tests a dozen cases before it picks one; its prologue alone saved 12
+registers. Now they check the common cases first: fullmatch with the DFAs runs rev_start itself
+(then the Match, or with_groups), and search of a short text with groups calls bt_search itself, the
+same tests search_from makes in the same order. Anything else still goes through search_from. A micro
+program of 3M fullmatch calls (`[A-Z]{2}-[0-9]{5}`): 1.020G -> 0.880G; 1M address searches 3.05G ->
+3.02G; the pipeline 26.73G -> 26.60G. Attack: targeted 6947, 12 patterns (groups that are fixed, whole,
+nested, optional or alternatives; ^, $ and \b) on texts of 0 to 6000 bytes in 5 alphabets (one
+non-ASCII), every search and fullmatch span and group hashed against Python's re (re.ASCII, as the spec
+says); run_re and run_re_inner against Python. Breaking the new paths (bt_search anchored, rev_start's
+answer taken as found when it is past 0) fails 6947. Passing with_groups `full` false instead of true
+was not caught: it only matters for a match too long for the backtracker (the VM's fallback), which
+6947 doesn't reach.
+
+**Optional structs into the caller's slot.** `if m = f(...)` (or `while`), where f returns an optional
+struct, got a box from f's thread-local free list and gave it back after the block. Now the caller
+declares the struct zeroed in its frame and calls f's copy fn_f__o with its address: a return of a
+struct made there writes it into the slot (no box), a return of another such function's call passes
+the slot on, and anything else (a local, a parameter's copy) moves its box's contents into the slot and
+releases the box. The slot is the hidden variable that owns the result and is dropped as a struct after
+the block; m points into it as it pointed into the box, and a binding is never moved, so nothing else
+can own it. Only for structs whose zeroed value drops to nothing (Strs, lists, optionals, structs and
+enums with no cycle and no map: what a nil result leaves there is dropped as it is), functions that
+don't fail, aren't generic or C, and are at most 200 nodes (os_prepare: the copy is a second copy of
+the function; std/re's vm_search and search_from stay out). A box the copy returns anyway is moved in by
+the caller too. The pipeline 26.60G -> 26.49G (re.search, re.fullmatch and the JSON decoder's
+parse_line); the micro program's 3M fullmatch calls 0.880G -> 0.799G and 1M searches 3.02G -> 3.01G. Of the other 218 bench programs
+only the pipeline uses it (their C is the same but for file paths). Attack: targeted 6948 (every kind
+of return; if, if var changing it in place, while, with a condition, else, break, continue; nested
+and recursive; in a task and a par loop; Strs, lists, an optional struct and an enum inside; against
+Python), 6949 (copied out into a list, an outer variable and a return; a generic struct; a method-style
+call; a closure reading the binding; the same function in its own argument), memory/opt_struct_slot
+(80 rounds of 4000 calls on the main thread and in a par loop: resident memory must not grow). Taking
+out both moves of a returned box into the slot made memory/opt_struct_slot grow from 30 MB to 378 MB
+(the leak; this Mac's sanitizers have no LeakSanitizer); declaring the slot without zeroing it made 6948
+crash under ASan. Nothing found in the change itself.
+
+**6439 under gcc's AddressSanitizer: held list parameters off the fake stack.** On Linux arm64 CI
+(Ubuntu gcc, whose ASan has detect_stack_use_after_return on by default) 6439 took 245 s instead of
+main's 42 (limit 120), most of it in `__asan::FakeStack::Allocate` under std/re's closure2. std/re's
+closure2, st_add and build_dfa were the same as main's; the change was the compiler's held parameter
+headers (param_hdrs: a read-only list parameter's header copied into a local `vp_xs`). gcc's ASan gives
+such a local a frame of its own as soon as its address reaches anything, even an inline accessor
+(`vu_at_(&vp_prog, i)`) or a recursive call (`closure2(&vp_prog, ...)`), and with the check on that
+frame is on the fake stack, at every level of the recursion (gcc-14 -O2 -fsanitize=address -S: closure2
+and closure called `__asan_stack_malloc_1`, main's didn't). Now (1) a held parameter lent to a call
+passes the parameter's own pointer (the same header: nothing can change it while the function runs), in
+every build, and (2) under gcc's ASan (`__SANITIZE_ADDRESS__`) the name is a macro for the parameter's
+header instead of a copy (`#define vp_xs (*v_xs)`, undefined at the function's end); clang keeps the
+copy in registers once the accessor is inlined and is unchanged. With gcc-14 -S the std/re functions
+that allocate fake frames are main's again, but for new functions that don't recurse (bt_run, bt_work,
+with_groups, inner_literal, ascii_masks). This Mac's clang never showed the slowdown (--san 6439 with
+detect_stack_use_after_return=1: main 85.0G instructions, the branch before 84.4G), so the Linux time is
+not measured here. Attack: targeted 6950 (held lists lent on: recursion with the two lists swapped, a
+tree walk 50,000 deep, a reader beside a closure and a nested function, against Python); the C under
+gcc-14 -fsanitize=address with the gate's warning flags warns about nothing new (its 5 warnings are the
+runtime's, on main too). targeted 2483/0, run_re 3102/0, run_re_inner 3812/0.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19

@@ -1,0 +1,55 @@
+# attack: held list parameter headers lent on to calls (recursion with the lists swapped, a tree walk 50,000 deep, a held list passed to a non-recursive reader, beside a closure and a nested function): the caller's pointer goes on, and gcc's AddressSanitizer builds read the parameter itself
+# expect: output 59867 47 186 727 162 1250008333
+type Node:
+  l: Int
+  r: Int
+  v: Int
+
+fn walk(nodes: [Node], i: Int, depth: Int) -> Int:
+  if i < 0: return 0
+  let n = nodes[i]
+  return n.v * depth + walk(nodes, n.l, depth + 1) + walk(nodes, n.r, depth + 1)
+
+fn two(xs: [Int], ys: [Int], k: Int) -> Int:
+  if k == 0: return xs[0] - ys[0]
+  if k % 2 == 1: return xs[k % xs.len] + two(ys, xs, k - 1)
+  return ys[k % ys.len] * 2 + two(xs, ys, k - 1)
+
+fn with_lambda(xs: [Int], m: Int) -> Int:
+  let f = fn(i: Int) => xs[i] * m
+  var s = 0
+  for i in 0..xs.len: s += f(i) + xs[i]
+  fn inner(ys: [Int], j: Int) -> Int:
+    var t = 0
+    for q in 0..j + 1: t += ys[q]
+    return t + sum_of(ys)
+  return s + inner(xs, xs.len - 1)
+
+fn sum_of(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn lend(xs: [Int], n: Int) -> Int:
+  if n == 0: return sum_of(xs) + xs[0]
+  return xs[n % xs.len] + lend(xs, n - 1) + sum_of(xs)
+
+fn chain(xs: [Int], i: Int) -> Int:
+  var t = 0
+  var j = i
+  while j < xs.len:
+    t += xs[j]
+    j += 1
+  return t + (chain(xs, i + 1) if i + 1 < xs.len else 0)
+
+fn main():
+  var nodes: [Node] = []
+  for i in 0..2000:
+    let l = 2 * i + 1 if 2 * i + 1 < 2000 else -1
+    let r = 2 * i + 2 if 2 * i + 2 < 2000 else -1
+    nodes.push(Node(l, r, i % 7))
+  let xs = [3, 1, 4, 1, 5, 9, 2, 6]
+  let ys = [2, 7, 1, 8, 2, 8]
+  var deep: [Node] = []
+  for i in 0..50000: deep.push(Node(i + 1 if i + 1 < 50000 else -1, -1, i % 3))
+  print("{walk(nodes, 0, 1)} {two(xs, ys, 9)} {with_lambda(xs, 3)} {lend(xs, 20)} {chain(xs, 0)} {walk(deep, 0, 1)}")
