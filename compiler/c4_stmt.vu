@@ -3330,6 +3330,9 @@ fn s_let(var g: G, n: Node) -> Bool:
       g.str_seed = "vu_spare_take_str(&" + g.vars[spare].cname + ")"
       g.str_seed_id = e.id
       g.str_seed_used = false
+    # (a var the function appends to, made from an interpolation: room for as much again, which its
+    # first append would grow to anyway, without that growth's copy)
+    elif n.flag and e.k == "str" and n.name in g.app_vars and not g.lean: g.str_slack_id = e.id
     if not n.flag and n.id in g.rgn_ok and e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.fns:
       rb = rgn_pick(&g, e, ty if ty != "" else g.fns[e.kids[0].name].ret)
       if rb != "": rspec = g.rgn_spec + ""
@@ -3341,6 +3344,7 @@ fn s_let(var g: G, n: Node) -> Bool:
       g.hold_got_o = []
       g.hold_got_p = ""
     c = stmt_value(&g, e, ty)
+    g.str_slack_id = 0
     g.hold_lit = 0
     if hold and g.hold_got_f.len > 0: hold_pending = true
     g.rgn_at = 0
@@ -12077,8 +12081,8 @@ fn interp_stmts(var g: G, rhs: Node, target: Str, plain: [Bool]) -> [Str]:
 fn append_run(var g: G, rhs: Node, lo: Int, hi: Int, target: Str) -> Str:
   let nv = tmp(&g)
   let r = sized_run(&g, rhs, lo, hi, target, nv)
-  if r[0] == "": return "{{ " + r[1] + " vu_str_reserve(&" + target + ", " + nv + "); " + r[2] + " }}"
-  return "({{ " + r[0] + r[1] + " vu_str_reserve(&" + target + ", " + nv + "); " + r[2] + r[3] + "; }});"
+  if r[0] == "": return "{{ " + r[1] + " vu_str_room(&" + target + ", " + nv + "); " + r[2] + " }}"
+  return "({{ " + r[0] + r[1] + " vu_str_room(&" + target + ", " + nv + "); " + r[2] + r[3] + "; }});"
 
 # s += "...{x}..." of at least 8 pieces, every one text or a plain Str (append_interp): one call with the pieces in a
 # constant table (text, or which Str argument) and the distinct Strs in a list, instead of each piece's

@@ -1,0 +1,27 @@
+# attack: the first append to an empty or literal string taking room for twice what it holds: pieces of 1 to 70 bytes (around the 64-byte limit), a literal start, a template's copy appending into an empty string, strings kept in a list and compared after
+# expect: output 6688 16 16 012345678910. lit100123456789[10:100][11:121]
+fn cell(i: Int) -> Str:
+  return "[{i}:{i * i}]"
+
+fn main():
+  var keep: [Str] = []
+  var tot = 0
+  for n in 0..71:
+    var w = ""
+    for k in 0..n: w += "{k % 10}"
+    var a = ""
+    a += "{w}{n}"
+    a += "."
+    var b = "lit"
+    b += "{n}{w}"
+    var c = ""
+    c += cell(n)
+    c += cell(n + 1)
+    tot += a.len + b.len + c.len
+    if n % 10 == 0:
+      keep.push(a)
+      keep.push(b + c)
+  var same = 0
+  for k in 0..keep.len:
+    if keep[k] == keep[k] + "": same += 1
+  print("{tot} {keep.len} {same} {keep[2]} {keep[3]}")
