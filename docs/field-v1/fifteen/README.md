@@ -137,3 +137,17 @@ The geometric mean change was -3.5% for Vu and +0.2% for Rust. The Vu/Rust ratio
 ## Validation
 
 Each round reached a self-hosting fixed point. The final rebuild produced 477,127 lines of C. In the first five rounds, 13 targeted tests passed initially and 43 passed on a second run with additional cases. The combined candidate passed all 50 selected tests on macOS, including 23 new cases. The tests use ASan and UBSan. GCC 14 accepted the generated C for all 23 under the differential warning flags. The macOS toolchain warned that it was overriding the deployment target. A separate program echoed 13 binary inputs from 0 to 3,145,729 bytes exactly in both default and sanitizer builds. All three field protocol tests passed.
+
+### Linux gate
+
+The full gate on Ubuntu 24.04 arm64 **did not pass**. It ran on an isolated archive of the compiler revision with GCC, Python 3.13 and skips disallowed. All 2,515 targeted tests passed, 1,532 differential builds matched with no C warnings and all 300 loop tests passed. Five suites failed on the first run.
+
+| Suite | Follow-up |
+|---|---|
+| Split builds | The first parallel build of `ts/vlint.vu` reported different stderr. The isolated suite passed 2,630/2,630. Two further parallel and two sequential builds produced identical C. The cause of the initial discrepancy is unknown. |
+| MCP fetch | The reference server failed to render prompts. The entire suite passed in a fresh container. |
+| MCP SQLite | The Python reference used SQLite 3.55.0 and Vu used 3.45.1. The suite passed with both on 3.45.1. |
+| ARM64 | The debug build of `6749_medium_churn_threads.vu` exceeded the 120-second QEMU limit. With a longer timeout, the candidate and previous compiler produced the expected `140676562` in 184.61 and 185.53 seconds respectively. The same binaries ran natively in 12.95 and 12.92 seconds. The gate timeout remains unchanged. |
+| Self-host | `r22_13_chain_20000.vu` hit a stack overflow in both parser modes with GCC on Linux. The previous compiler reproduced both failures. A Clang retry completed the checks but failed the output comparison. On macOS both parser modes passed the check. This Linux failure remains unresolved. |
+
+The benchmark runner, split, flags, fixtures and programs are unchanged. The gate was run locally in Docker. No hosted CI run was requested.
