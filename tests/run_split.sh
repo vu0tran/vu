@@ -46,7 +46,11 @@ one() {  # a program: the same with and without splitting
     [ "$(head -1 "$d/off.err" | tr -d 0-9)" = "$(head -1 "$d/on.err" | tr -d 0-9)" ] && same_err=0
     cp "$d/off.out" "$d/on.out"
   fi
-  if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')"; fi
+  # (when the two sides' stderr differ, both's first 200 bytes on the FAIL line, which is the line the
+  # suite reports: a failure seen once, as 1348's in the 40-line parts, shows its text in CI's log)
+  errs=""
+  [ $same_err -ne 0 ] && errs=" // off.err: $(head -c 200 "$d/off.err" | tr '\n' ' ') // on.err: $(head -c 200 "$d/on.err" | tr '\n' ' ')"
+  if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')$errs"; fi
 }
 export -f one; export VU RUNOPT SPLIT_LINES
 # SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith, and every Nth of the checks

@@ -516,6 +516,11 @@ fn node_names_len(e: Node) -> Bool:
     if node_names_len(c): return true
   return false
 
+# The names e appends to with +=, into out (gen_fn_node's app_vars)
+fn app_scan(e: Node, var out: {Str: Bool}):
+  if e.k == "assign" and e.op == "+=" and e.kids.len == 2 and e.kids[0].k == "name": out[e.kids[0].name] = true
+  for k in e.kids: app_scan(k, &out)
+
 fn gen_fn_node(var g: G, node: Node, name: Str):
   # (the facts pre_scan found for this function, when build's queue generates it: -1 otherwise, and for
   # the copies and functions this one makes)
@@ -556,6 +561,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   else: jview_scan(&g, node, params)
   g.scopes = []
   g.live = {}
+  var am: {Str: Bool} = {}
+  app_scan(node.kids[1], &am)
+  var s_app = am
+  swap(&s_app, &g.app_vars)
   push_scope(&g, false)
   declare_consts(&g, node.kids[1])
   if not g.lean:
@@ -720,6 +729,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fcur = s_fcur
   g.fseq = s_fseq
   g.rpn = s_rpn
+  swap(&s_app, &g.app_vars)
   swap(&s_hdr, &g.hdr_orig)
   # (vu check throws the C away, never reading a function's body: the lines aren't joined)
   if g.c_off:
