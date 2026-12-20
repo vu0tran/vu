@@ -346,6 +346,8 @@ type G:
   ecache: {Int: Bool} = {}
   boxed: {Str: Bool} = {}
   enum_size: {Str: Int} = {}
+  enum_align: {Str: Int} = {}
+  enum_niche: {Str: Str} = {}   # an enum whose tag is kept in a Str's or list's capacity: "D|.f_s" (its one variant holding it, the path to it: plan_box)
   lines: [Str] = []
   ind: Int = 0
   scopes: [Scope] = []
@@ -2115,11 +2117,12 @@ fn calign(g: G, t: Str) -> Int:
   if t == "Int32": return 4
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(g, t): return calign(g, inner_of(t))
   if k == "struct":
     return layout_align(g, struct_ctys(g, t))
   if k == "enum":
-    if g.enum_size[t] > 4: return 8
-    return 4
+    if t in g.enum_align: return g.enum_align[t]
+    return 8
   return 8
 
 # A struct's field types as C lays them out: Int32 for the Int fields kept in 4 bytes.
@@ -2170,8 +2173,116 @@ fn plan_box(var g: G, n: Str):
           sizes[k] = 8
     var biggest = 0
     for s in sizes: biggest = max(biggest, s)
-    if biggest == 0: g.enum_size[n] = 4
-    else: g.enum_size[n] = (8 + biggest + 7) / 8 * 8
+    # The payloads' alignment (8 with a box's pointer)
+    var al = 1
+    for k in 0..sizes.len:
+      if boxed_key(n, k) in g.boxed: al = 8
+      else:
+        for f in g.enums[n].variants[k].fields: al = max(al, calign(g, f.ty))
+    # The tag: in a Str's or list's capacity when one variant holds one and every other variant's
+    # payload fits before it (a niche, as Rust's Option<String>: niche_at); otherwise a field of its own
+    # in front of the payloads: one byte (two past 256 variants), widened to their alignment (etag_ty).
+    let nk = niche_at(g, n, sizes)
+    if nk != "":
+      g.enum_niche[n] = nk
+      g.enum_size[n] = (biggest + 7) / 8 * 8
+      g.enum_align[n] = 8
+      return
+    let ts = etag_size(g, n)
+    let a = max(al, ts)
+    g.enum_align[n] = a
+    if biggest == 0: g.enum_size[n] = ts
+    else: g.enum_size[n] = ((ts + al - 1) / al * al + (biggest + al - 1) / al * al + a - 1) / a * a
+
+# The variant whose Str or list capacity can hold enum n's tag, and the path to that capacity
+# ("D|.f_s.cap"), or "". The capacity of a Str is >= -1, or below -1 for a stack buffer (-cap - 1
+# bytes, at most a few KB); a list's is >= 0: so -(k + 2) << 32, for another variant k (its high half
+# -(k + 2), its low half 0: a buffer of over 4 GB), is never one. A variant is told by the high half
+# alone: one 32-bit load and a compare with a small constant. Variant D's payload is kept in place and
+# holds the Str (or a struct holding one, by value); every other variant's payload is at most 16 bytes,
+# so it ends before the capacity (at 16 or more into D's payload: build_c checks it with a
+# _Static_assert), and writing it can't change the tag. A zeroed value (a moved-out one) reads as D
+# holding an empty Str or list, which its drop frees as nothing.
+fn niche_at(g: G, n: Str, sizes: [Int]) -> Str:
+  if g.enums[n].copy: return ""
+  let nv = g.enums[n].variants.len
+  for d in 0..nv:
+    if boxed_key(n, d) in g.boxed: continue
+    let path = niche_path(g, g.enums[n].variants[d].fields, 0)
+    if path == "": continue
+    var fits = true
+    for k in 0..nv:
+      if k != d and sizes[k] > 16: fits = false
+    if fits: return "{d}|" + path
+  return ""
+
+fn niche_path(g: G, fs: [Fld], depth: Int) -> Str:
+  if depth > 4: return ""
+  for f in fs:
+    let k = tkind(g, f.ty)
+    if k == "str" or k == "list": return "." + cf(f.name) + ".cap"
+    if k == "struct" and not g.structs[f.ty].copy:
+      var sub: [Fld] = []
+      for sf in g.structs[f.ty].fields:
+        if not is_n32(g, f.ty, sf.name): sub.push(Fld(sf.name, sf.ty))
+      let p = niche_path(g, sub, depth + 1)
+      if p != "": return "." + cf(f.name) + p
+  return ""
+
+fn etag_size(g: G, en: Str) -> Int:
+  if g.enums[en].variants.len > 256: return 2
+  return 1
+
+# The tag's C type: as wide as the payloads' alignment (at least etag_size), so no padding is left
+# between it and them. A byte tag before 8-byte payloads made clang write the padding of every new value
+# apart from its tag (bench/mem/expr: 3.9% more instructions); a word is one store with them.
+fn etag_ty(g: G, en: Str) -> Str:
+  let a = g.enum_align[en]
+  if a >= 8: return "uint64_t"
+  if a >= 4: return "uint32_t"
+  if a >= 2: return "uint16_t"
+  return "uint8_t"
+
+fn niche_d(g: G, en: Str) -> Int:
+  let nk = g.enum_niche[en]
+  return int(nk[0..find_byte(nk, '|', 0)]) else 0
+
+fn niche_cap(g: G, en: Str) -> Str:
+  let nk = g.enum_niche[en]
+  return ".u.v{niche_d(g, en)}" + nk[find_byte(nk, '|', 0) + 1..nk.len]
+
+# The variant number of the enum ptr points to, in C
+fn etag(g: G, en: Str, ptr: Str) -> Str:
+  if en in g.enum_niche: return "vu_etag_" + en + "(" + ptr + ")"
+  return "(" + ptr + ")->tag"
+
+# Whether the enum ptr points to is variant k, in C
+fn etag_is(g: G, en: Str, ptr: Str, k: Int) -> Str:
+  if not (en in g.enum_niche): return "(" + ptr + ")->tag == {k}"
+  if g.enums[en].variants.len == 1: return "1"
+  let hi = "(uint32_t)((uint64_t)(" + ptr + ")->" + niche_cap(g, en)[1..niche_cap(g, en).len] + " >> 32)"
+  if k == niche_d(g, en): return "0xFFFFFFFEu - " + hi + " >= {g.enums[en].variants.len}u"
+  return hi + " == 0xFFFFFFFEu - {k}u"
+
+# Variant k of enum en, in C: inits is its payload's initializer list, or for a boxed variant the box's
+# pointer ("" when it holds nothing). Another variant than the niche's (niche_at) zeroes the whole value
+# through the niche's payload (the largest), writes its own and then the tag into the capacity.
+fn elit(g: G, en: Str, k: Int, inits: Str) -> Str:
+  let bx = boxed_key(en, k) in g.boxed
+  var init = ""
+  if g.enums[en].variants[k].fields.len > 0:
+    if bx: init = ".u.b{k} = " + inits
+    else: init = ".u.v{k} = {{" + inits + "}}"
+  if not (en in g.enum_niche):
+    if init == "": return "((T_" + en + "){{.tag = {k}}})"
+    return "((T_" + en + "){{.tag = {k}, " + init + "}})"
+  let d = niche_d(g, en)
+  if k == d: return "((T_" + en + "){{" + init + "}})"
+  var s = "({{ T_" + en + " vu_el_; __builtin_memset(&vu_el_, 0, sizeof vu_el_); "
+  if init != "":
+    if bx: s = s + "vu_el_.u.b{k} = " + inits + "; "
+    else: s = s + "__typeof__(vu_el_.u.v{k}) vu_ep_ = {{" + inits + "}}; vu_el_.u.v{k} = vu_ep_; "
+  return s + "vu_el_" + niche_cap(g, en) + " = -{k + 2}LL * 4294967296LL; vu_el_; }})"
 
 fn payload(g: G, en: Str, k: Int, ptr: Str) -> Str:
   if boxed_key(en, k) in g.boxed: return ptr + "->u.b{k}->"

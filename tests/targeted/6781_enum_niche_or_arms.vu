@@ -1,0 +1,36 @@
+# attack: arms of several variants that bind the same name in a niche enum (the field chosen by a tag test on the capacity), including the Str variant itself with another Str-less arm, and a '_' arm after them
+# expect: output 983674303 40970
+type K:
+  A(n: Int)
+  Txt(s: Str)
+  B(n: Int)
+  C(n: Int, m: Int)
+  Z
+
+fn v(k: K) -> Int:
+  match k:
+    A(n), B(n): return n * 2
+    C(n, _): return n * 3
+    Txt(s): return s.len
+    Z: return -7
+
+fn w(k: K) -> Int:
+  match k:
+    A(n), B(n), C(n, _): return n
+    _: return 1000
+
+fn main():
+  var ks: [K] = []
+  for i in 0..100:
+    let r = i % 5
+    if r == 0: ks.push(A(i))
+    elif r == 1: ks.push(Txt("s" + "{i}"))
+    elif r == 2: ks.push(B(-i))
+    elif r == 3: ks.push(C(i, i * i))
+    else: ks.push(Z)
+  var t = 0
+  var u = 0
+  for k in ks:
+    t = (t * 13 + v(k)) % 1000000007
+    u += w(k)
+  print("{t} {u}")

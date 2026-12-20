@@ -5549,6 +5549,8 @@ type G:
   ecache: {Int: Bool} = {}
   boxed: {Str: Bool} = {}
   enum_size: {Str: Int} = {}
+  enum_align: {Str: Int} = {}
+  enum_niche: {Str: Str} = {}   # an enum whose tag is kept in a Str's or list's capacity: "D|.f_s" (its one variant holding it, the path to it: plan_box)
   lines: [Str] = []
   ind: Int = 0
   scopes: [Scope] = []
@@ -7318,11 +7320,12 @@ fn calign(g: G, t: Str) -> Int:
   if t == "Int32": return 4
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(g, t): return calign(g, inner_of(t))
   if k == "struct":
     return layout_align(g, struct_ctys(g, t))
   if k == "enum":
-    if g.enum_size[t] > 4: return 8
-    return 4
+    if t in g.enum_align: return g.enum_align[t]
+    return 8
   return 8
 
 # A struct's field types as C lays them out: Int32 for the Int fields kept in 4 bytes.
@@ -7373,8 +7376,116 @@ fn plan_box(var g: G, n: Str):
           sizes[k] = 8
     var biggest = 0
     for s in sizes: biggest = max(biggest, s)
-    if biggest == 0: g.enum_size[n] = 4
-    else: g.enum_size[n] = (8 + biggest + 7) / 8 * 8
+    # The payloads' alignment (8 with a box's pointer)
+    var al = 1
+    for k in 0..sizes.len:
+      if boxed_key(n, k) in g.boxed: al = 8
+      else:
+        for f in g.enums[n].variants[k].fields: al = max(al, calign(g, f.ty))
+    # The tag: in a Str's or list's capacity when one variant holds one and every other variant's
+    # payload fits before it (a niche, as Rust's Option<String>: niche_at); otherwise a field of its own
+    # in front of the payloads: one byte (two past 256 variants), widened to their alignment (etag_ty).
+    let nk = niche_at(g, n, sizes)
+    if nk != "":
+      g.enum_niche[n] = nk
+      g.enum_size[n] = (biggest + 7) / 8 * 8
+      g.enum_align[n] = 8
+      return
+    let ts = etag_size(g, n)
+    let a = max(al, ts)
+    g.enum_align[n] = a
+    if biggest == 0: g.enum_size[n] = ts
+    else: g.enum_size[n] = ((ts + al - 1) / al * al + (biggest + al - 1) / al * al + a - 1) / a * a
+
+# The variant whose Str or list capacity can hold enum n's tag, and the path to that capacity
+# ("D|.f_s.cap"), or "". The capacity of a Str is >= -1, or below -1 for a stack buffer (-cap - 1
+# bytes, at most a few KB); a list's is >= 0: so -(k + 2) << 32, for another variant k (its high half
+# -(k + 2), its low half 0: a buffer of over 4 GB), is never one. A variant is told by the high half
+# alone: one 32-bit load and a compare with a small constant. Variant D's payload is kept in place and
+# holds the Str (or a struct holding one, by value); every other variant's payload is at most 16 bytes,
+# so it ends before the capacity (at 16 or more into D's payload: build_c checks it with a
+# _Static_assert), and writing it can't change the tag. A zeroed value (a moved-out one) reads as D
+# holding an empty Str or list, which its drop frees as nothing.
+fn niche_at(g: G, n: Str, sizes: [Int]) -> Str:
+  if g.enums[n].copy: return ""
+  let nv = g.enums[n].variants.len
+  for d in 0..nv:
+    if boxed_key(n, d) in g.boxed: continue
+    let path = niche_path(g, g.enums[n].variants[d].fields, 0)
+    if path == "": continue
+    var fits = true
+    for k in 0..nv:
+      if k != d and sizes[k] > 16: fits = false
+    if fits: return "{d}|" + path
+  return ""
+
+fn niche_path(g: G, fs: [Fld], depth: Int) -> Str:
+  if depth > 4: return ""
+  for f in fs:
+    let k = tkind(g, f.ty)
+    if k == "str" or k == "list": return "." + cf(f.name) + ".cap"
+    if k == "struct" and not g.structs[f.ty].copy:
+      var sub: [Fld] = []
+      for sf in g.structs[f.ty].fields:
+        if not is_n32(g, f.ty, sf.name): sub.push(Fld(sf.name, sf.ty))
+      let p = niche_path(g, sub, depth + 1)
+      if p != "": return "." + cf(f.name) + p
+  return ""
+
+fn etag_size(g: G, en: Str) -> Int:
+  if g.enums[en].variants.len > 256: return 2
+  return 1
+
+# The tag's C type: as wide as the payloads' alignment (at least etag_size), so no padding is left
+# between it and them. A byte tag before 8-byte payloads made clang write the padding of every new value
+# apart from its tag (bench/mem/expr: 3.9% more instructions); a word is one store with them.
+fn etag_ty(g: G, en: Str) -> Str:
+  let a = g.enum_align[en]
+  if a >= 8: return "uint64_t"
+  if a >= 4: return "uint32_t"
+  if a >= 2: return "uint16_t"
+  return "uint8_t"
+
+fn niche_d(g: G, en: Str) -> Int:
+  let nk = g.enum_niche[en]
+  return int(nk[0..find_byte(nk, '|', 0)]) else 0
+
+fn niche_cap(g: G, en: Str) -> Str:
+  let nk = g.enum_niche[en]
+  return ".u.v{niche_d(g, en)}" + nk[find_byte(nk, '|', 0) + 1..nk.len]
+
+# The variant number of the enum ptr points to, in C
+fn etag(g: G, en: Str, ptr: Str) -> Str:
+  if en in g.enum_niche: return "vu_etag_" + en + "(" + ptr + ")"
+  return "(" + ptr + ")->tag"
+
+# Whether the enum ptr points to is variant k, in C
+fn etag_is(g: G, en: Str, ptr: Str, k: Int) -> Str:
+  if not (en in g.enum_niche): return "(" + ptr + ")->tag == {k}"
+  if g.enums[en].variants.len == 1: return "1"
+  let hi = "(uint32_t)((uint64_t)(" + ptr + ")->" + niche_cap(g, en)[1..niche_cap(g, en).len] + " >> 32)"
+  if k == niche_d(g, en): return "0xFFFFFFFEu - " + hi + " >= {g.enums[en].variants.len}u"
+  return hi + " == 0xFFFFFFFEu - {k}u"
+
+# Variant k of enum en, in C: inits is its payload's initializer list, or for a boxed variant the box's
+# pointer ("" when it holds nothing). Another variant than the niche's (niche_at) zeroes the whole value
+# through the niche's payload (the largest), writes its own and then the tag into the capacity.
+fn elit(g: G, en: Str, k: Int, inits: Str) -> Str:
+  let bx = boxed_key(en, k) in g.boxed
+  var init = ""
+  if g.enums[en].variants[k].fields.len > 0:
+    if bx: init = ".u.b{k} = " + inits
+    else: init = ".u.v{k} = {{" + inits + "}}"
+  if not (en in g.enum_niche):
+    if init == "": return "((T_" + en + "){{.tag = {k}}})"
+    return "((T_" + en + "){{.tag = {k}, " + init + "}})"
+  let d = niche_d(g, en)
+  if k == d: return "((T_" + en + "){{" + init + "}})"
+  var s = "({{ T_" + en + " vu_el_; __builtin_memset(&vu_el_, 0, sizeof vu_el_); "
+  if init != "":
+    if bx: s = s + "vu_el_.u.b{k} = " + inits + "; "
+    else: s = s + "__typeof__(vu_el_.u.v{k}) vu_ep_ = {{" + inits + "}}; vu_el_.u.v{k} = vu_ep_; "
+  return s + "vu_el_" + niche_cap(g, en) + " = -{k + 2}LL * 4294967296LL; vu_el_; }})"
 
 fn payload(g: G, en: Str, k: Int, ptr: Str) -> Str:
   if boxed_key(en, k) in g.boxed: return ptr + "->u.b{k}->"
@@ -8881,7 +8992,7 @@ fn g_name(var g: G, e: Node, expect: Str) -> CT:
     let k = variant_index(g, en, e.name)
     if g.enums[en].variants[k].fields.len > 0:
       err(g, e.line, disp(e.name) + " holds values; create it with " + disp(e.name) + "(...)")
-    return CT("((T_" + en + "){{.tag = {k}}})", en)
+    return CT(elit(g, en, k, ""), en)
   if e.name in g.enums or (e.name in g.gtype_nodes and g.gtype_nodes[e.name].k == "enum"): err(g, e.line, "'" + disp(e.name) + "' is an enum type; use one of its variants")
   if e.name in g.ro[0].value.str_consts:
     let lit = copy_node(g.ro[0].value.str_consts[e.name])
@@ -10870,9 +10981,9 @@ fn construct_variant(var g: G, e: Node, vname: Str, expect: Str) -> CT:
   let fi = field_inits(&g, e, vname, fields)
   var lit = ""
   if boxed_key(en, k) in g.boxed:
-    lit = "((T_" + en + "){{.tag = {k}, .u.b{k} = vu_box_{k}_" + en + "((T_{k}_" + en + "){{" + join(fi.inits, ", ") + "}})}})"
+    lit = elit(g, en, k, "vu_box_{k}_" + en + "((T_{k}_" + en + "){{" + join(fi.inits, ", ") + "}})")
   else:
-    lit = "((T_" + en + "){{.tag = {k}, .u.v{k} = {{" + join(fi.inits, ", ") + "}}}})"
+    lit = elit(g, en, k, join(fi.inits, ", "))
   if fi.pre.len > 0: lit = "({{ " + join(fi.pre, " ") + " " + lit + "; }})"
   return CT(lit, en)
 
@@ -11591,7 +11702,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
       # a small plain struct: copied into a local at entry, so the C compiler can keep its fields in
       # registers (read through the pointer, a comparison closure branched on loads it couldn't move:
       # bench/design/hof2 0.42 s -> 0.32 s)
-      pcopies.push("    const " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
+      pcopies.push("    " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
       let cv = new_var(&g, pname, t, "vl_" + pname, "param", false, false, e.kids[0].kids[i].line)
       declare(&g, cv)
       continue
@@ -15354,7 +15465,7 @@ fn jenc(g: G, t: Str) -> Str:
       cases.push("case {kk}: vu_jcat(o, " + jlit(json_str(name)) + "); break;")
     else:
       cases.push("case {kk}: vu_jcat(o, " + jlit("{{" + json_str(name) + ":") + "); " + jenc_fields(g, "", vs[kk].fields, payload(g, t, kk, "v")) + " vu_jcat(o, \"}}\", 1); break;")
-  return head + "switch (v->tag) {{ " + join(cases, " ") + " default: break; }} }}"
+  return head + "switch (" + etag(g, t, "v") + ") {{ " + join(cases, " ") + " default: break; }} }}"
 
 fn jenc_fields(g: G, sn: Str, fs: [Fld], ptr: Str) -> Str:
   var parts: [Str] = []
@@ -15425,7 +15536,7 @@ fn jdec(g: G, t: Str) -> Str:
     names.push(name + "")
     if vs[kk].fields.len == 0:
       pl.push(name + "")
-      plain.push("if (vu_jkey(&s, " + jlit(name) + ")) {{ drop_Str(&s); *out = (T_" + t + "){{.tag = {kk}}}; return true; }}")
+      plain.push("if (vu_jkey(&s, " + jlit(name) + ")) {{ drop_Str(&s); *out = " + elit(g, t, kk, "") + "; return true; }}")
     else:
       wf.push(name + "")
   let all_names = join(names, ", ")
@@ -15444,9 +15555,9 @@ fn jdec(g: G, t: Str) -> Str:
     let name = jname(vs[kk].name)
     var build = ""
     if boxed_key(t, kk) in g.boxed:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
+      build = "*out = " + elit(g, t, kk, "vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})") + ";"
     else:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
+      build = "*out = " + elit(g, t, kk, vlist(fs)) + ";"
     helpers += jfind("vu_jf_" + m + "_{kk}", fs) + "\n"
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build, "vu_jf_" + m + "_{kk}", false) + " }}\n"
     var dr = ""
@@ -15995,7 +16106,7 @@ fn eq_code(var g: G) -> [Str]:
         let pb = payload(g, t, vk, "b")
         for f in fs: tests.push(eq_expr(&g, f.ty, "&" + pa + cf(f.name), "&" + pb + cf(f.name)))
         cases.push("case {vk}: return " + join(tests, " && ") + ";")
-      body = "if (a->tag != b->tag) return false; switch (a->tag) {{ " + join(cases, " ") + " default: return true; }}"
+      body = "if (" + etag(g, t, "a") + " != " + etag(g, t, "b") + ") return false; switch (" + etag(g, t, "a") + ") {{ " + join(cases, " ") + " default: return true; }}"
     defs.push(head + " {{ " + body + " }}")
   for d in defs: protos.push(d)
   return protos
@@ -16164,7 +16275,7 @@ fn cp_code(var g: G) -> [Str]:
           for f in fs:
             if not is_copy(g, f.ty): sets.push("r.u.v{vk}." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.v{vk}." + cf(f.name)) + ";")
           if sets.len > 0: cases.push("case {vk}: " + join(sets, " ") + " break;")
-      body = c + " r = *a; switch (a->tag) {{ " + join(cases, " ") + " default: break; }} return r;"
+      body = c + " r = *a; switch (" + etag(g, t, "a") + ") {{ " + join(cases, " ") + " default: break; }} return r;"
     defs.push(head + " {{ " + body + " }}")
   for d in defs: protos.push(d)
   return protos
@@ -19286,8 +19397,8 @@ fn s_match(var g: G, n: Node) -> Bool:
     var ks: [Int] = []
     for pat in pats: ks.push(variant_index(g, t, pat_key(prefix, pat.name)))
     let k = ks[0]
-    var cond = sp + "->tag == {k}"
-    for pi in 1..ks.len: cond = cond + " || " + sp + "->tag == {ks[pi]}"
+    var cond = etag_is(g, t, sp, k)
+    for pi in 1..ks.len: cond = cond + " || " + etag_is(g, t, sp, ks[pi])
     let last = idx == arms.len - 1 and dflt < 0
     if idx == 0:
       if last: open(&g, "{{")
@@ -19317,7 +19428,7 @@ fn s_match(var g: G, n: Node) -> Bool:
           at = pat_field(g, t, sp, pats[pats.len - 1], ks[pats.len - 1], b)
           var pi = pats.len - 2
           while pi >= 0:
-            at = sp + "->tag == {ks[pi]} ? " + pat_field(g, t, sp, pats[pi], ks[pi], b) + " : " + at
+            at = "(" + etag_is(g, t, sp, ks[pi]) + ") ? " + pat_field(g, t, sp, pats[pi], ks[pi], b) + " : " + at
             pi -= 1
         if copyb: emit(&g, ct(g, fields[bi].ty) + " " + cname + " = *(" + at + ");")
         else: emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = " + at + ";")
@@ -34449,7 +34560,7 @@ fn etext(g: G, n: Str) -> Str:
       else: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\"...\", 3);")
     if fs.len > 0: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\")\", 1);")
     cases.push("case {k}: " + join(parts, " ") + " break;")
-  return "static vu_str vu_etext_" + n + "(const T_" + n + " *v) {{ vu_str s = {{0}}; switch (v->tag) {{ " + join(cases, " ") + " default: break; }} return s; }}"
+  return "static vu_str vu_etext_" + n + "(const T_" + n + " *v) {{ vu_str s = {{0}}; switch (" + etag(g, n, "v") + ") {{ " + join(cases, " ") + " default: break; }} return s; }}"
 
 # ---- What gen_fn_node finds in a function's body before generating it (round 15C)
 # For each plain function in build's queue (not a generic instance, an extern or a copy), the facts
@@ -37235,8 +37346,8 @@ fn opt_def(g: G, t: Str) -> Str:
   return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
 
 # A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
-# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
-# always named in the C, so a wrong guess costs bytes, never correctness.)
+# an Int32 field, 1 for Bool, Byte and an enum's tag (2 past 256 variants). (Only the layout depends on
+# it: fields are always named in the C, so a wrong guess costs bytes, never correctness.)
 fn c_align(g: G, t: Str) -> Int:
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
@@ -37248,7 +37359,8 @@ fn c_align(g: G, t: Str) -> Int:
       else: a = max(a, c_align(g, f.ty))
     return a
   if k == "enum":
-    var a = 4
+    var a = etag_size(g, t)
+    if t in g.enum_niche: a = 8
     let nv = g.enums[t].variants.len
     for i in 0..nv:
       if boxed_key(t, i) in g.boxed: a = 8
@@ -37331,7 +37443,7 @@ fn rgn_fam(g: G, b: Str) -> Str:
       if cb.len == 0: continue
       if boxed_key(b, k) in g.boxed: cases.push("case {k}: if (p->u.b{k}) {{ " + join(cb, " ") + " }} break;")
       else: cases.push("case {k}: " + join(cb, " ") + " break;")
-    body.push("switch (p->tag) {{ " + join(cases, " ") + " default: break; }}")
+    body.push("switch (" + etag(g, b, "p") + ") {{ " + join(cases, " ") + " default: break; }}")
   var walk = ""
   var c = "#ifdef VU_RGN\ntypedef struct {{ " + join(flds, " ") + " bool skip; }} vu_rgnf_" + b + ";\n"
   if strs:
@@ -38379,6 +38491,8 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for n, x in w.fj_fns: g.fj_fns[n] = x
     for n, x in w.boxed: g.boxed[n] = x
     for n, x in w.enum_size: g.enum_size[n] = x
+    for n, x in w.enum_align: g.enum_align[n] = x
+    for n, x in w.enum_niche: g.enum_niche[n] = x + ""
     for n, x in w.n32: g.n32[n] = x
     for n, x in w.rgn_used: g.rgn_used[n] = x
     for n, x in w.rl_used: g.rl_used[n] = x + ""
@@ -38758,7 +38872,19 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
         else: parts.push("struct {{ " + field_decls(g, "", g.enums[n].variants[k].fields) + " }} v{k};")
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
-      out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in g.enum_niche:
+        # (the tag in variant D's capacity: niche_at in c2_types.vu)
+        out.push("struct T_" + n + " {{ " + u + "}};")
+        let d = niche_d(g, n)
+        let at = "__builtin_offsetof(T_" + n + ", " + niche_cap(g, n)[1..niche_cap(g, n).len] + ")"
+        for k in 0..nv:
+          if k == d or g.enums[n].variants[k].fields.len == 0: continue
+          var m = "u.v{k}"
+          if boxed_key(n, k) in g.boxed: m = "u.b{k}"
+          out.push("_Static_assert(__builtin_offsetof(T_" + n + ", " + m + ") + sizeof(((T_" + n + " *)0)->" + m + ") <= " + at + ", \"a variant overlaps the niche\");")
+        out.push("_Static_assert(sizeof(T_" + n + ") == sizeof(((T_" + n + " *)0)->u.v{d}), \"the niche's variant is the largest\");")
+        out.push("static inline int vu_etag_" + n + "(const T_" + n + " *p) {{ uint32_t x = 0xFFFFFFFEu - (uint32_t)((uint64_t)p->" + niche_cap(g, n)[1..niche_cap(g, n).len] + " >> 32); return x < {nv}u ? (int)x : {d}; }}")
+      else: out.push("struct T_" + n + " {{ " + etag_ty(g, n) + " tag; " + u + "}};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
   if not ifaces_out: iface_structs(g, &out)
@@ -38950,7 +39076,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       let body = join(parts, " ")
       if bx: cases.push("case {k}: if (p->u.b{k}) {{ " + body + " vu_release_{k}_" + n + "(p->u.b{k}); }} break;")
       else: cases.push("case {k}: " + body + " break;")
-    out.push("static void drop_E_" + n + "(T_" + n + " *p) {{ switch (p->tag) {{ " + join(cases, " ") + " default: break; }} }}")
+    out.push("static void drop_E_" + n + "(T_" + n + " *p) {{ switch (" + etag(g, n, "p") + ") {{ " + join(cases, " ") + " default: break; }} }}")
   for t in g.types:
     let m = mg(g, t)
     let tk = tkind(g, t)

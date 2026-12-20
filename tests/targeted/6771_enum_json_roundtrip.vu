@@ -1,0 +1,51 @@
+# attack: to_json and from_json of niche enums (the Str variant not first, a list variant), a byte-tag enum, a struct holding both and optionals of them, round-tripped twice and compared by their JSON text
+# expect: output 1 883 4017198
+type Key:
+  Id(n: Int)
+  Text(s: Str)
+  None_
+
+type Bag:
+  Items(xs: [Int])
+  Empty
+
+type Lvl:
+  Lo
+  Mid
+  Hi
+
+type Rec:
+  k: Key
+  b: Bag
+  l: Lvl
+  ol: Lvl?
+  ok: Key?
+
+fn main() throws:
+  var rs: [Rec] = []
+  for i in 0..12:
+    var k = None_
+    if i % 3 == 0: k = Id(i * 11)
+    elif i % 3 == 1: k = Text("t\"{i}\\")
+    var b = Empty
+    if i % 2 == 0: b = Items([i, i + 1])
+    var l = Lo
+    if i % 3 == 1: l = Mid
+    if i % 3 == 2: l = Hi
+    var ol: Lvl? = nil
+    if i % 4 == 1: ol = Hi
+    var ok: Key? = nil
+    if i % 5 == 2: ok = Text("o{i}")
+    rs.push(Rec(k, b, l, ol, ok))
+  let j1 = to_json(rs)
+  let back = from_json(j1, [Rec])?
+  let j2 = to_json(back)
+  var same = 0
+  if j1 == j2: same = 1
+  var ids = 0
+  for r in back:
+    match r.k:
+      Id(n): ids += n
+      Text(s): ids += s.len * 1000
+      None_: ids += 1000000
+  print("{same} {j1.len} {ids}")

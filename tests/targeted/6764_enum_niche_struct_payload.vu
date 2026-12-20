@@ -1,0 +1,47 @@
+# attack: a niche found inside a struct payload (a struct holding one Str), and an enum of an enum (no niche: the inner one's tag is in its own Str), both built, copied out by match and dropped
+# expect: output 2582 w6w18w33w48w63w78w93 21085
+type Word:
+  s: Str
+
+type Tokn:
+  W(w: Word)
+  Gap
+  Num(n: Int)
+
+type Name:
+  Named(s: Str)
+  Anon
+
+type Outer:
+  Wrap(inner: Name)
+  Nothing
+
+fn main():
+  var ts: [Tokn] = []
+  for i in 0..120:
+    if i % 3 == 0: ts.push(W(Word("w{i}")))
+    elif i % 3 == 1: ts.push(Gap)
+    else: ts.push(Num(i))
+  var t = 0
+  var cat = ""
+  for k in ts:
+    match k:
+      W(w):
+        t += w.s.len
+        if t % 5 == 0: cat = cat + w.s
+      Gap: t += 1
+      Num(n): t += n
+  var os: [Outer] = []
+  for i in 0..60:
+    if i % 2 == 0: os.push(Wrap(Named("n{i}")))
+    elif i % 3 == 0: os.push(Wrap(Anon))
+    else: os.push(Nothing)
+  var u = 0
+  for o in os:
+    match o:
+      Wrap(inner):
+        match inner:
+          Named(s): u += s.len
+          Anon: u += 100
+      Nothing: u += 1000
+  print("{t} {cat} {u}")

@@ -236,6 +236,107 @@ run_ffi.py (leak checks off) 207/0; run_re.sh 3102/0; run_re_inner.sh 3812/0; ru
 programs in the first section), 3 failed: 1183_autopar_stack_overflow (a timeout under load) and
 728_pbkdf2_yields (a timing check), both the same split and whole when run again, and three ffi x28 programs
 (102, 106, 115) that fail the same way with the compiler from before this change on this Mac.
+## Smaller enums: a one-byte tag, and the tag in a Str's or list's capacity (branch vu-agent-e)
+
+An enum was `struct { int32_t tag; union { ... } u; }`: 4 bytes for a payload-less enum (Rust: 1),
+and 32 for one variant holding a Str or a list next to small ones (Rust: 24, the tag in `String`'s
+capacity niche). Sizes from `sizeof` of the generated C (arm64), Rust's by its layout rules (niche
+filling; not compiled here):
+
+| enum | before | now | Rust |
+|---|---|---|---|
+| `Red / Green / Blue` | 4 | **1** | 1 |
+| its optional `Color?` (`{v, has}`) | 8 | **2** | 1 |
+| `On(b: Bool) / Off` | 8 | **2** | 1 |
+| `Two(a: Bool, b: Byte) / Zero` | 8 | **3** | 2 |
+| `Num(v: Int) / Plus / End` | 16 | 16 | 16 |
+| its optional `Tok?` | 24 | 24 | 16 |
+| `P2(x: Int, y: Int) / P0` | 24 | 24 | 24 |
+| `M1(x: Int, b: Bool) / M2` | 24 | 24 | 16 |
+| `Named(s: Str) / Anon` | 32 | **24** | 24 |
+| `Named(s: Str) / Id(n: Int) / Anon` | 32 | **24** | 24 |
+| `Items(xs: [Int]) / Empty` | 32 | **24** | 24 |
+| `JNull / JNum(Float) / JStr(Str) / JArr([Json])` | 32 | 32 | 32 |
+| `B1(4 Ints) / B0` (plain data, not boxed) | 40 | 40 | 40 |
+
+The best C layout is Rust's in every row; the three rows where Vu is still bigger are left (below).
+
+**Changed** (c2_types.vu plan_box, niche_at, etag/etag_is/elit; the eight places that read or
+wrote `tag` now go through them):
+
+- **The tag is one byte** (two past 256 variants), widened to the payloads' alignment so it leaves no
+  padding before them (`uint64_t` before 8-byte payloads: same size as before). A struct field of a
+  payload-less enum is laid out with the Bools and Bytes. The first version kept a byte before 8-byte
+  payloads: clang then wrote the seven padding bytes of every new value apart from its tag
+  (bench/mem/expr 1.213G -> 1.260G instructions, +3.9%); with the word, 1.199G (-1.2%).
+- **A niche**: when one variant holds a Str or a list (or a struct holding one, by value) and every
+  other variant's payload is at most 16 bytes, the enum has no tag field: the other variants store
+  `-(k + 2) << 32` in that Str's or list's capacity, which no real one takes (a Str's capacity is >= -1,
+  or a stack buffer's -(bytes + 1), a few KB; a list's >= 0). The test for a variant reads the
+  capacity's high half (one 32-bit load and a compare with a small constant). Writing the Str in place
+  (growing it in `match var`, moving it out: zeroed, an empty static Str) keeps it a valid capacity,
+  so it stays that variant; a zeroed value is that variant holding nothing, which its drop frees as
+  nothing. Each such enum gets `_Static_assert`s that no other variant reaches the capacity and that
+  the Str's variant is the largest.
+- Nothing documented changes: SPEC.md promises no enum layout, and enums don't cross the FFI.
+
+**Measured** (arm64, 10-core Mac under a load average of 17-30 from other sessions; best of 3 of
+`/usr/bin/time -l`; peak RSS, instructions retired, wall). Programs whose C didn't change aren't
+measured: of bench/mem, bench/workloads, bench/llm (all variants) and examples (97 programs), only
+four have different C (the rest are byte-identical apart from file paths, so identical binaries):
+
+| program | peak before -> now | instructions before -> now | wall |
+|---|---|---|---|
+| probe: 10M payload-less enums (`[Dir]`), 5 passes | 40.5 -> **12.0 MB** | 0.913G -> 0.887G (-2.8%) | 0.05 s both |
+| probe: 10M `Named(Str) / Anon` | 616 -> **463 MB** (-25%) | 1.413G -> 1.423G (+0.7%) | 0.09 -> 0.08 s |
+| probe: 10M tokens `Ident(Str) / Num(Int) / 4 plain` | 616 -> **463 MB** (-25%) | 1.688G -> 1.670G (-1.1%) | 0.09 -> 0.08 s |
+| bench/mem/expr 3000 14 (tag widened, no size change) | 1.7 MB both | 1.213G -> 1.199G (-1.2%) | 0.21 s both |
+| bench/workloads/calc (Tok, Expr: niches) | 14.0 -> 11.4 MB | 3.43G -> 3.64G (**+6.1%**) | 0.40 s both |
+| bench/workloads/calc, VU_THREADS=1 | 2.0 MB both | 3.337G -> 3.556G (+6.6%) | 0.44 -> 0.45 s |
+| bench/workloads/vm | 1.5 MB both | 1.562G both | 0.12 s both |
+| examples/json (23 MB file) | 228 MB both | 1.431G -> 1.424G | 0.10 s both |
+
+The compiler has no enums (its 123 types are structs): its C is the same as before (the self-build's
+C hit the cache of the old compiler's), `compiler/vuc check compiler/vuc.vu` 2.148G instructions
+both (VU_THREADS=1, both compilers built by build.sh), front end 516-558 ms both.
+
+**What didn't pay, and what costs:**
+
+- calc's +6% instructions is the niche's price on a parse-heavy program whose lists are small: the
+  tests compare a loaded 64-bit word against constants clang materializes (`mov` + `cmp`), 24-byte
+  elements are indexed with a `madd` instead of a shift, and the 32-byte copies were one `ldp`/`stp`
+  of q registers. Measured variants: the tag test as the decoded tag `== k` (3.613G, worse), the
+  capacity's high half (now, 3.638G), the whole union not zeroed before a variant's payload (no
+  change). Wall time is the same, memory 19% lower; on lists of millions the smaller elements win
+  (the probes: fewer instructions). Kept, as Rust makes the same trade.
+- Not done: the tag in the payload's tail padding (`M1(x: Int, b: Bool)`: 24, Rust 16) needs every
+  variant's struct flattened with the tag at one offset; and an optional of a plain enum using a spare
+  tag value instead of `has` (`Tok?`: 24, Rust 16) touches every `{v, has}` site of the optionals
+  (about 25). Neither was measured.
+
+**Attack rounds.** Round 1 (6760-6789, every result computed by a Python model and run through
+`tests/try.sh`: check, quick run, ASan/UBSan/LSan with the same output, C audited under gcc -Wall
+-Wextra): payload-less enums in lists, struct fields, optionals and maps; niche enums with static,
+owned, grown and sliced Strs, the Str variant not first, a list variant grown through `match var`, a
+niche inside a struct payload, an enum of a niche enum, generic `Maybe[T]` at Str, [Int], Int and
+Bool, a recursive tree with Str leaves (a 5,000-deep chain), `Name?` lists, maps of them, channels
+between tasks and a Shared list read by four tasks (6769) and par loops making and reading them
+(6770; both also under TSan, `CC=clang ./vu build --tsan`: exit 0, right output, no reports),
+to_json/from_json round trips, a match guard and an enum map key (refused, as before), moves through
+own parameters and swaps, typed errors (`throws E`) with each variant and their messages, a 300-variant
+enum (two-byte tag), structs of enums sorted by key and by a comparison, closures capturing them and
+an enum holding a closure, plain-data payloads (Bool, Byte, Float) and their optionals, or-pattern
+arms over the niche, an enum tree consumed by an own function, lists of Str lists as the niche, nested
+maps, one-variant enums, a boxed variant next to the niche, a million tokens: found nothing (my own
+test mistakes aside: `.bytes()`, `.reverse()` and guards don't exist). Round 2: the niche tests built
+split (VU_SPLIT=always), --debug and --malloc; a memo'd function on a plain enum (`--memo-force`)
+and a struct-of-arrays-shaped list of structs holding enums: found nothing.
+
+**Suites** (once, at the end): run_targeted 2384 passed, 0 failed; `CC=clang run_mt.sh` 147 passed;
+run_memory 15 passed; run_ffi (LSan off: it doesn't work on macOS arm64) 62 passed; run_split 2498
+passed, 1 failed: 5450_solo_overflow_flush timed out (rc 124) in its split build at a load average
+of ~28; it has no enums, and built split again afterwards it panics as expected in 0.16-0.28 s
+("split and whole the same: 1832 programs").
 ## Carved memory given back: slabs whose buffers are all free go to other sizes or to the system (the size-phases probe 1.33 GB -> 29 MB, Rust 132 MB)
 
 **The gap.** The memory survey's probe (lists of 128 sizes, each size's 20,000 built and dropped in

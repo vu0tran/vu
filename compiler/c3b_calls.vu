@@ -3073,7 +3073,7 @@ fn jenc(g: G, t: Str) -> Str:
       cases.push("case {kk}: vu_jcat(o, " + jlit(json_str(name)) + "); break;")
     else:
       cases.push("case {kk}: vu_jcat(o, " + jlit("{{" + json_str(name) + ":") + "); " + jenc_fields(g, "", vs[kk].fields, payload(g, t, kk, "v")) + " vu_jcat(o, \"}}\", 1); break;")
-  return head + "switch (v->tag) {{ " + join(cases, " ") + " default: break; }} }}"
+  return head + "switch (" + etag(g, t, "v") + ") {{ " + join(cases, " ") + " default: break; }} }}"
 
 fn jenc_fields(g: G, sn: Str, fs: [Fld], ptr: Str) -> Str:
   var parts: [Str] = []
@@ -3144,7 +3144,7 @@ fn jdec(g: G, t: Str) -> Str:
     names.push(name + "")
     if vs[kk].fields.len == 0:
       pl.push(name + "")
-      plain.push("if (vu_jkey(&s, " + jlit(name) + ")) {{ drop_Str(&s); *out = (T_" + t + "){{.tag = {kk}}}; return true; }}")
+      plain.push("if (vu_jkey(&s, " + jlit(name) + ")) {{ drop_Str(&s); *out = " + elit(g, t, kk, "") + "; return true; }}")
     else:
       wf.push(name + "")
   let all_names = join(names, ", ")
@@ -3163,9 +3163,9 @@ fn jdec(g: G, t: Str) -> Str:
     let name = jname(vs[kk].name)
     var build = ""
     if boxed_key(t, kk) in g.boxed:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
+      build = "*out = " + elit(g, t, kk, "vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})") + ";"
     else:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
+      build = "*out = " + elit(g, t, kk, vlist(fs)) + ";"
     helpers += jfind("vu_jf_" + m + "_{kk}", fs) + "\n"
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build, "vu_jf_" + m + "_{kk}", false) + " }}\n"
     var dr = ""
@@ -3714,7 +3714,7 @@ fn eq_code(var g: G) -> [Str]:
         let pb = payload(g, t, vk, "b")
         for f in fs: tests.push(eq_expr(&g, f.ty, "&" + pa + cf(f.name), "&" + pb + cf(f.name)))
         cases.push("case {vk}: return " + join(tests, " && ") + ";")
-      body = "if (a->tag != b->tag) return false; switch (a->tag) {{ " + join(cases, " ") + " default: return true; }}"
+      body = "if (" + etag(g, t, "a") + " != " + etag(g, t, "b") + ") return false; switch (" + etag(g, t, "a") + ") {{ " + join(cases, " ") + " default: return true; }}"
     defs.push(head + " {{ " + body + " }}")
   for d in defs: protos.push(d)
   return protos
@@ -3883,7 +3883,7 @@ fn cp_code(var g: G) -> [Str]:
           for f in fs:
             if not is_copy(g, f.ty): sets.push("r.u.v{vk}." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.v{vk}." + cf(f.name)) + ";")
           if sets.len > 0: cases.push("case {vk}: " + join(sets, " ") + " break;")
-      body = c + " r = *a; switch (a->tag) {{ " + join(cases, " ") + " default: break; }} return r;"
+      body = c + " r = *a; switch (" + etag(g, t, "a") + ") {{ " + join(cases, " ") + " default: break; }} return r;"
     defs.push(head + " {{ " + body + " }}")
   for d in defs: protos.push(d)
   return protos
