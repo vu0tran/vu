@@ -1,12 +1,12 @@
-# attack: closure2 as a loop: 9,000 optional classes in a row (a chain of splits that nests as deep as the pattern) compiled and searched on par threads, under the DFA
-# expect: output 6 6 6 6
+# attack: closure2 as a loop: 6,000 optional classes in a row (a chain of splits that nests as deep as the pattern) compiled and searched on two par threads, under the DFA (sized for gcc ASan on the arm64 runners, which run its fake stack: 9,000 on four threads took past 120 s there)
+# expect: output 6 6
 import re
 
 fn main():
-  var tot = [0] * 4
-  par for k in 0..4:
+  var tot = [0] * 2
+  par for k in 0..2:
     var p = ""
-    for i in 0..9: p += "(?:[ab]?){{1000}}"
+    for i in 0..6: p += "(?:[ab]?){{1000}}"
     p += "c{k}"
     match re.compile(p):
       ok(r):
@@ -14,4 +14,4 @@ fn main():
         for m in re.finditer(r, "xx c{k} y bac{k} z ab"): s += m.end - m.start
         tot[k] = s
       err(e): print(e)
-  print("{tot[0]} {tot[1]} {tot[2]} {tot[3]}")
+  print("{tot[0]} {tot[1]}")
