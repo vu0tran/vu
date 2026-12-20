@@ -1,0 +1,38 @@
+# attack: a peeled function called from par loop bodies, from spawned tasks and through a function value, and one that passes itself as a value inside its own body (that value is the plain function): the same results everywhere
+# expect: output 17955250 17955250 90000 4010 6
+type Nd:
+  kind, l, r, n: Int
+
+fn ev(ns: [Nd], i: Int, x: Int) -> Int:
+  let k = ns[i].kind
+  if k == 0: return ns[i].n
+  if k == 1: return x
+  return ev(ns, ns[i].l, x) * ev(ns, ns[i].r, x) + 1
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn self_value(n: Int) -> Int:
+  if n <= 0: return 0
+  return 1 + apply(self_value, n - 1)
+
+fn worker(own ns: [Nd], lo: Int, own out: Chan[Int]):
+  var s = 0
+  for x in lo..lo + 100: s += ev(ns, 3, x)
+  out.send(s)
+
+fn main():
+  let ns = [Nd(0, 0, 0, 2), Nd(1, 0, 0, 0), Nd(2, 0, 1, 0), Nd(2, 2, 1, 0)]
+  var parts = [0] * 300
+  par for x in 0..300:
+    parts[x] = ev(ns, 3, x)
+  var a = 0
+  for p in parts: a += p
+  let ch: Chan[Int] = chan(3)
+  for t in 0..3: spawn worker([Nd(0, 0, 0, 2), Nd(1, 0, 0, 0), Nd(2, 0, 1, 0), Nd(2, 2, 1, 0)], t * 100, ch.share())
+  var b = 0
+  for t in 0..3: b += ch.recv() else 0
+  let f = fn(x: Int) -> Int => ev(ns, 2, x)
+  var c = 0
+  for x in 0..300: c += apply(f, x)
+  print("{a} {b} {c} {ev(ns, 2, 2005) - 1} {self_value(6)}")

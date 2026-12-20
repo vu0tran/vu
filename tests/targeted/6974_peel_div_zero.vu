@@ -1,0 +1,15 @@
+# attack: a peeled case whose returned expression divides by zero, reached from the rest: the same message from the inlined entry
+# expect: panic division by zero
+type Nd:
+  kind, l, r, n: Int
+
+fn ev(ns: [Nd], i: Int) -> Int:
+  let k = ns[i].kind
+  if k == 0: return ns[i].n
+  if k == 1: return 100 / ns[i].n
+  return ev(ns, ns[i].l) + ev(ns, ns[i].r)
+
+fn main():
+  let ns = [Nd(0, 0, 0, 4), Nd(1, 0, 0, 5), Nd(2, 0, 1, 0), Nd(1, 0, 0, 0), Nd(2, 2, 3, 0)]
+  print("{ev(ns, 2)}")
+  print("{ev(ns, 4)}")

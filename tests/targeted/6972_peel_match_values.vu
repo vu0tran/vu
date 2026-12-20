@@ -1,0 +1,38 @@
+# attack: leaf peeling of matches on values: Int arms with several values and ranges answered in the inlined entry, the program's own _ arm (which calls the function) kept for the rest, a Byte match on a string's bytes, a Str match whose value arms return, and a let before the match that the rest uses again
+# expect: output 701 22 223
+fn run(code: [Int], pc: Int, x: Int) -> Int:
+  let op = code[pc]
+  match op:
+    0, 9: return x
+    1..3: return code[pc + 1] + op
+    4: return run(code, pc + 2, x) + run(code, code[pc + 1], x + op)
+    _: return run(code, pc + 2, x + 1) % 1000
+
+fn letters(s: Str, i: Int) -> Int:
+  match s[i]:
+    'a'..='e': return 1
+    '.': return 0
+    _: return letters(s, i + 1) + 2
+
+fn words(ws: [Str], i: Int) -> Int:
+  match ws[i]:
+    "end": return 0
+    "one": return 1 + words(ws, i + 1)
+    "stop", "halt": return 100
+    _: return 10 + words(ws, i + 1)
+
+fn main():
+  var code: [Int] = []
+  for i in 0..30:
+    let pc = 2 * i
+    var op = (i * 5) % 11
+    if i >= 26: op = 0
+    code.push(op)
+    let far = pc + 2 + 2 * (i % 3)
+    code.push(far if far < 60 else 58)
+  var total = 0
+  for s in 0..25: total += run(code, 2 * s, s)
+  var l = 0
+  for w in ["xyzb", "q.", "zzzzz.", "hello"]: l += letters(w, 0)
+  let ws = ["one", "two", "one", "three", "end", "stop"]
+  print("{total} {l} {words(ws, 0) + words(ws, 4) + words(ws, 5) + words(["one", "halt"], 0)}")

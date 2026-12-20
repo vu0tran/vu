@@ -1,0 +1,18 @@
+# attack: a peeled let that reads past the end of the list, reached through the rest's own (peeled) calls after several good evaluations: the same out-of-range message from the inlined entry as from the plain function
+# expect: panic index 5 out of bounds for a list of length 5
+type Nd:
+  kind, l, r, n: Int
+
+fn ev(ns: [Nd], i: Int) -> Int:
+  let k = ns[i].kind
+  if k == 0: return ns[i].n
+  if k == 1: return 100 / ns[i].n
+  return ev(ns, ns[i].l) + ev(ns, ns[i].r)
+
+fn main():
+  let ns = [Nd(0, 0, 0, 4), Nd(1, 0, 0, 5), Nd(2, 0, 1, 0), Nd(2, 2, 0, 0), Nd(2, 3, 5, 0)]
+  var t = 0
+  for i in 0..4: t += ev(ns, i)
+  print("{t}")
+  t += ev(ns, 4)
+  print("{t}")

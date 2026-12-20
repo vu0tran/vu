@@ -1,0 +1,59 @@
+# attack: leaf peeling's prefixes: a let that shadows a const and one the rest changes (var), a nil test of an optional tree, comparisons of Floats and Bools, Float, Bool and Byte results, a let after the last peeled case (left in the rest), a peeled case whose condition reads a field of a list element through another let, and a local that shadows the function's own name (never peeled)
+# expect: output 7 22 2.1875 true 98 2 15 28
+const K = 5
+
+type T:
+  v: Int
+  l, r: T?
+
+fn sum(t: T?, d: Int) -> Int:
+  if t == nil: return 0
+  if d > 50: return -1
+  if n = t: return n.v + sum(n.l, d + 1) + sum(n.r, d + 1)
+  return 0
+
+fn walk(xs: [Int], i: Int) -> Int:
+  let K = xs.len
+  var acc = i * 2
+  if i >= K: return 0
+  acc += xs[i]
+  return acc + walk(xs, i + 1)
+
+fn half(x: Float, n: Int) -> Float:
+  if n == 0: return x
+  if x < 1.0: return x
+  return half(x / 2.0, n - 1) + 0.25
+
+fn odd(n: Int, flip: Bool) -> Bool:
+  if n == 0: return flip
+  if n == 1 and flip: return false
+  return odd(n - 1, not flip)
+
+fn pick(s: Str, i: Int) -> Byte:
+  if i + 1 >= s.len: return s[i]
+  let c = s[i]
+  if c == 'b': return c
+  let z = pick(s, i + 1)
+  return z if z > c else c
+
+fn deep(xs: [T], i: Int) -> Int:
+  let j = i % xs.len
+  let v = xs[j].v
+  if v == K: return 1
+  if v < 0: return 0
+  let more = deep(xs, i + 1)
+  return more + 1
+
+fn shadow(n: Int) -> Int:
+  let shadow = n * 2
+  if n <= 0: return shadow
+  return shadow + n
+
+fn mk() -> T?:
+  return T(1, T(2, nil, T(4, nil, nil)), nil)
+
+fn main():
+  let t = mk()
+  let xs = [1, 2, 3]
+  let ts = [T(3, nil, nil), T(9, nil, nil), T(K, nil, nil)]
+  print("{sum(t, 0)} {walk(xs, 0) + walk(xs, 3) + walk(xs, 1) - 1} {half(30.0, 9)} {odd(7, false)} {int(pick("abzc", 1))} {deep(ts, 1)} {shadow(5)} {sum(T(7, mk(), mk()), 0) + 7 + shadow(0)}")
