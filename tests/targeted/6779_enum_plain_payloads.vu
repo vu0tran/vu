@@ -1,0 +1,62 @@
+# attack: enums of plain data with Bool, Byte, Int32-sized and Float payloads (copied, a small tag), their optionals, lists of both, and copies changed without touching the original
+# expect: output 454085755 670967764 34572 9 66311 2958937.5
+type Flag:
+  On(b: Bool)
+  Off
+
+type Px:
+  Gray(v: Byte)
+  Rgb(r: Byte, g: Byte, b: Byte)
+  Clear
+
+type Num:
+  I(v: Int)
+  F(x: Float)
+  Z
+
+fn fl(f: Flag) -> Int:
+  match f:
+    On(b):
+      if b: return 3
+      return 2
+    Off: return 1
+
+fn px(p: Px) -> Int:
+  match p:
+    Gray(v): return int(v)
+    Rgb(r, g, b): return int(r) * 65536 + int(g) * 256 + int(b)
+    Clear: return -1
+
+fn main():
+  var fs: [Flag] = []
+  var ps: [Px] = []
+  var os: [Px?] = []
+  var nums: [Num] = []
+  for i in 0..300:
+    if i % 3 == 0: fs.push(On(i % 2 == 0))
+    else: fs.push(Off)
+    if i % 4 == 0: ps.push(Gray(byte(i % 256)))
+    elif i % 4 == 1: ps.push(Rgb(byte(i % 256), byte(i * 3 % 256), byte(i * 7 % 256)))
+    else: ps.push(Clear)
+    if i % 5 == 0: os.push(nil)
+    else: os.push(ps[i])
+    if i % 3 == 0: nums.push(I(i * i))
+    elif i % 3 == 1: nums.push(F(float(i) / 4.0))
+    else: nums.push(Z)
+  var t = 0
+  for f in fs: t = t * 3 % 1000000007 + fl(f)
+  var u = 0
+  for p in ps: u = (u * 7 + px(p)) % 1000000007
+  var w = 0
+  for o in os:
+    if p = o: w += px(p) % 1000
+    else: w += 5
+  var c = ps[1]
+  c = Gray(9)
+  var fsum = 0.0
+  for n in nums:
+    match n:
+      I(v): fsum += float(v)
+      F(x): fsum += x
+      Z: fsum += 0.5
+  print("{t} {u} {w} {px(c)} {px(ps[1])} {fsum}")

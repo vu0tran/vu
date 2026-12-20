@@ -689,7 +689,7 @@ fn g_name(var g: G, e: Node, expect: Str) -> CT:
     let k = variant_index(g, en, e.name)
     if g.enums[en].variants[k].fields.len > 0:
       err(g, e.line, disp(e.name) + " holds values; create it with " + disp(e.name) + "(...)")
-    return CT("((T_" + en + "){{.tag = {k}}})", en)
+    return CT(elit(g, en, k, ""), en)
   if e.name in g.enums or (e.name in g.gtype_nodes and g.gtype_nodes[e.name].k == "enum"): err(g, e.line, "'" + disp(e.name) + "' is an enum type; use one of its variants")
   if e.name in g.ro[0].value.str_consts:
     let lit = copy_node(g.ro[0].value.str_consts[e.name])
@@ -2789,9 +2789,9 @@ fn construct_variant(var g: G, e: Node, vname: Str, expect: Str) -> CT:
   let fi = field_inits(&g, e, vname, fields)
   var lit = ""
   if boxed_key(en, k) in g.boxed:
-    lit = "((T_" + en + "){{.tag = {k}, .u.b{k} = vu_box_{k}_" + en + "((T_{k}_" + en + "){{" + join(fi.inits, ", ") + "}})}})"
+    lit = elit(g, en, k, "vu_box_{k}_" + en + "((T_{k}_" + en + "){{" + join(fi.inits, ", ") + "}})")
   else:
-    lit = "((T_" + en + "){{.tag = {k}, .u.v{k} = {{" + join(fi.inits, ", ") + "}}}})"
+    lit = elit(g, en, k, join(fi.inits, ", "))
   if fi.pre.len > 0: lit = "({{ " + join(fi.pre, " ") + " " + lit + "; }})"
   return CT(lit, en)
 
@@ -3510,7 +3510,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
       # a small plain struct: copied into a local at entry, so the C compiler can keep its fields in
       # registers (read through the pointer, a comparison closure branched on loads it couldn't move:
       # bench/design/hof2 0.42 s -> 0.32 s)
-      pcopies.push("    const " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
+      pcopies.push("    " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
       let cv = new_var(&g, pname, t, "vl_" + pname, "param", false, false, e.kids[0].kids[i].line)
       declare(&g, cv)
       continue

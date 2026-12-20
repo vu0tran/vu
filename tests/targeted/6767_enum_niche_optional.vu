@@ -1,0 +1,24 @@
+# attack: optionals of a niche enum (a box each, nil a null pointer): a list of them with nils, set and cleared, if-bound and passed through functions
+# expect: output 63034356
+type Name:
+  Named(s: Str)
+  Anon
+
+fn pick(i: Int) -> Name?:
+  if i % 5 == 0: return nil
+  if i % 5 == 1: return Anon
+  return Named("p{i}")
+
+fn main():
+  var xs: [Name?] = []
+  for i in 0..200: xs.push(pick(i))
+  for i in 0..200:
+    if i % 7 == 0: xs[i] = nil
+  var t = 0
+  for x in xs:
+    if v = x:
+      match v:
+        Named(s): t += s.len
+        Anon: t += 1000
+    else: t += 1000000
+  print("{t}")

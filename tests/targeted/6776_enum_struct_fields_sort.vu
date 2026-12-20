@@ -1,0 +1,56 @@
+# attack: byte-tag enums as struct fields laid out next to Bools, Bytes and Int32s, the structs sorted by key and by a comparison on an enum-derived value, copied into optionals and compared field by field
+# expect: output 554767471 0 9 1
+type Dir:
+  N
+  E
+  S
+  W
+
+type Flag:
+  On(b: Bool)
+  Off
+
+type P:
+  a: Dir
+  ok: Bool
+  f: Flag
+  c: Byte
+  x: Int32
+  d: Dir
+  big: Int
+
+fn dn(d: Dir) -> Int:
+  match d:
+    N: return 0
+    E: return 1
+    S: return 2
+    W: return 3
+
+fn fv(f: Flag) -> Int:
+  match f:
+    On(b):
+      if b: return 2
+      return 1
+    Off: return 0
+
+fn main():
+  let ds = [N, E, S, W]
+  var ps: [P] = []
+  for i in 0..97:
+    var f = Off
+    if i % 3 == 0: f = On(i % 2 == 0)
+    ps.push(P(ds[i * 7 % 4], i % 5 == 0, f, byte(i % 200), i * 13 % 101, ds[i % 4], i * 1000 + 7))
+  ps.sort(key: fn(p) => p.x)
+  var h = 0
+  for p in ps: h = (h * 31 + dn(p.a) * 1000 + fv(p.f) * 100 + int(p.c) + p.x + dn(p.d) * 7 + p.big % 97) % 1000000007
+  ps.sort(by: fn(p, q) => dn(p.d) * 10 + fv(p.f) < dn(q.d) * 10 + fv(q.f))
+  var order = 0
+  for i in 0..10: order = order * 4 + dn(ps[i].d) + fv(ps[i].f)
+  var opt: P? = nil
+  opt = ps[50]
+  var got = -1
+  if o = opt: got = dn(o.a) + fv(o.f) * 10 + o.x
+  let cp = ps[3]
+  var same = 0
+  if cp.a == ps[3].a and cp.d == ps[3].d and fv(cp.f) == fv(ps[3].f): same = 1
+  print("{h} {order} {got} {same}")

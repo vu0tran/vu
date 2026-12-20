@@ -1,0 +1,32 @@
+# attack: an enum whose list variant holds the tag in the list's capacity: lists grown in place through match var, emptied, taken out and put back, and an empty list (capacity 0) next to the other variants
+# expect: output 632174266 0
+type Bag:
+  Items(xs: [Int])
+  Empty
+  Count(n: Int)
+
+fn total(b: Bag) -> Int:
+  match b:
+    Items(xs):
+      var s = 0
+      for x in xs: s += x
+      return s * 10 + xs.len
+    Empty: return -1
+    Count(n): return n * 100
+
+fn main():
+  var bs: [Bag] = [Items([]), Empty, Count(3), Items([1, 2, 3])]
+  for r in 0..40:
+    match var bs[r % 4]:
+      Items(xs):
+        for j in 0..r: xs.push(j * r)
+      Count(n): n += r
+      Empty: bs[1] = Empty
+  var t = 0
+  for b in bs: t = t * 31 % 1000000007 + total(b)
+  var e: Bag = Items([])
+  var lens = 0
+  match e:
+    Items(xs): lens = xs.len
+    _: lens = -5
+  print("{t} {lens}")

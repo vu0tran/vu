@@ -7,6 +7,55 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The pipeline benchmark: the rules and sort stages (held list headers, lent slices)
+
+`bench/pipeline` at 1M orders, against origin/vu-agent-p (a9161a684) as built by its own compiler:
+**27.46G -> 27.13G instructions**, the rules stage **3.83G -> 3.56G** (Rust 3.54G), stages 0-3 17.57G
+-> 17.50G; sort and rank 0.92G before, 0.96G after, within this machine's noise for that stage (it is
+the difference of two cumulative runs, about +-50M; five runs of it ranged 0.96G-1.00G). Same checksum.
+pipeline.vu unchanged. (Cumulative stop points in a scratch copy, best of 3; load average 14-65.)
+
+**Read-only list parameters indexed in a function: the header held in a local.** A borrowed `[T]`
+parameter that the body indexes (not `var`, `own`, a `[Bool]` that may be bits, or a narrow `[Int]`)
+is copied once into a local at the function's start, and the body reads that. The C compiler read
+the header through the pointer again after every call (the pointer escaped to the callee) and every
+store it couldn't tell apart from it; a recursive tree walk over a list of nodes now keeps length and
+data in registers. Rules stage 3.83G -> 3.59G; a standalone tree walk (`ev(nodes, i, x)` over a list
+of structs) 530M -> 497M. Not in a function with a par loop: its step function takes the parameter as
+the variable says, so the header went by value to every pass (bench/workloads/life +2%, found by
+the benchmark check below).
+
+**Lending copies return `s[a..b]` of a parameter as a view.** A function returning Str whose returns
+give a slice of a read-only parameter (or of a field or element of one) now gets a lending copy, as
+`return s` did: where the caller only reads the result, the copy returns `vu_str_slice_view` of those
+bytes instead of a new string. std/re's `group_text`, called twice per order by the validate stage:
+stages 0-3 -52M; a standalone `field(line, k)` reader 593M -> 561M.
+
+**Other benchmarks.** bench/llm (vu), bench/workloads and bench/mem, built with both compilers: the C
+differs only for workloads calc, graph, log_size, sortrecs and vm, all within +-0.3% (best of 5);
+every other program's C is the same, so its differences were noise (up to +-5% on this machine for
+single runs of the threaded ones).
+
+**What didn't pay.**
+- Sorting: `sort(by:)` is a macro expanded where it's called, and clang already inlines the
+  comparator (no call through a pointer in release builds). An outlined sort per comparator, with the
+  captured lists' headers copied in, measured the same (a standalone sort of rows 701M/686M before,
+  694M/687M after; the pipeline's sort 587M -> 574M, within noise). The pipeline's sort is about 30
+  instructions per comparison, 20.2M comparisons; Rust sorts key tuples with sort_unstable. About
+  0.26G of the stage is the digest's integer formatting. Reverted.
+- Leaf peeling: a self-recursive function whose leading lets and `if c: return e` cases don't call it
+  got an inlined entry f__peel that answers those cases before calling f, so a leaf call skips f's
+  frame. The pipeline's evaluator: -0.25G. But a tree evaluator of the same shape with a smaller frame
+  ran 1.3% to 3.5% more instructions, and one whose leading let built a string 18% more; no rule
+  visible in the Vu source (body size, string locals) told them apart. Not shipped.
+
+**Attack rounds.** Targeted tests 6900-6906.
+- Round 1 (held headers, lent slices, sort comparators: recursion, closures, par loops, views,
+  panics, a lent slice beside a `var` argument changed by the callee, stored, changed after,
+  outliving the source, sent on a channel, written by a par loop; comparators that capture a list, a
+  map and a Str, recurse, are generic, panic): no wrong output. The benchmark check found
+  bench/workloads/life +2% from held headers in a function with a par loop: fixed.
+- Round 2 (more of the same under TSan: tasks and par loops with lent slices): nothing.
 ## The pipeline benchmark: building strings (generate and text stages)
 
 The two stages that build text, measured on a scratch copy of `bench/pipeline/vu/pipeline.vu` that exits
@@ -212,6 +261,109 @@ DFA run back from the end to find the start and one backtracking run from there 
 reversed DFA over the address costs more than the failed candidates it saves). Checked: run_re.py
 seeds 2 and 3 (3000 each), `--san` seed 5 (600), targeted 6820-6822 and 1051-1053.
 
+**Probe fusion for keys that are fields** (a third push). Probe fusion (one probe for `k in m` then
+`m[k]` in the rest of a block) took only a variable as the key; it now takes a chain of fields of one
+too (`if it.sku not in sku_index: return 4` then `sku_index[it.sku]`, bench/pipeline's validate). A
+write to the chain's variable (any field of it, through `&`, or a method called on it) turns the kept
+entry off, as a write to a key variable did. Pipeline stage 1: 17.19G -> 16.93G (stop-1 cumulative).
+Attack: targeted 6824 (a pass's own entry, the key's field changed directly and through a var
+parameter between the test and the read, the map growing past a rehash, updates in place, an Int key
+field, a removed entry read with .get, two reads in one expression; expected from Python) and 6825 (an
+entry removed between the test and the read must still stop the program). Nothing found. run_targeted.sh: 2391 passed, 0 failed. Breaking the
+check on purpose (writes to the key's variable ignored) fails 6824, and also makes the compiler,
+which uses the fusion on its own source, build a stage that never finishes.
+
+**Loops counting down, checked once** (loop versioning, while_hoist). `while j > lo` (or `lo < j`) that
+reads `xs[j - 1]` or `s[j - 1]` before the pass's only `j -= 1`, with lo left alone and xs not resized,
+now gets the hoisted copy: one test before the loop (`lo >= j`, or `lo >= 0` and `j <= len`), then
+unchecked reads, as `while a < b` reading `xs[a]`/`xs[b]` already had. The read must come before the
+step in the source (node ids; nodes the compiler made are refused), so a read after the step, which can
+be `xs[-1]` on the last pass, stays checked. std/re's reversed-DFA loop (rev_start) is this shape: a
+micro program of 3M rev_start calls 0.77G -> 0.70G; bench/re 18 of 20 patterns 0.1-3.3% fewer
+instructions (`\w+` -3.3%), two +0.1/+0.4%; the pipeline 26.89G -> 26.80G (best of 3). Of 254 other
+programs compiled (bench/workloads, llm, mem and every other bench/*), only bench/re's C changes.
+Attack: targeted 6940 (results against Python, including a second step that is left checked), 6941
+(the step before the read: xs[-1] must stop the program), 6942 (a negative low end), 6943 (a start
+past the string's end), 6944 (a conditional step before the read), 6945 (a list shrunk through a var
+parameter, a step of 2, a reassigned counter). Breaking the pre-test (one past each end) or the order
+rule on purpose fails 6941-6943 under the sanitizer builds the targeted suite uses. Nothing found in
+the change itself.
+
+**Drops without the stack check, where nothing can nest.** Dropping an optional box or a list of
+owned items went through VU_NEST, the check that turns a drop deeper than 64 KB of stack into a later
+one (so a million-long linked list can't overflow it): a thread-local load, a stack-pointer compare
+and two stores, 19 instructions a drop in a micro program. It is now left out when the type can't
+hold another of itself (drop_flat in c5_build.vu): only Strs, lists, optionals and maps of such, and
+structs and enums of them with no cycle among their types; anything else (closures, channels, Shared
+values, interfaces, C handles) keeps it. Such a drop nests a bounded depth however big the value. A
+`Match?` from std/re is one: a micro program of 3M `re.fullmatch` calls 1.046G -> 1.019G; the
+pipeline 26.82G -> 26.73G (best of 3, load 90-120). bench/workloads, llm and mem (34 programs whose C
+changed, instructions): par_tasks -9.4%, mem/rays -2.0%, the rest within the noise this machine
+shows for one program run twice (up to +-7% on the small llm programs, whose counts are mostly
+start-up). Attack: targeted 6946, chains 100000 deep through an optional field, a list, a map value,
+an enum payload, two structs holding each other and a generic struct, with flat parts in every node,
+dropped in main and 1000000 deep in a task (an 8 MB stack). Taking the check out of the chain's own
+drop in the C makes the task's drop overflow the stack ("panic: stack overflow"), so the test sees a
+type wrongly called flat. Nothing found.
+
+**std/re: search and fullmatch go straight to their usual way.** `re.search` and `re.fullmatch` called
+search_from, a 700-node function that tests a dozen cases before it picks one; its prologue alone saved 12
+registers. Now they check the common cases first: fullmatch with the DFAs runs rev_start itself
+(then the Match, or with_groups), and search of a short text with groups calls bt_search itself, the
+same tests search_from makes in the same order. Anything else still goes through search_from. A micro
+program of 3M fullmatch calls (`[A-Z]{2}-[0-9]{5}`): 1.020G -> 0.880G; 1M address searches 3.05G ->
+3.02G; the pipeline 26.73G -> 26.60G. Attack: targeted 6947, 12 patterns (groups that are fixed, whole,
+nested, optional or alternatives; ^, $ and \b) on texts of 0 to 6000 bytes in 5 alphabets (one
+non-ASCII), every search and fullmatch span and group hashed against Python's re (re.ASCII, as the spec
+says); run_re and run_re_inner against Python. Breaking the new paths (bt_search anchored, rev_start's
+answer taken as found when it is past 0) fails 6947. Passing with_groups `full` false instead of true
+was not caught: it only matters for a match too long for the backtracker (the VM's fallback), which
+6947 doesn't reach.
+
+**Optional structs into the caller's slot.** `if m = f(...)` (or `while`), where f returns an optional
+struct, got a box from f's thread-local free list and gave it back after the block. Now the caller
+declares the struct zeroed in its frame and calls f's copy fn_f__o with its address: a return of a
+struct made there writes it into the slot (no box), a return of another such function's call passes
+the slot on, and anything else (a local, a parameter's copy) moves its box's contents into the slot and
+releases the box. The slot is the hidden variable that owns the result and is dropped as a struct after
+the block; m points into it as it pointed into the box, and a binding is never moved, so nothing else
+can own it. Only for structs whose zeroed value drops to nothing (Strs, lists, optionals, structs and
+enums with no cycle and no map: what a nil result leaves there is dropped as it is), functions that
+don't fail, aren't generic or C, and are at most 200 nodes (os_prepare: the copy is a second copy of
+the function; std/re's vm_search and search_from stay out). A box the copy returns anyway is moved in by
+the caller too. The pipeline 26.60G -> 26.49G (re.search, re.fullmatch and the JSON decoder's
+parse_line); the micro program's 3M fullmatch calls 0.880G -> 0.799G and 1M searches 3.02G -> 3.01G. Of the other 218 bench programs
+only the pipeline uses it (their C is the same but for file paths). Attack: targeted 6948 (every kind
+of return; if, if var changing it in place, while, with a condition, else, break, continue; nested
+and recursive; in a task and a par loop; Strs, lists, an optional struct and an enum inside; against
+Python), 6949 (copied out into a list, an outer variable and a return; a generic struct; a method-style
+call; a closure reading the binding; the same function in its own argument), memory/opt_struct_slot
+(80 rounds of 4000 calls on the main thread and in a par loop: resident memory must not grow). Taking
+out both moves of a returned box into the slot made memory/opt_struct_slot grow from 30 MB to 378 MB
+(the leak; this Mac's sanitizers have no LeakSanitizer); declaring the slot without zeroing it made 6948
+crash under ASan. Nothing found in the change itself.
+
+**6439 under gcc's AddressSanitizer: held list parameters off the fake stack.** On Linux arm64 CI
+(Ubuntu gcc, whose ASan has detect_stack_use_after_return on by default) 6439 took 245 s instead of
+main's 42 (limit 120), most of it in `__asan::FakeStack::Allocate` under std/re's closure2. std/re's
+closure2, st_add and build_dfa were the same as main's; the change was the compiler's held parameter
+headers (param_hdrs: a read-only list parameter's header copied into a local `vp_xs`). gcc's ASan gives
+such a local a frame of its own as soon as its address reaches anything, even an inline accessor
+(`vu_at_(&vp_prog, i)`) or a recursive call (`closure2(&vp_prog, ...)`), and with the check on that
+frame is on the fake stack, at every level of the recursion (gcc-14 -O2 -fsanitize=address -S: closure2
+and closure called `__asan_stack_malloc_1`, main's didn't). Now (1) a held parameter lent to a call
+passes the parameter's own pointer (the same header: nothing can change it while the function runs), in
+every build, and (2) under gcc's ASan (`__SANITIZE_ADDRESS__`) the name is a macro for the parameter's
+header instead of a copy (`#define vp_xs (*v_xs)`, undefined at the function's end); clang keeps the
+copy in registers once the accessor is inlined and is unchanged. With gcc-14 -S the std/re functions
+that allocate fake frames are main's again, but for new functions that don't recurse (bt_run, bt_work,
+with_groups, inner_literal, ascii_masks). This Mac's clang never showed the slowdown (--san 6439 with
+detect_stack_use_after_return=1: main 85.0G instructions, the branch before 84.4G), so the Linux time is
+not measured here. Attack: targeted 6950 (held lists lent on: recursion with the two lists swapped, a
+tree walk 50,000 deep, a reader beside a closure and a nested function, against Python); the C under
+gcc-14 -fsanitize=address with the gate's warning flags warns about nothing new (its 5 warnings are the
+runtime's, on main too). targeted 2483/0, run_re 3102/0, run_re_inner 3812/0.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19
@@ -243,6 +395,107 @@ run_ffi.py (leak checks off) 207/0; run_re.sh 3102/0; run_re_inner.sh 3812/0; ru
 programs in the first section), 3 failed: 1183_autopar_stack_overflow (a timeout under load) and
 728_pbkdf2_yields (a timing check), both the same split and whole when run again, and three ffi x28 programs
 (102, 106, 115) that fail the same way with the compiler from before this change on this Mac.
+## Smaller enums: a one-byte tag, and the tag in a Str's or list's capacity (branch vu-agent-e)
+
+An enum was `struct { int32_t tag; union { ... } u; }`: 4 bytes for a payload-less enum (Rust: 1),
+and 32 for one variant holding a Str or a list next to small ones (Rust: 24, the tag in `String`'s
+capacity niche). Sizes from `sizeof` of the generated C (arm64), Rust's by its layout rules (niche
+filling; not compiled here):
+
+| enum | before | now | Rust |
+|---|---|---|---|
+| `Red / Green / Blue` | 4 | **1** | 1 |
+| its optional `Color?` (`{v, has}`) | 8 | **2** | 1 |
+| `On(b: Bool) / Off` | 8 | **2** | 1 |
+| `Two(a: Bool, b: Byte) / Zero` | 8 | **3** | 2 |
+| `Num(v: Int) / Plus / End` | 16 | 16 | 16 |
+| its optional `Tok?` | 24 | 24 | 16 |
+| `P2(x: Int, y: Int) / P0` | 24 | 24 | 24 |
+| `M1(x: Int, b: Bool) / M2` | 24 | 24 | 16 |
+| `Named(s: Str) / Anon` | 32 | **24** | 24 |
+| `Named(s: Str) / Id(n: Int) / Anon` | 32 | **24** | 24 |
+| `Items(xs: [Int]) / Empty` | 32 | **24** | 24 |
+| `JNull / JNum(Float) / JStr(Str) / JArr([Json])` | 32 | 32 | 32 |
+| `B1(4 Ints) / B0` (plain data, not boxed) | 40 | 40 | 40 |
+
+The best C layout is Rust's in every row; the three rows where Vu is still bigger are left (below).
+
+**Changed** (c2_types.vu plan_box, niche_at, etag/etag_is/elit; the eight places that read or
+wrote `tag` now go through them):
+
+- **The tag is one byte** (two past 256 variants), widened to the payloads' alignment so it leaves no
+  padding before them (`uint64_t` before 8-byte payloads: same size as before). A struct field of a
+  payload-less enum is laid out with the Bools and Bytes. The first version kept a byte before 8-byte
+  payloads: clang then wrote the seven padding bytes of every new value apart from its tag
+  (bench/mem/expr 1.213G -> 1.260G instructions, +3.9%); with the word, 1.199G (-1.2%).
+- **A niche**: when one variant holds a Str or a list (or a struct holding one, by value) and every
+  other variant's payload is at most 16 bytes, the enum has no tag field: the other variants store
+  `-(k + 2) << 32` in that Str's or list's capacity, which no real one takes (a Str's capacity is >= -1,
+  or a stack buffer's -(bytes + 1), a few KB; a list's >= 0). The test for a variant reads the
+  capacity's high half (one 32-bit load and a compare with a small constant). Writing the Str in place
+  (growing it in `match var`, moving it out: zeroed, an empty static Str) keeps it a valid capacity,
+  so it stays that variant; a zeroed value is that variant holding nothing, which its drop frees as
+  nothing. Each such enum gets `_Static_assert`s that no other variant reaches the capacity and that
+  the Str's variant is the largest.
+- Nothing documented changes: SPEC.md promises no enum layout, and enums don't cross the FFI.
+
+**Measured** (arm64, 10-core Mac under a load average of 17-30 from other sessions; best of 3 of
+`/usr/bin/time -l`; peak RSS, instructions retired, wall). Programs whose C didn't change aren't
+measured: of bench/mem, bench/workloads, bench/llm (all variants) and examples (97 programs), only
+four have different C (the rest are byte-identical apart from file paths, so identical binaries):
+
+| program | peak before -> now | instructions before -> now | wall |
+|---|---|---|---|
+| probe: 10M payload-less enums (`[Dir]`), 5 passes | 40.5 -> **12.0 MB** | 0.913G -> 0.887G (-2.8%) | 0.05 s both |
+| probe: 10M `Named(Str) / Anon` | 616 -> **463 MB** (-25%) | 1.413G -> 1.423G (+0.7%) | 0.09 -> 0.08 s |
+| probe: 10M tokens `Ident(Str) / Num(Int) / 4 plain` | 616 -> **463 MB** (-25%) | 1.688G -> 1.670G (-1.1%) | 0.09 -> 0.08 s |
+| bench/mem/expr 3000 14 (tag widened, no size change) | 1.7 MB both | 1.213G -> 1.199G (-1.2%) | 0.21 s both |
+| bench/workloads/calc (Tok, Expr: niches) | 14.0 -> 11.4 MB | 3.43G -> 3.64G (**+6.1%**) | 0.40 s both |
+| bench/workloads/calc, VU_THREADS=1 | 2.0 MB both | 3.337G -> 3.556G (+6.6%) | 0.44 -> 0.45 s |
+| bench/workloads/vm | 1.5 MB both | 1.562G both | 0.12 s both |
+| examples/json (23 MB file) | 228 MB both | 1.431G -> 1.424G | 0.10 s both |
+
+The compiler has no enums (its 123 types are structs): its C is the same as before (the self-build's
+C hit the cache of the old compiler's), `compiler/vuc check compiler/vuc.vu` 2.148G instructions
+both (VU_THREADS=1, both compilers built by build.sh), front end 516-558 ms both.
+
+**What didn't pay, and what costs:**
+
+- calc's +6% instructions is the niche's price on a parse-heavy program whose lists are small: the
+  tests compare a loaded 64-bit word against constants clang materializes (`mov` + `cmp`), 24-byte
+  elements are indexed with a `madd` instead of a shift, and the 32-byte copies were one `ldp`/`stp`
+  of q registers. Measured variants: the tag test as the decoded tag `== k` (3.613G, worse), the
+  capacity's high half (now, 3.638G), the whole union not zeroed before a variant's payload (no
+  change). Wall time is the same, memory 19% lower; on lists of millions the smaller elements win
+  (the probes: fewer instructions). Kept, as Rust makes the same trade.
+- Not done: the tag in the payload's tail padding (`M1(x: Int, b: Bool)`: 24, Rust 16) needs every
+  variant's struct flattened with the tag at one offset; and an optional of a plain enum using a spare
+  tag value instead of `has` (`Tok?`: 24, Rust 16) touches every `{v, has}` site of the optionals
+  (about 25). Neither was measured.
+
+**Attack rounds.** Round 1 (6760-6789, every result computed by a Python model and run through
+`tests/try.sh`: check, quick run, ASan/UBSan/LSan with the same output, C audited under gcc -Wall
+-Wextra): payload-less enums in lists, struct fields, optionals and maps; niche enums with static,
+owned, grown and sliced Strs, the Str variant not first, a list variant grown through `match var`, a
+niche inside a struct payload, an enum of a niche enum, generic `Maybe[T]` at Str, [Int], Int and
+Bool, a recursive tree with Str leaves (a 5,000-deep chain), `Name?` lists, maps of them, channels
+between tasks and a Shared list read by four tasks (6769) and par loops making and reading them
+(6770; both also under TSan, `CC=clang ./vu build --tsan`: exit 0, right output, no reports),
+to_json/from_json round trips, a match guard and an enum map key (refused, as before), moves through
+own parameters and swaps, typed errors (`throws E`) with each variant and their messages, a 300-variant
+enum (two-byte tag), structs of enums sorted by key and by a comparison, closures capturing them and
+an enum holding a closure, plain-data payloads (Bool, Byte, Float) and their optionals, or-pattern
+arms over the niche, an enum tree consumed by an own function, lists of Str lists as the niche, nested
+maps, one-variant enums, a boxed variant next to the niche, a million tokens: found nothing (my own
+test mistakes aside: `.bytes()`, `.reverse()` and guards don't exist). Round 2: the niche tests built
+split (VU_SPLIT=always), --debug and --malloc; a memo'd function on a plain enum (`--memo-force`)
+and a struct-of-arrays-shaped list of structs holding enums: found nothing.
+
+**Suites** (once, at the end): run_targeted 2384 passed, 0 failed; `CC=clang run_mt.sh` 147 passed;
+run_memory 15 passed; run_ffi (LSan off: it doesn't work on macOS arm64) 62 passed; run_split 2498
+passed, 1 failed: 5450_solo_overflow_flush timed out (rc 124) in its split build at a load average
+of ~28; it has no enums, and built split again afterwards it panics as expected in 0.16-0.28 s
+("split and whole the same: 1832 programs").
 ## Carved memory given back: slabs whose buffers are all free go to other sizes or to the system (the size-phases probe 1.33 GB -> 29 MB, Rust 132 MB)
 
 **The gap.** The memory survey's probe (lists of 128 sizes, each size's 20,000 built and dropped in
