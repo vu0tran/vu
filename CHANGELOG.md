@@ -7,6 +7,29 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Field selectors in calls
+
+`rows.sort(key: .score)` expands to `rows.sort(key: fn(r) => r.score)`.
+`data.sum_by(rows, .store, .amount)` uses two independent selectors. The
+shorthand also accepts nested fields, tuple positions and lengths. It works
+in user functions and generic functions through the existing closure checker.
+
+Counting these two calls in isolation with the repository's pinned
+`gpt-tokenizer` and `o200k_base`, the sort used 7 tokens instead of 11 and
+the sum used 11 instead of 19 with `fn(r) => r.store` and `fn(r) => r.amount`.
+These figures measure source text only.
+
+**Attack rounds.** The first example ran correctly under sanitizers, but
+formatting removed spaces after commas and colons before selectors. A
+missing type also exposed the internal parameter name. Both were fixed,
+and the editor index now hides the parameter. The next round covered
+nested fields, tied keys, two selectors in one call, generic tuple paths,
+invalid fields, missing context, attempts to move a borrowed list, mutable
+parameters, bad tuple indices and comparisons requiring two arguments.
+All 22 selected tests and 65 tool tests passed, including the new formatting
+and completion checks. GCC 14 accepted the generated C for the three new
+output cases. The compiler reached a fixed point at 478,023 lines of C.
+
 ## Guarded integer dot products and decimal input
 
 Vu can use widening products on arm64 Clang when it proves contiguous reads safe.

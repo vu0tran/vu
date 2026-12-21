@@ -252,6 +252,25 @@ check("lsp: hover on a map-copy loop's key and value", 'k: Str' in hv(20) and 'v
 c22 = [i['label'] for i in by_id.get(22, {}).get('result') or []]
 check("lsp: completion offers the function's variables and no compiler-made names", 'n' in c22 and 'deps' in c22 and not any('__' in c for c in c22), c22)
 
+# A field selector has no visible parameter. Keep the separator spaces
+# but attach each dot to the field that follows it.
+src = ('fn read(s: Str, f: fn(Str) -> Int) -> Int: return f(s)\n'
+       'fn main():\n'
+       '  var words = ["vu", "a"]\n'
+       '  words.sort(key:.len)\n'
+       '  let n = read(words[0],.len)\n'
+       '  print("{n}")\n')
+ses = Session()
+ses.send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
+diag = ses.change(uri, src, 'textDocument/didOpen')['diagnostics']
+ses.send({'jsonrpc': '2.0', 'id': 23, 'method': 'textDocument/completion', 'params': {'textDocument': td, 'position': pos(5, 2)}})
+labels = [i['label'] for i in ses.wait_id(23).get('result') or []]
+ses.send({'jsonrpc': '2.0', 'id': 24, 'method': 'textDocument/formatting', 'params': {'textDocument': td, 'options': {'tabSize': 2, 'insertSpaces': True}}})
+edits = ses.wait_id(24).get('result')
+ses.close()
+check('lsp: selector parameters are hidden', not diag and 'words' in labels and '0item' not in labels, (diag, labels))
+check('lsp: formatting field selectors', edits and edits[0]['newText'] == src.replace(':.', ': .').replace(',.', ', .'), edits)
+
 # an error in a module the open file imports is reported at the top of the file
 open(os.path.join(T, 'helper.vu'), 'w').write('fn h() -> Int:\n  return "x"\n')
 msgs, code, err = lsp([

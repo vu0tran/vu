@@ -4694,6 +4694,33 @@ fn parse_unary(var p: Parser) -> Node:
     return n
   return parse_postfix(&p)
 
+fn parse_field(var p: Parser, own base: Node) -> Node:
+  let ln = take_line(&p)
+  var f = new_node(&p, "field", ln)
+  if at(p, "int"): f.name = tuple_index(&p)
+  else: f.name = expect_v(&p, "name", "", "")
+  f.kids.push(base)
+  return f
+
+# A whole argument .a.b stands for fn(x) => x.a.b. Like a tuple's type
+# name, the parameter starts with a digit so it can't capture a user name.
+fn parse_selector(var p: Parser) -> Node:
+  let ln = cur_line(p)
+  var n = new_node(&p, "lambda", ln)
+  var ps = new_node(&p, "params", ln)
+  var param = new_node(&p, "param", ln)
+  param.name = "0item"
+  ps.kids.push(param)
+  n.kids.push(ps)
+  var body = new_node(&p, "name", ln)
+  body.name = "0item"
+  while not p.dead and at_op(p, "."):
+    body = parse_field(&p, body)
+  if not p.dead and not at_op(p, ",") and not at_op(p, ")"):
+    perr(&p, cur_line(p), "a field selector must be the whole argument. For a calculation or call, write fn(x) => x.field + 1 or fn(x) => x.method()")
+  n.kids.push(body)
+  return n
+
 fn parse_postfix(var p: Parser) -> Node:
   var e = parse_primary(&p)
   while not p.dead:
@@ -4715,6 +4742,9 @@ fn parse_postfix(var p: Parser) -> Node:
           ta.ty = parse_type(&p)
           an.line = ta.line
           an.kids.push(ta)
+        elif at_op(p, "."):
+          let selector = parse_selector(&p)
+          an.kids.push(selector)
         else:
           var x = parse_expr(&p)
           parse_handled(&p, &x)
@@ -4725,12 +4755,7 @@ fn parse_postfix(var p: Parser) -> Node:
       expect(&p, "op", ")", "")
       e = c
     elif at_op(p, "."):
-      let ln = take_line(&p)
-      var f = new_node(&p, "field", ln)
-      if at(p, "int"): f.name = tuple_index(&p)   # t.0: a tuple's first element
-      else: f.name = expect_v(&p, "name", "", "")
-      f.kids.push(e)
-      e = f
+      e = parse_field(&p, e)
     elif at_op(p, "["):
       let ln = take_line(&p)
       var i = blank_node()
@@ -7604,7 +7629,7 @@ fn declare(var g: G, v: Int):
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and not g.index_mute and name != "_" and lfile(g.vars[v].line) == g.index_file and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
+  if g.index_on and not g.index_mute and name != "_" and lfile(g.vars[v].line) == g.index_file and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__") and name != "0item":
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
@@ -11736,6 +11761,9 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     let pline = e.kids[0].kids[i].line
     let wrote_own = e.kids[0].kids[i].flag2
     let wrote_var = e.kids[0].kids[i].flag
+    if pname == "0item":
+      if not has_exp and not use_hint: err(g, pline, "a field selector needs a function argument with a known input type. Write fn(x: Type) => x.field to give it a type")
+      if has_exp and ef.params[i].startswith("&"): err(g, pline, "a field selector reads its argument. For a var parameter, write own fn(var x) => x.field")
     # a var parameter is a pointer to the caller's variable: a closure that borrows variables could
     # be handed one of them, so only an own closure (which has its own copies) may take one
     if wrote_var and not e.flag2: err(g, pline, "a closure with a 'var' parameter must be 'own fn' (a closure that borrows variables could be passed one of them with '&')")
@@ -50086,7 +50114,8 @@ fn fmt_line(toks: [FTok]) -> Str:
       continue
     let p = toks[k - 1]
     var space = true
-    if t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "." or t.v == "?"): space = false
+    if t.k == "op" and t.v == ".": space = p.k == "op" and (p.v == "," or p.v == ":")
+    elif t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "?"): space = false
     elif p.k == "op" and (p.v == "(" or p.v == "[" or p.v == "{{" or p.v == "."): space = false
     elif t.k == "op" and t.v == "(" and p.k == "op" and (op_word(p.v) != "" or p.v == "==") and k >= 2 and toks[k - 2].v == "fn": space = false
     elif t.k == "op" and (t.v == "(" or t.v == "[") and p.k == "op" and (p.v == "-" or p.v == "&") and fmt_unary(toks, k - 1): space = false

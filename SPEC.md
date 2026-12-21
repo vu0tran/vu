@@ -518,6 +518,13 @@ fn main():
   itself (make it top-level to recurse). Closure parameters are read-only, except `own` ones and
   `var` ones; a closure with a `var` parameter must be `own fn` (`own fn(var db: pg.Db) =>
   ...`), since a borrowing one could be handed, with `&`, a variable it also borrows.
+- **Field selectors.** `rows.sort(key: .score)` means `rows.sort(key: fn(r) => r.score)`.
+  A selector can fill a whole positional or named argument when the call supplies the input
+  type of a one-parameter function. It can follow fields (`.customer.name`), read a tuple
+  position (`.0`) or take a length (`.tags.len`). Each selector takes its own argument,
+  so `data.sum_by(rows, .store, .amount)` groups by store and sums amounts. The usual
+  rules for reading and moving fields apply. For calculations, method calls or indexing,
+  write the closure explicitly, as in `fn(r) => r.price * r.quantity`.
 - **What a closure can see.** It reads the variables it names from where it's written, and
   can't change them. A plain closure **borrows** them: it can be called, bound with `let`, or
   passed to a function, but not stored, returned, sent or put in a `var`, so it can never
@@ -2189,7 +2196,7 @@ let col = name.ljust(w)                 # padded to w characters; also s.rjust(w
 let ys = sorted(xs)                     # a sorted copy; sorted(xs, reverse: true)
 xs.sort()                               # in place; xs.sort(reverse: true)
 xs.sort(by: fn(a, b) => a.n > b.n)     # any element type: by says whether a goes first (stable)
-xs.sort(key: fn(p) => p.age)            # by what the function gives for each (Int, Float, Byte, Bool or Str)
+xs.sort(key: .age)                      # by what the function gives for each (Int, Float, Byte, Bool or Str)
 xs.swap(i, j)                           # exchange two elements in place
 xs.sift_up(i, by: f)                    # heap moves (std heap uses them): xs[i] up while f(it, parent);
 xs.sift_down(i, by: f)                  # down below the children f puts before it
@@ -2587,12 +2594,12 @@ radix-partitioned hash for many scattered ones; a heap or a sampled threshold fo
 
 ```
 import data
-let g = data.sum_by(rows, fn(r) => r.store, fn(r) => r.amount)  # g.keys ascending, g.vals[i] is g.keys[i]'s sum
-let c = data.count_by(rows, fn(r) => r.store)                   # the same with counts; g.get(7, 0), g.to_map()
-let n = data.count_distinct(rows, fn(r) => r.user)
-let top = data.top_k(rows, 10, fn(r) => r.score)                # row indices, largest first, ties in row order
-let low = data.bottom_k(rows, 10, fn(r) => r.score)
-let w = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)   # Str keys in byte order (count_by_str, get_str...)
+let g = data.sum_by(rows, .store, .amount)    # g.keys ascending, g.vals[i] is g.keys[i]'s sum
+let c = data.count_by(rows, .store)           # the same with counts; g.get(7, 0), g.to_map()
+let n = data.count_distinct(rows, .user)
+let top = data.top_k(rows, 10, .score)        # row indices, largest first, ties in row order
+let low = data.bottom_k(rows, 10, .score)
+let w = data.sum_by_str(rows, .name, .n)      # Str keys in byte order (count_by_str, get_str...)
 ```
 
 Keys are Int (or Str with the `_str` forms); a sum that overflows stops the program; the key and

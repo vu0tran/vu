@@ -1,0 +1,6 @@
+# attack: field checks are the same as with an explicit closure
+# expect: reject type X has no field 'bad'
+type X:
+  n: Int
+fn pick(f: fn(X) -> Int): print("{f(X(23))}")
+fn main(): pick(.bad)

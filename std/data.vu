@@ -4,13 +4,13 @@
 # partitioned hash on many scattered keys.
 #
 #   import data
-#   let g = data.sum_by(rows, fn(r) => r.store, fn(r) => r.amount)   # sums per store, stores ascending
+#   let g = data.sum_by(rows, .store, .amount)  # sums per store, stores ascending
 #   for i in 0..g.keys.len: print("{g.keys[i]}: {g.vals[i]}")
-#   let total = g.get(7, 0)                                           # store 7's sum, 0 if none
-#   let c = data.count_by(rows, fn(r) => r.store)                    # rows per store, ascending
-#   let n = data.count_distinct(rows, fn(r) => r.user)               # how many different users
-#   let best = data.top_k(rows, 10, fn(r) => r.score)                # indices of the 10 highest scores
-#   let w = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)     # Str keys (byte order)
+#   let total = g.get(7, 0)                     # store 7's sum, 0 if none
+#   let c = data.count_by(rows, .store)         # rows per store, ascending
+#   let n = data.count_distinct(rows, .user)    # how many different users
+#   let best = data.top_k(rows, 10, .score)     # indices of the 10 highest scores
+#   let w = data.sum_by_str(rows, .name, .n)    # Str keys (byte order)
 #   let x = w.get_str("bob", 0)
 #
 # What each promises, whichever algorithm runs:

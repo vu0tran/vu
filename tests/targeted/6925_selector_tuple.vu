@@ -1,0 +1,9 @@
+# attack: tuple paths, first argument, implicit length and a generic function inferred from another argument
+# expect: output ab de c 22 3
+fn apply[T](f: fn(T) -> Int, x: T) -> Int:
+  return f(x)
+fn main():
+  var words = ["ab", "c", "de"]
+  words.sort(key: .len, reverse: true)
+  let pair = ((11, 22), "xyz")
+  print("{" ".join(words)} {apply(.0.1, pair)} {apply(.1.len, pair)}")

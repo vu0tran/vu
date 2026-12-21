@@ -1,0 +1,16 @@
+# attack: independent nested selectors in a generic call, stable sorting and a local named item
+# expect: output 107 9 8 a 5 4
+import data
+type Info:
+  score: Int
+  team: Str
+type Row:
+  info: Info
+  id: Int
+fn get_id(r: Row, f: fn(Row) -> Int) -> Int: return f(r)
+fn main():
+  let item = 100
+  var rows = [Row(Info(2, "b"), 7), Row(Info(5, "a"), 8), Row(Info(2, "b"), 9)]
+  rows.sort(key: .info.score)
+  let g = data.sum_by_str(rows, .info.team, .info.score)
+  print("{get_id(rows[0], .id) + item} {rows[1].id} {rows[2].id} {g.keys[0]} {g.vals[0]} {g.vals[1]}")

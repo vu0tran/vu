@@ -3428,6 +3428,9 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     let pline = e.kids[0].kids[i].line
     let wrote_own = e.kids[0].kids[i].flag2
     let wrote_var = e.kids[0].kids[i].flag
+    if pname == "0item":
+      if not has_exp and not use_hint: err(g, pline, "a field selector needs a function argument with a known input type. Write fn(x: Type) => x.field to give it a type")
+      if has_exp and ef.params[i].startswith("&"): err(g, pline, "a field selector reads its argument. For a var parameter, write own fn(var x) => x.field")
     # a var parameter is a pointer to the caller's variable: a closure that borrows variables could
     # be handed one of them, so only an own closure (which has its own copies) may take one
     if wrote_var and not e.flag2: err(g, pline, "a closure with a 'var' parameter must be 'own fn' (a closure that borrows variables could be passed one of them with '&')")

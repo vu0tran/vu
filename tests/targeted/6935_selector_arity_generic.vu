@@ -1,0 +1,5 @@
+# attack: a positional selector is a unary closure, even when the generic callback requires two parameters
+# expect: reject takes 1 parameter(s)
+fn compare[T](x: T, cmp: fn(T, T) -> Bool) -> Bool: return cmp(x, x)
+fn main():
+  print("{compare("hello", .len)}")

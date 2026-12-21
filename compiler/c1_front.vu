@@ -4694,6 +4694,33 @@ fn parse_unary(var p: Parser) -> Node:
     return n
   return parse_postfix(&p)
 
+fn parse_field(var p: Parser, own base: Node) -> Node:
+  let ln = take_line(&p)
+  var f = new_node(&p, "field", ln)
+  if at(p, "int"): f.name = tuple_index(&p)
+  else: f.name = expect_v(&p, "name", "", "")
+  f.kids.push(base)
+  return f
+
+# A whole argument .a.b stands for fn(x) => x.a.b. Like a tuple's type
+# name, the parameter starts with a digit so it can't capture a user name.
+fn parse_selector(var p: Parser) -> Node:
+  let ln = cur_line(p)
+  var n = new_node(&p, "lambda", ln)
+  var ps = new_node(&p, "params", ln)
+  var param = new_node(&p, "param", ln)
+  param.name = "0item"
+  ps.kids.push(param)
+  n.kids.push(ps)
+  var body = new_node(&p, "name", ln)
+  body.name = "0item"
+  while not p.dead and at_op(p, "."):
+    body = parse_field(&p, body)
+  if not p.dead and not at_op(p, ",") and not at_op(p, ")"):
+    perr(&p, cur_line(p), "a field selector must be the whole argument. For a calculation or call, write fn(x) => x.field + 1 or fn(x) => x.method()")
+  n.kids.push(body)
+  return n
+
 fn parse_postfix(var p: Parser) -> Node:
   var e = parse_primary(&p)
   while not p.dead:
@@ -4715,6 +4742,9 @@ fn parse_postfix(var p: Parser) -> Node:
           ta.ty = parse_type(&p)
           an.line = ta.line
           an.kids.push(ta)
+        elif at_op(p, "."):
+          let selector = parse_selector(&p)
+          an.kids.push(selector)
         else:
           var x = parse_expr(&p)
           parse_handled(&p, &x)
@@ -4725,12 +4755,7 @@ fn parse_postfix(var p: Parser) -> Node:
       expect(&p, "op", ")", "")
       e = c
     elif at_op(p, "."):
-      let ln = take_line(&p)
-      var f = new_node(&p, "field", ln)
-      if at(p, "int"): f.name = tuple_index(&p)   # t.0: a tuple's first element
-      else: f.name = expect_v(&p, "name", "", "")
-      f.kids.push(e)
-      e = f
+      e = parse_field(&p, e)
     elif at_op(p, "["):
       let ln = take_line(&p)
       var i = blank_node()

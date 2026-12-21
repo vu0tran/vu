@@ -104,7 +104,8 @@ fn fmt_line(toks: [FTok]) -> Str:
       continue
     let p = toks[k - 1]
     var space = true
-    if t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "." or t.v == "?"): space = false
+    if t.k == "op" and t.v == ".": space = p.k == "op" and (p.v == "," or p.v == ":")
+    elif t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "?"): space = false
     elif p.k == "op" and (p.v == "(" or p.v == "[" or p.v == "{{" or p.v == "."): space = false
     elif t.k == "op" and t.v == "(" and p.k == "op" and (op_word(p.v) != "" or p.v == "==") and k >= 2 and toks[k - 2].v == "fn": space = false
     elif t.k == "op" and (t.v == "(" or t.v == "[") and p.k == "op" and (p.v == "-" or p.v == "&") and fmt_unary(toks, k - 1): space = false
