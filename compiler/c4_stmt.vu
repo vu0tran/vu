@@ -12664,6 +12664,8 @@ type LixM:
   edge: Str = ""
   column: Str = ""
   many: Bool = false
+  column2: Str = ""
+  second: [Node] = []
 
 fn lix_no() -> LixM:
   return LixM(false, "", blank_node())
@@ -12729,7 +12731,8 @@ fn lix_range_match(n: Node) -> LixM:
   return lix_match_mode(n, false)
 
 fn lix_match_mode(n: Node, many: Bool) -> LixM:
-  if n.k != "range" or n.is_par or n.flag2 or n.kids.len != 3: return lix_no()
+  # An inclusive 0..=xs.len must still trap on the final read after a miss.
+  if n.k != "range" or n.is_par or n.flag or n.flag2 or n.kids.len != 3: return lix_no()
   if n.kids[0].k != "int" or n.kids[0].ival != 0: return lix_no()
   let hi = n.kids[1]
   if hi.k != "field" or hi.name != "len" or hi.kids[0].k != "name": return lix_no()
@@ -12765,7 +12768,7 @@ fn lix_match_mode(n: Node, many: Bool) -> LixM:
   # A join visits all matches. A call or assignment must not change the
   # comparison key halfway through the inner loop. Check immutability at emit.
   let stable = x.k == "name" or (x.k == "field" and x.kids.len == 1 and x.kids[0].k == "name")
-  if many and stable and lix_no_exit(th) and not n.flag:
+  if many and stable and lix_no_exit(th):
     return LixM(true, ln + "", copy_node(x), "", "", true)
   let last = th.kids[th.kids.len - 1]
   if last.k != "break" and last.k != "return": return lix_no()
@@ -12819,7 +12822,33 @@ type LixUse:
 fn lix_index_match(n: Node) -> LixM:
   let m = lix_search(n)
   if m.ok: return m
-  return lix_search_mode(n, true)
+  let one = lix_search_mode(n, true)
+  if one.ok or n.k != "range" or n.kids.len != 3: return one
+  # Prove each equality independently against the same loop. Keep the
+  # original test in the body. Only direct, immutable Int needles can be
+  # read ahead of the short circuit (checked again in lix_range).
+  let body = n.kids[2]
+  let at = body.kids.len - 1
+  if at < 0 or at > 1 or body.kids[at].k != "if": return one
+  let test = body.kids[at].kids[0]
+  if test.k != "bin" or test.op != "and": return one
+  var half = copy_node(n)
+  half.kids[2].kids[at].kids[0] = copy_node(test.kids[0])
+  var a = lix_search_mode(half, true)
+  if not a.ok or a.column == "": return one
+  half.kids[2].kids[at].kids[0] = copy_node(test.kids[1])
+  let b = lix_search_mode(half, true)
+  if not b.ok or b.column == "" or a.column == b.column or a.many != b.many: return one
+  a.column2 = b.column + ""
+  a.second.push(copy_node(b.x))
+  return a
+
+fn lix_stable_int(g: G, x: Node) -> Bool:
+  let v = lookup(g, root_name_node(x))
+  if v < 0 or g.vars[v].mutable: return false
+  let t = g.vars[v].ty
+  if x.k == "name": return t == "Int"
+  return x.k == "field" and x.kids[0].k == "name" and t in g.structs and struct_field(g, t, x.name) == "Int"
 
 fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
   if u.bad: return
@@ -12990,13 +13019,11 @@ fn lix_range(var g: G, n: Node) -> Int:
     if et != "Int" and et != "Str": return 0
   elif tkind(g, row) == "struct": return 0
   if m.edge != "" and et != "Str": return 0
-  if many:
-    let v = lookup(g, root_name_node(m.x))
-    if et != "Int" or v < 0 or g.vars[v].mutable: return 0
-    if m.x.k == "field":
-      let t = g.vars[v].ty
-      if not (t in g.structs) or struct_field(g, t, m.x.name) != "Int": return 0
-    elif g.vars[v].ty != "Int": return 0
+  let pair = m.column2 != ""
+  if (many or pair) and (et != "Int" or not lix_stable_int(g, m.x)): return 0
+  if pair:
+    if is_n32(g, row, m.column2) or struct_field(g, row, m.column2) != "Int": return 0
+    if not lix_stable_int(g, m.second[0]) or probe_type(&g, m.second[0]) != "Int": return 0
   if probe_type(&g, m.x) != et: return 0
   open(&g, "{{")
   push_scope(&g, false)
@@ -13009,9 +13036,12 @@ fn lix_range(var g: G, n: Node) -> Int:
   emit(&g, "int64_t " + clo + " = 0, " + chi + " = 0;")
   # (an index that's off, its table dropped: the loop over all of the list)
   let ready = tmp(&g)
-  if many:
+  if many or pair:
     let ls = "(" + var_lv(g, lv) + ")"
-    if m.column == "":
+    if pair:
+      let off = "__builtin_offsetof(" + ct(g, row) + ", "
+      emit(&g, "vu_lix *" + ready + " = vu_pair_ready(&" + ix + ", " + ls + ".data, " + ls + ".len, sizeof(*" + ls + ".data), " + off + cf(m.column) + "), " + off + cf(m.column2) + "));")
+    elif m.column == "":
       emit(&g, "vu_lix *" + ready + " = vu_join_ready(&" + ix + ", " + ls + ".data, " + ls + ".len) ? &" + ix + " : NULL;")
     else:
       let offset = "__builtin_offsetof(" + ct(g, row) + ", " + cf(m.column) + ")"
@@ -13037,7 +13067,13 @@ fn lix_range(var g: G, n: Node) -> Int:
   if m.edge != "":
     search = "vu_lix_" + m.edge
   let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + layout + xv + "); }})"
-  let fx = bw_end(&g, m.x, xb, find, "Int")
+  var query = find + ""
+  if pair:
+    let y = bw_begin(&g, m.second[0], "Int")
+    let code = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " vu_pair_find(" + ready + ", " + lp + "->data, " + lp + "->len, sizeof(*" + lp + "->data), " + xv + ", " + y.code + "); }})"
+    let q = bw_end(&g, m.second[0], y, code, "Int")
+    query = q.code + ""
+  let fx = bw_end(&g, m.x, xb, query, "Int")
   let fl = bw_end(&g, lnode, bm, fx.code, fx.ty)
   emit(&g, "int64_t " + pv + " = " + fl.code + "; if (" + pv + " >= 0) {{ " + clo + " = " + pv + "; " + chi + " = " + pv + " + 1; }}")
   close(&g)

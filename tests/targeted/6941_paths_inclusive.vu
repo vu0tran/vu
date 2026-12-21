@@ -1,0 +1,16 @@
+# attack: the final iteration of an inclusive scan must still check bounds on a miss
+# expect: panic index 100 out of bounds for a list of length 100
+type Row:
+  key, tag: Int
+fn main():
+  var rows: [Row] = []
+  for i in 0..100: rows.push(Row(i, i))
+  var count = 0
+  for i in 0..200:
+    let k = i % 97
+    let tag = k if i < 199 else 100
+    for j in 0..=rows.len:
+      if rows[j].key == k and rows[j].tag == tag:
+        count += 1
+        break
+  print("{count}")

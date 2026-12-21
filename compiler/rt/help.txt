@@ -7,6 +7,9 @@ Usage:
       --caps: what the program can reach outside itself (files, programs, network, C code)
       --buffer F TEXT: read file F's text from TEXT; --focus F: index F's variables; --state S:
       incremental after a check that found nothing (vu lsp's check)
+  vu check --server FILE.vu
+      check JSON lines from stdin. Send {} to read the file or {"text":"..."} for a buffer.
+      Each reply reports success, skipped bodies and verified ownership edits.
   vu check --dups FILE.vu
       the functions defined under the same name in more than one of the program's modules
   vu def NAME FILE.vu

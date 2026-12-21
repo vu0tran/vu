@@ -57,6 +57,44 @@ left = [d for d in os.listdir(tmp) if not os.listdir(os.path.join(tmp, d)) == ['
 check('vu test and vu build leave nothing in TMPDIR', left == [], left)
 
 
+# Persistent checks reuse bodies after a successful request. A suggested
+# edit must pass a clean check, and never replace the real source or state.
+source = ('fn id(x: Int) -> Int:\n  return x\n'
+          'fn value() -> Int:\n  return 7\n'
+          'fn main():\n  print("{id(value())}")\n')
+path = os.path.join(T, 'session.vu')
+open(path, 'w').write(source)
+readonly = 'fn main():\n  let xs = [1]\n  xs.push(2)\n'
+ownership = 'fn give(xs: [Int]) -> [Int]:\n  return xs\nfn main():\n  print("{give([3]).len}")\n'
+borrow = 'fn add(var xs: [Int]): xs.push(1)\nfn main():\n  var a = [2]\n  add(a)\n'
+unsafe = ownership.replace('  print("{give([3]).len}")', '  let a = [1]\n  let b = give(a)\n  print("{a.len} {b.len}")')
+buffers = [source, source.replace('return 7', 'return 9'), readonly, ownership, borrow, unsafe,
+           readonly + '  print(unknown)\n', source, source.replace('x: Int', 'x: Str'), source]
+requests = ['{}'] + [json.dumps({'text': s}) for s in buffers[1:]] + ['{', '{}']
+r = vu('check', '--server', path, inp='\n'.join(requests))
+answers = [json.loads(s) for s in r.stdout.splitlines()]
+check('check server: one answer per request, including bad JSON and final unterminated line',
+      r.returncode == 0 and len(answers) == len(requests) and not answers[-2]['ok'] and answers[-1]['ok'], r.stderr)
+check('check server: incremental after a body edit, full check after a type change',
+      answers[0]['ok'] and answers[1]['ok'] and answers[1]['skipped'] == 1 and
+      answers[7]['ok'] and not answers[8]['ok'] and answers[9]['ok'], answers[:2])
+for i, replacement in [(2, 'var'), (3, 'own '), (4, '&')]:
+    edits = answers[i]['edits']
+    valid = False
+    if len(edits) == 1 and edits[0]['newText'] == replacement:
+        start, end = edits[0]['range']['start'], edits[0]['range']['end']
+        lines = buffers[i].splitlines(keepends=True)
+        line = lines[start['line']]
+        lines[start['line']] = line[:start['character']] + replacement + line[end['character']:]
+        fixed = os.path.join(T, 'verify.vu')
+        open(fixed, 'w').write(''.join(lines))
+        valid = vu('check', fixed).returncode == 0
+    check('check server: verified ' + replacement.strip() + ' edit', valid and not answers[i]['ok'], answers[i])
+check('check server: no edit if moving would break a caller or another diagnostic remains',
+      all(not answers[i]['ok'] and not answers[i]['edits'] for i in (5, 6)), answers[5:7])
+check('check server: unchanged source and clean session directory', open(path).read() == source and
+      all(os.listdir(os.path.join(tmp, d)) == ['a.txt'] for d in os.listdir(tmp)), os.listdir(tmp))
+
 # ---- vu lsp
 def lsp(messages):
     """Sends LSP messages (dicts) to one vu lsp; returns the messages it sent back and its exit status."""
@@ -270,6 +308,21 @@ edits = ses.wait_id(24).get('result')
 ses.close()
 check('lsp: selector parameters are hidden', not diag and 'words' in labels and '0item' not in labels, (diag, labels))
 check('lsp: formatting field selectors', edits and edits[0]['newText'] == src.replace(':.', ': .').replace(',.', ', .'), edits)
+
+# Request a fix only for a diagnostic on the selected line.
+ses = Session()
+ses.send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
+diag = ses.change(uri, readonly, 'textDocument/didOpen')['diagnostics']
+for i, line in [(25, 2), (26, 0)]:
+    ses.send({'jsonrpc': '2.0', 'id': i, 'method': 'textDocument/codeAction',
+              'params': {'textDocument': td, 'range': {'start': pos(line, 0), 'end': pos(line, 4)}, 'context': {'diagnostics': diag}}})
+    actions = ses.wait_id(i).get('result')
+    if i == 25:
+        check('lsp: verified ownership quick fix', diag and actions and actions[0]['kind'] == 'quickfix'
+              and actions[0]['edit']['changes'][uri][0]['newText'] == 'var', actions)
+    else:
+        check('lsp: no unrelated fix outside the requested range', actions == [], actions)
+ses.close()
 
 # an error in a module the open file imports is reported at the top of the file
 open(os.path.join(T, 'helper.vu'), 'w').write('fn h() -> Int:\n  return "x"\n')

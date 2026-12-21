@@ -7964,7 +7964,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     for row, _ in g.lix_rows: targs.push(row + "")
     if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
     else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
-  if g.index_on: check_report = index_text(g, items)
+  if inc.mode == "session": check_report = "vu-checked {g.inc_restore.len}\n"
+  elif g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
   # vu check ends here (fin): the process stops before this function's tree and tables are freed one
   # by one as it returns, which was 2.4% of the compiler checking itself
@@ -13716,6 +13717,11 @@ fn prune_run_cache(fs: Fs, rdir: Str):
 
 fn main(fs: Fs, os: Os):
   let argv = args()
+  if argv.len >= 3 and argv[1] == "check" and argv[2] == "--server":
+    if argv.len != 4 or argv[3].startswith("-"):
+      eprint("usage: vu check --server FILE.vu")
+      exit(2)
+    exit(check_server(fs, os, argv[0], argv[3]))
   if argv.len >= 2 and argv[1] == "lsp": exit(lsp_main(fs, os, argv[0]))
   if argv.len >= 2 and argv[1] == "test":
     if argv.len < 3:
@@ -13909,6 +13915,11 @@ fn main(fs: Fs, os: Os):
     elif a == "--checks" and cmd == "check":
       checks = true
       i += 1
+    elif a == "--session-worker" and cmd == "check":
+      json = true
+      index = true
+      inc.mode = "session"
+      i += 1
     elif a == "--index" and cmd == "check":
       index = true
       i += 1
@@ -14023,7 +14034,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  inc.mode = report + ""
+  if inc.mode == "": inc.mode = report + ""
   # Give a repeatedly slow script the full optimizer on its next run.
   # Only successful cache hits count. Compilation, including a cold cache,
   # is outside the timing. The hint never authorizes reuse of a binary.

@@ -9006,7 +9006,7 @@ typedef struct {
     int width;
     uint32_t head[256], next[];
 } vu_edge;
-typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; uint32_t *next; } vu_lix;
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other, *pair; size_t field2; uint32_t *next; } vu_lix;
 static inline void vu_lix_clear(vu_lix *ix) {
     for (int i = 0; i < 2; i++) if (ix->edge[i]) {
         free(ix->edge[i]->wide);
@@ -9016,6 +9016,7 @@ static inline void vu_lix_clear(vu_lix *ix) {
 }
 static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
+    if (ix->pair) { vu_lix_clear(ix->pair); free(ix->pair); }
     vu_lix_clear(ix);
 }
 /* A loop's heap of (key, position) pairs for a hand-written minimum search over a list it changes
@@ -9325,6 +9326,53 @@ static vu_lix *vu_join_field(vu_lix *ix, const void *rows, int64_t n, size_t str
     }
     if (col->field != off || !col->slot || !vu_join_ready(col, col->keys, n)) return NULL;
     return col;
+}
+/* One composite projection per loop, independent of single-column
+   searches. Bucket keys are lossy. The first hit must be exact (break),
+   and subsequent candidates still execute the original two comparisons. */
+static inline int64_t vu_pair_key(int64_t x, int64_t y) {
+    uint64_t h = (uint64_t)x * UINT64_C(0x9e3779b97f4a7c15);
+    return (int64_t)((h ^ (h >> 32)) + (uint64_t)y);
+}
+static inline int64_t vu_pair_at(const void *row, size_t off) {
+    int64_t x;
+    memcpy(&x, (const unsigned char *)row + off, sizeof x);
+    return x;
+}
+static vu_lix *vu_pair_ready(vu_lix *ix, const void *rows, int64_t n,
+                             size_t stride, size_t off, size_t off2) {
+    if (!ix->on || !n || (uint64_t)n > SIZE_MAX / sizeof(int64_t)) return NULL;
+    if (!ix->pair) {
+        vu_lix *p = calloc(1, sizeof *p);
+        if (!p) return NULL;
+        vu_lix_i64_init(p, n);
+        p->field = off;
+        p->field2 = off2;
+        ix->pair = p;
+    }
+    vu_lix *p = ix->pair;
+    if (!p->on || p->field != off || p->field2 != off2) return NULL;
+    if (p->next) return p;
+    p->work += n;
+    if (p->work < p->lim) return NULL;
+    int64_t *keys = malloc((size_t)n * sizeof *keys);
+    if (!keys) { p->on = false; return NULL; }
+    p->keys = keys;
+    for (int64_t i = 0; i < n; ++i) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        keys[i] = vu_pair_key(vu_pair_at(r, off), vu_pair_at(r, off2));
+    }
+    return vu_join_ready(p, keys, n) ? p : NULL;
+}
+static int64_t vu_pair_find(vu_lix *p, const void *rows, int64_t n,
+                            size_t stride, int64_t x, int64_t y) {
+    int64_t i = vu_lix_i64(p, p->keys, n, vu_pair_key(x, y));
+    while (i >= 0) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        if (vu_pair_at(r, p->field) == x && vu_pair_at(r, p->field2) == y) return i;
+        i = (int64_t)p->next[i] - 1;
+    }
+    return -1;
 }
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
@@ -13198,6 +13246,10 @@ typedef struct T_LspDiag T_LspDiag;
 typedef struct T_LspDiagParams T_LspDiagParams;
 typedef struct T_LspNote T_LspNote;
 typedef struct T_LspEdit T_LspEdit;
+typedef struct T_OwnershipEdit T_OwnershipEdit;
+typedef struct T_OwnershipAction T_OwnershipAction;
+typedef struct T_CheckRequest T_CheckRequest;
+typedef struct T_CheckReply T_CheckReply;
 typedef struct T_LspSes T_LspSes;
 typedef struct T_LspLoc T_LspLoc;
 typedef struct T_LspMarkup T_LspMarkup;
@@ -13264,9 +13316,12 @@ typedef struct { T_Need *data; int64_t len, cap; } L_S_Need;
 typedef struct { T_RegVersion *data; int64_t len, cap; } L_S_RegVersion;
 typedef struct { T_LspChange *data; int64_t len, cap; } L_S_LspChange;
 typedef struct O_S_LspPos O_S_LspPos;
+typedef struct O_S_LspRange O_S_LspRange;
 typedef struct O_Int O_Int;
 struct O_Int { int64_t v; bool has; };
 typedef struct { T_LspDiag *data; int64_t len, cap; } L_S_LspDiag;
+typedef struct { T_LspEdit *data; int64_t len, cap; } L_S_LspEdit;
+typedef struct ME_M3_StrL_S_LspEdit ME_M3_StrL_S_LspEdit; typedef struct { ME_M3_StrL_S_LspEdit *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrL_S_LspEdit;
 typedef struct { L_S_Tok *data; int64_t len, cap; } L_L_S_Tok;
 typedef struct { T_Parser *data; int64_t len, cap; } L_S_Parser;
 typedef struct { T_CV *data; int64_t len, cap; } L_S_CV;
@@ -13312,7 +13367,7 @@ typedef struct ME_M3_StrS_FnReg ME_M3_StrS_FnReg; typedef struct { ME_M3_StrS_Fn
 typedef struct { T_SpLines *data; int64_t len, cap; } L_S_SpLines;
 typedef struct { T_SpScan *data; int64_t len, cap; } L_S_SpScan;
 typedef struct { double *data; int64_t len, cap; } L_Float;
-typedef struct { T_LspEdit *data; int64_t len, cap; } L_S_LspEdit;
+typedef struct { T_OwnershipAction *data; int64_t len, cap; } L_S_OwnershipAction;
 struct T_CV { double f_f; int64_t f_i; bool f_fl; };
 struct T_RMul { int64_t f_v; bool f_ok; };
 struct T_VAff { int64_t f_count; bool f_ok; bool f_dep; };
@@ -13322,6 +13377,7 @@ struct T_IxhRw { int64_t f_writes; int64_t f_scans; };
 struct T_LspPos { int64_t f_line; int64_t f_character; };
 struct O_S_LspPos { T_LspPos v; bool has; };
 struct T_LspRange { T_LspPos f_start; T_LspPos f_end; };
+struct O_S_LspRange { T_LspRange v; bool has; };
 struct T_Ctx { vu_str f_path; L_Str f_lines; bool f_json; };
 struct T_Tok { vu_str f_k; vu_str f_v; int64_t f_line; };
 struct T_Node { vu_str f_k; int64_t f_line; int64_t f_id; vu_str f_name; vu_str f_name2; vu_str f_op; vu_str f_v; vu_str f_ty; vu_str f_ret; int64_t f_ival; int64_t f_prec; L_S_Node f_kids; L_Str f_names; bool f_big; bool f_flag; bool f_flag2; bool f_elif_; bool f_is_par; };
@@ -13380,12 +13436,12 @@ struct T_Chase { L_Str f_pnames; L_Str f_ptys; L_Str f_vnames; L_Str f_vtys; L_S
 struct T_CSite { T_Node f_call; vu_str f_fname; L_S_Node f_args; bool f_ok; };
 struct T_GPlan { L_Str f_xs; L_Str f_ix; L_Str f_off; L_Int f_kind; L_Str f_what; L_Str f_zs; L_Bool f_zbits; L_Str f_nlw; };
 struct T_IpfPlan { vu_str f_map; int64_t f_kpos; L_S_Node f_key; L_Int f_steps; M3_StrStr f_kinds; bool f_ok; };
-struct T_LixM { vu_str f_list; T_Node f_x; vu_str f_edge; vu_str f_column; bool f_ok; bool f_many; };
+struct T_LixM { vu_str f_list; T_Node f_x; vu_str f_edge; vu_str f_column; vu_str f_column2; L_S_Node f_second; bool f_ok; bool f_many; };
 struct T_PhCall { int64_t f_id; vu_str f_key; int64_t f_how; vu_str f_fname; int64_t f_line; L_Str f_path; };
 struct T_IxhScan { vu_str f_d; L_Str f_marks; T_Node* f_sel; int64_t f_at; L_Str f_consts; bool f_ok; };
 struct T_Soa { L_Str f_cands; M3_StrL_Str f_flds; M3_StrL_Str f_ftys; M3_StrBool f_bad; M3_IntStr f_ety; M3_StrL_Str f_hot; M3_StrL_Str f_cold; M3_StrStr f_sname; M3_StrStr f_cname; M3_StrStr f_cpart; M3_StrBool f_fns; M3_StrInt f_cost_aos; M3_StrL_Str f_loops; int64_t f_nid; int64_t f_nt; vu_str f_mode; M3_StrStr f_subp; M3_StrS_Node f_subb; M3_StrStr f_subi; M3_StrBool f_generic; M3_StrStr f_parsub; M3_IntBool f_quiet; };
 struct T_SoaW { M3_StrBool f_marks; M3_IntBool f_okid; int64_t f_par; vu_str f_pctr; L_Str f_pw; M3_StrStr f_pvars; };
-struct T_SoaL { L_Str f_ps; L_Str f_ls; M3_StrInt f_touch; M3_StrStr f_xvars; bool f_nest; };
+struct T_SoaL { L_Str f_ps; L_Str f_ls; M3_StrInt f_touch; M3_StrStr f_xvars; bool f_reduction; bool f_nest; };
 struct T_TAcc { int64_t f_id; int64_t f_iid; vu_str f_list; int64_t f_rv; int64_t f_cv; vu_str f_rk; vu_str f_ck; vu_str f_nk; vu_str f_key; L_Int f_arith; L_Str f_steady; bool f_flat; bool f_write; };
 struct T_TNest { L_S_Node f_loops; L_Str f_names; L_S_TAcc f_accs; T_Node f_body; bool f_reorder; };
 struct T_TAcc3 { T_Node f_init; vu_str f_sname; T_Node f_sum; T_Node f_store; };
@@ -13430,7 +13486,7 @@ struct T_FTok { vu_str f_k; vu_str f_v; int64_t f_gap; };
 struct T_TestFn { vu_str f_name; L_Str f_caps; bool f_fails; };
 struct T_LspDoc { vu_str f_uri; vu_str* f_text; };
 struct T_LspChange { vu_str f_text; };
-struct T_LspParams { T_LspDoc* f_textDocument; L_S_LspChange* f_contentChanges; O_S_LspPos f_position; };
+struct T_LspParams { T_LspDoc* f_textDocument; L_S_LspChange* f_contentChanges; O_S_LspPos f_position; O_S_LspRange f_range; };
 struct T_LspMsg { O_Int f_id; vu_str* f_method; T_LspParams* f_params; };
 struct T_LspIdStr { vu_str* f_id; };
 struct T_CheckOut { vu_str* f_file; O_Int f_line; vu_str f_message; };
@@ -13438,6 +13494,10 @@ struct T_LspDiag { T_LspRange f_range; int64_t f_severity; vu_str f_source; vu_s
 struct T_LspDiagParams { vu_str f_uri; L_S_LspDiag f_diagnostics; };
 struct T_LspNote { vu_str f_jsonrpc; vu_str f_method; T_LspDiagParams f_params; };
 struct T_LspEdit { T_LspRange f_range; vu_str f_newText; };
+struct T_OwnershipEdit { M3_StrL_S_LspEdit f_changes; };
+struct T_OwnershipAction { vu_str f_title; vu_str f_kind; T_OwnershipEdit f_edit; };
+struct T_CheckRequest { vu_str* f_text; };
+struct T_CheckReply { int64_t f_skipped; vu_str f_message; vu_str f_file; int64_t f_line; L_S_LspEdit f_edits; bool f_ok; };
 struct T_LspSes { vu_str f_dir; M3_StrInt f_states; };
 struct T_LspLoc { vu_str f_uri; T_LspRange f_range; };
 struct T_LspMarkup { vu_str f_kind; vu_str f_value; };
@@ -13463,8 +13523,9 @@ typedef struct { bool bad; vu_str err; vu_str val; } R_Str;
 typedef struct { bool bad; vu_str err; L_S_Pkg val; } R_L_S_Pkg;
 typedef struct { bool bad; vu_str err; double val; } R_Float;
 typedef struct { bool bad; vu_str err; L_Str val; } R_L_Str;
-typedef struct { bool bad; vu_str err; T_IndexEntry val; } R_S_IndexEntry;
 typedef struct { bool bad; vu_str err; T_CheckOut val; } R_S_CheckOut;
+typedef struct { bool bad; vu_str err; T_CheckRequest val; } R_S_CheckRequest;
+typedef struct { bool bad; vu_str err; T_IndexEntry val; } R_S_IndexEntry;
 typedef struct { bool bad; vu_str err; T_LspMsg val; } R_S_LspMsg;
 typedef struct { bool bad; vu_str err; T_LspIdStr val; } R_S_LspIdStr;
 static void drop_S_Ctx(T_Ctx *p);
@@ -13583,6 +13644,10 @@ static void drop_S_LspDiag(T_LspDiag *p);
 static void drop_S_LspDiagParams(T_LspDiagParams *p);
 static void drop_S_LspNote(T_LspNote *p);
 static void drop_S_LspEdit(T_LspEdit *p);
+static void drop_S_OwnershipEdit(T_OwnershipEdit *p);
+static void drop_S_OwnershipAction(T_OwnershipAction *p);
+static void drop_S_CheckRequest(T_CheckRequest *p);
+static void drop_S_CheckReply(T_CheckReply *p);
 static void drop_S_LspSes(T_LspSes *p);
 static void drop_S_LspLoc(T_LspLoc *p);
 static void drop_S_LspMarkup(T_LspMarkup *p);
@@ -13653,9 +13718,12 @@ static void drop_O_S_LspDoc(T_LspDoc* *p);
 VU_ONCE void drop_L_S_LspChange(L_S_LspChange *p);
 static void drop_O_L_S_LspChange(L_S_LspChange* *p);
 static void drop_O_S_LspPos(O_S_LspPos *p);
+static void drop_O_S_LspRange(O_S_LspRange *p);
 static void drop_O_Int(O_Int *p);
 static void drop_O_S_LspParams(T_LspParams* *p);
 VU_ONCE void drop_L_S_LspDiag(L_S_LspDiag *p);
+VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p);
+VU_ONCE void drop_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *p);
 VU_ONCE void drop_L_L_S_Tok(L_L_S_Tok *p);
 VU_ONCE void drop_L_S_Parser(L_S_Parser *p);
 static void drop_L_S_CV(L_S_CV *p);
@@ -13710,10 +13778,11 @@ static void drop_FP1_3_IntStr(vu_fn *p);
 VU_ONCE void drop_L_S_SpLines(L_S_SpLines *p);
 VU_ONCE void drop_L_S_SpScan(L_S_SpScan *p);
 static void drop_L_Float(L_Float *p);
-static void drop_R_S_IndexEntry(R_S_IndexEntry *p);
 static void drop_R_S_CheckOut(R_S_CheckOut *p);
+static void drop_R_S_CheckRequest(R_S_CheckRequest *p);
+static void drop_R_S_IndexEntry(R_S_IndexEntry *p);
 static void drop_R_S_LspMsg(R_S_LspMsg *p);
-VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p);
+VU_ONCE void drop_L_S_OwnershipAction(L_S_OwnershipAction *p);
 static void drop_R_S_LspIdStr(R_S_LspIdStr *p);
 static inline vu_str vu_call_FP1_3_IntStr(vu_fn f, int64_t a0) { return ((vu_str (*)(void *, int64_t))f.fn)(f.env, a0); }
 static inline vu_str vu_keyof_FP1_3_IntStr(void *ctx, const void *x) { return vu_call_FP1_3_IntStr(*(vu_fn *)ctx, *(int64_t const *)x); }
@@ -15051,6 +15120,7 @@ VU_FN T_LixM fn_lix_each_match(T_Node *restrict v_n);
 VU_FN T_Node fn_lix_node(vu_str *restrict v_k, int64_t v_line, int64_t v_id, vu_str *restrict v_name);
 VU_FN T_Node fn_lix_each_range(T_Node *restrict v_n, int64_t v_base);
 VU_FN T_LixM fn_lix_index_match(T_Node *restrict v_n);
+VU_FN bool fn_lix_stable_int(T_G *restrict v_g, T_Node *restrict v_x);
 VU_FN VU_CLONE void fn_lix_scan(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_xs, T_LixUse *restrict v_u);
 VU_FN void fn_lix_cands(T_G *restrict v_g, T_Node *restrict v_e, L_Str *restrict v_out);
 VU_FN void fn_lix_note(T_G *restrict v_g, int64_t v_line, vu_str *restrict v_note);
@@ -15976,6 +16046,12 @@ VU_FN L_S_TestFn fn_find_tests(vu_str *restrict v_src);
 VU_FN void fn_rm_tree(vu_cap v_fs, vu_str *restrict v_p);
 VU_FN VU_CLONE int64_t fn_run_tests_cmd(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_self_exe, L_Str *restrict v_paths);
 VU_FN vu_str fn_join_path_or(vu_str *restrict v_d, vu_str *restrict v_name);
+VU_FN T_CheckReply fn_check_error(vu_str *restrict v_msg);
+VU_FN T_CheckReply fn_check_worker(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_exe, vu_str *restrict v_root, vu_str *restrict v_path, vu_str *restrict v_text, vu_str *restrict v_dir, bool v_reuse);
+VU_FN L_S_LspEdit fn_ownership_edits(L_Str *restrict v_lines, T_CheckReply *restrict v_issue);
+VU_FN T_CheckReply fn_checked_edit(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_exe, vu_str *restrict v_root, vu_str *restrict v_path, vu_str *restrict v_text, vu_str *restrict v_dir, bool v_reuse);
+VU_FN T_CheckReply fn_check_request(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_exe, vu_str *restrict v_path, vu_str *restrict v_dir, vu_str *restrict v_line);
+VU_FN int64_t fn_check_server(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_exe, vu_str *restrict v_path);
 VU_FN void fn_lsp_send(vu_str *restrict v_body);
 VU_FN vu_str fn_uri_path(vu_str *restrict v_uri);
 VU_FN bool fn_has_main(vu_str *restrict v_text);
@@ -16127,6 +16203,7 @@ VU_FN VU_CLONE void fn_hdr_replace__O32(T_Node *restrict v_e, vu_str *restrict v
 VU_FN vu_str fn_gs_norm__O1(vu_str v_p, vu_str *restrict v_cwd);
 VU_FN bool fn_host_cc__O1(vu_str v_cc);
 VU_FN vu_str fn_join_path_or__O2(vu_str *restrict v_d, vu_str v_name);
+VU_FN T_CheckReply fn_check_error__O1(vu_str v_msg);
 VU_FN void fn_add_item__O16(L_S_LspItem *restrict v_items, M3_StrBool *restrict v_seen, vu_str *restrict v_label, int64_t v_kind, vu_str v_detail);
 VU_FN T_CT fn_coerce__O14(T_G *restrict v_g, vu_str v_code, vu_str v_t, vu_str v_expect, int64_t v_line);
 VU_FN T_Node fn_soa_call__O2(T_Soa *restrict v_s, vu_str v_fname, L_S_Node *restrict v_args, int64_t v_line);
@@ -16217,6 +16294,7 @@ VU_FN vu_str fn_sp_nolines__v(vu_str *restrict v_t);
 VU_FN vu_str fn_without_ext__v(vu_str *restrict v_path);
 VU_FN vu_str fn_git_url__v(vu_str *restrict v_source);
 VU_FN vu_str fn_abs_path__v(vu_cap v_os, vu_str *restrict v_p);
+VU_FN vu_str fn_lsp_root__v(M3_StrStr *restrict v_docs, M3_StrL_S_IndexEntry *restrict v_index, vu_str *restrict v_uri, vu_str *restrict v_path, vu_str *restrict v_text);
 VU_FN VU_CLONE vu_str fn_op_static__v(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN VU_CLONE vu_str fn_vf_call__v(T_G *restrict v_g, T_Node *restrict v_e, M3_StrStr *restrict v_env, bool v_scoped);
 VU_FN vu_str fn_t_res__v(T_G *restrict v_g, vu_str *restrict v_t, int64_t v_depth);
@@ -39034,6 +39112,643 @@ static L_S_LspDiag vu_rep_L_S_LspDiag(L_S_LspDiag src, int64_t n, int line) {
    runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
    allocation, free and growth of this type's buffers goes through these, so one made in a region is
    never handed to the free lists, nor one made outside it to the region. */
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_LspEdit)
+#define vu_rl_L_S_LspEdit (vu_tl.rl_L_S_LspEdit)
+static inline void *vu_la_L_S_LspEdit(size_t b) { if (vu_rl_L_S_LspEdit.on) return vu_rgnl_alloc(&vu_rl_L_S_LspEdit, b); return vu_lalloc(b); }
+static inline void *vu_lai_L_S_LspEdit(size_t b) { if (vu_rl_L_S_LspEdit.on) return vu_rgnl_alloc(&vu_rl_L_S_LspEdit, b); return vu_lalloc_in(b); }
+static inline void vu_lf_L_S_LspEdit(void *p, size_t b) { if (vu_rl_L_S_LspEdit.on) vu_rgnl_free(&vu_rl_L_S_LspEdit, p, b); else vu_lfree(p, b); }
+static inline void vu_lfi_L_S_LspEdit(void *p, size_t b) { if (vu_rl_L_S_LspEdit.on) vu_rgnl_free(&vu_rl_L_S_LspEdit, p, b); else vu_lfree_in(p, b); }
+static inline void *vu_lg_L_S_LspEdit(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_L_S_LspEdit.on) return vu_rgnl_grow(&vu_rl_L_S_LspEdit, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
+/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
+static inline void vu_lff_L_S_LspEdit(void *p) { if (!vu_rl_L_S_LspEdit.on) free(p); }
+#define VU_PRESIZE_L_S_LspEdit(L, n) do { if (vu_rl_L_S_LspEdit.on) vu_reserve_L_S_LspEdit(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#else
+#define vu_la_L_S_LspEdit vu_lalloc
+#define vu_lai_L_S_LspEdit vu_lalloc_in
+#define vu_lf_L_S_LspEdit vu_lfree
+#define vu_lfi_L_S_LspEdit vu_lfree_in
+#define vu_lg_L_S_LspEdit vu_lgrow
+#define vu_lff_L_S_LspEdit free
+#define VU_PRESIZE_L_S_LspEdit VU_PRESIZE
+#endif
+/* An index plus a nonnegative literal can only overflow upward.
+   Its unsigned sum then has the high bit set. Recover the precise
+   overflow or bounds error on the failing path. */
+static inline T_LspEdit *vu_at_add_L_S_LspEdit(L_S_LspEdit *l, int64_t a, int64_t b, int add_line, int line) {
+    uint64_t i = (uint64_t)a + (uint64_t)b;
+    if (__builtin_expect(i >= (uint64_t)l->len, 0)) {
+        int64_t index = vu_add(a, b, add_line);
+        VU_OOB(index, l->len, line);
+    }
+    return &l->data[i];
+}
+static inline T_LspEdit *vu_at_L_S_LspEdit(L_S_LspEdit *l, int64_t i, int line) {
+    /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:
+   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the
+   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break
+   (vu_len in the runtime; CHANGELOG "Round 14C"). Measured: no program slower for it. */
+static inline T_LspEdit *vu_atn_L_S_LspEdit(L_S_LspEdit *l, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */
+/* (const after the element type: for a list of pointers, the pointers are what's const) */
+static inline T_LspEdit const *vu_vfat_L_S_LspEdit(const L_S_LspEdit *l, int64_t i, uint64_t *f) {
+    static T_LspEdit const zero;
+    int in = (uint64_t)i < (uint64_t)l->len;
+    *f |= (uint64_t)!in;
+    return in ? &l->data[i] : &zero;
+}
+/* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's
+   part of is frozen while the view lives. */
+static inline L_S_LspEdit vu_view_L_S_LspEdit(const L_S_LspEdit *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_LspEdit r = { .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 };   /* (NULL + 0 is undefined) */
+    return r;
+}
+/* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */
+static L_S_LspEdit vu_sub_L_S_LspEdit(const L_S_LspEdit *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_LspEdit r = {0};
+    if (b > a) {
+        r.data = (T_LspEdit *)vu_la_L_S_LspEdit((size_t)(b - a) * sizeof(T_LspEdit));
+        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(T_LspEdit));
+        r.len = r.cap = b - a;
+    }
+    return r;
+}
+/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
+   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
+   many short lists; fasta is 17% better with it out of line, but still 21% better than before the
+   push was inlined) */
+VU_ONCE void vu_grow_L_S_LspEdit(L_S_LspEdit *l);
+#ifndef VU_PART
+VU_ONCE void vu_grow_L_S_LspEdit(L_S_LspEdit *l) {
+    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit) / 2)) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(T_LspEdit));
+    T_LspEdit *d = (T_LspEdit *)vu_lg_L_S_LspEdit(l->data, (size_t)l->cap * sizeof(T_LspEdit), (size_t)c * sizeof(T_LspEdit), (size_t)l->len * sizeof(T_LspEdit));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
+   sizes come from the free lists, but in one allocation. */
+static inline void vu_litres_L_S_LspEdit(L_S_LspEdit *l, int64_t n) {
+    int64_t c = VU_CAP0(sizeof(T_LspEdit));
+    while (c < n) c *= 2;
+    l->data = (T_LspEdit *)vu_lai_L_S_LspEdit((size_t)c * sizeof(T_LspEdit));
+    l->cap = c;
+}
+VU_ONCE void vu_reserve_L_S_LspEdit(L_S_LspEdit *l, int64_t n, int line);
+#ifndef VU_PART
+VU_ONCE void vu_reserve_L_S_LspEdit(L_S_LspEdit *l, int64_t n, int line) {
+    if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
+    if (n <= l->cap - l->len) return;
+    if (n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit)) - l->len) vu_oom();
+    int64_t c = l->len + n;
+    T_LspEdit *d = (T_LspEdit *)vu_lg_L_S_LspEdit(l->data, (size_t)l->cap * sizeof(T_LspEdit), (size_t)c * sizeof(T_LspEdit), (size_t)l->len * sizeof(T_LspEdit));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+static inline T_LspEdit vu_pop_L_S_LspEdit(L_S_LspEdit *l, int line) {
+    if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
+    return l->data[--l->len];
+}
+static inline __attribute__((always_inline)) void vu_push_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v) {
+    if (l->len == l->cap) vu_grow_L_S_LspEdit(l);
+    l->data[l->len++] = v;
+}
+/* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the
+   local's address goes nowhere and it stays in registers, its length not read back from memory after
+   each store of an element, which a byte's store could have changed as far as the C compiler knows
+   (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory
+   anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */
+static inline __attribute__((always_inline)) void vu_pushl_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v) {
+    if (l->len == l->cap) { L_S_LspEdit g = *l; vu_grow_L_S_LspEdit(&g); *l = g; }
+    l->data[l->len++] = v;
+}
+/* var xs: [T] = [] made in a function and filled by pushes (lh_site in c4_stmt.vu; tokenizers, a line's
+   fields): its first buffer has the capacity the site's lists grew to before (*h, noted here), when
+   the thread's free list holds a buffer of that size, so most lists grow no more. The buffer is one
+   already freed, never new memory: while a site's lists are kept (pushed into a list of lists) the
+   free list of that size stays empty and each grows as before, so memory isn't worse. Taken at the
+   first push, so a list left empty takes nothing; out of line, so the function filling the list is
+   compiled as before (inlined, clang compiled bench/llm wordfreq's word loop differently). (Taken where the list is declared instead, Haiku's
+   calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
+   +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
+   tokens each, -11% instructions on top of the one-byte strings.) */
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_LspEdit(L_S_LspEdit *l, int64_t *h);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_LspEdit(L_S_LspEdit *l, int64_t *h) {
+    int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
+    if (c > l->cap && !l->data) {
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_LspEdit)
+        if (!vu_rl_L_S_LspEdit.on)
+#endif
+        {
+            void *p = vu_ltake((size_t)c * sizeof(T_LspEdit));
+            if (p) { l->data = (T_LspEdit *)p; l->cap = c; return; }
+        }
+    }
+    vu_grow_L_S_LspEdit(l);
+    vu_lh_note(h, l->cap, sizeof(T_LspEdit));
+}
+#endif
+static inline __attribute__((always_inline)) void vu_pushh_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v, int64_t *h) {
+    if (l->len == l->cap) vu_growh_L_S_LspEdit(l, h);
+    l->data[l->len++] = v;
+}
+static inline __attribute__((always_inline)) void vu_pushlh_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v, int64_t *h) {
+    if (l->len == l->cap) { L_S_LspEdit g = *l; vu_growh_L_S_LspEdit(&g, h); *l = g; }
+    l->data[l->len++] = v;
+}
+static L_S_LspEdit vu_rep_L_S_LspEdit(L_S_LspEdit src, int64_t n, int line) {
+    L_S_LspEdit r = {0};
+    if (n > 0 && src.len > 0) {
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lf_L_S_LspEdit(src.data, (size_t)src.cap * sizeof(T_LspEdit));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
+        int64_t total = src.len * n;
+        r.data = (T_LspEdit *)vu_la_L_S_LspEdit((size_t)total * sizeof(T_LspEdit));
+        r.len = r.cap = total;
+        if (src.len == 1) { T_LspEdit v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
+        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(T_LspEdit));
+    }
+    vu_lf_L_S_LspEdit(src.data, (size_t)src.cap * sizeof(T_LspEdit));
+    return r;
+}
+/* (a removed entry's key has len -1: no flag of its own, so an entry is 40 bytes for {Str: Int}, was 48) */
+struct ME_M3_StrL_S_LspEdit { vu_str key; L_S_LspEdit val; uint64_t hash; };
+static inline bool vu_mlive_M3_StrL_S_LspEdit(const ME_M3_StrL_S_LspEdit *en) { return en->key.len >= 0; }
+/* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */
+static inline ME_M3_StrL_S_LspEdit *vu_ment_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, int64_t ix) { return vu_mlive_M3_StrL_S_LspEdit(&m->ents[ix]) ? &m->ents[ix] : NULL; }
+/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.
+   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs far,
+   see vu_msip) and probe an index into the entries (linear probing). An index slot is 0
+   when empty, else 32 bits: the entry's number + 1 in the low log2(slots) bits (it's below the
+   number of slots), and the top bits of the key's hash above them, so a probe passes over most other
+   keys without reading their entries. (4 bytes a slot, not 8: a big map's index stays in the cache
+   twice as well.) */
+static inline uint32_t vu_mslot_bits_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, uint64_t h, int64_t e) {
+    return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);
+}
+static inline uint64_t vu_mhash_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
+/* k's entry (hash h) when r >= 0; else k isn't there and -r - 1 is the empty slot where the probe
+   ended. The index never names a removed entry (vu_munslot takes its slot out), so a slot whose tag
+   matches is an entry with the same 64-bit hash and the same length, nearly always k. The keys
+   compare a word at a time without memcmp, so the probe calls nothing and keeps its answer in a
+   register, and a lookup needs no stack frame (a lookup of a short key in a map of 1,000 keys took
+   131 instructions, then 89). */
+/* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
+   below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
+static inline __attribute__((always_inline)) int64_t vu_mprobe_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k, uint64_t h) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t n = k->len;
+    for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+        uint32_t s = m->idx[i];
+        if (s == 0) return -(int64_t)i - 1;
+        if ((s & ~em) != tag) continue;
+        int64_t e = (int64_t)(s & em) - 1;
+        const ME_M3_StrL_S_LspEdit *en = &m->ents[e];
+        if (en->hash != h || en->key.len != n) continue;
+        if (vu_str_eqn(en->key.data, k->data, n)) return e;
+    }
+}
+/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k, uint64_t h, uint64_t *at) {
+    int64_t r = vu_mprobe_M3_StrL_S_LspEdit(m, k, h);
+    if (r >= 0) return r;
+    *at = (uint64_t)(-r - 1);
+    return -1;
+}
+static inline int64_t vu_mfindh_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k, uint64_t h, uint64_t *at) { return vu_mfindh0_M3_StrL_S_LspEdit(m, k, h, at); }
+static inline int64_t vu_msmall_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    uint64_t key = vu_small_key(k);
+    for (int64_t i = 0; i < m->nents; i++) {
+        const ME_M3_StrL_S_LspEdit *en = &m->ents[i];
+        /* Removed keys have length -1. */
+        if (en->hash == key && en->key.len == k->len &&
+            (k->len <= 8 || vu_str_eq(&en->key, k))) return i;
+    }
+    return -1;
+}
+/* (out of line, so vu_mfind reaches them in tail position) */
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_msmalln_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k) { return vu_msmall_M3_StrL_S_LspEdit(m, k); }
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mfinds_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    int64_t r = vu_mprobe_M3_StrL_S_LspEdit(m, k, vu_siphash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+#endif
+static int64_t vu_mfind_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmalln_M3_StrL_S_LspEdit(m, k);
+    if (m->sip) return vu_mfinds_M3_StrL_S_LspEdit(m, k);
+    int64_t r = vu_mprobe_M3_StrL_S_LspEdit(m, k, vu_fhash(k->data, (size_t)k->len));
+    return r < 0 ? -1 : r;
+}
+/* Entry e leaves the index (backward-shift deletion: the slots after it on its run move back
+   where their probes allow, so no slot is left marking a removed entry, and later probes stay as
+   short as the live keys make them. A cache of 5,000 keys that removes and adds one per miss
+   passed over removed entries' slots in 37% of its probes.) */
+VU_ONCE void vu_munslot_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, int64_t e);
+#ifndef VU_PART
+VU_ONCE void vu_munslot_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, int64_t e) {
+    uint64_t mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, want = (uint32_t)(e + 1);
+    uint64_t i = m->ents[e].hash & mask, n = 0;
+    /* (every live entry has a slot on its probe; not finding it means the map is corrupt) */
+    while ((m->idx[i] & em) != want) {
+        if (++n > mask) { fprintf(stderr, "vu: internal error: a map entry has no index slot\n"); abort(); }
+        i = (i + 1) & mask;
+    }
+    for (uint64_t j = (i + 1) & mask;; j = (j + 1) & mask) {
+        uint32_t s = m->idx[j];
+        if (s == 0) break;
+        uint64_t home = m->ents[(s & em) - 1].hash & mask;
+        /* (s may move to i unless its home is in (i, j]) */
+        if (((j - home) & mask) >= ((j - i) & mask)) { m->idx[i] = s; i = j; }
+    }
+    m->idx[i] = 0;
+}
+#endif
+/* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
+static inline L_S_LspEdit *vu_mfindv_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    int64_t e = vu_mfind_M3_StrL_S_LspEdit(m, k);
+    return e < 0 ? NULL : &m->ents[e].val;
+}
+/* Lookups and inserts fetched ahead (codegen's each_str_prefetch, c4_stmt.vu): a loop over a list of
+   Str keys that looks each one up in m, or inserts or counts it, starts fetching the index slot of the
+   key 32 ahead (ks[j], j < n), so several of those misses are in flight at once. Only once the map is
+   big (its index and entries at least VU_PFS_BYTES): hashing each key twice costs a map in the
+   cache. Only a hint: it reads m's header and the key, and a prefetch never faults; the loop runs as
+   it would without it. */
+#ifndef VU_PFS_BYTES
+#define VU_PFS_BYTES vu_tune(VU_T_SPF)
+#endif
+static inline void vu_mpfs_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *ks, int64_t j, int64_t n) {
+    if (j >= n || !m->nidx || (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_M3_StrL_S_LspEdit) < (uint64_t)VU_PFS_BYTES) return;
+    uint64_t h = vu_mhash_M3_StrL_S_LspEdit(m, &ks[j]);
+    __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);
+}
+VU_ONCE void vu_mindex_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, int64_t want);
+#ifndef VU_PART
+VU_ONCE void vu_mindex_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, int64_t want) {
+    if (m->live != m->nents) {   /* (removed entries go; a map that never lost one isn't copied over itself) */
+        int64_t j = 0;
+        for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_M3_StrL_S_LspEdit(&m->ents[i])) m->ents[j++] = m->ents[i];
+        m->nents = j;
+    }
+    if (m->adead > 4096 && m->adead * 2 > m->aused) {
+        /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
+        void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
+        for (int64_t i = 0; i < m->nents; i++)
+            if (m->ents[i].key.cap < 0) m->ents[i].key = vu_akey(&ak, &ap, &aleft, &aused, &m->ents[i].key);
+        vu_afree(m->ak);
+        m->ak = ak; m->ap = ap; m->aleft = aleft; m->aused = aused; m->adead = 0;
+    }
+    int64_t n = 8;
+    while (n < want) { if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }   /* (a slot holds an entry's number in 32 bits) */
+    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));
+    m->idx = (uint32_t *)vu_lalloc((size_t)n * sizeof(uint32_t));
+    memset(m->idx, 0, (size_t)n * sizeof(uint32_t));
+    m->nidx = n;
+    uint64_t mask = (uint64_t)n - 1;
+    for (int64_t i = 0; i < m->nents; i++) {
+        uint64_t h = m->ents[i].hash;
+        uint64_t s = h & mask;
+        while (m->idx[s]) s = (s + 1) & mask;
+        m->idx[s] = vu_mslot_bits_M3_StrL_S_LspEdit(m, h, i);
+    }
+}
+#endif
+static void vu_mbig_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m) {
+    for (int64_t i = 0; i < m->nents; i++) {
+        ME_M3_StrL_S_LspEdit *en = &m->ents[i];
+        if (!vu_mlive_M3_StrL_S_LspEdit(en)) continue;
+        en->hash = vu_mhash_M3_StrL_S_LspEdit(m, &en->key);
+    }
+    vu_mindex_M3_StrL_S_LspEdit(m, (m->live + 1) * 2);
+}
+/* A probe that long means keys chosen to collide under vu_fhash (or very bad luck): the map
+   hashes every key again with SipHash, keyed and made for this, from then on. */
+static void vu_msip_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m) {
+    m->sip = true;
+    for (int64_t i = 0; i < m->nents; i++) {
+        ME_M3_StrL_S_LspEdit *en = &m->ents[i];
+        if (vu_mlive_M3_StrL_S_LspEdit(en)) en->hash = vu_siphash(en->key.data, (size_t)en->key.len);
+    }
+    vu_mindex_M3_StrL_S_LspEdit(m, (m->live + 1) * 2);
+}
+/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map
+   has an index), its key copied or (take) taken; returns its number. */
+static inline __attribute__((always_inline)) int64_t vu_madd0_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, uint64_t h, uint64_t at, bool take) {
+    bool probe = false;
+    if (!m->nidx) {
+        if (m->nents >= VU_SMALL_MAP) { vu_mbig_M3_StrL_S_LspEdit(m); h = vu_mhash_M3_StrL_S_LspEdit(m, k); probe = true; }
+    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_M3_StrL_S_LspEdit(m, (m->live + 1) * 2); probe = true; }
+    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */
+    if (m->nents == m->cap) {
+        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_M3_StrL_S_LspEdit) / 2)) vu_oom();
+        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */
+        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 8 : m->cap == 8 ? 12 : m->cap + m->cap / 2;
+        ME_M3_StrL_S_LspEdit *d = (ME_M3_StrL_S_LspEdit *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_M3_StrL_S_LspEdit), (size_t)c * sizeof(ME_M3_StrL_S_LspEdit), (size_t)m->nents * sizeof(ME_M3_StrL_S_LspEdit));
+        m->ents = d;
+        m->cap = c;
+    }
+    int64_t e = m->nents;
+    ME_M3_StrL_S_LspEdit *en = &m->ents[e];
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : vu_small_key(&en->key);
+    m->nents++;
+    m->live++;
+    if (m->nidx) {
+        uint64_t mask = (uint64_t)m->nidx - 1;
+        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }
+        m->idx[at] = vu_mslot_bits_M3_StrL_S_LspEdit(m, h, e);
+        uint64_t d = (at - (h & mask)) & mask;
+        if (!m->sip && d > VU_MPROBE && (d > VU_MPROBE_FULL || m->nents * 2 <= m->nidx)) { vu_msip_M3_StrL_S_LspEdit(m); e = m->nents - 1; }   /* (the new entry is the last) */
+    }
+    return e;
+}
+static int64_t vu_madd_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_M3_StrL_S_LspEdit(m, k, h, at, take); }
+/* (vu_mput when k's hash under vu_fhash and its probe's answer r are known) */
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, bool take, uint64_t h, int64_t r);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput2_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, bool take, uint64_t h, int64_t r) {
+    if (r >= 0) { ME_M3_StrL_S_LspEdit *en = &m->ents[r]; drop_L_S_LspEdit(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    int64_t e = vu_madd0_M3_StrL_S_LspEdit(m, k, h, (uint64_t)(-r - 1), take);
+    m->ents[e].val = v;
+}
+#endif
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, bool take);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mput1_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, bool take) {
+    uint64_t h = 0, at = 0;
+    int64_t e;
+    if (m->nidx) { h = vu_mhash_M3_StrL_S_LspEdit(m, k); e = vu_mfindh_M3_StrL_S_LspEdit(m, k, h, &at); }
+    else e = vu_mfind_M3_StrL_S_LspEdit(m, k);
+    if (e >= 0) { ME_M3_StrL_S_LspEdit *en = &m->ents[e]; drop_L_S_LspEdit(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    e = vu_madd_M3_StrL_S_LspEdit(m, k, h, at, take);
+    m->ents[e].val = v;
+}
+#endif
+/* (an index on vu_fhash, the common case, probes here; replacing a value needs no stack frame) */
+static void vu_mput_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, bool take) {
+    if (m->nidx && !m->sip) {
+        uint64_t h = vu_fhash(k->data, (size_t)k->len);
+        int64_t r = vu_mprobe_M3_StrL_S_LspEdit(m, k, h);
+        if (r >= 0 && !take) { ME_M3_StrL_S_LspEdit *en = &m->ents[r]; drop_L_S_LspEdit(&en->val);en->val = v; return; }
+        return vu_mput2_M3_StrL_S_LspEdit(m, k, v, take, h, r);
+    }
+    return vu_mput1_M3_StrL_S_LspEdit(m, k, v, take);
+}
+VU_ONCE void vu_mset_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, const vu_str *k, L_S_LspEdit v, int line);
+#ifndef VU_PART
+VU_ONCE void vu_mset_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, const vu_str *k, L_S_LspEdit v, int line) { (void)line; vu_mput_M3_StrL_S_LspEdit(m, (vu_str *)k, v, false); }
+#endif
+/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */
+static void vu_mtake_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, int line) { (void)line; vu_mput_M3_StrL_S_LspEdit(m, k, v, true); }
+static L_S_LspEdit *vu_mget_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, const vu_str *k, int line) {
+    int64_t e = vu_mfind_M3_StrL_S_LspEdit(m, k);
+    if (e < 0) vu_fail(line, "key not found in map");
+    return &m->ents[e].val;
+}
+static bool vu_mhas_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k) { return vu_mfind_M3_StrL_S_LspEdit(m, k) >= 0; }
+static bool vu_mremove_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *m, const vu_str *k) {
+    int64_t e = vu_mfind_M3_StrL_S_LspEdit(m, k);
+    if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_S_LspEdit(m, e);
+    ME_M3_StrL_S_LspEdit *en = &m->ents[e];
+    if (en->key.cap < 0) m->adead += en->key.len;
+    drop_Str(&en->key);drop_L_S_LspEdit(&en->val);
+    en->key = (vu_str){NULL, -1, 0};
+    m->live--;
+    return true;
+}
+static void vu_dropents_M3_StrL_S_LspEdit(ME_M3_StrL_S_LspEdit *ents, int64_t n) {
+    for (int64_t i = 0; i < n; i++) { ME_M3_StrL_S_LspEdit *en = &ents[i]; if (!vu_mlive_M3_StrL_S_LspEdit(en)) continue; drop_Str(&en->key);drop_L_S_LspEdit(&en->val);}
+}
+VU_ONCE void vu_freeents_M3_StrL_S_LspEdit(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeents_M3_StrL_S_LspEdit(void *v, int64_t n) { vu_dropents_M3_StrL_S_LspEdit((ME_M3_StrL_S_LspEdit *)v, n); free(v); }
+#endif
+VU_ONCE void vu_freeak_M3_StrL_S_LspEdit(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeak_M3_StrL_S_LspEdit(void *v, int64_t n) { (void)n; vu_afree(v); }
+#endif
+VU_ONCE void drop_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *p);
+#ifndef VU_PART
+VU_ONCE void drop_M3_StrL_S_LspEdit(M3_StrL_S_LspEdit *p) {
+    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));
+    if (!p->ents) return;
+    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_M3_StrL_S_LspEdit(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_M3_StrL_S_LspEdit)); vu_afree(p->ak); vu_drop_depth--; }
+    else { vu_defer(vu_freeents_M3_StrL_S_LspEdit, p->ents, p->nents); vu_defer(vu_freeak_M3_StrL_S_LspEdit, p->ak, 0); }
+}
+#endif
+/* Str-key lookups in a loop, fetched ahead in stages (codegen's each_str_pf, c4_stmt.vu). A lookup
+   of a Str key misses the cache three times over, each address known only when the miss before it
+   is back: the index slot (from the key's hash), the entry (from the slot), and the stored key's
+   bytes (from the entry), which the compare reads. A loop over a list of keys runs three stages
+   ahead of its lookups: for the key 3*VU_SPF_D places ahead, its hash, and its slot fetched (A);
+   2*D ahead, the slot read (in cache by then) and the entry of the first slot on the probe with the
+   key's tag fetched (B); D ahead, that entry read and its key's bytes fetched, from the map's key
+   chunks or the key's own buffer (C). The lookups themselves run as before, in order, and take the
+   hash A computed when it is the hash of their key under the map's current function
+   (vu_spfh). The stages read m's header, its index and its entries within bounds (an entry number is
+   checked against the entries there are now: the loop's body may have changed m) and prefetch,
+   which never faults. A ring keeps each key's hash and entry between its stages. Measured:
+   bench/strmap/NOTES.md. */
+#ifndef VU_SPF_BYTES
+#define VU_SPF_BYTES vu_tune(VU_T_SPF)
+#endif
+#ifndef VU_SPF_RING
+#ifndef VU_SPF_D
+#define VU_SPF_D 8
+#endif
+#define VU_SPF_RING 64   /* (more than 3 * VU_SPF_D: a key's place is reused only after its lookup) */
+typedef struct { uint64_t h[VU_SPF_RING]; int64_t e[VU_SPF_RING]; uint8_t sip[VU_SPF_RING]; } vu_spf;
+_Static_assert(3 * VU_SPF_D < VU_SPF_RING && VU_SPF_D > 0, "VU_SPF_D: from 1 to 21");
+#endif
+/* (the index and the entries take at least VU_SPF_BYTES, 8 MB on M1, vu_tune: a smaller map is mostly in cache) */
+static inline bool vu_mpf_big_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m) {
+    return (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_M3_StrL_S_LspEdit) >= (uint64_t)VU_SPF_BYTES;
+}
+/* (A runs for every key, also while m has no index, so every key from the loop's start has its hash) */
+static inline void vu_spfa_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, vu_spf *r, const vu_str *ks, int64_t j, int64_t n) {
+    const vu_str *k = &ks[j];
+    bool sip = m->sip;
+    uint64_t h = sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);
+    r->h[j & (VU_SPF_RING - 1)] = h;
+    r->sip[j & (VU_SPF_RING - 1)] = sip;
+    if (m->nidx) __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);
+    if (j + VU_SPF_D < n) __builtin_prefetch(ks[j + VU_SPF_D].data);
+}
+static inline void vu_spfb_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, vu_spf *r, int64_t j) {
+    uint64_t h = r->h[j & (VU_SPF_RING - 1)], mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t e = -1;
+    uint64_t i = h & mask;
+    for (int t = 0; t < 4; t++, i = (i + 1) & mask) {
+        uint32_t s = m->idx[i];
+        if (s == 0) break;
+        if ((s & ~em) == tag) {
+            e = (int64_t)(s & em) - 1;
+            const char *p = (const char *)&m->ents[e];
+            __builtin_prefetch(p);
+            __builtin_prefetch(p + sizeof(ME_M3_StrL_S_LspEdit) - 1);
+            break;
+        }
+    }
+    r->e[j & (VU_SPF_RING - 1)] = e;
+}
+static inline void vu_spfc_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_spf *r, int64_t j) {
+    int64_t e = r->e[j & (VU_SPF_RING - 1)];
+    if ((uint64_t)e >= (uint64_t)m->nents) return;
+    const vu_str *k = &m->ents[e].key;
+    if (k->len > 0) { __builtin_prefetch(k->data); __builtin_prefetch(k->data + k->len - 1); }
+}
+/* Before the loop's pass i0: the stages of its first keys */
+static inline void vu_spf0_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, vu_spf *r, const vu_str *ks, int64_t i0, int64_t n) {
+    for (int64_t j = i0; j < n && j < i0 + 3 * VU_SPF_D; j++) vu_spfa_M3_StrL_S_LspEdit(m, r, ks, j, n);
+    for (int64_t j = i0; j < n && j < i0 + 2 * VU_SPF_D; j++) r->e[j & (VU_SPF_RING - 1)] = -1;
+    if (!m->nidx) return;
+    for (int64_t j = i0; j < n && j < i0 + 2 * VU_SPF_D; j++) vu_spfb_M3_StrL_S_LspEdit(m, r, j);
+    for (int64_t j = i0; j < n && j < i0 + VU_SPF_D; j++) vu_spfc_M3_StrL_S_LspEdit(m, r, j);
+}
+/* Pass i's stages: C for the key D ahead, B for 2D, A for 3D. (Every field is read first,
+   unconditionally, as vu_mpf does for Int keys: each_as_range) */
+static inline void vu_spf_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, vu_spf *r, const vu_str *ks, int64_t i, int64_t n) {
+    int64_t nidx = m->nidx, nents = m->nents;
+    const uint32_t *idx = m->idx;
+    const ME_M3_StrL_S_LspEdit *ents = m->ents;
+    bool sip = m->sip;
+    (void)idx; (void)ents; (void)nents; (void)sip;
+    if (nidx) {
+        if (i + VU_SPF_D < n) vu_spfc_M3_StrL_S_LspEdit(m, r, i + VU_SPF_D);
+        if (i + 2 * VU_SPF_D < n) vu_spfb_M3_StrL_S_LspEdit(m, r, i + 2 * VU_SPF_D);
+    } else if (i + 2 * VU_SPF_D < n) r->e[(i + 2 * VU_SPF_D) & (VU_SPF_RING - 1)] = -1;
+    if (i + 3 * VU_SPF_D < n) vu_spfa_M3_StrL_S_LspEdit(m, r, ks, i + 3 * VU_SPF_D, n);
+}
+/* The hash of k for m's lookup at the loop's pass i: A's, when k is that pass's key (the list's
+   element itself: the list can't change in the loop) and A hashed it with the function m uses now
+   (an insert in the body may have switched m to SipHash since); else computed. */
+static inline uint64_t vu_spfh_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    int64_t s = i & (VU_SPF_RING - 1);
+    return k == &ks[i] && r->sip[s] == m->sip ? r->h[s] : vu_mhash_M3_StrL_S_LspEdit(m, k);
+}
+/* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
+   list's keys and the pass): the same, with the hash from vu_spfh */
+static inline int64_t vu_mfindp_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    if (!m->nidx) return vu_msmall_M3_StrL_S_LspEdit(m, k);
+    uint64_t at;
+    return vu_mfindh0_M3_StrL_S_LspEdit(m, k, vu_spfh_M3_StrL_S_LspEdit(r, ks, i, m, k), &at);
+}
+static inline L_S_LspEdit *vu_mfindvp_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    int64_t e = vu_mfindp_M3_StrL_S_LspEdit(r, ks, i, m, k);
+    return e < 0 ? NULL : &m->ents[e].val;
+}
+static inline L_S_LspEdit *vu_mgetp_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, M3_StrL_S_LspEdit *m, const vu_str *k, int line) {
+    int64_t e = vu_mfindp_M3_StrL_S_LspEdit(r, ks, i, m, k);
+    if (e < 0) vu_fail(line, "key not found in map");
+    return &m->ents[e].val;
+}
+static inline bool vu_mhasp_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, const M3_StrL_S_LspEdit *m, const vu_str *k) { return vu_mfindp_M3_StrL_S_LspEdit(r, ks, i, m, k) >= 0; }
+static void vu_mputp_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, bool take) {
+    uint64_t h = 0, at = 0;
+    int64_t e;
+    if (m->nidx) { h = vu_spfh_M3_StrL_S_LspEdit(r, ks, i, m, k); e = vu_mfindh0_M3_StrL_S_LspEdit(m, k, h, &at); }
+    else e = vu_mfindp_M3_StrL_S_LspEdit(r, ks, i, m, k);
+    if (e >= 0) { ME_M3_StrL_S_LspEdit *en = &m->ents[e]; drop_L_S_LspEdit(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    e = vu_madd0_M3_StrL_S_LspEdit(m, k, h, at, take);
+    m->ents[e].val = v;
+}
+static void vu_msetp_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, M3_StrL_S_LspEdit *m, const vu_str *k, L_S_LspEdit v, int line) { (void)line; vu_mputp_M3_StrL_S_LspEdit(r, ks, i, m, (vu_str *)k, v, false); }
+static void vu_mtakep_M3_StrL_S_LspEdit(const vu_spf *r, const vu_str *ks, int64_t i, M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, int line) { (void)line; vu_mputp_M3_StrL_S_LspEdit(r, ks, i, m, k, v, true); }
+/* Lookups of a Str variable that can't change, looked up two or more times in its scope (codegen's
+   hash cache, hc_decl in c4_stmt.vu): its hash, once computed, is kept in the variable's vu_hc and
+   taken from there by every later lookup, in this map or another. A map with an index and not
+   switched to SipHash hashes with vu_fhash, keyed per run, not per map: the same hash in every such
+   map. A small map (no index) scans and needs no hash; a map on SipHash hashes as before (the flood
+   check is untouched: an insert that probes far still switches the map in vu_madd). */
+static inline __attribute__((always_inline)) uint64_t vu_mhashc_M3_StrL_S_LspEdit(const M3_StrL_S_LspEdit *m, const vu_str *k, vu_hc *c) {
+    if (m->sip) return vu_siphash(k->data, (size_t)k->len);
+    if (!c->ok) { c->h = vu_fhash(k->data, (size_t)k->len); c->ok = true; }
+    return c->h;
+}
+/* (the lookups through a hash cache are inlined, probe and all, wherever they're called: the
+   compiler checking itself 1.2% fewer instructions, vgolint 0.6%, vlint 0.1-0.4%, for 9%, 2.6%, 2%
+   bigger binaries; inlining only an empty map's case and the cache's entry kept a fifth of that,
+   CHANGELOG.md) */
+#ifndef VU_MAI
+#define VU_MAI __attribute__((always_inline))
+#endif
+/* (k laundered: inlined with a key let from a literal, gcc 14 followed the literal's 4 bytes into
+   vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
+static inline __attribute__((always_inline)) int64_t vu_mfindc0_M3_StrL_S_LspEdit(vu_hc *c, const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    __asm__("" : "+r"(k));
+    if (!m->nidx) return vu_msmall_M3_StrL_S_LspEdit(m, k);
+    if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
+        const ME_M3_StrL_S_LspEdit *en = &m->ents[c->e];
+        if (vu_mlive_M3_StrL_S_LspEdit(en) && vu_str_eq(&en->key, k)) return c->e;
+    }
+    uint64_t at;
+    int64_t e = vu_mfindh0_M3_StrL_S_LspEdit(m, k, vu_mhashc_M3_StrL_S_LspEdit(m, k, c), &at);
+    if (e >= 0) { c->m = m; c->e = e; }
+    return e;
+}
+static inline VU_MAI L_S_LspEdit *vu_mfindvc_M3_StrL_S_LspEdit(vu_hc *c, const M3_StrL_S_LspEdit *m, const vu_str *k) {
+    int64_t e = vu_mfindc0_M3_StrL_S_LspEdit(c, m, k);
+    return e < 0 ? NULL : &m->ents[e].val;
+}
+static inline VU_MAI L_S_LspEdit *vu_mgetc_M3_StrL_S_LspEdit(vu_hc *c, M3_StrL_S_LspEdit *m, const vu_str *k, int line) {
+    int64_t e = vu_mfindc0_M3_StrL_S_LspEdit(c, m, k);
+    if (e < 0) vu_fail(line, "key not found in map");
+    return &m->ents[e].val;
+}
+static inline VU_MAI bool vu_mhasc_M3_StrL_S_LspEdit(vu_hc *c, const M3_StrL_S_LspEdit *m, const vu_str *k) { return vu_mfindc0_M3_StrL_S_LspEdit(c, m, k) >= 0; }
+static bool vu_mremovec_M3_StrL_S_LspEdit(vu_hc *c, M3_StrL_S_LspEdit *m, const vu_str *k) {
+    int64_t e = vu_mfindc0_M3_StrL_S_LspEdit(c, m, k);
+    if (e < 0) return false;
+    if (m->nidx) vu_munslot_M3_StrL_S_LspEdit(m, e);
+    ME_M3_StrL_S_LspEdit *en = &m->ents[e];
+    if (en->key.cap < 0) m->adead += en->key.len;
+    drop_Str(&en->key);drop_L_S_LspEdit(&en->val);
+    en->key = (vu_str){NULL, -1, 0};
+    m->live--;
+    return true;
+}
+static void vu_mputc_M3_StrL_S_LspEdit(vu_hc *c, M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, bool take) {
+    __asm__("" : "+r"(k));
+    uint64_t h = 0, at = 0;
+    int64_t e;
+    if (m->nidx && c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents && vu_mlive_M3_StrL_S_LspEdit(&m->ents[c->e]) && vu_str_eq(&m->ents[c->e].key, k)) e = c->e;
+    else if (m->nidx) { h = vu_mhashc_M3_StrL_S_LspEdit(m, k, c); e = vu_mfindh0_M3_StrL_S_LspEdit(m, k, h, &at); }
+    else e = vu_mfindc0_M3_StrL_S_LspEdit(c, m, k);
+    if (e >= 0) { ME_M3_StrL_S_LspEdit *en = &m->ents[e]; drop_L_S_LspEdit(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    e = vu_madd0_M3_StrL_S_LspEdit(m, k, h, at, take);
+    m->ents[e].val = v;
+}
+static void vu_msetc_M3_StrL_S_LspEdit(vu_hc *c, M3_StrL_S_LspEdit *m, const vu_str *k, L_S_LspEdit v, int line) { (void)line; vu_mputc_M3_StrL_S_LspEdit(c, m, (vu_str *)k, v, false); }
+static void vu_mtakec_M3_StrL_S_LspEdit(vu_hc *c, M3_StrL_S_LspEdit *m, vu_str *k, L_S_LspEdit v, int line) { (void)line; vu_mputc_M3_StrL_S_LspEdit(c, m, k, v, true); }
+/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the
+   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
+   allocation, free and growth of this type's buffers goes through these, so one made in a region is
+   never handed to the free lists, nor one made outside it to the region. */
 #if defined(VU_RGN) && defined(VU_RGNL_L_L_S_Tok)
 #define vu_rl_L_L_S_Tok (vu_tl.rl_L_L_S_Tok)
 static inline void *vu_la_L_L_S_Tok(size_t b) { if (vu_rl_L_L_S_Tok.on) return vu_rgnl_alloc(&vu_rl_L_L_S_Tok, b); return vu_lalloc(b); }
@@ -48242,29 +48957,29 @@ static L_Float vu_rep_L_Float(L_Float src, int64_t n, int line) {
    runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
    allocation, free and growth of this type's buffers goes through these, so one made in a region is
    never handed to the free lists, nor one made outside it to the region. */
-#if defined(VU_RGN) && defined(VU_RGNL_L_S_LspEdit)
-#define vu_rl_L_S_LspEdit (vu_tl.rl_L_S_LspEdit)
-static inline void *vu_la_L_S_LspEdit(size_t b) { if (vu_rl_L_S_LspEdit.on) return vu_rgnl_alloc(&vu_rl_L_S_LspEdit, b); return vu_lalloc(b); }
-static inline void *vu_lai_L_S_LspEdit(size_t b) { if (vu_rl_L_S_LspEdit.on) return vu_rgnl_alloc(&vu_rl_L_S_LspEdit, b); return vu_lalloc_in(b); }
-static inline void vu_lf_L_S_LspEdit(void *p, size_t b) { if (vu_rl_L_S_LspEdit.on) vu_rgnl_free(&vu_rl_L_S_LspEdit, p, b); else vu_lfree(p, b); }
-static inline void vu_lfi_L_S_LspEdit(void *p, size_t b) { if (vu_rl_L_S_LspEdit.on) vu_rgnl_free(&vu_rl_L_S_LspEdit, p, b); else vu_lfree_in(p, b); }
-static inline void *vu_lg_L_S_LspEdit(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_L_S_LspEdit.on) return vu_rgnl_grow(&vu_rl_L_S_LspEdit, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_OwnershipAction)
+#define vu_rl_L_S_OwnershipAction (vu_tl.rl_L_S_OwnershipAction)
+static inline void *vu_la_L_S_OwnershipAction(size_t b) { if (vu_rl_L_S_OwnershipAction.on) return vu_rgnl_alloc(&vu_rl_L_S_OwnershipAction, b); return vu_lalloc(b); }
+static inline void *vu_lai_L_S_OwnershipAction(size_t b) { if (vu_rl_L_S_OwnershipAction.on) return vu_rgnl_alloc(&vu_rl_L_S_OwnershipAction, b); return vu_lalloc_in(b); }
+static inline void vu_lf_L_S_OwnershipAction(void *p, size_t b) { if (vu_rl_L_S_OwnershipAction.on) vu_rgnl_free(&vu_rl_L_S_OwnershipAction, p, b); else vu_lfree(p, b); }
+static inline void vu_lfi_L_S_OwnershipAction(void *p, size_t b) { if (vu_rl_L_S_OwnershipAction.on) vu_rgnl_free(&vu_rl_L_S_OwnershipAction, p, b); else vu_lfree_in(p, b); }
+static inline void *vu_lg_L_S_OwnershipAction(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_L_S_OwnershipAction.on) return vu_rgnl_grow(&vu_rl_L_S_OwnershipAction, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
 /* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
-static inline void vu_lff_L_S_LspEdit(void *p) { if (!vu_rl_L_S_LspEdit.on) free(p); }
-#define VU_PRESIZE_L_S_LspEdit(L, n) do { if (vu_rl_L_S_LspEdit.on) vu_reserve_L_S_LspEdit(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+static inline void vu_lff_L_S_OwnershipAction(void *p) { if (!vu_rl_L_S_OwnershipAction.on) free(p); }
+#define VU_PRESIZE_L_S_OwnershipAction(L, n) do { if (vu_rl_L_S_OwnershipAction.on) vu_reserve_L_S_OwnershipAction(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
 #else
-#define vu_la_L_S_LspEdit vu_lalloc
-#define vu_lai_L_S_LspEdit vu_lalloc_in
-#define vu_lf_L_S_LspEdit vu_lfree
-#define vu_lfi_L_S_LspEdit vu_lfree_in
-#define vu_lg_L_S_LspEdit vu_lgrow
-#define vu_lff_L_S_LspEdit free
-#define VU_PRESIZE_L_S_LspEdit VU_PRESIZE
+#define vu_la_L_S_OwnershipAction vu_lalloc
+#define vu_lai_L_S_OwnershipAction vu_lalloc_in
+#define vu_lf_L_S_OwnershipAction vu_lfree
+#define vu_lfi_L_S_OwnershipAction vu_lfree_in
+#define vu_lg_L_S_OwnershipAction vu_lgrow
+#define vu_lff_L_S_OwnershipAction free
+#define VU_PRESIZE_L_S_OwnershipAction VU_PRESIZE
 #endif
 /* An index plus a nonnegative literal can only overflow upward.
    Its unsigned sum then has the high bit set. Recover the precise
    overflow or bounds error on the failing path. */
-static inline T_LspEdit *vu_at_add_L_S_LspEdit(L_S_LspEdit *l, int64_t a, int64_t b, int add_line, int line) {
+static inline T_OwnershipAction *vu_at_add_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t a, int64_t b, int add_line, int line) {
     uint64_t i = (uint64_t)a + (uint64_t)b;
     if (__builtin_expect(i >= (uint64_t)l->len, 0)) {
         int64_t index = vu_add(a, b, add_line);
@@ -48272,7 +48987,7 @@ static inline T_LspEdit *vu_at_add_L_S_LspEdit(L_S_LspEdit *l, int64_t a, int64_
     }
     return &l->data[i];
 }
-static inline T_LspEdit *vu_at_L_S_LspEdit(L_S_LspEdit *l, int64_t i, int line) {
+static inline T_OwnershipAction *vu_at_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t i, int line) {
     /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return &l->data[i];
@@ -48281,34 +48996,34 @@ static inline T_LspEdit *vu_at_L_S_LspEdit(L_S_LspEdit *l, int64_t i, int line) 
    a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the
    shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break
    (vu_len in the runtime; CHANGELOG "Round 14C"). Measured: no program slower for it. */
-static inline T_LspEdit *vu_atn_L_S_LspEdit(L_S_LspEdit *l, int64_t i, int line) {
+static inline T_OwnershipAction *vu_atn_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t i, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return &l->data[i];
 }
 /* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */
 /* (const after the element type: for a list of pointers, the pointers are what's const) */
-static inline T_LspEdit const *vu_vfat_L_S_LspEdit(const L_S_LspEdit *l, int64_t i, uint64_t *f) {
-    static T_LspEdit const zero;
+static inline T_OwnershipAction const *vu_vfat_L_S_OwnershipAction(const L_S_OwnershipAction *l, int64_t i, uint64_t *f) {
+    static T_OwnershipAction const zero;
     int in = (uint64_t)i < (uint64_t)l->len;
     *f |= (uint64_t)!in;
     return in ? &l->data[i] : &zero;
 }
 /* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's
    part of is frozen while the view lives. */
-static inline L_S_LspEdit vu_view_L_S_LspEdit(const L_S_LspEdit *l, int64_t a, int64_t b, int line) {
+static inline L_S_OwnershipAction vu_view_L_S_OwnershipAction(const L_S_OwnershipAction *l, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > l->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
-    L_S_LspEdit r = { .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 };   /* (NULL + 0 is undefined) */
+    L_S_OwnershipAction r = { .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 };   /* (NULL + 0 is undefined) */
     return r;
 }
 /* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */
-static L_S_LspEdit vu_sub_L_S_LspEdit(const L_S_LspEdit *l, int64_t a, int64_t b, int line) {
+static L_S_OwnershipAction vu_sub_L_S_OwnershipAction(const L_S_OwnershipAction *l, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > l->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
-    L_S_LspEdit r = {0};
+    L_S_OwnershipAction r = {0};
     if (b > a) {
-        r.data = (T_LspEdit *)vu_la_L_S_LspEdit((size_t)(b - a) * sizeof(T_LspEdit));
-        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(T_LspEdit));
+        r.data = (T_OwnershipAction *)vu_la_L_S_OwnershipAction((size_t)(b - a) * sizeof(T_OwnershipAction));
+        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(T_OwnershipAction));
         r.len = r.cap = b - a;
     }
     return r;
@@ -48317,42 +49032,42 @@ static L_S_LspEdit vu_sub_L_S_LspEdit(const L_S_LspEdit *l, int64_t a, int64_t b
    test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
    many short lists; fasta is 17% better with it out of line, but still 21% better than before the
    push was inlined) */
-VU_ONCE void vu_grow_L_S_LspEdit(L_S_LspEdit *l);
+VU_ONCE void vu_grow_L_S_OwnershipAction(L_S_OwnershipAction *l);
 #ifndef VU_PART
-VU_ONCE void vu_grow_L_S_LspEdit(L_S_LspEdit *l) {
-    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit) / 2)) vu_oom();
-    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(T_LspEdit));
-    T_LspEdit *d = (T_LspEdit *)vu_lg_L_S_LspEdit(l->data, (size_t)l->cap * sizeof(T_LspEdit), (size_t)c * sizeof(T_LspEdit), (size_t)l->len * sizeof(T_LspEdit));
+VU_ONCE void vu_grow_L_S_OwnershipAction(L_S_OwnershipAction *l) {
+    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(T_OwnershipAction) / 2)) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(T_OwnershipAction));
+    T_OwnershipAction *d = (T_OwnershipAction *)vu_lg_L_S_OwnershipAction(l->data, (size_t)l->cap * sizeof(T_OwnershipAction), (size_t)c * sizeof(T_OwnershipAction), (size_t)l->len * sizeof(T_OwnershipAction));
     l->data = d;
     l->cap = c;
 }
 #endif
 /* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
    sizes come from the free lists, but in one allocation. */
-static inline void vu_litres_L_S_LspEdit(L_S_LspEdit *l, int64_t n) {
-    int64_t c = VU_CAP0(sizeof(T_LspEdit));
+static inline void vu_litres_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t n) {
+    int64_t c = VU_CAP0(sizeof(T_OwnershipAction));
     while (c < n) c *= 2;
-    l->data = (T_LspEdit *)vu_lai_L_S_LspEdit((size_t)c * sizeof(T_LspEdit));
+    l->data = (T_OwnershipAction *)vu_lai_L_S_OwnershipAction((size_t)c * sizeof(T_OwnershipAction));
     l->cap = c;
 }
-VU_ONCE void vu_reserve_L_S_LspEdit(L_S_LspEdit *l, int64_t n, int line);
+VU_ONCE void vu_reserve_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t n, int line);
 #ifndef VU_PART
-VU_ONCE void vu_reserve_L_S_LspEdit(L_S_LspEdit *l, int64_t n, int line) {
+VU_ONCE void vu_reserve_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t n, int line) {
     if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
     if (n <= l->cap - l->len) return;
-    if (n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit)) - l->len) vu_oom();
+    if (n > (int64_t)(PTRDIFF_MAX / sizeof(T_OwnershipAction)) - l->len) vu_oom();
     int64_t c = l->len + n;
-    T_LspEdit *d = (T_LspEdit *)vu_lg_L_S_LspEdit(l->data, (size_t)l->cap * sizeof(T_LspEdit), (size_t)c * sizeof(T_LspEdit), (size_t)l->len * sizeof(T_LspEdit));
+    T_OwnershipAction *d = (T_OwnershipAction *)vu_lg_L_S_OwnershipAction(l->data, (size_t)l->cap * sizeof(T_OwnershipAction), (size_t)c * sizeof(T_OwnershipAction), (size_t)l->len * sizeof(T_OwnershipAction));
     l->data = d;
     l->cap = c;
 }
 #endif
-static inline T_LspEdit vu_pop_L_S_LspEdit(L_S_LspEdit *l, int line) {
+static inline T_OwnershipAction vu_pop_L_S_OwnershipAction(L_S_OwnershipAction *l, int line) {
     if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
     return l->data[--l->len];
 }
-static inline __attribute__((always_inline)) void vu_push_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v) {
-    if (l->len == l->cap) vu_grow_L_S_LspEdit(l);
+static inline __attribute__((always_inline)) void vu_push_L_S_OwnershipAction(L_S_OwnershipAction *l, T_OwnershipAction v) {
+    if (l->len == l->cap) vu_grow_L_S_OwnershipAction(l);
     l->data[l->len++] = v;
 }
 /* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the
@@ -48360,8 +49075,8 @@ static inline __attribute__((always_inline)) void vu_push_L_S_LspEdit(L_S_LspEdi
    each store of an element, which a byte's store could have changed as far as the C compiler knows
    (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory
    anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */
-static inline __attribute__((always_inline)) void vu_pushl_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v) {
-    if (l->len == l->cap) { L_S_LspEdit g = *l; vu_grow_L_S_LspEdit(&g); *l = g; }
+static inline __attribute__((always_inline)) void vu_pushl_L_S_OwnershipAction(L_S_OwnershipAction *l, T_OwnershipAction v) {
+    if (l->len == l->cap) { L_S_OwnershipAction g = *l; vu_grow_L_S_OwnershipAction(&g); *l = g; }
     l->data[l->len++] = v;
 }
 /* var xs: [T] = [] made in a function and filled by pushes (lh_site in c4_stmt.vu; tokenizers, a line's
@@ -48374,48 +49089,48 @@ static inline __attribute__((always_inline)) void vu_pushl_L_S_LspEdit(L_S_LspEd
    calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
    +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
    tokens each, -11% instructions on top of the one-byte strings.) */
-__attribute__((noinline)) VU_ONCE void vu_growh_L_S_LspEdit(L_S_LspEdit *l, int64_t *h);
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t *h);
 #ifndef VU_PART
-__attribute__((noinline)) VU_ONCE void vu_growh_L_S_LspEdit(L_S_LspEdit *l, int64_t *h) {
+__attribute__((noinline)) VU_ONCE void vu_growh_L_S_OwnershipAction(L_S_OwnershipAction *l, int64_t *h) {
     int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
     if (c > l->cap && !l->data) {
-#if defined(VU_RGN) && defined(VU_RGNL_L_S_LspEdit)
-        if (!vu_rl_L_S_LspEdit.on)
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_OwnershipAction)
+        if (!vu_rl_L_S_OwnershipAction.on)
 #endif
         {
-            void *p = vu_ltake((size_t)c * sizeof(T_LspEdit));
-            if (p) { l->data = (T_LspEdit *)p; l->cap = c; return; }
+            void *p = vu_ltake((size_t)c * sizeof(T_OwnershipAction));
+            if (p) { l->data = (T_OwnershipAction *)p; l->cap = c; return; }
         }
     }
-    vu_grow_L_S_LspEdit(l);
-    vu_lh_note(h, l->cap, sizeof(T_LspEdit));
+    vu_grow_L_S_OwnershipAction(l);
+    vu_lh_note(h, l->cap, sizeof(T_OwnershipAction));
 }
 #endif
-static inline __attribute__((always_inline)) void vu_pushh_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v, int64_t *h) {
-    if (l->len == l->cap) vu_growh_L_S_LspEdit(l, h);
+static inline __attribute__((always_inline)) void vu_pushh_L_S_OwnershipAction(L_S_OwnershipAction *l, T_OwnershipAction v, int64_t *h) {
+    if (l->len == l->cap) vu_growh_L_S_OwnershipAction(l, h);
     l->data[l->len++] = v;
 }
-static inline __attribute__((always_inline)) void vu_pushlh_L_S_LspEdit(L_S_LspEdit *l, T_LspEdit v, int64_t *h) {
-    if (l->len == l->cap) { L_S_LspEdit g = *l; vu_growh_L_S_LspEdit(&g, h); *l = g; }
+static inline __attribute__((always_inline)) void vu_pushlh_L_S_OwnershipAction(L_S_OwnershipAction *l, T_OwnershipAction v, int64_t *h) {
+    if (l->len == l->cap) { L_S_OwnershipAction g = *l; vu_growh_L_S_OwnershipAction(&g, h); *l = g; }
     l->data[l->len++] = v;
 }
-static L_S_LspEdit vu_rep_L_S_LspEdit(L_S_LspEdit src, int64_t n, int line) {
-    L_S_LspEdit r = {0};
+static L_S_OwnershipAction vu_rep_L_S_OwnershipAction(L_S_OwnershipAction src, int64_t n, int line) {
+    L_S_OwnershipAction r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit))) {
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_OwnershipAction))) {
             /* (src freed first: with the push that built it inlined, nothing else may point to it
                when the program stops, and LeakSanitizer would call it a leak) */
             int64_t sl = src.len;
-            vu_lf_L_S_LspEdit(src.data, (size_t)src.cap * sizeof(T_LspEdit));
+            vu_lf_L_S_OwnershipAction(src.data, (size_t)src.cap * sizeof(T_OwnershipAction));
             vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
         }
         int64_t total = src.len * n;
-        r.data = (T_LspEdit *)vu_la_L_S_LspEdit((size_t)total * sizeof(T_LspEdit));
+        r.data = (T_OwnershipAction *)vu_la_L_S_OwnershipAction((size_t)total * sizeof(T_OwnershipAction));
         r.len = r.cap = total;
-        if (src.len == 1) { T_LspEdit v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
-        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(T_LspEdit));
+        if (src.len == 1) { T_OwnershipAction v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
+        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(T_OwnershipAction));
     }
-    vu_lf_L_S_LspEdit(src.data, (size_t)src.cap * sizeof(T_LspEdit));
+    vu_lf_L_S_OwnershipAction(src.data, (size_t)src.cap * sizeof(T_OwnershipAction));
     return r;
 }
 static void drop_S_Ctx(T_Ctx *p) { drop_Str(&p->f_path); drop_L_Str(&p->f_lines); }
@@ -48476,7 +49191,7 @@ static void drop_S_Chase(T_Chase *p) { drop_L_Str(&p->f_pnames); drop_L_Str(&p->
 static void drop_S_CSite(T_CSite *p) { drop_S_Node(&p->f_call); drop_Str(&p->f_fname); drop_L_S_Node(&p->f_args); }
 static void drop_S_GPlan(T_GPlan *p) { drop_L_Str(&p->f_xs); drop_L_Str(&p->f_ix); drop_L_Str(&p->f_off); drop_L_Int(&p->f_kind); drop_L_Str(&p->f_what); drop_L_Str(&p->f_zs); drop_L_Bool(&p->f_zbits); drop_L_Str(&p->f_nlw); }
 static void drop_S_IpfPlan(T_IpfPlan *p) { drop_Str(&p->f_map); drop_L_S_Node(&p->f_key); drop_L_Int(&p->f_steps); drop_M3_StrStr(&p->f_kinds); }
-static void drop_S_LixM(T_LixM *p) { drop_Str(&p->f_list); drop_S_Node(&p->f_x); drop_Str(&p->f_edge); drop_Str(&p->f_column); }
+static void drop_S_LixM(T_LixM *p) { drop_Str(&p->f_list); drop_S_Node(&p->f_x); drop_Str(&p->f_edge); drop_Str(&p->f_column); drop_Str(&p->f_column2); drop_L_S_Node(&p->f_second); }
 static void drop_S_PhCall(T_PhCall *p) { drop_Str(&p->f_key); drop_Str(&p->f_fname); drop_L_Str(&p->f_path); }
 static void drop_S_IxhScan(T_IxhScan *p) { drop_Str(&p->f_d); drop_L_Str(&p->f_marks); drop_O_S_Node(&p->f_sel); drop_L_Str(&p->f_consts); }
 static void drop_S_Soa(T_Soa *p) { drop_L_Str(&p->f_cands); drop_M3_StrL_Str(&p->f_flds); drop_M3_StrL_Str(&p->f_ftys); drop_M3_StrBool(&p->f_bad); drop_M3_IntStr(&p->f_ety); drop_M3_StrL_Str(&p->f_hot); drop_M3_StrL_Str(&p->f_cold); drop_M3_StrStr(&p->f_sname); drop_M3_StrStr(&p->f_cname); drop_M3_StrStr(&p->f_cpart); drop_M3_StrBool(&p->f_fns); drop_M3_StrInt(&p->f_cost_aos); drop_M3_StrL_Str(&p->f_loops); drop_Str(&p->f_mode); drop_M3_StrStr(&p->f_subp); drop_M3_StrS_Node(&p->f_subb); drop_M3_StrStr(&p->f_subi); drop_M3_StrBool(&p->f_generic); drop_M3_StrStr(&p->f_parsub); drop_M3_IntBool(&p->f_quiet); }
@@ -48526,7 +49241,7 @@ static void drop_S_FTok(T_FTok *p) { drop_Str(&p->f_k); drop_Str(&p->f_v); }
 static void drop_S_TestFn(T_TestFn *p) { drop_Str(&p->f_name); drop_L_Str(&p->f_caps); }
 static void drop_S_LspDoc(T_LspDoc *p) { drop_Str(&p->f_uri); drop_O_Str(&p->f_text); }
 static void drop_S_LspChange(T_LspChange *p) { drop_Str(&p->f_text); }
-static void drop_S_LspParams(T_LspParams *p) { drop_O_S_LspDoc(&p->f_textDocument); drop_O_L_S_LspChange(&p->f_contentChanges); drop_O_S_LspPos(&p->f_position); }
+static void drop_S_LspParams(T_LspParams *p) { drop_O_S_LspDoc(&p->f_textDocument); drop_O_L_S_LspChange(&p->f_contentChanges); drop_O_S_LspPos(&p->f_position); drop_O_S_LspRange(&p->f_range); }
 static void drop_S_LspMsg(T_LspMsg *p) { drop_O_Int(&p->f_id); drop_O_Str(&p->f_method); drop_O_S_LspParams(&p->f_params); }
 static void drop_S_LspIdStr(T_LspIdStr *p) { drop_O_Str(&p->f_id); }
 static void drop_S_CheckOut(T_CheckOut *p) { drop_O_Str(&p->f_file); drop_O_Int(&p->f_line); drop_Str(&p->f_message); }
@@ -48534,6 +49249,10 @@ static void drop_S_LspDiag(T_LspDiag *p) { drop_Str(&p->f_source); drop_Str(&p->
 static void drop_S_LspDiagParams(T_LspDiagParams *p) { drop_Str(&p->f_uri); drop_L_S_LspDiag(&p->f_diagnostics); }
 static void drop_S_LspNote(T_LspNote *p) { drop_Str(&p->f_jsonrpc); drop_Str(&p->f_method); drop_S_LspDiagParams(&p->f_params); }
 static void drop_S_LspEdit(T_LspEdit *p) { drop_Str(&p->f_newText); }
+static void drop_S_OwnershipEdit(T_OwnershipEdit *p) { drop_M3_StrL_S_LspEdit(&p->f_changes); }
+static void drop_S_OwnershipAction(T_OwnershipAction *p) { drop_Str(&p->f_title); drop_Str(&p->f_kind); drop_S_OwnershipEdit(&p->f_edit); }
+static void drop_S_CheckRequest(T_CheckRequest *p) { drop_O_Str(&p->f_text); }
+static void drop_S_CheckReply(T_CheckReply *p) { drop_Str(&p->f_message); drop_Str(&p->f_file); drop_L_S_LspEdit(&p->f_edits); }
 static void drop_S_LspSes(T_LspSes *p) { drop_Str(&p->f_dir); drop_M3_StrInt(&p->f_states); }
 static void drop_S_LspLoc(T_LspLoc *p) { drop_Str(&p->f_uri); }
 static void drop_S_LspMarkup(T_LspMarkup *p) { drop_Str(&p->f_kind); drop_Str(&p->f_value); }
@@ -48942,6 +49661,7 @@ VU_ONCE void vu_freenode_O_L_S_LspChange(void *v, int64_t n) { (void)n; L_S_LspC
 #endif
 static void drop_O_L_S_LspChange(L_S_LspChange **p) { L_S_LspChange *q = *p; if (!q) return; VU_NEST({ drop_L_S_LspChange(q); vu_release_L_S_LspChange(q); }, vu_freenode_O_L_S_LspChange, q, 0); }
 static void drop_O_S_LspPos(O_S_LspPos *p) { (void)p; }
+static void drop_O_S_LspRange(O_S_LspRange *p) { (void)p; }
 static void drop_O_Int(O_Int *p) { (void)p; }
 VU_ONCE void vu_freenode_O_S_LspParams(void *v, int64_t n);
 #ifndef VU_PART
@@ -48958,6 +49678,17 @@ VU_ONCE void vu_freeitems_L_S_LspDiag(void *v, int64_t n) { vu_dropitems_L_S_Lsp
 VU_ONCE void drop_L_S_LspDiag(L_S_LspDiag *p);
 #ifndef VU_PART
 VU_ONCE void drop_L_S_LspDiag(L_S_LspDiag *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_LspDiag(p->data, p->len); vu_lfi_L_S_LspDiag(p->data, (size_t)p->cap * sizeof(T_LspDiag)); }, vu_freeitems_L_S_LspDiag, p->data, p->len); }
+#endif
+static inline L_S_LspEdit vu_spare_take_L_S_LspEdit(L_S_LspEdit *s) { L_S_LspEdit r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static void vu_dropitems_L_S_LspEdit(T_LspEdit *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_LspEdit(&d[i]); }
+static inline void vu_spare_put_L_S_LspEdit(L_S_LspEdit *s, L_S_LspEdit *x) { if (!x->data) return; vu_dropitems_L_S_LspEdit(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_LspEdit); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_LspEdit) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_LspEdit(x->data, b); }
+VU_ONCE void vu_freeitems_L_S_LspEdit(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeitems_L_S_LspEdit(void *v, int64_t n) { vu_dropitems_L_S_LspEdit((T_LspEdit *)v, n); vu_lff_L_S_LspEdit(v); }
+#endif
+VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p);
+#ifndef VU_PART
+VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_LspEdit(p->data, p->len); vu_lfi_L_S_LspEdit(p->data, (size_t)p->cap * sizeof(T_LspEdit)); }, vu_freeitems_L_S_LspEdit, p->data, p->len); }
 #endif
 static inline L_L_S_Tok vu_spare_take_L_L_S_Tok(L_L_S_Tok *s) { L_L_S_Tok r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_L_S_Tok(L_S_Tok *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_L_S_Tok(&d[i]); }
@@ -49395,19 +50126,20 @@ VU_ONCE void drop_L_S_SpScan(L_S_SpScan *p) { if (!p->data) return; VU_NEST({ vu
 static inline L_Float vu_spare_take_L_Float(L_Float *s) { L_Float r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void drop_L_Float(L_Float *p) { vu_lfi_L_Float(p->data, (size_t)p->cap * sizeof(double)); }
 static inline void vu_spare_put_L_Float(L_Float *s, L_Float *x) { if (!x->data) return; size_t b = (size_t)x->cap * sizeof(double); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(double) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_Float(x->data, b); }
-static void drop_R_S_IndexEntry(R_S_IndexEntry *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_IndexEntry(&p->val); } }
 static void drop_R_S_CheckOut(R_S_CheckOut *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_CheckOut(&p->val); } }
+static void drop_R_S_CheckRequest(R_S_CheckRequest *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_CheckRequest(&p->val); } }
+static void drop_R_S_IndexEntry(R_S_IndexEntry *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_IndexEntry(&p->val); } }
 static void drop_R_S_LspMsg(R_S_LspMsg *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_LspMsg(&p->val); } }
-static inline L_S_LspEdit vu_spare_take_L_S_LspEdit(L_S_LspEdit *s) { L_S_LspEdit r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
-static void vu_dropitems_L_S_LspEdit(T_LspEdit *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_LspEdit(&d[i]); }
-static inline void vu_spare_put_L_S_LspEdit(L_S_LspEdit *s, L_S_LspEdit *x) { if (!x->data) return; vu_dropitems_L_S_LspEdit(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_LspEdit); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_LspEdit) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_LspEdit(x->data, b); }
-VU_ONCE void vu_freeitems_L_S_LspEdit(void *v, int64_t n);
+static inline L_S_OwnershipAction vu_spare_take_L_S_OwnershipAction(L_S_OwnershipAction *s) { L_S_OwnershipAction r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static void vu_dropitems_L_S_OwnershipAction(T_OwnershipAction *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_OwnershipAction(&d[i]); }
+static inline void vu_spare_put_L_S_OwnershipAction(L_S_OwnershipAction *s, L_S_OwnershipAction *x) { if (!x->data) return; vu_dropitems_L_S_OwnershipAction(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_OwnershipAction); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_OwnershipAction) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_OwnershipAction(x->data, b); }
+VU_ONCE void vu_freeitems_L_S_OwnershipAction(void *v, int64_t n);
 #ifndef VU_PART
-VU_ONCE void vu_freeitems_L_S_LspEdit(void *v, int64_t n) { vu_dropitems_L_S_LspEdit((T_LspEdit *)v, n); vu_lff_L_S_LspEdit(v); }
+VU_ONCE void vu_freeitems_L_S_OwnershipAction(void *v, int64_t n) { vu_dropitems_L_S_OwnershipAction((T_OwnershipAction *)v, n); vu_lff_L_S_OwnershipAction(v); }
 #endif
-VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p);
+VU_ONCE void drop_L_S_OwnershipAction(L_S_OwnershipAction *p);
 #ifndef VU_PART
-VU_ONCE void drop_L_S_LspEdit(L_S_LspEdit *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_LspEdit(p->data, p->len); vu_lfi_L_S_LspEdit(p->data, (size_t)p->cap * sizeof(T_LspEdit)); }, vu_freeitems_L_S_LspEdit, p->data, p->len); }
+VU_ONCE void drop_L_S_OwnershipAction(L_S_OwnershipAction *p) { if (!p->data) return; VU_NEST({ vu_dropitems_L_S_OwnershipAction(p->data, p->len); vu_lfi_L_S_OwnershipAction(p->data, (size_t)p->cap * sizeof(T_OwnershipAction)); }, vu_freeitems_L_S_OwnershipAction, p->data, p->len); }
 #endif
 static void drop_R_S_LspIdStr(R_S_LspIdStr *p) { if (p->bad) { drop_Str(&(*p).err); } else { drop_S_LspIdStr(&p->val); } }
 static void vu_jenc_L_Str(vu_str *o, L_Str const *v);
@@ -49422,12 +50154,23 @@ static bool vu_jdec_O_Int(vu_jp *j, O_Int *out);
 static void vu_jenc_S_CheckOut(vu_str *o, T_CheckOut const *v);
 static bool vu_jdec_S_CheckOut(vu_jp *j, T_CheckOut *out);
 VU_G VU_TL unsigned char vu_jf_S_CheckOut_pred[4]; static inline int vu_jf_S_CheckOut(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 4 && memcmp(k, "file", 4) == 0) return 0; break; case 1: if (n == 4 && memcmp(k, "line", 4) == 0) return 1; break; case 2: if (n == 7 && memcmp(k, "message", 7) == 0) return 2; break; default: break; } switch (n) { case 4: if (memcmp(k, "file", 4) == 0) return 0; if (memcmp(k, "line", 4) == 0) return 1; break; case 7: if (memcmp(k, "message", 7) == 0) return 2; break; default: break; } return -1; }
+static void vu_jenc_S_CheckRequest(vu_str *o, T_CheckRequest const *v);
+static bool vu_jdec_S_CheckRequest(vu_jp *j, T_CheckRequest *out);
+static inline int vu_jf_S_CheckRequest(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 4 && memcmp(k, "text", 4) == 0) return 0; break; default: break; } switch (n) { case 4: if (memcmp(k, "text", 4) == 0) return 0; break; default: break; } return -1; }
 static void vu_jenc_S_LspPos(vu_str *o, T_LspPos const *v);
 static bool vu_jdec_S_LspPos(vu_jp *j, T_LspPos *out);
 static inline int vu_jf_S_LspPos(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 4 && memcmp(k, "line", 4) == 0) return 0; break; case 1: if (n == 9 && memcmp(k, "character", 9) == 0) return 1; break; default: break; } switch (n) { case 4: if (memcmp(k, "line", 4) == 0) return 0; break; case 9: if (memcmp(k, "character", 9) == 0) return 1; break; default: break; } return -1; }
 static void vu_jenc_S_LspRange(vu_str *o, T_LspRange const *v);
 static bool vu_jdec_S_LspRange(vu_jp *j, T_LspRange *out);
 static inline int vu_jf_S_LspRange(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 5 && memcmp(k, "start", 5) == 0) return 0; break; case 1: if (n == 3 && memcmp(k, "end", 3) == 0) return 1; break; default: break; } switch (n) { case 5: if (memcmp(k, "start", 5) == 0) return 0; break; case 3: if (memcmp(k, "end", 3) == 0) return 1; break; default: break; } return -1; }
+static void vu_jenc_S_LspEdit(vu_str *o, T_LspEdit const *v);
+static bool vu_jdec_S_LspEdit(vu_jp *j, T_LspEdit *out);
+static inline int vu_jf_S_LspEdit(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 5 && memcmp(k, "range", 5) == 0) return 0; break; case 1: if (n == 7 && memcmp(k, "newText", 7) == 0) return 1; break; default: break; } switch (n) { case 5: if (memcmp(k, "range", 5) == 0) return 0; break; case 7: if (memcmp(k, "newText", 7) == 0) return 1; break; default: break; } return -1; }
+static void vu_jenc_L_S_LspEdit(vu_str *o, L_S_LspEdit const *v);
+static bool vu_jdec_L_S_LspEdit(vu_jp *j, L_S_LspEdit *out);
+static void vu_jenc_S_CheckReply(vu_str *o, T_CheckReply const *v);
+static bool vu_jdec_S_CheckReply(vu_jp *j, T_CheckReply *out);
+VU_G VU_TL unsigned char vu_jf_S_CheckReply_pred[7]; static inline int vu_jf_S_CheckReply(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 2 && memcmp(k, "ok", 2) == 0) return 0; break; case 1: if (n == 7 && memcmp(k, "skipped", 7) == 0) return 1; break; case 2: if (n == 7 && memcmp(k, "message", 7) == 0) return 2; break; case 3: if (n == 4 && memcmp(k, "file", 4) == 0) return 3; break; case 4: if (n == 4 && memcmp(k, "line", 4) == 0) return 4; break; case 5: if (n == 5 && memcmp(k, "edits", 5) == 0) return 5; break; default: break; } switch (n) { case 2: if (memcmp(k, "ok", 2) == 0) return 0; break; case 7: if (memcmp(k, "skipped", 7) == 0) return 1; if (memcmp(k, "message", 7) == 0) return 2; break; case 4: if (memcmp(k, "file", 4) == 0) return 3; if (memcmp(k, "line", 4) == 0) return 4; break; case 5: if (memcmp(k, "edits", 5) == 0) return 5; break; default: break; } return -1; }
 static void vu_jenc_S_LspDiag(vu_str *o, T_LspDiag const *v);
 static bool vu_jdec_S_LspDiag(vu_jp *j, T_LspDiag *out);
 VU_G VU_TL unsigned char vu_jf_S_LspDiag_pred[5]; static inline int vu_jf_S_LspDiag(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 5 && memcmp(k, "range", 5) == 0) return 0; break; case 1: if (n == 8 && memcmp(k, "severity", 8) == 0) return 1; break; case 2: if (n == 6 && memcmp(k, "source", 6) == 0) return 2; break; case 3: if (n == 7 && memcmp(k, "message", 7) == 0) return 3; break; default: break; } switch (n) { case 5: if (memcmp(k, "range", 5) == 0) return 0; break; case 8: if (memcmp(k, "severity", 8) == 0) return 1; break; case 6: if (memcmp(k, "source", 6) == 0) return 2; break; case 7: if (memcmp(k, "message", 7) == 0) return 3; break; default: break; } return -1; }
@@ -49467,19 +50210,26 @@ static void vu_jenc_O_L_S_LspChange(vu_str *o, L_S_LspChange* const *v);
 static bool vu_jdec_O_L_S_LspChange(vu_jp *j, L_S_LspChange* *out);
 static void vu_jenc_O_S_LspPos(vu_str *o, O_S_LspPos const *v);
 static bool vu_jdec_O_S_LspPos(vu_jp *j, O_S_LspPos *out);
+static void vu_jenc_O_S_LspRange(vu_str *o, O_S_LspRange const *v);
+static bool vu_jdec_O_S_LspRange(vu_jp *j, O_S_LspRange *out);
 static void vu_jenc_S_LspParams(vu_str *o, T_LspParams const *v);
 static bool vu_jdec_S_LspParams(vu_jp *j, T_LspParams *out);
-VU_G VU_TL unsigned char vu_jf_S_LspParams_pred[4]; static inline int vu_jf_S_LspParams(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 12 && memcmp(k, "textDocument", 12) == 0) return 0; break; case 1: if (n == 14 && memcmp(k, "contentChanges", 14) == 0) return 1; break; case 2: if (n == 8 && memcmp(k, "position", 8) == 0) return 2; break; default: break; } switch (n) { case 12: if (memcmp(k, "textDocument", 12) == 0) return 0; break; case 14: if (memcmp(k, "contentChanges", 14) == 0) return 1; break; case 8: if (memcmp(k, "position", 8) == 0) return 2; break; default: break; } return -1; }
+VU_G VU_TL unsigned char vu_jf_S_LspParams_pred[5]; static inline int vu_jf_S_LspParams(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 12 && memcmp(k, "textDocument", 12) == 0) return 0; break; case 1: if (n == 14 && memcmp(k, "contentChanges", 14) == 0) return 1; break; case 2: if (n == 8 && memcmp(k, "position", 8) == 0) return 2; break; case 3: if (n == 5 && memcmp(k, "range", 5) == 0) return 3; break; default: break; } switch (n) { case 12: if (memcmp(k, "textDocument", 12) == 0) return 0; break; case 14: if (memcmp(k, "contentChanges", 14) == 0) return 1; break; case 8: if (memcmp(k, "position", 8) == 0) return 2; break; case 5: if (memcmp(k, "range", 5) == 0) return 3; break; default: break; } return -1; }
 static void vu_jenc_O_S_LspParams(vu_str *o, T_LspParams* const *v);
 static bool vu_jdec_O_S_LspParams(vu_jp *j, T_LspParams* *out);
 static void vu_jenc_S_LspMsg(vu_str *o, T_LspMsg const *v);
 static bool vu_jdec_S_LspMsg(vu_jp *j, T_LspMsg *out);
 VU_G VU_TL unsigned char vu_jf_S_LspMsg_pred[4]; static inline int vu_jf_S_LspMsg(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 2 && memcmp(k, "id", 2) == 0) return 0; break; case 1: if (n == 6 && memcmp(k, "method", 6) == 0) return 1; break; case 2: if (n == 6 && memcmp(k, "params", 6) == 0) return 2; break; default: break; } switch (n) { case 2: if (memcmp(k, "id", 2) == 0) return 0; break; case 6: if (memcmp(k, "method", 6) == 0) return 1; if (memcmp(k, "params", 6) == 0) return 2; break; default: break; } return -1; }
-static void vu_jenc_S_LspEdit(vu_str *o, T_LspEdit const *v);
-static bool vu_jdec_S_LspEdit(vu_jp *j, T_LspEdit *out);
-static inline int vu_jf_S_LspEdit(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 5 && memcmp(k, "range", 5) == 0) return 0; break; case 1: if (n == 7 && memcmp(k, "newText", 7) == 0) return 1; break; default: break; } switch (n) { case 5: if (memcmp(k, "range", 5) == 0) return 0; break; case 7: if (memcmp(k, "newText", 7) == 0) return 1; break; default: break; } return -1; }
-static void vu_jenc_L_S_LspEdit(vu_str *o, L_S_LspEdit const *v);
-static bool vu_jdec_L_S_LspEdit(vu_jp *j, L_S_LspEdit *out);
+static void vu_jenc_M3_StrL_S_LspEdit(vu_str *o, M3_StrL_S_LspEdit const *v);
+static bool vu_jdec_M3_StrL_S_LspEdit(vu_jp *j, M3_StrL_S_LspEdit *out);
+static void vu_jenc_S_OwnershipEdit(vu_str *o, T_OwnershipEdit const *v);
+static bool vu_jdec_S_OwnershipEdit(vu_jp *j, T_OwnershipEdit *out);
+static inline int vu_jf_S_OwnershipEdit(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 7 && memcmp(k, "changes", 7) == 0) return 0; break; default: break; } switch (n) { case 7: if (memcmp(k, "changes", 7) == 0) return 0; break; default: break; } return -1; }
+static void vu_jenc_S_OwnershipAction(vu_str *o, T_OwnershipAction const *v);
+static bool vu_jdec_S_OwnershipAction(vu_jp *j, T_OwnershipAction *out);
+VU_G VU_TL unsigned char vu_jf_S_OwnershipAction_pred[4]; static inline int vu_jf_S_OwnershipAction(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 5 && memcmp(k, "title", 5) == 0) return 0; break; case 1: if (n == 4 && memcmp(k, "kind", 4) == 0) return 1; break; case 2: if (n == 4 && memcmp(k, "edit", 4) == 0) return 2; break; default: break; } switch (n) { case 5: if (memcmp(k, "title", 5) == 0) return 0; break; case 4: if (memcmp(k, "kind", 4) == 0) return 1; if (memcmp(k, "edit", 4) == 0) return 2; break; default: break; } return -1; }
+static void vu_jenc_L_S_OwnershipAction(vu_str *o, L_S_OwnershipAction const *v);
+static bool vu_jdec_L_S_OwnershipAction(vu_jp *j, L_S_OwnershipAction *out);
 static void vu_jenc_S_LspIdStr(vu_str *o, T_LspIdStr const *v);
 static bool vu_jdec_S_LspIdStr(vu_jp *j, T_LspIdStr *out);
 static inline int vu_jf_S_LspIdStr(const uint8_t *k, int64_t n, int nx) { (void)k; switch (nx) { case 0: if (n == 2 && memcmp(k, "id", 2) == 0) return 0; break; default: break; } switch (n) { case 2: if (memcmp(k, "id", 2) == 0) return 0; break; default: break; } return -1; }
@@ -49493,10 +50243,18 @@ static void vu_jenc_O_Int(vu_str *o, O_Int const *v) { if (!v->has) vu_jcat(o, "
 static bool vu_jdec_O_Int(vu_jp *j, O_Int *out) { if (vu_jnull(j)) { *out = (O_Int){0}; return true; } int64_t x = {0}; if (!vu_jdec_Int(j, &x)) return false; *out = (O_Int){.v = x, .has = true}; return true; }
 static void vu_jenc_S_CheckOut(vu_str *o, T_CheckOut const *v) { vu_jcat(o, "{\"file\":", 8); vu_jenc_O_Str(o, &v->f_file); vu_jcat(o, ",\"line\":", 8); vu_jenc_O_Int(o, &v->f_line); vu_jcat(o, ",\"message\":", 11); vu_jenc_Str(o, &v->f_message); vu_jcat(o, "}", 1); }
 static bool vu_jdec_S_CheckOut(vu_jp *j, T_CheckOut *out) { vu_str* v0 = {0}; bool s0 = false; O_Int v1 = {0}; bool s1 = false; vu_str v2 = {0}; bool s2 = false; unsigned char *pred = vu_jf_S_CheckOut_pred; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 7 && !memcmp(p, "\"file\":", 7)) { field = 0; j->p = p + 7; } break; case 1: if (left >= 7 && !memcmp(p, "\"line\":", 7)) { field = 1; j->p = p + 7; } break; case 2: if (left >= 10 && !memcmp(p, "\"message\":", 10)) { field = 2; j->p = p + 10; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_CheckOut(key.data, key.len, nx); if (field >= 0) pred[nx] = (unsigned char)(field+1); } switch (field) { case 0: if (s0) { drop_O_Str(&v0); v0 = (vu_str*){0}; } if (!vu_jdec_O_Str(j, &v0)) { vu_jpath(j, "file", 4, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (s1) { drop_O_Int(&v1); v1 = (O_Int){0}; } if (!vu_jdec_O_Int(j, &v1)) { vu_jpath(j, "line", 4, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; case 2: if (s2) { drop_Str(&v2); v2 = (vu_str){0}; } if (!vu_jdec_Str(j, &v2)) { vu_jpath(j, "message", 7, 0); drop_Str(&key); goto fail; } s2 = true; nx = 3; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s2) { vu_jfail(j, "missing field 'message'"); goto fail; } *out = (T_CheckOut){.f_file = v0, .f_line = v1, .f_message = v2}; return true; fail: drop_O_Str(&v0); drop_O_Int(&v1); drop_Str(&v2); return false; }
+static void vu_jenc_S_CheckRequest(vu_str *o, T_CheckRequest const *v) { vu_jcat(o, "{\"text\":", 8); vu_jenc_O_Str(o, &v->f_text); vu_jcat(o, "}", 1); }
+static bool vu_jdec_S_CheckRequest(vu_jp *j, T_CheckRequest *out) { vu_str* v0 = {0}; bool s0 = false; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 7 && !memcmp(p, "\"text\":", 7)) { field = 0; j->p = p + 7; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_CheckRequest(key.data, key.len, nx); } switch (field) { case 0: if (s0) { drop_O_Str(&v0); v0 = (vu_str*){0}; } if (!vu_jdec_O_Str(j, &v0)) { vu_jpath(j, "text", 4, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); }  *out = (T_CheckRequest){.f_text = v0}; return true; fail: drop_O_Str(&v0); return false; }
 static void vu_jenc_S_LspPos(vu_str *o, T_LspPos const *v) { vu_jcat(o, "{\"line\":", 8); vu_jenc_Int(o, &v->f_line); vu_jcat(o, ",\"character\":", 13); vu_jenc_Int(o, &v->f_character); vu_jcat(o, "}", 1); }
 static bool vu_jdec_S_LspPos(vu_jp *j, T_LspPos *out) { int64_t v0 = {0}; bool s0 = false; int64_t v1 = {0}; bool s1 = false; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 7 && !memcmp(p, "\"line\":", 7)) { field = 0; j->p = p + 7; } break; case 1: if (left >= 12 && !memcmp(p, "\"character\":", 12)) { field = 1; j->p = p + 12; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspPos(key.data, key.len, nx); } switch (field) { case 0: if (!vu_jdec_Int(j, &v0)) { vu_jpath(j, "line", 4, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (!vu_jdec_Int(j, &v1)) { vu_jpath(j, "character", 9, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'line'"); goto fail; } if (!s1) { vu_jfail(j, "missing field 'character'"); goto fail; } *out = (T_LspPos){.f_line = v0, .f_character = v1}; return true; fail:  return false; }
 static void vu_jenc_S_LspRange(vu_str *o, T_LspRange const *v) { vu_jcat(o, "{\"start\":", 9); vu_jenc_S_LspPos(o, &v->f_start); vu_jcat(o, ",\"end\":", 7); vu_jenc_S_LspPos(o, &v->f_end); vu_jcat(o, "}", 1); }
 static bool vu_jdec_S_LspRange(vu_jp *j, T_LspRange *out) { T_LspPos v0 = {0}; bool s0 = false; T_LspPos v1 = {0}; bool s1 = false; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 8 && !memcmp(p, "\"start\":", 8)) { field = 0; j->p = p + 8; } break; case 1: if (left >= 6 && !memcmp(p, "\"end\":", 6)) { field = 1; j->p = p + 6; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspRange(key.data, key.len, nx); } switch (field) { case 0: if (!vu_jdec_S_LspPos(j, &v0)) { vu_jpath(j, "start", 5, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (!vu_jdec_S_LspPos(j, &v1)) { vu_jpath(j, "end", 3, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'start'"); goto fail; } if (!s1) { vu_jfail(j, "missing field 'end'"); goto fail; } *out = (T_LspRange){.f_start = v0, .f_end = v1}; return true; fail:  return false; }
+static void vu_jenc_S_LspEdit(vu_str *o, T_LspEdit const *v) { vu_jcat(o, "{\"range\":", 9); vu_jenc_S_LspRange(o, &v->f_range); vu_jcat(o, ",\"newText\":", 11); vu_jenc_Str(o, &v->f_newText); vu_jcat(o, "}", 1); }
+static bool vu_jdec_S_LspEdit(vu_jp *j, T_LspEdit *out) { T_LspRange v0 = {0}; bool s0 = false; vu_str v1 = {0}; bool s1 = false; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 8 && !memcmp(p, "\"range\":", 8)) { field = 0; j->p = p + 8; } break; case 1: if (left >= 10 && !memcmp(p, "\"newText\":", 10)) { field = 1; j->p = p + 10; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspEdit(key.data, key.len, nx); } switch (field) { case 0: if (!vu_jdec_S_LspRange(j, &v0)) { vu_jpath(j, "range", 5, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (s1) { drop_Str(&v1); v1 = (vu_str){0}; } if (!vu_jdec_Str(j, &v1)) { vu_jpath(j, "newText", 7, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'range'"); goto fail; } if (!s1) { vu_jfail(j, "missing field 'newText'"); goto fail; } *out = (T_LspEdit){.f_range = v0, .f_newText = v1}; return true; fail: drop_Str(&v1); return false; }
+static void vu_jenc_L_S_LspEdit(vu_str *o, L_S_LspEdit const *v) { vu_jcat(o, "[", 1); for (int64_t i = 0; i < v->len; i++) { if (i) vu_jcat(o, ",", 1); vu_jenc_S_LspEdit(o, &v->data[i]); } vu_jcat(o, "]", 1); }
+static bool vu_jdec_L_S_LspEdit(vu_jp *j, L_S_LspEdit *out) { L_S_LspEdit r = {0}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) { int k = vu_jarr_next(j, i == 0); if (k == 0) break; T_LspEdit x = {0}; if (k < 0 || !vu_jdec_S_LspEdit(j, &x)) { if (k > 0) vu_jpath(j, NULL, 0, i); drop_L_S_LspEdit(&r); return false; } vu_push_L_S_LspEdit(&r, x); } *out = r; return true; }
+static void vu_jenc_S_CheckReply(vu_str *o, T_CheckReply const *v) { vu_jcat(o, "{\"ok\":", 6); vu_jenc_Bool(o, &v->f_ok); vu_jcat(o, ",\"skipped\":", 11); vu_jenc_Int(o, &v->f_skipped); vu_jcat(o, ",\"message\":", 11); vu_jenc_Str(o, &v->f_message); vu_jcat(o, ",\"file\":", 8); vu_jenc_Str(o, &v->f_file); vu_jcat(o, ",\"line\":", 8); vu_jenc_Int(o, &v->f_line); vu_jcat(o, ",\"edits\":", 9); vu_jenc_L_S_LspEdit(o, &v->f_edits); vu_jcat(o, "}", 1); }
+static bool vu_jdec_S_CheckReply(vu_jp *j, T_CheckReply *out) { bool v0 = {0}; bool s0 = false; int64_t v1 = {0}; bool s1 = false; vu_str v2 = {0}; bool s2 = false; vu_str v3 = {0}; bool s3 = false; int64_t v4 = {0}; bool s4 = false; L_S_LspEdit v5 = {0}; bool s5 = false; unsigned char *pred = vu_jf_S_CheckReply_pred; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 5 && !memcmp(p, "\"ok\":", 5)) { field = 0; j->p = p + 5; } break; case 1: if (left >= 10 && !memcmp(p, "\"skipped\":", 10)) { field = 1; j->p = p + 10; } break; case 2: if (left >= 10 && !memcmp(p, "\"message\":", 10)) { field = 2; j->p = p + 10; } break; case 3: if (left >= 7 && !memcmp(p, "\"file\":", 7)) { field = 3; j->p = p + 7; } break; case 4: if (left >= 7 && !memcmp(p, "\"line\":", 7)) { field = 4; j->p = p + 7; } break; case 5: if (left >= 8 && !memcmp(p, "\"edits\":", 8)) { field = 5; j->p = p + 8; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_CheckReply(key.data, key.len, nx); if (field >= 0) pred[nx] = (unsigned char)(field+1); } switch (field) { case 0: if (!vu_jdec_Bool(j, &v0)) { vu_jpath(j, "ok", 2, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (!vu_jdec_Int(j, &v1)) { vu_jpath(j, "skipped", 7, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; case 2: if (s2) { drop_Str(&v2); v2 = (vu_str){0}; } if (!vu_jdec_Str(j, &v2)) { vu_jpath(j, "message", 7, 0); drop_Str(&key); goto fail; } s2 = true; nx = 3; break; case 3: if (s3) { drop_Str(&v3); v3 = (vu_str){0}; } if (!vu_jdec_Str(j, &v3)) { vu_jpath(j, "file", 4, 0); drop_Str(&key); goto fail; } s3 = true; nx = 4; break; case 4: if (!vu_jdec_Int(j, &v4)) { vu_jpath(j, "line", 4, 0); drop_Str(&key); goto fail; } s4 = true; nx = 5; break; case 5: if (s5) { drop_L_S_LspEdit(&v5); v5 = (L_S_LspEdit){0}; } if (!vu_jdec_L_S_LspEdit(j, &v5)) { vu_jpath(j, "edits", 5, 0); drop_Str(&key); goto fail; } s5 = true; nx = 6; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'ok'"); goto fail; } if (!s1) { vu_jfail(j, "missing field 'skipped'"); goto fail; } if (!s2) { vu_jfail(j, "missing field 'message'"); goto fail; } if (!s3) { vu_jfail(j, "missing field 'file'"); goto fail; } if (!s4) { vu_jfail(j, "missing field 'line'"); goto fail; } if (!s5) { vu_jfail(j, "missing field 'edits'"); goto fail; } *out = (T_CheckReply){.f_ok = v0, .f_skipped = v1, .f_message = v2, .f_file = v3, .f_line = v4, .f_edits = v5}; return true; fail: drop_Str(&v2); drop_Str(&v3); drop_L_S_LspEdit(&v5); return false; }
 static void vu_jenc_S_LspDiag(vu_str *o, T_LspDiag const *v) { vu_jcat(o, "{\"range\":", 9); vu_jenc_S_LspRange(o, &v->f_range); vu_jcat(o, ",\"severity\":", 12); vu_jenc_Int(o, &v->f_severity); vu_jcat(o, ",\"source\":", 10); vu_jenc_Str(o, &v->f_source); vu_jcat(o, ",\"message\":", 11); vu_jenc_Str(o, &v->f_message); vu_jcat(o, "}", 1); }
 static bool vu_jdec_S_LspDiag(vu_jp *j, T_LspDiag *out) { T_LspRange v0 = {0}; bool s0 = false; int64_t v1 = {0}; bool s1 = false; vu_str v2 = {0}; bool s2 = false; vu_str v3 = {0}; bool s3 = false; unsigned char *pred = vu_jf_S_LspDiag_pred; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 8 && !memcmp(p, "\"range\":", 8)) { field = 0; j->p = p + 8; } break; case 1: if (left >= 11 && !memcmp(p, "\"severity\":", 11)) { field = 1; j->p = p + 11; } break; case 2: if (left >= 9 && !memcmp(p, "\"source\":", 9)) { field = 2; j->p = p + 9; } break; case 3: if (left >= 10 && !memcmp(p, "\"message\":", 10)) { field = 3; j->p = p + 10; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspDiag(key.data, key.len, nx); if (field >= 0) pred[nx] = (unsigned char)(field+1); } switch (field) { case 0: if (!vu_jdec_S_LspRange(j, &v0)) { vu_jpath(j, "range", 5, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (!vu_jdec_Int(j, &v1)) { vu_jpath(j, "severity", 8, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; case 2: if (s2) { drop_Str(&v2); v2 = (vu_str){0}; } if (!vu_jdec_Str(j, &v2)) { vu_jpath(j, "source", 6, 0); drop_Str(&key); goto fail; } s2 = true; nx = 3; break; case 3: if (s3) { drop_Str(&v3); v3 = (vu_str){0}; } if (!vu_jdec_Str(j, &v3)) { vu_jpath(j, "message", 7, 0); drop_Str(&key); goto fail; } s3 = true; nx = 4; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'range'"); goto fail; } if (!s1) { vu_jfail(j, "missing field 'severity'"); goto fail; } if (!s2) { vu_jfail(j, "missing field 'source'"); goto fail; } if (!s3) { vu_jfail(j, "missing field 'message'"); goto fail; } *out = (T_LspDiag){.f_range = v0, .f_severity = v1, .f_source = v2, .f_message = v3}; return true; fail: drop_Str(&v2); drop_Str(&v3); return false; }
 static void vu_jenc_L_S_LspDiag(vu_str *o, L_S_LspDiag const *v) { vu_jcat(o, "[", 1); for (int64_t i = 0; i < v->len; i++) { if (i) vu_jcat(o, ",", 1); vu_jenc_S_LspDiag(o, &v->data[i]); } vu_jcat(o, "]", 1); }
@@ -49527,16 +50285,22 @@ static void vu_jenc_O_L_S_LspChange(vu_str *o, L_S_LspChange* const *v) { if (!*
 static bool vu_jdec_O_L_S_LspChange(vu_jp *j, L_S_LspChange* *out) { if (vu_jnull(j)) { *out = NULL; return true; } L_S_LspChange x = {0}; if (!vu_jdec_L_S_LspChange(j, &x)) return false; *out = vu_box_L_S_LspChange(x); return true; }
 static void vu_jenc_O_S_LspPos(vu_str *o, O_S_LspPos const *v) { if (!v->has) vu_jcat(o, "null", 4); else vu_jenc_S_LspPos(o, &v->v); }
 static bool vu_jdec_O_S_LspPos(vu_jp *j, O_S_LspPos *out) { if (vu_jnull(j)) { *out = (O_S_LspPos){0}; return true; } T_LspPos x = {0}; if (!vu_jdec_S_LspPos(j, &x)) return false; *out = (O_S_LspPos){.v = x, .has = true}; return true; }
-static void vu_jenc_S_LspParams(vu_str *o, T_LspParams const *v) { vu_jcat(o, "{\"textDocument\":", 16); vu_jenc_O_S_LspDoc(o, &v->f_textDocument); vu_jcat(o, ",\"contentChanges\":", 18); vu_jenc_O_L_S_LspChange(o, &v->f_contentChanges); vu_jcat(o, ",\"position\":", 12); vu_jenc_O_S_LspPos(o, &v->f_position); vu_jcat(o, "}", 1); }
-static bool vu_jdec_S_LspParams(vu_jp *j, T_LspParams *out) { T_LspDoc* v0 = {0}; bool s0 = false; L_S_LspChange* v1 = {0}; bool s1 = false; O_S_LspPos v2 = {0}; bool s2 = false; unsigned char *pred = vu_jf_S_LspParams_pred; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 15 && !memcmp(p, "\"textDocument\":", 15)) { field = 0; j->p = p + 15; } break; case 1: if (left >= 17 && !memcmp(p, "\"contentChanges\":", 17)) { field = 1; j->p = p + 17; } break; case 2: if (left >= 11 && !memcmp(p, "\"position\":", 11)) { field = 2; j->p = p + 11; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspParams(key.data, key.len, nx); if (field >= 0) pred[nx] = (unsigned char)(field+1); } switch (field) { case 0: if (s0) { drop_O_S_LspDoc(&v0); v0 = (T_LspDoc*){0}; } if (!vu_jdec_O_S_LspDoc(j, &v0)) { vu_jpath(j, "textDocument", 12, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (s1) { drop_O_L_S_LspChange(&v1); v1 = (L_S_LspChange*){0}; } if (!vu_jdec_O_L_S_LspChange(j, &v1)) { vu_jpath(j, "contentChanges", 14, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; case 2: if (s2) { drop_O_S_LspPos(&v2); v2 = (O_S_LspPos){0}; } if (!vu_jdec_O_S_LspPos(j, &v2)) { vu_jpath(j, "position", 8, 0); drop_Str(&key); goto fail; } s2 = true; nx = 3; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); }  *out = (T_LspParams){.f_textDocument = v0, .f_contentChanges = v1, .f_position = v2}; return true; fail: drop_O_S_LspDoc(&v0); drop_O_L_S_LspChange(&v1); drop_O_S_LspPos(&v2); return false; }
+static void vu_jenc_O_S_LspRange(vu_str *o, O_S_LspRange const *v) { if (!v->has) vu_jcat(o, "null", 4); else vu_jenc_S_LspRange(o, &v->v); }
+static bool vu_jdec_O_S_LspRange(vu_jp *j, O_S_LspRange *out) { if (vu_jnull(j)) { *out = (O_S_LspRange){0}; return true; } T_LspRange x = {0}; if (!vu_jdec_S_LspRange(j, &x)) return false; *out = (O_S_LspRange){.v = x, .has = true}; return true; }
+static void vu_jenc_S_LspParams(vu_str *o, T_LspParams const *v) { vu_jcat(o, "{\"textDocument\":", 16); vu_jenc_O_S_LspDoc(o, &v->f_textDocument); vu_jcat(o, ",\"contentChanges\":", 18); vu_jenc_O_L_S_LspChange(o, &v->f_contentChanges); vu_jcat(o, ",\"position\":", 12); vu_jenc_O_S_LspPos(o, &v->f_position); vu_jcat(o, ",\"range\":", 9); vu_jenc_O_S_LspRange(o, &v->f_range); vu_jcat(o, "}", 1); }
+static bool vu_jdec_S_LspParams(vu_jp *j, T_LspParams *out) { T_LspDoc* v0 = {0}; bool s0 = false; L_S_LspChange* v1 = {0}; bool s1 = false; O_S_LspPos v2 = {0}; bool s2 = false; O_S_LspRange v3 = {0}; bool s3 = false; unsigned char *pred = vu_jf_S_LspParams_pred; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 15 && !memcmp(p, "\"textDocument\":", 15)) { field = 0; j->p = p + 15; } break; case 1: if (left >= 17 && !memcmp(p, "\"contentChanges\":", 17)) { field = 1; j->p = p + 17; } break; case 2: if (left >= 11 && !memcmp(p, "\"position\":", 11)) { field = 2; j->p = p + 11; } break; case 3: if (left >= 8 && !memcmp(p, "\"range\":", 8)) { field = 3; j->p = p + 8; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspParams(key.data, key.len, nx); if (field >= 0) pred[nx] = (unsigned char)(field+1); } switch (field) { case 0: if (s0) { drop_O_S_LspDoc(&v0); v0 = (T_LspDoc*){0}; } if (!vu_jdec_O_S_LspDoc(j, &v0)) { vu_jpath(j, "textDocument", 12, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (s1) { drop_O_L_S_LspChange(&v1); v1 = (L_S_LspChange*){0}; } if (!vu_jdec_O_L_S_LspChange(j, &v1)) { vu_jpath(j, "contentChanges", 14, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; case 2: if (s2) { drop_O_S_LspPos(&v2); v2 = (O_S_LspPos){0}; } if (!vu_jdec_O_S_LspPos(j, &v2)) { vu_jpath(j, "position", 8, 0); drop_Str(&key); goto fail; } s2 = true; nx = 3; break; case 3: if (s3) { drop_O_S_LspRange(&v3); v3 = (O_S_LspRange){0}; } if (!vu_jdec_O_S_LspRange(j, &v3)) { vu_jpath(j, "range", 5, 0); drop_Str(&key); goto fail; } s3 = true; nx = 4; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); }  *out = (T_LspParams){.f_textDocument = v0, .f_contentChanges = v1, .f_position = v2, .f_range = v3}; return true; fail: drop_O_S_LspDoc(&v0); drop_O_L_S_LspChange(&v1); drop_O_S_LspPos(&v2); drop_O_S_LspRange(&v3); return false; }
 static void vu_jenc_O_S_LspParams(vu_str *o, T_LspParams* const *v) { if (!*v) vu_jcat(o, "null", 4); else vu_jenc_S_LspParams(o, *v); }
 static bool vu_jdec_O_S_LspParams(vu_jp *j, T_LspParams* *out) { if (vu_jnull(j)) { *out = NULL; return true; } T_LspParams x = {0}; if (!vu_jdec_S_LspParams(j, &x)) return false; *out = vu_box_LspParams(x); return true; }
 static void vu_jenc_S_LspMsg(vu_str *o, T_LspMsg const *v) { vu_jcat(o, "{\"id\":", 6); vu_jenc_O_Int(o, &v->f_id); vu_jcat(o, ",\"method\":", 10); vu_jenc_O_Str(o, &v->f_method); vu_jcat(o, ",\"params\":", 10); vu_jenc_O_S_LspParams(o, &v->f_params); vu_jcat(o, "}", 1); }
 static bool vu_jdec_S_LspMsg(vu_jp *j, T_LspMsg *out) { O_Int v0 = {0}; bool s0 = false; vu_str* v1 = {0}; bool s1 = false; T_LspParams* v2 = {0}; bool s2 = false; unsigned char *pred = vu_jf_S_LspMsg_pred; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 5 && !memcmp(p, "\"id\":", 5)) { field = 0; j->p = p + 5; } break; case 1: if (left >= 9 && !memcmp(p, "\"method\":", 9)) { field = 1; j->p = p + 9; } break; case 2: if (left >= 9 && !memcmp(p, "\"params\":", 9)) { field = 2; j->p = p + 9; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspMsg(key.data, key.len, nx); if (field >= 0) pred[nx] = (unsigned char)(field+1); } switch (field) { case 0: if (s0) { drop_O_Int(&v0); v0 = (O_Int){0}; } if (!vu_jdec_O_Int(j, &v0)) { vu_jpath(j, "id", 2, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (s1) { drop_O_Str(&v1); v1 = (vu_str*){0}; } if (!vu_jdec_O_Str(j, &v1)) { vu_jpath(j, "method", 6, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; case 2: if (s2) { drop_O_S_LspParams(&v2); v2 = (T_LspParams*){0}; } if (!vu_jdec_O_S_LspParams(j, &v2)) { vu_jpath(j, "params", 6, 0); drop_Str(&key); goto fail; } s2 = true; nx = 3; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); }  *out = (T_LspMsg){.f_id = v0, .f_method = v1, .f_params = v2}; return true; fail: drop_O_Int(&v0); drop_O_Str(&v1); drop_O_S_LspParams(&v2); return false; }
-static void vu_jenc_S_LspEdit(vu_str *o, T_LspEdit const *v) { vu_jcat(o, "{\"range\":", 9); vu_jenc_S_LspRange(o, &v->f_range); vu_jcat(o, ",\"newText\":", 11); vu_jenc_Str(o, &v->f_newText); vu_jcat(o, "}", 1); }
-static bool vu_jdec_S_LspEdit(vu_jp *j, T_LspEdit *out) { T_LspRange v0 = {0}; bool s0 = false; vu_str v1 = {0}; bool s1 = false; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 8 && !memcmp(p, "\"range\":", 8)) { field = 0; j->p = p + 8; } break; case 1: if (left >= 10 && !memcmp(p, "\"newText\":", 10)) { field = 1; j->p = p + 10; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspEdit(key.data, key.len, nx); } switch (field) { case 0: if (!vu_jdec_S_LspRange(j, &v0)) { vu_jpath(j, "range", 5, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (s1) { drop_Str(&v1); v1 = (vu_str){0}; } if (!vu_jdec_Str(j, &v1)) { vu_jpath(j, "newText", 7, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'range'"); goto fail; } if (!s1) { vu_jfail(j, "missing field 'newText'"); goto fail; } *out = (T_LspEdit){.f_range = v0, .f_newText = v1}; return true; fail: drop_Str(&v1); return false; }
-static void vu_jenc_L_S_LspEdit(vu_str *o, L_S_LspEdit const *v) { vu_jcat(o, "[", 1); for (int64_t i = 0; i < v->len; i++) { if (i) vu_jcat(o, ",", 1); vu_jenc_S_LspEdit(o, &v->data[i]); } vu_jcat(o, "]", 1); }
-static bool vu_jdec_L_S_LspEdit(vu_jp *j, L_S_LspEdit *out) { L_S_LspEdit r = {0}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) { int k = vu_jarr_next(j, i == 0); if (k == 0) break; T_LspEdit x = {0}; if (k < 0 || !vu_jdec_S_LspEdit(j, &x)) { if (k > 0) vu_jpath(j, NULL, 0, i); drop_L_S_LspEdit(&r); return false; } vu_push_L_S_LspEdit(&r, x); } *out = r; return true; }
+static void vu_jenc_M3_StrL_S_LspEdit(vu_str *o, M3_StrL_S_LspEdit const *v) { vu_jcat(o, "{", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) { const ME_M3_StrL_S_LspEdit *e = vu_ment_M3_StrL_S_LspEdit(v, i); if (!e) continue; if (n++) vu_jcat(o, ",", 1); vu_jenc_Str(o, &e->key); vu_jcat(o, ":", 1); vu_jenc_L_S_LspEdit(o, &e->val); } vu_jcat(o, "}", 1); }
+static bool vu_jdec_M3_StrL_S_LspEdit(vu_jp *j, M3_StrL_S_LspEdit *out) { M3_StrL_S_LspEdit r = {0}; if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) { vu_str key = {0}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) { drop_M3_StrL_S_LspEdit(&r); return false; } L_S_LspEdit x = {0}; if (!vu_jdec_L_S_LspEdit(j, &x)) { vu_jpath(j, (const char *)key.data, key.len, 0); drop_Str(&key); drop_M3_StrL_S_LspEdit(&r); return false; } vu_mtake_M3_StrL_S_LspEdit(&r, &key, x, 0); } *out = r; return true; }
+static void vu_jenc_S_OwnershipEdit(vu_str *o, T_OwnershipEdit const *v) { vu_jcat(o, "{\"changes\":", 11); vu_jenc_M3_StrL_S_LspEdit(o, &v->f_changes); vu_jcat(o, "}", 1); }
+static bool vu_jdec_S_OwnershipEdit(vu_jp *j, T_OwnershipEdit *out) { M3_StrL_S_LspEdit v0 = {0}; bool s0 = false; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 10 && !memcmp(p, "\"changes\":", 10)) { field = 0; j->p = p + 10; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_OwnershipEdit(key.data, key.len, nx); } switch (field) { case 0: if (s0) { drop_M3_StrL_S_LspEdit(&v0); v0 = (M3_StrL_S_LspEdit){0}; } if (!vu_jdec_M3_StrL_S_LspEdit(j, &v0)) { vu_jpath(j, "changes", 7, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'changes'"); goto fail; } *out = (T_OwnershipEdit){.f_changes = v0}; return true; fail: drop_M3_StrL_S_LspEdit(&v0); return false; }
+static void vu_jenc_S_OwnershipAction(vu_str *o, T_OwnershipAction const *v) { vu_jcat(o, "{\"title\":", 9); vu_jenc_Str(o, &v->f_title); vu_jcat(o, ",\"kind\":", 8); vu_jenc_Str(o, &v->f_kind); vu_jcat(o, ",\"edit\":", 8); vu_jenc_S_OwnershipEdit(o, &v->f_edit); vu_jcat(o, "}", 1); }
+static bool vu_jdec_S_OwnershipAction(vu_jp *j, T_OwnershipAction *out) { vu_str v0 = {0}; bool s0 = false; vu_str v1 = {0}; bool s1 = false; T_OwnershipEdit v2 = {0}; bool s2 = false; unsigned char *pred = vu_jf_S_OwnershipAction_pred; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = pred[nx] ? pred[nx]-1 : nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 8 && !memcmp(p, "\"title\":", 8)) { field = 0; j->p = p + 8; } break; case 1: if (left >= 7 && !memcmp(p, "\"kind\":", 7)) { field = 1; j->p = p + 7; } break; case 2: if (left >= 7 && !memcmp(p, "\"edit\":", 7)) { field = 2; j->p = p + 7; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_OwnershipAction(key.data, key.len, nx); if (field >= 0) pred[nx] = (unsigned char)(field+1); } switch (field) { case 0: if (s0) { drop_Str(&v0); v0 = (vu_str){0}; } if (!vu_jdec_Str(j, &v0)) { vu_jpath(j, "title", 5, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; case 1: if (s1) { drop_Str(&v1); v1 = (vu_str){0}; } if (!vu_jdec_Str(j, &v1)) { vu_jpath(j, "kind", 4, 0); drop_Str(&key); goto fail; } s1 = true; nx = 2; break; case 2: if (s2) { drop_S_OwnershipEdit(&v2); v2 = (T_OwnershipEdit){0}; } if (!vu_jdec_S_OwnershipEdit(j, &v2)) { vu_jpath(j, "edit", 4, 0); drop_Str(&key); goto fail; } s2 = true; nx = 3; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); } if (!s0) { vu_jfail(j, "missing field 'title'"); goto fail; } if (!s1) { vu_jfail(j, "missing field 'kind'"); goto fail; } if (!s2) { vu_jfail(j, "missing field 'edit'"); goto fail; } *out = (T_OwnershipAction){.f_title = v0, .f_kind = v1, .f_edit = v2}; return true; fail: drop_Str(&v0); drop_Str(&v1); drop_S_OwnershipEdit(&v2); return false; }
+static void vu_jenc_L_S_OwnershipAction(vu_str *o, L_S_OwnershipAction const *v) { vu_jcat(o, "[", 1); for (int64_t i = 0; i < v->len; i++) { if (i) vu_jcat(o, ",", 1); vu_jenc_S_OwnershipAction(o, &v->data[i]); } vu_jcat(o, "]", 1); }
+static bool vu_jdec_L_S_OwnershipAction(vu_jp *j, L_S_OwnershipAction *out) { L_S_OwnershipAction r = {0}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) { int k = vu_jarr_next(j, i == 0); if (k == 0) break; T_OwnershipAction x = {0}; if (k < 0 || !vu_jdec_S_OwnershipAction(j, &x)) { if (k > 0) vu_jpath(j, NULL, 0, i); drop_L_S_OwnershipAction(&r); return false; } vu_push_L_S_OwnershipAction(&r, x); } *out = r; return true; }
 static void vu_jenc_S_LspIdStr(vu_str *o, T_LspIdStr const *v) { vu_jcat(o, "{\"id\":", 6); vu_jenc_O_Str(o, &v->f_id); vu_jcat(o, "}", 1); }
 static bool vu_jdec_S_LspIdStr(vu_jp *j, T_LspIdStr *out) { vu_str* v0 = {0}; bool s0 = false; int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) { vu_str key = {0}; int field = -1; int guess = nx; const uint8_t *p = j->p; if (p < j->end && *p == '}') { j->p = p + 1; j->depth--; break; } if (first || (p < j->end && *p == ',')) { if (!first) p++; if (p < j->end && *p <= ' ') { while (p < j->end && vu_jisws(*p)) p++; } int64_t left = j->end - p; switch (guess) { case 0: if (left >= 5 && !memcmp(p, "\"id\":", 5)) { field = 0; j->p = p + 5; } break; } } if (field < 0) { int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; field = vu_jf_S_LspIdStr(key.data, key.len, nx); } switch (field) { case 0: if (s0) { drop_O_Str(&v0); v0 = (vu_str*){0}; } if (!vu_jdec_O_Str(j, &v0)) { vu_jpath(j, "id", 2, 0); drop_Str(&key); goto fail; } s0 = true; nx = 1; break; default: if (!vu_jskip(j)) { drop_Str(&key); goto fail; } } drop_Str(&key); }  *out = (T_LspIdStr){.f_id = v0}; return true; fail: drop_O_Str(&v0); return false; }
 static bool vu_eq_L_Int(L_Int const *a, L_Int const *b);
@@ -179329,1065 +180093,4 @@ VU_FN vu_str fn_nl_swap_other(T_G *restrict v_g, T_Node *restrict v_e, vu_str *r
     #line 17620 "vuc.vu"
     __builtin_unreachable();
 }
-/* vu-part */
-VU_FN vu_str fn_nl_move_other(T_Node *restrict v_e, vu_str *restrict v_name) {
-    #line 17630 "vuc.vu"
-    VU_ENTER("nl_move_other");
-    #line 17631 "vuc.vu"
-    VU_AT(VU_L(17631));
-    #line 17631 "vuc.vu"
-    vu_str v_pr = fn_ef_move_of(&(*v_e));
-    #line 17632 "vuc.vu"
-    VU_AT(VU_L(17632));
-    #line 17632 "vuc.vu"
-    if (({ vu_str *_t1 = &v_pr; bool _t2 = (vu_str_eq_lit(&(*_t1), "", 0)); _t2; })) {
-        #line 17632 "vuc.vu"
-        VU_AT(VU_L(17632));
-        #line 17632 "vuc.vu"
-        {
-            #line 17632 "vuc.vu"
-            vu_str _t3 = vu_str_lit("", 0);
-            #line 17632 "vuc.vu"
-            drop_Str(&v_pr);
-            #line 17632 "vuc.vu"
-            return _t3;
-        #line 17632 "vuc.vu"
-        }
-    #line 17632 "vuc.vu"
-    }
-    #line 17633 "vuc.vu"
-    VU_AT(VU_L(17633));
-    #line 17633 "vuc.vu"
-    vu_str v_spans__P3 = ({ vu_str _t4 = vu_str_lit(" ", 1); vu_str _t4r = vu_spans_make(&(v_pr), &_t4, VU_L(17633)); drop_Str(&_t4); _t4r; });
-    #line 17634 "vuc.vu"
-    VU_AT(VU_L(17634));
-    #line 17634 "vuc.vu"
-    if (({ vu_str _t8 = ({ vu_str *_t5 = &v_pr; vu_str _t7 = vu_str_slice_view(&(*_t5), vu_span_lo(vu_span_at(&(v_spans__P3), 0, VU_L(17634))), ({ vu_str _t6 = vu_str_lit(" ", 1); int64_t _t6h = vu_span_hi(&(v_pr), &_t6, vu_span_at(&(v_spans__P3), 0, VU_L(17634))); drop_Str(&_t6); _t6h; }), VU_L(17634)); _t7; }); bool _t11 = ({ vu_str *_t9 = &(*v_name); bool _t10 = (vu_str_eq(&_t8, &(*_t9))); _t10; }); drop_Str(&_t8); _t11; })) {
-        #line 17634 "vuc.vu"
-        VU_AT(VU_L(17634));
-        #line 17634 "vuc.vu"
-        {
-            #line 17634 "vuc.vu"
-            vu_str _t17 = ({ vu_str _t15 = ({ vu_str *_t12 = &v_pr; vu_str _t14 = vu_str_slice(&(*_t12), vu_span_lo(vu_span_at(&(v_spans__P3), 1, VU_L(17634))), ({ vu_str _t13 = vu_str_lit(" ", 1); int64_t _t13h = vu_span_hi(&(v_pr), &_t13, vu_span_at(&(v_spans__P3), 1, VU_L(17634))); drop_Str(&_t13); _t13h; }), VU_L(17634)); _t14; }); vu_str _t16 = vu_str_copy(&_t15); drop_Str(&_t15); _t16; });
-            #line 17634 "vuc.vu"
-            drop_Str(&v_spans__P3);
-            #line 17634 "vuc.vu"
-            drop_Str(&v_pr);
-            #line 17634 "vuc.vu"
-            return _t17;
-        #line 17634 "vuc.vu"
-        }
-    #line 17634 "vuc.vu"
-    }
-    #line 17635 "vuc.vu"
-    VU_AT(VU_L(17635));
-    #line 17635 "vuc.vu"
-    if (({ vu_str _t21 = ({ vu_str *_t18 = &v_pr; vu_str _t20 = vu_str_slice_view(&(*_t18), vu_span_lo(vu_span_at(&(v_spans__P3), 1, VU_L(17635))), ({ vu_str _t19 = vu_str_lit(" ", 1); int64_t _t19h = vu_span_hi(&(v_pr), &_t19, vu_span_at(&(v_spans__P3), 1, VU_L(17635))); drop_Str(&_t19); _t19h; }), VU_L(17635)); _t20; }); bool _t24 = ({ vu_str *_t22 = &(*v_name); bool _t23 = (vu_str_eq(&_t21, &(*_t22))); _t23; }); drop_Str(&_t21); _t24; })) {
-        #line 17635 "vuc.vu"
-        VU_AT(VU_L(17635));
-        #line 17635 "vuc.vu"
-        {
-            #line 17635 "vuc.vu"
-            vu_str _t30 = ({ vu_str _t28 = ({ vu_str *_t25 = &v_pr; vu_str _t27 = vu_str_slice(&(*_t25), vu_span_lo(vu_span_at(&(v_spans__P3), 0, VU_L(17635))), ({ vu_str _t26 = vu_str_lit(" ", 1); int64_t _t26h = vu_span_hi(&(v_pr), &_t26, vu_span_at(&(v_spans__P3), 0, VU_L(17635))); drop_Str(&_t26); _t26h; }), VU_L(17635)); _t27; }); vu_str _t29 = vu_str_copy(&_t28); drop_Str(&_t28); _t29; });
-            #line 17635 "vuc.vu"
-            drop_Str(&v_spans__P3);
-            #line 17635 "vuc.vu"
-            drop_Str(&v_pr);
-            #line 17635 "vuc.vu"
-            return _t30;
-        #line 17635 "vuc.vu"
-        }
-    #line 17635 "vuc.vu"
-    }
-    #line 17636 "vuc.vu"
-    VU_AT(VU_L(17636));
-    #line 17636 "vuc.vu"
-    {
-        #line 17636 "vuc.vu"
-        vu_str _t31 = vu_str_lit("", 0);
-        #line 17636 "vuc.vu"
-        drop_Str(&v_spans__P3);
-        #line 17636 "vuc.vu"
-        drop_Str(&v_pr);
-        #line 17636 "vuc.vu"
-        return _t31;
-    #line 17636 "vuc.vu"
-    }
-    #line 17630 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN void fn_nl_swaps(T_G *restrict v_g, T_Node *restrict v_e, M3_StrInt *restrict v_names, L_Str *restrict v_out) {
-    #line 17639 "vuc.vu"
-    VU_ENTER("nl_swaps");
-    #line 17640 "vuc.vu"
-    VU_AT(VU_L(17640));
-    #line 17640 "vuc.vu"
-    vu_str v_pr = vu_str_lit("", 0);
-    #line 17641 "vuc.vu"
-    VU_AT(VU_L(17641));
-    #line 17641 "vuc.vu"
-    if (((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && (!({ vu_str _t1 = vu_str_lit("swap", 4); bool _t2 = vu_mhas_M3_StrS_FnInfo(&(*v_g).f_fns, &_t1); drop_Str(&_t1); _t2; })))) {
-        #line 17641 "vuc.vu"
-        VU_AT(VU_L(17641));
-        #line 17641 "vuc.vu"
-        { vu_str *_t4 = &v_pr; drop_Str(_t4); memset(_t4, 0, sizeof *_t4); *_t4 = fn_ef_swap_of(&(*v_e)); }
-    #line 17641 "vuc.vu"
-    }
-    #line 17642 "vuc.vu"
-    VU_AT(VU_L(17642));
-    #line 17642 "vuc.vu"
-    if (({ vu_str *_t5 = &v_pr; bool _t6 = (!vu_str_eq_lit(&(*_t5), "", 0)); _t6; })) {
-        #line 17643 "vuc.vu"
-        VU_AT(VU_L(17643));
-        #line 17643 "vuc.vu"
-        vu_str _t7 = vu_str_lit(" ", 1);
-        #line 17643 "vuc.vu"
-        bool _t8 = true;
-        #line 17643 "vuc.vu"
-        L_Str v_ab = {0}; { int64_t _t9 = 0; vu_str _t10; while (vu_split_view(&(v_pr), &_t7, &_t9, &_t10, VU_L(17643))) vu_push_L_Str(&v_ab, _t10); }
-        #line 17644 "vuc.vu"
-        VU_AT(VU_L(17644));
-        #line 17644 "vuc.vu"
-        if ((({ M3_StrInt *_t11 = &(*v_names); bool _t12 = vu_mhas_M3_StrInt(&(*_t11), &(*vu_atn_L_Str(&v_ab, 0, VU_L(17644)))); _t12; }) || ({ M3_StrInt *_t13 = &(*v_names); bool _t14 = vu_mhas_M3_StrInt(&(*_t13), &(*vu_atn_L_Str(&v_ab, 1, VU_L(17644)))); _t14; }))) {
-            #line 17644 "vuc.vu"
-            VU_AT(VU_L(17644));
-            #line 17644 "vuc.vu"
-            ({ vu_str _t19 = ({ vu_str _t15 = vu_str_lit("s ", 2); vu_str _t18 = ({ vu_str *_t16 = &v_pr; vu_str _t17 = vu_str_concat(&_t15, &(*_t16)); _t17; }); drop_Str(&_t15); _t18; }); vu_push_L_Str(&(*v_out), _t19); });
-        #line 17644 "vuc.vu"
-        }
-        #line 17642 "vuc.vu"
-        if (_t8) { if ((v_ab).data) vu_lfi_L_Str((v_ab).data, (size_t)(v_ab).cap * sizeof(vu_str)); (v_ab).data = NULL; (v_ab).len = 0; (v_ab).cap = 0; } drop_L_Str(&v_ab);
-        #line 17642 "vuc.vu"
-        drop_Str(&_t7);
-    #line 17642 "vuc.vu"
-    }
-    #line 17645 "vuc.vu"
-    VU_AT(VU_L(17645));
-    #line 17645 "vuc.vu"
-    if ((vu_str_eq_lit(&(*v_e).f_k, "assign", 6))) {
-        #line 17646 "vuc.vu"
-        VU_AT(VU_L(17646));
-        #line 17646 "vuc.vu"
-        vu_str v_mv = fn_ef_move_of(&(*v_e));
-        #line 17647 "vuc.vu"
-        VU_AT(VU_L(17647));
-        #line 17647 "vuc.vu"
-        if (({ vu_str *_t20 = &v_mv; bool _t21 = (!vu_str_eq_lit(&(*_t20), "", 0)); _t21; })) {
-            #line 17648 "vuc.vu"
-            VU_AT(VU_L(17648));
-            #line 17648 "vuc.vu"
-            vu_str _t22 = vu_str_lit(" ", 1);
-            #line 17648 "vuc.vu"
-            bool _t23 = true;
-            #line 17648 "vuc.vu"
-            L_Str v_ab = {0}; { int64_t _t24 = 0; vu_str _t25; while (vu_split_view(&(v_mv), &_t22, &_t24, &_t25, VU_L(17648))) vu_push_L_Str(&v_ab, _t25); }
-            #line 17649 "vuc.vu"
-            VU_AT(VU_L(17649));
-            #line 17649 "vuc.vu"
-            if ((({ M3_StrInt *_t26 = &(*v_names); bool _t27 = vu_mhas_M3_StrInt(&(*_t26), &(*vu_atn_L_Str(&v_ab, 0, VU_L(17649)))); _t27; }) || ({ M3_StrInt *_t28 = &(*v_names); bool _t29 = vu_mhas_M3_StrInt(&(*_t28), &(*vu_atn_L_Str(&v_ab, 1, VU_L(17649)))); _t29; }))) {
-                #line 17649 "vuc.vu"
-                VU_AT(VU_L(17649));
-                #line 17649 "vuc.vu"
-                ({ vu_str _t34 = ({ vu_str _t30 = vu_str_lit("m ", 2); vu_str _t33 = ({ vu_str *_t31 = &v_mv; vu_str _t32 = vu_str_concat(&_t30, &(*_t31)); _t32; }); drop_Str(&_t30); _t33; }); vu_push_L_Str(&(*v_out), _t34); });
-            #line 17649 "vuc.vu"
-            }
-            #line 17647 "vuc.vu"
-            if (_t23) { if ((v_ab).data) vu_lfi_L_Str((v_ab).data, (size_t)(v_ab).cap * sizeof(vu_str)); (v_ab).data = NULL; (v_ab).len = 0; (v_ab).cap = 0; } drop_L_Str(&v_ab);
-            #line 17647 "vuc.vu"
-            drop_Str(&_t22);
-        #line 17647 "vuc.vu"
-        }
-        #line 17645 "vuc.vu"
-        drop_Str(&v_mv);
-    #line 17645 "vuc.vu"
-    }
-    #line 17650 "vuc.vu"
-    VU_AT(VU_L(17650));
-    #line 17650 "vuc.vu"
-    {
-        #line 17650 "vuc.vu"
-        L_S_Node *_t35 = &(*v_e).f_kids; int64_t _t36 = _t35->len;
-        #line 17650 "vuc.vu"
-        for (int64_t _t37 = 0; _t37 < _t36; _t37++) {
-            #line 17650 "vuc.vu"
-            T_Node *v_k = &_t35->data[_t37];
-            #line 17650 "vuc.vu"
-            VU_AT(VU_L(17650));
-            #line 17650 "vuc.vu"
-            ({ T_G* _t39 = &(*v_g); T_Node* _t40 = &(*v_k); M3_StrInt* _t41 = &(*v_names); L_Str* _t42 = &(*v_out); fn_nl_swaps(_t39, _t40, _t41, _t42);  });
-        #line 17650 "vuc.vu"
-        }
-    #line 17650 "vuc.vu"
-    }
-    #line 17639 "vuc.vu"
-    drop_Str(&v_pr);
-}
-/* vu-part */
-VU_FN int64_t fn_nl_fact_width(T_G *restrict v_g, vu_str *restrict v_x) {
-    #line 17655 "vuc.vu"
-    VU_ENTER("nl_fact_width");
-    #line 17655 "vuc.vu"
-    vu_hc _t1 = {0};
-    #line 17656 "vuc.vu"
-    VU_AT(VU_L(17656));
-    #line 17656 "vuc.vu"
-    T_IV *_t2 = (T_IV *)1;
-    #line 17656 "vuc.vu"
-    if (((!({ vu_str *_t3 = &(*v_x); bool _t4 = ({ (uintptr_t)_t2 > 1 || (_t2 = vu_mfindvc_M3_StrS_IV(&_t1, &(*v_g).f_elem_iv, &(*_t3))) != NULL; }); _t4; })) || (!(*({ if ((uintptr_t)_t2 <= 1) _t2 = vu_mgetc_M3_StrS_IV(&_t1, &(*v_g).f_elem_iv, &(*v_x), VU_L(17656)); _t2; })).f_ok))) {
-        #line 17656 "vuc.vu"
-        VU_AT(VU_L(17656));
-        #line 17656 "vuc.vu"
-        {
-            #line 17656 "vuc.vu"
-            int64_t _t5 = (-(int64_t)1);
-            #line 17656 "vuc.vu"
-            return _t5;
-        #line 17656 "vuc.vu"
-        }
-    #line 17656 "vuc.vu"
-    }
-    #line 17657 "vuc.vu"
-    VU_AT(VU_L(17657));
-    #line 17657 "vuc.vu"
-    T_IV *v_iv = &(*({ if ((uintptr_t)_t2 <= 1) _t2 = vu_mgetc_M3_StrS_IV(&_t1, &(*v_g).f_elem_iv, &(*v_x), VU_L(17657)); _t2; }));
-    #line 17658 "vuc.vu"
-    VU_AT(VU_L(17658));
-    #line 17658 "vuc.vu"
-    int64_t v_w = 0;
-    #line 17659 "vuc.vu"
-    VU_AT(VU_L(17659));
-    #line 17659 "vuc.vu"
-    {
-        #line 17659 "vuc.vu"
-        int64_t _t7[2];
-        #line 17659 "vuc.vu"
-        _t7[0] = (*v_iv).f_lo;
-        #line 17659 "vuc.vu"
-        _t7[1] = (*v_iv).f_hi;
-        #line 17659 "vuc.vu"
-        L_Int _t8 = {0}; _t8.data = _t7; _t8.len = 2; _t8.cap = 2;
-        #line 17659 "vuc.vu"
-        L_Int *_t9 = &_t8; int64_t _t10 = _t9->len;
-        #line 17659 "vuc.vu"
-        for (int64_t _t11 = 0; _t11 < _t10; _t11++) {
-            #line 17659 "vuc.vu"
-            int64_t *v_v = &_t9->data[_t11];
-            #line 17660 "vuc.vu"
-            VU_AT(VU_L(17660));
-            #line 17660 "vuc.vu"
-            int64_t v_k = 3;
-            #line 17661 "vuc.vu"
-            VU_AT(VU_L(17661));
-            #line 17661 "vuc.vu"
-            if ((((*v_v) >= (-(int64_t)128)) && ((*v_v) <= 127))) {
-                #line 17661 "vuc.vu"
-                VU_AT(VU_L(17661));
-                #line 17661 "vuc.vu"
-                v_k = 0;
-            #line 17661 "vuc.vu"
-            }
-            #line 17661 "vuc.vu"
-            else {
-                #line 17661 "vuc.vu"
-                if ((((*v_v) >= (-(int64_t)32768)) && ((*v_v) <= 32767))) {
-                    #line 17662 "vuc.vu"
-                    VU_AT(VU_L(17662));
-                    #line 17662 "vuc.vu"
-                    v_k = 1;
-                #line 17661 "vuc.vu"
-                }
-                #line 17661 "vuc.vu"
-                else {
-                    #line 17661 "vuc.vu"
-                    if ((((*v_v) >= (-(int64_t)INT64_C(2147483648))) && ((*v_v) <= 2147483647))) {
-                        #line 17663 "vuc.vu"
-                        VU_AT(VU_L(17663));
-                        #line 17663 "vuc.vu"
-                        v_k = 2;
-                    #line 17661 "vuc.vu"
-                    }
-                #line 17661 "vuc.vu"
-                }
-            #line 17661 "vuc.vu"
-            }
-            #line 17664 "vuc.vu"
-            VU_AT(VU_L(17664));
-            #line 17664 "vuc.vu"
-            v_w = vu_imax(v_w, v_k);
-        #line 17659 "vuc.vu"
-        }
-    #line 17659 "vuc.vu"
-    }
-    #line 17667 "vuc.vu"
-    VU_AT(VU_L(17667));
-    #line 17667 "vuc.vu"
-    if (((*v_iv).f_lo >= 0)) {
-        #line 17668 "vuc.vu"
-        VU_AT(VU_L(17668));
-        #line 17668 "vuc.vu"
-        int64_t v_u = 3;
-        #line 17669 "vuc.vu"
-        VU_AT(VU_L(17669));
-        #line 17669 "vuc.vu"
-        if (((*v_iv).f_hi <= 255)) {
-            #line 17669 "vuc.vu"
-            VU_AT(VU_L(17669));
-            #line 17669 "vuc.vu"
-            v_u = 0;
-        #line 17669 "vuc.vu"
-        }
-        #line 17669 "vuc.vu"
-        else {
-            #line 17669 "vuc.vu"
-            if (((*v_iv).f_hi <= 65535)) {
-                #line 17670 "vuc.vu"
-                VU_AT(VU_L(17670));
-                #line 17670 "vuc.vu"
-                v_u = 1;
-            #line 17669 "vuc.vu"
-            }
-            #line 17669 "vuc.vu"
-            else {
-                #line 17669 "vuc.vu"
-                if (((*v_iv).f_hi <= INT64_C(4294967295))) {
-                    #line 17671 "vuc.vu"
-                    VU_AT(VU_L(17671));
-                    #line 17671 "vuc.vu"
-                    v_u = 2;
-                #line 17669 "vuc.vu"
-                }
-            #line 17669 "vuc.vu"
-            }
-        #line 17669 "vuc.vu"
-        }
-        #line 17672 "vuc.vu"
-        VU_AT(VU_L(17672));
-        #line 17672 "vuc.vu"
-        if ((v_u < v_w)) {
-            #line 17672 "vuc.vu"
-            VU_AT(VU_L(17672));
-            #line 17672 "vuc.vu"
-            {
-                #line 17672 "vuc.vu"
-                int64_t _t27 = vu_add(8, v_u, VU_L(17672));
-                #line 17672 "vuc.vu"
-                return _t27;
-            #line 17672 "vuc.vu"
-            }
-        #line 17672 "vuc.vu"
-        }
-    #line 17667 "vuc.vu"
-    }
-    #line 17673 "vuc.vu"
-    VU_AT(VU_L(17673));
-    #line 17673 "vuc.vu"
-    {
-        #line 17673 "vuc.vu"
-        int64_t _t28 = ((v_w < 3) ? v_w : (-(int64_t)1));
-        #line 17673 "vuc.vu"
-        return _t28;
-    #line 17673 "vuc.vu"
-    }
-    #line 17655 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN int64_t fn_nl_block_width(T_G *restrict v_g, T_Node *restrict v_b, vu_str *restrict v_x) {
-    #line 17678 "vuc.vu"
-    VU_ENTER("nl_block_width");
-    #line 17679 "vuc.vu"
-    VU_AT(VU_L(17679));
-    #line 17679 "vuc.vu"
-    int64_t v_w = ({ T_G* _t1 = &(*v_g); vu_str* _t2 = &(*v_x); int64_t _t3 = fn_nl_fact_width(_t1, _t2);  _t3; });
-    #line 17680 "vuc.vu"
-    VU_AT(VU_L(17680));
-    #line 17680 "vuc.vu"
-    if ((v_w < 8)) {
-        #line 17680 "vuc.vu"
-        VU_AT(VU_L(17680));
-        #line 17680 "vuc.vu"
-        {
-            #line 17680 "vuc.vu"
-            int64_t _t4 = v_w;
-            #line 17680 "vuc.vu"
-            return _t4;
-        #line 17680 "vuc.vu"
-        }
-    #line 17680 "vuc.vu"
-    }
-    #line 17681 "vuc.vu"
-    VU_AT(VU_L(17681));
-    #line 17681 "vuc.vu"
-    bool v_plain = true;
-    #line 17682 "vuc.vu"
-    VU_AT(VU_L(17682));
-    #line 17682 "vuc.vu"
-    {
-        #line 17682 "vuc.vu"
-        L_S_Node *_t5 = &(*v_b).f_kids; int64_t _t6 = _t5->len;
-        #line 17682 "vuc.vu"
-        for (int64_t _t7 = 0; _t7 < _t6; _t7++) {
-            #line 17682 "vuc.vu"
-            T_Node *v_st = &_t5->data[_t7];
-            #line 17683 "vuc.vu"
-            VU_AT(VU_L(17683));
-            #line 17683 "vuc.vu"
-            if ((v_plain && ((({ T_Node* _t9 = &(*v_st); vu_str* _t10 = &(*v_x); vu_str _t11 = vu_str_lit("sort", 4); bool _t12 = fn_nl_calls_method(_t9, _t10, &_t11); drop_Str(&_t11); _t12; }) || ({ T_Node* _t13 = &(*v_st); vu_str* _t14 = &(*v_x); vu_str _t15 = vu_str_lit("pop", 3); bool _t16 = fn_nl_calls_method(_t13, _t14, &_t15); drop_Str(&_t15); _t16; })) || ({ T_Node* _t17 = &(*v_st); vu_str* _t18 = &(*v_x); bool _t19 = fn_nl_passes(_t17, _t18);  _t19; })))) {
-                #line 17683 "vuc.vu"
-                VU_AT(VU_L(17683));
-                #line 17683 "vuc.vu"
-                v_plain = false;
-            #line 17683 "vuc.vu"
-            }
-        #line 17682 "vuc.vu"
-        }
-    #line 17682 "vuc.vu"
-    }
-    #line 17684 "vuc.vu"
-    VU_AT(VU_L(17684));
-    #line 17684 "vuc.vu"
-    if (v_plain) {
-        #line 17684 "vuc.vu"
-        VU_AT(VU_L(17684));
-        #line 17684 "vuc.vu"
-        {
-            #line 17684 "vuc.vu"
-            int64_t _t22 = v_w;
-            #line 17684 "vuc.vu"
-            return _t22;
-        #line 17684 "vuc.vu"
-        }
-    #line 17684 "vuc.vu"
-    }
-    #line 17685 "vuc.vu"
-    VU_AT(VU_L(17685));
-    #line 17685 "vuc.vu"
-    T_IV *v_iv = &(*vu_mget_M3_StrS_IV(&(*v_g).f_elem_iv, &(*v_x), VU_L(17685)));
-    #line 17686 "vuc.vu"
-    VU_AT(VU_L(17686));
-    #line 17686 "vuc.vu"
-    if (((*v_iv).f_hi <= 32767)) {
-        #line 17686 "vuc.vu"
-        VU_AT(VU_L(17686));
-        #line 17686 "vuc.vu"
-        {
-            #line 17686 "vuc.vu"
-            int64_t _t23 = 1;
-            #line 17686 "vuc.vu"
-            return _t23;
-        #line 17686 "vuc.vu"
-        }
-    #line 17686 "vuc.vu"
-    }
-    #line 17687 "vuc.vu"
-    VU_AT(VU_L(17687));
-    #line 17687 "vuc.vu"
-    if (((*v_iv).f_hi <= 2147483647)) {
-        #line 17687 "vuc.vu"
-        VU_AT(VU_L(17687));
-        #line 17687 "vuc.vu"
-        {
-            #line 17687 "vuc.vu"
-            int64_t _t24 = 2;
-            #line 17687 "vuc.vu"
-            return _t24;
-        #line 17687 "vuc.vu"
-        }
-    #line 17687 "vuc.vu"
-    }
-    #line 17688 "vuc.vu"
-    VU_AT(VU_L(17688));
-    #line 17688 "vuc.vu"
-    {
-        #line 17688 "vuc.vu"
-        int64_t _t25 = (-(int64_t)1);
-        #line 17688 "vuc.vu"
-        return _t25;
-    #line 17688 "vuc.vu"
-    }
-    #line 17678 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN bool fn_nl_calls_method(T_Node *restrict v_e, vu_str *restrict v_name, vu_str *restrict v_m) {
-    #line 17691 "vuc.vu"
-    VU_ENTER("nl_calls_method");
-    #line 17692 "vuc.vu"
-    VU_AT(VU_L(17692));
-    #line 17692 "vuc.vu"
-    if (({ T_Node* _t1 = &(*v_e); vu_str* _t2 = &(*v_name); vu_str* _t3 = &(*v_m); bool _t4 = fn_nl_method(_t1, _t2, _t3);  _t4; })) {
-        #line 17692 "vuc.vu"
-        VU_AT(VU_L(17692));
-        #line 17692 "vuc.vu"
-        {
-            #line 17692 "vuc.vu"
-            bool _t5 = true;
-            #line 17692 "vuc.vu"
-            return _t5;
-        #line 17692 "vuc.vu"
-        }
-    #line 17692 "vuc.vu"
-    }
-    #line 17693 "vuc.vu"
-    VU_AT(VU_L(17693));
-    #line 17693 "vuc.vu"
-    VU_AT(VU_L(17693));
-    #line 17693 "vuc.vu"
-    {
-        #line 17693 "vuc.vu"
-        L_S_Node *_t6 = &(*v_e).f_kids; int64_t _t7 = _t6->len;
-        #line 17693 "vuc.vu"
-        for (int64_t _t8 = 0; _t8 < _t7; _t8++) {
-            #line 17693 "vuc.vu"
-            T_Node *v_k = &_t6->data[_t8];
-            #line 17694 "vuc.vu"
-            VU_AT(VU_L(17694));
-            #line 17694 "vuc.vu"
-            if (({ T_Node* _t10 = &(*v_k); vu_str* _t11 = &(*v_name); vu_str* _t12 = &(*v_m); bool _t13 = fn_nl_calls_method(_t10, _t11, _t12);  _t13; })) {
-                #line 17694 "vuc.vu"
-                VU_AT(VU_L(17694));
-                #line 17694 "vuc.vu"
-                {
-                    #line 17694 "vuc.vu"
-                    bool _t14 = true;
-                    #line 17694 "vuc.vu"
-                    return _t14;
-                #line 17694 "vuc.vu"
-                }
-            #line 17694 "vuc.vu"
-            }
-        #line 17693 "vuc.vu"
-        }
-    #line 17693 "vuc.vu"
-    }
-    #line 17695 "vuc.vu"
-    VU_AT(VU_L(17695));
-    #line 17695 "vuc.vu"
-    {
-        #line 17695 "vuc.vu"
-        bool _t15 = false;
-        #line 17695 "vuc.vu"
-        return _t15;
-    #line 17695 "vuc.vu"
-    }
-    #line 17691 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN bool fn_nl_passes(T_Node *restrict v_e, vu_str *restrict v_name) {
-    #line 17698 "vuc.vu"
-    VU_ENTER("nl_passes");
-    #line 17699 "vuc.vu"
-    VU_AT(VU_L(17699));
-    #line 17699 "vuc.vu"
-    if (((vu_str_eq_lit(&(*v_e).f_k, "call", 4)) && ({ T_Node* _t1 = &(*v_e); vu_str* _t2 = &(*v_name); bool _t3 = fn_nl_passed(_t1, _t2);  _t3; }))) {
-        #line 17699 "vuc.vu"
-        VU_AT(VU_L(17699));
-        #line 17699 "vuc.vu"
-        {
-            #line 17699 "vuc.vu"
-            bool _t4 = true;
-            #line 17699 "vuc.vu"
-            return _t4;
-        #line 17699 "vuc.vu"
-        }
-    #line 17699 "vuc.vu"
-    }
-    #line 17700 "vuc.vu"
-    VU_AT(VU_L(17700));
-    #line 17700 "vuc.vu"
-    VU_AT(VU_L(17700));
-    #line 17700 "vuc.vu"
-    {
-        #line 17700 "vuc.vu"
-        L_S_Node *_t5 = &(*v_e).f_kids; int64_t _t6 = _t5->len;
-        #line 17700 "vuc.vu"
-        for (int64_t _t7 = 0; _t7 < _t6; _t7++) {
-            #line 17700 "vuc.vu"
-            T_Node *v_k = &_t5->data[_t7];
-            #line 17701 "vuc.vu"
-            VU_AT(VU_L(17701));
-            #line 17701 "vuc.vu"
-            if (({ T_Node* _t9 = &(*v_k); vu_str* _t10 = &(*v_name); bool _t11 = fn_nl_passes(_t9, _t10);  _t11; })) {
-                #line 17701 "vuc.vu"
-                VU_AT(VU_L(17701));
-                #line 17701 "vuc.vu"
-                {
-                    #line 17701 "vuc.vu"
-                    bool _t12 = true;
-                    #line 17701 "vuc.vu"
-                    return _t12;
-                #line 17701 "vuc.vu"
-                }
-            #line 17701 "vuc.vu"
-            }
-        #line 17700 "vuc.vu"
-        }
-    #line 17700 "vuc.vu"
-    }
-    #line 17702 "vuc.vu"
-    VU_AT(VU_L(17702));
-    #line 17702 "vuc.vu"
-    {
-        #line 17702 "vuc.vu"
-        bool _t13 = false;
-        #line 17702 "vuc.vu"
-        return _t13;
-    #line 17702 "vuc.vu"
-    }
-    #line 17698 "vuc.vu"
-    __builtin_unreachable();
-}
-/* vu-part */
-VU_FN void fn_nl_fixed(T_G *restrict v_g, T_Node *restrict v_b) {
-    #line 17709 "vuc.vu"
-    VU_ENTER("nl_fixed");
-    #line 17710 "vuc.vu"
-    VU_AT(VU_L(17710));
-    #line 17710 "vuc.vu"
-    M3_StrInt v_cand = ({ M3_StrInt _t1 = {0};  _t1; });
-    #line 17711 "vuc.vu"
-    VU_AT(VU_L(17711));
-    #line 17711 "vuc.vu"
-    M3_StrInt v_ids = ({ M3_StrInt _t2 = {0};  _t2; });
-    #line 17712 "vuc.vu"
-    VU_AT(VU_L(17712));
-    #line 17712 "vuc.vu"
-    M3_StrBool v_blk = ({ M3_StrBool _t3 = {0};  _t3; });
-    #line 17713 "vuc.vu"
-    VU_AT(VU_L(17713));
-    #line 17713 "vuc.vu"
-    {
-        #line 17713 "vuc.vu"
-        L_S_Node *_t4 = &(*v_b).f_kids; int64_t _t5 = _t4->len;
-        #line 17713 "vuc.vu"
-        for (int64_t _t6 = 0; _t6 < _t5; _t6++) {
-            #line 17713 "vuc.vu"
-            T_Node *v_st = &_t4->data[_t6];
-            #line 17714 "vuc.vu"
-            VU_AT(VU_L(17714));
-            #line 17714 "vuc.vu"
-            if ((vu_str_eq_lit(&(*v_st).f_k, "let", 3))) {
-                #line 17714 "vuc.vu"
-                VU_AT(VU_L(17714));
-                #line 17714 "vuc.vu"
-                { bool _t8 = true; vu_mset_M3_StrBool(&v_blk, &(*v_st).f_name, _t8, VU_L(17714)); }
-            #line 17714 "vuc.vu"
-            }
-            #line 17715 "vuc.vu"
-            VU_AT(VU_L(17715));
-            #line 17715 "vuc.vu"
-            if (((vu_str_eq_lit(&(*v_st).f_k, "let", 3)) && vu_mhas_M3_IntBool(&(*v_g).f_nl_ok, &(*v_st).f_id))) {
-                #line 17716 "vuc.vu"
-                VU_AT(VU_L(17716));
-                #line 17716 "vuc.vu"
-                { int64_t _t9 = (*v_st).f_id; vu_mset_M3_StrInt(&v_ids, &(*v_st).f_name, _t9, VU_L(17716)); }
-                #line 17717 "vuc.vu"
-                VU_AT(VU_L(17717));
-                #line 17717 "vuc.vu"
-                int64_t v_w = ({ T_G* _t10 = &(*v_g); T_Node* _t11 = &(*v_b); vu_str* _t12 = &(*v_st).f_name; int64_t _t13 = fn_nl_block_width(_t10, _t11, _t12);  _t13; });
-                #line 17718 "vuc.vu"
-                VU_AT(VU_L(17718));
-                #line 17718 "vuc.vu"
-                if ((v_w >= 0)) {
-                    #line 17718 "vuc.vu"
-                    VU_AT(VU_L(17718));
-                    #line 17718 "vuc.vu"
-                    { int64_t _t14 = v_w; vu_mset_M3_StrInt(&v_cand, &(*v_st).f_name, _t14, VU_L(17718)); }
-                #line 17718 "vuc.vu"
-                }
-            #line 17715 "vuc.vu"
-            }
-        #line 17713 "vuc.vu"
-        }
-    #line 17713 "vuc.vu"
-    }
-    #line 17719 "vuc.vu"
-    VU_AT(VU_L(17719));
-    #line 17719 "vuc.vu"
-    if ((({ M3_StrInt *_t15 = &v_ids; int64_t _t16 = ((*_t15)).live; _t16; }) == 0)) {
-        #line 17719 "vuc.vu"
-        VU_AT(VU_L(17719));
-        #line 17719 "vuc.vu"
-        drop_M3_StrBool(&v_blk);
-        #line 17719 "vuc.vu"
-        drop_M3_StrInt(&v_ids);
-        #line 17719 "vuc.vu"
-        drop_M3_StrInt(&v_cand);
-        #line 17719 "vuc.vu"
-        return;
-    #line 17719 "vuc.vu"
-    }
-    #line 17720 "vuc.vu"
-    VU_AT(VU_L(17720));
-    #line 17720 "vuc.vu"
-    L_Str v_pairs = ({ L_Str _t17 = {0}; _t17; });
-    #line 17720 "vuc.vu"
-    static int64_t vu_lh_t18;
-    #line 17721 "vuc.vu"
-    VU_AT(VU_L(17721));
-    #line 17721 "vuc.vu"
-    {
-        #line 17721 "vuc.vu"
-        L_S_Node *_t19 = &(*v_b).f_kids; int64_t _t20 = _t19->len;
-        #line 17721 "vuc.vu"
-        for (int64_t _t21 = 0; _t21 < _t20; _t21++) {
-            #line 17721 "vuc.vu"
-            T_Node *v_st = &_t19->data[_t21];
-            #line 17721 "vuc.vu"
-            VU_AT(VU_L(17721));
-            #line 17721 "vuc.vu"
-            ({ T_G* _t23 = &(*v_g); T_Node* _t24 = &(*v_st); M3_StrInt* _t25 = &v_ids; L_Str* _t26 = &v_pairs; fn_nl_swaps(_t23, _t24, _t25, _t26);  });
-        #line 17721 "vuc.vu"
-        }
-    #line 17721 "vuc.vu"
-    }
-    #line 17722 "vuc.vu"
-    VU_AT(VU_L(17722));
-    #line 17722 "vuc.vu"
-    bool v_again = true;
-    #line 17723 "vuc.vu"
-    VU_AT(VU_L(17723));
-    #line 17723 "vuc.vu"
-    while (v_again) {
-        #line 17724 "vuc.vu"
-        VU_AT(VU_L(17724));
-        #line 17724 "vuc.vu"
-        v_again = false;
-        #line 17725 "vuc.vu"
-        VU_AT(VU_L(17725));
-        #line 17725 "vuc.vu"
-        L_Str _t29 = {0};
-        #line 17725 "vuc.vu"
-        {
-            #line 17725 "vuc.vu"
-            L_Str *_t30 = &v_pairs; int64_t _t31 = _t30->len;
-            #line 17725 "vuc.vu"
-            for (int64_t _t32 = 0; _t32 < _t31; _t32++) {
-                #line 17725 "vuc.vu"
-                vu_str *v_pr = &_t30->data[_t32];
-                #line 17726 "vuc.vu"
-                VU_AT(VU_L(17726));
-                #line 17726 "vuc.vu"
-                vu_str _t34 = vu_str_lit(" ", 1);
-                #line 17726 "vuc.vu"
-                bool _t35 = true;
-                #line 17726 "vuc.vu"
-                L_Str v_kab = vu_spare_take_L_Str(&_t29); { int64_t _t36 = 0; vu_str _t37; while (vu_split_view(&((*v_pr)), &_t34, &_t36, &_t37, VU_L(17726))) vu_push_L_Str(&v_kab, _t37); }
-                #line 17727 "vuc.vu"
-                VU_AT(VU_L(17727));
-                #line 17727 "vuc.vu"
-                L_Str v_ab = ({ L_Str _t38 = {0}; vu_litres_L_Str(&_t38, 2); _t38.data[0] = vu_str_copy(&(*vu_atn_L_Str(&v_kab, 1, VU_L(17727)))); _t38.data[1] = vu_str_copy(&(*vu_atn_L_Str(&v_kab, 2, VU_L(17727)))); _t38.len = 2; _t38; });
-                #line 17728 "vuc.vu"
-                VU_AT(VU_L(17728));
-                #line 17728 "vuc.vu"
-                if (true) {
-                    #line 17729 "vuc.vu"
-                    VU_AT(VU_L(17729));
-                    #line 17729 "vuc.vu"
-                    vu_str _t39 = {0};
-                    #line 17729 "vuc.vu"
-                    vu_str _t40 = vu_str_lend(&(*vu_at_L_Str(&v_ab, C_i__urk0, VU_L(17729)))); vu_str *v_x__ur1 = &_t40;
-                    #line 17729 "vuc.vu"
-                    vu_hc _t41 = {0};
-                    #line 17730 "vuc.vu"
-                    VU_AT(VU_L(17730));
-                    #line 17730 "vuc.vu"
-                    vu_str _t42 = {0};
-                    #line 17730 "vuc.vu"
-                    vu_str _t43 = vu_str_lend(&(*vu_at_L_Str(&v_ab, vu_sub(1, C_i__urk0, VU_L(17730)), VU_L(17730)))); vu_str *v_y__ur1 = &_t43;
-                    #line 17730 "vuc.vu"
-                    vu_hc _t44 = {0};
-                    #line 17731 "vuc.vu"
-                    VU_AT(VU_L(17731));
-                    #line 17731 "vuc.vu"
-                    int64_t *_t45 = (int64_t *)1;
-                    #line 17731 "vuc.vu"
-                    int64_t *_t46 = (int64_t *)1;
-                    #line 17731 "vuc.vu"
-                    int64_t *_t47 = (int64_t *)1;
-                    #line 17731 "vuc.vu"
-                    if ((!(!({ M3_StrInt *_t48 = &v_ids; bool _t51 = ({ vu_str *_t49 = &(*v_x__ur1); bool _t50 = ({ (uintptr_t)_t45 > 1 || (_t45 = vu_mfindvc_M3_StrInt(&_t41, &(*_t48), &(*_t49))) != NULL; }); _t50; }); _t51; })))) {
-                        #line 17736 "vuc.vu"
-                        VU_AT(VU_L(17736));
-                        #line 17736 "vuc.vu"
-                        bool v_keep__ur1 = ({ M3_StrInt *_t52 = &v_cand; bool _t55 = ({ vu_str *_t53 = &(*v_x__ur1); bool _t54 = ({ (uintptr_t)_t46 > 1 || (_t46 = vu_mfindvc_M3_StrInt(&_t41, &(*_t52), &(*_t53))) != NULL; }); _t54; }); _t55; });
-                        #line 17737 "vuc.vu"
-                        VU_AT(VU_L(17737));
-                        #line 17737 "vuc.vu"
-                        if (v_keep__ur1) {
-                            #line 17738 "vuc.vu"
-                            VU_AT(VU_L(17738));
-                            #line 17738 "vuc.vu"
-                            int64_t *_t56 = vu_mfindvc_M3_StrInt(&_t44, &v_ids, &(*v_y__ur1));
-                            #line 17738 "vuc.vu"
-                            if (_t56) {
-                                #line 17738 "vuc.vu"
-                                VU_AT(VU_L(17738));
-                                #line 17738 "vuc.vu"
-                                v_keep__ur1 = (({ M3_StrInt *_t59 = &v_cand; bool _t62 = ({ vu_str *_t60 = &(*v_y__ur1); bool _t61 = ({ (uintptr_t)_t47 > 1 || (_t47 = vu_mfindvc_M3_StrInt(&_t44, &(*_t59), &(*_t60))) != NULL; }); _t61; }); _t62; }) && ({ int64_t _t63 = (*({ if ((uintptr_t)_t46 <= 1) _t46 = vu_mgetc_M3_StrInt(&_t41, &v_cand, &(*v_x__ur1), VU_L(17738)); _t46; })); int64_t _t64 = (*({ if ((uintptr_t)_t47 <= 1) _t47 = vu_mgetc_M3_StrInt(&_t44, &v_cand, &(*v_y__ur1), VU_L(17738)); _t47; })); (_t63 == _t64); }));
-                            #line 17738 "vuc.vu"
-                            }
-                            #line 17738 "vuc.vu"
-                            else {
-                                #line 17738 "vuc.vu"
-                                bool *_t65 = vu_mfindvc_M3_StrBool(&_t44, &v_blk, &(*v_y__ur1));
-                                #line 17738 "vuc.vu"
-                                if (_t65) {
-                                    #line 17739 "vuc.vu"
-                                    VU_AT(VU_L(17739));
-                                    #line 17739 "vuc.vu"
-                                    v_keep__ur1 = false;
-                                #line 17738 "vuc.vu"
-                                }
-                                #line 17738 "vuc.vu"
-                                else {
-                                    #line 17741 "vuc.vu"
-                                    VU_AT(VU_L(17741));
-                                    #line 17741 "vuc.vu"
-                                    int64_t v_yv = ({ T_G* _t68 = &(*v_g); vu_str* _t69 = &(*v_y__ur1); int64_t _t70 = fn_lookup(_t68, _t69);  _t70; });
-                                    #line 17742 "vuc.vu"
-                                    VU_AT(VU_L(17742));
-                                    #line 17742 "vuc.vu"
-                                    if ((v_yv >= 0)) {
-                                        #line 17742 "vuc.vu"
-                                        VU_AT(VU_L(17742));
-                                        #line 17742 "vuc.vu"
-                                        v_keep__ur1 = ((vu_str_eq_lit(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_yv, VU_L(17742))).f_ty, "[Int]", 5)) && ({ vu_str _t77 = ({ vu_str _t73 = {0}; ({ long long _t75 = (long long)((*({ if ((uintptr_t)_t46 <= 1) _t46 = vu_mgetc_M3_StrInt(&_t41, &v_cand, &(*v_x__ur1), VU_L(17742)); _t46; }))); int64_t _t74 = 0; int64_t _t76 = vu_ilen(_t75); _t74 += _t76; vu_str_reserve(&_t73, _t74); vu_str_put_int(&_t73, _t75, _t76);; }); _t73; }); bool _t78 = (vu_str_eq(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_yv, VU_L(17742))).f_nlw, &_t77)); drop_Str(&_t77); _t78; }));
-                                    #line 17742 "vuc.vu"
-                                    }
-                                    #line 17742 "vuc.vu"
-                                    else {
-                                        #line 17743 "vuc.vu"
-                                        VU_AT(VU_L(17743));
-                                        #line 17743 "vuc.vu"
-                                        v_keep__ur1 = (vu_str_eq_lit(&(*vu_atn_L_Str(&v_kab, 0, VU_L(17743))), "m", 1));
-                                    #line 17742 "vuc.vu"
-                                    }
-                                #line 17738 "vuc.vu"
-                                }
-                            #line 17738 "vuc.vu"
-                            }
-                        #line 17737 "vuc.vu"
-                        }
-                        #line 17744 "vuc.vu"
-                        VU_AT(VU_L(17744));
-                        #line 17744 "vuc.vu"
-                        if ((!v_keep__ur1)) {
-                            #line 17745 "vuc.vu"
-                            VU_AT(VU_L(17745));
-                            #line 17745 "vuc.vu"
-                            (void)({ int64_t *_t81 = &(*({ if ((uintptr_t)_t45 <= 1) _t45 = vu_mgetc_M3_StrInt(&_t41, &v_ids, &(*v_x__ur1), VU_L(17745)); _t45; })); bool _t82 = vu_mremove_M3_IntBool(&(*v_g).f_nl_ok, &(*_t81)); _t82; });
-                            #line 17746 "vuc.vu"
-                            VU_AT(VU_L(17746));
-                            #line 17746 "vuc.vu"
-                            (void)({ vu_str *_t83 = &(*v_x__ur1); bool _t84 = vu_mremovec_M3_StrInt(&_t41, &v_ids, &(*_t83)); _t84; });
-                            #line 17746 "vuc.vu"
-                            _t45 = (int64_t *)1;
-                            #line 17747 "vuc.vu"
-                            VU_AT(VU_L(17747));
-                            #line 17747 "vuc.vu"
-                            (void)({ vu_str *_t85 = &(*v_x__ur1); bool _t86 = vu_mremovec_M3_StrInt(&_t41, &v_cand, &(*_t85)); _t86; });
-                            #line 17747 "vuc.vu"
-                            _t46 = (int64_t *)1;
-                            #line 17747 "vuc.vu"
-                            _t47 = (int64_t *)1;
-                            #line 17748 "vuc.vu"
-                            VU_AT(VU_L(17748));
-                            #line 17748 "vuc.vu"
-                            v_again = true;
-                        #line 17744 "vuc.vu"
-                        }
-                    #line 17731 "vuc.vu"
-                    }
-                    #line 17728 "vuc.vu"
-                    drop_Str(&_t42);
-                    #line 17728 "vuc.vu"
-                    drop_Str(&_t39);
-                #line 17728 "vuc.vu"
-                }
-                #line 17728 "vuc.vu"
-                VU_AT(VU_L(17728));
-                #line 17728 "vuc.vu"
-                if (true) {
-                    #line 17729 "vuc.vu"
-                    VU_AT(VU_L(17729));
-                    #line 17729 "vuc.vu"
-                    vu_str _t89 = {0};
-                    #line 17729 "vuc.vu"
-                    vu_str _t90 = vu_str_lend(&(*vu_at_L_Str(&v_ab, C_i__urk1, VU_L(17729)))); vu_str *v_x__ur2 = &_t90;
-                    #line 17729 "vuc.vu"
-                    vu_hc _t91 = {0};
-                    #line 17730 "vuc.vu"
-                    VU_AT(VU_L(17730));
-                    #line 17730 "vuc.vu"
-                    vu_str _t92 = {0};
-                    #line 17730 "vuc.vu"
-                    vu_str _t93 = vu_str_lend(&(*vu_at_L_Str(&v_ab, vu_sub(1, C_i__urk1, VU_L(17730)), VU_L(17730)))); vu_str *v_y__ur2 = &_t93;
-                    #line 17730 "vuc.vu"
-                    vu_hc _t94 = {0};
-                    #line 17731 "vuc.vu"
-                    VU_AT(VU_L(17731));
-                    #line 17731 "vuc.vu"
-                    int64_t *_t95 = (int64_t *)1;
-                    #line 17731 "vuc.vu"
-                    int64_t *_t96 = (int64_t *)1;
-                    #line 17731 "vuc.vu"
-                    int64_t *_t97 = (int64_t *)1;
-                    #line 17731 "vuc.vu"
-                    if ((!(!({ M3_StrInt *_t98 = &v_ids; bool _t101 = ({ vu_str *_t99 = &(*v_x__ur2); bool _t100 = ({ (uintptr_t)_t95 > 1 || (_t95 = vu_mfindvc_M3_StrInt(&_t91, &(*_t98), &(*_t99))) != NULL; }); _t100; }); _t101; })))) {
-                        #line 17736 "vuc.vu"
-                        VU_AT(VU_L(17736));
-                        #line 17736 "vuc.vu"
-                        bool v_keep__ur2 = ({ M3_StrInt *_t102 = &v_cand; bool _t105 = ({ vu_str *_t103 = &(*v_x__ur2); bool _t104 = ({ (uintptr_t)_t96 > 1 || (_t96 = vu_mfindvc_M3_StrInt(&_t91, &(*_t102), &(*_t103))) != NULL; }); _t104; }); _t105; });
-                        #line 17737 "vuc.vu"
-                        VU_AT(VU_L(17737));
-                        #line 17737 "vuc.vu"
-                        if (v_keep__ur2) {
-                            #line 17738 "vuc.vu"
-                            VU_AT(VU_L(17738));
-                            #line 17738 "vuc.vu"
-                            int64_t *_t106 = vu_mfindvc_M3_StrInt(&_t94, &v_ids, &(*v_y__ur2));
-                            #line 17738 "vuc.vu"
-                            if (_t106) {
-                                #line 17738 "vuc.vu"
-                                VU_AT(VU_L(17738));
-                                #line 17738 "vuc.vu"
-                                v_keep__ur2 = (({ M3_StrInt *_t109 = &v_cand; bool _t112 = ({ vu_str *_t110 = &(*v_y__ur2); bool _t111 = ({ (uintptr_t)_t97 > 1 || (_t97 = vu_mfindvc_M3_StrInt(&_t94, &(*_t109), &(*_t110))) != NULL; }); _t111; }); _t112; }) && ({ int64_t _t113 = (*({ if ((uintptr_t)_t96 <= 1) _t96 = vu_mgetc_M3_StrInt(&_t91, &v_cand, &(*v_x__ur2), VU_L(17738)); _t96; })); int64_t _t114 = (*({ if ((uintptr_t)_t97 <= 1) _t97 = vu_mgetc_M3_StrInt(&_t94, &v_cand, &(*v_y__ur2), VU_L(17738)); _t97; })); (_t113 == _t114); }));
-                            #line 17738 "vuc.vu"
-                            }
-                            #line 17738 "vuc.vu"
-                            else {
-                                #line 17738 "vuc.vu"
-                                bool *_t115 = vu_mfindvc_M3_StrBool(&_t94, &v_blk, &(*v_y__ur2));
-                                #line 17738 "vuc.vu"
-                                if (_t115) {
-                                    #line 17739 "vuc.vu"
-                                    VU_AT(VU_L(17739));
-                                    #line 17739 "vuc.vu"
-                                    v_keep__ur2 = false;
-                                #line 17738 "vuc.vu"
-                                }
-                                #line 17738 "vuc.vu"
-                                else {
-                                    #line 17741 "vuc.vu"
-                                    VU_AT(VU_L(17741));
-                                    #line 17741 "vuc.vu"
-                                    int64_t v_yv = ({ T_G* _t118 = &(*v_g); vu_str* _t119 = &(*v_y__ur2); int64_t _t120 = fn_lookup(_t118, _t119);  _t120; });
-                                    #line 17742 "vuc.vu"
-                                    VU_AT(VU_L(17742));
-                                    #line 17742 "vuc.vu"
-                                    if ((v_yv >= 0)) {
-                                        #line 17742 "vuc.vu"
-                                        VU_AT(VU_L(17742));
-                                        #line 17742 "vuc.vu"
-                                        v_keep__ur2 = ((vu_str_eq_lit(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_yv, VU_L(17742))).f_ty, "[Int]", 5)) && ({ vu_str _t127 = ({ vu_str _t123 = {0}; ({ long long _t125 = (long long)((*({ if ((uintptr_t)_t96 <= 1) _t96 = vu_mgetc_M3_StrInt(&_t91, &v_cand, &(*v_x__ur2), VU_L(17742)); _t96; }))); int64_t _t124 = 0; int64_t _t126 = vu_ilen(_t125); _t124 += _t126; vu_str_reserve(&_t123, _t124); vu_str_put_int(&_t123, _t125, _t126);; }); _t123; }); bool _t128 = (vu_str_eq(&(*vu_at_L_S_Var(&(*v_g).f_vars, v_yv, VU_L(17742))).f_nlw, &_t127)); drop_Str(&_t127); _t128; }));
-                                    #line 17742 "vuc.vu"
-                                    }
-                                    #line 17742 "vuc.vu"
-                                    else {
-                                        #line 17743 "vuc.vu"
-                                        VU_AT(VU_L(17743));
-                                        #line 17743 "vuc.vu"
-                                        v_keep__ur2 = (vu_str_eq_lit(&(*vu_atn_L_Str(&v_kab, 0, VU_L(17743))), "m", 1));
-                                    #line 17742 "vuc.vu"
-                                    }
-                                #line 17738 "vuc.vu"
-                                }
-                            #line 17738 "vuc.vu"
-                            }
-                        #line 17737 "vuc.vu"
-                        }
-                        #line 17744 "vuc.vu"
-                        VU_AT(VU_L(17744));
-                        #line 17744 "vuc.vu"
-                        if ((!v_keep__ur2)) {
-                            #line 17745 "vuc.vu"
-                            VU_AT(VU_L(17745));
-                            #line 17745 "vuc.vu"
-                            (void)({ int64_t *_t131 = &(*({ if ((uintptr_t)_t95 <= 1) _t95 = vu_mgetc_M3_StrInt(&_t91, &v_ids, &(*v_x__ur2), VU_L(17745)); _t95; })); bool _t132 = vu_mremove_M3_IntBool(&(*v_g).f_nl_ok, &(*_t131)); _t132; });
-                            #line 17746 "vuc.vu"
-                            VU_AT(VU_L(17746));
-                            #line 17746 "vuc.vu"
-                            (void)({ vu_str *_t133 = &(*v_x__ur2); bool _t134 = vu_mremovec_M3_StrInt(&_t91, &v_ids, &(*_t133)); _t134; });
-                            #line 17746 "vuc.vu"
-                            _t95 = (int64_t *)1;
-                            #line 17747 "vuc.vu"
-                            VU_AT(VU_L(17747));
-                            #line 17747 "vuc.vu"
-                            (void)({ vu_str *_t135 = &(*v_x__ur2); bool _t136 = vu_mremovec_M3_StrInt(&_t91, &v_cand, &(*_t135)); _t136; });
-                            #line 17747 "vuc.vu"
-                            _t96 = (int64_t *)1;
-                            #line 17747 "vuc.vu"
-                            _t97 = (int64_t *)1;
-                            #line 17748 "vuc.vu"
-                            VU_AT(VU_L(17748));
-                            #line 17748 "vuc.vu"
-                            v_again = true;
-                        #line 17744 "vuc.vu"
-                        }
-                    #line 17731 "vuc.vu"
-                    }
-                    #line 17728 "vuc.vu"
-                    drop_Str(&_t92);
-                    #line 17728 "vuc.vu"
-                    drop_Str(&_t89);
-                #line 17728 "vuc.vu"
-                }
-                #line 17725 "vuc.vu"
-                drop_L_Str(&v_ab);
-                #line 17725 "vuc.vu"
-                vu_spare_put_L_Str(&_t29, &v_kab);
-                #line 17725 "vuc.vu"
-                drop_Str(&_t34);
-            #line 17725 "vuc.vu"
-            }
-        #line 17725 "vuc.vu"
-        }
-        #line 17723 "vuc.vu"
-        drop_L_Str(&_t29);
-    #line 17723 "vuc.vu"
-    }
-    #line 17749 "vuc.vu"
-    VU_AT(VU_L(17749));
-    #line 17749 "vuc.vu"
-    {
-        #line 17749 "vuc.vu"
-        M3_StrInt *_t139 = &v_cand; int64_t _t140 = _t139->nents;
-        #line 17749 "vuc.vu"
-        for (int64_t _t141 = 0; _t141 < _t140; _t141++) {
-            #line 17749 "vuc.vu"
-            ME_M3_StrInt *_t142 = vu_ment_M3_StrInt(_t139, _t141); if (!_t142) continue;   /* removed entry */
-            #line 17749 "vuc.vu"
-            vu_str *v_x = &_t142->key;
-            #line 17749 "vuc.vu"
-            vu_hc _t143 = {0};
-            #line 17749 "vuc.vu"
-            int64_t *v_w = &_t142->val;
-            #line 17750 "vuc.vu"
-            VU_AT(VU_L(17750));
-            #line 17750 "vuc.vu"
-            int64_t *_t144 = (int64_t *)1;
-            #line 17750 "vuc.vu"
-            if (({ M3_StrInt *_t145 = &v_ids; bool _t148 = ({ vu_str *_t146 = &(*v_x); bool _t147 = ({ (uintptr_t)_t144 > 1 || (_t144 = vu_mfindvc_M3_StrInt(&_t143, &(*_t145), &(*_t146))) != NULL; }); _t147; }); _t148; })) {
-                #line 17750 "vuc.vu"
-                VU_AT(VU_L(17750));
-                #line 17750 "vuc.vu"
-                { int64_t _t149 = (*v_w); vu_mset_M3_IntInt(&(*v_g).f_nl_fixw, &(int64_t){(*({ if ((uintptr_t)_t144 <= 1) _t144 = vu_mgetc_M3_StrInt(&_t143, &v_ids, &(*v_x), VU_L(17750)); _t144; }))}, _t149, VU_L(17750)); }
-            #line 17750 "vuc.vu"
-            }
-        #line 17749 "vuc.vu"
-        }
-    #line 17749 "vuc.vu"
-    }
-    #line 17709 "vuc.vu"
-    drop_L_Str(&v_pairs);
-    #line 17709 "vuc.vu"
-    drop_M3_StrBool(&v_blk);
-    #line 17709 "vuc.vu"
-    drop_M3_StrInt(&v_ids);
-    #line 17709 "vuc.vu"
-    drop_M3_StrInt(&v_cand);
-}
-#include "vuc_seed_tail.h" /* 1153241823 */
+#include "vuc_seed_tail.h" /* 2579810961 */

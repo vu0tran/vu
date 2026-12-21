@@ -1,0 +1,19 @@
+# attack: branching over two fields of a wide row with signed updates
+# expect: output 20183530
+type Sample:
+  a, b, c, d, e, f, g, h, i, j, k, l: Int
+fn read(rows: [Sample], passes: Int) -> Int:
+  var s = 0
+  for p in 0..passes:
+    for row in rows:
+      if row.a > p: s += row.b
+      elif row.a == p: s -= row.b
+  return s
+fn main():
+  var rows: [Sample] = []
+  var n = 0
+  let count = 4000
+  while n < count:
+    rows.push(Sample(n % 503, n % 97, n, n+1, n, n, n, n, n, n, n, n))
+    n += 1
+  print("{read(rows, 120)}")

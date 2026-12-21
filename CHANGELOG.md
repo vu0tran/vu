@@ -7,6 +7,35 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Repeated searches, wide records, grouped rankings and checker sessions
+
+Repeated searches can now use an index for two Int fields together, including
+loops that stop at the first match. Some sequential loops with branches now
+read one or two contiguous fields of wide numeric rows. Both decisions are
+automatic. `data.top_sums(rows, 10, .paid, .store, .amount)` filters and
+accumulates in one pass and ranks the totals using a bounded heap.
+
+`vu check --server file.vu` accepts JSON lines for disk or unsaved edits.
+It keeps successful check state across requests and can reuse unchanged
+function bodies. The server and editor quick fixes offer a single edit for
+some errors involving `let`, `own` and `&` after rechecking the whole program.
+
+On an M1 Max, 30,000 two-field queries took 13.82 ms down from 356.63 ms
+with an extra 2.49 MB of peak RSS. A wide-row scan took 720 ms down from
+1,233 ms. A five-million-row ranking saved 11.17 MB and 2.79 ms. A body
+edit among 5,000 functions took 23.67 ms per request down from 33.05 ms.
+See [the comparison](bench/collection_paths/README.md) for smaller sizes,
+the parallel control, raw measurements and limits of these examples.
+
+The first layout experiment split every field and lost a parallel reduction.
+The cost model now accounts for that case. Collision, duplicate, mutable-key,
+short-circuit, tie, overflow and invalid edit tests passed. A later test found
+that indexing an inclusive range ending at the list length could hide the
+last bounds error on a miss. Inclusive ranges now keep the original scan.
+The follow-up tests covered that trap, both layouts, editor fixes and 54
+combinations of list length and ranking limit checked against a Python model.
+No further discrepancies were found.
+
 ## Field selectors in calls
 
 `rows.sort(key: .score)` expands to `rows.sort(key: fn(r) => r.score)`.

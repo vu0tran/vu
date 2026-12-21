@@ -9005,7 +9005,7 @@ typedef struct {
     int width;
     uint32_t head[256], next[];
 } vu_edge;
-typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; uint32_t *next; } vu_lix;
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other, *pair; size_t field2; uint32_t *next; } vu_lix;
 static inline void vu_lix_clear(vu_lix *ix) {
     for (int i = 0; i < 2; i++) if (ix->edge[i]) {
         free(ix->edge[i]->wide);
@@ -9015,6 +9015,7 @@ static inline void vu_lix_clear(vu_lix *ix) {
 }
 static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
+    if (ix->pair) { vu_lix_clear(ix->pair); free(ix->pair); }
     vu_lix_clear(ix);
 }
 /* A loop's heap of (key, position) pairs for a hand-written minimum search over a list it changes
@@ -9324,6 +9325,53 @@ static vu_lix *vu_join_field(vu_lix *ix, const void *rows, int64_t n, size_t str
     }
     if (col->field != off || !col->slot || !vu_join_ready(col, col->keys, n)) return NULL;
     return col;
+}
+/* One composite projection per loop, independent of single-column
+   searches. Bucket keys are lossy. The first hit must be exact (break),
+   and subsequent candidates still execute the original two comparisons. */
+static inline int64_t vu_pair_key(int64_t x, int64_t y) {
+    uint64_t h = (uint64_t)x * UINT64_C(0x9e3779b97f4a7c15);
+    return (int64_t)((h ^ (h >> 32)) + (uint64_t)y);
+}
+static inline int64_t vu_pair_at(const void *row, size_t off) {
+    int64_t x;
+    memcpy(&x, (const unsigned char *)row + off, sizeof x);
+    return x;
+}
+static vu_lix *vu_pair_ready(vu_lix *ix, const void *rows, int64_t n,
+                             size_t stride, size_t off, size_t off2) {
+    if (!ix->on || !n || (uint64_t)n > SIZE_MAX / sizeof(int64_t)) return NULL;
+    if (!ix->pair) {
+        vu_lix *p = calloc(1, sizeof *p);
+        if (!p) return NULL;
+        vu_lix_i64_init(p, n);
+        p->field = off;
+        p->field2 = off2;
+        ix->pair = p;
+    }
+    vu_lix *p = ix->pair;
+    if (!p->on || p->field != off || p->field2 != off2) return NULL;
+    if (p->next) return p;
+    p->work += n;
+    if (p->work < p->lim) return NULL;
+    int64_t *keys = malloc((size_t)n * sizeof *keys);
+    if (!keys) { p->on = false; return NULL; }
+    p->keys = keys;
+    for (int64_t i = 0; i < n; ++i) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        keys[i] = vu_pair_key(vu_pair_at(r, off), vu_pair_at(r, off2));
+    }
+    return vu_join_ready(p, keys, n) ? p : NULL;
+}
+static int64_t vu_pair_find(vu_lix *p, const void *rows, int64_t n,
+                            size_t stride, int64_t x, int64_t y) {
+    int64_t i = vu_lix_i64(p, p->keys, n, vu_pair_key(x, y));
+    while (i >= 0) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        if (vu_pair_at(r, p->field) == x && vu_pair_at(r, p->field2) == y) return i;
+        i = (int64_t)p->next[i] - 1;
+    }
+    return -1;
 }
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's

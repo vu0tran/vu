@@ -1,0 +1,14 @@
+import data
+type Sale:
+  store, amount: Int
+  paid: Bool
+fn main():
+  var rows: [Sale] = []
+  for i in 0..arg(1, 500000):
+    rows.push(Sale((i * 131) % 9371, i % 113 - 51, i % 11 == 3))
+  var paid: [Sale] = []
+  for row in rows:
+    if row.paid: paid.push(row)
+  let groups = data.sum_by(paid, .store, .amount)
+  let top = data.top_k(groups.vals, 10, fn(x) => x)
+  for i in top: print("{groups.keys[i]} {groups.vals[i]}")

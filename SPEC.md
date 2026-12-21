@@ -69,8 +69,10 @@ so how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `F
 list of the other fields together (the layout C and Rust programs write by hand as "struct of
 arrays", or hot/cold splitting), so a loop over `ps[i].x` reads only the `x` values, one after
 another. It does when that's cheaper for the program's loops, counted in bytes read per element and
-streams of memory (a loop that reads every field stays fastest as one list; a loop full of branches
-doesn't gain), and when no use of a `[P]` looks at it as a list: a slice, a sort, `in`, `==`, JSON, a
+streams of memory. A loop with branches can still benefit when it scans just one or two
+fields of records at least 64 bytes wide. The cost estimate discounts this saving for
+branches and excludes it for a parallel reduction. Uses of a `[P]` as a whole can prevent
+splitting. A slice, a sort, `in`, `==`, JSON, a
 built-in function given one, a generic function with `P` in its type arguments, or a `par` loop
 indexing one keeps `P`'s lists as they are. Everything else a list value does works the same either
 way (being returned, moved, kept in a struct, a list, a map or an optional, captured), and so do the
@@ -1952,6 +1954,13 @@ for user in users:
 
 For repeated scans like this one, Vu can index an Int field and visit every
 matching row in its original order. A mutable search key keeps the ordinary scan.
+Two Int fields can share a composite index, as in
+`if order.uid == user.id and order.year == year: total += order.cost`.
+Both search values must be immutable names or simple field reads. A loop ending
+the match with `break` or `return` still finds the first exact match. The index
+is built only after repeated scans and costs space proportional to the list.
+A miss in an inclusive range ending at `orders.len` still raises a bounds error.
+
 A loop such as `for word in words(text)` can stream a helper's result when its
 only statement returns `s.split()`, `s.split("::")`, `s.chars()` or `s.codes()`
 on a borrowed string parameter. The separator must be a nonempty literal when
@@ -2286,6 +2295,7 @@ vu check --checks file.vu   # also: the index and overflow checks each loop stil
                             # look in an index, and the pure calls a loop makes once (for the loop, or once
                             # a pass)
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
+vu check --server file.vu   # check a sequence of edits on standard input, one JSON object per line
 vu check --json --index --focus lib.vu --buffer lib.vu text.vu --state st main.vu
                             # (the language server's check) main.vu's program with lib.vu's text read from
                             # text.vu, lib.vu's variables indexed, and incremental: see vu lsp
@@ -2324,7 +2334,7 @@ vu version                  # the release: vu 0.2.0
 vu new web NAME             # a folder NAME with a web app: main.vu, public/, Dockerfile, fly.toml, railway.json
 vu new app NAME             # a web app with accounts on PostgreSQL, pages rendered on the server, CSRF-checked forms
 vu new api NAME             # a JSON API on PostgreSQL with accounts and sessions: main.vu, Dockerfile, railway.json
-vu lsp                      # a language server for editors (diagnostics, formatting, hover, definition, completion)
+vu lsp                      # a language server for editors (diagnostics, quick fixes, formatting, hover, definition, completion)
 ```
 
 Plain `vu run` starts with a quick build. For a script containing a loop,
@@ -2381,6 +2391,19 @@ build. `VU_SYS_PCH=off` goes without.
   optimizer moves work between neighbouring lines, so shares by line are approximate. It's built
   with the release builds' `-O3`; the frames made vgolint's run 1.08x slower (single-threaded, user
   time) and a loop calling a two-push function 1.17x.
+- **`vu check --server file.vu`** reads one request per line until EOF. Send `{}` to read
+  the file again or `{"text":"fn main(): print(\"ok\")\n"}` to check an unsaved replacement.
+  Each response is one JSON object with `ok`, `skipped` (function bodies reused),
+  `message`, `file`, `line` (one-based, zero if unavailable) and `edits`. The server
+  runs an isolated worker per request and keeps private state from successful checks.
+  It can reuse unchanged ordinary function bodies when a body changes. Changes to
+  declarations can require a full check. An error leaves the session available.
+  For some ownership diagnostics the server suggests changing `let` to `var`, adding
+  `own` to a parameter or marking an argument with `&`. Each suggestion passes a
+  fresh check of the program before it is returned. Edits have an LSP `range`
+  (zero-based lines and UTF-16 character offsets, end exclusive) and `newText`.
+  The server never applies the edit to disk. Review the change in ownership before
+  accepting it. Editors can request the same fixes with `textDocument/codeAction`.
 - **`vu lsp`** speaks the Language Server Protocol on standard input and output: the compiler's
   error for each open file (re-checked on every change), and formatting with `vu fmt`. A file without
   `fn main` is checked in the program of an open main file that imports it (else alone, as `vu check`
@@ -2598,6 +2621,7 @@ let g = data.sum_by(rows, .store, .amount)    # g.keys ascending, g.vals[i] is g
 let c = data.count_by(rows, .store)           # the same with counts; g.get(7, 0), g.to_map()
 let n = data.count_distinct(rows, .user)
 let top = data.top_k(rows, 10, .score)        # row indices, largest first, ties in row order
+let best = data.top_sums(rows, 10, .paid, .store, .amount)
 let low = data.bottom_k(rows, 10, .score)
 let w = data.sum_by_str(rows, .name, .n)      # Str keys in byte order (count_by_str, get_str...)
 ```
@@ -2605,6 +2629,13 @@ let w = data.sum_by_str(rows, .name, .n)      # Str keys in byte order (count_by
 Keys are Int (or Str with the `_str` forms); a sum that overflows stops the program; the key and
 value functions are called once per pass, so they should be cheap. `docs/intent-ops.md` has the
 design and the measurements against Rust.
+
+`top_sums(rows, k, keep, key, amount)` visits rows in order. It calls `keep` once
+per row and `key` then `amount` once each for a kept row. It sums by Int key
+in a map and selects up to `k` groups with a bounded heap. The returned
+`Ranking` holds parallel `keys` and `vals` lists in descending order of total,
+with smaller keys first on ties. Negative `k` panics. Zero still checks the
+sums for overflow and returns empty lists.
 
 **`log`**: lines on standard error with the time and a level; `log.json` writes one JSON
 object per line for machines.
