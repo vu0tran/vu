@@ -93,7 +93,7 @@ for sp in off always; do for o in glued.o libglued.$ext; do for f in "" --debug 
   out=$(cd "$work" && rm -f $o && VU_SPLIT=$sp VU_SPLIT_LINES=20 $VU build --lib $f --glue glue/glue.c glued.vu -o $o 2>&1 && $cc -w $s glue_driver.c $o -Wl,-rpath,"$work" -lpthread -lm -o gdrv 2>&1 && ./gdrv 2>&1)
   [ "$out" = "$want" ]; check "--glue $o ${f:-optimized}, split $sp" $? "$(echo "$out" | head -8)"
 done; done
-  syms=$(cd "$work" && VU_SPLIT=$sp VU_SPLIT_LINES=20 $VU build --lib --glue glue/glue.c glued.vu -o glued.o && nm -g glued.o | awk '$2 ~ /[TDBSC]/ {print $3}' | sed 's/^_//' | sort | tr '\n' ' ')
+  syms=$(cd "$work" && VU_SPLIT=$sp VU_SPLIT_LINES=20 $VU build --lib --glue glue/glue.c glued.vu -o glued.o && nm -g glued.o | awk '$2 ~ /^[TDBSC]$/ {print $3}' | sed 's/^_//' | sort | tr '\n' ' ')
   [ "$syms" = "counter ex_boom ex_len glue_show glue_sum glue_value " ]; check "the object shows only the library's functions, split $sp" $? "[$syms]"
 done
 
