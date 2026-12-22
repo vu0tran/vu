@@ -7,6 +7,36 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
+
+A project embedding Vu in a macOS app (a browser's document library, 8,000 lines of CSS and layout
+code among others, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
+shared library nobody used (22 s), and then a C adapter that included the C compiled all of it again
+(21 s). Libraries were always one C file; now they're built in parts as programs are, and:
+
+- `--glue FILE.c` compiles the adapter as a piece of the library's part 0, where every type and
+  function of the generated C can be used, without the whole C going through the compiler with it.
+- `-o NAME.o` gives one object (the parts joined by `ld -r`, hidden names made local) for another
+  program's link.
+- `--c-only` writes the C and the header and runs no C compiler.
+
+That library, M-series Mac, 10 cores: 43 s -> 9.5 s from nothing, 1.8 s for the first edit of a
+function, 0.5 s for the next ones, 0.5 s with nothing changed, 5-7 s for an edit to the glue
+(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A parse, style and layout benchmark on it:
+3.82G -> 3.55G instructions (7% fewer), the same output; the browser's document, CSSOM, canvas and
+collection tests and its 1,973 HTML parsing cases pass with both. The object is bigger (each part has its
+own copies of small functions): linked with `-dead_strip`, 2.28 MB against 2.26 MB.
+
+Attack rounds:
+1. The first real build: the glue's own functions were hidden with everything else (made visible), and
+   the runtime's variables with no value stayed visible, as common symbols (`-fno-common`).
+2. An edit to a header the glue includes by `<...>`, through a macro, or with a comment in the directive
+   left the old object in the parts' cache and in VU_CACHE. The keys now hold the hash of the
+   preprocessed glue, not a scan of its text.
+3. A Vu function called only from a header two levels down, or by a name pasted together in a macro,
+   didn't compile in a split build. The functions the glue calls are now read from the same
+   preprocessed text.
+
 ## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
 
 bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than

@@ -15751,7 +15751,12 @@ VU_FN vu_str fn_gs_scan_defs(vu_str *restrict v_tag);
 VU_FN T_GlueScan fn_gs_all(vu_cap v_fs, vu_cap v_os, L_S_GlueSet *restrict v_sets, L_Str *restrict v_xf, vu_str *restrict v_tu, vu_str *restrict v_work, vu_str *restrict v_cfile, bool v_want_x28, L_Str *restrict v_sysd, vu_str *restrict v_cwd, L_Str *restrict v_keep, vu_str *restrict v_tag);
 VU_FN VU_CLONE L_S_GlueSet fn_glue_sets(L_Str *restrict v_argl, vu_str *restrict v_cfile, bool v_split, bool v_pgo);
 VU_FN vu_str fn_glue_text(vu_cap v_fs, vu_str *restrict v_csrc);
-VU_FN VU_CLONE_NI void fn_vu_par_split_build_1(vu_cap v_fs, L_Str v_parts, vu_str v_slot, vu_str v_glue, vu_str v_part0, vu_str v_pdir, vu_str v_hkey, vu_str v_tag, vu_str v_pch, vu_str v_cmd0, L_S_SpJob v_made, bool v_dbg, bool v_bat, int64_t v_itab, int64_t _t684, bool _t689, uint64_t _t691, uint64_t _t692);
+VU_FN vu_str fn_with_glue(vu_str *restrict v_csrc, vu_str *restrict v_file);
+VU_FN VU_CLONE vu_str fn_lib_glue_text(vu_cap v_fs, vu_cap v_os, L_Str *restrict v_argl, vu_str *restrict v_cfile, vu_str *restrict v_csrc, bool v_split, vu_str *restrict v_work);
+VU_FN vu_str fn_lib_glue_key(vu_str *restrict v_text);
+VU_FN vu_str fn_lib_glue_part(vu_str *restrict v_text);
+VU_FN int64_t fn_lib_object(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_cc, L_Str *restrict v_objs, vu_str *restrict v_out);
+VU_FN VU_CLONE_NI void fn_vu_par_split_build_1(vu_cap v_fs, L_Str v_parts, vu_str v_slot, vu_str v_glue, vu_str v_part0, vu_str v_pdir, vu_str v_hkey, vu_str v_tag, vu_str v_pch, vu_str v_cmd0, L_S_SpJob v_made, bool v_dbg, bool v_bat, int64_t v_itab, int64_t _t710, bool _t715, uint64_t _t717, uint64_t _t718);
 VU_FN void fn_vu_par_split_build_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE int64_t fn_split_build(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_csrc, vu_str *restrict v_path, L_Str *restrict v_argl, vu_str *restrict v_cfile, vu_str *restrict v_out, vu_str *restrict v_work);
 VU_FN T_SpJob fn_sp_job(vu_cap v_fs, int64_t v_i, vu_str *restrict v_src, vu_str *restrict v_hkey, vu_str *restrict v_glue, vu_str *restrict v_slot, vu_str *restrict v_pdir, vu_str *restrict v_tag, vu_str *restrict v_cmd0, vu_str *restrict v_pch, bool v_bat);
@@ -180040,4 +180045,4 @@ VU_FN bool fn_nl_writes_here(T_Node *restrict v_e, vu_str *restrict v_name, bool
     #line 17759 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2539236401 */
+#include "vuc_seed_tail.h" /* 538048559 */
