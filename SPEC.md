@@ -1000,6 +1000,11 @@ covers the rest of the outside world:
 - `os.output(["git", "rev-parse", "HEAD"])` runs a program the same way and returns what it wrote
   to standard output and standard error together, whatever its exit code.
 - `os.read_stdin()` reads all of standard input, to its end (it can fail, so `?` or `else`).
+  When the next statement is a loop that pushes its words as Ints,
+  `let text = os.read_stdin()?` then `for w in text.split(): xs.push(int(w)?)` (an empty
+  `var xs: [Int] = []` may come between them), the complete words are converted between the reads,
+  while the rest is still arriving: a reader on a pipe spends most of its time waiting. The list,
+  the text and every error are the same as converting afterwards.
   Reading it a line at a time with the `stdio` module needs no capability: standard input and
   output are the program's own streams.
 - `os.read_stdin(n)` reads up to n bytes of standard input as they arrive (`""` at its end); it
@@ -2560,6 +2565,7 @@ let values = scan.ints(os)?
 
 `scan.ints` reads standard input to its end, splits it on runs of ASCII whitespace, and converts
 every field to an `Int`. Empty input gives an empty list; an invalid or out-of-range field fails.
+It is that read and loop (above, under `os.read_stdin()`), so the fields are converted as they arrive.
 Use `os.read_stdin` and `split` directly when the input has mixed fields or must be processed as it
 arrives.
 

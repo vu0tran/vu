@@ -94,7 +94,11 @@ fn os_call(var g: G, e: Node, handled: Bool) -> CT:
     # os.read_stdin(): all of standard input, to its end
     let srt0 = reg(&g, "!Str")
     let sr0 = tmp(&g)
-    return CT("({{ " + ct(g, srt0) + " " + sr0 + " = {{0}}; " + sr0 + ".bad = !vu_os_read_stdin_all(" + code + ", &" + sr0 + ".val, &" + sr0 + ".err); " + sr0 + "; }})", srt0)
+    # (a text the next loop turns into Ints: the call is marked, and stmts makes it the reading that
+    # decodes them as they arrive once that loop has taken them, sints_patch)
+    var mark = ""
+    if g.si_call == e.id and g.si_name != "": mark = "/*" + g.si_name + "*/"
+    return CT("({{ " + ct(g, srt0) + " " + sr0 + " = {{0}}; " + sr0 + ".bad = !vu_os_read_stdin_all" + mark + "(" + code + ", &" + sr0 + ".val, &" + sr0 + ".err); " + sr0 + "; }})", srt0)
   if n != 1: err(g, e.line, "os." + name + "() takes one argument")
   let a = e.kids[1].kids[0]
   if name == "sleep":

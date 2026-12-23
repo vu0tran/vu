@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""os.read_stdin() followed by a loop that pushes its words as Ints (tests/stdin_ints/*.vu): the read
+decodes the complete words between its reads (vu_os_read_stdin_ints in the runtime), and the result
+must be what decoding the whole text afterwards gives, whatever the input and however it arrives.
+
+Each program is built twice: as shipped, and with the early decode starting at the first byte into a
+4-element buffer and reporting what it handed over (VU_CDEFS="VU_SINTS_MIN=1 VU_SINTS_CAP0=4
+VU_SINTS_STAT"). Every run's exit code, stdout and stderr are compared with a Python model of the
+program: the split on ASCII whitespace, int()'s rules and its two error messages, the first bad
+word winning. The inputs: sizes around the 64 KB where the early decode starts, words cut by a
+read, signs, every kind of whitespace, limits, overflow, malformed words, no final separator, and
+seeded random texts; each delivered at once, in pieces with pauses, and from a file. A read that
+fails (standard input is a directory) is checked too.
+
+run_stdin_ints.py [--keep DIR]: prints a line per failure and a summary; exit 1 on any failure."""
+import os, random, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VU = os.environ.get("VU", os.path.join(HERE, "..", "vu"))
+# program: (does the early decode hand words to its loop, the take its C must contain)
+PROGS = {"narrow": (True, "VU_SINTS_TAKE_N("), "wide": (True, "VU_SINTS_TAKE("), "before": (True, "VU_SINTS_TAKE("),
+         "filled": (False, "VU_SINTS_TAKE("), "twice": (True, "VU_SINTS_TAKE_N("), "param": (False, None), "tasks": (True, None), "library": (True, None)}
+LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT"
+WS = b" \t\n\r\x0b\x0c"
+I64 = 1 << 63
+
+
+def parse(word):
+    """int(word): (value, None) or (None, the error's text as bytes)."""
+    body = word[1:] if word[:1] in (b"+", b"-") else word
+    shown = word[:100].split(b"\x00")[0]          # the message shows 100 bytes at most, and stops at a NUL
+    if not body or not all(48 <= c <= 57 for c in body):
+        return None, b"not an Int: '" + shown + b"'"
+    digits = body.lstrip(b"0") or b"0"
+    v = int(digits) * (-1 if word[:1] == b"-" else 1) if len(digits) <= 19 else I64
+    if not -I64 <= v < I64:
+        return None, b"'" + shown + b"' is too large for an Int"
+    return v, None
+
+
+def words(data):
+    out, cur = [], bytearray()
+    for c in data:
+        if c in WS:
+            if cur: out.append(bytes(cur)); cur = bytearray()
+        else: cur.append(c)
+    if cur: out.append(bytes(cur))
+    return out
+
+
+def model(prog, data):
+    """(exit code, stdout, stderr) the program must give."""
+    a = []
+    for w in words(data):
+        v, err = parse(w)
+        if err is not None: return 1, b"", b"error: " + err + b"\n"
+        a.append(v)
+    h = 0
+    for x in a:
+        m = abs(x) % 1000003                      # Vu's % keeps the dividend's sign
+        h = (h * 31 + (-m if x < 0 else m) + 1000003) % 1000000007
+    first, last = (a[0], a[-1]) if a else (0, 0)
+    line = f"{len(a)} {h} {first} {last} {len(data)}"
+    if prog == "library": line = f"{len(a)} {h} {first} {last}"
+    if prog == "filled": line += " 7 -8"
+    if prog == "tasks": line += " 1225"
+    return 0, (line + "\n").encode(), b""
+
+
+def run(binary, pieces=None, delay=0.0, stdin=None):
+    if stdin is not None:
+        p = subprocess.run([binary], stdin=stdin, capture_output=True, timeout=120)
+        return p.returncode, p.stdout, p.stderr
+    p = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    fd = p.stdin.fileno()
+    try:
+        for c in pieces:
+            view = memoryview(c)                  # (straight to the pipe, every byte in order)
+            while len(view): view = view[os.write(fd, view):]
+            if delay: time.sleep(delay)
+    except BrokenPipeError:
+        pass
+    try: p.stdin.close()
+    except BrokenPipeError: pass
+    out, err = p.stdout.read(), p.stderr.read()
+    p.wait(120)
+    return p.returncode, out, err
+
+
+def cut(data, *at):
+    out, last = [], 0
+    for c in list(at) + [len(data)]:
+        if c > last: out.append(data[last:c]); last = c
+    return out
+
+
+def sevens(n, sep=b" "):
+    return (b"7" + sep) * (n // 2) + (b"7" if n % 2 else b"")
+
+
+def cases():
+    """(name, the bytes, [(pieces, pause)...])"""
+    K = 65536
+    out = []
+    def add(name, data, *deliveries):
+        out.append((name, data, [([data], 0.0)] + list(deliveries)))
+    for d in (b"", b" ", b"\n", b"7", b"-", b"+", b"x", b"7\n", b" 7", b"-7 +8 -0 +0 007\n", b"1 2 3 -4 5\n6 7"):
+        add(repr(d), d, ([d[i:i + 1] for i in range(len(d))], 0.0005))
+    for n in (K - 1, K, K + 1, 2 * K, 2 * K + 1):
+        d = sevens(n)
+        add(f"{n} bytes", d, (cut(d, *range(K, n, K)), 0.001), ([d[i:i + 512] for i in range(0, n, 512)], 0.0))
+    tail = sevens(K - 3)
+    d = tail + b"123456789012345678 5 6\n"; add("a word across the 64 KB mark", d, (cut(d, K), 0.002), (cut(d, K - 3, K + 1), 0.002))
+    d = sevens(K - 2) + b" -42 1\n"; add("a read ends after a sign", d, (cut(d, K), 0.002))
+    d = sevens(K + 10) + b" -"; add("a lone minus at the end", d, (cut(d, K, len(d) - 1), 0.002))
+    d = sevens(K + 10) + b" -\n5"; add("a lone minus, then more", d, (cut(d, K, len(d) - 3), 0.002))
+    d = b"9" * 200000; add("one 200,000-digit word", d, (cut(d, K, 2 * K, 3 * K), 0.001))
+    d = b" \n\t" * 70000; add("210,000 bytes of whitespace", d, (cut(d, K, 2 * K, 3 * K), 0.001))
+    d = b" " * 70000 + b"5"; add("whitespace, then one digit and no separator", d, (cut(d, K, 70000), 0.001))
+    d = sevens(70000) + b" x12 " + sevens(70000); add("a bad word after 70,000 bytes", d, (cut(d, K, 2 * K), 0.001))
+    d = sevens(70000) + b" 12x 99999999999999999999 y"; add("three bad words: the first is reported", d, (cut(d, K, 70006), 0.001))
+    d = sevens(70000) + b" 9223372036854775807 9223372036854775808 1"; add("one past the largest Int", d, (cut(d, K, 70010), 0.001))
+    d = sevens(70000) + b" -9223372036854775808 -9223372036854775809 1"; add("one past the smallest Int", d, (cut(d, K, 70011), 0.001))
+    d = sevens(70000) + b" 9223372036854775807 -9223372036854775808 999999999999999999 1000000000000000000 -999999999999999999 -1000000000000000000 " \
+        + b"0" * 40 + b"12 -" + b"0" * 30 + b"7 -0 +0 +5 1"
+    add("the limits, 18 and 19 digits, long zeros, plus signs", d, (cut(d, K, 70020, 70045, 70100), 0.001), ([d[i:i + 61] for i in range(0, len(d), 61)], 0.0))
+    d = sevens(70000) + b"\x00 1 2"; add("a NUL in a word", d, (cut(d, K), 0.001))
+    d = sevens(70000) + b" 1\xc2\xa02 3"; add("a no-break space is not a separator", d, (cut(d, K), 0.001))
+    d = sevens(70000) + b" 12\r\n13\x0b14\x0c15\r16\t17"; add("every ASCII separator", d, (cut(d, K, 70005, 70009), 0.001))
+    d = sevens(70000) + b" 1e5"; add("an exponent", d, (cut(d, K), 0.001))
+    d = sevens(70000) + b" --1"; add("two signs", d, (cut(d, K, 70002), 0.001))
+    d = sevens(70000) + b" 1- 2"; add("a sign after the digits", d, (cut(d, K), 0.001))
+    d = b"123456789 " * 30000; add("300,000 bytes by 4,093", d, ([d[i:i + 4093] for i in range(0, len(d), 4093)], 0.0002))
+    d = b"\n".join(b"%d" % (i * 7919 % 2000003 - 1000000) for i in range(150000)); add("150,000 lines", d, (cut(d, 1, K + 1, 5 * K), 0.001))
+    rnd = random.Random(20261223)
+    special = [b"9223372036854775808", b"-", b"+", b"1e5", b"abc", b"12ab", b"0x1f", b"1.5", b"\xff\xfe", b"1_000", b"1,2", b"--1", b"7-"]
+    for k in range(40):
+        size = rnd.choice([3, 20, 300, 5000, 70000, 140000])
+        parts, n = [], 0
+        while n < size:
+            t = b"%d" % rnd.randrange(-10 ** rnd.randrange(1, 19), 10 ** rnd.randrange(1, 19))
+            s = rnd.choice([b" ", b"\n", b"\r\n", b"\t", b"  ", b" \x0b", b"\x0c"])
+            parts += [t, s]; n += len(t) + len(s)
+        if k % 3 == 1: parts[2 * rnd.randrange(len(parts) // 2)] = rnd.choice(special)
+        d = b"".join(parts)
+        if k % 2: d = d.rstrip(WS)
+        at = sorted(rnd.sample(range(1, len(d)), min(len(d) - 1, rnd.randrange(1, 9)))) if len(d) > 1 else []
+        small = [d[i:i + 1] for i in range(len(d))] if len(d) <= 300 else [d[i:i + 997] for i in range(0, len(d), 997)]
+        add(f"random text {k} ({len(d)} bytes)", d, (cut(d, *at), 0.0007), (small, 0.0))
+    return out
+
+
+def main():
+    keep = sys.argv[2] if len(sys.argv) > 2 and sys.argv[1] == "--keep" else None
+    work = keep or tempfile.mkdtemp()
+    os.makedirs(work, exist_ok=True)
+    fails = []
+    for p, (_, take) in PROGS.items():
+        src = os.path.join(HERE, "stdin_ints", p + ".vu")
+        for flavor, env in (("def", {}), ("low", {"VU_CDEFS": LOW})):
+            r = subprocess.run([VU, "build", src, "-o", f"{work}/{p}.{flavor}", "--emit-c", f"{work}/{p}.{flavor}.c"],
+                               env={**os.environ, **env}, capture_output=True)
+            if r.returncode != 0:
+                print(f"FAIL  build {p} ({flavor}): {r.stderr.decode(errors='replace')[:400]}"); return 1
+        # (the C says which loops take the words, and that the read is the one that decodes them)
+        c = open(f"{work}/{p}.def.c").read()
+        decodes = "!vu_os_read_stdin_ints(" in c          # (the call; the runtime's definition is there in every program)
+        if take and take + "_t" not in c: fails.append(f"{p}: no {take}...) in its C")
+        if take and not decodes: fails.append(f"{p}: its read is not vu_os_read_stdin_ints")
+        if p == "param" and decodes: fails.append(f"{p}: its read decodes, with no loop to take the words")
+    runs = handed = 0
+    for name, data, deliveries in cases():
+        path = f"{work}/in.bin"
+        open(path, "wb").write(data)
+        nwords = len(words(data))
+        for p, (takes, _) in PROGS.items():
+            want = model(p, data)
+            for flavor in ("def", "low"):
+                results = [(f"delivery {i}", run(f"{work}/{p}.{flavor}", pieces, pause)) for i, (pieces, pause) in enumerate(deliveries)]
+                with open(path, "rb") as f: results.append(("a file", run(f"{work}/{p}.{flavor}", stdin=f)))
+                for how, (rc, out, err) in results:
+                    runs += 1
+                    notes = [l for l in err.split(b"\n") if l.startswith(b"sints: ")]
+                    rest = b"".join(l + b"\n" for l in err.split(b"\n") if l and not l.startswith(b"sints: "))
+                    if (rc, out, rest) != want:
+                        fails.append(f"{p}.{flavor} [{name}, {how}]: {rc} {out[:80]!r} {rest[:160]!r}, want {want[0]} {want[1][:80]!r} {want[2][:160]!r}")
+                    if notes and (flavor == "def" or not takes):
+                        fails.append(f"{p}.{flavor} [{name}, {how}]: reported {notes[0]!r}")
+                    if flavor == "low" and takes and notes: handed += 1
+                    # (from a file the whole text is in before the last read: every word but perhaps the last was decoded early)
+                    if flavor == "low" and takes and how == "a file" and want[0] == 0 and nwords >= 2 and not notes:
+                        fails.append(f"{p}.{flavor} [{name}, {how}]: nothing was decoded during the read")
+    # a read that fails
+    for p in PROGS:
+        for flavor in ("def", "low"):
+            fd = os.open("/", os.O_RDONLY)
+            rc, out, err = run(f"{work}/{p}.{flavor}", stdin=fd); os.close(fd); runs += 1
+            if rc != 1 or out or not err.startswith(b"error: can't read standard input: "):
+                fails.append(f"{p}.{flavor} [standard input is a directory]: {rc} {out[:80]!r} {err[:160]!r}")
+    for f in fails[:25]: print("FAIL ", f)
+    if os.environ.get("VU_STDIN_INTS_ALL"):
+        for f in fails[25:]: print("FAIL ", f)
+    print(f"stdin ints: {runs} runs of {len(PROGS)} programs, {handed} with words decoded during the read, {len(fails)} failed")
+    if not keep:
+        import shutil; shutil.rmtree(work, ignore_errors=True)
+    return 1 if fails or handed == 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

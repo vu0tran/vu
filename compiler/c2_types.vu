@@ -607,6 +607,10 @@ type G:
   const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
   dot_acc: {Int: Str} = {}     # tried product sums: assignment -> magnitude bound for both operands
   word_int: {Int: Str} = {}    # int(word) call -> digits read by the enclosing split iterator
+  si_call: Int = 0             # the os.read_stdin() call whose words the next loop pushes as Ints (sints_shape)
+  si_loop: Int = 0             # that loop
+  si_name: Str = ""            # and the C variable the words decoded during the read are kept in
+  si_cond: Str = ""            # what must hold of the loop's list before the read for decoding to be of use ("" for nothing)
   mag_acc: {Int: Str} = {}     # sums in a tried loop: assignment node -> its largest-term variable
   len_spec: {Str: Str} = {}    # function -> the list parameter it has a copy for one length of (len_prepare)
   len_val: {Str: Int} = {}     # and that length

@@ -9580,8 +9580,8 @@ static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, 
 }
 /* Fill spare capacity without reallocating. On an unusual token, resume the
    regular checked loop at its start with the successful prefix intact. */
-static inline int64_t vu_fill_words(const vu_str *s, int64_t *a, int64_t *len, int64_t cap) {
-    int64_t pos = 0, n = *len;
+static inline int64_t vu_fill_words_from(const vu_str *s, int64_t pos, int64_t *a, int64_t *len, int64_t cap) {
+    int64_t n = *len;
     while (n < cap) {
         vu_word_int num;
         vu_str word;
@@ -9593,6 +9593,94 @@ static inline int64_t vu_fill_words(const vu_str *s, int64_t *a, int64_t *len, i
     *len = n;
     return pos;
 }
+static inline int64_t vu_fill_words(const vu_str *s, int64_t *a, int64_t *len, int64_t cap) {
+    return vu_fill_words_from(s, 0, a, len, cap);
+}
+/* The words of a text still being read, decoded as they arrive (vu_os_read_stdin_ints): the Ints of
+   the complete words so far, and where the next word starts. A reader on a pipe spends most of its
+   time waiting for the writer; this work is done in that time instead of after the last byte. Only
+   what vu_fill_words would take is taken, so the loop that follows finds the same prefix it would
+   have filled itself and goes on from pos: an unusual word, a missing final separator and every
+   error are still its own. Nothing starts before VU_SINTS_MIN bytes are in (a short input costs
+   too little to matter), and the first buffer is one of the big ones that grow where they are
+   (VU_BG_MIN), so no smaller buffers are left behind. */
+typedef struct { int64_t *data; int64_t len, cap, pos, seen; bool off; } vu_sints;
+#ifndef VU_SINTS_MIN
+#define VU_SINTS_MIN 65536
+#endif
+#ifndef VU_SINTS_CAP0
+#define VU_SINTS_CAP0 131072
+#endif
+static inline void vu_sints_free(vu_sints *si) {
+    if (si->data) vu_lfree(si->data, (size_t)si->cap * sizeof(int64_t));
+    si->data = NULL;
+    si->len = si->cap = si->pos = 0;
+}
+/* (never inlined: the read loop it is called from is inlined into its one caller, often main, and
+   with this in it too the C compiler made different code of the rest of that function) */
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s) {
+    /* (complete words only: up to the last whitespace among the bytes not looked at yet) */
+    int64_t e = s->len, lo = si->seen;
+    while (e > lo && !vu_is_ws(s->data[e - 1])) e--;
+    si->seen = s->len;
+    if (e <= lo) return;
+    vu_str view = {s->data, e, -1};
+    while (si->pos < e) {
+        if (si->len == si->cap) {
+            int64_t c = si->cap;
+            VU_PRESIZE(*si, c ? c : VU_SINTS_CAP0);
+            if (si->cap == c) { si->off = true; return; }
+        }
+        int64_t p = vu_fill_words_from(&view, si->pos, si->data, &si->len, si->cap);
+        if (p == si->pos && si->len < si->cap) {
+            /* (no word taken with room left: the rest is whitespace, or a word the loop must see) */
+            if (vu_ws_skip(view.data, p, e, true) < e) si->off = true;
+            return;
+        }
+        si->pos = p;
+    }
+}
+#endif
+/* (VU_CDEFS=VU_SINTS_STAT: what each loop was handed, on stderr, for the tests to see that it was) */
+#ifdef VU_SINTS_STAT
+#define VU_SINTS_NOTE(SI) fprintf(stderr, "sints: %lld words decoded during the read, to byte %lld\n", (long long)(SI).len, (long long)(SI).pos)
+#else
+#define VU_SINTS_NOTE(SI) ((void)0)
+#endif
+/* The loop's side: its list, empty and with no buffer, takes the buffer as it is, and *p is where
+   the loop reads on from (left alone when nothing is handed over). The read is told not to decode
+   for a list that has a buffer already (sints_patch in the compiler), so any other list here gives
+   the words back and the loop decodes the text itself; so does one a region holds, whose buffers
+   are the region's. (Appending to a list with elements was tried: past VU_PRESIZE_MAX of words
+   the list couldn't take them and the text was decoded twice, 52% more instructions on a 43 MB
+   input.) Both are calls the C compiler doesn't inline, given the list by address: handed over
+   by plain assignments in the loop's function, from a struct whose address the read was given,
+   the list's other loops in that function were compiled differently (sheet in bench/field ran
+   1.65% more instructions on input it never decodes early; this way 0.2%). */
+VU_ONCE __attribute__((noinline)) void vu_sints_take(vu_sints *si, int64_t **data, int64_t *len, int64_t *cap, bool rl, int64_t *p);
+VU_ONCE __attribute__((noinline)) void vu_sints_take_n(vu_sints *si, vu_nl *l, unsigned w, int64_t *p);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) void vu_sints_take(vu_sints *si, int64_t **data, int64_t *len, int64_t *cap, bool rl, int64_t *p) {
+    if (!si->data) return;
+    if (*cap || *len || rl) { vu_sints_free(si); return; }
+    VU_SINTS_NOTE(*si);
+    *data = si->data; *len = si->len; *cap = si->cap; *p = si->pos;
+    si->data = NULL;
+}
+/* (an [Int] kept narrow, vu_nl: an empty one still at 8 bytes an element takes the buffer; the read
+   is told not to decode for any other, see sints_patch in the compiler) */
+VU_ONCE __attribute__((noinline)) void vu_sints_take_n(vu_sints *si, vu_nl *l, unsigned w, int64_t *p) {
+    if (!si->data) return;
+    if (l->cap || l->len || w != 3) { vu_sints_free(si); return; }
+    VU_SINTS_NOTE(*si);
+    l->p = si->data; l->len = si->len; l->cap = si->cap; *p = si->pos;
+    si->data = NULL;
+}
+#endif
+#define VU_SINTS_TAKE(SI, L, RL, P) vu_sints_take(&(SI), &(L).data, &(L).len, &(L).cap, (RL), &(P))
+#define VU_SINTS_TAKE_N(SI, L, W, P) vu_sints_take_n(&(SI), &(L), (W), &(P))
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {
     vu_slice_check(s, a, b, line);
@@ -10072,7 +10160,7 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
    write have buffered is written out first: a program reading its input as it arrives (a server over
    stdio, as vu lsp is) has the other side waiting for its answer before it sends more (Round 23G). */
 /* os.read_stdin(): everything until the end of standard input. */
-static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
+static inline __attribute__((always_inline)) bool vu_os_read_stdin_all_do(vu_cap os, vu_str *out, vu_str *err, vu_sints *si) {
     (void)os;
     vu_str s = {0};
     uint8_t buf[65536];
@@ -10082,13 +10170,17 @@ static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
         bool direct = s.cap - s.len >= (int64_t)sizeof buf && s.len <= INT64_MAX / 2 - (int64_t)sizeof buf;
         ssize_t k = read(0, direct ? s.data + s.len : buf, sizeof buf);
         if (k < 0 && errno == EINTR) continue;
-        if (k < 0) { drop_Str(&s); *err = vu_errf("can't read standard input: %s", strerror(errno)); return false; }
+        if (k < 0) { drop_Str(&s); if (si) vu_sints_free(si); *err = vu_errf("can't read standard input: %s", strerror(errno)); return false; }
         if (k == 0) break;
         if (direct) s.len += k;
         else vu_str_cat_bytes(&s, buf, k);
+        if (si && !si->off && s.len >= VU_SINTS_MIN) vu_sints_feed(si, &s);
     }
     *out = s;
     return true;
+}
+static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
+    return vu_os_read_stdin_all_do(os, out, err, NULL);
 }
 #ifdef VU_MT
 typedef struct { vu_cap os; vu_str *out; vu_str *err; bool r; } vu_os_read_stdin_all_job;
@@ -10099,6 +10191,15 @@ static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
     if (vu_blk_wanted()) { vu_os_read_stdin_all_job a = {os, out, err, 0}; vu_blk_run(vu_os_read_stdin_all_run, &a); return a.r; }
 #endif
     return vu_os_read_stdin_all_now(os, out, err);
+}
+/* os.read_stdin() for a text whose words the next loop pushes as Ints (sints_shape in the compiler):
+   si, when given, receives the words decoded while the input was arriving. On another thread (a
+   program with tasks), and for a list type a region holds, the text is read as usual. */
+__attribute__((unused)) static bool vu_os_read_stdin_ints(vu_sints *si, vu_cap os, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) return vu_os_read_stdin_all(os, out, err);
+#endif
+    return vu_os_read_stdin_all_do(os, out, err, si);
 }
 static bool vu_os_read_stdin_now(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     (void)os;

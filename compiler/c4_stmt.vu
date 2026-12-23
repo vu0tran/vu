@@ -1201,6 +1201,10 @@ fn stmts(var g: G, b: Node) -> Bool:
   var edge_end = -1
   var streamed = -1
   var promote = -1
+  var si_at = -1
+  var si_from = 0
+  var si_name = ""
+  var si_pre = false
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -1209,6 +1213,24 @@ fn stmts(var g: G, b: Node) -> Bool:
       let tail = i == b.kids.len - 1 and (st.k == "return" or st.k == "fail" or st.k == "break" or st.k == "continue")
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
+    # (os.read_stdin()? whose words the next loop pushes as Ints: sints_shape)
+    var si_let = false
+    if st.k == "let" and not g.lean and not g.c_off and not g.workload_off and not g.par_on and si_at < 0:
+      si_at = sints_shape(b, i)
+      if si_at >= 0:
+        si_let = true
+        si_name = tmp(&g)
+        emit(&g, "vu_sints " + si_name + " = {{0}}; (void)" + si_name + ";")
+        g.si_call = st.kids[0].kids[0].id
+        g.si_name = si_name + ""
+        # (whether the loop's list is there before the read, and not the empty one made between them)
+        let dest = b.kids[si_at].kids[1].kids[0].kids[0].kids[0].kids[0]
+        si_pre = dest.k == "name" and (si_at == i + 1 or b.kids[i + 1].name != dest.name)
+    if i == si_at:
+      si_from = g.lines.len
+      g.si_loop = st.id
+      g.si_name = si_name + ""
+      g.si_cond = ""
     if (not g.lean or not g.bulk_off) and i + 1 < b.kids.len and st.k == "exprstmt":
       let xs = prefix_receiver(st, "sort")
       if xs != "" and prefix_receiver(b.kids[i + 1], "truncate") == xs:
@@ -1322,6 +1344,17 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
+    if si_let:
+      g.si_call = 0
+      g.si_name = ""
+    if i == si_at:
+      var cond = ""
+      if si_pre: cond = g.si_cond + ""
+      g.si_loop = 0
+      g.si_name = ""
+      g.si_cond = ""
+      sints_patch(&g, si_name, si_from, cond)
+      si_at = -1
     if guard != "": close(&g)
     if decode != 0: g.bulk_json.remove(decode)
     if i == edge_end: emit(&g, edge_drop)
@@ -11610,6 +11643,46 @@ fn stream_loop(var g: G, n: Node) -> Bool:
   each_split(&g, loop)
   return true
 
+# let text = os.read_stdin()? followed at once by for w in text.split(): xs.push(int(w)?) (an empty
+# list's let may stand between them: nothing there can fail, leave or look at the text). The index
+# of that loop in block b, or -1. The words are then decoded while the input arrives
+# (vu_os_read_stdin_ints) when the loop is one that fills its list in bulk (each_split).
+fn sints_shape(b: Node, i: Int) -> Int:
+  let st = b.kids[i]
+  if st.k != "let" or st.op != "" or st.kids.len != 1 or (st.ty != "" and st.ty != "Str"): return -1
+  let t = st.kids[0]
+  if t.k != "try" or t.kids.len != 1: return -1
+  let c = t.kids[0]
+  if c.k != "call" or c.kids.len != 1 or c.kids[0].k != "field" or c.kids[0].name != "read_stdin" or c.kids[0].kids.len != 1: return -1
+  var j = i + 1
+  if j < b.kids.len and b.kids[j].k == "let" and b.kids[j].op == "" and b.kids[j].kids.len == 1 and b.kids[j].kids[0].k == "list" and b.kids[j].kids[0].kids.len == 0 and b.kids[j].name != st.name: j += 1
+  if j >= b.kids.len: return -1
+  let lp = b.kids[j]
+  if lp.k != "each" or lp.flag or lp.name2 != "" or lp.kids.len != 2 or lp.kids[1].kids.len != 1: return -1
+  let sc = lp.kids[0]
+  if sc.k != "call" or sc.kids.len != 1 or sc.kids[0].k != "field" or sc.kids[0].name != "split" or sc.kids[0].kids.len != 1 or not nl_is(sc.kids[0].kids[0], st.name): return -1
+  if not pz_push(lp.kids[1].kids[0]) or word_parse_id(lp) == 0: return -1
+  return j
+
+# After that loop: when it took the words (its C since line `from` says so), the marked read before
+# it becomes the one that decodes them. Otherwise the read stays as it was, and nothing is decoded.
+fn sints_patch(var g: G, name: Str, from: Int, cond: Str):
+  var took = false
+  for k in from..g.lines.len:
+    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0 or g.lines[k].find("VU_SINTS_TAKE_N(" + name + ",") >= 0: took = true
+  if not took: return
+  var off = "VU_RLON_" + ct(g, "[Int]")
+  if cond != "": off = off + " || " + cond
+  let mark = "vu_os_read_stdin_all/*" + name + "*/("
+  var k = from - 1
+  while k >= 0 and k >= from - 64:
+    let at = g.lines[k].find(mark)
+    if at >= 0:
+      let ln = g.lines[k] + ""
+      g.lines[k] = ln[0..at] + "vu_os_read_stdin_ints((" + off + ") ? NULL : &" + name + ", " + ln[at + mark.len..ln.len]
+      return
+    k -= 1
+
 # An eager int(word)? at the start of a split loop. Only cache the
 # successful decimal value. The call still checks types and propagates
 # errors at its original site, including any drops on the way out.
@@ -11671,6 +11744,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   var parse = 0
   if wsit: parse = word_parse_id(n)
   var initial = "0"
+  var si_mine = g.si_loop == n.id and g.si_name != ""
   # Estimate capacity from a short prefix of a large input. The hint
   # only affects allocation. Each push still checks for room.
   if parse != 0 and n.kids[1].kids.len == 1 and pz_push(n.kids[1].kids[0]) and recv.k == "name":
@@ -11679,12 +11753,32 @@ fn each_split(var g: G, n: Node) -> Bool:
     if dest.k == "name" and v >= 0 and g.vars[v].kind == "local" and g.vars[v].ty == "[Int]" and g.vars[v].mutable and not g.vars[v].ptr and g.vars[v].frozen.len == 0:
       let lv = var_lv(g, v)
       let hint = "vu_word_hint(&(" + rc + "), {lnc(n.line)})"
+      let plain = n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on
       if g.vars[v].nlw != "":
+        # (the words os.read_stdin() decoded while they arrived, sints_shape: an empty list at 8
+        # bytes an element takes them, and the loop reads on from where they end. A copy of the
+        # loop for another width, nl_versions, never runs for such a list)
+        if plain and si_mine and not nl_const(nl_wv(g, v)):
+          let sp = tmp(&g)
+          emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE_N(" + g.si_name + ", " + lv + ", " + nl_wv(g, v) + ", " + sp + ");")
+          initial = sp + ""
+          g.si_cond = lv + ".cap || " + g.vars[v].nlw + " != 3"
+          si_mine = false
         emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
       elif g.vars[v].lh != "":
-        emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
-        if n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on:
+        if plain:
           initial = "vu_fill_words(&(" + rc + "), " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
+          # (an empty list takes them, and the fill goes on from where they end)
+          if si_mine:
+            let sp = tmp(&g)
+            emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE(" + g.si_name + ", " + lv + ", VU_RLON_" + ct(g, "[Int]") + ", " + sp + ");")
+            initial = "vu_fill_words_from(&(" + rc + "), " + sp + ", " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
+            g.si_cond = lv + ".cap"
+            si_mine = false
+        emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
+  # (a copy of the loop that takes nothing gives back what the read decoded, if another copy's
+  # taking made it decode)
+  if si_mine: emit(&g, "vu_sints_free(&" + g.si_name + ");")
   if wsit and parse == 0: emit(&g, "vu_wsit " + pos + " = VU_WSIT_INIT;")
   else: emit(&g, "int64_t " + pos + " = " + initial + ";")
   let before = snapshot(g)
