@@ -1,0 +1,22 @@
+# attack: its last element is the indexed list's length: the checked copy panics where it is used
+# expect: panic index 40 out of bounds for a list of length 40
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("40")
+  let m = v("300")
+  var idx: [Int] = []
+  var x = v("3")
+  for e in 0..m:
+    x = (x * 1103515245 + 12345) % 2147483648
+    idx.push(x / 65536 % n)
+  idx[m - 1] = v("40")
+  var dist = [0] * n
+  var t = 0
+  for round in 0..6:
+    for e in 0..m:
+      let w = idx[(e * 7 + round) % m]
+      dist[w] = (dist[w] + round + e) % 1009
+    for w in idx: t = (t * 31 + dist[w]) % 1000003
+  print("{t}")

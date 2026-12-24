@@ -135,6 +135,20 @@ out2=$($VU check --checks targeted/1085_prefetch_changed.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 4 ] && ! echo "$out2" | grep -q "lookups in . fetched"
 check "check --checks: names the loops whose map lookups are fetched ahead (none that change the map)" $? "rc=$rc out=[$out] out2=[$out2]"
 
+# --checks names the lists whose elements, used as indexes, are tested once before a loop (ixv_plan,
+# c4_stmt.vu): the records list of 7015 and 7022, the list of lists of 7020, the index list of 7025;
+# then no index of theirs into the lists tested for is checked on a pass. Not 7019's list, which the
+# loop stores into; in 7027, read for a value too, only the for-in's index is unchecked.
+ixn() { $VU check --checks "$1" 2>&1 | grep 'tested once before it' | sed 's/.*indexes read from //; s/ are tested.*//' | sort -u | tr '\n' ';'; }
+ixc() { $VU check --checks "$1" 2>&1 | grep -c "index into $2"; }
+[ "$(ixn targeted/7015_index_values_records.vu)" = "a;" ] && [ "$(ixc targeted/7015_index_values_records.vu dist)" -eq 0 ] \
+  && [ "$(ixn targeted/7022_index_values_outer_counter.vu)" = "a;" ] && [ "$(ixc targeted/7022_index_values_outer_counter.vu)" -eq 0 ] \
+  && [ "$(ixn targeted/7020_index_values_rows.vu)" = "adj;" ] && [ "$(ixc targeted/7020_index_values_rows.vu seen)" -eq 0 ] && [ "$(ixc targeted/7020_index_values_rows.vu val)" -eq 0 ] \
+  && [ "$(ixn targeted/7025_index_values_whole_list.vu)" = "idx;" ] && [ "$(ixc targeted/7025_index_values_whole_list.vu dist)" -eq 0 ] \
+  && [ "$(ixn targeted/7019_index_values_list_stored_into.vu)" = "" ] && [ "$(ixc targeted/7019_index_values_list_stored_into.vu dist)" -eq 2 ] \
+  && [ "$(ixn targeted/7027_index_values_list_read_otherwise.vu)" = "idx;" ] && [ "$(ixc targeted/7027_index_values_list_read_otherwise.vu dist)" -eq 1 ]
+check "check --checks: names the lists whose elements are tested once before a loop as indexes (none the loop stores into)" $? "7015=[$(ixn targeted/7015_index_values_records.vu)] 7020=[$(ixn targeted/7020_index_values_rows.vu)] 7019=[$(ixn targeted/7019_index_values_list_stored_into.vu)]"
+
 # --checks says which list literals are looped over in place (lit_fusable, c4_stmt.vu): in 1423, the
 # seven of plain values; not the 300-element one, the optionals or the lists of lists
 out=$($VU check --checks targeted/1423_lit_loop_kinds.vu 2>&1); rc=$?

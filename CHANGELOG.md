@@ -7,6 +7,102 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Indexes read from a list
+
+A loop that indexes one list with values it reads from another (`dist[a[p]]`, `for w in adj[u]:
+seen[w]`) checked every one of those indexes on every pass, as Rust does. Now the values are tested
+once before the loop, and its fast copy indexes with them unchecked. Rust can't do this: its bounds
+check is in the indexing itself. Measured on bench/field's 15 development applications against main
+after the facts round (`8ab95ecbb`); the report, the attack programs and the cost programs are in
+[docs/field-v1/index](docs/field-v1/index/README.md).
+
+What is tested, before a range loop that is inside no other loop and has a loop inside it:
+
+- **Positions that are the same on every pass.** `a[2 + e * 3]` for `e` the counter of a loop inside
+  whose bounds the loop around leaves alone (`0..m`, `0..a[1]`): those elements only, so a list that
+  holds records of several kinds (an input read whole) is tested where the indexes are.
+- **Positions that step with the loop's own counter**: `src = a[end + 3 * k]` for `k` the counter.
+  Only beside other values: one value a pass costs two instructions a pass to check, which the C
+  compiler moves out of the loops inside anyway, and the test would cost the loop a third copy
+  (picker, `seen[goal]` for `goal = a[rev]`: 20% more C and a binary 42% larger for 0.002% fewer
+  instructions, so its loop is left as it was).
+- **A whole `[Int]`** that the loop reads only for indexes (`idx[e]` at any position, `for w in idx`).
+  A list it reads for anything else is not tested whole: transit's `eta[src]`, with `src` read from
+  the input list, had all of the input tested, which failed and took the loop's other tests with it
+  (166.27M instructions with it, 135.94M without).
+- **Every row of a `[[Int]]`**: `for w in adj[u]`, `adj[u][k]`.
+
+The values index a list the loop doesn't resize, or one its body makes as `[x] * m` (`eta[u]` with
+`var eta = [-1] * n` made on every pass: the limit is `n`), also as `xs[v + c]` with `c` a literal
+(the limit is the length less `c`). The list the values come from must be a local the body only
+reads: no store into it or an element, no `&`, no method, no `for var`. Names are followed through
+the body's own `let`s and loop counters, scope by scope (a counter's name may be used again by a
+later loop). When the test finds a value out of range, the loop runs as it did before: the copy with
+its other proofs, or the checked one, which stops at the same index with the same message.
+`vu check --checks` names the lists (`indexes read from a, users are tested once before it`).
+
+Instructions on Linux ARM64 (clang 18, callgrind, one thread, outputs the same as Rust's;
+`docs/field-v1/index/instructions_arm64.txt`):
+
+| case | main | now | | Rust |
+|---|---:|---:|---:|---:|
+| sheet | 555.9M | 433.9M | -21.9% | 456.9M |
+| transit | 166.3M | 135.9M | -18.2% | 157.7M |
+| buildplan | 288.1M | 253.0M | -12.2% | 304.5M |
+
+The other twelve are within 0.05%, and their C is the same but for the runtime's two new functions
+(46 lines); sheet's binary is 3.7% smaller, transit's 11.3% and buildplan's 14.8% larger (the third
+copy of the loop, for when the test fails). sheet was the one application where Vu ran more instructions than
+Rust (1.22 of Rust's); it is at 0.95.
+
+What the test costs when it never pays (`docs/field-v1/index/attack/cost`, the same measure): about
+2.5 instructions for each 8-byte element tested, less for a list kept narrow (one loop a width, which
+the C compiler vectorizes). A function called 20,000 times that builds a 1,000-element list and never
+reaches the index: +8.8%. One that builds 50 rows and reads two: +6.4%. A program that builds a list
+of 4,000,000 and then indexes with 120,000 of its elements: +19.5%, the worst found; the test is
+made once for each run of a loop that is inside no other, on a list the function itself holds, so
+it stays a fraction of what building the list cost.
+
+Attack: `attack/ixv_gen.py` writes 91 programs (positions and bounds of every shape, lists stored
+into, pushed to, swapped, passed with `&` or looped over with `for var` between passes, indexed lists
+grown, shrunk and replaced, lists made in the loop of a length that changes, names bound again in
+sibling scopes and by `if x = ...`, comprehensions and tuple lets) and 293 inputs with indexes at and
+past the lists' ends, below 0 and at the edges of an Int, in the first, a middle and the last
+record. Each program built by main's compiler and by this one must print and end the same on every
+input.
+
+- Round 1 (70 programs): 65 the same; the 5 others were my mistakes (they shadowed a local, which
+  Vu refuses). No finding.
+- Round 2 (80 programs, after names bound by forms whose scope the walk doesn't track were excluded):
+  80 the same.
+- Between rounds, from the instruction counts and not from the attack: transit's count hadn't moved
+  (the whole-list test above), and buildplan lost two thirds of its gain when the names a
+  parser-written parallel form lists as written were taken for names it binds (`finish` among them).
+  Both fixed; `tests/run_cli.sh` now checks, through `vu check --checks`, that the loops of the new
+  targeted tests get the test and that the one storing into its list doesn't.
+- Round 3 (91 programs, with the outer counter's positions and lists read for more than indexes): 91
+  the same.
+- Round 4 (the same 91): 91 the same; the test ran in 53.
+- Round 5 (the same 91, on the final compiler, after picker's rule): 91 the same; the test ran in 52
+  (one fewer: a program whose only values step with the outer counter).
+
+`vu_ixscan` itself against a model that reads one element at a time: 3,000,000 random cases (four
+widths, limits at each width's edges, strides, counts and first positions inside and outside the
+list, 2^70 for both) agree, under ASan and UBSan. Targeted tests 7015 to 7027, their expected lines
+computed by Python models of the same programs (`attack/targeted_models.py`).
+
+Time on CI (run 51645553433, 15 trials a case against main, medians; `docs/field-v1/index`): on
+Linux x86-64 sheet -9.0% CPU time and buildplan -7.2%; on Linux ARM64 buildplan -5.7% and sheet the
+same as before (44 ms, +1.4%), with a fifth fewer instructions; transit the same on both (-0.8%,
+-1.3%). The geometric mean over the 15 is -0.3% on ARM64 and -1.6% on x86-64, where the programs
+whose code didn't change move by up to 11%. Vu's CPU time over Rust's, geometric mean: 0.742 on
+ARM64 (0.744 before), 0.751 on x86-64 (0.763). So the change is worth less than its instruction
+counts say: the checks that went ran beside reads the loops wait on, and cost little there.
+
+Not done: lists that are parameters (the test would then be made on every call, on a list the
+function didn't build, so it needs a bound on what it may read), loops inside other loops, and
+`for i, x in xs`.
+
 ## What a list holds
 
 The range proofs now know what range the elements of a list are in when the function made the list

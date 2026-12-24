@@ -1,0 +1,21 @@
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn work(n: Int, m: Int, seed: Int) -> Int:
+  var adj: [[Int]] = []
+  for i in 0..n: adj.push([])
+  for e in 0..m: adj[(seed + e) % n].push((seed + e * 7) % n)
+  var dist = [0] * n
+  var t = 0
+  for round in 0..2:
+    for w in adj[round]:
+      dist[w] += 1
+      t += w
+  return t + dist[0]
+
+fn main():
+  let n = v("50")
+  let m = v("1000")
+  var t = 0
+  for k in 0..20000: t = (t + work(n, m, k)) % 1000003
+  print("{t}")

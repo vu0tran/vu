@@ -7067,6 +7067,7 @@ type VPlan:
   ebm: {Str: [Int]} = {}    # each list passed over before the loop: the proofs in loops inside that the pass is for
   alt_pre: Str = ""         # when pre has such a pass: the checks of the proofs made without any ("" for none)
   alt_ids: {Int: Str} = {}  # ... and what they prove: the copy that runs when a pass finds an element out of range
+  ixn: Str = ""        # vu check --checks: the lists whose elements, used as indexes, pre tests (ixv_plan)
 
 # The list an index reads, as versioning names it: xs, or p.xs for a list field of a variable (the
 # struct-of-arrays rewrite's ps.x[i]); "" for anything else.
@@ -9937,6 +9938,534 @@ fn has_kind(e: Node, k: Str) -> Bool:
     if has_kind(c, k): return true
   return false
 
+# ---------------------------------------------------------------------------- index values
+# A loop that isn't inside another often goes, in a loop inside it, over the same elements of a list
+# it only reads, and indexes other lists with what it finds there: the cells a formula names, the two
+# ends of an edge, a node's neighbours (bench/field's sheet: dirty[a[p]] for p = 2 + (j - base) * 3;
+# transit: eta[a[2 + 4 * i + 1]]; buildplan: finish[j] for j in users[i]). Those indexes are the same
+# values on every pass of the loop around, so they are tested once before it (vu_ixscan, vu_ixrows in
+# the runtime: each is at least 0 and below the indexed list's length), and the hoisted copy indexes
+# with them unchecked. What must hold for xs[v] (or xs[v + c], c a literal of 0 or more):
+#   v    an element of ls, read through the body's own lets (never assigned) and for-in loops:
+#        ls[e], a let of it, or x of `for x in ls`, `for x in rows[e]`;
+#   ls   an [Int] (rows: a [[Int]]) local of the function that the loop's body never stores into,
+#        resizes, passes with & or calls a method on (ixv_list), so the values tested are the values
+#        read. (Nothing outside the body can change it meanwhile: a variable can't be passed with &
+#        and in another argument of one call, and no closure or global changes what it captures.)
+#   xs   a list the loop doesn't resize (its length is read before the loop), or one the body makes
+#        as [x] * m and never resizes, m a sum as below (its length is m).
+# The elements tested, in this order of choice:
+#   - those at the positions read, when they are the same on every pass: e a sum of literals, names
+#     the loop leaves alone and the counter j of one loop inside (times a literal of 1 or more), whose
+#     bounds are such sums too (or ls2[literal]); then e at j's first value and every coefficient-th
+#     element after it, as many as j has values. So a list that holds records of several kinds (an
+#     input read whole) is tested where the indexes are;
+#   - the same with j the loop's own counter, when it goes up by 1 to an exclusive bound (transit's
+#     src = a[end + 3 * q]): one element a pass, and only when the loop has other values tested;
+#   - all of ls (all of every row), for a use in a loop inside. For an element read by index, only
+#     when the body reads ls for nothing but such indexes (ixv_only): a list read for other values
+#     too would fail the test, and with it every other test of the loop.
+# Names are followed as the walk meets them, scope by scope (IxScope): a let's value is kept with the
+# names in it already replaced, a counter by a name of its own, so a later binding of the same name
+# changes nothing; a name bound any other way (ixv_odd), or one that also names something outside the
+# loop, is never read through. The test failing changes nothing but which copy runs: the proofs the
+# loop had without it (plan.alt_pre), else the checked copy.
+# What a test costs when it never pays is in docs/field-v1/index: about 2.5 instructions an 8-byte
+# element, once for each run of the loop; that the list is a local (built, or taken, by this call)
+# keeps it a fraction of the function's own work. A parameter's list would be tested on every call.
+type IxUse:
+  id: Int       # the index node xs[v]
+  key: Str      # the pass in C, but for the limit and the closing parenthesis
+  pre: Str      # what is tested before the pass's arguments are computed ("" for nothing)
+  cnt: Str      # the C of how many positions are read ("" for a whole list)
+  pc: Str       # what is tested when there are positions ("" for nothing)
+  lim: Str      # the C of the length the values index
+  wl: Str = ""  # a whole list tested for an element read by index: the list, and the read (see ixv_only)
+  src: Int = 0
+  ls: Str = ""  # the list the indexes are read from
+  top: Bool = false   # read at a position that steps with the loop's own counter: one value a pass
+
+type IxAff:
+  ok: Bool
+  coef, count: Int
+
+type IxScope:
+  names: [Str]
+  kinds: [Int]         # 0: not followed; 1: a let read through; 2: a counter; 3: an element of a list; 4: a list made as [x] * m
+  vals: [Node]         # 1: its value; 3: the list; 4: m (each with the names in it replaced)
+  uids: [Str]          # 2: the counter's own name in those values
+  lo: {Str: Node}      # a counter's own name -> its first value
+  hi: {Str: Node}      #                      -> its bound
+  incl: {Str: Bool}    #                      -> a..=b
+  odd: {Str: Bool}     # names bound by anything but a block's let or a loop: never followed, wherever they appear
+  top: Str = ""        # the loop's own counter, when it goes up by 1 to an exclusive bound, and those bounds in C
+  ta: Str = ""
+  tb: Str = ""
+
+fn ixs_find(sc: IxScope, x: Str) -> Int:
+  var i = sc.names.len - 1
+  while i >= 0:
+    if sc.names[i] == x: return i
+    i -= 1
+  return -1
+
+fn ixs_bind(var sc: IxScope, x: Str, kind: Int, val: Node, uid: Str):
+  if x == "": return
+  sc.names.push(x + "")
+  if x in sc.odd:
+    sc.kinds.push(0)
+    sc.vals.push(blank_node())
+  else:
+    sc.kinds.push(kind)
+    sc.vals.push(copy_node(val))
+  sc.uids.push(uid + "")
+
+fn ixs_cut(var sc: IxScope, mark: Int):
+  while sc.names.len > mark:
+    sc.names.pop()
+    sc.kinds.pop()
+    sc.vals.pop()
+    sc.uids.pop()
+
+# Whether e is a loop the walk follows the counter or the element of: for ... in with a body
+fn ixv_loop(e: Node) -> Bool:
+  return (e.k == "range" or e.k == "each") and e.kids.len >= 2 and e.kids[e.kids.len - 1].k == "block"
+
+# The names bound in e by anything but a let that is a block's statement (in_block: e is one) or such
+# a loop's first name: an if's or a while's binding, a comprehension's, a handler's, a let of several
+# names, a loop's second name. Their scopes aren't tracked, so they're never followed.
+fn ixv_odd(e: Node, in_block: Bool, var out: {Str: Bool}):
+  let k = e.k
+  # (a form the parser wrote names what it writes, not what it binds, and is read as ixv_walk reads it:
+  # buildplan's finish was in the names of the form around its loop over the tasks, and went untested)
+  if k == "if" and e.op != "" and not e.flag2:
+    if e.op == "parmap" and e.kids.len == 3:
+      ixv_odd(e.kids[0], false, &out)
+      ixv_odd(e.kids[1], false, &out)
+    return
+  if k != "name" and k != "field" and k != "const":
+    let plain = (k == "let" and in_block and e.name2 == "" and e.names.len == 0) or (ixv_loop(e) and e.name2 == "" and e.names.len == 0)
+    if not plain:
+      if e.name != "": out[e.name] = true
+      if e.name2 != "": out[e.name2] = true
+      for x in e.names: out[x] = true
+  for kid in e.kids: ixv_odd(kid, k == "block", &out)
+
+# Whether x, bound in the loop's body, names nothing outside it
+fn ixv_own(g: G, top: Str, x: Str) -> Bool:
+  return x != "" and x != "_" and x != top and lookup(g, x) < 0 and not (x in g.consts) and not (x in g.const_ival)
+
+fn ixv_size(e: Node) -> Int:
+  var n = 1
+  for k in e.kids: n += ixv_size(k)
+  return n
+
+# e with the names in scope replaced: a let read through by its value, a counter by its own name, any
+# other by a name that is nothing's (so no part of e that holds it is followed)
+fn ixv_subst(sc: IxScope, e: Node) -> Node:
+  if e.k == "name":
+    let i = ixs_find(sc, e.name)
+    if i < 0 and e.name in sc.odd:
+      var c = copy_node(e)
+      c.name = "?" + e.name
+      return c
+    if i < 0: return copy_node(e)
+    if sc.kinds[i] == 1: return copy_node(sc.vals[i])
+    var c = copy_node(e)
+    if sc.kinds[i] == 2: c.name = sc.uids[i] + ""
+    else: c.name = "?" + e.name
+    return c
+  var c = copy_node(e)
+  for i in 0..c.kids.len: c.kids[i] = ixv_subst(sc, e.kids[i])
+  return c
+
+# Whether e only reads list x: no store into it or into an element, no & of it or of an element, no
+# method called on it or on an element, no for var over it or over a row
+fn ixv_reads(e: Node, x: Str) -> Bool:
+  if (e.k == "assign" or e.k == "ref") and e.kids.len > 0 and root_name_node(e.kids[0]) == x: return false
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and root_name_node(e.kids[0].kids[0]) == x: return false
+  if e.k == "each" and e.flag and e.kids.len > 0 and root_name_node(e.kids[0]) == x: return false
+  for k in e.kids:
+    if not ixv_reads(k, x): return false
+  return true
+
+# The C of list x of type ty ([Int], [[Int]]), a local of the function that the loop scanned into s
+# (its body) only reads; "" for any other name
+fn ixv_list(g: G, s: VScan, body: Node, x: Str, ty: Str) -> Str:
+  if x in s.decl or x in s.other or x in s.changed or x in s.refd: return ""
+  let v = lookup(g, x)
+  if v < 0 or g.vars[v].ty != ty or g.vars[v].kind != "local" or g.vars[v].ptr: return ""
+  if g.vars[v].bits or g.vars[v].rgn != "" or g.vars[v].pdrop != "" or has_frozen(g, v, "part"): return ""
+  if not ixv_reads(body, x): return ""
+  return "(" + var_lv(g, v) + ")"
+
+# The C of element at (in range) of [Int] x
+fn ixv_elem(g: G, x: Str, at: Str) -> Str:
+  let v = lookup(g, x)
+  let lv = "(" + var_lv(g, v) + ")"
+  if g.vars[v].nlw != "": return "vu_nat(" + lv + ".p, " + g.vars[v].nlw + ", " + at + ")"
+  return lv + ".data[" + at + "]"
+
+# Whether e is a sum ixv_plan follows (see above), and counter j's coefficient in it (j "": no counter)
+fn ixv_aff(g: G, s: VScan, body: Node, e: Node, j: Str, var a: IxAff):
+  a.count += 1
+  a.coef = 0
+  if a.count > 16 or not a.ok:
+    a.ok = false
+    return
+  if e.k == "int":
+    if e.big or e.ival > VMAX_OFF or e.ival < 0: a.ok = false
+    return
+  if e.k == "name":
+    if j != "" and e.name == j: a.coef = 1
+    elif steady_int(g, s, e.name) == "": a.ok = false
+    return
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "int":
+    if e.kids[1].big or e.kids[1].ival > VMAX_OFF or e.kids[1].ival < 0 or ixv_list(g, s, body, e.kids[0].name, "[Int]") == "": a.ok = false
+    return
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    ixv_aff(g, s, body, e.kids[0], j, &a)
+    a.coef = 0 - a.coef
+    return
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-" or e.op == "*"):
+    var l = IxAff(true, 0, a.count)
+    ixv_aff(g, s, body, e.kids[0], j, &l)
+    var r = IxAff(true, 0, l.count)
+    ixv_aff(g, s, body, e.kids[1], j, &r)
+    a.count = r.count
+    if not l.ok or not r.ok:
+      a.ok = false
+      return
+    if e.op == "+": a.coef = l.coef + r.coef
+    elif e.op == "-": a.coef = l.coef - r.coef
+    elif l.coef != 0 and r.coef != 0: a.ok = false
+    elif l.coef != 0:
+      if e.kids[1].k != "int": a.ok = false
+      else: a.coef = l.coef * e.kids[1].ival
+    elif r.coef != 0:
+      if e.kids[0].k != "int": a.ok = false
+      else: a.coef = r.coef * e.kids[0].ival
+    if abs(a.coef) > VMAX_OFF: a.ok = false
+    return
+  a.ok = false
+
+# such a sum in 128 bits, with the counter j replaced by t
+fn ixv_c(g: G, s: VScan, e: Node, j: Str, t: Str) -> Str:
+  if e.k == "int": return "(__int128){e.ival}"
+  if e.k == "name":
+    if j != "" and e.name == j: return t
+    return "(__int128)" + steady_int(g, s, e.name)
+  if e.k == "index": return "(__int128)" + ixv_elem(g, e.kids[0].name, "{e.kids[1].ival}")
+  if e.k == "un": return "(-" + ixv_c(g, s, e.kids[0], j, t) + ")"
+  return "(" + ixv_c(g, s, e.kids[0], j, t) + " " + e.op + " " + ixv_c(g, s, e.kids[1], j, t) + ")"
+
+# what makes it safe to compute, inner parts first: an element read is inside its list, and every
+# operation's result is within +-2^62 (so the next one's fits in 128 bits)
+fn ixv_conds(g: G, s: VScan, e: Node, j: Str, t: Str, var conds: [Str]):
+  if e.k == "index":
+    conds.push("(" + var_lv(g, lookup(g, e.kids[0].name)) + ").len > {e.kids[1].ival}")
+    return
+  if e.k != "bin" and e.k != "un": return
+  for k in e.kids: ixv_conds(g, s, k, j, t, &conds)
+  let c = ixv_c(g, s, e, j, t)
+  conds.push(c + " >= -4611686018427387904 && " + c + " <= 4611686018427387904")
+
+# The pass over the positions ls[pos] reads on every pass of the loop around, when they are the same
+# on each (see above): into u; whether there is one
+fn ixv_strided(g: G, s: VScan, body: Node, sc: IxScope, ln: Str, pos: Node, var u: IxUse) -> Bool:
+  var names: {Str: Bool} = {}
+  collect_names(pos, &names)
+  var j = ""
+  var many = false
+  for nm, _ in names:
+    if nm in sc.lo or (sc.top != "" and nm == sc.top):
+      if j != "": many = true
+      j = nm + ""
+  if j == "" or many: return false
+  var a = IxAff(true, 0, 0)
+  ixv_aff(g, s, body, pos, j, &a)
+  if not a.ok or a.coef < 1: return false
+  let lc = ixv_list(g, s, body, ln, "[Int]")
+  if lc == "": return false
+  var pre: [Str] = []
+  var clo = "(__int128)" + sc.ta
+  var chi = "(__int128)" + sc.tb
+  var incl = false
+  if j in sc.lo:
+    let blo = sc.lo[j]
+    let bhi = sc.hi[j]
+    var al = IxAff(true, 0, 0)
+    ixv_aff(g, s, body, blo, "", &al)
+    var ah = IxAff(true, 0, 0)
+    ixv_aff(g, s, body, bhi, "", &ah)
+    if not al.ok or not ah.ok: return false
+    ixv_conds(g, s, blo, "", "", &pre)
+    ixv_conds(g, s, bhi, "", "", &pre)
+    clo = ixv_c(g, s, blo, "", "")
+    chi = ixv_c(g, s, bhi, "", "")
+    incl = sc.incl[j]
+  var cn = "(" + chi + " - " + clo + ")"
+  var last = "(" + chi + " - 1)"
+  if incl:
+    cn = "(" + chi + " - " + clo + " + 1)"
+    last = chi + ""
+  var pc: [Str] = []
+  ixv_conds(g, s, pos, j, clo, &pc)
+  ixv_conds(g, s, pos, j, last, &pc)
+  let lv0 = lookup(g, ln)
+  var p = lc + ".data, 3"
+  if g.vars[lv0].nlw != "": p = lc + ".p, " + g.vars[lv0].nlw
+  u.key = "vu_ixscan(" + p + ", " + lc + ".len, " + ixv_c(g, s, pos, j, clo) + ", {a.coef}, " + cn
+  u.ls = ln + ""
+  u.top = not (j in sc.lo)
+  u.pre = join(dedup(pre), " && ")
+  u.cnt = cn
+  u.pc = join(dedup(pc), " && ")
+  return true
+
+# The pass over the list v is an element of (v with its names replaced: ls[e], or el, the list an
+# element was taken from by a for-in): its strided positions, else all of it; into u; whether there is one
+fn ixv_source(g: G, s: VScan, body: Node, sc: IxScope, v: Node, el: Bool, depth: Int, var u: IxUse) -> Bool:
+  var ls = copy_node(v)
+  if not el:
+    if v.k != "index" or v.kids.len != 2 or v.kids[1].k == "range": return false
+    ls = copy_node(v.kids[0])
+    if ls.k == "name" and ixv_strided(g, s, body, sc, ls.name, v.kids[1], &u): return true
+  # (a whole list: for what a loop inside reads)
+  if depth < 1: return false
+  if ls.k == "name":
+    let lc = ixv_list(g, s, body, ls.name, "[Int]")
+    if lc == "": return false
+    let lv0 = lookup(g, ls.name)
+    var p = lc + ".data, 3"
+    if g.vars[lv0].nlw != "": p = lc + ".p, " + g.vars[lv0].nlw
+    u.key = "vu_ixscan(" + p + ", " + lc + ".len, (__int128)0, 1, (__int128)" + lc + ".len"
+    u.ls = ls.name + ""
+    if not el:
+      u.wl = ls.name + ""
+      u.src = v.id
+    return true
+  if ls.k == "index" and ls.kids.len == 2 and ls.kids[0].k == "name" and ls.kids[1].k != "range":
+    let lc = ixv_list(g, s, body, ls.kids[0].name, "[[Int]]")
+    if lc == "": return false
+    let rt = "__typeof__(*" + lc + ".data)"
+    u.key = "vu_ixrows(" + lc + ".data, " + lc + ".len, sizeof(" + rt + "), __builtin_offsetof(" + rt + ", data), __builtin_offsetof(" + rt + ", len)"
+    u.ls = ls.kids[0].name + ""
+    if not el:
+      u.wl = ls.kids[0].name + ""
+      u.src = v.id
+    return true
+  return false
+
+# Whether e reads list x's elements only where srcs says (the reads whose values index other lists),
+# in a for-in over it or over a row, or for a length. A list read any other way (a[j] as a time,
+# a[1] as a count) holds more than indexes: testing all of it would fail, and with it every other test
+# of the loop (bench/field's transit: eta[src] for src = a[p] had the whole input tested).
+fn ixv_only(e: Node, x: Str, srcs: {Int: Bool}) -> Bool:
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k != "range":
+    let b = e.kids[0]
+    let row = b.k == "index" and b.kids.len == 2 and b.kids[0].k == "name" and b.kids[0].name == x and b.kids[1].k != "range"
+    if e.id in srcs and row: return ixv_only(b.kids[1], x, srcs) and ixv_only(e.kids[1], x, srcs)
+    if e.id in srcs and b.k == "name" and b.name == x: return ixv_only(e.kids[1], x, srcs)
+    if b.k == "name" and b.name == x: return false
+  if (e.k == "each" and e.kids.len == 2) or (e.k == "field" and e.name == "len" and e.kids.len == 1):
+    let b = e.kids[0]
+    var ok = true
+    if b.k == "index" and b.kids.len == 2 and b.kids[0].k == "name" and b.kids[0].name == x and b.kids[1].k != "range": ok = ixv_only(b.kids[1], x, srcs)
+    elif not (b.k == "name" and b.name == x): ok = ixv_only(b, x, srcs)
+    if not ok: return false
+    for i in 1..e.kids.len:
+      if not ixv_only(e.kids[i], x, srcs): return false
+    return true
+  for k in e.kids:
+    if not ixv_only(k, x, srcs): return false
+  return true
+
+fn ixv_use(g: G, s: VScan, body: Node, e: Node, sc: IxScope, depth: Int, var uses: [IxUse]):
+  let x = e.kids[0].name
+  if x in sc.odd: return
+  let ix0 = e.kids[1]
+  var ix = copy_node(ix0)
+  # (xs[v + c], xs[c + v])
+  var off = 0
+  if ix0.k == "bin" and ix0.op == "+" and ix0.kids.len == 2:
+    for side in 0..2:
+      if off == 0 and ix0.kids[side].k == "int" and not ix0.kids[side].big and ix0.kids[side].ival > 0 and ix0.kids[side].ival <= VMAX_OFF:
+        off = ix0.kids[side].ival
+        ix = copy_node(ix0.kids[1 - side])
+  var u = IxUse(e.id, "", "", "", "", "")
+  var found = false
+  if ix.k == "name":
+    let i = ixs_find(sc, ix.name)
+    if i < 0: return
+    if sc.kinds[i] == 1: found = ixv_source(g, s, body, sc, sc.vals[i], false, depth, &u)
+    elif sc.kinds[i] == 3: found = ixv_source(g, s, body, sc, sc.vals[i], true, depth, &u)
+  elif ix.k == "index": found = ixv_source(g, s, body, sc, ixv_subst(sc, ix), false, depth, &u)
+  if not found: return
+  # the list indexed
+  var pre: [Str] = []
+  if u.pre != "": pre.push(u.pre + "")
+  let xi = ixs_find(sc, x)
+  if xi >= 0:
+    if sc.kinds[xi] != 4 or x in s.other or x in s.changed or x in s.refd: return
+    let m = sc.vals[xi]
+    var am = IxAff(true, 0, 0)
+    ixv_aff(g, s, body, m, "", &am)
+    if not am.ok: return
+    ixv_conds(g, s, m, "", "", &pre)
+    u.lim = "(int64_t)" + ixv_c(g, s, m, "", "")
+  else:
+    if not stable_list(g, s, x): return
+    let xv = lookup(g, x)
+    if xv < 0 or tkind(g, g.vars[xv].ty) != "list": return
+    u.lim = "(" + var_lv(g, xv) + ").len"
+  if off > 0: u.lim = "(" + u.lim + " - {off})"
+  u.pre = join(dedup(pre), " && ")
+  uses.push(u)
+
+fn ixv_walk(g: G, s: VScan, body: Node, top: Str, e: Node, var sc: IxScope, depth: Int, plan: VPlan, var uses: [IxUse]):
+  let k = e.k
+  if k == "block":
+    let mark = sc.names.len
+    for st in e.kids: ixv_walk(g, s, body, top, st, &sc, depth, plan, &uses)
+    ixs_cut(&sc, mark)
+    return
+  if k == "let":
+    for kid in e.kids: ixv_walk(g, s, body, top, kid, &sc, depth, plan, &uses)
+    var kind = 0
+    var val = blank_node()
+    if e.kids.len == 1 and e.name2 == "" and e.names.len == 0 and e.op == "" and ixv_own(g, top, e.name):
+      let e0 = e.kids[0]
+      if not e.flag and (e.ty == "" or e.ty == "Int"):
+        val = ixv_subst(sc, e0)
+        if ixv_size(val) <= 48: kind = 1
+      elif e.ty == "" and e0.k == "bin" and e0.op == "*" and e0.kids.len == 2 and e0.kids[0].k == "list" and e0.kids[0].kids.len == 1:
+        val = ixv_subst(sc, e0.kids[1])
+        if ixv_size(val) <= 48: kind = 4
+    ixs_bind(&sc, e.name, kind, val, "")
+    ixs_bind(&sc, e.name2, 0, val, "")
+    for x in e.names: ixs_bind(&sc, x, 0, val, "")
+    return
+  # (a form the parser wrote: the loop as written is read, and nothing in the copies made for the
+  # pool, which are compiled apart from the loop's own copies)
+  if k == "if" and e.op != "" and not e.flag2:
+    if e.op == "parmap" and e.kids.len == 3:
+      ixv_walk(g, s, body, top, e.kids[0], &sc, depth, plan, &uses)
+      ixv_walk(g, s, body, top, e.kids[1], &sc, depth, plan, &uses)
+    return
+  if ixv_loop(e):
+    for i in 0..e.kids.len - 1: ixv_walk(g, s, body, top, e.kids[i], &sc, depth, plan, &uses)
+    if e.is_par or e.name.find("__") >= 0: return
+    let mark = sc.names.len
+    var kind = 0
+    var val = blank_node()
+    var uid = ""
+    if ixv_own(g, top, e.name) and not (e.name in s.changed) and not (e.name in s.inc) and not (e.name in s.dec) and not (e.name in s.refd):
+      if k == "range" and e.kids.len == 3 and not e.flag2 and not e.is_par and e.op == "" and e.name.find("__") < 0:
+        let lo = ixv_subst(sc, e.kids[0])
+        let hi = ixv_subst(sc, e.kids[1])
+        if ixv_size(lo) <= 48 and ixv_size(hi) <= 48:
+          kind = 2
+          uid = e.name + "#{sc.lo.len}"
+          sc.lo[uid] = lo
+          sc.hi[uid] = hi
+          sc.incl[uid] = e.flag
+      elif k == "each" and not e.flag and e.name2 == "" and e.names.len == 0 and e.kids.len == 2 and not e.is_par and e.op == "":
+        val = ixv_subst(sc, e.kids[0])
+        if ixv_size(val) <= 48: kind = 3
+    ixs_bind(&sc, e.name, kind, val, uid)
+    ixs_bind(&sc, e.name2, 0, blank_node(), "")
+    for x in e.names: ixs_bind(&sc, x, 0, blank_node(), "")
+    ixv_walk(g, s, body, top, e.kids[e.kids.len - 1], &sc, depth + 1, plan, &uses)
+    ixs_cut(&sc, mark)
+    return
+  var d = depth
+  if k == "while": d += 1
+  # (anything else that binds names, an if's or a while's binding, a comprehension's: for what is inside it)
+  let mark = sc.names.len
+  if k != "name" and k != "field" and k != "const" and (e.name != "" or e.name2 != "" or e.names.len > 0):
+    let none = blank_node()
+    ixs_bind(&sc, e.name, 0, none, "")
+    ixs_bind(&sc, e.name2, 0, none, "")
+    for x in e.names: ixs_bind(&sc, x, 0, none, "")
+  if k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k != "range" and not (e.id in plan.ids) and not (e.id in plan.always) and not (e.id in g.plain_idx):
+    ixv_use(g, s, body, e, sc, d, &uses)
+  for kid in e.kids: ixv_walk(g, s, body, top, kid, &sc, d, plan, &uses)
+  ixs_cut(&sc, mark)
+
+# Index values for range loop n (see above): the indexes proven go in plan.ids, their passes in
+# plan.pre, after its other tests. Only for a loop of two passes or more: one pass of the loops inside
+# costs about what the test does.
+fn ixv_plan(var g: G, n: Node, ta: Str, tb: Str, step: Str, s: VScan, var plan: VPlan):
+  if g.spec or g.loops.len != 0 or g.vdepth != 0 or n.is_par or g.par_on or n.name in s.decl: return
+  # (the loop's counter must not read as a name the loop leaves alone: it isn't declared yet here)
+  if lookup(g, n.name) >= 0 or steady_int(g, s, n.name) != "": return
+  let body = n.kids[n.kids.len - 1]
+  var inner = false
+  for st in body.kids:
+    if has_loop(st): inner = true
+  if not inner: return
+  var sc = IxScope([], [], [], [], {}, {}, {}, {})
+  ixv_odd(body, false, &sc.odd)
+  if not n.flag and not n.flag2 and step == "1" and not (n.name in s.changed) and not (n.name in s.inc) and not (n.name in s.dec) and not (n.name in s.refd):
+    sc.top = n.name + ""
+    sc.ta = ta + ""
+    sc.tb = tb + ""
+  var all: [IxUse] = []
+  ixv_walk(g, s, body, n.name, body, &sc, 0, plan, &all)
+  # (a whole list tested for elements read by index: only a list the body reads for nothing else)
+  var srcs: {Int: Bool} = {}
+  for u in all:
+    if u.wl != "": srcs[u.src] = true
+  var mixed: {Str: Bool} = {}
+  for u in all:
+    if u.wl != "" and not (u.wl in mixed): mixed[u.wl] = not ixv_only(body, u.wl, srcs)
+  var uses: [IxUse] = []
+  for u in all:
+    if u.wl == "" or not mixed[u.wl]: uses.push(IxUse(u.id, u.key + "", u.pre + "", u.cnt + "", u.pc + "", u.lim + "", u.wl + "", u.src, u.ls + "", u.top))
+  # (values read once a pass are tested only beside others: alone, their checks are two instructions a
+  # pass, which the C compiler moves out of the loops inside anyway, and the test would cost the loop
+  # another copy: bench/field's picker, seen[goal] for goal = a[rev], 42% more code for 0.002% fewer
+  # instructions)
+  var beside = false
+  for u in uses:
+    if not u.top: beside = true
+  if not beside: return
+  # (one pass for the uses that read the same elements: the smallest of their lists' lengths)
+  var keys: [Str] = []
+  var lims: {Str: [Str]} = {}
+  var first: {Str: Int} = {}
+  for ui in 0..uses.len:
+    let gk = uses[ui].pre + "|" + uses[ui].pc + "|" + uses[ui].key
+    var l: [Str] = []
+    if gk in lims: l = copy_strs(lims[gk])
+    else:
+      keys.push(gk + "")
+      first[gk] = ui
+    if not has_str(l, uses[ui].lim): l.push(uses[ui].lim + "")
+    lims[gk] = l
+  var conds: [Str] = ["((__int128)" + tb + " - (__int128)" + ta + ") >= 2"]
+  for gk in keys:
+    let u = uses[first[gk]]
+    var lim = lims[gk][0] + ""
+    for li in 1..lims[gk].len: lim = "vu_ixmin(" + lim + ", " + lims[gk][li] + ")"
+    var c = u.key + ", " + lim + ")"
+    if u.pc != "": c = u.pc + " && " + c
+    if u.cnt != "": c = "(" + u.cnt + " <= 0 || (" + c + "))"
+    if u.pre != "": c = u.pre + " && " + c
+    conds.push(c)
+  let c = "(" + join(conds, " && ") + ")"
+  if plan.alt_pre == "" and plan.pre != "":
+    plan.alt_pre = plan.pre + ""
+    plan.alt_ids = copy_marks(plan.ids)
+  var from: [Str] = []
+  for u in uses:
+    plan.ids[u.id] = "*"
+    if not has_str(from, u.ls): from.push(u.ls + "")
+  plan.ixn = "indexes read from " + join(from, ", ") + " are tested once before it"
+  if plan.pre == "": plan.pre = c
+  else: plan.pre = plan.pre + " && " + c
+
 # Generates the range loop n (its bounds already in ta and tb), in as many copies as help (see above).
 fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: Str, before: Snap, var lp: Loop) -> Bool:
   # (too deep for copies, as in vu check and debug builds: the body isn't scanned)
@@ -10012,6 +10541,7 @@ fn vplan(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> V
   g.unord_lanes = n.name.startswith("unordered__t")
   rprove(&g, n, ta, tb, s, &plan)
   g.unord_lanes = ul
+  ixv_plan(&g, n, ta, tb, step, s, &plan)
   # (a large body with few hoisted checks isn't copied for them: the copy costs the C compiler about
   # what the body does, for one check a pass saved in 25 nodes or more. Round 14B's "s40" (over 60
   # nodes, one per 40) tuned in 14E: s40 lost vjq's gain (run.vu's liveness loop), 120/25 keeps it, and
@@ -10192,6 +10722,7 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
     plain_off(&g, plan)
   elif plan.pre != "":
     rep_note(&g, "indexes or sums it can show are in range are checked once before it")
+    if plan.ixn != "": rep_note(&g, plan.ixn)
     open(&g, "if (" + plan.pre + ") {{")
     plain_on(&g, plan)
     loop_copy(&g, n, header, cn, "", &lp)

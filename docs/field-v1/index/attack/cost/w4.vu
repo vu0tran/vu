@@ -1,0 +1,17 @@
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("50")
+  let m = v("4000000")
+  var a: [Int] = []
+  for e in 0..m: a.push((e * 7) % n)
+  var dist = [0] * n
+  var t = 0
+  for k in 0..20000:
+    for round in 0..2:
+      for e in k..k + 3:
+        let u = a[e]
+        dist[u] += 1
+        t += e & round
+  print("{t} {dist[0]}")

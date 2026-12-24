@@ -888,7 +888,9 @@ so much (`s += int(b)`, or `s += x` and `s += xs[i] * xs[j]` over a big `[Int]` 
 element), and sums over the elements of a list the function made itself: a list made as `[k] * n`
 and used in that loop alone holds what the loop stores into it, and any other is read once before the
 loop to see what range its elements (or its structs' `Int` fields) are in
-(`abs(xs[j] - px) + abs(ys[j] - py)`, `balls[i].x - balls[j].x`); a loop that only computes numbers runs first with its checks recorded
+(`abs(xs[j] - px) + abs(ys[j] - py)`, `balls[i].x - balls[j].x`). Indexes that are themselves read from a list the loop
+only reads (`dist[a[2 + e * 3]]`, `for w in adj[u]: seen[w] += 1`) are tested once before the loop too, when it is inside no other
+and has a loop inside it: the elements at the positions read, a whole list of indexes, or every row of a `[[Int]]`; a loop that only computes numbers runs first with its checks recorded
 instead of stopping it (so the C compiler can vectorize it), then again checked if any failed. A nest
 of two or three range loops around one assignment to an element of a `[[Float]]`, `[[Int]]` or flat list
 (`c[i][j] += a[i][k] * b[k][j]`, `t[j][i] = a[i][j]`, `out[i * n + j] = ...`, or a sum kept in a variable

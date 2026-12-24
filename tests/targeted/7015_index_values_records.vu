@@ -1,0 +1,27 @@
+# attack: indexes read from records at the same positions on every pass of the loop around (dist[a[2 + e * 3]]): tested once before it, the result is the checked loop's
+# expect: output 459616
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("40")
+  let m = v("300")
+  var a: [Int] = [n, m]
+  var x = v("7")
+  for e in 0..m:
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 65536 % n)
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 65536 % n)
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 65536 % 9 + 1)
+  var dist = [0] * n
+  var t = 0
+  for round in 0..6:
+    for e in 0..m:
+      let p = 2 + e * 3
+      let u = a[p]
+      let w = a[p + 1]
+      dist[w] = (dist[u] + a[p + 2] + round) % 1009
+      t = (t * 31 + dist[w]) % 1000003
+  print("{t}")
