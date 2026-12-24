@@ -19,7 +19,8 @@ arrives in small pieces.
 
 Baseline `8d74cf4d80db99ac78d9ff49df187ac91a81e7d2`. The branch is `codex/field-input`; the
 measured final code is its input commits without main merged in (`d63c633fa`, branch
-`bench-field-final`), since the baseline predates 55 commits of main. Peak RSS is unchanged
+`bench-field-final`), since the baseline predates 55 commits of main. The branch's two commits
+after it change a test's retries and silence two compiler warnings, not what the runtime does. Peak RSS is unchanged
 everywhere. The five holdouts were not opened and `evaluate.py` was not run.
 
 ## Results
@@ -233,8 +234,11 @@ output matched.
 - **CI, the first form** (`cf3963421`): the full Linux gate passed, all 16 parts. `ci` failed in
   one macOS job, `split3`, on three programs that call C (`ffi/102`, `106`, `115`), which fails the
   same way on main's own last two runs.
-- **Linux, the final code** (Ubuntu 24.04 ARM64 in Docker, gcc 13.3, [log](linux-check.log)): the
-  same fixed point; the regression suite as shipped, under ASan+UBSan+LeakSanitizer (which macOS on
+- **CI, the full-pipe rule**: the gate failed in the differential suite's audit of the C, on every
+  program: a warning of mine (`vu_rnap`'s initializer lacked the new field; an `if` with an empty
+  body beside it). Fixed; the outputs were identical across builds and every other suite passed.
+- **Linux in Docker**, the code before the full-pipe rule (Ubuntu 24.04 ARM64, gcc 13.3,
+  [log](linux-check.log)): the same fixed point; the regression suite as shipped, under ASan+UBSan+LeakSanitizer (which macOS on
   arm64 lacks) and with the pool sanitizer build, 4,421 runs each, 0 failed; `run_scan.sh` 9 of 9;
   no new GCC warnings (a program with channels has 3 `-Warray-bounds` warnings with the baseline
   compiler too).

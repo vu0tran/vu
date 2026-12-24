@@ -71,8 +71,9 @@ compiler's builds of the same sources with ASan and UBSan, 50,700 runs plus 2,38
 and round 6 on the by-value hand-over, 5,500 plus 1,194: no mismatches. ThreadSanitizer on the task
 programs: no reports. On Linux (Ubuntu 24.04 ARM64, gcc 13): the same fixed point, and the
 regression suite passes as shipped, under ASan+UBSan+LeakSanitizer and with the pool sanitizer
-build. One check of how the pauses went failed once in six runs at load average 100; those checks
-now get three tries. Not run: the 9-run field protocol on a quiet machine. Not tested: a read error
+build. The gate on CI caught a compiler warning in the full-pipe rule (a struct initializer without
+its new field), fixed. One check of how the pauses went failed once in six runs at load average
+100; those checks now get three tries. Not run: the 9-run field protocol on a quiet machine. Not tested: a read error
 after the early decode has started, and the WebAssembly build.
 
 ## Repeated searches, wide records, grouped rankings and checker sessions

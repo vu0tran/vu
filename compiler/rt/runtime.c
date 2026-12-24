@@ -10212,13 +10212,14 @@ __attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int6
             if (n->us > VU_RNAP_MIN) n->us = VU_RNAP_MIN;
             else if (++n->full >= 3) { n->us = 0; return; }
             n->idle = 0;
-        } else n->full = 0;
-        if (k >= VU_RNAP_FULL) ;
-        else if (k >= VU_RNAP_BIG) { if (n->us > VU_RNAP_MIN) n->us /= 2; n->idle = 0; }
-        else if (k < 2 * n->piece) {
-            if (n->us < VU_RNAP_MAX) n->us = n->us * 2 < VU_RNAP_MAX ? n->us * 2 : VU_RNAP_MAX;
-            else if (++n->idle >= 8) { n->us = 0; return; }
-        } else n->idle = 0;
+        } else {
+            n->full = 0;
+            if (k >= VU_RNAP_BIG) { if (n->us > VU_RNAP_MIN) n->us /= 2; n->idle = 0; }
+            else if (k < 2 * n->piece) {
+                if (n->us < VU_RNAP_MAX) n->us = n->us * 2 < VU_RNAP_MAX ? n->us * 2 : VU_RNAP_MAX;
+                else if (++n->idle >= 8) { n->us = 0; return; }
+            } else n->idle = 0;
+        }
     } else if (k < VU_RNAP_BIG) n->piece = k;
     if (k >= VU_RNAP_BIG || total < VU_RNAP_FROM) return;
 #if defined(VU_WASI) || !VU_RNAP_ON
@@ -10246,7 +10247,7 @@ static inline __attribute__((always_inline)) bool vu_os_read_stdin_all_do(vu_cap
     (void)os;
     vu_str s = {0};
     uint8_t buf[65536];
-    vu_rnap nap = {-1, 0, 0, 0, 0, false};
+    vu_rnap nap = {-1, 0, 0, 0, 0, false, 0};
     for (;;) {
         /* Fill spare capacity directly. Keep the buffered read at a
            growth boundary so EOF never causes a speculative doubling. */
