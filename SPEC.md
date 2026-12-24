@@ -96,7 +96,8 @@ as it is filled, and only when the loops read some run on more than one pass (a 
 again for every row). The loop then has a copy for each of 1, 2 and 8 bytes, and all such lists it
 reads are brought to one of those widths before it. One read in sums of products
 (`sum += a[p + i] * b[q + i]`, or `-=`) is looked at whatever its size: at 1 or 2 bytes an element such
-a sum reads 16 or 8 elements a step where at 8 bytes it reads 2. Any other from 2^20 elements. A list
+a sum reads 16 or 8 elements a step where at 8 bytes it reads 2 (and 8 a step where one side is an
+ordinary 8-byte list, as a second layer's `sum += hidden[i] * a[q + i]`). Any other from 2^20 elements. A list
 whose elements the loops read once stays at 8 bytes: looking at it costs about as much as one reading
 gains.
 

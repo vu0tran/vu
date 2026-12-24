@@ -39,10 +39,12 @@ print("| **geometric mean** | " + " | ".join("**%.3f**" % gm([med(runs[a], c, "v
 print("| before this round | " + " | ".join("%.3f" % gm([med(runs[a], c, "vu_before", k) / med(runs[a], c, "rust", k) for c in cases]) for a, k, l in cols) + " | |")
 
 print("\n### The round's runs, in order (change against the same baseline)\n")
-print("| run | code | runner | instructions | CPU | wall | billiards CPU | track CPU | dispatch CPU | arena CPU |")
+print("| run | code | runner | instructions | CPU | wall | classify instructions | classify CPU | classify wall | classify CPU over Rust's |")
 print("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
 for p in sorted(glob.glob(os.path.join(here, "*.json"))):
     d = json.load(open(p)); n = os.path.basename(p)[:-5]
     ch = lambda k: pct(gm([med(d, c, "vu_after", k) / med(d, c, "vu_before", k) for c in cases])) if has(d, k) else ""
-    one = lambda c: pct(med(d, c, "vu_after", "cpu_ns") / med(d, c, "vu_before", "cpu_ns"))
-    print(f"| {n.rsplit('-', 1)[0]} | `{d['after'][:9]}` | {n.rsplit('-', 1)[1]} | {ch('instructions')} | {ch('cpu_ns')} | {ch('wall_ns')} | {one('billiards')} | {one('track')} | {one('dispatch')} | {one('arena')} |")
+    one = lambda k: pct(med(d, "classify", "vu_after", k) / med(d, "classify", "vu_before", k)) if med(d, "classify", "vu_before", k) > 0 and med(d, "classify", "vu_after", k) > 0 else ""
+    # (callgrind's count where the runner's perf gives none: the x86-64 runners with AVX2)
+    ins = one("instructions") or one("user_instructions")
+    print(f"| {n.rsplit('-', 1)[0]} | `{d['after'][:9]}` | {n.rsplit('-', 1)[1]} | {ch('instructions')} | {ch('cpu_ns')} | {ch('wall_ns')} | {ins} | {one('cpu_ns')} | {one('wall_ns')} | {med(d, 'classify', 'vu_after', 'cpu_ns') / med(d, 'classify', 'rust', 'cpu_ns'):.2f} |")

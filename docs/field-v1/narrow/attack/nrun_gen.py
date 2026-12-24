@@ -469,6 +469,28 @@ P["m_both_layers_plain"] = second("""    var t = s0
     for i in 0..h: t += out[i] * out[h - 1 - i]
 """)
 
+# (the step above, alone in the row loop, is compiled with its checks deferred, not as a call of the
+# kernel: these have it in a loop of its own, as a second layer's is, and are the ones that reach
+# vu_vf_dotn; `u` is each sum)
+def second2(inner, clamp="sum", pre="", after=""):
+    return second("""    var t = 0
+    for q in 0..2:
+      var u = s0
+""" + inner + """      t = (t * 7 + u % 1000003) % 1000000007
+""" + after, clamp=clamp, pre=pre)
+P["n_second"] = second2("      for i in 0..h: u += out[i] * a[w0 + q + i]\n")
+P["n_second_rev"] = second2("      for i in 0..h: u += a[w0 + q + i] * out[i]\n")
+P["n_second_minus"] = second2("      for i in 0..h: u -= out[i] * a[w0 + q + i]\n")
+P["n_second_clamped"] = second2("      for i in 0..h: u += out[i] * a[w0 + q * h + i]\n", clamp="min(127, max(-127, sum))")
+P["n_second_offsets"] = second2("      for i in 0..h - 1: u += out[i + 1] * a[x0 + row + q + i]\n")
+P["n_second_inclusive"] = second2("      for i in 0..=h - 1: u += out[i] * a[w0 + q + i]\n")
+P["n_stored_between"] = second2("      for i in 0..h: u += out[i] * a[w0 + q + i]\n", after="    if row == 1: a[w0] = t\n")
+P["n_pushed_between"] = second2("      for i in 0..h: u += out[i] * a[w0 + q + i]\n", after="    if row == 0: a.push(t)\n")
+P["n_wide_stored_between"] = second2("      for i in 0..h: u += out[i] * a[w0 + q + i]\n", after="    if row == 1 and h > 0: out[0] = 4611686018427387904\n")
+P["n_two_wide"] = second2("      for i in 0..h: u += out[i] * a[w0 + q + i]\n      for i in 0..h: u += out[i] * out[h - 1 - i]\n")
+P["n_past_end"] = second2("      for i in 0..h + r - 2: u += out[i] * a[w0 + q + i]\n")
+P["n_narrow_past_end"] = second2("      for i in 0..h: u += out[i] * a[a.len - h + q + row + i]\n")
+
 def cls(name, rng):
     E = {
         "c8": lambda: rng.randrange(-128, 128),
