@@ -19499,7 +19499,9 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     let ty = g.vars[v].ty + ""
     if tkind(g, ty) != "list": continue
     let el = inner_of(ty)
-    if not (el == "Str" or el == "Float" or el == "Byte" or tkind(g, el) == "struct"): continue
+    # (an [Int] that isn't kept narrow and a [Bool] that isn't bits, both checked above, are lists as
+    # any other; a list of lists' own header is as fixed as a list of structs')
+    if not (el == "Str" or el == "Float" or el == "Byte" or el == "Int" or el == "Bool" or tkind(g, el) == "struct" or tkind(g, el) == "list"): continue
     let lv = var_lv(g, v)
     let t = tmp(&g)
     decls.push("__typeof__(" + lv + ") " + t + " = " + lv + ";")

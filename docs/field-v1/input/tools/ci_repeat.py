@@ -21,7 +21,7 @@ in an order that rotates, every output's digest checked:
 Runners are shared machines: compare within one run, not across runs. Wall time is the noisiest
 column; CPU time and context switches say what the program did.
 FIELD_BASE and FIELD_NEXT name the two checkouts. FIELD_VARIANTS ("NAME=WORDS;NAME=WORDS") adds the
-candidate's compiler with those words in VU_CDEFS (build-time switches of the runtime, for comparing
+candidate's compiler with those words in VU_CDEFS (a word CC=NAME: built with that C compiler instead) (build-time switches of the runtime, for comparing
 forms of one change) as more programs in the same rotation, with a table of each one's change."""
 import json, math, os, platform, re, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -111,7 +111,11 @@ def user_instructions(binary, data, expected):
 
 def build_variant(case, work, words):
     env = {k: v for k, v in os.environ.items() if not k.startswith("VU_")}
-    env["VU_CDEFS"] = words
+    # (a word CC=NAME picks the C compiler for the build instead)
+    cdefs = [w for w in words.split() if not w.startswith("CC=")]
+    for w in words.split():
+        if w.startswith("CC="): env["CC"] = w[3:]
+    if cdefs: env["VU_CDEFS"] = " ".join(cdefs)
     subprocess.run([cand / "vu", "build", case / "app.vu", "-o", work / "app_vu"], cwd=cand, env=env, check=True, timeout=600)
     return work / "app_vu"
 
