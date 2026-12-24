@@ -7653,6 +7653,8 @@ type RCtx:
   # bindings, closures' parameters: rp_binders): one of these is never a const's or a built-in's,
   # whatever env holds (a binding the walk doesn't follow isn't in env)
   bound: {Str: Bool} = {}
+  lists: {Str: Bool} = {}   # elem_facts: the names the function declares as lists of Ints (ef_decls)
+  fixed: {Str: Bool} = {}   # elem_facts: the names it declares once, with let
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -7887,7 +7889,7 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     let fe = e.kids[0]
     if c.facts and fe.k == "field" and fe.kids.len == 1 and fe.kids[0].k == "name":
       if fe.name == "push" and args.len == 1: rp_ewrite(&c, fe.kids[0].name, args[0])
-      elif not (fe.name == "pop" or fe.name == "sort" or fe.name == "reverse" or fe.name == "clear" or fe.name == "len"): rp_ewrite(&c, fe.kids[0].name, iv_top())
+      elif not (fe.name == "pop" or fe.name == "sort" or fe.name == "reverse" or fe.name == "clear" or fe.name == "len" or fe.name == "truncate"): rp_ewrite(&c, fe.kids[0].name, iv_top())
     rp_expr(g, &c, s, e.kids[0], &env)
     return iv_top()
   let f = e.kids[0].name
@@ -7981,12 +7983,59 @@ fn rp_divisors(e: Node, var out: {Str: Bool}):
 fn rp_block(g: G, var c: RCtx, s: VScan, b: Node, var env: {Str: IV}, assigned: {Str: Bool}):
   var inner: {Str: IV} = {}
   for x, v in env: inner[x] = iv_copy(v)
+  var was_index: [Str] = []   # (vars this block's statements used as an index, not assigned since)
   for st in b.kids:
+    if was_index.len > 0:
+      var kept: [Str] = []
+      for x in was_index:
+        if rp_sets(st, x): inner[x] = iv_top()
+        else: kept.push(x + "")
+      was_index = kept
     rp_stmt(g, &c, s, st, &inner, assigned)
+    # (elem_facts: xs[x] = v ran, so x is a position in the list xs: 0 <= x < its length, in the rest
+    # of the block for a let, and for a var up to the first statement that may assign it. A queue of
+    # positions then holds only positions: bench/field's picker pushes a cell after marking it, and
+    # its k + step for a cell k taken from the queue can't overflow)
+    if c.facts and st.k == "assign" and st.op == "=" and st.kids.len == 2:
+      var x = rp_index_name(c, st.kids[0], inner)
+      # (not when the statement may itself give x another value, xs[x] = f(&x), or may be left before
+      # its store: a value that can fail)
+      if x != "" and (rp_sets(st.kids[1], x) or has_kind(st, "try") or has_kind(st, "orelse")): x = ""
+      if x != "":
+        var lo = 0
+        var hi = RLEN - 1
+        var deps: [Str] = []
+        if inner[x].ok:
+          lo = max(lo, inner[x].lo)
+          hi = min(hi, inner[x].hi)
+          deps = copy_strs(inner[x].deps)
+        if lo <= hi:
+          inner[x] = IV(true, lo, hi, deps)
+          if not (x in c.fixed) and not has_str(was_index, x): was_index.push(x + "")
     # (elem_facts: after `if x < 0: return 0` the rest of the block has x >= 0, for a name nothing
     # assigns: clamp-like helpers' results, rp_call)
     if c.facts and st.k == "if" and not st.flag2 and st.kids.len == 2 and rp_exits(st.kids[1]) and rp_cond_fixed(st.kids[0], assigned, s):
       rp_narrow(g, &c, s, st.kids[0], false, &inner, b)
+
+# xs[x], xs a list this function declares (c.lists) and x a name the walk has met a let or var of:
+# x, else ""
+fn rp_index_name(c: RCtx, e: Node, env: {Str: IV}) -> Str:
+  if e.k != "index" or e.kids.len != 2 or e.kids[0].k != "name" or e.kids[1].k != "name": return ""
+  if not (e.kids[0].name in c.lists) or not (e.kids[1].name in env) or e.kids[1].name in c.lists: return ""
+  return e.kids[1].name + ""
+
+# Whether e may give x a new value: an assignment to it, or x passed with &
+fn rp_sets(e: Node, x: Str) -> Bool:
+  if e.k == "assign" and e.kids.len > 0:
+    let t = e.kids[0]
+    if t.k == "name" and t.name == x: return true
+    # (a target that is neither a name nor an element or a field: any form that names x)
+    if t.k != "name" and t.k != "index" and t.k != "field" and mentions(t, x): return true
+  if e.k == "ref" and e.kids.len == 1 and ef_root(e.kids[0]) == x: return true
+  if (e.k == "let" or e.k == "range" or e.k == "each") and (e.name == x or e.name2 == x): return true
+  for k in e.kids:
+    if rp_sets(k, x): return true
+  return false
 
 # Whether block b always leaves the block around it: its last statement a return, break, continue or
 # fail (never falls through to the statement after it)
@@ -8129,6 +8178,19 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     for x, v in env: benv[x] = iv_copy(v)
     benv[st.name] = iv_top()
     if st.name2 != "": benv[st.name2] = iv_top()
+    # (for step in steps, steps a let's [-w, w, -1, 1]: step is one of those, lit_note)
+    if c.depth == 0 and not c.facts and st.name2 == "" and not st.flag and st.kids[0].k == "name":
+      let lv = lookup(g, st.kids[0].name)
+      if lv >= 0 and lv in g.lit_elems and not g.vars[lv].mutable and lit_binds_hold(g, lv):
+        var h = iv_top()
+        var first = true
+        for el in g.lit_elems[lv]:
+          let r = rp_expr(g, &c, s, el, &env)
+          if first: h = r
+          elif not h.ok or not r.ok: h = iv_top()
+          else: h = iv_mk(min(h.lo, r.lo), max(h.hi, r.hi), h.deps, r.deps)
+          first = false
+        benv[st.name] = h
     rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
     return
   if k == "while":
@@ -8251,6 +8313,8 @@ fn ef_compute(g: G, fnode: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   var bad: {Str: Bool} = {}
   ef_lit_vars(b, &c.lits, &bad)
   for x, _ in bad: c.lits.remove(x)
+  for x, _ in inits: c.lists[x] = true
+  for x, _ in lets: c.fixed[x] = true
   var env: {Str: IV} = {}
   rp_block(g, &c, s, b, &env, assigned)
   var fx: {Str: IV} = {}
@@ -12869,14 +12933,19 @@ fn lit_body(e: Node, name: Str, inner: Bool, var size: Int, var stop: Bool):
   let deeper = inner or e.k == "each" or e.k == "range" or e.k == "while"
   for k in e.kids: lit_body(k, name, deeper, &size, &stop)
 
-fn lit_unroll(var g: G, n: Node) -> Bool:
-  if g.lit_elems.len == 0 or n.kids.len != 2 or n.kids[0].k != "name" or n.flag or n.name2 != "" or n.is_par or g.par_on: return false
-  let v = lookup(g, n.kids[0].name)
-  if v < 0 or not (v in g.lit_elems) or g.vars[v].mutable or not (v in g.stack_vars): return false
+# Whether each name the elements of list variable v read still means the variable it meant at the let
+fn lit_binds_hold(g: G, v: Int) -> Bool:
   for b in g.lit_binds[v].split(" "):
     if b == "": continue
     let at = b.find("=", 0)
     if "{lookup(g, b[0..at])}" != b[at + 1..b.len]: return false
+  return true
+
+fn lit_unroll(var g: G, n: Node) -> Bool:
+  if g.lit_elems.len == 0 or n.kids.len != 2 or n.kids[0].k != "name" or n.flag or n.name2 != "" or n.is_par or g.par_on: return false
+  let v = lookup(g, n.kids[0].name)
+  if v < 0 or not (v in g.lit_elems) or g.vars[v].mutable or not (v in g.stack_vars): return false
+  if not lit_binds_hold(g, v): return false
   var size = 0
   var stop = false
   lit_body(n.kids[1], n.name, false, &size, &stop)

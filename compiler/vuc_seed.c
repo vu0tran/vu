@@ -13629,7 +13629,7 @@ struct T_VRange { vu_str f_lo; vu_str f_hi; bool f_ok; bool f_pending; };
 struct T_IV { int64_t f_lo; int64_t f_hi; L_Str f_deps; bool f_ok; };
 struct T_RIdx { int64_t f_id; vu_str f_cond; L_Str f_deps; };
 struct T_RCall { int64_t f_id; vu_str f_name; vu_str f_key; M3_IntStr f_marks; L_Str f_deps; };
-struct T_RCtx { int64_t f_b; vu_str f_lv; int64_t f_clo; int64_t f_chi; L_Str f_cdeps; M3_IntStr f_marks; M3_IntL_Str f_mdeps; M3_StrStr f_guards; L_S_RCall f_calls; int64_t f_score; int64_t f_depth; L_S_IV f_rets; M3_IntBool f_dex; M3_IntBool f_skip; M3_StrBool f_divs; M3_StrS_IV f_hyp; M3_StrL_Str f_hdeps; M3_StrBool f_viol; M3_StrInt f_hseen; M3_StrS_IV f_hval; L_S_RIdx f_idx; M3_StrS_IV f_ewrites; M3_StrS_RIdx f_lmod; M3_StrS_IV f_lits; M3_StrBool f_flow; M3_StrBool f_bound; bool f_signed; bool f_facts; };
+struct T_RCtx { int64_t f_b; vu_str f_lv; int64_t f_clo; int64_t f_chi; L_Str f_cdeps; M3_IntStr f_marks; M3_IntL_Str f_mdeps; M3_StrStr f_guards; L_S_RCall f_calls; int64_t f_score; int64_t f_depth; L_S_IV f_rets; M3_IntBool f_dex; M3_IntBool f_skip; M3_StrBool f_divs; M3_StrS_IV f_hyp; M3_StrL_Str f_hdeps; M3_StrBool f_viol; M3_StrInt f_hseen; M3_StrS_IV f_hval; L_S_RIdx f_idx; M3_StrS_IV f_ewrites; M3_StrS_RIdx f_lmod; M3_StrS_IV f_lits; M3_StrBool f_flow; M3_StrBool f_bound; M3_StrBool f_lists; M3_StrBool f_fixed; bool f_signed; bool f_facts; };
 struct T_Chase { L_Str f_pnames; L_Str f_ptys; L_Str f_vnames; L_Str f_vtys; L_S_Node f_vinit; T_Node f_cond; T_Node f_wbody; T_Node f_ret; T_Node f_step; bool f_ok; bool f_iter; };
 struct T_CSite { T_Node f_call; vu_str f_fname; L_S_Node f_args; bool f_ok; };
 struct T_GPlan { L_Str f_xs; L_Str f_ix; L_Str f_off; L_Int f_kind; L_Str f_what; L_Str f_zs; L_Bool f_zbits; L_Str f_nlw; };
@@ -15127,6 +15127,8 @@ VU_FN void fn_rp_binders(T_Node *restrict v_e, M3_StrBool *restrict v_out);
 VU_FN void fn_rp_assigned(T_Node *restrict v_b, M3_StrBool *restrict v_out);
 VU_FN void fn_rp_divisors(T_Node *restrict v_e, M3_StrBool *restrict v_out);
 VU_FN void fn_rp_block(T_G *restrict v_g, T_RCtx *restrict v_c, T_VScan *restrict v_s, T_Node *restrict v_b, M3_StrS_IV *restrict v_env, M3_StrBool *restrict v_assigned);
+VU_FN vu_str fn_rp_index_name(T_RCtx *restrict v_c, T_Node *restrict v_e, M3_StrS_IV *restrict v_env);
+VU_FN bool fn_rp_sets(T_Node *restrict v_e, vu_str *restrict v_x);
 VU_FN bool fn_rp_exits(T_Node *restrict v_b);
 VU_FN bool fn_rp_cond_fixed(T_Node *restrict v_cond, M3_StrBool *restrict v_assigned, T_VScan *restrict v_s);
 VU_FN void fn_rp_hyp_set(T_RCtx *restrict v_c, vu_str *restrict v_x, T_IV *restrict v_r);
@@ -15312,6 +15314,7 @@ VU_FN VU_CLONE bool fn_stack_let(T_G *restrict v_g, T_Node *restrict v_n, vu_str
 VU_FN bool fn_lit_fixed(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_binds);
 VU_FN void fn_lit_note(T_G *restrict v_g, vu_str *restrict v_name, L_S_Node *restrict v_elems);
 VU_FN void fn_lit_body(T_Node *restrict v_e, vu_str *restrict v_name, bool v_inner, int64_t *restrict v_size, bool *restrict v_stop);
+VU_FN bool fn_lit_binds_hold(T_G *restrict v_g, int64_t v_v);
 VU_FN bool fn_lit_unroll(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN void fn_rs_call(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_buf, int64_t v_cnt);
 VU_FN vu_str fn_rs_call_code(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_buf);
@@ -50480,7 +50483,7 @@ static void drop_S_VRange(T_VRange *p) { drop_Str(&p->f_lo); drop_Str(&p->f_hi);
 static void drop_S_IV(T_IV *p) { drop_L_Str(&p->f_deps); }
 static void drop_S_RIdx(T_RIdx *p) { drop_Str(&p->f_cond); drop_L_Str(&p->f_deps); }
 static void drop_S_RCall(T_RCall *p) { drop_Str(&p->f_name); drop_Str(&p->f_key); drop_M3_IntStr(&p->f_marks); drop_L_Str(&p->f_deps); }
-static void drop_S_RCtx(T_RCtx *p) { drop_Str(&p->f_lv); drop_L_Str(&p->f_cdeps); drop_M3_IntStr(&p->f_marks); drop_M3_IntL_Str(&p->f_mdeps); drop_M3_StrStr(&p->f_guards); drop_L_S_RCall(&p->f_calls); drop_L_S_IV(&p->f_rets); drop_M3_IntBool(&p->f_dex); drop_M3_IntBool(&p->f_skip); drop_M3_StrBool(&p->f_divs); drop_M3_StrS_IV(&p->f_hyp); drop_M3_StrL_Str(&p->f_hdeps); drop_M3_StrBool(&p->f_viol); drop_M3_StrInt(&p->f_hseen); drop_M3_StrS_IV(&p->f_hval); drop_L_S_RIdx(&p->f_idx); drop_M3_StrS_IV(&p->f_ewrites); drop_M3_StrS_RIdx(&p->f_lmod); drop_M3_StrS_IV(&p->f_lits); drop_M3_StrBool(&p->f_flow); drop_M3_StrBool(&p->f_bound); }
+static void drop_S_RCtx(T_RCtx *p) { drop_Str(&p->f_lv); drop_L_Str(&p->f_cdeps); drop_M3_IntStr(&p->f_marks); drop_M3_IntL_Str(&p->f_mdeps); drop_M3_StrStr(&p->f_guards); drop_L_S_RCall(&p->f_calls); drop_L_S_IV(&p->f_rets); drop_M3_IntBool(&p->f_dex); drop_M3_IntBool(&p->f_skip); drop_M3_StrBool(&p->f_divs); drop_M3_StrS_IV(&p->f_hyp); drop_M3_StrL_Str(&p->f_hdeps); drop_M3_StrBool(&p->f_viol); drop_M3_StrInt(&p->f_hseen); drop_M3_StrS_IV(&p->f_hval); drop_L_S_RIdx(&p->f_idx); drop_M3_StrS_IV(&p->f_ewrites); drop_M3_StrS_RIdx(&p->f_lmod); drop_M3_StrS_IV(&p->f_lits); drop_M3_StrBool(&p->f_flow); drop_M3_StrBool(&p->f_bound); drop_M3_StrBool(&p->f_lists); drop_M3_StrBool(&p->f_fixed); }
 static void drop_S_Chase(T_Chase *p) { drop_L_Str(&p->f_pnames); drop_L_Str(&p->f_ptys); drop_L_Str(&p->f_vnames); drop_L_Str(&p->f_vtys); drop_L_S_Node(&p->f_vinit); drop_S_Node(&p->f_cond); drop_S_Node(&p->f_wbody); drop_S_Node(&p->f_ret); drop_S_Node(&p->f_step); }
 static void drop_S_CSite(T_CSite *p) { drop_S_Node(&p->f_call); drop_Str(&p->f_fname); drop_L_S_Node(&p->f_args); }
 static void drop_S_GPlan(T_GPlan *p) { drop_L_Str(&p->f_xs); drop_L_Str(&p->f_ix); drop_L_Str(&p->f_off); drop_L_Int(&p->f_kind); drop_L_Str(&p->f_what); drop_L_Str(&p->f_zs); drop_L_Bool(&p->f_zbits); drop_L_Str(&p->f_nlw); }
@@ -180011,4 +180014,4 @@ VU_FN VU_CLONE void fn_fp_walk(T_Node *restrict v_e, M3_StrInt *restrict v_count
     #line 17262 "vuc.vu"
     _t38 = (L_Str *)1;
 }
-#include "vuc_seed_tail.h" /* 2187176629 */
+#include "vuc_seed_tail.h" /* 3240977331 */
