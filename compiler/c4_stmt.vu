@@ -11920,7 +11920,11 @@ fn each_split(var g: G, n: Node) -> Bool:
             let sp = tmp(&g)
             emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE(" + g.si_name + ", " + lv + ", VU_RLON_" + ct(g, "[Int]") + ", " + sp + ");")
             initial = "vu_fill_words_from(&(" + rc + "), " + sp + ", " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
-            g.si_cond = lv + ".cap"
+            # (the read comes before this loop: it names the list as it was there, not the header
+            # this loop holds for its pushes, hdr_hold)
+            var at_read = lv + ""
+            if v in g.hh_back: at_read = g.hh_back[v].split("\n")[0]
+            g.si_cond = at_read + ".cap"
             si_mine = false
         emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
   # (a copy of the loop that takes nothing gives back what the read decoded, if another copy's
