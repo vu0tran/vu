@@ -1,0 +1,81 @@
+# attack: a loop over a let's short list of fixed values is its body once per value: continue in a copy and in a loop inside it, a return from a copy, floats and Bools, one such loop inside another; and the loops that stay as written: one left by break, a list that is var, five elements, the index form, an element reading a var
+# expect: output -2 46 7.5 3 9 79 1993 140 303 0 300 200
+fn walk(grid: [Int], w: Int, from: Int) -> Int:
+  let steps = [-w, w, -1, 1]
+  var t = 0
+  for step in steps:
+    let next = from + step
+    if next < 0 or next >= grid.len: continue
+    if grid[next] == 0: continue
+    t += grid[next] * step
+  return t
+
+fn shadowed(w: Int) -> Int:
+  let steps = [w, -w, 3]
+  var t = 0
+  if w > 0:
+    let u = 100
+    for s in steps: t += s + u
+  return t
+
+fn main():
+  var grid: [Int] = []
+  for i in 0..60: grid.push((i * 7 + 3) % 5)
+  var a = 0
+  for from in 0..60: a += walk(grid, 10, from)
+  # nested loops and a continue of an inner loop; a break of an inner loop; floats and Bools
+  let ds = [2, -3, 5]
+  var b = 0
+  for d in ds:
+    for i in 0..6:
+      if (i + d) % 2 == 0: continue
+      b += i * d
+    var j = 0
+    while true:
+      j += 1
+      if j * j > 20 + d: break
+    b += j
+  let fs = [0.5, -1.25, 2.0]
+  var f = 0.0
+  for x in fs:
+    if x < 0.0: continue
+    f += x * 3.0
+  let flags = [true, false, true, true]
+  var yes = 0
+  for fl in flags:
+    if fl: yes += 1
+  # a loop that leaves with break, a list that can change, and five elements: all as written
+  let more = [4, 9, 16]
+  var first = 0
+  for m in more:
+    if m > 5:
+      first = m
+      break
+  var vs = [1, 2, 3]
+  vs[1] = 20
+  var c = 0
+  for v in vs: c += v
+  let five = [1, 2, 3, 4, 5]
+  for v in five: c += v * v
+  # the index form, and a name the element reads being a var: as written
+  var base = 7
+  let rel = [base, -base]
+  base = 1000
+  var e = 0
+  for i, r in rel: e += r * (i + 1)
+  for r in rel: e += r + base
+  # one inside another, with a return from the middle of a copy
+  let outer = [1, 2]
+  let inner = [10, 20, 30]
+  var g = 0
+  for o in outer:
+    for i in inner:
+      if i == 20 and o == 2: continue
+      g += o * i
+  print("{a} {b} {f} {yes} {first} {c} {e} {g} {shadowed(4)} {shadowed(-4)} {find_first(3)} {find_first(9)}")
+
+fn find_first(limit: Int) -> Int:
+  let cands = [8, limit, 2]
+  for cand in cands:
+    if cand <= 3: return cand * 100
+  return -1

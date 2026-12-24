@@ -2298,6 +2298,8 @@ fn stmt(var g: G, n: Node) -> Bool:
     var held = hdr_hold(&g, n, &decls)
     let delta = delta_enter(&g, n, &decls)
     let wrap = decls.len > 0
+    for h in held:
+      if h.root != "": emit(&g, "void *volatile " + h.root + " __attribute__((unused));")
     if wrap:
       open(&g, "{{")
       for dl in decls: emit(&g, dl)
@@ -2317,8 +2319,10 @@ fn stmt(var g: G, n: Node) -> Bool:
       # sets the length after the loop, not at each push)
       if h.v in g.hh_back:
         for t in g.hh_back[h.v].split("\n"): emit(&g, t + " = " + g.vars[h.v].cname + ";")
+        if h.root != "": emit(&g, h.root + " = (void *)(" + g.vars[h.v].cname + ").data;")
       g.vars[h.v].cname = h.cname + ""
       g.vars[h.v].ptr = h.ptr
+      g.hh_on.remove(h.v)
       if h.back != "": g.hh_back[h.v] = h.back + ""
       else: g.hh_back.remove(h.v)
     if wrap: close(&g)
@@ -2342,6 +2346,12 @@ type HdrHold:
   cname: Str
   ptr: Bool
   back: Str = ""   # the outer loop's write-back targets for this list, put back after (g.hh_back)
+  # A local the loop pushes to, held by no loop around this one: where its buffer's address is kept
+  # after the loop. The loop's pushes take the copy's address, never the variable's, so the C compiler
+  # may keep the variable in registers alone and forget it after its last use; a function that never
+  # returns (a last `while true:`) frees nothing, and a panic later would end with that buffer
+  # reachable from nowhere, which LeakSanitizer reports (tests/targeted/628 under gcc on x86-64).
+  root: Str = ""
 
 fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
   var held: [HdrHold] = []
@@ -2357,19 +2367,28 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     if v < 0: continue
     let vk = g.vars[v].kind + ""
     if not (vk == "local" or vk == "param" or vk == "ref" or vk == "view") or g.vars[v].bits or g.vars[v].nlw != "" or g.vars[v].rgn != "" or g.vars[v].vrh != "" or g.vars[v].take != 0: continue
+    # (a loop around this one holds it already: that header is a local nothing else can reach, and a
+    # copy of it made at every entry to this loop was 3 words moved for nothing: bench/field's picker
+    # copied its grid's header at each of its 4-step loops, once per cell visited)
+    if v in g.hh_on: continue
     let ty = g.vars[v].ty + ""
     if tkind(g, ty) != "list": continue
     let el = inner_of(ty)
-    if not (el == "Str" or el == "Float" or el == "Byte" or tkind(g, el) == "struct"): continue
+    # (an [Int] that isn't kept narrow and a [Bool] that isn't bits, both checked above, are lists as
+    # any other; a list of lists' own header is as fixed as a list of structs')
+    if not (el == "Str" or el == "Float" or el == "Byte" or el == "Int" or el == "Bool" or tkind(g, el) == "struct" or tkind(g, el) == "list"): continue
     let lv = var_lv(g, v)
     let t = tmp(&g)
     decls.push("__typeof__(" + lv + ") " + t + " = " + lv + ";")
     # (in a loop inside another that holds it too, a push writes back to both headers)
     let prev = g.hh_back.get(v, "")
-    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr, prev))
+    var root = ""
+    if name in pushed and prev == "" and not g.vars[v].ptr and (vk == "local" or vk == "param"): root = tmp(&g)
+    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr, prev, root))
     if name in pushed: g.hh_back[v] = lv + ("\n" + prev if prev != "" else "")
     g.vars[v].cname = t
     g.vars[v].ptr = false
+    g.hh_on[v] = true
   return held
 
 # (a name as the list of an index or of .len is a use that keeps its header; any other mention, or
@@ -7648,6 +7667,8 @@ type RCtx:
   # bindings, closures' parameters: rp_binders): one of these is never a const's or a built-in's,
   # whatever env holds (a binding the walk doesn't follow isn't in env)
   bound: {Str: Bool} = {}
+  lists: {Str: Bool} = {}   # elem_facts: the names the function declares as lists of Ints (ef_decls)
+  fixed: {Str: Bool} = {}   # elem_facts: the names it declares once, with let
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -7882,7 +7903,7 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     let fe = e.kids[0]
     if c.facts and fe.k == "field" and fe.kids.len == 1 and fe.kids[0].k == "name":
       if fe.name == "push" and args.len == 1: rp_ewrite(&c, fe.kids[0].name, args[0])
-      elif not (fe.name == "pop" or fe.name == "sort" or fe.name == "reverse" or fe.name == "clear" or fe.name == "len"): rp_ewrite(&c, fe.kids[0].name, iv_top())
+      elif not (fe.name == "pop" or fe.name == "sort" or fe.name == "reverse" or fe.name == "clear" or fe.name == "len" or fe.name == "truncate"): rp_ewrite(&c, fe.kids[0].name, iv_top())
     rp_expr(g, &c, s, e.kids[0], &env)
     return iv_top()
   let f = e.kids[0].name
@@ -7976,12 +7997,59 @@ fn rp_divisors(e: Node, var out: {Str: Bool}):
 fn rp_block(g: G, var c: RCtx, s: VScan, b: Node, var env: {Str: IV}, assigned: {Str: Bool}):
   var inner: {Str: IV} = {}
   for x, v in env: inner[x] = iv_copy(v)
+  var was_index: [Str] = []   # (vars this block's statements used as an index, not assigned since)
   for st in b.kids:
+    if was_index.len > 0:
+      var kept: [Str] = []
+      for x in was_index:
+        if rp_sets(st, x): inner[x] = iv_top()
+        else: kept.push(x + "")
+      was_index = kept
     rp_stmt(g, &c, s, st, &inner, assigned)
+    # (elem_facts: xs[x] = v ran, so x is a position in the list xs: 0 <= x < its length, in the rest
+    # of the block for a let, and for a var up to the first statement that may assign it. A queue of
+    # positions then holds only positions: bench/field's picker pushes a cell after marking it, and
+    # its k + step for a cell k taken from the queue can't overflow)
+    if c.facts and st.k == "assign" and st.op == "=" and st.kids.len == 2:
+      var x = rp_index_name(c, st.kids[0], inner)
+      # (not when the statement may itself give x another value, xs[x] = f(&x), or may be left before
+      # its store: a value that can fail)
+      if x != "" and (rp_sets(st.kids[1], x) or has_kind(st, "try") or has_kind(st, "orelse")): x = ""
+      if x != "":
+        var lo = 0
+        var hi = RLEN - 1
+        var deps: [Str] = []
+        if inner[x].ok:
+          lo = max(lo, inner[x].lo)
+          hi = min(hi, inner[x].hi)
+          deps = copy_strs(inner[x].deps)
+        if lo <= hi:
+          inner[x] = IV(true, lo, hi, deps)
+          if not (x in c.fixed) and not has_str(was_index, x): was_index.push(x + "")
     # (elem_facts: after `if x < 0: return 0` the rest of the block has x >= 0, for a name nothing
     # assigns: clamp-like helpers' results, rp_call)
     if c.facts and st.k == "if" and not st.flag2 and st.kids.len == 2 and rp_exits(st.kids[1]) and rp_cond_fixed(st.kids[0], assigned, s):
       rp_narrow(g, &c, s, st.kids[0], false, &inner, b)
+
+# xs[x], xs a list this function declares (c.lists) and x a name the walk has met a let or var of:
+# x, else ""
+fn rp_index_name(c: RCtx, e: Node, env: {Str: IV}) -> Str:
+  if e.k != "index" or e.kids.len != 2 or e.kids[0].k != "name" or e.kids[1].k != "name": return ""
+  if not (e.kids[0].name in c.lists) or not (e.kids[1].name in env) or e.kids[1].name in c.lists: return ""
+  return e.kids[1].name + ""
+
+# Whether e may give x a new value: an assignment to it, or x passed with &
+fn rp_sets(e: Node, x: Str) -> Bool:
+  if e.k == "assign" and e.kids.len > 0:
+    let t = e.kids[0]
+    if t.k == "name" and t.name == x: return true
+    # (a target that is neither a name nor an element or a field: any form that names x)
+    if t.k != "name" and t.k != "index" and t.k != "field" and mentions(t, x): return true
+  if e.k == "ref" and e.kids.len == 1 and ef_root(e.kids[0]) == x: return true
+  if (e.k == "let" or e.k == "range" or e.k == "each") and (e.name == x or e.name2 == x): return true
+  for k in e.kids:
+    if rp_sets(k, x): return true
+  return false
 
 # Whether block b always leaves the block around it: its last statement a return, break, continue or
 # fail (never falls through to the statement after it)
@@ -8124,6 +8192,19 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     for x, v in env: benv[x] = iv_copy(v)
     benv[st.name] = iv_top()
     if st.name2 != "": benv[st.name2] = iv_top()
+    # (for step in steps, steps a let's [-w, w, -1, 1]: step is one of those, lit_note)
+    if c.depth == 0 and not c.facts and st.name2 == "" and not st.flag and st.kids[0].k == "name":
+      let lv = lookup(g, st.kids[0].name)
+      if lv >= 0 and lv in g.lit_elems and not g.vars[lv].mutable and lit_binds_hold(g, lv):
+        var h = iv_top()
+        var first = true
+        for el in g.lit_elems[lv]:
+          let r = rp_expr(g, &c, s, el, &env)
+          if first: h = r
+          elif not h.ok or not r.ok: h = iv_top()
+          else: h = iv_mk(min(h.lo, r.lo), max(h.hi, r.hi), h.deps, r.deps)
+          first = false
+        benv[st.name] = h
     rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
     return
   if k == "while":
@@ -8246,6 +8327,8 @@ fn ef_compute(g: G, fnode: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   var bad: {Str: Bool} = {}
   ef_lit_vars(b, &c.lits, &bad)
   for x, _ in bad: c.lits.remove(x)
+  for x, _ in inits: c.lists[x] = true
+  for x, _ in lets: c.fixed[x] = true
   var env: {Str: IV} = {}
   rp_block(g, &c, s, b, &env, assigned)
   var fx: {Str: IV} = {}
@@ -8954,6 +9037,10 @@ fn has_kind(e: Node, k: Str) -> Bool:
 fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: Str, before: Snap, var lp: Loop) -> Bool:
   # (too deep for copies, as in vu check and debug builds: the body isn't scanned)
   if g.vdepth >= VMAX_DEPTH and not g.spec: return loop_copy(&g, n, header, cn, "", &lp)
+  # (the one pass lit_unroll writes for an element of a short list: a check made once before a loop
+  # saves nothing over the check it replaces when the loop is one pass, and picker's four copies each
+  # tested its variables' ranges again: 468M instructions to 494M)
+  if n.name.startswith("$once."): return loop_copy(&g, n, header, cn, "", &lp)
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
   for c in n.kids[n.kids.len - 1].kids: vscan(c, n.name, 0, &s)
   # (a call of a function value, p(x), is versioned like a call of any function: it can't change the
@@ -11921,7 +12008,11 @@ fn each_split(var g: G, n: Node) -> Bool:
             let sp = tmp(&g)
             emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE(" + g.si_name + ", " + lv + ", VU_RLON_" + ct(g, "[Int]") + ", " + sp + ");")
             initial = "vu_fill_words_from(&(" + rc + "), " + sp + ", " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
-            g.si_cond = lv + ".cap"
+            # (the read comes before this loop: it names the list as it was there, not the header
+            # this loop holds for its pushes, hdr_hold)
+            var at_read = lv + ""
+            if v in g.hh_back: at_read = g.hh_back[v].split("\n")[0]
+            g.si_cond = at_read + ".cap"
             si_mine = false
         emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
   # (a copy of the loop that takes nothing gives back what the read decoded, if another copy's
@@ -12107,6 +12198,7 @@ fn each_take(var g: G, n: Node, tk: Str, nlw: Str, t: Str, temp: Bool, rp: Place
 
 fn s_each(var g: G, n: Node) -> Bool:
   if g.rep_on: pm_note_kept(&g, n)
+  if lit_unroll(&g, n): return false
   if map_copy(&g, n): return false
   if not (n.id in g.prefix_sums) and each_as_range(&g, n): return false
   if g.lix.len > 0:
@@ -12171,6 +12263,13 @@ fn s_each(var g: G, n: Node) -> Bool:
   var lct = ct(g, t)
   if nlw != "": lct = "vu_nl"
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
+  # (the elements' address read once, as the length is: the list can't change while the loop borrows
+  # it, but the C compiler read it through the header again on every pass after a store it couldn't
+  # tell apart from it. bench/field's billiards, its neighbors loop: 236.1M instructions to 233.8M)
+  var dp = ""
+  if not is_map and nlw == "":
+    dp = tmp(&g)
+    emit(&g, "__typeof__(" + lp + "->data) " + dp + " = " + lp + "->data;")
   # (trees the body searches, laid out for it first when that pays: tree_layout)
   tree_layout(&g, n, "0", ln)
   # (room for the body's pushes made first: presize; a map's removed entries skip the body)
@@ -12243,7 +12342,7 @@ fn s_each(var g: G, n: Node) -> Bool:
       emit(&g, "int64_t " + ev + " = vu_nat" + rf + "(" + lp + "->p, " + nlw + ", " + ix + "); int64_t *" + vc + " = &" + ev + ";")
       rep_note(&g, n.kids[0].name + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
     else:
-      emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+      emit(&g, ct(g, et) + " *" + vc + " = &" + dp + "[" + ix + "];")
       # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)
       if et == "Str" and not n.flag and g.loops.len == 1 and not g.par_on:
         let pm = each_str_prefetch(g, n.kids[1], en)
@@ -12801,6 +12900,90 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
       let c = value(&g, elems[k], et)
       emit(&g, sb + "[{k}] = " + c.code + ";")
   n_stack_decl(&g, n, lt, sb, cnt)
+  if not n.flag and e.k == "list" and cnt <= 4 and (et == "Int" or et == "Float" or et == "Bool"): lit_note(&g, n.name, elems)
+  return true
+
+# ---- a loop over a short fixed list, written out once per element (lit_unroll)
+#
+# let steps = [-w, w, -1, 1] ... for step in steps: BODY, the list on the stack (stack_let) and its
+# elements literals, names that can't change (a let or a parameter of a plain type) or one of those
+# negated: the loop is BODY once per element, the element written in its place, so the C compiler
+# sees k + -1 and k + 1 where it saw k + steps[i]. It unrolled such a loop itself, but in a big
+# function it read each element from the stack array again on every pass (bench/field's picker, its
+# four neighbors of a cell: 481.4M instructions to 467.4M when the values were given to it by hand).
+# An element is computed again where it stood in the list only in name: none of these can fail there
+# after not failing at the let (a negation that overflowed stopped the program at the let), none has
+# an effect, and each name still means the variable it meant (lit_binds, checked at the loop).
+fn lit_fixed(g: G, e: Node, var binds: Str) -> Bool:
+  if e.k == "int" or e.k == "float" or e.k == "bool": return not e.big
+  if e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k != "un": return lit_fixed(g, e.kids[0], &binds)
+  if e.k != "name": return false
+  let v = lookup(g, e.name)
+  if v < 0 or g.vars[v].mutable or g.vars[v].ptr or not (g.vars[v].kind == "local" or g.vars[v].kind == "param"): return false
+  if not (g.vars[v].ty == "Int" or g.vars[v].ty == "Float" or g.vars[v].ty == "Bool"): return false
+  binds = binds + e.name + "={v} "
+  return true
+
+fn lit_note(var g: G, name: Str, elems: [Node]):
+  var binds = ""
+  for e in elems:
+    if not lit_fixed(g, e, &binds): return
+  let v = lookup(g, name)
+  if v < 0: return
+  var copies: [Node] = []
+  for e in elems: copies.push(copy_node(e))
+  g.lit_elems[v] = copies
+  g.lit_binds[v] = binds
+
+# (the body's size in nodes; stop: a break or continue of this loop that isn't a plain statement of
+# it would need more than a block to leave, a closure or a task would be made once per copy, and the
+# loop's variable assigned to or declared again is an error the loop as written reports)
+fn lit_body(e: Node, name: Str, inner: Bool, var size: Int, var stop: Bool):
+  size += 1
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "select": stop = true
+  if e.k == "break" and not inner: stop = true
+  if (e.k == "assign" or e.k == "let") and e.kids.len > 0 and (e.name == name or (e.kids[0].k == "name" and e.kids[0].name == name)): stop = true
+  if (e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): stop = true
+  let deeper = inner or e.k == "each" or e.k == "range" or e.k == "while"
+  for k in e.kids: lit_body(k, name, deeper, &size, &stop)
+
+# Whether each name the elements of list variable v read still means the variable it meant at the let
+fn lit_binds_hold(g: G, v: Int) -> Bool:
+  for b in g.lit_binds[v].split(" "):
+    if b == "": continue
+    let at = b.find("=", 0)
+    if "{lookup(g, b[0..at])}" != b[at + 1..b.len]: return false
+  return true
+
+fn lit_unroll(var g: G, n: Node) -> Bool:
+  if g.lit_elems.len == 0 or n.kids.len != 2 or n.kids[0].k != "name" or n.flag or n.name2 != "" or n.is_par or g.par_on: return false
+  let v = lookup(g, n.kids[0].name)
+  if v < 0 or not (v in g.lit_elems) or g.vars[v].mutable or not (v in g.stack_vars): return false
+  if not lit_binds_hold(g, v): return false
+  var size = 0
+  var stop = false
+  lit_body(n.kids[1], n.name, false, &size, &stop)
+  if stop or size > 60 or not mentions(n.kids[1], n.name): return false
+  let et = inner_of(g.vars[v].ty)
+  let count = g.lit_elems[v].len
+  for k in 0..count:
+    # (one pass of a loop, so that continue leaves this copy and no other)
+    g.synth -= 8
+    let base = g.synth
+    var r = lix_node("range", n.line, base + 1, "$once." + n.name)
+    var one = lix_node("int", n.line, base + 3, "")
+    one.ival = 1
+    var lt = lix_node("let", n.line, base + 4, n.name)
+    lt.ty = et + ""
+    lt.kids.push(copy_node(g.lit_elems[v][k]))
+    var body = lix_node("block", n.kids[1].line, base + 5, "")
+    body.kids.push(lt)
+    for st in n.kids[1].kids: body.kids.push(copy_node(st))
+    r.kids.push(lix_node("int", n.line, base + 2, ""))
+    r.kids.push(one)
+    r.kids.push(body)
+    stmt(&g, r)
+  rep_note(&g, "a loop over {count} fixed values: its body written out for each")
   return true
 
 # f(...)'s n elements into the C array buf: its copy fn_f__rs called with buf first (the call's own C

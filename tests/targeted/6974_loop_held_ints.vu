@@ -1,0 +1,157 @@
+# attack: list headers held in a local copy for loops that only index an [Int], a [Bool] or a list of lists: var parameters, a queue pushed to and emptied, bins emptied and filled while another list is written, a loop pushing to the list it reads, nested loops pushing to one list, a return from loops pushing to a var parameter, a list given a new value in the loop, a list inside a struct
+# expect: output 151549548 7105 741 420 886283937 78 85787971706089 9 24 2 -1 10 100401979 416 42 237
+type Box:
+  items: [Int]
+  n: Int
+
+fn merge(var xs: [Int], var tmp: [Int], lo: Int, mid: Int, hi: Int):
+  var i = lo
+  var j = mid
+  var k = lo
+  while i < mid and j < hi:
+    if xs[j] < xs[i]:
+      tmp[k] = xs[j]
+      j += 1
+    else:
+      tmp[k] = xs[i]
+      i += 1
+    k += 1
+  while i < mid:
+    tmp[k] = xs[i]
+    i += 1
+    k += 1
+  while j < hi:
+    tmp[k] = xs[j]
+    j += 1
+    k += 1
+  for t in lo..hi:
+    xs[t] = tmp[t]
+
+fn msort(var xs: [Int], var tmp: [Int], lo: Int, hi: Int):
+  if hi - lo < 2: return
+  let mid = (lo + hi) / 2
+  msort(&xs, &tmp, lo, mid)
+  msort(&xs, &tmp, mid, hi)
+  merge(&xs, &tmp, lo, mid, hi)
+
+# pushes to a var parameter in nested loops, and a return from inside them
+fn collect(var out: [Int], src: [Int], stop: Int) -> Int:
+  for i in 0..src.len:
+    for j in i..src.len:
+      if src[i] + src[j] == stop: return out.len
+      if (src[i] + src[j]) % 7 == 0: out.push(src[i] * src[j])
+  return -1
+
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  var seed = 11
+  var xs: [Int] = []
+  for i in 0..500:
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    xs.push(seed % 100000 - 50000)
+  var tmp: [Int] = []
+  for i in 0..xs.len: tmp.push(0)
+  msort(&xs, &tmp, 0, xs.len)
+  var h = 0
+  for i in 0..xs.len: h = (h * 31 + xs[i] + 50000) % 1000000007
+  # a grid walked as a queue: a read list, two written lists, a queue pushed to and emptied
+  let w = 23
+  let n = w * 17
+  var wall: [Int] = []
+  for i in 0..n:
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    var v = 0
+    if i < w or i >= n - w or i % w == 0 or i % w == w - 1 or seed % 5 == 0: v = 1
+    wall.push(v)
+  var dist: [Int] = []
+  var seen: [Int] = []
+  for i in 0..n:
+    dist.push(0)
+    seen.push(0)
+  var queue: [Int] = []
+  let steps = [-w, w, -1, 1]
+  var reach = 0
+  var far = 0
+  for round in 1..40:
+    let from = (round * 37) % n
+    if wall[from] != 0: continue
+    seen[from] = round
+    dist[from] = 0
+    queue.truncate(0)
+    queue.push(from)
+    var read = 0
+    while read < queue.len:
+      let k = queue[read]
+      read += 1
+      for step in steps:
+        let next = k + step
+        if wall[next] != 0 or seen[next] == round: continue
+        seen[next] = round
+        dist[next] = dist[k] + 1
+        queue.push(next)
+    reach += queue.len
+    far += dist[queue[queue.len - 1]]
+  # a list of lists: bins emptied, filled and read while another list is written
+  var grid: [[Int]] = []
+  for i in 0..16: grid.push([])
+  var marks: [Int] = []
+  for i in 0..xs.len: marks.push(0)
+  var pairs = 0
+  for tick in 0..5:
+    for var bin in grid: bin.truncate(0)
+    for i in 0..xs.len:
+      grid[(xs[i] + 50000 + tick * 977) % 16].push(i)
+    for c in 0..grid.len:
+      for j in grid[c]:
+        for k in grid[(c + 1) % 16]:
+          if k <= j: continue
+          if (xs[j] + xs[k]) % 97 == 0:
+            marks[j] += 1
+            marks[k] = marks[k] + marks[j]
+            pairs += 1
+  var mk = 0
+  for i in 0..marks.len: mk = (mk * 7 + marks[i]) % 1000000007
+  # a [Bool] written in nested loops
+  var comp: [Bool] = []
+  for i in 0..400: comp.push(false)
+  var primes = 0
+  for i in 2..comp.len:
+    if comp[i]: continue
+    primes += 1
+    var j = i * i
+    while j < comp.len:
+      comp[j] = true
+      j += i
+  # a loop that pushes to the [Int] it reads: the length it sees grows
+  var grow = [1]
+  var g = 0
+  while g < grow.len and grow.len < 30:
+    grow.push(grow[g] * 3 + g)
+    g += 1
+  # nested loops over one list, the inner one pushing to it
+  var nest = [3, 1, 2]
+  for a in 0..3:
+    for b in 0..nest[a]:
+      nest.push(nest[b] + a)
+  # pushes to a var parameter, with a return from the loops
+  var out: [Int] = []
+  let part = grow[0..9]
+  let at = collect(&out, part, grow[2] + grow[7])
+  let none = collect(&out, part, -5)
+  # a list given a new value in the loop, a list passed to a function, a list inside a struct
+  var cur = [1, 2, 3]
+  var sums = 0
+  for i in 0..6:
+    sums += cur[i % cur.len] + total(cur)
+    if i == 2: cur = [10, 20, 30, 40]
+    cur[0] += i
+  var box = Box([5, 6, 7], 0)
+  for i in 0..9:
+    box.items[i % 3] += box.items[(i + 1) % 3]
+    if i % 4 == 0: box.items.push(i)
+    box.n += box.items.len
+  print("{h} {reach} {far} {pairs} {mk} {primes} {grow[grow.len - 1]} {nest.len} {total(nest)} {at} {none} {out.len} {total(out)} {sums} {box.n} {total(box.items)}")

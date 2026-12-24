@@ -262,6 +262,58 @@ def main():
         lines = rnap_of(got[2])
         if got[:2] != model("narrow", big)[:2] or len(lines) != 1 or (sys.platform != "darwin" and b" 0 pauses, " not in lines[0]):
             fails.append(f"narrow.shipped [quick small pieces]: {got[0]} {got[1][:80]!r} {lines!r}")
+    # fs.read of a pipe gathers small pieces the same way (/dev/stdin, a named pipe); a file is read
+    # as before, with no look at pauses at all
+    src = os.path.join(HERE, "stdin_ints", "fsread.vu")
+    r = subprocess.run([VU, "build", src, *os.environ.get("VU_STDIN_INTS_FLAGS", "").split(), "-o", f"{work}/fsread.rnap"],
+                       env={**os.environ, "VU_CDEFS": "VU_RNAP_STAT VU_RNAP_ON=1 VU_RNAP_FROM=1"}, capture_output=True)
+    if r.returncode != 0: fails.append("build fsread (VU_RNAP_STAT): " + r.stderr.decode(errors="replace")[:300])
+    else:
+        def hashed(data):
+            h = 0
+            for b in data: h = (h * 131 + b) % 1000000007
+            return f"{len(data)} {h}\n".encode()
+        def rnap_of(err): return [l for l in err.split(b"\n") if l.startswith(b"rnap: ")]
+        rnd = random.Random(11)
+        body = bytes(rnd.randrange(32, 127) for _ in range(300000))
+        for what, pieces, delay, ok, tries in (
+                ("nothing", [], 0.0, lambda l: l == [b"rnap: 0 reads, 0 pauses, never looked"], 1),
+                ("one byte", [b"x"], 0.0, lambda l: len(l) == 1 and b" 0 pauses, " not in l[0][:0] and l[0].startswith(b"rnap: 1 reads, "), 1),
+                ("quick small pieces", [body[i:i + 512] for i in range(0, len(body), 512)], 0.0,
+                 lambda l: len(l) == 1 and int(l[0].split()[3]) >= 1 and int(l[0].split()[1]) < 586, 3),
+                ("pieces of 64 KB", [body[i:i + 65536] for i in range(0, len(body), 65536)], 0.0, lambda l: len(l) == 1, 1),
+                ("a slow writer", [body[i:i + 500] for i in range(0, 30000, 500)], 0.003,
+                 lambda l: len(l) == 1 and l[0].endswith(b" gave up") and int(l[0].split()[3]) <= 16, 3)):
+            data = b"".join(pieces)
+            for attempt in range(tries):
+                got = run(f"{work}/fsread.rnap", pieces, delay)
+                runs += 1
+                if (got[0], got[1]) != (0, hashed(data)): fails.append(f"fsread.rnap [{what}]: {got[0]} {got[1][:80]!r} {got[2][:160]!r}")
+                if ok(rnap_of(got[2])): break
+                if attempt == tries - 1: fails.append(f"fsread.rnap [{what}]: {rnap_of(got[2])!r}")
+        open(f"{work}/body.bin", "wb").write(body)
+        for what, argv, stdin in (("a file by its path", [f"{work}/body.bin"], subprocess.DEVNULL), ("/dev/stdin, a file", [], open(f"{work}/body.bin", "rb"))):
+            g = subprocess.run([f"{work}/fsread.rnap", *argv], stdin=stdin, capture_output=True, timeout=120)
+            runs += 1
+            if (g.returncode, g.stdout, g.stderr) != (0, hashed(body), b""): fails.append(f"fsread.rnap [{what}]: {g.returncode} {g.stdout[:80]!r} {g.stderr[:160]!r}")
+            if stdin is not subprocess.DEVNULL: stdin.close()
+        fifo = f"{work}/body.fifo"
+        os.mkfifo(fifo)
+        g = subprocess.Popen([f"{work}/fsread.rnap", fifo], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wfd = -1
+        for _ in range(1000):                     # (the reader's open comes first: up to 10 s for it)
+            try: wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK); break
+            except OSError: time.sleep(0.01)
+        if wfd < 0: g.kill(); g.wait(); fails.append("fsread.rnap [a named pipe]: never opened for reading")
+        else:
+            os.set_blocking(wfd, True)
+            for i in range(0, len(body), 512):
+                view = memoryview(body[i:i + 512])
+                while len(view): view = view[os.write(wfd, view):]
+            os.close(wfd)
+            out, err = g.communicate(timeout=120)
+            runs += 1
+            if (g.returncode, out) != (0, hashed(body)) or len(rnap_of(err)) != 1: fails.append(f"fsread.rnap [a named pipe]: {g.returncode} {out[:80]!r} {err[:160]!r}")
     for f in fails[:25]: print("FAIL ", f)
     if os.environ.get("VU_STDIN_INTS_ALL"):
         for f in fails[25:]: print("FAIL ", f)

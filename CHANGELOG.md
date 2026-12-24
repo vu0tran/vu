@@ -15,7 +15,75 @@ struct field, that lookup was given the field's own address, which it read as an
 made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
 struct when the field was its last. AddressSanitizer reports it; plain builds were silent. The lookup now
 gets the value widened to an Int. `k in m` alone, `m[k]`, `m.get(k, d)` and sets were always right.
-Test: `tests/targeted/6974`.
+Test: `tests/targeted/6988`.
+
+## Loops over lists
+
+Four changes to what the compiler generates for loops, measured on bench/field's 15 development
+applications against main after the input round (`04b73c31d`); the report, the raw trials and the
+attack programs are in [docs/field-v1/compute](docs/field-v1/compute/README.md).
+
+- **A loop holds the header of an `[Int]`, a `[Bool]` or a list of lists it only indexes**, as it
+  did for lists of structs, Strs and Floats (`hdr_hold`): it works on a copy of the data pointer and
+  the length, which the C compiler no longer reads again after every store. A loop inside one that
+  holds a list uses that copy.
+- **A for-in loop reads its list's element address once.**
+- **A loop over a `let`'s short list of fixed values is its body once per value**
+  (`let steps = [-w, w, -1, 1]`, `for step in steps:`; at most 4 values, a body of at most 60
+  nodes, no `break`), under the loop's one choice between its checked and unchecked copy.
+- **Range proofs**: after `xs[x] = v`, `x` is a position (in `0..2^56`: a `let` to the end of its
+  block, a `var` until a statement that may assign it); `truncate` writes no element; the variable
+  of a loop over fixed values is one of them. A queue that only receives positions then holds
+  positions, and `k + step` for a cell taken from it is generated without an overflow check under
+  one test of the step's range before the outer loop.
+- `fs.read` of a pipe or socket gathers small pieces on macOS as `os.read_stdin()` does (2 MB in
+  512-byte pieces: 41.8M to 60.0M instructions before, 37.7M to 39.2M after).
+- A list that a loop holds and pushes to keeps its buffer's address in a slot after the loop: a
+  function that never returns frees nothing, and a later panic ended with the buffer reachable from
+  nowhere (LeakSanitizer, tests/targeted/628 under gcc on x86-64).
+
+Hosted runners, medians of 15 alternating trials, every output checked; Linux builds by clang 18,
+Rust 1.100.1 `-O`:
+
+- Linux ARM64: 3.0% fewer instructions by geometric mean, CPU time -2.0%, wall time -1.8%. Picker
+  -19.8% instructions and -18.0% CPU time, buildplan -8.5% and -2.2%, motion -5.6% and -2.8%. Vu's
+  CPU time over Rust's, geometric mean: 0.796 to 0.781.
+- Linux x86-64: instructions -1.7%, CPU time -2.5%, wall time -2.5%. Picker -18.3% and -9.2%,
+  buildplan -4.9% and -7.1%. Vu over Rust: 0.787 to 0.767.
+- macOS, the code before the range proofs (the final run's macOS job found no runner): wall time
+  -4.7%, CPU time -0.3%; picker -13.2% wall. Vu's wall time over Rust's: 0.779 to 0.742.
+- Peak RSS -0.7% and -0.1%. Six example programs outside the field (binarytrees, nbody,
+  spectralnorm, nsieve, fannkuch, mandelbrot): the same instructions within 0.5% on an M1 Max.
+- Picker was behind Rust on both Linux hosts (1.12 and 1.02 of its CPU time) and is ahead (0.92 and
+  0.93). Twelve of the 15 are ahead on both; behind are billiards (1.07 and 1.11), dispatch (1.06
+  on both) and, on the x86-64 host, sheet (1.04). The x86-64 runners are several machine types, and
+  the same code moved by up to 6% between runs there.
+
+Where Vu is still behind Rust it is the overflow checks, which Rust's `-O` builds don't make:
+billiards is 179.0M instructions against Rust's 143.7M, 174.3M for Rust built with
+`-C overflow-checks=on`, and 141.1M for Vu's C with the checks taken out by hand (an experiment,
+not a build). Its numbers come from the input, so no proof removes them.
+
+Attack rounds:
+
+1. Held headers: results against a Python model for `[Int]`, `[Bool]` and lists of lists, an index
+   out of range, lists grown in the loop (6974 to 6976). Found nothing.
+2. `tests/run_stdin_ints.py`: a list declared before `os.read_stdin()` and pushed by the loop after
+   it was named by the read through the loop's copy, declared later (the C did not compile). Fixed:
+   the read names the list itself.
+3. Hosted x86-64 runners: picker 13% slower with 2.5% fewer instructions, from a header copy at
+   every nested loop. Fixed: an inner loop uses the outer copy (6979).
+4. Fixed-value loops: values, an assignment to the loop variable (rejected with the baseline's
+   message), a panic's line (6980 to 6982). The first form made picker slower (each copy had its
+   own guard); fixed before it was committed.
+5. The queue proof: 26 variants of picker with one change each, the baseline compiler and this one
+   compared on output, panic and exit code. Two holes found while writing them, closed before the
+   commit: `xs[x] = f(&x)` (the store changes its own index) and a stored value that can fail (the
+   store may not happen). The variants then found nothing (6983 to 6987).
+6. The gate: the leak report above (628). Fixed.
+
+Not done: early conversion of narrow integer lists from standard input. Not kept: a larger peeling
+limit for gcc (no fewer instructions on picker, billiards or sheet, 0.7% to 4.2% more to compile).
 
 ## Reading standard input through a pipe
 
