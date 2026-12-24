@@ -631,6 +631,17 @@ type G:
   const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
   nn_ctr: {Str: Bool} = {}     # range counters that start at 0 or more (so never go below it): nn_key
   elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  eb_kind: {Str: Int} = {}     # element boxes (eb_fn in c4_stmt.vu): the lists the function declares once, outside any loop: 1 as [] or a literal, 2 as [literal] * n
+  eb_fill: {Str: Int} = {}     # (2: the literal)
+  eb_line: {Str: Int} = {}     # (the declaration's line)
+  eb_sites: {Str: [Int]} = {}  # (every node that uses one other than to read an element or its length)
+  eb_top: {Int: Bool} = {}     # (its range loops inside no other loop: eb_tops)
+  eb_live: [Str] = []          # versioned: the lists the proofs of the loop being compiled rely on the elements' ranges of
+  eb_abort: Bool = false       # (a parallel form's chunks compiled inside it do more than read one: s_parmap)
+  eb_deny: Bool = false        # (it is compiled again without those proofs)
+  eb_skip: [Str] = []          # (... or without those of these lists)
+  eb_bad: [Str] = []           # the lists s_parmap found a picked form doing more than read
+  eb_pm: [Int] = []            # the parallel forms (s_parmap) being compiled, by their wrappers' ids
   field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   agg_consts: {Str: Str} = {}  # const NAME = [...] / {...} / Struct(...): its type (a read-only variable of kind const in each function that names it)

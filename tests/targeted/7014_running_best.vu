@@ -1,0 +1,40 @@
+# attack: running minimums and maximums in one loop: Int and Float, the variable on either side, ties with <= and >=, an index kept beside the value, a continue before
+# expect: output 998240964
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("300")
+  var xs: [Int] = []
+  var fs: [Float] = []
+  var x = v("17")
+  for i in 0..n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x % 1000 - 500)
+    fs.push(float(x % 777) / 8.0)
+  var t = 0
+  for r in 0..40:
+    var best = 1000000
+    var bi = -1
+    var top = -1000000
+    var ti = -1
+    var last = -1
+    var hi = -1.0
+    var hj = -1
+    var lowf = 1.0e9
+    for i in 0..n:
+      let d = abs(xs[i] - xs[(i + r) % n])
+      if d >= best and d <= top: continue
+      if d < best:
+        best = d
+        bi = i
+      if top < d:
+        top = d
+        ti = i
+      if d <= best: last = i
+      if fs[i] + float(r) >= hi:
+        hi = fs[i] + float(r)
+        hj = i
+      if lowf > fs[(i + r) % n]: lowf = fs[(i + r) % n]
+    t = (t * 31 + best + bi * 3 + top * 5 + ti * 7 + last * 11 + hj * 13 + int(hi * 8.0) + int(lowf * 8.0)) % 1000000007
+  print("{t}")

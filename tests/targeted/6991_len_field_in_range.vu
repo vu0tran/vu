@@ -1,0 +1,18 @@
+# attack: a struct's field named len with ordinary values, beside a list's and a Str's own lengths: the same results
+# expect: output 12090
+type Seg:
+  len: Int
+  w: Int
+
+fn main() throws:
+  let text = "1000 3 4"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let s = Seg(a[0], a[1])
+  var t = 0
+  var xs = [1, 2, 3, 4, 5, 6, 7, 8]
+  for i in 0..a[2]:
+    t += s.len - 5 - i + xs.len * 3 + text.len
+  for i in s.len - 2..s.len:
+    t += i * 4
+  print("{t}")

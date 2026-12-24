@@ -1409,6 +1409,23 @@ static inline int64_t vu_idist(int64_t a, int64_t b, int line) {
     return vu_scaled_dist(1, a, b, line);
 }
 static inline int64_t vu_iabs(int64_t a, int line) { return a < 0 ? vu_neg(a, line) : a; }
+/* Whether every one of n Ints is within lo..hi: the first off bytes into data, each stride bytes
+   after the one before (a list of Ints, or one field of a list of structs). The range proofs' element
+   boxes (eb_cands in c4_stmt.vu): one pass before a loop that then computes with the elements
+   unchecked. */
+static inline int vu_ebox(const void *data, size_t off, int64_t n, size_t stride, int64_t lo, int64_t hi) {
+    if (n <= 0) return 1;
+    const char *q = (const char *)data + off;
+    uint64_t span = (uint64_t)hi - (uint64_t)lo, bad = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t v;
+        memcpy(&v, q + (size_t)i * stride, sizeof v);
+        bad |= (uint64_t)(((uint64_t)v - (uint64_t)lo) > span);
+    }
+    return !bad;
+}
+/* abs() of a value the compiler proved isn't the lowest Int (rp_call) */
+static inline int64_t vu_iabs_nc(int64_t a) { return a < 0 ? -a : a; }
 static inline int64_t vu_imin(int64_t a, int64_t b) { return a < b ? a : b; }
 static inline int64_t vu_imax(int64_t a, int64_t b) { return a > b ? a : b; }
 static inline double vu_fmin(double a, double b) { return a < b ? a : b; }
@@ -5879,6 +5896,17 @@ static inline __attribute__((always_inline)) int64_t vu_nat(const void *p, unsig
     case 2: return ((const int32_t *)p)[i];
     default: return ((const int64_t *)p)[i];
     }
+}
+/* vu_ebox for an [Int] kept narrow, at width w (log2 of its bytes): below 8 bytes a width's own range
+   may already be inside lo..hi, and no element is read */
+static inline int vu_ebox_nl(const void *p, unsigned w, int64_t n, int64_t lo, int64_t hi) {
+    if (n <= 0) return 1;
+    if (w >= 3) return vu_ebox(p, 0, n, 8, lo, hi);
+    int64_t top = ((int64_t)1 << ((8 << w) - 1)) - 1;
+    if (lo <= -top - 1 && hi >= top) return 1;
+    uint64_t span = (uint64_t)hi - (uint64_t)lo, bad = 0;
+    for (int64_t i = 0; i < n; i++) bad |= (uint64_t)(((uint64_t)vu_nat(p, w, i) - (uint64_t)lo) > span);
+    return !bad;
 }
 static inline __attribute__((always_inline)) void vu_nput(void *p, unsigned w, int64_t i, int64_t v) {
     switch (w) {

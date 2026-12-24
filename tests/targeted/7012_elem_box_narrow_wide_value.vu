@@ -1,0 +1,21 @@
+# attack: the same list with one element that fits its 4 bytes but not the range the proofs took: the pass finds it, and the product that overflows still stops the program
+# expect: panic integer overflow
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("1200000")
+  var steps: [Int] = []
+  var x = v("99")
+  for i in 0..n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    steps.push(x / 65536 % 41 - 20)
+  var xs = [0] * n
+  for i in 0..n: xs[i] = i * 173 % 100001
+  xs[600000] = v("2000000000")
+  var t = 0
+  for s in 0..3:
+    for i in 0..n - 1:
+      xs[i] = min(100000, max(0, xs[i] + steps[i]))
+      t = xs[i] * xs[i + 1] * 5000000 - xs[i] * 3 + t % 1000
+  print("{t} {xs[77]}")
