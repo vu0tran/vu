@@ -20,7 +20,9 @@ in an order that rotates, every output's digest checked:
 
 Runners are shared machines: compare within one run, not across runs. Wall time is the noisiest
 column; CPU time and context switches say what the program did.
-FIELD_BASE and FIELD_NEXT name the two checkouts."""
+FIELD_BASE and FIELD_NEXT name the two checkouts. FIELD_VARIANTS ("NAME=WORDS;NAME=WORDS") adds the
+candidate's compiler with those words in VU_CDEFS (build-time switches of the runtime, for comparing
+forms of one change) as more programs in the same rotation, with a table of each one's change."""
 import json, math, os, platform, re, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -107,6 +109,14 @@ def user_instructions(binary, data, expected):
     return int(m[1]) if m else None
 
 
+def build_variant(case, work, words):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VU_")}
+    env["VU_CDEFS"] = words
+    subprocess.run([cand / "vu", "build", case / "app.vu", "-o", work / "app_vu"], cwd=cand, env=env, check=True, timeout=600)
+    return work / "app_vu"
+
+
+VARIANTS = dict(v.split("=", 1) for v in os.environ.get("FIELD_VARIANTS", "").split(";") if v.strip())
 out, trials = Path(sys.argv[1]), int(sys.argv[2])
 split = field.lock()
 field.verify(field.HERE / "cases", split["development"])
@@ -123,16 +133,19 @@ for name in names:
         progs = {"vu_before": field.build(base / "bench" / "field" / "cases" / name, wb, base)["vu"]}
         pair = field.build(case, wc, cand)
         progs["vu_after"], progs["rust"] = pair["vu"], pair["rust"]
+        for v, words in VARIANTS.items():
+            (Path(tmp) / v).mkdir()
+            progs["var_" + v] = build_variant(case, Path(tmp) / v, words)
         for tag, data, expected in field.load_inputs(case):
             for b in progs.values(): field.execute(b, data, expected, False)
         samples = {k: [] for k in progs}
         order = list(progs)
         for i in range(trials):
-            for k in order[i % 3:] + order[:i % 3]:
+            for k in order[i % len(order):] + order[:i % len(order)]:
                 samples[k].append(timed(progs[k], data, expected))
         counted, rss, user = {k: [] for k in progs}, {k: [] for k in progs}, {}
         for i in range(min(trials, 5)):
-            for k in order[i % 3:] + order[:i % 3]:
+            for k in order[i % len(order):] + order[:i % len(order)]:
                 n = instructions(progs[k], data, expected)
                 if n: counted[k].append(n)
                 n = GNU_TIME and linux_rss(progs[k], data, expected)
@@ -174,3 +187,20 @@ for key, title, div, fmt in COLS:
         rel = (f"{b / r:.3f}", f"{a / r:.3f}") if r > 0 else ("n/a", "n/a")
         print(f"| {n} | {fmt.format(b / div)} | {fmt.format(a / div)} | {pct} | {fmt.format(r / div)} | {rel[0]} | {rel[1]} |")
     if ch: print(f"| **Geometric mean** ({len(ch)}) | | | **{(gm(ch) - 1) * 100:+.1f}%** | | **{gm(rb):.3f}** | **{gm(ra):.3f}** |")
+
+if VARIANTS:
+    names = ["vu_after"] + ["var_" + v for v in VARIANTS]
+    print("\n## Variants: change against Vu before\n")
+    print("`after` is the candidate as committed; " + "; ".join(f"`{v}` is `{w}`" for v, w in VARIANTS.items()))
+    for key, title, div, fmt in COLS[:4]:
+        rows = [(n, c["median"]) for n, c in sorted(cs.items()) if all(key in c["median"][k] for k in names)]
+        if not rows: continue
+        print(f"\n### {title}\n")
+        print("| Application | before | " + " | ".join(k.replace("vu_", "").replace("var_", "") for k in names) + " |")
+        print("|---|---:|" + "---:|" * len(names))
+        ch = {k: [] for k in names}
+        for n, m in rows:
+            b = m["vu_before"][key]
+            for k in names: ch[k].append(m[k][key] / b)
+            print(f"| {n} | {fmt.format(b / div)} | " + " | ".join(f"{(m[k][key] / b - 1) * 100:+.1f}%" for k in names) + " |")
+        print("| **Geometric mean** | | " + " | ".join(f"**{(gm(ch[k]) - 1) * 100:+.1f}%**" for k in names) + " |")

@@ -9679,8 +9679,57 @@ VU_ONCE __attribute__((noinline)) void vu_sints_take_n(vu_sints *si, vu_nl *l, u
     si->data = NULL;
 }
 #endif
+typedef struct { int64_t *data; int64_t len, cap, pos; } vu_sints_got;
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_give(vu_sints *si, bool fits);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_give(vu_sints *si, bool fits) {
+    vu_sints_got g = {0};
+    if (!si->data) return g;
+    if (!fits) { vu_sints_free(si); return g; }
+    VU_SINTS_NOTE(*si);
+    g.data = si->data; g.len = si->len; g.cap = si->cap; g.pos = si->pos;
+    si->data = NULL;
+    return g;
+}
+#endif
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_swap(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_swap(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok) {
+    vu_sints_got g = {data, len, cap, 0};
+    if (!si->data) return g;
+    if (cap || len || !ok) { vu_sints_free(si); return g; }
+    VU_SINTS_NOTE(*si);
+    g.data = si->data; g.len = si->len; g.cap = si->cap; g.pos = si->pos;
+    si->data = NULL;
+    return g;
+}
+#endif
+#if !defined(VU_SINTS_VIA)
 #define VU_SINTS_TAKE(SI, L, RL, P) vu_sints_take(&(SI), &(L).data, &(L).len, &(L).cap, (RL), &(P))
 #define VU_SINTS_TAKE_N(SI, L, W, P) vu_sints_take_n(&(SI), &(L), (W), &(P))
+#elif VU_SINTS_VIA == 1
+#define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_give(&(SI), !((L).cap || (L).len || (RL))); \
+    if (__builtin_expect(g_.data != NULL, 0)) { (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } } while (0)
+#define VU_SINTS_TAKE_N(SI, L, W, P) do { vu_sints_got g_ = vu_sints_give(&(SI), !((L).cap || (L).len || (W) != 3)); \
+    if (__builtin_expect(g_.data != NULL, 0)) { (L).p = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } } while (0)
+#elif VU_SINTS_VIA == 4
+#define VU_SINTS_TAKE(SI, L, RL, P) vu_sints_take(&(SI), &(L).data, &(L).len, &(L).cap, (RL), &(P))
+#define VU_SINTS_TAKE_N(SI, L, W, P) vu_sints_free(&(SI))
+#elif VU_SINTS_VIA == 5
+#define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_swap(&(SI), (L).data, (L).len, (L).cap, !(RL)); \
+    (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
+#define VU_SINTS_TAKE_N(SI, L, W, P) vu_sints_free(&(SI))
+#elif VU_SINTS_VIA == 3
+#define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_swap(&(SI), (L).data, (L).len, (L).cap, !(RL)); \
+    (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
+#define VU_SINTS_TAKE_N(SI, L, W, P) do { vu_sints_got g_ = vu_sints_swap(&(SI), (L).p, (L).len, (L).cap, (W) == 3); \
+    (L).p = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
+#else
+#define VU_SINTS_TAKE(SI, L, RL, P) do { if (__builtin_expect((SI).data != NULL, 0)) { vu_sints_got g_ = vu_sints_give(&(SI), !((L).cap || (L).len || (RL))); \
+    if (g_.data) { (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } } } while (0)
+#define VU_SINTS_TAKE_N(SI, L, W, P) do { if (__builtin_expect((SI).data != NULL, 0)) { vu_sints_got g_ = vu_sints_give(&(SI), !((L).cap || (L).len || (W) != 3)); \
+    if (g_.data) { (L).p = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } } } while (0)
+#endif
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {
     vu_slice_check(s, a, b, line);
