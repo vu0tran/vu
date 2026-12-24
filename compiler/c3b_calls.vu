@@ -1900,6 +1900,8 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     let c = value(&g, e.kids[1].kids[0], "")
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "abs() needs an Int or Float, not " + tn(c.ty))
     if c.ty == "Int":
+      # (its value's range proven within +-2^62: rp_call)
+      if g.plain_idx.get(e.id, "") == "A": return CT("vu_iabs_nc(" + c.code + ")", "Int")
       if g.spec: return CT("vu_vf_iabs(" + c.code + ", " + g.spec_flag + ")", "Int")
       # Only a direct checked subtraction on this line. g_bin keeps
       # effectful operands in a statement expression with ordered temporaries.

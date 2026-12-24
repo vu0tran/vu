@@ -1,0 +1,14 @@
+# attack: after `if abs(d) >= 16: continue`, d * q with q = 2^60: outside the range tested before the loop, so the checked copy multiplies and stops
+# expect: panic integer overflow
+fn main() throws:
+  let text = "40 1152921504606846976 100"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let p = a[0]
+  let q = a[1]
+  var t = 0
+  for i in 0..a[2]:
+    let d = i - p
+    if abs(d) >= 16 or abs(q - i) >= 2305843009213693952: continue
+    t += d * q + abs(d)
+  print("{t}")

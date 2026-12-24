@@ -7129,12 +7129,24 @@ fn stable_list(g: G, s: VScan, name: Str) -> Bool:
 fn nn_key(g: G, v: Int) -> Str:
   return "{v}:" + g.vars[v].name + ":{g.vars[v].line}"
 
+# Whether e, x.len, is a length (from 0 to 2^56): any x.len, unless the program has a struct or an enum
+# with a field named len (g.len_field); then only that of a name that is a list, a map or a Str.
+# (A field len = -9223372036854775807 read as a length made `s.len - 5` an unchecked subtraction.)
+fn len_node(g: G, e: Node) -> Bool:
+  if e.k != "field" or e.name != "len" or e.kids.len != 1: return false
+  if not g.len_field: return true
+  if e.kids[0].k != "name": return false
+  let v = lookup(g, e.kids[0].name)
+  if v < 0: return false
+  let k = tkind(g, g.vars[v].ty)
+  return k == "list" or k == "map" or g.vars[v].ty == "Str"
+
 # Whether e is never below 0: a literal of 0 or more, a .len, a counter going up from 0 or more
 # (nn_ctr), or a sum of those (a sum that overflows stops the program before the loop).
 fn nonneg_node(g: G, e: Node, depth: Int) -> Bool:
   if depth > 6: return false
   if e.k == "int": return not e.big and e.ival >= 0
-  if e.k == "field" and e.name == "len" and e.kids.len == 1: return true
+  if len_node(g, e): return true
   if e.k == "name":
     let v = lookup(g, e.name)
     return v >= 0 and g.vars[v].kind == "loop" and nn_key(g, v) in g.nn_ctr
@@ -7757,7 +7769,7 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     rp_mark(&c, e.id, "#", a, iv_top())
     if e.kids[0].id in c.dex: c.dex[e.id] = true
     return iv_mk(0 - a.hi, 0 - a.lo, a.deps, [])
-  if k == "field" and e.name == "len" and e.kids.len == 1:
+  if len_node(g, e):
     let o = e.kids[0]
     if c.depth == 0 and o.k == "name" and not (o.name in env) and stable_list(g, s, o.name) and c.b < RLEN:
       return rp_leaf(&c, "len:" + o.name, "(" + var_lv(g, lookup(g, o.name)) + ").len", true, "")
@@ -7917,6 +7929,13 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   if (f == "min" or f == "max") and na == 2 and args[0].ok and args[1].ok:
     if f == "min": return iv_mk(min(args[0].lo, args[1].lo), min(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
     return iv_mk(max(args[0].lo, args[1].lo), max(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
+  if f == "abs" and na == 1 and args[0].ok and e.kids[1].kids.len == 1:
+    # (a value within +-2^62 is never the one Int abs() can't take: generated without its check)
+    let a = args[0]
+    rp_mark(&c, e.id, "A", a, iv_top())
+    if a.lo >= 0: return iv_mk(a.lo, a.hi, a.deps, [])
+    if a.hi <= 0: return iv_mk(0 - a.hi, 0 - a.lo, a.deps, [])
+    return iv_mk(0, max(0 - a.lo, a.hi), a.deps, [])
   if is_builtin(f) or not (f in g.ro[0].value.fn_nodes) or c.depth > 0: return iv_top()
   let ps = g.fns[f].params
   if ps.len != na: return iv_top()
@@ -8023,9 +8042,9 @@ fn rp_block(g: G, var c: RCtx, s: VScan, b: Node, var env: {Str: IV}, assigned: 
         if lo <= hi:
           inner[x] = IV(true, lo, hi, deps)
           if not (x in c.fixed) and not has_str(was_index, x): was_index.push(x + "")
-    # (elem_facts: after `if x < 0: return 0` the rest of the block has x >= 0, for a name nothing
-    # assigns: clamp-like helpers' results, rp_call)
-    if c.facts and st.k == "if" and not st.flag2 and st.kids.len == 2 and rp_exits(st.kids[1]) and rp_cond_fixed(st.kids[0], assigned, s):
+    # (after `if x < 0: return 0` the rest of the block has x >= 0, for a name nothing assigns:
+    # clamp-like helpers' results, rp_call; in a loop's own body, `if abs(dx) >= 16: continue`)
+    if (c.facts or c.depth == 0) and st.k == "if" and not st.flag2 and st.kids.len == 2 and rp_exits(st.kids[1]) and rp_cond_fixed(st.kids[0], assigned, s):
       rp_narrow(g, &c, s, st.kids[0], false, &inner, b)
 
 # xs[x], xs a list this function declares (c.lists) and x a name the walk has met a let or var of:
@@ -8225,8 +8244,8 @@ fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str
     rp_narrow(g, &c, s, cond.kids[0], true, &env, blk)
     rp_narrow(g, &c, s, cond.kids[1], true, &env, blk)
     return
-  # (elem_facts: where a or b is false, both are: `if x < 0 or x > 255: return 0`)
-  if c.facts and cond.k == "bin" and cond.op == "or" and not truth and cond.kids.len == 2:
+  # (where a or b is false, both are: `if x < 0 or x > 255: return 0`)
+  if cond.k == "bin" and cond.op == "or" and not truth and cond.kids.len == 2:
     rp_narrow(g, &c, s, cond.kids[0], false, &env, blk)
     rp_narrow(g, &c, s, cond.kids[1], false, &env, blk)
     return
@@ -8236,12 +8255,15 @@ fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str
   if cond.k != "bin" or cond.kids.len != 2: return
   var op = cond.op + ""
   var xi = 0
-  if cond.kids[0].k != "name":
+  if cond.kids[0].k != "name" and not rp_abs_of(g, c, cond.kids[0], env):
     xi = 1
     if op == "<": op = ">"
     elif op == ">": op = "<"
     elif op == "<=": op = ">="
     elif op == ">=": op = "<="
+  if rp_abs_of(g, c, cond.kids[xi], env):
+    rp_narrow_abs(g, &c, s, cond.kids[xi].kids[1].kids[0], op, cond.kids[1 - xi], truth, &env, blk)
+    return
   let xn = cond.kids[xi]
   let en = cond.kids[1 - xi]
   if xn.k != "name": return
@@ -8269,6 +8291,37 @@ fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str
   else:
     lo = max(lo, ev.lo)
     hi = min(hi, ev.hi)
+  if lo <= hi: env[xn.name] = iv_mk(lo, hi, xv.deps, ev.deps)
+
+# Whether e is abs(x) of a name x, abs the built-in (as rp_call reads a call)
+fn rp_abs_of(g: G, c: RCtx, e: Node, env: {Str: IV}) -> Bool:
+  if e.k != "call" or e.kids.len != 2 or e.kids[0].k != "name" or e.kids[0].name != "abs": return false
+  if e.kids[1].kids.len != 1 or e.kids[1].kids[0].k != "name": return false
+  return not ("abs" in env or "abs" in c.bound or (c.depth == 0 and lookup(g, "abs") >= 0))
+
+# rp_narrow's abs(x) < e, abs(x) <= e and abs(x) == e (op as written with abs(x) on the left; truth:
+# the branch where it holds): x is within -e..e there. Only a name whose range is known already (one
+# nothing else can change while that range holds) and that the branch doesn't assign.
+fn rp_narrow_abs(g: G, var c: RCtx, s: VScan, xn: Node, op0: Str, en: Node, truth: Bool, var env: {Str: IV}, blk: Node):
+  if not (en.k == "int" or en.k == "name" or (en.k == "field" and en.name == "len")): return
+  var op = op0 + ""
+  if not truth:
+    if op == ">=": op = "<"
+    elif op == ">": op = "<="
+    elif op == "!=": op = "=="
+    else: return
+  if not (op == "<" or op == "<=" or op == "=="): return
+  var asg: {Str: Int} = {}
+  rp_count_assigns(blk, &asg)
+  if xn.name in asg: return
+  let xv = rp_expr(g, &c, s, xn, &env)
+  let ev = rp_expr(g, &c, s, en, &env)
+  if not xv.ok or not ev.ok: return
+  var lim = ev.hi
+  if op == "<": lim = ev.hi - 1
+  if lim < 0: return
+  let lo = max(xv.lo, 0 - lim)
+  let hi = min(xv.hi, lim)
   if lo <= hi: env[xn.name] = iv_mk(lo, hi, xv.deps, ev.deps)
 
 # Element facts for the function whose body is b (g.elem_iv): a list declared in it once, as
@@ -8527,7 +8580,7 @@ fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan:
   if sb.k == "int" and not sb.big and sb.ival <= RLIM and sb.ival >= 0 - RLIM:
     c.chi = sb.ival - 1
     if n.flag: c.chi = sb.ival
-  elif sb.k == "field" and sb.name == "len" and b >= RLEN: c.chi = RLEN
+  elif len_node(g, sb) and b >= RLEN: c.chi = RLEN
   else:
     c.chi = b - 1
     if n.flag: c.guards["hi"] = tb + " <= {b - 1}"

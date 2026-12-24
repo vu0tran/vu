@@ -1409,6 +1409,8 @@ static inline int64_t vu_idist(int64_t a, int64_t b, int line) {
     return vu_scaled_dist(1, a, b, line);
 }
 static inline int64_t vu_iabs(int64_t a, int line) { return a < 0 ? vu_neg(a, line) : a; }
+/* abs() of a value the compiler proved isn't the lowest Int (rp_call) */
+static inline int64_t vu_iabs_nc(int64_t a) { return a < 0 ? -a : a; }
 static inline int64_t vu_imin(int64_t a, int64_t b) { return a < b ? a : b; }
 static inline int64_t vu_imax(int64_t a, int64_t b) { return a > b ? a : b; }
 static inline double vu_fmin(double a, double b) { return a < b ? a : b; }

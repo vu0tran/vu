@@ -1,0 +1,15 @@
+# attack: a loop to a struct's field named len: its counter isn't below 2^56 as a list's length would make it, and i * 4 is checked
+# expect: panic integer overflow
+type Seg:
+  len: Int
+  w: Int
+
+fn main() throws:
+  let text = "4611686018427387904 3 4"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let s = Seg(a[0], a[1])
+  var t = 0
+  for i in s.len - 2..s.len:
+    t = i * 4
+  print("{t}")
