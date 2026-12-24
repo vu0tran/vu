@@ -13,7 +13,7 @@ on:
     branches: ["bench-field-*"]
   workflow_dispatch:
     inputs:
-      base: { description: "the baseline commit (an ancestor of this one)", default: "04b73c31d3afcdf39b17161e8c222cefe2dbd298" }
+      base: { description: "the baseline commit (an ancestor of this one)", default: "b7a6e952cb89fcc34a6e770b4e8e4001ac9be208" }
       trials: { description: "alternating trials of each program", default: "15" }
       cases: { description: "applications, separated by spaces (empty: all 15)", default: "" }
       variants: { description: "more builds of this compiler: NAME=VU_CDEFS words (or CC=NAME), separated by ;", default: "" }
@@ -27,7 +27,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     env:
-      BASE: ${{ inputs.base || '04b73c31d3afcdf39b17161e8c222cefe2dbd298' }}
+      BASE: ${{ inputs.base || 'b7a6e952cb89fcc34a6e770b4e8e4001ac9be208' }}
       TRIALS: ${{ inputs.trials || '15' }}
       CASES: ${{ inputs.cases }}
       FIELD_VARIANTS: ${{ inputs.variants }}
