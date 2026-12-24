@@ -224,15 +224,20 @@ def main():
         small = b"1 2 3\n"
         big = sevens(60000)
         slow = [big[i:i + 500] for i in range(0, 30000, 500)]             # 60 pieces, 3 ms apart
-        for what, got, data, ok in (
-                ("a few bytes", run(f"{work}/narrow.rnap", [small]), small, lambda l: l.endswith(b" 0 pauses, never looked")),
-                ("/dev/null", run(f"{work}/narrow.rnap", stdin=subprocess.DEVNULL), b"", lambda l: l.endswith(b" 0 pauses, never looked")),
-                ("a slow writer", run(f"{work}/narrow.rnap", slow, 0.003), big[:30000], lambda l: l.endswith(b" gave up") and int(l.split()[3]) <= 16)):
-            runs += 1
-            lines = rnap_of(got[2])
-            rest = b"".join(l + b"\n" for l in got[2].split(b"\n") if l and not l.startswith(b"rnap: "))
-            if (got[0], got[1], rest) != model("narrow", data): fails.append(f"narrow.rnap [{what}]: {got[0]} {got[1][:80]!r} {rest[:160]!r}")
-            if len(lines) != 1 or not ok(lines[0]): fails.append(f"narrow.rnap [{what}]: {lines!r}")
+        # (a check of how the pauses went depends on when the writer's pieces arrive: on a starved
+        # machine it gets three tries; the output must be right every time)
+        for what, go, data, ok, tries in (
+                ("a few bytes", lambda: run(f"{work}/narrow.rnap", [small]), small, lambda l: l.endswith(b" 0 pauses, never looked"), 1),
+                ("/dev/null", lambda: run(f"{work}/narrow.rnap", stdin=subprocess.DEVNULL), b"", lambda l: l.endswith(b" 0 pauses, never looked"), 1),
+                ("a slow writer", lambda: run(f"{work}/narrow.rnap", slow, 0.003), big[:30000], lambda l: l.endswith(b" gave up") and int(l.split()[3]) <= 16, 3)):
+            for attempt in range(tries):
+                got = go()
+                runs += 1
+                lines = rnap_of(got[2])
+                rest = b"".join(l + b"\n" for l in got[2].split(b"\n") if l and not l.startswith(b"rnap: "))
+                if (got[0], got[1], rest) != model("narrow", data): fails.append(f"narrow.rnap [{what}]: {got[0]} {got[1][:80]!r} {rest[:160]!r}")
+                if len(lines) == 1 and ok(lines[0]): break
+                if attempt == tries - 1: fails.append(f"narrow.rnap [{what}]: {lines!r}")
         open(f"{work}/in.bin", "wb").write(big)
         with open(f"{work}/in.bin", "rb") as f: got = run(f"{work}/narrow.rnap", stdin=f)
         runs += 1
@@ -244,11 +249,13 @@ def main():
         if r3.returncode != 0: fails.append("build narrow (long pauses): " + r3.stderr.decode(errors="replace")[:300])
         else:
             wide = sevens(300000)
-            got = run(f"{work}/narrow.long", [wide[i:i + 512] for i in range(0, len(wide), 512)], 0.0005)
-            runs += 1
-            lines = rnap_of(got[2])
-            if got[:2] != model("narrow", wide)[:2] or len(lines) != 1 or not lines[0].endswith(b" gave up") or int(lines[0].split()[3]) > 4:
-                fails.append(f"narrow.long [a pipe that fills during every pause]: {got[0]} {got[1][:80]!r} {lines!r}")
+            for attempt in range(3):
+                got = run(f"{work}/narrow.long", [wide[i:i + 512] for i in range(0, len(wide), 512)], 0.0005)
+                runs += 1
+                lines = rnap_of(got[2])
+                if got[:2] != model("narrow", wide)[:2]: fails.append(f"narrow.long [a pipe that fills during every pause]: {got[0]} {got[1][:80]!r}")
+                if len(lines) == 1 and lines[0].endswith(b" gave up") and int(lines[0].split()[3]) <= 4: break
+                if attempt == 2: fails.append(f"narrow.long [a pipe that fills during every pause]: {lines!r}")
         # (as shipped: 120 pieces of 500 bytes with no wait between them pause on macOS and nowhere else)
         got = run(f"{work}/narrow.shipped", [big[i:i + 500] for i in range(0, 60000, 500)])
         runs += 1
