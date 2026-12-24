@@ -12,7 +12,9 @@ read, signs, every kind of whitespace, limits, overflow, malformed words, no fin
 seeded random texts; each delivered at once, in pieces with pauses, and from a file. A read that
 fails (standard input is a directory) is checked too.
 
-run_stdin_ints.py [--keep DIR]: prints a line per failure and a summary; exit 1 on any failure."""
+run_stdin_ints.py [--keep DIR]: prints a line per failure and a summary; exit 1 on any failure.
+VU_STDIN_INTS_FLAGS="--san": more options for every build (a sanitizer's report then fails the run it
+is in, its text being no part of what the model expects)."""
 import os, random, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -158,7 +160,7 @@ def main():
     for p, (_, take) in PROGS.items():
         src = os.path.join(HERE, "stdin_ints", p + ".vu")
         for flavor, env in (("def", {}), ("low", {"VU_CDEFS": LOW})):
-            r = subprocess.run([VU, "build", src, "-o", f"{work}/{p}.{flavor}", "--emit-c", f"{work}/{p}.{flavor}.c"],
+            r = subprocess.run([VU, "build", src, *os.environ.get("VU_STDIN_INTS_FLAGS", "").split(), "-o", f"{work}/{p}.{flavor}", "--emit-c", f"{work}/{p}.{flavor}.c"],
                                env={**os.environ, **env}, capture_output=True)
             if r.returncode != 0:
                 print(f"FAIL  build {p} ({flavor}): {r.stderr.decode(errors='replace')[:400]}"); return 1
