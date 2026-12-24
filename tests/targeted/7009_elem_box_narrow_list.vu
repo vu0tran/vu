@@ -1,0 +1,32 @@
+# attack: lists of Ints the compiler keeps narrow, one filled before the loop and clamped in it, one only read: one pass over each before the loop, and the squares and sums in the loops inside run unchecked
+# expect: output 15477 564 129
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("40")
+  var moves: [Int] = []
+  var x = v("4242")
+  for i in 0..n * 60:
+    x = (x * 1103515245 + 12345) % 2147483648
+    moves.push(x / 65536 % 41 - 20)
+  var xs = [0] * n
+  var ys = [0] * n
+  for i in 0..n:
+    xs[i] = i * 173 % 1024
+    ys[i] = i * 317 % 1024
+  var t = 0
+  for s in 0..30:
+    for i in 0..n:
+      xs[i] = min(1023, max(0, xs[i] + moves[s * n * 2 + i * 2]))
+      ys[i] = min(1023, max(0, ys[i] + moves[s * n * 2 + i * 2 + 1]))
+    for i in 0..n:
+      var best = 3000000
+      for j in 0..n:
+        if i == j: continue
+        let dx = xs[i] - xs[j]
+        let dy = ys[i] - ys[j]
+        let d = dx * dx + dy * dy
+        if d < best: best = d
+      t = best + t % 100000
+  print("{t} {xs[3]} {ys[n - 1]}")
