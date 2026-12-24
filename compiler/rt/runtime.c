@@ -5897,6 +5897,77 @@ static inline __attribute__((always_inline)) int64_t vu_nat(const void *p, unsig
     default: return ((const int64_t *)p)[i];
     }
 }
+/* The sum of a[i] * b[i] over n elements of two [Int]s kept at 1 or 2 bytes an element (vu_nl at
+   width wa, wb: 0 or 1), for a loop whose copy has shown that no partial sum leaves an Int (ndot_code
+   in the compiler). The elements are read at the size they are stored, 16 or 8 at a time; the same
+   loop over 8-byte elements goes 2 at a time, and most machines have no 64-bit multiply for it.
+   Bytes: a product is at most 2^14, kept in 16 bits and added into 32-bit lanes, two a step, so 2^14
+   steps stay within 2^29 a lane. Two bytes times two can pass 2^30: added into 64-bit lanes.
+   (classify of bench/field, 48 elements a call: 92 instructions a call with the plain loop, which
+   clang makes 32 at a time with an 8-wide loop after it, and about 45 with this) */
+static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsigned wb, int64_t n) {
+    int64_t sum = 0, i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef int8_t B16 __attribute__((vector_size(16)));
+    typedef int8_t B8 __attribute__((vector_size(8)));
+    typedef int16_t H8 __attribute__((vector_size(16)));
+    typedef int32_t W4 __attribute__((vector_size(16)));
+    typedef int64_t D2 __attribute__((vector_size(16)));
+    if (wa == 0 && wb == 0) {
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (n - i >= 16) {
+            int64_t m = (n - i) & ~(int64_t)15;
+            if (m > 16 * 16384) m = 16 * 16384;
+            W4 acc = {0,0,0,0}, acc2 = {0,0,0,0};
+            for (int64_t e = i + m; i < e; i += 16) {
+                B16 x, y;
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                H8 pl = __builtin_convertvector(__builtin_shufflevector(x, x, 0,1,2,3,4,5,6,7), H8) * __builtin_convertvector(__builtin_shufflevector(y, y, 0,1,2,3,4,5,6,7), H8);
+                H8 ph = __builtin_convertvector(__builtin_shufflevector(x, x, 8,9,10,11,12,13,14,15), H8) * __builtin_convertvector(__builtin_shufflevector(y, y, 8,9,10,11,12,13,14,15), H8);
+                acc += __builtin_convertvector(__builtin_shufflevector(pl, pl, 0,1,2,3), W4);
+                acc2 += __builtin_convertvector(__builtin_shufflevector(pl, pl, 4,5,6,7), W4);
+                acc += __builtin_convertvector(__builtin_shufflevector(ph, ph, 0,1,2,3), W4);
+                acc2 += __builtin_convertvector(__builtin_shufflevector(ph, ph, 4,5,6,7), W4);
+            }
+            acc += acc2;
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3];
+        }
+    } else {
+        D2 acc = {0,0}, acc2 = {0,0};
+        for (; i + 8 <= n; i += 8) {
+            H8 x, y;
+            if (wa == 0) { B8 t; memcpy(&t, (const int8_t *)pa + i, 8); x = __builtin_convertvector(t, H8); }
+            else memcpy(&x, (const int16_t *)pa + i, 16);
+            if (wb == 0) { B8 t; memcpy(&t, (const int8_t *)pb + i, 8); y = __builtin_convertvector(t, H8); }
+            else memcpy(&y, (const int16_t *)pb + i, 16);
+            W4 pl = __builtin_convertvector(__builtin_shufflevector(x, x, 0,1,2,3), W4) * __builtin_convertvector(__builtin_shufflevector(y, y, 0,1,2,3), W4);
+            W4 ph = __builtin_convertvector(__builtin_shufflevector(x, x, 4,5,6,7), W4) * __builtin_convertvector(__builtin_shufflevector(y, y, 4,5,6,7), W4);
+            acc += __builtin_convertvector(__builtin_shufflevector(pl, pl, 0,1), D2);
+            acc2 += __builtin_convertvector(__builtin_shufflevector(pl, pl, 2,3), D2);
+            acc += __builtin_convertvector(__builtin_shufflevector(ph, ph, 0,1), D2);
+            acc2 += __builtin_convertvector(__builtin_shufflevector(ph, ph, 2,3), D2);
+        }
+        acc += acc2;
+        sum = acc[0] + acc[1];
+    }
+    /* (what's left, under 16 or 8 elements) */
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+#else
+    if (wa == 0 && wb == 0) {
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (i < n) {
+            int64_t m = n - i < 32768 ? n - i : 32768;   /* 2^15 products of at most 2^14: within 32 bits */
+            int32_t s = 0;
+            for (int64_t e = i + m; i < e; i++) s += (int32_t)((int16_t)a[i] * (int16_t)b[i]);
+            sum += s;
+        }
+    } else {
+        for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+    }
+#endif
+    return sum;
+}
 /* vu_ebox for an [Int] kept narrow, at width w (log2 of its bytes): below 8 bytes a width's own range
    may already be inside lo..hi, and no element is read */
 static inline int vu_ebox_nl(const void *p, unsigned w, int64_t n, int64_t lo, int64_t hi) {
