@@ -1,0 +1,14 @@
+# attack: every pass stores a larger value than it read: no range holds for the elements, and the product overflows on the pass it should
+# expect: panic integer overflow
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("4")
+  var xs = [3] * n
+  var t = 0
+  for i in 0..10:
+    for j in 0..n:
+      xs[j] = xs[j] * 10000000 + 1
+      t = xs[j] + xs[(j + 1) % n]
+  print("{t}")

@@ -555,6 +555,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   if g.lean:
     g.jview = {}
     g.elem_iv = {}
+    g.eb_kind = {}
     g.fn_lets = {}
     g.hc_names = {}
   elif pi >= 0 and not g.pre[pi].jz and not g.pre_check: g.jview = {}
@@ -567,11 +568,28 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   swap(&s_app, &g.app_vars)
   push_scope(&g, false)
   declare_consts(&g, node.kids[1])
+  # (before the element facts and the range proofs, which read it: len_node)
+  if not g.c_off:
+    if not g.len_field_known:
+      var lf = false
+      for sn, si in g.structs:
+        for f in si.fields:
+          if f.name == "len": lf = true
+      for en, ei in g.enums:
+        for v in ei.variants:
+          for f in v.fields:
+            if f.name == "len": lf = true
+      # (and generic types, whose uses may first be made while a later function is generated)
+      for tn2, tnode in g.gtype_nodes:
+        if node_names_len(tnode): lf = true
+      g.len_field = lf
+      g.len_field_known = true
   if not g.lean:
     if pi >= 0: pre_take(&g, pi, node, params)
     else:
       elem_facts(&g, node)
       g.hc_names = hc_names_of(node.kids[1])
+    eb_fn(&g, node)
   g.nl_fn_copies = 0
   g.loops = []
   g.par_on = false
@@ -648,20 +666,6 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       if b[0..eq] == pa.name: g.known[lookup(g, pa.name)] = b[eq + 1..b.len]
   # (vu check throws the C away: nn only picks how an index is checked)
   if not g.c_off:
-    if not g.len_field_known:
-      var lf = false
-      for sn, si in g.structs:
-        for f in si.fields:
-          if f.name == "len": lf = true
-      for en, ei in g.enums:
-        for v in ei.variants:
-          for f in v.fields:
-            if f.name == "len": lf = true
-      # (and generic types, whose uses may first be made while a later function is generated)
-      for tn2, tnode in g.gtype_nodes:
-        if node_names_len(tnode): lf = true
-      g.len_field = lf
-      g.len_field_known = true
     if pi >= 0 and g.pre[pi].nn_ok and g.pre[pi].lenf == g.len_field and not g.pre_check:
       var nn: {Str: Bool} = {}
       swap(&nn, &g.pre[pi].nn)

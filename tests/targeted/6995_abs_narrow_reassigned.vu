@@ -1,0 +1,15 @@
+# attack: a var narrowed by `if abs(d) >= 16: continue` and assigned after it: the narrowing doesn't hold for the later d * q, which is checked
+# expect: panic integer overflow
+fn main() throws:
+  let text = "40 17592186044416 100"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let p = a[0]
+  let q = a[1]
+  var t = 0
+  for i in 0..a[2]:
+    var d = i - p
+    if abs(d) >= 16: continue
+    d = d * 1000000
+    t += d * q
+  print("{t}")

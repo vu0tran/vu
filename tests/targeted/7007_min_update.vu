@@ -1,0 +1,21 @@
+# attack: `if e < lo: lo = e` and `if e >= hi: hi = e`: the value kept is within what the variable held, so the sums after it run unchecked and give what the checked ones do
+# expect: output 454
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("8")
+  let q = v("-40")
+  var xs = [9] * n
+  let lo0 = v("100")
+  let hi0 = v("-100")
+  var t = 0
+  for i in 0..60:
+    var lo = lo0
+    var hi = hi0
+    for j in 0..n:
+      if xs[j] + q < lo: lo = xs[j] + q
+      if xs[j] + q >= hi: hi = xs[j] + q
+    t = lo * 2 + hi + t % 1000
+    xs[i % n] = (i * 37) % 251 - 39
+  print("{t}")

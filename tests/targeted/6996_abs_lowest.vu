@@ -1,0 +1,10 @@
+# attack: abs() of a list element with no known range: still checked, and the lowest Int stops the program
+# expect: panic integer overflow
+fn main() throws:
+  let text = "-9223372036854775808 5"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  var t = 0
+  for i in 0..a[1]:
+    t = abs(a[0]) + i
+  print("{t}")

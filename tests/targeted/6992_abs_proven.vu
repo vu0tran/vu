@@ -1,0 +1,14 @@
+# attack: abs() of a value whose range is known is generated without its check, and after `if abs(d) >= 16: continue` d is within -15..15: d * q can't overflow for q in the range tested before the loop
+# expect: output 240
+fn main() throws:
+  let text = "40 36028797018963968 100"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let p = a[0]
+  let q = a[1]
+  var t = 0
+  for i in 0..a[2]:
+    let d = i - p
+    if abs(d) >= 16 or abs(q - i) >= 72057594037927936: continue
+    t += d * q + abs(d)
+  print("{t}")

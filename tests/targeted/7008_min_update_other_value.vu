@@ -1,0 +1,17 @@
+# attack: `if e < lo: lo = f` with another value than the one compared: no range is taken for lo from the comparison, and lo * 4 overflows as it should
+# expect: panic integer overflow
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("8")
+  let q = v("4611686018427387000")
+  var xs = [9] * n
+  var t = 0
+  for i in 0..6:
+    var lo = v("100")
+    for j in 0..n:
+      if xs[j] + 1 < lo: lo = xs[j] + q
+    t = lo * 4
+    xs[i % n] = i
+  print("{t}")

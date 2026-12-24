@@ -1,0 +1,19 @@
+# attack: a list made as [k] * n that the loop also passes with & to a function, which stores a huge value: its elements' range isn't relied on
+# expect: panic integer overflow
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn bump(var xs: [Int], i: Int, x: Int):
+  xs[i] = x
+
+fn main():
+  let n = v("5")
+  let big = v("4611686018427387904")
+  var xs = [1] * n
+  var t = 0
+  for i in 0..4:
+    for j in 0..n:
+      t = xs[j] * 3 + xs[(j + 1) % n] * 2
+      xs[j] = j * 7
+    if i == 2: bump(&xs, 1, big)
+  print("{t}")

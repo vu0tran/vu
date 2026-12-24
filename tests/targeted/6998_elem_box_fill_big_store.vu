@@ -1,0 +1,16 @@
+# attack: the same shape, one store of a value past the range the proofs took for the elements: the test before the loop fails, the checked copy runs and xs[j] * 3 overflows
+# expect: panic integer overflow
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("5")
+  let big = v("4611686018427387904")
+  var xs = [0] * n
+  var t = 0
+  for i in 0..4:
+    for j in 0..n:
+      t = xs[j] * 3 + j
+      xs[j] = j * 7
+    if i == 2: xs[1] = big
+  print("{t}")

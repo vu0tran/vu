@@ -1,0 +1,25 @@
+# attack: the same lists with one element past the range the proofs took: the pass before the loop finds it, the checked copy runs and the square overflows
+# expect: panic integer overflow
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("40")
+  var xs = [0] * n
+  var ys = [0] * n
+  for i in 0..n:
+    xs[i] = i * 173 % 1024
+    ys[i] = i * 317 % 1024
+  ys[7] = v("-4611686018427387904")
+  var t = 0
+  for s in 0..3:
+    for i in 0..n:
+      var best = 3000000
+      for j in 0..n:
+        if i == j: continue
+        let dx = xs[i] - xs[j]
+        let dy = ys[i] - ys[j]
+        let d = dx * dx + dy * dy
+        if d < best: best = d
+      t = best + t % 100000
+  print("{t}")

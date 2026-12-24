@@ -15,7 +15,134 @@ struct field, that lookup was given the field's own address, which it read as an
 made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
 struct when the field was its last. AddressSanitizer reports it; plain builds were silent. The lookup now
 gets the value widened to an Int. `k in m` alone, `m[k]`, `m.get(k, d)` and sets were always right.
-Test: `tests/targeted/6988`.
+Test: `tests/targeted/7015`.
+
+## What a list holds
+
+The range proofs now know what range the elements of a list are in when the function made the list
+itself, and one wrong proof from before is fixed. Measured on bench/field's 15 development
+applications against main after the loops round (`46b53d329`); the report, the raw trials and the
+attack programs are in [docs/field-v1/facts](docs/field-v1/facts/README.md).
+
+- **Fixed: a struct field named `len` was taken for a length.** `q.len` with `q` a struct was given
+  a list length's range (0 to 2^56), so `q.len * k` or `q.len + k` in a loop could be generated
+  without its overflow check and wrap silently. Only `.len` of a list, a Str or a map is a length
+  now (`len_node`). On main, 9 of the 27 programs of `attack/len_field_gen.py` printed a wrapped
+  number where they should have stopped with `integer overflow`.
+- **`abs(e)`** is generated without its check for the lowest Int when `e`'s range shows it can't be
+  that value, and `if abs(x) < e:` narrows `x` to `-(e - 1)..e - 1`.
+- **A list made as `[k] * n` and used only inside one loop** (a loop inside no other; read by
+  index, stored into by index, pushed to) holds `k` and what the loop stores, so reads of its
+  elements have that range. No test is needed for it.
+- **Any other list the function makes** (`[]`, a literal, or `[k] * n` used outside the loop too; of
+  Ints, kept narrow or not, or of structs): when sums in a loop inside the function's loop would
+  lose their checks if the elements (or the structs' `Int` fields) were within a range, one pass
+  over the list before the loop tests that they are (`vu_ebox`, a loop the C compiler vectorizes;
+  `vu_ebox_nl` for a list kept at 1, 2 or 4 bytes an element, which reads nothing when that width's
+  own range is inside the one wanted). Stores in the loop are followed: `xs[i] = e`,
+  `balls[i].x = e`, `balls[i] = Ball(...)`, `balls.push(Ball(...))`, and a local struct built with
+  its constructor, changed field by field and stored (`var b = Ball(...)`, `b.x += b.vx`,
+  `b.x = min(w, max(0, b.x))`, `balls[i] = b`). A store the proofs don't follow (through `&`, a
+  method, `for var`, `swap`, `sort`) gives the list's range up.
+- **When the pass finds an element out of range**, the loop runs a third copy: what its proofs had
+  without any element's range, under their own tests. A list with one large value costs the loop
+  only the new proofs, not the hoisted index checks it already had.
+- `if e < lo: lo = e` (and `>`, `<=`, `>=`): the value kept is within what `lo` held.
+- A loop's size, for the choice of making a checked and an unchecked copy of it, no longer counts
+  the pool's version of the loops inside it twice (billiards' loop over the ticks: 811 nodes to
+  302, under the limit of 800).
+
+When a pass is made. Each rule is there because the pass cost more than it saved without it:
+
+- only for proofs in a loop inside the loop the pass stands before (edgecache: one unchecked sum a
+  request for a pass over the whole input, 47.8M to 50.0M instructions);
+- only for elements read in a loop inside: a value read in the loop's own passes is a plain value
+  to the loops inside, which test it themselves (transit's `for i in 0..a[1]`: 166.27M to 166.40M);
+- only for proofs the loop didn't already have;
+- not when every such proof is in a loop that was compiled as chunks for the pool, where they
+  don't reach: the loop around is compiled again without the pass (classify: 424.7M to 427.4M on
+  one thread with it). The same when the chunks write a list whose range the proofs rely on.
+
+Tried and dropped: marking the update of a running minimum (`if e < best: best = e`, in a loop,
+`best` from outside it) as rarely taken, so the C compiler keeps a branch where it computed both
+arms and selected. dispatch on ARM64 retired 6.9% fewer instructions with it (260.7M to 242.2M).
+Measured on CI against the same compiler without the hint, dispatch's CPU time against main: on
+Linux ARM64 -0.1% with it and +2.9% without, on Linux x86-64 -5.0% with it and -12.6% without (15
+trials each, the two sets apart on both). Three points for seven, so it is out.
+
+Instructions on Linux ARM64 (clang 18, callgrind, one thread, outputs the same as Rust's;
+`docs/field-v1/facts/instructions_arm64.txt`):
+
+| case | main | now | | Rust |
+|---|---:|---:|---:|---:|
+| billiards | 179.0M | 141.2M | -21.1% | 143.7M |
+| track | 592.5M | 477.4M | -19.4% | 763.2M |
+| arena | 64.8M | 60.6M | -6.6% | 105.8M |
+| motion | 191.2M | 187.1M | -2.1% | 261.6M |
+| sheet | 564.8M | 555.9M | -1.6% | 456.9M |
+
+The other ten are within 0.1%.
+
+CPU time on GitHub's hosted runners, 15 trials a case, against main and against Rust (run
+51606159566; all cases, wall time, peak memory and the raw trials are in the report):
+
+| case | ARM64 | x86-64 | Vu / Rust before, ARM64 | now | before, x86-64 | now |
+|---|---:|---:|---:|---:|---:|---:|
+| billiards | -10.1% | -7.1% | 1.07 | 0.96 | 1.05 | 0.98 |
+| track | -15.5% | -18.7% | 0.73 | 0.62 | 0.72 | 0.59 |
+| sheet | -2.6% | -5.8% | 1.00 | 0.97 | 0.90 | 0.84 |
+| dispatch | +2.7% | -11.9% | 1.06 | 1.08 | 1.02 | 0.90 |
+| **all 15, geometric mean** | **-2.8%** | **-2.8%** | 0.789 | **0.767** | 0.747 | **0.726** |
+
+Vu is ahead of Rust on every case on x86-64 and on macOS, and on 14 of 15 on Linux ARM64. The one
+behind is dispatch there, which this round made 2.7% slower on that machine while making it 12%
+faster on x86-64: with the checks gone clang selects where it branched. Instructions on ARM64:
+-3.5%; wall time -2.4% and -3.4%; peak memory +0.4% and +0.6%. On the x86-64 runner the short cases
+move by 10% between runs of the same code (arena: -12.0% in one run, +11.6% in the next).
+
+What it costs. The compiler generating C for its own source retires 5.3% more instructions (11.70G
+to 12.32G, M1 Max) and writes 1.0% more C (662,223 lines to 669,078); for vtsc, 4.2% more
+instructions (20.87G to 21.74G) and 0.4% more C. Its peak memory is no higher (633 MB to 625 MB,
+731 MB to 723 MB; on Linux ARM64, 637 MB and 638 MB for vtsc). A build with the element proofs switched off took 12.03G of an earlier 12.16G,
+so most of the cost is not theirs; it was not attributed further (compilers built from nearby
+sources differ by 1% on the front end alone). The C of the applications with a third copy of a
+large loop grew more: motion 13,687 lines to 17,626, dispatch 18,350 to 21,275, sheet 17,500 to
+20,287, arena 14,642 to 16,089, track 14,860 to 15,911, billiards 13,624 to 14,149.
+
+Not solved: dispatch on Linux ARM64 (above; the runner's own branch-miss counters for the two
+shapes of its loop are the next thing to read); sheet's weights come from its input, so
+`(cells[l] * w + cells[h] * (100 - w)) / 100` keeps three of its four checks (555.9M instructions
+against Rust's 456.9M); transit's
+`legs[u] + 1` grows by one a store, which no range bounds without counting the stores; a list of
+lists (`grid[c].push(i)`, then `balls[j]` for `j` from a row) keeps its index checks.
+
+Attack rounds (`docs/field-v1/facts/attack`; each program is built by this compiler and by main
+after the input round, and both must print and end the same on 60 inputs with values at the ranges'
+edges: 2^20, 2^31, 2^33, 2^56, 2^62, the lowest and highest Int):
+
+1. `len` fields and `abs`: 27 programs. Found the `len` bug above in main's compiler (9 programs
+   differ there, none here). Tests 6988 to 6996.
+2. Element ranges, 64 programs: lists made as `[k] * n` (written before the loop, passed with `&`,
+   assigned whole, pushed, popped, sorted, captured by a closure, in a `while`, in recursion),
+   lists passed over (growing and shrinking stores, structs with Float, Str, Bool and Int32 fields
+   between the Ints), struct locals (passed with `&`, reassigned, changed in an inner loop and under
+   `if`/`else`), loops inside compiled for the pool. Found nothing wrong in the proofs. Found two
+   costs, fixed above: the pass over edgecache's input, and classify's.
+3. 25 programs of stores the proofs must not follow (an element's method, `&ps[i]`, `swap`,
+   `copy_within`, `sort`, `pop`, another list's elements, `for var`). Found nothing.
+4. Rounds 2 and 3 removed checks in only 14 of their 89 programs: a loop with a constructor or a
+   push in it gets its copy for element proofs only when they are four or more, and several lists
+   were already covered by being kept narrow. Round 4 is two loops the proofs do apply to, each
+   with one more statement before or after the reads, from 34 and 29 kinds: 124 programs. All 213
+   programs: the same on every input. Found nothing.
+5. After lists kept narrow got their pass, and again after the third copy and the rules for when a
+   pass is made: all 213 again, the same on every input, 77 of them with fewer overflow checks (by
+   `vu check --checks`) than the reference compiler reports. Found nothing wrong; found transit's
+   wasted pass (above) in the instruction counts.
+6. Tests 6997 to 7014, eight of them panics that must stay panics, one a list at 4 bytes an
+   element read at that width, one a pass that fails with nothing overflowing (the third copy's
+   result). ASan and UBSan on six of the attack programs with their inputs, and the C of loops
+   compiled twice audited with the gate's warning flags: clean.
 
 ## Loops over lists
 

@@ -1,0 +1,14 @@
+# attack: the same loop with p at the lowest values: the range test before the loop fails, the checked copy runs and i - p overflows
+# expect: panic integer overflow
+fn main() throws:
+  let text = "-9223372036854775807 3 2"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let p = a[0]
+  let q = a[1]
+  var t = 0
+  for i in 0..a[2]:
+    let d = i - p
+    if abs(d) >= 16 or abs(q - i) >= 1000: continue
+    t += d * q + abs(d)
+  print("{t}")
