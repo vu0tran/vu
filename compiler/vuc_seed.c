@@ -5909,6 +5909,52 @@ static inline int vu_ebox_nl(const void *p, unsigned w, int64_t n, int64_t lo, i
     for (int64_t i = 0; i < n; i++) bad |= (uint64_t)(((uint64_t)vu_nat(p, w, i) - (uint64_t)lo) > span);
     return !bad;
 }
+/* Whether each of the count elements at first, first + stride, ... of an [Int] of len elements (at
+   width w, log2 of its bytes; 3 for a list not kept narrow) is an index into a list of limit
+   elements: 0 <= element < limit. Index values (ixv_plan in c4_stmt.vu): one pass before a loop
+   whose inner loops then index with those elements unchecked. No positions: true. A position outside
+   the list, a stride below 0 or a limit below 1: false (the loop's checked copy runs). */
+static inline int64_t vu_ixmin(int64_t a, int64_t b) { return a < b ? a : b; }
+/* (one loop a width, so the C compiler vectorizes the common case, a stride of 1: a 1-byte list is
+   tested 16 or 32 elements an instruction. A limit above the width's largest value lets every
+   element that isn't negative through.) */
+#define VU_IXLOOP(T, UT, TMAX) do { \
+        const T *d = (const T *)p + f; \
+        UT lm = limit > (int64_t)(TMAX) ? (UT)(TMAX) + 1 : (UT)limit, bad = 0; \
+        if (stride == 1) { for (int64_t i = 0; i < n; i++) bad |= (UT)((UT)d[i] >= lm); } \
+        else { for (int64_t i = 0; i < n; i++) bad |= (UT)((UT)d[i * stride] >= lm); } \
+        return !bad; \
+    } while (0)
+static inline int vu_ixscan(const void *p, unsigned w, int64_t len, __int128 first, int64_t stride, __int128 count, int64_t limit) {
+    if (count <= 0) return 1;
+    if (limit <= 0 || stride < 0 || first < 0 || first >= (__int128)len) return 0;
+    if (stride == 0) count = 1;
+    /* (positions a stride of 1 or more apart: more of them than elements can't all be inside) */
+    if (count > (__int128)len) return 0;
+    if (first + (__int128)stride * (count - 1) >= (__int128)len) return 0;
+    int64_t f = (int64_t)first, n = (int64_t)count;
+    switch (w) {
+    case 0: VU_IXLOOP(int8_t, uint8_t, INT8_MAX);
+    case 1: VU_IXLOOP(int16_t, uint16_t, INT16_MAX);
+    case 2: VU_IXLOOP(int32_t, uint32_t, INT32_MAX);
+    default: VU_IXLOOP(int64_t, uint64_t, INT64_MAX);
+    }
+}
+#undef VU_IXLOOP
+/* The same for every element of every row of a list of n lists of Ints: each row rsz bytes, its
+   elements' pointer doff bytes into it and its length loff. */
+static inline int vu_ixrows(const void *rows, int64_t n, size_t rsz, size_t doff, size_t loff, int64_t limit) {
+    uint64_t lim = limit > 0 ? (uint64_t)limit : 0, bad = 0;
+    for (int64_t r = 0; r < n; r++) {
+        const char *q = (const char *)rows + (size_t)r * rsz;
+        const int64_t *d;
+        int64_t len;
+        memcpy(&d, q + doff, sizeof d);
+        memcpy(&len, q + loff, sizeof len);
+        for (int64_t i = 0; i < len; i++) bad |= (uint64_t)((uint64_t)d[i] >= lim);
+    }
+    return !bad;
+}
 static inline __attribute__((always_inline)) void vu_nput(void *p, unsigned w, int64_t i, int64_t v) {
     switch (w) {
     case 0: ((int8_t *)p)[i] = (int8_t)v; break;
@@ -13405,6 +13451,9 @@ typedef struct T_RCtx T_RCtx;
 typedef struct T_RMul T_RMul;
 typedef struct T_EBox T_EBox;
 typedef struct T_VAff T_VAff;
+typedef struct T_IxUse T_IxUse;
+typedef struct T_IxAff T_IxAff;
+typedef struct T_IxScope T_IxScope;
 typedef struct T_Chase T_Chase;
 typedef struct T_CSite T_CSite;
 typedef struct T_GPlan T_GPlan;
@@ -13557,6 +13606,7 @@ typedef struct { T_VlRoot *data; int64_t len, cap; } L_S_VlRoot;
 typedef struct { T_RstUse *data; int64_t len, cap; } L_S_RstUse;
 typedef struct ME_M3_StrS_VRange ME_M3_StrS_VRange; typedef struct { ME_M3_StrS_VRange *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_VRange;
 typedef struct { T_EBox *data; int64_t len, cap; } L_S_EBox;
+typedef struct { T_IxUse *data; int64_t len, cap; } L_S_IxUse;
 typedef struct { T_PhCall *data; int64_t len, cap; } L_S_PhCall;
 typedef struct { M3_StrStr *data; int64_t len, cap; } L_M3_StrStr;
 typedef struct ME_M3_StrS_SplNeed ME_M3_StrS_SplNeed; typedef struct { ME_M3_StrS_SplNeed *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; } M3_StrS_SplNeed;
@@ -13600,6 +13650,7 @@ typedef struct { T_OwnershipAction *data; int64_t len, cap; } L_S_OwnershipActio
 struct T_CV { double f_f; int64_t f_i; bool f_fl; };
 struct T_RMul { int64_t f_v; bool f_ok; };
 struct T_VAff { int64_t f_count; bool f_ok; bool f_dep; };
+struct T_IxAff { int64_t f_coef; int64_t f_count; bool f_ok; };
 struct T_LixUse { int64_t f_sites; bool f_bad; bool f_projected; };
 struct T_IxhUse { int64_t f_writes; bool f_bad; };
 struct T_IxhRw { int64_t f_writes; int64_t f_scans; };
@@ -13654,7 +13705,7 @@ struct T_VIdx { int64_t f_id; vu_str f_list; int64_t f_kind; int64_t f_off; vu_s
 struct T_VScan { int64_t f_count; M3_StrBool f_decl; M3_StrBool f_other; L_Str f_callees; L_S_VIdx f_idx; M3_StrInt f_inc; M3_StrInt f_dec; M3_StrBool f_changed; L_S_VAcc f_accs; M3_StrBool f_refd; M3_StrBool f_used; M3_StrBool f_rowuse; M3_IntInt f_inner; bool f_bad; };
 struct T_VAcc { int64_t f_id; vu_str f_name; vu_str f_op; int64_t f_depth; T_Node f_rhs; };
 struct T_VSum { int64_t f_lvs; int64_t f_terms; vu_str f_name; int64_t f_sign; int64_t f_off; bool f_ok; };
-struct T_VPlan { vu_str f_pre; M3_IntStr f_ids; M3_IntStr f_always; L_Str f_eb; M3_StrL_Int f_ebm; vu_str f_alt_pre; M3_IntStr f_alt_ids; };
+struct T_VPlan { vu_str f_pre; M3_IntStr f_ids; M3_IntStr f_always; L_Str f_eb; M3_StrL_Int f_ebm; vu_str f_alt_pre; M3_IntStr f_alt_ids; vu_str f_ixn; };
 struct T_RowKey { vu_str f_base; vu_str f_name; int64_t f_off; bool f_ok; };
 struct T_VRange { vu_str f_lo; vu_str f_hi; bool f_ok; bool f_pending; };
 struct T_IV { int64_t f_lo; int64_t f_hi; L_Str f_deps; bool f_ok; };
@@ -13662,6 +13713,8 @@ struct T_RIdx { int64_t f_id; vu_str f_cond; L_Str f_deps; };
 struct T_RCall { int64_t f_id; vu_str f_name; vu_str f_key; M3_IntStr f_marks; L_Str f_deps; };
 struct T_RCtx { int64_t f_b; vu_str f_lv; int64_t f_clo; int64_t f_chi; L_Str f_cdeps; M3_IntStr f_marks; M3_IntL_Str f_mdeps; M3_StrStr f_guards; L_S_RCall f_calls; int64_t f_score; int64_t f_depth; L_S_IV f_rets; M3_IntBool f_dex; M3_IntBool f_skip; M3_StrBool f_divs; M3_StrS_IV f_hyp; M3_StrL_Str f_hdeps; M3_StrBool f_viol; M3_StrInt f_hseen; M3_StrS_IV f_hval; L_S_RIdx f_idx; M3_StrS_IV f_ewrites; M3_StrS_RIdx f_lmod; M3_StrS_IV f_lits; M3_StrBool f_flow; M3_StrBool f_bound; M3_StrBool f_lists; M3_StrBool f_fixed; M3_StrS_IV f_ebox; M3_StrStr f_elist; M3_StrInt f_eseen; M3_StrBool f_ewide; int64_t f_ldepth; M3_IntInt f_mdepth; int64_t f_eoff; M3_StrBool f_sflow; M3_IntInt f_mu; bool f_signed; bool f_facts; bool f_hwiden; };
 struct T_EBox { vu_str f_key; vu_str f_list; vu_str f_sty; int64_t f_kind; int64_t f_fill; vu_str f_scan; };
+struct T_IxUse { int64_t f_id; vu_str f_key; vu_str f_pre; vu_str f_cnt; vu_str f_pc; vu_str f_lim; vu_str f_wl; int64_t f_src; vu_str f_ls; bool f_top; };
+struct T_IxScope { L_Str f_names; L_Int f_kinds; L_S_Node f_vals; L_Str f_uids; M3_StrS_Node f_lo; M3_StrS_Node f_hi; M3_StrBool f_incl; M3_StrBool f_odd; vu_str f_top; vu_str f_ta; vu_str f_tb; };
 struct T_Chase { L_Str f_pnames; L_Str f_ptys; L_Str f_vnames; L_Str f_vtys; L_S_Node f_vinit; T_Node f_cond; T_Node f_wbody; T_Node f_ret; T_Node f_step; bool f_ok; bool f_iter; };
 struct T_CSite { T_Node f_call; vu_str f_fname; L_S_Node f_args; bool f_ok; };
 struct T_GPlan { L_Str f_xs; L_Str f_ix; L_Str f_off; L_Int f_kind; L_Str f_what; L_Str f_zs; L_Bool f_zbits; L_Str f_nlw; };
@@ -13813,6 +13866,8 @@ static void drop_S_RIdx(T_RIdx *p);
 static void drop_S_RCall(T_RCall *p);
 static void drop_S_RCtx(T_RCtx *p);
 static void drop_S_EBox(T_EBox *p);
+static void drop_S_IxUse(T_IxUse *p);
+static void drop_S_IxScope(T_IxScope *p);
 static void drop_S_Chase(T_Chase *p);
 static void drop_S_CSite(T_CSite *p);
 static void drop_S_GPlan(T_GPlan *p);
@@ -13964,6 +14019,7 @@ VU_ONCE void drop_L_S_VlRoot(L_S_VlRoot *p);
 VU_ONCE void drop_L_S_RstUse(L_S_RstUse *p);
 VU_ONCE void drop_M3_StrS_VRange(M3_StrS_VRange *p);
 VU_ONCE void drop_L_S_EBox(L_S_EBox *p);
+VU_ONCE void drop_L_S_IxUse(L_S_IxUse *p);
 VU_ONCE void drop_L_S_PhCall(L_S_PhCall *p);
 VU_ONCE void drop_L_M3_StrStr(L_M3_StrStr *p);
 VU_ONCE void drop_M3_StrS_SplNeed(M3_StrS_SplNeed *p);
@@ -15245,6 +15301,26 @@ VU_FN VU_CLONE vu_str fn_push_fusable(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN vu_str fn_chain_ty(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN VU_CLONE int64_t fn_push_at(T_Node *restrict v_b);
 VU_FN bool fn_has_kind(T_Node *restrict v_e, vu_str *restrict v_k);
+VU_FN int64_t fn_ixs_find(T_IxScope *restrict v_sc, vu_str *restrict v_x);
+VU_FN void fn_ixs_bind(T_IxScope *restrict v_sc, vu_str *restrict v_x, int64_t v_kind, T_Node *restrict v_val, vu_str *restrict v_uid);
+VU_FN void fn_ixs_cut(T_IxScope *restrict v_sc, int64_t v_mark);
+VU_FN bool fn_ixv_loop(T_Node *restrict v_e);
+VU_FN void fn_ixv_odd(T_Node *restrict v_e, bool v_in_block, M3_StrBool *restrict v_out);
+VU_FN bool fn_ixv_own(T_G *restrict v_g, vu_str *restrict v_top, vu_str *restrict v_x);
+VU_FN int64_t fn_ixv_size(T_Node *restrict v_e);
+VU_FN VU_CLONE T_Node fn_ixv_subst(T_IxScope *restrict v_sc, T_Node *restrict v_e);
+VU_FN bool fn_ixv_reads(T_Node *restrict v_e, vu_str *restrict v_x);
+VU_FN vu_str fn_ixv_list(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_body, vu_str *restrict v_x, vu_str *restrict v_ty);
+VU_FN vu_str fn_ixv_elem(T_G *restrict v_g, vu_str *restrict v_x, vu_str *restrict v_at);
+VU_FN void fn_ixv_aff(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_body, T_Node *restrict v_e, vu_str *restrict v_j, T_IxAff *restrict v_a);
+VU_FN vu_str fn_ixv_c(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_j, vu_str *restrict v_t);
+VU_FN void fn_ixv_conds(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_j, vu_str *restrict v_t, L_Str *restrict v_conds);
+VU_FN bool fn_ixv_strided(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_body, T_IxScope *restrict v_sc, vu_str *restrict v_ln, T_Node *restrict v_pos, T_IxUse *restrict v_u);
+VU_FN bool fn_ixv_source(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_body, T_IxScope *restrict v_sc, T_Node *restrict v_v, bool v_el, int64_t v_depth, T_IxUse *restrict v_u);
+VU_FN VU_CLONE bool fn_ixv_only(T_Node *restrict v_e, vu_str *restrict v_x, M3_IntBool *restrict v_srcs);
+VU_FN VU_CLONE void fn_ixv_use(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_body, T_Node *restrict v_e, T_IxScope *restrict v_sc, int64_t v_depth, L_S_IxUse *restrict v_uses);
+VU_FN VU_CLONE void fn_ixv_walk(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_body, vu_str *restrict v_top, T_Node *restrict v_e, T_IxScope *restrict v_sc, int64_t v_depth, T_VPlan *restrict v_plan, L_S_IxUse *restrict v_uses);
+VU_FN VU_CLONE void fn_ixv_plan(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_ta, vu_str *restrict v_tb, vu_str *restrict v_step, T_VScan *restrict v_s, T_VPlan *restrict v_plan);
 VU_FN VU_CLONE bool fn_versioned(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_header, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb, vu_str *restrict v_step, T_Snap *restrict v_before, T_Loop *restrict v_lp);
 VU_FN T_VPlan fn_vplan(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb, vu_str *restrict v_step, T_VScan *restrict v_s);
 VU_FN vu_str fn_dot_ptr(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_ctr, vu_str *restrict v_cn, vu_str *restrict v_ta);
@@ -16201,11 +16277,11 @@ VU_FN __attribute__((noinline)) void fn_vu_par_split_link_2(L_Str v_texts, L_Int
 VU_FN void fn_vu_par_split_link_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN __attribute__((noinline)) void fn_vu_par_split_link_3(int64_t v_copy_lines, int64_t v_ai_lines, L_Str v_texts, M3_StrInt v_idx, L_Str v_proto, L_S_SpScan v_scans, int64_t _t338, bool _t343, uint64_t _t345, uint64_t _t346);
 VU_FN void fn_vu_par_split_link_3_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_split_link_4(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, int64_t _t469, bool _t474, uint64_t _t476, uint64_t _t477);
+VU_FN VU_CLONE_NI void fn_vu_par_split_link_4(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, int64_t _t480, bool _t485, uint64_t _t487, uint64_t _t488);
 VU_FN void fn_vu_par_split_link_4_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_split_link_5(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, L_Bool v_tiny, int64_t _t501, bool _t506, uint64_t _t508, uint64_t _t509);
+VU_FN VU_CLONE_NI void fn_vu_par_split_link_5(L_L_Int v_refs, L_Bool v_small, L_Bool v_fit, L_Bool v_leaf, L_Bool v_tiny, int64_t _t512, bool _t517, uint64_t _t519, uint64_t _t520);
 VU_FN void fn_vu_par_split_link_5_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN __attribute__((noinline)) void fn_vu_par_split_link_6(L_L_Str v_parts, L_Str v_texts, L_Str v_nms, L_Bool v_fni, L_Str v_proto, L_Bool v_href, L_L_Int v_refs, L_L_Int v_calls, L_Bool v_small, L_Bool v_shared, L_Bool v_tiny, L_Int v_starts, L_Int v_ends, L_Str v_texts_out, int64_t _t618, bool _t623, uint64_t _t625, uint64_t _t626);
+VU_FN __attribute__((noinline)) void fn_vu_par_split_link_6(L_L_Str v_parts, L_Str v_texts, L_Str v_nms, L_Bool v_fni, L_Str v_proto, L_Bool v_href, L_L_Int v_refs, L_L_Int v_calls, L_Bool v_small, L_Bool v_shared, L_Bool v_tiny, L_Int v_starts, L_Int v_ends, L_Str v_texts_out, int64_t _t629, bool _t634, uint64_t _t636, uint64_t _t637);
 VU_FN void fn_vu_par_split_link_6_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_split_link(vu_str *restrict v_head, vu_str *restrict v_glue, L_L_Str v_parts, L_Str v_fnis, int64_t v_copy_lines, int64_t v_ai_lines, bool v_rel);
 VU_FN T_SpLines fn_sp_lines(vu_str *restrict v_t, int64_t v_key);
@@ -16475,6 +16551,9 @@ VU_FN bool fn_loop_copy__O4(T_G *restrict v_g, T_Node *restrict v_n, vu_str v_he
 VU_FN bool fn_loop_copy__O12(T_G *restrict v_g, T_Node *restrict v_n, vu_str v_header, vu_str v_cn, vu_str *restrict v_decl, T_Loop *restrict v_lp);
 VU_FN T_IV fn_rp_leaf__O2(T_RCtx *restrict v_c, vu_str v_key, vu_str *restrict v_cv, bool v_nonneg, vu_str *restrict v_name);
 VU_FN void fn_rp_narrow_abs__O16(T_G *restrict v_g, T_RCtx *restrict v_c, T_VScan *restrict v_s, T_Node *restrict v_xn, vu_str v_op0, T_Node *restrict v_en, bool v_truth, M3_StrS_IV *restrict v_env, T_Node *restrict v_blk);
+VU_FN void fn_ixv_conds__O16(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_j, vu_str v_t, L_Str *restrict v_conds);
+VU_FN vu_str fn_ixv_c__O16(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_j, vu_str v_t);
+VU_FN void fn_ixs_bind__O16(T_IxScope *restrict v_sc, vu_str *restrict v_x, int64_t v_kind, T_Node *restrict v_val, vu_str v_uid);
 VU_FN vu_str fn_vaff_c__O16(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_lv, vu_str v_t);
 VU_FN void fn_n_stack_decl__O4(T_G *restrict v_g, T_Node *restrict v_n, vu_str v_lt, vu_str *restrict v_sb, int64_t v_cnt);
 VU_FN void fn_ety_put__O4(T_G *restrict v_g, T_Node *restrict v_e, vu_str v_t);
@@ -16573,6 +16652,7 @@ VU_FN vu_str fn_vr_struct__v(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *r
 VU_FN vu_str fn_ef_root__v(T_Node *restrict v_e);
 VU_FN vu_str fn_vaff_c__v(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_lv, vu_str *restrict v_t);
 VU_FN vu_str fn_chain_ty__v(T_G *restrict v_g, T_Node *restrict v_e);
+VU_FN vu_str fn_ixv_c__v(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_j, vu_str *restrict v_t);
 VU_FN vu_str fn_vf_ty__v(T_G *restrict v_g, T_Node *restrict v_e, M3_StrStr *restrict v_env, bool v_scoped);
 VU_FN vu_str fn_chase_static__v(T_G *restrict v_g, T_Node *restrict v_d, M3_StrStr *restrict v_scope);
 VU_FN vu_str fn_box_name__v(T_G *restrict v_g, vu_str *restrict v_t);
@@ -42838,6 +42918,186 @@ static L_S_EBox vu_rep_L_S_EBox(L_S_EBox src, int64_t n, int line) {
    runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
    allocation, free and growth of this type's buffers goes through these, so one made in a region is
    never handed to the free lists, nor one made outside it to the region. */
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_IxUse)
+#define vu_rl_L_S_IxUse (vu_tl.rl_L_S_IxUse)
+static inline void *vu_la_L_S_IxUse(size_t b) { if (vu_rl_L_S_IxUse.on) return vu_rgnl_alloc(&vu_rl_L_S_IxUse, b); return vu_lalloc(b); }
+static inline void *vu_lai_L_S_IxUse(size_t b) { if (vu_rl_L_S_IxUse.on) return vu_rgnl_alloc(&vu_rl_L_S_IxUse, b); return vu_lalloc_in(b); }
+static inline void vu_lf_L_S_IxUse(void *p, size_t b) { if (vu_rl_L_S_IxUse.on) vu_rgnl_free(&vu_rl_L_S_IxUse, p, b); else vu_lfree(p, b); }
+static inline void vu_lfi_L_S_IxUse(void *p, size_t b) { if (vu_rl_L_S_IxUse.on) vu_rgnl_free(&vu_rl_L_S_IxUse, p, b); else vu_lfree_in(p, b); }
+static inline void *vu_lg_L_S_IxUse(void *p, size_t ob, size_t nb, size_t used) { if (vu_rl_L_S_IxUse.on) return vu_rgnl_grow(&vu_rl_L_S_IxUse, p, ob, nb, used); return vu_lgrow(p, ob, nb, used); }
+/* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
+static inline void vu_lff_L_S_IxUse(void *p) { if (!vu_rl_L_S_IxUse.on) free(p); }
+#define VU_PRESIZE_L_S_IxUse(L, n) do { if (vu_rl_L_S_IxUse.on) vu_reserve_L_S_IxUse(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#define VU_RLON_L_S_IxUse (vu_rl_L_S_IxUse.on)
+#else
+#define vu_la_L_S_IxUse vu_lalloc
+#define vu_lai_L_S_IxUse vu_lalloc_in
+#define vu_lf_L_S_IxUse vu_lfree
+#define vu_lfi_L_S_IxUse vu_lfree_in
+#define vu_lg_L_S_IxUse vu_lgrow
+#define vu_lff_L_S_IxUse free
+#define VU_PRESIZE_L_S_IxUse VU_PRESIZE
+#define VU_RLON_L_S_IxUse 0
+#endif
+/* An index plus a nonnegative literal can only overflow upward.
+   Its unsigned sum then has the high bit set. Recover the precise
+   overflow or bounds error on the failing path. */
+static inline T_IxUse *vu_at_add_L_S_IxUse(L_S_IxUse *l, int64_t a, int64_t b, int add_line, int line) {
+    uint64_t i = (uint64_t)a + (uint64_t)b;
+    if (__builtin_expect(i >= (uint64_t)l->len, 0)) {
+        int64_t index = vu_add(a, b, add_line);
+        VU_OOB(index, l->len, line);
+    }
+    return &l->data[i];
+}
+static inline T_IxUse *vu_at_L_S_IxUse(L_S_IxUse *l, int64_t i, int line) {
+    /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:
+   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the
+   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break
+   (vu_len in the runtime; CHANGELOG "Round 14C"). Measured: no program slower for it. */
+static inline T_IxUse *vu_atn_L_S_IxUse(L_S_IxUse *l, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
+    return &l->data[i];
+}
+/* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */
+/* (const after the element type: for a list of pointers, the pointers are what's const) */
+static inline T_IxUse const *vu_vfat_L_S_IxUse(const L_S_IxUse *l, int64_t i, uint64_t *f) {
+    static T_IxUse const zero;
+    int in = (uint64_t)i < (uint64_t)l->len;
+    *f |= (uint64_t)!in;
+    return in ? &l->data[i] : &zero;
+}
+/* xs[a..b] (let part = xs[a..b]): the elements in place, read-only and never freed; the list it's
+   part of is frozen while the view lives. */
+static inline L_S_IxUse vu_view_L_S_IxUse(const L_S_IxUse *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_IxUse r = { .data = l->data ? l->data + a : NULL, .len = b - a, .cap = 0 };   /* (NULL + 0 is undefined) */
+    return r;
+}
+/* var part = xs[a..b]: a copy (plain values only, checked by the compiler). */
+static L_S_IxUse vu_sub_L_S_IxUse(const L_S_IxUse *l, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > l->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a list of length %lld", (long long)a, (long long)b, (long long)l->len);
+    L_S_IxUse r = {0};
+    if (b > a) {
+        r.data = (T_IxUse *)vu_la_L_S_IxUse((size_t)(b - a) * sizeof(T_IxUse));
+        memcpy(r.data, l->data + a, (size_t)(b - a) * sizeof(T_IxUse));
+        r.len = r.cap = b - a;
+    }
+    return r;
+}
+/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
+   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
+   many short lists; fasta is 17% better with it out of line, but still 21% better than before the
+   push was inlined. Static in every part of a split build too, not VU_ONCE: there the parts saw only
+   a declaration, so the C compiler could neither inline it nor tell what it leaves alone, as it can in
+   one file: made extern in one file, the two cost bench/pipeline 0.15G instructions) */
+static void vu_grow_L_S_IxUse(L_S_IxUse *l);
+static void vu_grow_L_S_IxUse(L_S_IxUse *l) {
+    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(T_IxUse) / 2)) vu_oom();
+    int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(T_IxUse));
+    T_IxUse *d = (T_IxUse *)vu_lg_L_S_IxUse(l->data, (size_t)l->cap * sizeof(T_IxUse), (size_t)c * sizeof(T_IxUse), (size_t)l->len * sizeof(T_IxUse));
+    l->data = d;
+    l->cap = c;
+}
+/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
+   sizes come from the free lists, but in one allocation. */
+static inline void vu_litres_L_S_IxUse(L_S_IxUse *l, int64_t n) {
+    int64_t c = VU_CAP0(sizeof(T_IxUse));
+    while (c < n) c *= 2;
+    l->data = (T_IxUse *)vu_lai_L_S_IxUse((size_t)c * sizeof(T_IxUse));
+    l->cap = c;
+}
+VU_ONCE void vu_reserve_L_S_IxUse(L_S_IxUse *l, int64_t n, int line);
+#ifndef VU_PART
+VU_ONCE void vu_reserve_L_S_IxUse(L_S_IxUse *l, int64_t n, int line) {
+    if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
+    if (n <= l->cap - l->len) return;
+    if (n > (int64_t)(PTRDIFF_MAX / sizeof(T_IxUse)) - l->len) vu_oom();
+    int64_t c = l->len + n;
+    T_IxUse *d = (T_IxUse *)vu_lg_L_S_IxUse(l->data, (size_t)l->cap * sizeof(T_IxUse), (size_t)c * sizeof(T_IxUse), (size_t)l->len * sizeof(T_IxUse));
+    l->data = d;
+    l->cap = c;
+}
+#endif
+static inline T_IxUse vu_pop_L_S_IxUse(L_S_IxUse *l, int line) {
+    if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
+    return l->data[--l->len];
+}
+static inline __attribute__((always_inline)) void vu_push_L_S_IxUse(L_S_IxUse *l, T_IxUse v) {
+    if (l->len == l->cap) vu_grow_L_S_IxUse(l);
+    l->data[l->len++] = v;
+}
+/* A push to the header a loop holds in a local (hdr_hold in c4_stmt.vu): the grow gets a copy, so the
+   local's address goes nowhere and it stays in registers, its length not read back from memory after
+   each store of an element, which a byte's store could have changed as far as the C compiler knows
+   (bench/lib/revcomp's 60-byte lines 2x faster). Not for every push: where the list lives in memory
+   anyway, the copy measured 3-7% more instructions (bench/intent/distinct, bench/strmap/dict). */
+static inline __attribute__((always_inline)) void vu_pushl_L_S_IxUse(L_S_IxUse *l, T_IxUse v) {
+    if (l->len == l->cap) { L_S_IxUse g = *l; vu_grow_L_S_IxUse(&g); *l = g; }
+    l->data[l->len++] = v;
+}
+/* var xs: [T] = [] made in a function and filled by pushes (lh_site in c4_stmt.vu; tokenizers, a line's
+   fields): its first buffer has the capacity the site's lists grew to before (*h, noted here), when
+   the thread's free list holds a buffer of that size, so most lists grow no more. The buffer is one
+   already freed, never new memory: while a site's lists are kept (pushed into a list of lists) the
+   free list of that size stays empty and each grows as before, so memory isn't worse. Taken at the
+   first push, so a list left empty takes nothing; out of line, so the function filling the list is
+   compiled as before (inlined, clang compiled bench/llm wordfreq's word loop differently). (Taken where the list is declared instead, Haiku's
+   calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
+   +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
+   tokens each, -11% instructions on top of the one-byte strings.) */
+__attribute__((noinline)) static void vu_growh_L_S_IxUse(L_S_IxUse *l, int64_t *h);
+__attribute__((noinline)) static void vu_growh_L_S_IxUse(L_S_IxUse *l, int64_t *h) {
+    int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
+    if (c > l->cap && !l->data) {
+#if defined(VU_RGN) && defined(VU_RGNL_L_S_IxUse)
+        if (!vu_rl_L_S_IxUse.on)
+#endif
+        {
+            void *p = vu_ltake((size_t)c * sizeof(T_IxUse));
+            if (p) { l->data = (T_IxUse *)p; l->cap = c; return; }
+        }
+    }
+    vu_grow_L_S_IxUse(l);
+    vu_lh_note(h, l->cap, sizeof(T_IxUse));
+}
+static inline __attribute__((always_inline)) void vu_pushh_L_S_IxUse(L_S_IxUse *l, T_IxUse v, int64_t *h) {
+    if (l->len == l->cap) vu_growh_L_S_IxUse(l, h);
+    l->data[l->len++] = v;
+}
+static inline __attribute__((always_inline)) void vu_pushlh_L_S_IxUse(L_S_IxUse *l, T_IxUse v, int64_t *h) {
+    if (l->len == l->cap) { L_S_IxUse g = *l; vu_growh_L_S_IxUse(&g, h); *l = g; }
+    l->data[l->len++] = v;
+}
+static L_S_IxUse vu_rep_L_S_IxUse(L_S_IxUse src, int64_t n, int line) {
+    L_S_IxUse r = {0};
+    if (n > 0 && src.len > 0) {
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_IxUse))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lf_L_S_IxUse(src.data, (size_t)src.cap * sizeof(T_IxUse));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
+        int64_t total = src.len * n;
+        r.data = (T_IxUse *)vu_la_L_S_IxUse((size_t)total * sizeof(T_IxUse));
+        r.len = r.cap = total;
+        if (src.len == 1) { T_IxUse v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }
+        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(T_IxUse));
+    }
+    vu_lf_L_S_IxUse(src.data, (size_t)src.cap * sizeof(T_IxUse));
+    return r;
+}
+/* The buffer's allocator: the runtime's free lists, or the region on for this list type (vu_rgnl in the
+   runtime; VU_RGNL_M is defined for a list type some region carves, see rgn_box in the compiler). Every
+   allocation, free and growth of this type's buffers goes through these, so one made in a region is
+   never handed to the free lists, nor one made outside it to the region. */
 #if defined(VU_RGN) && defined(VU_RGNL_L_S_PhCall)
 #define vu_rl_L_S_PhCall (vu_tl.rl_L_S_PhCall)
 static inline void *vu_la_L_S_PhCall(size_t b) { if (vu_rl_L_S_PhCall.on) return vu_rgnl_alloc(&vu_rl_L_S_PhCall, b); return vu_lalloc(b); }
@@ -50912,7 +51172,7 @@ static void drop_S_VIdx(T_VIdx *p) { drop_Str(&p->f_list); drop_Str(&p->f_name);
 static void drop_S_VScan(T_VScan *p) { drop_M3_StrBool(&p->f_decl); drop_M3_StrBool(&p->f_other); drop_L_Str(&p->f_callees); drop_L_S_VIdx(&p->f_idx); drop_M3_StrInt(&p->f_inc); drop_M3_StrInt(&p->f_dec); drop_M3_StrBool(&p->f_changed); drop_L_S_VAcc(&p->f_accs); drop_M3_StrBool(&p->f_refd); drop_M3_StrBool(&p->f_used); drop_M3_StrBool(&p->f_rowuse); drop_M3_IntInt(&p->f_inner); }
 static void drop_S_VAcc(T_VAcc *p) { drop_Str(&p->f_name); drop_Str(&p->f_op); drop_S_Node(&p->f_rhs); }
 static void drop_S_VSum(T_VSum *p) { drop_Str(&p->f_name); }
-static void drop_S_VPlan(T_VPlan *p) { drop_Str(&p->f_pre); drop_M3_IntStr(&p->f_ids); drop_M3_IntStr(&p->f_always); drop_L_Str(&p->f_eb); drop_M3_StrL_Int(&p->f_ebm); drop_Str(&p->f_alt_pre); drop_M3_IntStr(&p->f_alt_ids); }
+static void drop_S_VPlan(T_VPlan *p) { drop_Str(&p->f_pre); drop_M3_IntStr(&p->f_ids); drop_M3_IntStr(&p->f_always); drop_L_Str(&p->f_eb); drop_M3_StrL_Int(&p->f_ebm); drop_Str(&p->f_alt_pre); drop_M3_IntStr(&p->f_alt_ids); drop_Str(&p->f_ixn); }
 static void drop_S_RowKey(T_RowKey *p) { drop_Str(&p->f_base); drop_Str(&p->f_name); }
 static void drop_S_VRange(T_VRange *p) { drop_Str(&p->f_lo); drop_Str(&p->f_hi); }
 static void drop_S_IV(T_IV *p) { drop_L_Str(&p->f_deps); }
@@ -50920,6 +51180,8 @@ static void drop_S_RIdx(T_RIdx *p) { drop_Str(&p->f_cond); drop_L_Str(&p->f_deps
 static void drop_S_RCall(T_RCall *p) { drop_Str(&p->f_name); drop_Str(&p->f_key); drop_M3_IntStr(&p->f_marks); drop_L_Str(&p->f_deps); }
 static void drop_S_RCtx(T_RCtx *p) { drop_Str(&p->f_lv); drop_L_Str(&p->f_cdeps); drop_M3_IntStr(&p->f_marks); drop_M3_IntL_Str(&p->f_mdeps); drop_M3_StrStr(&p->f_guards); drop_L_S_RCall(&p->f_calls); drop_L_S_IV(&p->f_rets); drop_M3_IntBool(&p->f_dex); drop_M3_IntBool(&p->f_skip); drop_M3_StrBool(&p->f_divs); drop_M3_StrS_IV(&p->f_hyp); drop_M3_StrL_Str(&p->f_hdeps); drop_M3_StrBool(&p->f_viol); drop_M3_StrInt(&p->f_hseen); drop_M3_StrS_IV(&p->f_hval); drop_L_S_RIdx(&p->f_idx); drop_M3_StrS_IV(&p->f_ewrites); drop_M3_StrS_RIdx(&p->f_lmod); drop_M3_StrS_IV(&p->f_lits); drop_M3_StrBool(&p->f_flow); drop_M3_StrBool(&p->f_bound); drop_M3_StrBool(&p->f_lists); drop_M3_StrBool(&p->f_fixed); drop_M3_StrS_IV(&p->f_ebox); drop_M3_StrStr(&p->f_elist); drop_M3_StrInt(&p->f_eseen); drop_M3_StrBool(&p->f_ewide); drop_M3_IntInt(&p->f_mdepth); drop_M3_StrBool(&p->f_sflow); drop_M3_IntInt(&p->f_mu); }
 static void drop_S_EBox(T_EBox *p) { drop_Str(&p->f_key); drop_Str(&p->f_list); drop_Str(&p->f_sty); drop_Str(&p->f_scan); }
+static void drop_S_IxUse(T_IxUse *p) { drop_Str(&p->f_key); drop_Str(&p->f_pre); drop_Str(&p->f_cnt); drop_Str(&p->f_pc); drop_Str(&p->f_lim); drop_Str(&p->f_wl); drop_Str(&p->f_ls); }
+static void drop_S_IxScope(T_IxScope *p) { drop_L_Str(&p->f_names); drop_L_Int(&p->f_kinds); drop_L_S_Node(&p->f_vals); drop_L_Str(&p->f_uids); drop_M3_StrS_Node(&p->f_lo); drop_M3_StrS_Node(&p->f_hi); drop_M3_StrBool(&p->f_incl); drop_M3_StrBool(&p->f_odd); drop_Str(&p->f_top); drop_Str(&p->f_ta); drop_Str(&p->f_tb); }
 static void drop_S_Chase(T_Chase *p) { drop_L_Str(&p->f_pnames); drop_L_Str(&p->f_ptys); drop_L_Str(&p->f_vnames); drop_L_Str(&p->f_vtys); drop_L_S_Node(&p->f_vinit); drop_S_Node(&p->f_cond); drop_S_Node(&p->f_wbody); drop_S_Node(&p->f_ret); drop_S_Node(&p->f_step); }
 static void drop_S_CSite(T_CSite *p) { drop_S_Node(&p->f_call); drop_Str(&p->f_fname); drop_L_S_Node(&p->f_args); }
 static void drop_S_GPlan(T_GPlan *p) { drop_L_Str(&p->f_xs); drop_L_Str(&p->f_ix); drop_L_Str(&p->f_off); drop_L_Int(&p->f_kind); drop_L_Str(&p->f_what); drop_L_Str(&p->f_zs); drop_L_Bool(&p->f_zbits); drop_L_Str(&p->f_nlw); }
@@ -51491,6 +51753,17 @@ VU_ONCE void vu_freeitems_L_S_EBox(void *v, int64_t n) { vu_dropitems_L_S_EBox((
 VU_ONCE void drop_L_S_EBox(L_S_EBox *p);
 #ifndef VU_PART
 VU_ONCE void drop_L_S_EBox(L_S_EBox *p) { if (!p->data) return; vu_dropitems_L_S_EBox(p->data, p->len); vu_lfi_L_S_EBox(p->data, (size_t)p->cap * sizeof(T_EBox)); }
+#endif
+static inline L_S_IxUse vu_spare_take_L_S_IxUse(L_S_IxUse *s) { L_S_IxUse r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static void vu_dropitems_L_S_IxUse(T_IxUse *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_IxUse(&d[i]); }
+static inline void vu_spare_put_L_S_IxUse(L_S_IxUse *s, L_S_IxUse *x) { if (!x->data) return; vu_dropitems_L_S_IxUse(x->data, x->len); size_t b = (size_t)x->cap * sizeof(T_IxUse); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(T_IxUse) >= b / 4)) { s->data = x->data; s->len = 0; s->cap = x->cap; return; } vu_lfi_L_S_IxUse(x->data, b); }
+VU_ONCE void vu_freeitems_L_S_IxUse(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeitems_L_S_IxUse(void *v, int64_t n) { vu_dropitems_L_S_IxUse((T_IxUse *)v, n); vu_lff_L_S_IxUse(v); }
+#endif
+VU_ONCE void drop_L_S_IxUse(L_S_IxUse *p);
+#ifndef VU_PART
+VU_ONCE void drop_L_S_IxUse(L_S_IxUse *p) { if (!p->data) return; vu_dropitems_L_S_IxUse(p->data, p->len); vu_lfi_L_S_IxUse(p->data, (size_t)p->cap * sizeof(T_IxUse)); }
 #endif
 static inline L_S_PhCall vu_spare_take_L_S_PhCall(L_S_PhCall *s) { L_S_PhCall r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
 static void vu_dropitems_L_S_PhCall(T_PhCall *d, int64_t n) { for (int64_t i = 0; i < n; i++) drop_S_PhCall(&d[i]); }
@@ -180185,4 +180458,4 @@ VU_FN VU_CLONE T_CV fn_ce_expr(T_G *restrict v_g, T_CEs *restrict v_s, T_Node *r
     #line 17036 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2002173679 */
+#include "vuc_seed_tail.h" /* 4134576678 */

@@ -1,0 +1,26 @@
+# attack: indexes that are the elements of a list of lists (for w in adj[u]: seen[w]), into a list of the function and one made on every pass: every row tested once before the loop
+# expect: output 690236
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("40")
+  let m = v("300")
+  var adj: [[Int]] = []
+  for i in 0..n: adj.push([])
+  var x = v("11")
+  for e in 0..m:
+    x = (x * 1103515245 + 12345) % 2147483648
+    let u = x / 65536 % n
+    x = (x * 1103515245 + 12345) % 2147483648
+    adj[u].push(x / 65536 % n)
+  var val = [1] * n
+  var t = 0
+  for round in 0..5:
+    var seen = [0] * n
+    for u in 0..n:
+      for w in adj[u]:
+        seen[w] += val[u]
+        val[w] = (val[w] + seen[w] + round) % 1009
+    for u in 0..n: t = (t * 31 + val[u] + seen[u]) % 1000003
+  print("{t}")
