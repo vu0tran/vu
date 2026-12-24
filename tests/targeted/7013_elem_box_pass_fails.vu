@@ -1,0 +1,18 @@
+# attack: one element past the range the proofs took, in sums that don't overflow: the pass before the loop finds it, the copy with the loop's other proofs runs, and the result is the same
+# expect: output 845505
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("50")
+  var xs: [Int] = []
+  var x = v("31")
+  for i in 0..n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x % 100000)
+  xs[20] = v("4000000000000000000")
+  var t = 0
+  for s in 0..4:
+    for i in 0..n - 1:
+      t = (xs[i] / 4 + xs[i + 1] / 4 + xs[(i * 7) % n] / 2 + t) % 1000003
+  print("{t}")
