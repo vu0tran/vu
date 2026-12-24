@@ -5904,7 +5904,10 @@ static inline __attribute__((always_inline)) int64_t vu_nat(const void *p, unsig
    Bytes: a product is at most 2^14, kept in 16 bits and added into 32-bit lanes, two a step, so 2^14
    steps stay within 2^29 a lane. Two bytes times two can pass 2^30: added into 64-bit lanes.
    (classify of bench/field, 48 elements a call: 92 instructions a call with the plain loop, which
-   clang makes 32 at a time with an 8-wide loop after it, and about 45 with this) */
+   clang makes 32 at a time with an 8-wide loop after it, and about 45 with this)
+   Inlined where the C compiler chooses, the widths constants at each call: as one function for each
+   pair of widths, never inlined, classify ran 6% more instructions (304.9M for 287.6M), and a
+   program with 120 calls was no smaller (521 KB either way: its size was the loop's copies). */
 static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsigned wb, int64_t n) {
     int64_t sum = 0, i = 0;
 #if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__

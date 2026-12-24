@@ -1,0 +1,372 @@
+# Programs whose loops read an [Int] in runs, one element after the next, under loops worth threads
+# (nl_run_form in compiler/c4_stmt.vu), and sums of products of such runs (ndot_code, the runtime's
+# vu_ndot): each is built by the compiler under test and by a reference compiler, and both must print
+# and end the same on every input, on one thread and on four. The inputs hold values at the edges of
+# 1, 2, 4 and 8 bytes, run lengths around the kernel's 16- and 8-wide steps and past its blocks,
+# sums that leave an Int, and counts that send the reads past the list's end.
+#   nrun_gen.py OUT        writes OUT/NAME.vu and OUT/inputs.txt
+import sys, os, random
+
+PARSE = '''  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let d = a[0]
+  let h = a[1]
+  let r = a[2]
+  let s0 = a[3]
+  let w0 = 4
+  let x0 = 4 + d * h
+'''
+MIX = '''    for j in 0..h: total = (total * 31 + out[j] % 1000003) % 1000000007
+'''
+def prog(body, pre=""):
+    return pre + "fn main(os: Os) throws:\n" + PARSE + body
+
+P = {}
+# the plain shape: a layer of dot products
+P["a_layer"] = prog('''  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''')
+P["a_minus"] = P["a_layer"].replace("sum += a[w0", "sum -= a[w0")
+P["a_swapped"] = P["a_layer"].replace("a[w0 + j * d + i] * a[x0 + row * d + i]", "a[x0 + row * d + i] * a[w0 + j * d + i]")
+P["a_ctr_left"] = P["a_layer"].replace("a[w0 + j * d + i] * a[x0 + row * d + i]", "a[i + (w0 + j * d)] * a[i + (x0 + row * d)]")
+P["a_square"] = P["a_layer"].replace("a[w0 + j * d + i] * a[x0 + row * d + i]", "a[x0 + row * d + i] * a[x0 + row * d + i]")
+P["a_inclusive"] = P["a_layer"].replace("for i in 0..d: sum", "for i in 0..=d - 1: sum")
+P["a_from_one"] = P["a_layer"].replace("for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]", "for i in 1..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i - 1]")
+P["a_bare_ctr"] = prog('''  var total = s0
+  for row in 0..r:
+    var sum = 0
+    for i in 0..d: sum += a[i] * a[i]
+    total = (total + sum % 1000003 + row) % 1000000007
+  print("{total}")
+''')
+# a sum, a search, and a form no loop is around
+P["b_sum"] = prog('''  var total = s0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = 0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      total += sum % 1000003
+  print("{total}")
+''')
+P["b_find"] = prog('''  var found = -1
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      if sum > 1000 and found < 0:
+        found = row * h + j
+  print("{found}")
+''')
+P["b_top"] = prog('''  var out = [0] * h
+  var total = 0
+  for j in 0..h:
+    var sum = s0
+    for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + i]
+    out[j] = sum
+''' + MIX.replace("    for", "  for") + '''  print("{total} {r}")
+''')
+P["b_top_twice"] = prog('''  var out = [0] * h
+  var total = 0
+  for j in 0..h:
+    var sum = s0
+    for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + i]
+    out[j] = sum
+''' + MIX.replace("    for", "  for") + '''  a[0] = total * 65537
+  a.push(total * 4294967311)
+  for j in 0..h:
+    var sum = s0
+    for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + i]
+    out[j] = sum
+''' + MIX.replace("    for", "  for") + '''  print("{total} {r} {a[0]} {a[a.len - 1]}")
+''')
+# other lists beside it: copied runs, a bias, more lists than a loop gets copies for
+P["c_two_lists"] = prog('''  var w: [Int] = []
+  for k in 0..d * h: w.push(a[w0 + k])
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += w[j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''')
+P["c_four_lists"] = prog('''  var w: [Int] = []
+  for k in 0..d * h: w.push(a[w0 + k])
+  var x: [Int] = []
+  for k in 0..d * r: x.push(a[x0 + k])
+  var b: [Int] = []
+  for k in 0..h: b.push(a[w0 + k] * 3)
+  var c: [Int] = []
+  for k in 0..h: c.push(k * 70000 - 5)
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0 + b[j] - c[j]
+      for i in 0..d: sum += w[j * d + i] * x[row * d + i]
+      for i in 0..d: sum += a[w0 + j * d + i] * x[row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''')
+P["c_rep_lists"] = prog('''  var w = [0] * (d * h)
+  for k in 0..d * h: w[k] = a[w0 + k]
+  var x = [0] * (d * r)
+  for k in 0..d * r: x[k] = a[x0 + k]
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += w[j * d + i] * x[row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''')
+P["c_second_layer"] = prog('''  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = min(127, max(0, sum / 32))
+    var best = -1000000000
+    for j in 0..r:
+      var sum = 0
+      for i in 0..h: sum += out[i] * a[x0 + j * d + i % (d + 1)]
+      if sum > best: best = sum
+    total = (total * 31 + best % 1000003) % 1000000007
+  print("{total}")
+''')
+# values the compiler can bound: lists kept at a fixed width
+P["d_fixed_signed"] = prog('''  var w = [0] * (d * h)
+  for k in 0..d * h: w[k] = a[w0 + k] % 100
+  var x = [0] * (d * r)
+  for k in 0..d * r: x[k] = a[x0 + k] % 30000
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += w[j * d + i] * x[row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''')
+P["d_fixed_unsigned"] = P["d_fixed_signed"].replace("a[w0 + k] % 100", "a[w0 + k] % 100 + 100").replace("a[x0 + k] % 30000", "a[x0 + k] % 30000 + 30000")
+# what the rule must leave alone, or handle another way
+P["e_written_around"] = prog('''  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    a[3] = row
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total} {a[3]}")
+''')
+P["e_passed"] = prog('''  var out = [0] * h
+  var total = first(a)
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''', pre='''fn first(xs: [Int]) -> Int:
+  var t = 0
+  for i in 0..min(xs.len, 4): t += xs[i] % 1000
+  return t
+
+''')
+P["e_strided"] = P["a_layer"].replace("a[w0 + j * d + i] * a[x0 + row * d + i]", "a[w0 + j * d + i] * a[x0 + (row * d + i * 2) % (d + 1)]")
+P["e_two_statements"] = P["a_layer"].replace('''      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+''', '''      var n = 0
+      for i in 0..d:
+        sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+        n += 1
+      sum += n
+''')
+P["e_scalar"] = P["a_layer"].replace("a[w0 + j * d + i] * a[x0 + row * d + i]", "a[w0 + j * d + i] * (row + 2)")
+P["e_elem_acc"] = P["a_layer"].replace('''      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+''', '''      out[j] = s0
+      for i in 0..d: out[j] += a[w0 + j * d + i] * a[x0 + row * d + i]
+''')
+P["e_while"] = P["a_layer"].replace('''      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+''', '''      var i = 0
+      while i < d:
+        sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+        i += 1
+''')
+P["e_each"] = prog('''  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for v in a: sum += v % 7
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''')
+P["e_in_fn"] = '''fn score(text: Str) -> Int:
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s) else 0)
+  let d = a[0]
+  let h = a[1]
+  let r = a[2]
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = a[3]
+      for i in 0..d: sum += a[4 + j * d + i] * a[4 + d * h + row * d + i]
+      out[j] = sum
+    for j in 0..h: total = (total * 31 + out[j] % 1000003) % 1000000007
+  return total
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  print("{score(text)}")
+'''
+P["e_len_bound"] = prog('''  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..a.len - (x0 + row * d): sum += a[w0 + i] * a[x0 + row * d + i]
+      out[j] = sum + j
+''' + MIX + '''  print("{total}")
+''')
+
+# the lists read in runs are brought to one width before the loop (nl_versions): three of them,
+# another kept narrow that the loop reads outside its parallel form, and the lists used after
+P["f_three_runs"] = prog('''  var w: [Int] = []
+  for k in 0..d * h: w.push(a[w0 + k])
+  var x: [Int] = []
+  var y: [Int] = []
+  for k in 0..d * r:
+    x.push(a[x0 + k])
+    y.push(a[x0 + k] / 3 + a[w0 + k % (d * h + 1)] * 2)
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += w[j * d + i] * x[row * d + i]
+      for i in 0..d: sum -= w[j * d + i] * y[row * d + i]
+      for i in 0..d: sum += y[row * d + i] * x[row * d + i]
+      out[j] = sum
+''' + MIX + '''  print("{total}")
+''')
+P["f_run_and_plain"] = prog('''  var w: [Int] = []
+  for k in 0..d * h: w.push(a[w0 + k])
+  var tags: [Int] = []
+  for k in 0..r: tags.push(a[x0 + k * d] * 5)
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += w[j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+    total = (total + tags[row] % 1000) % 1000000007
+''' + MIX + '''  print("{total}")
+''')
+P["f_used_after"] = prog('''  var w: [Int] = []
+  for k in 0..d * h: w.push(a[w0 + k])
+  var x: [Int] = []
+  for k in 0..d * r: x.push(a[x0 + k])
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += w[j * d + i] * x[row * d + i]
+      out[j] = sum
+''' + MIX + '''  w.push(total)
+  x.push(-total)
+  w[0] = w[0] / 2
+  var check = 0
+  for k in 0..w.len: check = (check * 7 + w[k] % 1000) % 1000000007
+  for k in 0..x.len: check = (check * 7 + x[k] % 1000) % 1000000007
+  for j in 0..min(h, 2):
+    var sum = 0
+    for i in 0..d: sum += w[j * d + i] * x[i]
+    check = (check + sum % 1000) % 1000000007
+  print("{total} {check} {w[w.len - 1]} {x[x.len - 1]}")
+''')
+P["f_two_forms"] = prog('''  var w: [Int] = []
+  for k in 0..d * h: w.push(a[w0 + k])
+  var out = [0] * h
+  var back = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += w[j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+    for j in 0..h:
+      var sum = 0
+      for i in 0..d: sum += w[j * d + i] * w[(h - 1 - j) * d + i]
+      back[j] = sum
+''' + MIX + '''    for j in 0..h: total = (total * 31 + back[j] % 1000003) % 1000000007
+  print("{total}")
+''')
+
+def cls(name, rng):
+    E = {
+        "c8": lambda: rng.randrange(-128, 128),
+        "c8e": lambda: rng.choice([-128, 127, 0, -1, 1, -128, 127]),
+        "c9": lambda: rng.choice([-129, 128, 255, 256, 3, -4]),
+        "c16e": lambda: rng.choice([-32768, 32767, -32768, 12, -7]),
+        "c17": lambda: rng.choice([32768, -32769, 65535, 65536, 1]),
+        "c32e": lambda: rng.choice([-2147483648, 2147483647, 5, -6]),
+        "c33": lambda: rng.choice([2147483648, -2147483649, 4294967296, 2]),
+        "c62": lambda: rng.choice([1 << 62, -(1 << 62), (1 << 62) - 1, 0, 0, 0]),
+        "c63": lambda: rng.choice([(1 << 63) - 1, -(1 << 63) + 1, 1, 0]),
+    }
+    return E[name]
+
+def line(d, h, r, s0, wc, xc, rng, tail=()):
+    w, x = cls(wc, rng), cls(xc, rng)
+    return " ".join(str(v) for v in [d, h, r, s0] + [w() for _ in range(max(d, 0) * max(h, 0))] + [x() for _ in range(max(d, 0) * max(r, 0))] + list(tail))
+
+def inputs():
+    rng = random.Random(20261224)
+    out = []
+    shapes = [(0, 2, 2), (1, 3, 2), (7, 2, 3), (8, 2, 2), (15, 2, 2), (16, 2, 2), (17, 3, 2), (31, 2, 2), (32, 2, 2), (33, 2, 2), (48, 4, 3), (100, 3, 2)]
+    same = ["c8", "c8e", "c9", "c16e", "c17", "c32e", "c33", "c62", "c63"]
+    mixed = [("c8", "c16e"), ("c16e", "c8"), ("c8e", "c17"), ("c8", "c62")]
+    for d, h, r in shapes:
+        for c in same: out.append(line(d, h, r, 0, c, c, rng))
+        for wc, xc in mixed: out.append(line(d, h, r, 0, wc, xc, rng))
+        # all in a byte, but for one value after the data, or the first sum's start
+        out.append(line(d, h, r, 0, "c8", "c8", rng, tail=[1 << 40]))
+        out.append(line(d, h, r, (1 << 63) - 1, "c8e", "c8e", rng))
+        out.append(line(d, h, r, -(1 << 62), "c16e", "c16e", rng))
+    # counts that send the reads past the end, or below 0; too few words
+    out += ["", "5", "5 2", "5 2 2", "3 2 2 0 1 2 3", line(4, 2, 2, 0, "c8", "c8", rng).rsplit(" ", 3)[0],
+            "-3 2 2 0 1 2 3 4 5 6", "4 -1 2 0 1 2 3 4 5 6 7 8 9", "4 2 9 0 " + " ".join(str(i % 5) for i in range(20)),
+            "1099511627776 1099511627776 3 0 1 2 3", "4611686018427387904 4 2 0 1 2 3", "9223372036854775807 9223372036854775807 2 0 1 2"]
+    # enough work for the chunks to go to the pool
+    out.append(line(64, 512, 24, 0, "c8", "c8", rng))
+    out.append(line(64, 512, 24, 0, "c16e", "c8", rng))
+    # past the kernel's blocks of 2^15 and 2^18 elements, every product the largest a byte gives
+    out.append(" ".join(["262200 1 1 0"] + ["-128"] * (2 * 262200)))
+    out.append(" ".join(["70001 1 2 0"] + ["-32768"] * 70001 + ["32767"] * 140002))
+    return out
+
+if __name__ == "__main__":
+    o = sys.argv[1]
+    os.makedirs(o, exist_ok=True)
+    for n, src in P.items(): open(os.path.join(o, n + ".vu"), "w").write(src)
+    ins = inputs()
+    open(os.path.join(o, "inputs.txt"), "w").write("\n".join(ins) + "\n")
+    print(f"{len(P)} programs, {len(ins)} inputs")

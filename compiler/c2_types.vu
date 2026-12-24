@@ -25,7 +25,7 @@ type Var:
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
-  nlrun: Bool = false   # ... one that loops worth threads read in runs (nl_run): at one width where they start
+  nlrun: Bool = false   # ... one that loops worth threads read in runs (nl_run_form): at one width wherever a loop with a parallel form beside it starts (nl_run_steady)
   lh: Str = ""   # var xs: [T] = [] filled by pushes: the C static holding its site's capacity hint (lh_site)
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
   pdrop: Str = ""   # a [Str] of views, or a struct holding one in a field: "flag|path" (the field's C path,

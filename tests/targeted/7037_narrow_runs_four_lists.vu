@@ -1,0 +1,35 @@
+# attack: two lists read in runs, of 1 and 2 bytes an element, and two read once a pass: the first two are brought to one width and the loop copied for it, the others stay at 8 bytes an element, and its passes still go to threads
+# expect: output 97327258
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let d = v("20")
+  let h = v("6")
+  let r = v("4")
+  var w: [Int] = []
+  var xs: [Int] = []
+  var b: [Int] = []
+  var c: [Int] = []
+  let span = v("256")
+  var x = v("11")
+  for k in 0..d * h:
+    x = (x * 1103515245 + 12345) % 2147483648
+    w.push(x / 65536 % span - 128)
+  for k in 0..d * r:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x / 65536 % (span * 234) - 30000)
+  for k in 0..h:
+    x = (x * 1103515245 + 12345) % 2147483648
+    b.push(x % span * 3 - 7)
+    c.push(x % span * 70000 - 5)
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = b[j] - c[j]
+      for i in 0..d: sum += w[j * d + i] * xs[row * d + i]
+      for i in 0..d: sum += xs[row * d + i] * xs[row * d + i]
+      out[j] = sum
+    for j in 0..h: total = (total * 31 + abs(out[j])) % 1000000007
+  print("{total}")

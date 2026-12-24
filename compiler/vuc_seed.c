@@ -5905,7 +5905,10 @@ static inline __attribute__((always_inline)) int64_t vu_nat(const void *p, unsig
    Bytes: a product is at most 2^14, kept in 16 bits and added into 32-bit lanes, two a step, so 2^14
    steps stay within 2^29 a lane. Two bytes times two can pass 2^30: added into 64-bit lanes.
    (classify of bench/field, 48 elements a call: 92 instructions a call with the plain loop, which
-   clang makes 32 at a time with an 8-wide loop after it, and about 45 with this) */
+   clang makes 32 at a time with an 8-wide loop after it, and about 45 with this)
+   Inlined where the C compiler chooses, the widths constants at each call: as one function for each
+   pair of widths, never inlined, classify ran 6% more instructions (304.9M for 287.6M), and a
+   program with 120 calls was no smaller (521 KB either way: its size was the loop's copies). */
 static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsigned wb, int64_t n) {
     int64_t sum = 0, i = 0;
 #if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -15002,10 +15005,11 @@ VU_FN bool fn_bits_reads(T_Node *restrict v_e, vu_str *restrict v_name, bool v_i
 VU_FN bool fn_nl_init(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN bool fn_nl_is(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN VU_CLONE bool fn_nl_uses(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_name);
-VU_FN bool fn_nl_run_reads(T_Node *restrict v_e, vu_str *restrict v_name, vu_str *restrict v_ctr, int64_t *restrict v_n);
+VU_FN bool fn_nl_run_reads(T_Node *restrict v_e, vu_str *restrict v_name, vu_str *restrict v_ctr, vu_str *restrict v_top, int64_t *restrict v_n);
 VU_FN bool fn_nl_assigns(T_Node *restrict v_e, vu_str *restrict v_c);
 VU_FN bool fn_nl_run_form(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN bool fn_nl_run_in(T_Node *restrict v_e, vu_str *restrict v_name);
+VU_FN bool fn_nl_pm_in(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN bool fn_nl_run_steady(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN bool fn_nl_par_reads(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN vu_str fn_nl_swap_other(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_name);
@@ -15404,6 +15408,7 @@ VU_FN vu_str fn_dot_ptr(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restri
 VU_FN vu_str fn_dot_code(T_G *restrict v_g, T_Node *restrict v_n, T_VScan *restrict v_s, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb);
 VU_FN vu_str fn_ndot_ptr(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_ctr, vu_str *restrict v_cn, vu_str *restrict v_ta);
 VU_FN vu_str fn_ndot_code(T_G *restrict v_g, T_Node *restrict v_n, T_VScan *restrict v_s, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb);
+VU_FN void fn_ndot_note(T_G *restrict v_g, vu_str *restrict v_nd);
 VU_FN VU_CLONE bool fn_vcopies(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_header, vu_str *restrict v_cn, T_Snap *restrict v_before, T_VPlan *restrict v_plan, T_VScan *restrict v_s, vu_str *restrict v_ta, vu_str *restrict v_tb, T_Loop *restrict v_lp);
 VU_FN VU_CLONE int64_t fn_fold_term(T_G *restrict v_g, vu_str *restrict v_name, T_Node *restrict v_rhs);
 VU_FN bool fn_fold_assign(T_G *restrict v_g, T_Node *restrict v_n);
@@ -180541,4 +180546,4 @@ VU_FN VU_CLONE T_CV fn_ce_expr(T_G *restrict v_g, T_CEs *restrict v_s, T_Node *r
     #line 17039 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1483481477 */
+#include "vuc_seed_tail.h" /* 1839935620 */
