@@ -1,0 +1,10 @@
+# attack: an overflowing local index cannot be rescued by a cancelling offset
+# expect: panic integer overflow
+fn main():
+  let xs = [1,2,3]
+  let stride = 4611686018427387904
+  var s = 0
+  for i in 1..3:
+    let p = i * stride
+    s += xs[p - p]
+  print("{s}")

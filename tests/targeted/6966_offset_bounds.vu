@@ -1,0 +1,6 @@
+# attack: a negative index after the addition must retain its signed diagnostic
+# expect: panic index -1 out of bounds for a list of length 2
+fn at(xs: [Int], i: Int) -> Int:
+  return xs[i+2]
+fn main():
+  print("{at([4,5], -3)}")

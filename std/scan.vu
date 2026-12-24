@@ -1,6 +1,10 @@
 # scan: compact batch input for programs whose input is whitespace-separated integers.
 
 # Read standard input to its end and parse every whitespace-separated field as an Int.
+# (A loop of pushes right after the read, not a list built in one expression: in this shape the
+# fields are converted while the input is still arriving.)
 fn ints(os: Os) -> [Int] throws:
   let text = os.read_stdin()?
-  return [int(word)? for word in text.split()]
+  var out: [Int] = []
+  for word in text.split(): out.push(int(word)?)
+  return out

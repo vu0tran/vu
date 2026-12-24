@@ -1,0 +1,10 @@
+import data
+type Sale:
+  store, amount: Int
+  paid: Bool
+fn main():
+  var rows: [Sale] = []
+  for i in 0..arg(1, 500000):
+    rows.push(Sale((i * 131) % 9371, i % 113 - 51, i % 11 == 3))
+  let result = data.top_sums(rows, 10, .paid, .store, .amount)
+  for i in 0..result.keys.len: print("{result.keys[i]} {result.vals[i]}")

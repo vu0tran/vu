@@ -1,0 +1,6 @@
+# attack: adding a positive literal overflows before bounds checking
+# expect: panic integer overflow
+fn at(xs: [Int], i: Int) -> Int:
+  return xs[2+i]
+fn main():
+  print("{at([1], 9223372036854775807)}")

@@ -1,0 +1,9 @@
+# attack: signed products, wide values that fit, and exact replay from the starting value
+# expect: output -152 4294967278 -9223372036854775801
+fn calc(xs: [Int], ys: [Int], initial: Int) -> Int:
+  var s = initial
+  for i in 0..xs.len: s += xs[i] * ys[i]
+  return s
+
+fn main():
+  print("{calc([3,-4,17], [-20,12,-3], 7)} {calc([4294967301,0,-3], [1,-2,10], 7)} {calc([-9223372036854775807 - 1], [1], 7)}")

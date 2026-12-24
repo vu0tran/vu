@@ -1,0 +1,13 @@
+# attack: a decreasing local index with an offset in a stepped loop and an empty range
+# expect: output 95
+fn read(xs: [Int], stop: Int, stride: Int) -> Int:
+  var s = 0
+  for i in 1..=stop by 2:
+    let p = 19 - i * stride
+    s += xs[p] + xs[p + 1]
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..20: xs.push(i)
+  print("{read(xs, 9, 2) + read(xs, -1, 1000)}")

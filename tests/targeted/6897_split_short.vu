@@ -1,0 +1,9 @@
+# attack: short input with a missing word must fail at the original subscript and report the actual length
+# expect: panic index 3 out of bounds for a list of length 2
+fn read(text: Str) -> Str:
+  var source = text + ""
+  let words = source.split()
+  source = ""
+  return words[3] + words[0] + source
+fn main():
+  print(read("abc def"))

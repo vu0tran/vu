@@ -1,0 +1,5352 @@
+{
+ "corpus": "5c3d3e8444aed83cdf66fb3912c911cea8eee4df",
+ "trials": 15,
+ "before": "8d74cf4d80db99ac78d9ff49df187ac91a81e7d2",
+ "after": "b010bd8ba2720941f0facc48ec325fa2b3544e88",
+ "platform": "Linux-7.0.0-1020-azure-aarch64-with-glibc2.39",
+ "arch": "aarch64",
+ "cpus": 4,
+ "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+ "cases": {
+  "arena": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 11771894,
+      "cpu_ns": 8917000,
+      "sys_ns": 1981000,
+      "switches": 150
+     },
+     {
+      "wall_ns": 9662660,
+      "cpu_ns": 8879000,
+      "sys_ns": 4933000,
+      "switches": 138
+     },
+     {
+      "wall_ns": 9927285,
+      "cpu_ns": 9118000,
+      "sys_ns": 4559000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 10156085,
+      "cpu_ns": 9355000,
+      "sys_ns": 0,
+      "switches": 141
+     },
+     {
+      "wall_ns": 9915754,
+      "cpu_ns": 9097000,
+      "sys_ns": 2274000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 9881664,
+      "cpu_ns": 9022000,
+      "sys_ns": 2005000,
+      "switches": 146
+     },
+     {
+      "wall_ns": 10727647,
+      "cpu_ns": 8798000,
+      "sys_ns": 1759000,
+      "switches": 144
+     },
+     {
+      "wall_ns": 9671945,
+      "cpu_ns": 8868000,
+      "sys_ns": 3547000,
+      "switches": 140
+     },
+     {
+      "wall_ns": 10012454,
+      "cpu_ns": 9142000,
+      "sys_ns": 3657000,
+      "switches": 146
+     },
+     {
+      "wall_ns": 9812569,
+      "cpu_ns": 8904000,
+      "sys_ns": 3816000,
+      "switches": 150
+     },
+     {
+      "wall_ns": 10800267,
+      "cpu_ns": 8914000,
+      "sys_ns": 2674000,
+      "switches": 138
+     },
+     {
+      "wall_ns": 9988810,
+      "cpu_ns": 9141000,
+      "sys_ns": 4063000,
+      "switches": 144
+     },
+     {
+      "wall_ns": 10089480,
+      "cpu_ns": 9290000,
+      "sys_ns": 1032000,
+      "switches": 141
+     },
+     {
+      "wall_ns": 10164829,
+      "cpu_ns": 9364000,
+      "sys_ns": 3121000,
+      "switches": 139
+     },
+     {
+      "wall_ns": 9910469,
+      "cpu_ns": 9086000,
+      "sys_ns": 4543000,
+      "switches": 143
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 9233730,
+      "cpu_ns": 8971000,
+      "sys_ns": 2990000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 8942630,
+      "cpu_ns": 8861000,
+      "sys_ns": 1969000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 8789222,
+      "cpu_ns": 8677000,
+      "sys_ns": 1928000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 10214841,
+      "cpu_ns": 8729000,
+      "sys_ns": 1091000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 8994149,
+      "cpu_ns": 8883000,
+      "sys_ns": 3948000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 8896308,
+      "cpu_ns": 8572000,
+      "sys_ns": 2857000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 8799400,
+      "cpu_ns": 8461000,
+      "sys_ns": 1880000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 9207941,
+      "cpu_ns": 9104000,
+      "sys_ns": 2023000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 9393150,
+      "cpu_ns": 8692000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 9249376,
+      "cpu_ns": 8569000,
+      "sys_ns": 2856000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 9177125,
+      "cpu_ns": 9082000,
+      "sys_ns": 3027000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 9292230,
+      "cpu_ns": 8916000,
+      "sys_ns": 2972000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 9725539,
+      "cpu_ns": 9052000,
+      "sys_ns": 3621000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 8972949,
+      "cpu_ns": 8895000,
+      "sys_ns": 2965000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 9546713,
+      "cpu_ns": 8398000,
+      "sys_ns": 3149000,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 12136739,
+      "cpu_ns": 11294000,
+      "sys_ns": 1026000,
+      "switches": 152
+     },
+     {
+      "wall_ns": 11899691,
+      "cpu_ns": 11046000,
+      "sys_ns": 3682000,
+      "switches": 153
+     },
+     {
+      "wall_ns": 11743108,
+      "cpu_ns": 10870000,
+      "sys_ns": 2174000,
+      "switches": 152
+     },
+     {
+      "wall_ns": 12124923,
+      "cpu_ns": 11229000,
+      "sys_ns": 3743000,
+      "switches": 152
+     },
+     {
+      "wall_ns": 12034296,
+      "cpu_ns": 11148000,
+      "sys_ns": 2229000,
+      "switches": 153
+     },
+     {
+      "wall_ns": 11706871,
+      "cpu_ns": 10854000,
+      "sys_ns": 3256000,
+      "switches": 151
+     },
+     {
+      "wall_ns": 12216737,
+      "cpu_ns": 11363000,
+      "sys_ns": 3099000,
+      "switches": 151
+     },
+     {
+      "wall_ns": 12162734,
+      "cpu_ns": 11214000,
+      "sys_ns": 2039000,
+      "switches": 152
+     },
+     {
+      "wall_ns": 12117040,
+      "cpu_ns": 11256000,
+      "sys_ns": 2046000,
+      "switches": 154
+     },
+     {
+      "wall_ns": 11805654,
+      "cpu_ns": 10919000,
+      "sys_ns": 2978000,
+      "switches": 153
+     },
+     {
+      "wall_ns": 12113223,
+      "cpu_ns": 11285000,
+      "sys_ns": 2821000,
+      "switches": 150
+     },
+     {
+      "wall_ns": 12118111,
+      "cpu_ns": 11298000,
+      "sys_ns": 3081000,
+      "switches": 147
+     },
+     {
+      "wall_ns": 11806482,
+      "cpu_ns": 10960000,
+      "sys_ns": 3653000,
+      "switches": 151
+     },
+     {
+      "wall_ns": 11767876,
+      "cpu_ns": 10930000,
+      "sys_ns": 1987000,
+      "switches": 151
+     },
+     {
+      "wall_ns": 12017507,
+      "cpu_ns": 11203000,
+      "sys_ns": 3055000,
+      "switches": 151
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     79356287,
+     79344019,
+     79412601,
+     79348213,
+     79455194
+    ],
+    "vu_after": [
+     79606784,
+     79630963,
+     79701535,
+     79736949,
+     79648136
+    ],
+    "rust": [
+     124460687,
+     124335209,
+     124280426,
+     124339431,
+     124380695
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     10375168,
+     10375168,
+     10375168,
+     10113024,
+     10375168
+    ],
+    "vu_after": [
+     10379264,
+     10313728,
+     10379264,
+     10379264,
+     10379264
+    ],
+    "rust": [
+     10326016,
+     10326016,
+     10391552,
+     10391552,
+     10321920
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 9988810,
+     "cpu_ns": 9086000,
+     "sys_ns": 3121000,
+     "switches": 144,
+     "instructions": 79356287,
+     "rss_bytes": 10375168,
+     "user_instructions": 65138081
+    },
+    "vu_after": {
+     "wall_ns": 9207941,
+     "cpu_ns": 8861000,
+     "sys_ns": 2857000,
+     "switches": 1,
+     "instructions": 79648136,
+     "rss_bytes": 10379264,
+     "user_instructions": 65953494
+    },
+    "rust": {
+     "wall_ns": 12034296,
+     "cpu_ns": 11203000,
+     "sys_ns": 2978000,
+     "switches": 152,
+     "instructions": 124339431,
+     "rss_bytes": 10326016,
+     "user_instructions": 105888680
+    }
+   },
+   "input_bytes": 2056929
+  },
+  "billiards": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 42408544,
+      "cpu_ns": 42115000,
+      "sys_ns": 1002000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42058683,
+      "cpu_ns": 41956000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42141078,
+      "cpu_ns": 42037000,
+      "sys_ns": 1000000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42185580,
+      "cpu_ns": 42038000,
+      "sys_ns": 1000000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42079182,
+      "cpu_ns": 41993000,
+      "sys_ns": 999000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42072470,
+      "cpu_ns": 41981000,
+      "sys_ns": 999000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42074266,
+      "cpu_ns": 41959000,
+      "sys_ns": 999000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42074958,
+      "cpu_ns": 41967000,
+      "sys_ns": 999000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42205763,
+      "cpu_ns": 42100000,
+      "sys_ns": 1002000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42280275,
+      "cpu_ns": 42055000,
+      "sys_ns": 1001000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42012081,
+      "cpu_ns": 41914000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 41992766,
+      "cpu_ns": 41892000,
+      "sys_ns": 997000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42077198,
+      "cpu_ns": 41938000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 41980439,
+      "cpu_ns": 41902000,
+      "sys_ns": 997000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42058275,
+      "cpu_ns": 41972000,
+      "sys_ns": 0,
+      "switches": 2
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 42834002,
+      "cpu_ns": 42460000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42577380,
+      "cpu_ns": 42458000,
+      "sys_ns": 987000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42592954,
+      "cpu_ns": 42448000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42576944,
+      "cpu_ns": 42451000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42490972,
+      "cpu_ns": 42392000,
+      "sys_ns": 985000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42534269,
+      "cpu_ns": 42415000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42511323,
+      "cpu_ns": 42377000,
+      "sys_ns": 985000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42462950,
+      "cpu_ns": 42350000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42675183,
+      "cpu_ns": 42501000,
+      "sys_ns": 988000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42572768,
+      "cpu_ns": 42416000,
+      "sys_ns": 986000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42506855,
+      "cpu_ns": 42423000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42535262,
+      "cpu_ns": 42380000,
+      "sys_ns": 1971000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 43061066,
+      "cpu_ns": 42424000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42449390,
+      "cpu_ns": 42362000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 42530730,
+      "cpu_ns": 42397000,
+      "sys_ns": 1009000,
+      "switches": 2
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 39908296,
+      "cpu_ns": 39760000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39730725,
+      "cpu_ns": 39601000,
+      "sys_ns": 990000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39793191,
+      "cpu_ns": 39665000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 40021534,
+      "cpu_ns": 39916000,
+      "sys_ns": 997000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39722374,
+      "cpu_ns": 39604000,
+      "sys_ns": 990000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39963034,
+      "cpu_ns": 39852000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39760296,
+      "cpu_ns": 39658000,
+      "sys_ns": 1982000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39999152,
+      "cpu_ns": 39877000,
+      "sys_ns": 996000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39649058,
+      "cpu_ns": 39523000,
+      "sys_ns": 988000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39942578,
+      "cpu_ns": 39831000,
+      "sys_ns": 1991000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39674813,
+      "cpu_ns": 39571000,
+      "sys_ns": 989000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39932599,
+      "cpu_ns": 39834000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39735497,
+      "cpu_ns": 39632000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39920068,
+      "cpu_ns": 39817000,
+      "sys_ns": 995000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 39794954,
+      "cpu_ns": 39715000,
+      "sys_ns": 992000,
+      "switches": 1
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     185429456,
+     185458362,
+     185407057,
+     185430307,
+     185376367
+    ],
+    "vu_after": [
+     185417867,
+     185457822,
+     185459903,
+     185392934,
+     185416589
+    ],
+    "rust": [
+     146740010,
+     146736419,
+     146669809,
+     146689282,
+     146650651
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     2498560,
+     2564096,
+     2629632,
+     2498560,
+     2625536
+    ],
+    "vu_after": [
+     2502656,
+     2502656,
+     2568192,
+     2494464,
+     2633728
+    ],
+    "rust": [
+     1990656,
+     1990656,
+     2056192,
+     1978368,
+     1990656
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 42074958,
+     "cpu_ns": 41972000,
+     "sys_ns": 999000,
+     "switches": 2,
+     "instructions": 185429456,
+     "rss_bytes": 2564096,
+     "user_instructions": 183811785
+    },
+    "vu_after": {
+     "wall_ns": 42535262,
+     "cpu_ns": 42416000,
+     "sys_ns": 0,
+     "switches": 2,
+     "instructions": 185417867,
+     "rss_bytes": 2502656,
+     "user_instructions": 183812407
+    },
+    "rust": {
+     "wall_ns": 39794954,
+     "cpu_ns": 39715000,
+     "sys_ns": 990000,
+     "switches": 1,
+     "instructions": 146689282,
+     "rss_bytes": 1990656,
+     "user_instructions": 143770789
+    }
+   },
+   "input_bytes": 10849
+  },
+  "buildplan": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 25447151,
+      "cpu_ns": 25254000,
+      "sys_ns": 1942000,
+      "switches": 6
+     },
+     {
+      "wall_ns": 25217570,
+      "cpu_ns": 25060000,
+      "sys_ns": 0,
+      "switches": 4
+     },
+     {
+      "wall_ns": 25085845,
+      "cpu_ns": 24976000,
+      "sys_ns": 999000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 25961644,
+      "cpu_ns": 25759000,
+      "sys_ns": 990000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 25302922,
+      "cpu_ns": 25144000,
+      "sys_ns": 0,
+      "switches": 4
+     },
+     {
+      "wall_ns": 25281987,
+      "cpu_ns": 25068000,
+      "sys_ns": 1002000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 25243657,
+      "cpu_ns": 25073000,
+      "sys_ns": 1002000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 25302057,
+      "cpu_ns": 25173000,
+      "sys_ns": 1936000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 24921530,
+      "cpu_ns": 24770000,
+      "sys_ns": 990000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 25270632,
+      "cpu_ns": 25098000,
+      "sys_ns": 1003000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 25162709,
+      "cpu_ns": 25009000,
+      "sys_ns": 0,
+      "switches": 7
+     },
+     {
+      "wall_ns": 25165945,
+      "cpu_ns": 25001000,
+      "sys_ns": 0,
+      "switches": 7
+     },
+     {
+      "wall_ns": 25240501,
+      "cpu_ns": 25096000,
+      "sys_ns": 1003000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 25225510,
+      "cpu_ns": 25037000,
+      "sys_ns": 0,
+      "switches": 8
+     },
+     {
+      "wall_ns": 25195452,
+      "cpu_ns": 25083000,
+      "sys_ns": 1003000,
+      "switches": 3
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 25309090,
+      "cpu_ns": 25170000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25132518,
+      "cpu_ns": 25022000,
+      "sys_ns": 1000000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25263564,
+      "cpu_ns": 25125000,
+      "sys_ns": 1005000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25251688,
+      "cpu_ns": 25131000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25113204,
+      "cpu_ns": 24966000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25397473,
+      "cpu_ns": 25172000,
+      "sys_ns": 1006000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25284443,
+      "cpu_ns": 25146000,
+      "sys_ns": 1005000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25463290,
+      "cpu_ns": 25333000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25218691,
+      "cpu_ns": 25098000,
+      "sys_ns": 1003000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25280183,
+      "cpu_ns": 25143000,
+      "sys_ns": 1934000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 26089573,
+      "cpu_ns": 25958000,
+      "sys_ns": 998000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25290538,
+      "cpu_ns": 25159000,
+      "sys_ns": 1006000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25222873,
+      "cpu_ns": 25092000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25271356,
+      "cpu_ns": 25145000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 25353312,
+      "cpu_ns": 25231000,
+      "sys_ns": 1009000,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 36063049,
+      "cpu_ns": 35921000,
+      "sys_ns": 4989000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36141412,
+      "cpu_ns": 35966000,
+      "sys_ns": 5994000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36381640,
+      "cpu_ns": 36243000,
+      "sys_ns": 5033000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36286805,
+      "cpu_ns": 36125000,
+      "sys_ns": 3010000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 37437509,
+      "cpu_ns": 37246000,
+      "sys_ns": 5033000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 36159664,
+      "cpu_ns": 35934000,
+      "sys_ns": 2994000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36412803,
+      "cpu_ns": 36237000,
+      "sys_ns": 6039000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36198690,
+      "cpu_ns": 36040000,
+      "sys_ns": 3003000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36014579,
+      "cpu_ns": 35853000,
+      "sys_ns": 2987000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36388136,
+      "cpu_ns": 36227000,
+      "sys_ns": 4025000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 37393948,
+      "cpu_ns": 37252000,
+      "sys_ns": 5882000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 37706623,
+      "cpu_ns": 37541000,
+      "sys_ns": 5927000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 35973758,
+      "cpu_ns": 35796000,
+      "sys_ns": 3977000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 37297913,
+      "cpu_ns": 37144000,
+      "sys_ns": 6023000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 36006368,
+      "cpu_ns": 35864000,
+      "sys_ns": 1992000,
+      "switches": 3
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     316969663,
+     316917194,
+     317054798,
+     316931200,
+     316947977
+    ],
+    "vu_after": [
+     316938988,
+     316921778,
+     317056250,
+     316931641,
+     316963877
+    ],
+    "rust": [
+     315866640,
+     315919980,
+     315816852,
+     315814120,
+     315972432
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     3047424,
+     3063808,
+     3063808,
+     3063808,
+     3063808
+    ],
+    "vu_after": [
+     3067904,
+     3067904,
+     3067904,
+     3067904,
+     3059712
+    ],
+    "rust": [
+     2199552,
+     2314240,
+     2191360,
+     2199552,
+     2265088
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 25240501,
+     "cpu_ns": 25073000,
+     "sys_ns": 999000,
+     "switches": 4,
+     "instructions": 316947977,
+     "rss_bytes": 3063808,
+     "user_instructions": 314866204
+    },
+    "vu_after": {
+     "wall_ns": 25280183,
+     "cpu_ns": 25145000,
+     "sys_ns": 1000000,
+     "switches": 1,
+     "instructions": 316938988,
+     "rss_bytes": 3067904,
+     "user_instructions": 314875538
+    },
+    "rust": {
+     "wall_ns": 36286805,
+     "cpu_ns": 36125000,
+     "sys_ns": 4989000,
+     "switches": 3,
+     "instructions": 315866640,
+     "rss_bytes": 2199552,
+     "user_instructions": 304563907
+    }
+   },
+   "input_bytes": 120598
+  },
+  "classify": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 45781065,
+      "cpu_ns": 44687000,
+      "sys_ns": 3117000,
+      "switches": 222
+     },
+     {
+      "wall_ns": 45816343,
+      "cpu_ns": 44728000,
+      "sys_ns": 4160000,
+      "switches": 215
+     },
+     {
+      "wall_ns": 45591814,
+      "cpu_ns": 44486000,
+      "sys_ns": 3954000,
+      "switches": 222
+     },
+     {
+      "wall_ns": 45838934,
+      "cpu_ns": 44679000,
+      "sys_ns": 4061000,
+      "switches": 220
+     },
+     {
+      "wall_ns": 45733023,
+      "cpu_ns": 44535000,
+      "sys_ns": 2024000,
+      "switches": 220
+     },
+     {
+      "wall_ns": 45778049,
+      "cpu_ns": 44636000,
+      "sys_ns": 5822000,
+      "switches": 220
+     },
+     {
+      "wall_ns": 46135776,
+      "cpu_ns": 44941000,
+      "sys_ns": 5107000,
+      "switches": 222
+     },
+     {
+      "wall_ns": 45706964,
+      "cpu_ns": 44590000,
+      "sys_ns": 2972000,
+      "switches": 215
+     },
+     {
+      "wall_ns": 47246757,
+      "cpu_ns": 45048000,
+      "sys_ns": 3003000,
+      "switches": 217
+     },
+     {
+      "wall_ns": 45743607,
+      "cpu_ns": 44516000,
+      "sys_ns": 2903000,
+      "switches": 217
+     },
+     {
+      "wall_ns": 45643660,
+      "cpu_ns": 44467000,
+      "sys_ns": 2964000,
+      "switches": 225
+     },
+     {
+      "wall_ns": 45837414,
+      "cpu_ns": 44621000,
+      "sys_ns": 3966000,
+      "switches": 217
+     },
+     {
+      "wall_ns": 45415107,
+      "cpu_ns": 44142000,
+      "sys_ns": 3079000,
+      "switches": 217
+     },
+     {
+      "wall_ns": 46163974,
+      "cpu_ns": 45026000,
+      "sys_ns": 3001000,
+      "switches": 219
+     },
+     {
+      "wall_ns": 46114457,
+      "cpu_ns": 44866000,
+      "sys_ns": 5852000,
+      "switches": 213
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 44573828,
+      "cpu_ns": 44502000,
+      "sys_ns": 4045000,
+      "switches": 8
+     },
+     {
+      "wall_ns": 45095194,
+      "cpu_ns": 44859000,
+      "sys_ns": 4984000,
+      "switches": 8
+     },
+     {
+      "wall_ns": 45110403,
+      "cpu_ns": 45081000,
+      "sys_ns": 4007000,
+      "switches": 19
+     },
+     {
+      "wall_ns": 46115837,
+      "cpu_ns": 44962000,
+      "sys_ns": 2043000,
+      "switches": 18
+     },
+     {
+      "wall_ns": 44984665,
+      "cpu_ns": 44960000,
+      "sys_ns": 4995000,
+      "switches": 23
+     },
+     {
+      "wall_ns": 44744132,
+      "cpu_ns": 44691000,
+      "sys_ns": 3047000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 44760763,
+      "cpu_ns": 44682000,
+      "sys_ns": 3971000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 45030562,
+      "cpu_ns": 44976000,
+      "sys_ns": 2998000,
+      "switches": 8
+     },
+     {
+      "wall_ns": 44789394,
+      "cpu_ns": 44647000,
+      "sys_ns": 6945000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 45050649,
+      "cpu_ns": 44732000,
+      "sys_ns": 2982000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 44592340,
+      "cpu_ns": 44450000,
+      "sys_ns": 5051000,
+      "switches": 13
+     },
+     {
+      "wall_ns": 45597063,
+      "cpu_ns": 44458000,
+      "sys_ns": 4041000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 44213478,
+      "cpu_ns": 44051000,
+      "sys_ns": 1001000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 45117133,
+      "cpu_ns": 45062000,
+      "sys_ns": 7009000,
+      "switches": 11
+     },
+     {
+      "wall_ns": 45016710,
+      "cpu_ns": 44835000,
+      "sys_ns": 3985000,
+      "switches": 2
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 38682433,
+      "cpu_ns": 37294000,
+      "sys_ns": 12095000,
+      "switches": 221
+     },
+     {
+      "wall_ns": 38993039,
+      "cpu_ns": 37671000,
+      "sys_ns": 10181000,
+      "switches": 220
+     },
+     {
+      "wall_ns": 39185165,
+      "cpu_ns": 37891000,
+      "sys_ns": 8744000,
+      "switches": 222
+     },
+     {
+      "wall_ns": 39556522,
+      "cpu_ns": 38262000,
+      "sys_ns": 10792000,
+      "switches": 220
+     },
+     {
+      "wall_ns": 38649003,
+      "cpu_ns": 37317000,
+      "sys_ns": 11094000,
+      "switches": 222
+     },
+     {
+      "wall_ns": 39702812,
+      "cpu_ns": 38343000,
+      "sys_ns": 11099000,
+      "switches": 221
+     },
+     {
+      "wall_ns": 38891727,
+      "cpu_ns": 37542000,
+      "sys_ns": 9879000,
+      "switches": 224
+     },
+     {
+      "wall_ns": 38854229,
+      "cpu_ns": 37497000,
+      "sys_ns": 9121000,
+      "switches": 223
+     },
+     {
+      "wall_ns": 38526797,
+      "cpu_ns": 37049000,
+      "sys_ns": 11320000,
+      "switches": 223
+     },
+     {
+      "wall_ns": 39447860,
+      "cpu_ns": 38102000,
+      "sys_ns": 7208000,
+      "switches": 221
+     },
+     {
+      "wall_ns": 39292652,
+      "cpu_ns": 37943000,
+      "sys_ns": 14357000,
+      "switches": 224
+     },
+     {
+      "wall_ns": 38887131,
+      "cpu_ns": 37594000,
+      "sys_ns": 6096000,
+      "switches": 223
+     },
+     {
+      "wall_ns": 38436074,
+      "cpu_ns": 37089000,
+      "sys_ns": 9272000,
+      "switches": 221
+     },
+     {
+      "wall_ns": 39408630,
+      "cpu_ns": 38008000,
+      "sys_ns": 12327000,
+      "switches": 224
+     },
+     {
+      "wall_ns": 39152134,
+      "cpu_ns": 37785000,
+      "sys_ns": 12595000,
+      "switches": 222
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     447140343,
+     447510013,
+     446937573,
+     447779554,
+     447007087
+    ],
+    "vu_after": [
+     447193754,
+     447317647,
+     447250899,
+     446855475,
+     447221100
+    ],
+    "rust": [
+     475900054,
+     476300491,
+     476414850,
+     475648100,
+     476131919
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     12521472,
+     12652544,
+     12587008,
+     12521472,
+     12587008
+    ],
+    "vu_after": [
+     12328960,
+     12656640,
+     12644352,
+     12591104,
+     12591104
+    ],
+    "rust": [
+     11505664,
+     11505664,
+     11571200,
+     11505664,
+     11571200
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 45781065,
+     "cpu_ns": 44636000,
+     "sys_ns": 3117000,
+     "switches": 219,
+     "instructions": 447140343,
+     "rss_bytes": 12587008,
+     "user_instructions": 432832732
+    },
+    "vu_after": {
+     "wall_ns": 45016710,
+     "cpu_ns": 44732000,
+     "sys_ns": 4007000,
+     "switches": 8,
+     "instructions": 447221100,
+     "rss_bytes": 12591104,
+     "user_instructions": 432489724
+    },
+    "rust": {
+     "wall_ns": 38993039,
+     "cpu_ns": 37671000,
+     "sys_ns": 10792000,
+     "switches": 222,
+     "instructions": 476131919,
+     "rss_bytes": 11505664,
+     "user_instructions": 419805955
+    }
+   },
+   "input_bytes": 2958288
+  },
+  "dispatch": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 36750809,
+      "cpu_ns": 36078000,
+      "sys_ns": 1030000,
+      "switches": 99
+     },
+     {
+      "wall_ns": 37027139,
+      "cpu_ns": 36367000,
+      "sys_ns": 3030000,
+      "switches": 95
+     },
+     {
+      "wall_ns": 36965141,
+      "cpu_ns": 36285000,
+      "sys_ns": 1007000,
+      "switches": 95
+     },
+     {
+      "wall_ns": 36820865,
+      "cpu_ns": 36113000,
+      "sys_ns": 2006000,
+      "switches": 100
+     },
+     {
+      "wall_ns": 36603272,
+      "cpu_ns": 36002000,
+      "sys_ns": 1028000,
+      "switches": 94
+     },
+     {
+      "wall_ns": 36789963,
+      "cpu_ns": 36117000,
+      "sys_ns": 1031000,
+      "switches": 103
+     },
+     {
+      "wall_ns": 36996636,
+      "cpu_ns": 36261000,
+      "sys_ns": 1007000,
+      "switches": 102
+     },
+     {
+      "wall_ns": 36477918,
+      "cpu_ns": 35876000,
+      "sys_ns": 2989000,
+      "switches": 97
+     },
+     {
+      "wall_ns": 36814374,
+      "cpu_ns": 36191000,
+      "sys_ns": 2010000,
+      "switches": 97
+     },
+     {
+      "wall_ns": 37411627,
+      "cpu_ns": 36567000,
+      "sys_ns": 1976000,
+      "switches": 94
+     },
+     {
+      "wall_ns": 36898713,
+      "cpu_ns": 36207000,
+      "sys_ns": 1005000,
+      "switches": 101
+     },
+     {
+      "wall_ns": 36860523,
+      "cpu_ns": 36231000,
+      "sys_ns": 2012000,
+      "switches": 94
+     },
+     {
+      "wall_ns": 36955382,
+      "cpu_ns": 36250000,
+      "sys_ns": 1006000,
+      "switches": 98
+     },
+     {
+      "wall_ns": 36701955,
+      "cpu_ns": 36079000,
+      "sys_ns": 0,
+      "switches": 99
+     },
+     {
+      "wall_ns": 36713291,
+      "cpu_ns": 36060000,
+      "sys_ns": 0,
+      "switches": 102
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 35404742,
+      "cpu_ns": 35139000,
+      "sys_ns": 3904000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35299978,
+      "cpu_ns": 35079000,
+      "sys_ns": 3006000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35301447,
+      "cpu_ns": 35056000,
+      "sys_ns": 2003000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 34985611,
+      "cpu_ns": 34797000,
+      "sys_ns": 2046000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 35375139,
+      "cpu_ns": 35173000,
+      "sys_ns": 2009000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35297575,
+      "cpu_ns": 35032000,
+      "sys_ns": 2919000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35237049,
+      "cpu_ns": 34996000,
+      "sys_ns": 2999000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 34948808,
+      "cpu_ns": 34761000,
+      "sys_ns": 1986000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35283039,
+      "cpu_ns": 35028000,
+      "sys_ns": 2001000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35538098,
+      "cpu_ns": 35254000,
+      "sys_ns": 1007000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35313206,
+      "cpu_ns": 35095000,
+      "sys_ns": 2005000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35463266,
+      "cpu_ns": 35206000,
+      "sys_ns": 1005000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35355804,
+      "cpu_ns": 35099000,
+      "sys_ns": 2005000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35363648,
+      "cpu_ns": 35145000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 35020809,
+      "cpu_ns": 34776000,
+      "sys_ns": 2045000,
+      "switches": 2
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 37389996,
+      "cpu_ns": 36706000,
+      "sys_ns": 0,
+      "switches": 105
+     },
+     {
+      "wall_ns": 37415046,
+      "cpu_ns": 36660000,
+      "sys_ns": 1018000,
+      "switches": 105
+     },
+     {
+      "wall_ns": 37261447,
+      "cpu_ns": 36585000,
+      "sys_ns": 988000,
+      "switches": 104
+     },
+     {
+      "wall_ns": 37211077,
+      "cpu_ns": 36477000,
+      "sys_ns": 1013000,
+      "switches": 104
+     },
+     {
+      "wall_ns": 37452837,
+      "cpu_ns": 36754000,
+      "sys_ns": 1986000,
+      "switches": 105
+     },
+     {
+      "wall_ns": 37262447,
+      "cpu_ns": 36614000,
+      "sys_ns": 1979000,
+      "switches": 105
+     },
+     {
+      "wall_ns": 37161784,
+      "cpu_ns": 36508000,
+      "sys_ns": 986000,
+      "switches": 103
+     },
+     {
+      "wall_ns": 37092487,
+      "cpu_ns": 36450000,
+      "sys_ns": 3037000,
+      "switches": 104
+     },
+     {
+      "wall_ns": 37351082,
+      "cpu_ns": 36652000,
+      "sys_ns": 1047000,
+      "switches": 105
+     },
+     {
+      "wall_ns": 37344506,
+      "cpu_ns": 36685000,
+      "sys_ns": 4827000,
+      "switches": 104
+     },
+     {
+      "wall_ns": 37332739,
+      "cpu_ns": 36652000,
+      "sys_ns": 1981000,
+      "switches": 104
+     },
+     {
+      "wall_ns": 37520241,
+      "cpu_ns": 36825000,
+      "sys_ns": 2907000,
+      "switches": 102
+     },
+     {
+      "wall_ns": 37169359,
+      "cpu_ns": 36451000,
+      "sys_ns": 1012000,
+      "switches": 105
+     },
+     {
+      "wall_ns": 37378868,
+      "cpu_ns": 36673000,
+      "sys_ns": 2973000,
+      "switches": 104
+     },
+     {
+      "wall_ns": 37344590,
+      "cpu_ns": 36656000,
+      "sys_ns": 1981000,
+      "switches": 104
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     275936937,
+     275921770,
+     275826141,
+     276033894,
+     276191872
+    ],
+    "vu_after": [
+     275593737,
+     275517246,
+     275515219,
+     275497781,
+     275491775
+    ],
+    "rust": [
+     303468333,
+     304022705,
+     303517807,
+     303594187,
+     303611500
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     7741440,
+     7610368,
+     7741440,
+     7602176,
+     7741440
+    ],
+    "vu_after": [
+     7614464,
+     7745536,
+     7745536,
+     7811072,
+     7745536
+    ],
+    "rust": [
+     6508544,
+     6524928,
+     6512640,
+     6516736,
+     6524928
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 36820865,
+     "cpu_ns": 36191000,
+     "sys_ns": 1030000,
+     "switches": 98,
+     "instructions": 275936937,
+     "rss_bytes": 7741440,
+     "user_instructions": 266815487
+    },
+    "vu_after": {
+     "wall_ns": 35301447,
+     "cpu_ns": 35079000,
+     "sys_ns": 2005000,
+     "switches": 2,
+     "instructions": 275515219,
+     "rss_bytes": 7745536,
+     "user_instructions": 266806613
+    },
+    "rust": {
+     "wall_ns": 37344506,
+     "cpu_ns": 36652000,
+     "sys_ns": 1979000,
+     "switches": 104,
+     "instructions": 303594187,
+     "rss_bytes": 6516736,
+     "user_instructions": 291651501
+    }
+   },
+   "input_bytes": 1446394
+  },
+  "edgecache": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 10870037,
+      "cpu_ns": 8544000,
+      "sys_ns": 1068000,
+      "switches": 223
+     },
+     {
+      "wall_ns": 10835583,
+      "cpu_ns": 8533000,
+      "sys_ns": 0,
+      "switches": 228
+     },
+     {
+      "wall_ns": 10875077,
+      "cpu_ns": 8525000,
+      "sys_ns": 2131000,
+      "switches": 226
+     },
+     {
+      "wall_ns": 11688092,
+      "cpu_ns": 9007000,
+      "sys_ns": 2702000,
+      "switches": 223
+     },
+     {
+      "wall_ns": 10848718,
+      "cpu_ns": 8514000,
+      "sys_ns": 2128000,
+      "switches": 226
+     },
+     {
+      "wall_ns": 10984729,
+      "cpu_ns": 8582000,
+      "sys_ns": 1907000,
+      "switches": 226
+     },
+     {
+      "wall_ns": 11525075,
+      "cpu_ns": 8699000,
+      "sys_ns": 3866000,
+      "switches": 213
+     },
+     {
+      "wall_ns": 11374068,
+      "cpu_ns": 8957000,
+      "sys_ns": 3981000,
+      "switches": 228
+     },
+     {
+      "wall_ns": 10877974,
+      "cpu_ns": 8539000,
+      "sys_ns": 5693000,
+      "switches": 225
+     },
+     {
+      "wall_ns": 10541212,
+      "cpu_ns": 8174000,
+      "sys_ns": 3065000,
+      "switches": 229
+     },
+     {
+      "wall_ns": 10070340,
+      "cpu_ns": 8746000,
+      "sys_ns": 3887000,
+      "switches": 231
+     },
+     {
+      "wall_ns": 11468160,
+      "cpu_ns": 9130000,
+      "sys_ns": 4565000,
+      "switches": 229
+     },
+     {
+      "wall_ns": 10279276,
+      "cpu_ns": 8690000,
+      "sys_ns": 4345000,
+      "switches": 227
+     },
+     {
+      "wall_ns": 10923596,
+      "cpu_ns": 8564000,
+      "sys_ns": 2447000,
+      "switches": 229
+     },
+     {
+      "wall_ns": 11218365,
+      "cpu_ns": 8761000,
+      "sys_ns": 2190000,
+      "switches": 234
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 9465687,
+      "cpu_ns": 9034000,
+      "sys_ns": 4015000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 8916686,
+      "cpu_ns": 8734000,
+      "sys_ns": 2911000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 10205736,
+      "cpu_ns": 8618000,
+      "sys_ns": 3830000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 10341031,
+      "cpu_ns": 8745000,
+      "sys_ns": 1943000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 10159022,
+      "cpu_ns": 8875000,
+      "sys_ns": 1972000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 9489534,
+      "cpu_ns": 8798000,
+      "sys_ns": 3299000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 10102913,
+      "cpu_ns": 8241000,
+      "sys_ns": 2060000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 9059071,
+      "cpu_ns": 8864000,
+      "sys_ns": 1108000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 9781586,
+      "cpu_ns": 8510000,
+      "sys_ns": 1891000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 10445312,
+      "cpu_ns": 8794000,
+      "sys_ns": 4397000,
+      "switches": 6
+     },
+     {
+      "wall_ns": 8709573,
+      "cpu_ns": 8496000,
+      "sys_ns": 2124000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 10127589,
+      "cpu_ns": 8427000,
+      "sys_ns": 1053000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 10399566,
+      "cpu_ns": 8188000,
+      "sys_ns": 1023000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 9957753,
+      "cpu_ns": 8712000,
+      "sys_ns": 2178000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 10176098,
+      "cpu_ns": 8697000,
+      "sys_ns": 2899000,
+      "switches": 3
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 13667190,
+      "cpu_ns": 12387000,
+      "sys_ns": 3378000,
+      "switches": 238
+     },
+     {
+      "wall_ns": 13560851,
+      "cpu_ns": 12186000,
+      "sys_ns": 2215000,
+      "switches": 232
+     },
+     {
+      "wall_ns": 14452186,
+      "cpu_ns": 12517000,
+      "sys_ns": 3576000,
+      "switches": 225
+     },
+     {
+      "wall_ns": 13508368,
+      "cpu_ns": 12075000,
+      "sys_ns": 3450000,
+      "switches": 228
+     },
+     {
+      "wall_ns": 14538987,
+      "cpu_ns": 12369000,
+      "sys_ns": 2061000,
+      "switches": 275
+     },
+     {
+      "wall_ns": 13542327,
+      "cpu_ns": 12214000,
+      "sys_ns": 4362000,
+      "switches": 239
+     },
+     {
+      "wall_ns": 13520444,
+      "cpu_ns": 12231000,
+      "sys_ns": 2446000,
+      "switches": 236
+     },
+     {
+      "wall_ns": 14676493,
+      "cpu_ns": 12187000,
+      "sys_ns": 2031000,
+      "switches": 241
+     },
+     {
+      "wall_ns": 14371548,
+      "cpu_ns": 12770000,
+      "sys_ns": 3192000,
+      "switches": 274
+     },
+     {
+      "wall_ns": 13734093,
+      "cpu_ns": 12066000,
+      "sys_ns": 2784000,
+      "switches": 285
+     },
+     {
+      "wall_ns": 13732661,
+      "cpu_ns": 12162000,
+      "sys_ns": 3742000,
+      "switches": 230
+     },
+     {
+      "wall_ns": 14325350,
+      "cpu_ns": 12184000,
+      "sys_ns": 1107000,
+      "switches": 247
+     },
+     {
+      "wall_ns": 13762356,
+      "cpu_ns": 12483000,
+      "sys_ns": 2269000,
+      "switches": 237
+     },
+     {
+      "wall_ns": 14091571,
+      "cpu_ns": 12210000,
+      "sys_ns": 3330000,
+      "switches": 227
+     },
+     {
+      "wall_ns": 14139248,
+      "cpu_ns": 12150000,
+      "sys_ns": 1104000,
+      "switches": 234
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     63115755,
+     63213553,
+     63167259,
+     63558153,
+     63372108
+    ],
+    "vu_after": [
+     62959832,
+     63039410,
+     63016454,
+     63008328,
+     63065861
+    ],
+    "rust": [
+     132838005,
+     132789489,
+     132993806,
+     133073581,
+     132812488
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     10493952,
+     10616832,
+     10887168,
+     10756096,
+     10756096
+    ],
+    "vu_after": [
+     10878976,
+     10891264,
+     10756096,
+     10887168,
+     10891264
+    ],
+    "rust": [
+     10981376,
+     10981376,
+     10981376,
+     10981376,
+     11046912
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 10877974,
+     "cpu_ns": 8582000,
+     "sys_ns": 2702000,
+     "switches": 227,
+     "instructions": 63213553,
+     "rss_bytes": 10756096,
+     "user_instructions": 47160348
+    },
+    "vu_after": {
+     "wall_ns": 10102913,
+     "cpu_ns": 8712000,
+     "sys_ns": 2124000,
+     "switches": 3,
+     "instructions": 63016454,
+     "rss_bytes": 10887168,
+     "user_instructions": 47864002
+    },
+    "rust": {
+     "wall_ns": 13762356,
+     "cpu_ns": 12210000,
+     "sys_ns": 2784000,
+     "switches": 237,
+     "instructions": 132838005,
+     "rss_bytes": 10981376,
+     "user_instructions": 112296805
+    }
+   },
+   "input_bytes": 3152449
+  },
+  "editor": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 3613806,
+      "cpu_ns": 3265000,
+      "sys_ns": 1088000,
+      "switches": 40
+     },
+     {
+      "wall_ns": 3584807,
+      "cpu_ns": 3258000,
+      "sys_ns": 814000,
+      "switches": 39
+     },
+     {
+      "wall_ns": 3534866,
+      "cpu_ns": 3195000,
+      "sys_ns": 1065000,
+      "switches": 43
+     },
+     {
+      "wall_ns": 3400861,
+      "cpu_ns": 3096000,
+      "sys_ns": 1032000,
+      "switches": 40
+     },
+     {
+      "wall_ns": 3524566,
+      "cpu_ns": 3229000,
+      "sys_ns": 1076000,
+      "switches": 42
+     },
+     {
+      "wall_ns": 3536638,
+      "cpu_ns": 3282000,
+      "sys_ns": 820000,
+      "switches": 36
+     },
+     {
+      "wall_ns": 3459406,
+      "cpu_ns": 3160000,
+      "sys_ns": 1053000,
+      "switches": 42
+     },
+     {
+      "wall_ns": 3550986,
+      "cpu_ns": 3248000,
+      "sys_ns": 1624000,
+      "switches": 42
+     },
+     {
+      "wall_ns": 3506755,
+      "cpu_ns": 3165000,
+      "sys_ns": 0,
+      "switches": 45
+     },
+     {
+      "wall_ns": 3566029,
+      "cpu_ns": 3249000,
+      "sys_ns": 812000,
+      "switches": 47
+     },
+     {
+      "wall_ns": 3476101,
+      "cpu_ns": 3162000,
+      "sys_ns": 1054000,
+      "switches": 42
+     },
+     {
+      "wall_ns": 3570553,
+      "cpu_ns": 3246000,
+      "sys_ns": 1082000,
+      "switches": 42
+     },
+     {
+      "wall_ns": 3556933,
+      "cpu_ns": 3233000,
+      "sys_ns": 0,
+      "switches": 41
+     },
+     {
+      "wall_ns": 3550529,
+      "cpu_ns": 3273000,
+      "sys_ns": 0,
+      "switches": 40
+     },
+     {
+      "wall_ns": 3538782,
+      "cpu_ns": 3236000,
+      "sys_ns": 1618000,
+      "switches": 38
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 4978814,
+      "cpu_ns": 3192000,
+      "sys_ns": 1064000,
+      "switches": 14
+     },
+     {
+      "wall_ns": 4016866,
+      "cpu_ns": 3294000,
+      "sys_ns": 0,
+      "switches": 14
+     },
+     {
+      "wall_ns": 3856726,
+      "cpu_ns": 3214000,
+      "sys_ns": 803000,
+      "switches": 13
+     },
+     {
+      "wall_ns": 3802668,
+      "cpu_ns": 3183000,
+      "sys_ns": 1061000,
+      "switches": 14
+     },
+     {
+      "wall_ns": 3833407,
+      "cpu_ns": 3247000,
+      "sys_ns": 1082000,
+      "switches": 12
+     },
+     {
+      "wall_ns": 3879053,
+      "cpu_ns": 3225000,
+      "sys_ns": 0,
+      "switches": 13
+     },
+     {
+      "wall_ns": 3863770,
+      "cpu_ns": 3190000,
+      "sys_ns": 1063000,
+      "switches": 16
+     },
+     {
+      "wall_ns": 3768398,
+      "cpu_ns": 3196000,
+      "sys_ns": 1065000,
+      "switches": 11
+     },
+     {
+      "wall_ns": 3724192,
+      "cpu_ns": 3082000,
+      "sys_ns": 0,
+      "switches": 13
+     },
+     {
+      "wall_ns": 3827528,
+      "cpu_ns": 3081000,
+      "sys_ns": 0,
+      "switches": 16
+     },
+     {
+      "wall_ns": 3839999,
+      "cpu_ns": 3196000,
+      "sys_ns": 2131000,
+      "switches": 13
+     },
+     {
+      "wall_ns": 3838643,
+      "cpu_ns": 3105000,
+      "sys_ns": 0,
+      "switches": 15
+     },
+     {
+      "wall_ns": 3813916,
+      "cpu_ns": 3166000,
+      "sys_ns": 791000,
+      "switches": 13
+     },
+     {
+      "wall_ns": 3863829,
+      "cpu_ns": 3196000,
+      "sys_ns": 1598000,
+      "switches": 16
+     },
+     {
+      "wall_ns": 3774074,
+      "cpu_ns": 3205000,
+      "sys_ns": 1068000,
+      "switches": 11
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 11169405,
+      "cpu_ns": 10775000,
+      "sys_ns": 7837000,
+      "switches": 46
+     },
+     {
+      "wall_ns": 11314919,
+      "cpu_ns": 10800000,
+      "sys_ns": 5891000,
+      "switches": 46
+     },
+     {
+      "wall_ns": 11399042,
+      "cpu_ns": 10903000,
+      "sys_ns": 6542000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 11210584,
+      "cpu_ns": 10834000,
+      "sys_ns": 4514000,
+      "switches": 49
+     },
+     {
+      "wall_ns": 11271669,
+      "cpu_ns": 10888000,
+      "sys_ns": 5444000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 11436920,
+      "cpu_ns": 11090000,
+      "sys_ns": 6654000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 11336054,
+      "cpu_ns": 10956000,
+      "sys_ns": 6391000,
+      "switches": 49
+     },
+     {
+      "wall_ns": 11315930,
+      "cpu_ns": 10902000,
+      "sys_ns": 3964000,
+      "switches": 49
+     },
+     {
+      "wall_ns": 11171506,
+      "cpu_ns": 10808000,
+      "sys_ns": 4323000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 11347113,
+      "cpu_ns": 10965000,
+      "sys_ns": 4386000,
+      "switches": 49
+     },
+     {
+      "wall_ns": 11410570,
+      "cpu_ns": 10935000,
+      "sys_ns": 6379000,
+      "switches": 37
+     },
+     {
+      "wall_ns": 11466187,
+      "cpu_ns": 11076000,
+      "sys_ns": 1846000,
+      "switches": 50
+     },
+     {
+      "wall_ns": 11130620,
+      "cpu_ns": 10785000,
+      "sys_ns": 4314000,
+      "switches": 45
+     },
+     {
+      "wall_ns": 11615772,
+      "cpu_ns": 10967000,
+      "sys_ns": 6979000,
+      "switches": 49
+     },
+     {
+      "wall_ns": 11417633,
+      "cpu_ns": 10928000,
+      "sys_ns": 4371000,
+      "switches": 50
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     32360509,
+     32369599,
+     32291936,
+     32318162,
+     32346399
+    ],
+    "vu_after": [
+     32161647,
+     32206017,
+     32184952,
+     32167393,
+     32138578
+    ],
+    "rust": [
+     87297591,
+     87216050,
+     87620297,
+     87320106,
+     87416494
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     2363392,
+     2355200,
+     2351104,
+     2363392,
+     2363392
+    ],
+    "vu_after": [
+     2228224,
+     2351104,
+     2347008,
+     2363392,
+     2355200
+    ],
+    "rust": [
+     2527232,
+     2330624,
+     2330624,
+     2330624,
+     2461696
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 3538782,
+     "cpu_ns": 3236000,
+     "sys_ns": 1053000,
+     "switches": 42,
+     "instructions": 32346399,
+     "rss_bytes": 2363392,
+     "user_instructions": 29355224
+    },
+    "vu_after": {
+     "wall_ns": 3838643,
+     "cpu_ns": 3196000,
+     "sys_ns": 1061000,
+     "switches": 13,
+     "instructions": 32167393,
+     "rss_bytes": 2351104,
+     "user_instructions": 29353285
+    },
+    "rust": {
+     "wall_ns": 11336054,
+     "cpu_ns": 10903000,
+     "sys_ns": 5444000,
+     "switches": 48,
+     "instructions": 87320106,
+     "rss_bytes": 2330624,
+     "user_instructions": 58084544
+    }
+   },
+   "input_bytes": 729586
+  },
+  "inventory": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 28736378,
+      "cpu_ns": 26364000,
+      "sys_ns": 3438000,
+      "switches": 436
+     },
+     {
+      "wall_ns": 28752789,
+      "cpu_ns": 26346000,
+      "sys_ns": 7527000,
+      "switches": 437
+     },
+     {
+      "wall_ns": 29579451,
+      "cpu_ns": 26789000,
+      "sys_ns": 10914000,
+      "switches": 423
+     },
+     {
+      "wall_ns": 29238416,
+      "cpu_ns": 26947000,
+      "sys_ns": 6218000,
+      "switches": 427
+     },
+     {
+      "wall_ns": 29111291,
+      "cpu_ns": 26708000,
+      "sys_ns": 5564000,
+      "switches": 428
+     },
+     {
+      "wall_ns": 29521059,
+      "cpu_ns": 26813000,
+      "sys_ns": 6951000,
+      "switches": 441
+     },
+     {
+      "wall_ns": 29756690,
+      "cpu_ns": 27115000,
+      "sys_ns": 4017000,
+      "switches": 430
+     },
+     {
+      "wall_ns": 28635007,
+      "cpu_ns": 26288000,
+      "sys_ns": 6815000,
+      "switches": 431
+     },
+     {
+      "wall_ns": 28994309,
+      "cpu_ns": 26708000,
+      "sys_ns": 4451000,
+      "switches": 424
+     },
+     {
+      "wall_ns": 29469933,
+      "cpu_ns": 26760000,
+      "sys_ns": 4955000,
+      "switches": 430
+     },
+     {
+      "wall_ns": 29689178,
+      "cpu_ns": 27312000,
+      "sys_ns": 8779000,
+      "switches": 431
+     },
+     {
+      "wall_ns": 29113843,
+      "cpu_ns": 26774000,
+      "sys_ns": 8606000,
+      "switches": 427
+     },
+     {
+      "wall_ns": 29363543,
+      "cpu_ns": 27046000,
+      "sys_ns": 7727000,
+      "switches": 429
+     },
+     {
+      "wall_ns": 29507524,
+      "cpu_ns": 27226000,
+      "sys_ns": 8067000,
+      "switches": 426
+     },
+     {
+      "wall_ns": 29430891,
+      "cpu_ns": 27124000,
+      "sys_ns": 6781000,
+      "switches": 428
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 32107377,
+      "cpu_ns": 26699000,
+      "sys_ns": 7188000,
+      "switches": 137
+     },
+     {
+      "wall_ns": 32009557,
+      "cpu_ns": 26655000,
+      "sys_ns": 6151000,
+      "switches": 140
+     },
+     {
+      "wall_ns": 31710432,
+      "cpu_ns": 26461000,
+      "sys_ns": 11340000,
+      "switches": 135
+     },
+     {
+      "wall_ns": 32357036,
+      "cpu_ns": 27000000,
+      "sys_ns": 7000000,
+      "switches": 135
+     },
+     {
+      "wall_ns": 32350209,
+      "cpu_ns": 27060000,
+      "sys_ns": 4510000,
+      "switches": 135
+     },
+     {
+      "wall_ns": 32118584,
+      "cpu_ns": 26853000,
+      "sys_ns": 5594000,
+      "switches": 138
+     },
+     {
+      "wall_ns": 32634934,
+      "cpu_ns": 27214000,
+      "sys_ns": 10467000,
+      "switches": 137
+     },
+     {
+      "wall_ns": 31734087,
+      "cpu_ns": 26506000,
+      "sys_ns": 6361000,
+      "switches": 137
+     },
+     {
+      "wall_ns": 31511154,
+      "cpu_ns": 26208000,
+      "sys_ns": 8424000,
+      "switches": 135
+     },
+     {
+      "wall_ns": 31996878,
+      "cpu_ns": 26736000,
+      "sys_ns": 4456000,
+      "switches": 136
+     },
+     {
+      "wall_ns": 31841049,
+      "cpu_ns": 26535000,
+      "sys_ns": 6368000,
+      "switches": 139
+     },
+     {
+      "wall_ns": 31830702,
+      "cpu_ns": 26511000,
+      "sys_ns": 7855000,
+      "switches": 136
+     },
+     {
+      "wall_ns": 32413705,
+      "cpu_ns": 27096000,
+      "sys_ns": 7587000,
+      "switches": 137
+     },
+     {
+      "wall_ns": 32501805,
+      "cpu_ns": 27153000,
+      "sys_ns": 5430000,
+      "switches": 138
+     },
+     {
+      "wall_ns": 32155978,
+      "cpu_ns": 26818000,
+      "sys_ns": 7946000,
+      "switches": 137
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 35194545,
+      "cpu_ns": 32799000,
+      "sys_ns": 4969000,
+      "switches": 438
+     },
+     {
+      "wall_ns": 35987529,
+      "cpu_ns": 33591000,
+      "sys_ns": 3149000,
+      "switches": 440
+     },
+     {
+      "wall_ns": 35015698,
+      "cpu_ns": 32563000,
+      "sys_ns": 3256000,
+      "switches": 437
+     },
+     {
+      "wall_ns": 36023927,
+      "cpu_ns": 33643000,
+      "sys_ns": 6728000,
+      "switches": 441
+     },
+     {
+      "wall_ns": 35615772,
+      "cpu_ns": 33220000,
+      "sys_ns": 6040000,
+      "switches": 436
+     },
+     {
+      "wall_ns": 35363584,
+      "cpu_ns": 33007000,
+      "sys_ns": 6001000,
+      "switches": 439
+     },
+     {
+      "wall_ns": 35841028,
+      "cpu_ns": 33415000,
+      "sys_ns": 4914000,
+      "switches": 441
+     },
+     {
+      "wall_ns": 35925376,
+      "cpu_ns": 33530000,
+      "sys_ns": 7664000,
+      "switches": 441
+     },
+     {
+      "wall_ns": 35924340,
+      "cpu_ns": 33574000,
+      "sys_ns": 5246000,
+      "switches": 437
+     },
+     {
+      "wall_ns": 35546896,
+      "cpu_ns": 33113000,
+      "sys_ns": 4869000,
+      "switches": 441
+     },
+     {
+      "wall_ns": 36029787,
+      "cpu_ns": 33609000,
+      "sys_ns": 4073000,
+      "switches": 428
+     },
+     {
+      "wall_ns": 35382907,
+      "cpu_ns": 33015000,
+      "sys_ns": 4855000,
+      "switches": 437
+     },
+     {
+      "wall_ns": 36351571,
+      "cpu_ns": 33842000,
+      "sys_ns": 5801000,
+      "switches": 439
+     },
+     {
+      "wall_ns": 35835137,
+      "cpu_ns": 33461000,
+      "sys_ns": 4920000,
+      "switches": 439
+     },
+     {
+      "wall_ns": 35730618,
+      "cpu_ns": 33356000,
+      "sys_ns": 4169000,
+      "switches": 439
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     212694570,
+     212499932,
+     213345600,
+     213184936,
+     212404340
+    ],
+    "vu_after": [
+     211026953,
+     211007554,
+     211492189,
+     210834887,
+     211034990
+    ],
+    "rust": [
+     328563980,
+     328556415,
+     328709602,
+     328908567,
+     328218223
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     19390464,
+     19447808,
+     19406848,
+     19558400,
+     19554304
+    ],
+    "vu_after": [
+     19554304,
+     19558400,
+     19554304,
+     19550208,
+     19558400
+    ],
+    "rust": [
+     11538432,
+     11538432,
+     11538432,
+     11538432,
+     11538432
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 29363543,
+     "cpu_ns": 26789000,
+     "sys_ns": 6815000,
+     "switches": 429,
+     "instructions": 212694570,
+     "rss_bytes": 19447808,
+     "user_instructions": 181442887
+    },
+    "vu_after": {
+     "wall_ns": 32107377,
+     "cpu_ns": 26736000,
+     "sys_ns": 7000000,
+     "switches": 137,
+     "instructions": 211026953,
+     "rss_bytes": 19554304,
+     "user_instructions": 181444545
+    },
+    "rust": {
+     "wall_ns": 35835137,
+     "cpu_ns": 33415000,
+     "sys_ns": 4920000,
+     "switches": 439,
+     "instructions": 328563980,
+     "rss_bytes": 11538432,
+     "user_instructions": 298292249
+    }
+   },
+   "input_bytes": 5735441
+  },
+  "motion": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 17357600,
+      "cpu_ns": 15418000,
+      "sys_ns": 7195000,
+      "switches": 331
+     },
+     {
+      "wall_ns": 16982638,
+      "cpu_ns": 15099000,
+      "sys_ns": 6217000,
+      "switches": 335
+     },
+     {
+      "wall_ns": 16741426,
+      "cpu_ns": 14915000,
+      "sys_ns": 4589000,
+      "switches": 334
+     },
+     {
+      "wall_ns": 16739486,
+      "cpu_ns": 14861000,
+      "sys_ns": 2123000,
+      "switches": 335
+     },
+     {
+      "wall_ns": 16379792,
+      "cpu_ns": 14563000,
+      "sys_ns": 3120000,
+      "switches": 337
+     },
+     {
+      "wall_ns": 16314900,
+      "cpu_ns": 14495000,
+      "sys_ns": 5798000,
+      "switches": 334
+     },
+     {
+      "wall_ns": 16515045,
+      "cpu_ns": 14660000,
+      "sys_ns": 2932000,
+      "switches": 336
+     },
+     {
+      "wall_ns": 16522561,
+      "cpu_ns": 14690000,
+      "sys_ns": 5876000,
+      "switches": 333
+     },
+     {
+      "wall_ns": 16465572,
+      "cpu_ns": 14636000,
+      "sys_ns": 2251000,
+      "switches": 337
+     },
+     {
+      "wall_ns": 16524365,
+      "cpu_ns": 14670000,
+      "sys_ns": 5239000,
+      "switches": 336
+     },
+     {
+      "wall_ns": 17170093,
+      "cpu_ns": 15349000,
+      "sys_ns": 2361000,
+      "switches": 334
+     },
+     {
+      "wall_ns": 17530511,
+      "cpu_ns": 15616000,
+      "sys_ns": 5511000,
+      "switches": 331
+     },
+     {
+      "wall_ns": 17045995,
+      "cpu_ns": 15110000,
+      "sys_ns": 5396000,
+      "switches": 339
+     },
+     {
+      "wall_ns": 17040703,
+      "cpu_ns": 15199000,
+      "sys_ns": 4342000,
+      "switches": 329
+     },
+     {
+      "wall_ns": 17092897,
+      "cpu_ns": 15321000,
+      "sys_ns": 6703000,
+      "switches": 329
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 15176851,
+      "cpu_ns": 15051000,
+      "sys_ns": 3010000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14737773,
+      "cpu_ns": 14640000,
+      "sys_ns": 4880000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14285702,
+      "cpu_ns": 14141000,
+      "sys_ns": 7542000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 14377706,
+      "cpu_ns": 14295000,
+      "sys_ns": 5718000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14245489,
+      "cpu_ns": 14177000,
+      "sys_ns": 3780000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14255864,
+      "cpu_ns": 14194000,
+      "sys_ns": 4055000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14299255,
+      "cpu_ns": 14239000,
+      "sys_ns": 5085000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14141853,
+      "cpu_ns": 14071000,
+      "sys_ns": 5025000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14343488,
+      "cpu_ns": 14283000,
+      "sys_ns": 4761000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14431723,
+      "cpu_ns": 14345000,
+      "sys_ns": 3825000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 15457789,
+      "cpu_ns": 15335000,
+      "sys_ns": 4792000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14670336,
+      "cpu_ns": 14455000,
+      "sys_ns": 6195000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 15127134,
+      "cpu_ns": 15018000,
+      "sys_ns": 5006000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14788014,
+      "cpu_ns": 14645000,
+      "sys_ns": 3905000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 14350364,
+      "cpu_ns": 14278000,
+      "sys_ns": 4079000,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 19088927,
+      "cpu_ns": 17120000,
+      "sys_ns": 7049000,
+      "switches": 339
+     },
+     {
+      "wall_ns": 19014630,
+      "cpu_ns": 17163000,
+      "sys_ns": 3432000,
+      "switches": 340
+     },
+     {
+      "wall_ns": 18437847,
+      "cpu_ns": 16589000,
+      "sys_ns": 3110000,
+      "switches": 341
+     },
+     {
+      "wall_ns": 18567521,
+      "cpu_ns": 16641000,
+      "sys_ns": 4437000,
+      "switches": 341
+     },
+     {
+      "wall_ns": 18360023,
+      "cpu_ns": 16461000,
+      "sys_ns": 4389000,
+      "switches": 342
+     },
+     {
+      "wall_ns": 18333404,
+      "cpu_ns": 16474000,
+      "sys_ns": 4845000,
+      "switches": 341
+     },
+     {
+      "wall_ns": 18408680,
+      "cpu_ns": 16550000,
+      "sys_ns": 5841000,
+      "switches": 341
+     },
+     {
+      "wall_ns": 18897732,
+      "cpu_ns": 16975000,
+      "sys_ns": 2263000,
+      "switches": 343
+     },
+     {
+      "wall_ns": 18646485,
+      "cpu_ns": 16753000,
+      "sys_ns": 3942000,
+      "switches": 344
+     },
+     {
+      "wall_ns": 18545854,
+      "cpu_ns": 16662000,
+      "sys_ns": 5554000,
+      "switches": 341
+     },
+     {
+      "wall_ns": 19235440,
+      "cpu_ns": 16968000,
+      "sys_ns": 4990000,
+      "switches": 339
+     },
+     {
+      "wall_ns": 19283817,
+      "cpu_ns": 17449000,
+      "sys_ns": 3079000,
+      "switches": 341
+     },
+     {
+      "wall_ns": 18902072,
+      "cpu_ns": 17013000,
+      "sys_ns": 5316000,
+      "switches": 341
+     },
+     {
+      "wall_ns": 18477869,
+      "cpu_ns": 16559000,
+      "sys_ns": 3896000,
+      "switches": 344
+     },
+     {
+      "wall_ns": 18550830,
+      "cpu_ns": 16654000,
+      "sys_ns": 4163000,
+      "switches": 344
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     231193320,
+     230551937,
+     231756958,
+     231956448,
+     232781912
+    ],
+    "vu_after": [
+     229401313,
+     228997183,
+     229020836,
+     229060812,
+     229000864
+    ],
+    "rust": [
+     299106179,
+     298675638,
+     298053866,
+     300218280,
+     301991742
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     17715200,
+     17584128,
+     17715200,
+     17780736,
+     17842176
+    ],
+    "vu_after": [
+     17846272,
+     17846272,
+     17838080,
+     17846272,
+     17780736
+    ],
+    "rust": [
+     17928192,
+     17928192,
+     17981440,
+     17993728,
+     17928192
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 16741426,
+     "cpu_ns": 14915000,
+     "sys_ns": 5239000,
+     "switches": 334,
+     "instructions": 231756958,
+     "rss_bytes": 17715200,
+     "user_instructions": 202517025
+    },
+    "vu_after": {
+     "wall_ns": 14377706,
+     "cpu_ns": 14295000,
+     "sys_ns": 4792000,
+     "switches": 1,
+     "instructions": 229020836,
+     "rss_bytes": 17846272,
+     "user_instructions": 203963901
+    },
+    "rust": {
+     "wall_ns": 18567521,
+     "cpu_ns": 16662000,
+     "sys_ns": 4389000,
+     "switches": 341,
+     "instructions": 299106179,
+     "rss_bytes": 17928192,
+     "user_instructions": 261754002
+    }
+   },
+   "input_bytes": 4492807
+  },
+  "pack": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 25018617,
+      "cpu_ns": 24013000,
+      "sys_ns": 2088000,
+      "switches": 142
+     },
+     {
+      "wall_ns": 24735615,
+      "cpu_ns": 23744000,
+      "sys_ns": 0,
+      "switches": 145
+     },
+     {
+      "wall_ns": 24970507,
+      "cpu_ns": 24005000,
+      "sys_ns": 3000000,
+      "switches": 139
+     },
+     {
+      "wall_ns": 24938217,
+      "cpu_ns": 23947000,
+      "sys_ns": 5747000,
+      "switches": 143
+     },
+     {
+      "wall_ns": 25408814,
+      "cpu_ns": 23980000,
+      "sys_ns": 2085000,
+      "switches": 138
+     },
+     {
+      "wall_ns": 24994958,
+      "cpu_ns": 24004000,
+      "sys_ns": 2087000,
+      "switches": 133
+     },
+     {
+      "wall_ns": 25041924,
+      "cpu_ns": 24098000,
+      "sys_ns": 3012000,
+      "switches": 134
+     },
+     {
+      "wall_ns": 24769881,
+      "cpu_ns": 23711000,
+      "sys_ns": 2155000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 24860825,
+      "cpu_ns": 23820000,
+      "sys_ns": 1035000,
+      "switches": 146
+     },
+     {
+      "wall_ns": 25098013,
+      "cpu_ns": 24098000,
+      "sys_ns": 1004000,
+      "switches": 144
+     },
+     {
+      "wall_ns": 24810359,
+      "cpu_ns": 23835000,
+      "sys_ns": 2072000,
+      "switches": 141
+     },
+     {
+      "wall_ns": 24865660,
+      "cpu_ns": 23966000,
+      "sys_ns": 3994000,
+      "switches": 132
+     },
+     {
+      "wall_ns": 25672533,
+      "cpu_ns": 24020000,
+      "sys_ns": 2001000,
+      "switches": 123
+     },
+     {
+      "wall_ns": 24836089,
+      "cpu_ns": 23901000,
+      "sys_ns": 1991000,
+      "switches": 135
+     },
+     {
+      "wall_ns": 24694804,
+      "cpu_ns": 23853000,
+      "sys_ns": 2981000,
+      "switches": 132
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 25222575,
+      "cpu_ns": 23382000,
+      "sys_ns": 2125000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 25229526,
+      "cpu_ns": 23382000,
+      "sys_ns": 3897000,
+      "switches": 47
+     },
+     {
+      "wall_ns": 25248013,
+      "cpu_ns": 23373000,
+      "sys_ns": 2032000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 26793798,
+      "cpu_ns": 23550000,
+      "sys_ns": 3071000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 25483742,
+      "cpu_ns": 23502000,
+      "sys_ns": 3760000,
+      "switches": 51
+     },
+     {
+      "wall_ns": 25370744,
+      "cpu_ns": 23513000,
+      "sys_ns": 2137000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 25581233,
+      "cpu_ns": 23406000,
+      "sys_ns": 1063000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 26015156,
+      "cpu_ns": 23549000,
+      "sys_ns": 1962000,
+      "switches": 52
+     },
+     {
+      "wall_ns": 25099457,
+      "cpu_ns": 23258000,
+      "sys_ns": 2022000,
+      "switches": 46
+     },
+     {
+      "wall_ns": 25429169,
+      "cpu_ns": 23552000,
+      "sys_ns": 981000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 25361360,
+      "cpu_ns": 23510000,
+      "sys_ns": 1022000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 25200512,
+      "cpu_ns": 23268000,
+      "sys_ns": 2023000,
+      "switches": 51
+     },
+     {
+      "wall_ns": 25407761,
+      "cpu_ns": 23376000,
+      "sys_ns": 2922000,
+      "switches": 50
+     },
+     {
+      "wall_ns": 25206203,
+      "cpu_ns": 23296000,
+      "sys_ns": 3038000,
+      "switches": 48
+     },
+     {
+      "wall_ns": 25139307,
+      "cpu_ns": 23368000,
+      "sys_ns": 2032000,
+      "switches": 48
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 36762848,
+      "cpu_ns": 35793000,
+      "sys_ns": 2902000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 36527740,
+      "cpu_ns": 35561000,
+      "sys_ns": 2032000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 36448488,
+      "cpu_ns": 35499000,
+      "sys_ns": 1014000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 36604929,
+      "cpu_ns": 35630000,
+      "sys_ns": 1018000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 36675353,
+      "cpu_ns": 35739000,
+      "sys_ns": 1021000,
+      "switches": 143
+     },
+     {
+      "wall_ns": 36685240,
+      "cpu_ns": 35758000,
+      "sys_ns": 1021000,
+      "switches": 144
+     },
+     {
+      "wall_ns": 36681921,
+      "cpu_ns": 35650000,
+      "sys_ns": 2037000,
+      "switches": 144
+     },
+     {
+      "wall_ns": 36659329,
+      "cpu_ns": 35671000,
+      "sys_ns": 1981000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 36530760,
+      "cpu_ns": 35540000,
+      "sys_ns": 2961000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 38792225,
+      "cpu_ns": 35876000,
+      "sys_ns": 3878000,
+      "switches": 144
+     },
+     {
+      "wall_ns": 36548291,
+      "cpu_ns": 35597000,
+      "sys_ns": 1017000,
+      "switches": 143
+     },
+     {
+      "wall_ns": 36480339,
+      "cpu_ns": 35515000,
+      "sys_ns": 3946000,
+      "switches": 145
+     },
+     {
+      "wall_ns": 36596821,
+      "cpu_ns": 35612000,
+      "sys_ns": 1017000,
+      "switches": 143
+     },
+     {
+      "wall_ns": 36798367,
+      "cpu_ns": 35865000,
+      "sys_ns": 3877000,
+      "switches": 144
+     },
+     {
+      "wall_ns": 36631519,
+      "cpu_ns": 35710000,
+      "sys_ns": 3860000,
+      "switches": 144
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     159371076,
+     159331797,
+     159250312,
+     159438982,
+     159038538
+    ],
+    "vu_after": [
+     150072218,
+     149893281,
+     150044057,
+     150418167,
+     150129111
+    ],
+    "rust": [
+     245233900,
+     245075723,
+     245080970,
+     245086246,
+     244700307
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     5140480,
+     5144576,
+     5152768,
+     5152768,
+     5025792
+    ],
+    "vu_after": [
+     5267456,
+     5283840,
+     5283840,
+     5279744,
+     5271552
+    ],
+    "rust": [
+     4100096,
+     4100096,
+     4100096,
+     4034560,
+     4091904
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 24938217,
+     "cpu_ns": 23966000,
+     "sys_ns": 2087000,
+     "switches": 139,
+     "instructions": 159331797,
+     "rss_bytes": 5144576,
+     "user_instructions": 142741702
+    },
+    "vu_after": {
+     "wall_ns": 25361360,
+     "cpu_ns": 23382000,
+     "sys_ns": 2032000,
+     "switches": 48,
+     "instructions": 150072218,
+     "rss_bytes": 5279744,
+     "user_instructions": 134292628
+    },
+    "rust": {
+     "wall_ns": 36631519,
+     "cpu_ns": 35650000,
+     "sys_ns": 2032000,
+     "switches": 144,
+     "instructions": 245080970,
+     "rss_bytes": 4100096,
+     "user_instructions": 233926078
+    }
+   },
+   "input_bytes": 1852958
+  },
+  "picker": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 31538809,
+      "cpu_ns": 31430000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31246903,
+      "cpu_ns": 31137000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31381636,
+      "cpu_ns": 31278000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31453693,
+      "cpu_ns": 31323000,
+      "sys_ns": 1010000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31250347,
+      "cpu_ns": 31149000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31321756,
+      "cpu_ns": 31212000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31411487,
+      "cpu_ns": 31277000,
+      "sys_ns": 1008000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31234272,
+      "cpu_ns": 31156000,
+      "sys_ns": 1005000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31306696,
+      "cpu_ns": 31187000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31386136,
+      "cpu_ns": 31264000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31544981,
+      "cpu_ns": 31411000,
+      "sys_ns": 1013000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31445642,
+      "cpu_ns": 31353000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31249987,
+      "cpu_ns": 31126000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31278745,
+      "cpu_ns": 31195000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31552240,
+      "cpu_ns": 31460000,
+      "sys_ns": 1014000,
+      "switches": 1
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 31675887,
+      "cpu_ns": 31509000,
+      "sys_ns": 984000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31390324,
+      "cpu_ns": 31291000,
+      "sys_ns": 1009000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31657824,
+      "cpu_ns": 31531000,
+      "sys_ns": 985000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31506871,
+      "cpu_ns": 31353000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31384408,
+      "cpu_ns": 31301000,
+      "sys_ns": 1009000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31622760,
+      "cpu_ns": 31489000,
+      "sys_ns": 984000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31451117,
+      "cpu_ns": 31336000,
+      "sys_ns": 979000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31317504,
+      "cpu_ns": 31232000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32605546,
+      "cpu_ns": 32485000,
+      "sys_ns": 1015000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31584507,
+      "cpu_ns": 31477000,
+      "sys_ns": 1015000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 33015214,
+      "cpu_ns": 31278000,
+      "sys_ns": 977000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31606174,
+      "cpu_ns": 31480000,
+      "sys_ns": 983000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31590638,
+      "cpu_ns": 31457000,
+      "sys_ns": 1966000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31529965,
+      "cpu_ns": 31415000,
+      "sys_ns": 1013000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31403859,
+      "cpu_ns": 31260000,
+      "sys_ns": 0,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 32156095,
+      "cpu_ns": 32041000,
+      "sys_ns": 1001000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32080976,
+      "cpu_ns": 31947000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32092518,
+      "cpu_ns": 31991000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32106530,
+      "cpu_ns": 32001000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 31924899,
+      "cpu_ns": 31829000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 33147889,
+      "cpu_ns": 31992000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32018071,
+      "cpu_ns": 31940000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32044797,
+      "cpu_ns": 31961000,
+      "sys_ns": 998000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32046185,
+      "cpu_ns": 31916000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32148032,
+      "cpu_ns": 32054000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32214225,
+      "cpu_ns": 32069000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32120677,
+      "cpu_ns": 31982000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32315220,
+      "cpu_ns": 32036000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32042161,
+      "cpu_ns": 31922000,
+      "sys_ns": 997000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 32087975,
+      "cpu_ns": 31991000,
+      "sys_ns": 0,
+      "switches": 1
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     539332945,
+     539397637,
+     539383773,
+     539433286,
+     539383724
+    ],
+    "vu_after": [
+     539366079,
+     539381235,
+     539398846,
+     539424900,
+     539444505
+    ],
+    "rust": [
+     449299244,
+     449344027,
+     449346523,
+     449348809,
+     449333241
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     2686976,
+     2678784,
+     2674688,
+     2678784,
+     2686976
+    ],
+    "vu_after": [
+     2686976,
+     2686976,
+     2752512,
+     2752512,
+     2678784
+    ],
+    "rust": [
+     2052096,
+     2043904,
+     1982464,
+     1974272,
+     2052096
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 31381636,
+     "cpu_ns": 31264000,
+     "sys_ns": 0,
+     "switches": 1,
+     "instructions": 539383773,
+     "rss_bytes": 2678784,
+     "user_instructions": 537571172
+    },
+    "vu_after": {
+     "wall_ns": 31584507,
+     "cpu_ns": 31415000,
+     "sys_ns": 984000,
+     "switches": 1,
+     "instructions": 539398846,
+     "rss_bytes": 2686976,
+     "user_instructions": 537580795
+    },
+    "rust": {
+     "wall_ns": 32092518,
+     "cpu_ns": 31991000,
+     "sys_ns": 0,
+     "switches": 1,
+     "instructions": 449344027,
+     "rss_bytes": 2043904,
+     "user_instructions": 447694915
+    }
+   },
+   "input_bytes": 35635
+  },
+  "segments": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 6997451,
+      "cpu_ns": 6597000,
+      "sys_ns": 0,
+      "switches": 57
+     },
+     {
+      "wall_ns": 6958201,
+      "cpu_ns": 6570000,
+      "sys_ns": 1877000,
+      "switches": 57
+     },
+     {
+      "wall_ns": 6940174,
+      "cpu_ns": 6540000,
+      "sys_ns": 2180000,
+      "switches": 57
+     },
+     {
+      "wall_ns": 6829104,
+      "cpu_ns": 6423000,
+      "sys_ns": 1070000,
+      "switches": 57
+     },
+     {
+      "wall_ns": 6895860,
+      "cpu_ns": 6527000,
+      "sys_ns": 932000,
+      "switches": 59
+     },
+     {
+      "wall_ns": 6799565,
+      "cpu_ns": 6373000,
+      "sys_ns": 0,
+      "switches": 61
+     },
+     {
+      "wall_ns": 7061200,
+      "cpu_ns": 6538000,
+      "sys_ns": 1089000,
+      "switches": 55
+     },
+     {
+      "wall_ns": 6769886,
+      "cpu_ns": 6363000,
+      "sys_ns": 1060000,
+      "switches": 61
+     },
+     {
+      "wall_ns": 6799733,
+      "cpu_ns": 6394000,
+      "sys_ns": 913000,
+      "switches": 60
+     },
+     {
+      "wall_ns": 6749844,
+      "cpu_ns": 6316000,
+      "sys_ns": 1052000,
+      "switches": 61
+     },
+     {
+      "wall_ns": 6798393,
+      "cpu_ns": 6437000,
+      "sys_ns": 919000,
+      "switches": 57
+     },
+     {
+      "wall_ns": 6987744,
+      "cpu_ns": 6579000,
+      "sys_ns": 0,
+      "switches": 56
+     },
+     {
+      "wall_ns": 6754324,
+      "cpu_ns": 6336000,
+      "sys_ns": 1056000,
+      "switches": 59
+     },
+     {
+      "wall_ns": 6830356,
+      "cpu_ns": 6403000,
+      "sys_ns": 1067000,
+      "switches": 62
+     },
+     {
+      "wall_ns": 6974652,
+      "cpu_ns": 6544000,
+      "sys_ns": 2181000,
+      "switches": 63
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 6599211,
+      "cpu_ns": 6488000,
+      "sys_ns": 1081000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6543834,
+      "cpu_ns": 6440000,
+      "sys_ns": 1840000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6486553,
+      "cpu_ns": 6399000,
+      "sys_ns": 1828000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6760479,
+      "cpu_ns": 6662000,
+      "sys_ns": 1110000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6675911,
+      "cpu_ns": 6566000,
+      "sys_ns": 938000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6471125,
+      "cpu_ns": 6362000,
+      "sys_ns": 1060000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 8001793,
+      "cpu_ns": 6397000,
+      "sys_ns": 0,
+      "switches": 3
+     },
+     {
+      "wall_ns": 6798253,
+      "cpu_ns": 6599000,
+      "sys_ns": 942000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 6518435,
+      "cpu_ns": 6407000,
+      "sys_ns": 1830000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6465242,
+      "cpu_ns": 6324000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6671311,
+      "cpu_ns": 6579000,
+      "sys_ns": 2193000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6508544,
+      "cpu_ns": 6321000,
+      "sys_ns": 2107000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6658416,
+      "cpu_ns": 6559000,
+      "sys_ns": 937000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6792554,
+      "cpu_ns": 6681000,
+      "sys_ns": 1113000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 6678147,
+      "cpu_ns": 6561000,
+      "sys_ns": 0,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 9973523,
+      "cpu_ns": 9518000,
+      "sys_ns": 1903000,
+      "switches": 65
+     },
+     {
+      "wall_ns": 9779141,
+      "cpu_ns": 9271000,
+      "sys_ns": 2060000,
+      "switches": 65
+     },
+     {
+      "wall_ns": 9750466,
+      "cpu_ns": 9240000,
+      "sys_ns": 0,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9725496,
+      "cpu_ns": 9287000,
+      "sys_ns": 0,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9861857,
+      "cpu_ns": 9428000,
+      "sys_ns": 942000,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9743794,
+      "cpu_ns": 9246000,
+      "sys_ns": 3082000,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9823934,
+      "cpu_ns": 9212000,
+      "sys_ns": 1842000,
+      "switches": 68
+     },
+     {
+      "wall_ns": 9839113,
+      "cpu_ns": 9317000,
+      "sys_ns": 3727000,
+      "switches": 67
+     },
+     {
+      "wall_ns": 9762965,
+      "cpu_ns": 9256000,
+      "sys_ns": 1028000,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9733539,
+      "cpu_ns": 9264000,
+      "sys_ns": 2779000,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9854165,
+      "cpu_ns": 9412000,
+      "sys_ns": 1882000,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9677582,
+      "cpu_ns": 9213000,
+      "sys_ns": 1842000,
+      "switches": 67
+     },
+     {
+      "wall_ns": 9778228,
+      "cpu_ns": 9304000,
+      "sys_ns": 3101000,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9870204,
+      "cpu_ns": 9388000,
+      "sys_ns": 2086000,
+      "switches": 66
+     },
+     {
+      "wall_ns": 9875364,
+      "cpu_ns": 9468000,
+      "sys_ns": 2104000,
+      "switches": 65
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     64886250,
+     64873476,
+     64871793,
+     64979116,
+     64768919
+    ],
+    "vu_after": [
+     64723634,
+     64758762,
+     64777361,
+     64808788,
+     64829250
+    ],
+    "rust": [
+     94622711,
+     94440418,
+     94368656,
+     94801843,
+     94314337
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     4386816,
+     4313088,
+     4386816,
+     4321280,
+     4321280
+    ],
+    "vu_after": [
+     4321280,
+     4386816,
+     4321280,
+     4321280,
+     4321280
+    ],
+    "rust": [
+     4362240,
+     4362240,
+     4427776,
+     4362240,
+     4362240
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 6830356,
+     "cpu_ns": 6437000,
+     "sys_ns": 1056000,
+     "switches": 59,
+     "instructions": 64873476,
+     "rss_bytes": 4321280,
+     "user_instructions": 59080157
+    },
+    "vu_after": {
+     "wall_ns": 6658416,
+     "cpu_ns": 6488000,
+     "sys_ns": 1081000,
+     "switches": 1,
+     "instructions": 64777361,
+     "rss_bytes": 4321280,
+     "user_instructions": 59388615
+    },
+    "rust": {
+     "wall_ns": 9779141,
+     "cpu_ns": 9287000,
+     "sys_ns": 1903000,
+     "switches": 66,
+     "instructions": 94440418,
+     "rss_bytes": 4362240,
+     "user_instructions": 81386588
+    }
+   },
+   "input_bytes": 952083
+  },
+  "sheet": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 45624169,
+      "cpu_ns": 45463000,
+      "sys_ns": 0,
+      "switches": 3
+     },
+     {
+      "wall_ns": 45570424,
+      "cpu_ns": 45446000,
+      "sys_ns": 987000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 45667799,
+      "cpu_ns": 45516000,
+      "sys_ns": 989000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 45296020,
+      "cpu_ns": 45240000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45938141,
+      "cpu_ns": 45787000,
+      "sys_ns": 995000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45835971,
+      "cpu_ns": 45717000,
+      "sys_ns": 993000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 46162591,
+      "cpu_ns": 45705000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45837694,
+      "cpu_ns": 45730000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 45766710,
+      "cpu_ns": 45610000,
+      "sys_ns": 0,
+      "switches": 4
+     },
+     {
+      "wall_ns": 45636980,
+      "cpu_ns": 45570000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45842210,
+      "cpu_ns": 45729000,
+      "sys_ns": 994000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 45601294,
+      "cpu_ns": 45506000,
+      "sys_ns": 989000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 45122773,
+      "cpu_ns": 45060000,
+      "sys_ns": 1001000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45874693,
+      "cpu_ns": 45724000,
+      "sys_ns": 994000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 45775597,
+      "cpu_ns": 45653000,
+      "sys_ns": 0,
+      "switches": 2
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 45562948,
+      "cpu_ns": 45431000,
+      "sys_ns": 987000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45469072,
+      "cpu_ns": 45381000,
+      "sys_ns": 1973000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45536997,
+      "cpu_ns": 45441000,
+      "sys_ns": 1009000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45521869,
+      "cpu_ns": 45440000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45637060,
+      "cpu_ns": 45546000,
+      "sys_ns": 1980000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45554544,
+      "cpu_ns": 45476000,
+      "sys_ns": 988000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45164867,
+      "cpu_ns": 45066000,
+      "sys_ns": 1001000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45694614,
+      "cpu_ns": 45562000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 46744499,
+      "cpu_ns": 46641000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45088046,
+      "cpu_ns": 45030000,
+      "sys_ns": 1000000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45458921,
+      "cpu_ns": 45368000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45559368,
+      "cpu_ns": 45470000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45477760,
+      "cpu_ns": 45407000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45587182,
+      "cpu_ns": 45380000,
+      "sys_ns": 986000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 45540629,
+      "cpu_ns": 45431000,
+      "sys_ns": 0,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 53028599,
+      "cpu_ns": 52903000,
+      "sys_ns": 10980000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53305910,
+      "cpu_ns": 53141000,
+      "sys_ns": 9024000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53257772,
+      "cpu_ns": 53124000,
+      "sys_ns": 13030000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53422668,
+      "cpu_ns": 53273000,
+      "sys_ns": 5919000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53451863,
+      "cpu_ns": 53267000,
+      "sys_ns": 11055000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 52953403,
+      "cpu_ns": 52797000,
+      "sys_ns": 17931000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53096583,
+      "cpu_ns": 52952000,
+      "sys_ns": 14986000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 56980735,
+      "cpu_ns": 56803000,
+      "sys_ns": 7972000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53280223,
+      "cpu_ns": 53161000,
+      "sys_ns": 14767000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53187516,
+      "cpu_ns": 53079000,
+      "sys_ns": 13019000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 54498557,
+      "cpu_ns": 54342000,
+      "sys_ns": 12076000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53230178,
+      "cpu_ns": 53101000,
+      "sys_ns": 8015000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 54164681,
+      "cpu_ns": 54047000,
+      "sys_ns": 13011000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 52642054,
+      "cpu_ns": 52477000,
+      "sys_ns": 9901000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 53120834,
+      "cpu_ns": 52964000,
+      "sys_ns": 6995000,
+      "switches": 1
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     566782525,
+     566849615,
+     566925782,
+     566837713,
+     566813782
+    ],
+    "vu_after": [
+     566807950,
+     566824037,
+     566781524,
+     566764644,
+     566900306
+    ],
+    "rust": [
+     475600227,
+     475483135,
+     475393197,
+     475624151,
+     475537877
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     1843200,
+     1908736,
+     1908736,
+     1843200,
+     1908736
+    ],
+    "vu_after": [
+     1835008,
+     1908736,
+     1839104,
+     1843200,
+     1830912
+    ],
+    "rust": [
+     1933312,
+     2002944,
+     2002944,
+     1925120,
+     1937408
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 45766710,
+     "cpu_ns": 45610000,
+     "sys_ns": 987000,
+     "switches": 2,
+     "instructions": 566837713,
+     "rss_bytes": 1908736,
+     "user_instructions": 564903974
+    },
+    "vu_after": {
+     "wall_ns": 45540629,
+     "cpu_ns": 45431000,
+     "sys_ns": 986000,
+     "switches": 1,
+     "instructions": 566807950,
+     "rss_bytes": 1839104,
+     "user_instructions": 564911516
+    },
+    "rust": {
+     "wall_ns": 53257772,
+     "cpu_ns": 53124000,
+     "sys_ns": 11055000,
+     "switches": 1,
+     "instructions": 475537877,
+     "rss_bytes": 1937408,
+     "user_instructions": 456930341
+    }
+   },
+   "input_bytes": 87954
+  },
+  "track": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 45603756,
+      "cpu_ns": 42058000,
+      "sys_ns": 6846000,
+      "switches": 657
+     },
+     {
+      "wall_ns": 46439325,
+      "cpu_ns": 42885000,
+      "sys_ns": 8976000,
+      "switches": 662
+     },
+     {
+      "wall_ns": 44510279,
+      "cpu_ns": 41030000,
+      "sys_ns": 7005000,
+      "switches": 666
+     },
+     {
+      "wall_ns": 45337657,
+      "cpu_ns": 41739000,
+      "sys_ns": 9391000,
+      "switches": 667
+     },
+     {
+      "wall_ns": 45292071,
+      "cpu_ns": 41552000,
+      "sys_ns": 9893000,
+      "switches": 670
+     },
+     {
+      "wall_ns": 45770424,
+      "cpu_ns": 42269000,
+      "sys_ns": 9830000,
+      "switches": 666
+     },
+     {
+      "wall_ns": 46405550,
+      "cpu_ns": 42775000,
+      "sys_ns": 10184000,
+      "switches": 666
+     },
+     {
+      "wall_ns": 46989976,
+      "cpu_ns": 43395000,
+      "sys_ns": 12110000,
+      "switches": 664
+     },
+     {
+      "wall_ns": 46629012,
+      "cpu_ns": 42994000,
+      "sys_ns": 8389000,
+      "switches": 666
+     },
+     {
+      "wall_ns": 45759813,
+      "cpu_ns": 41971000,
+      "sys_ns": 8784000,
+      "switches": 667
+     },
+     {
+      "wall_ns": 46270129,
+      "cpu_ns": 42747000,
+      "sys_ns": 9160000,
+      "switches": 669
+     },
+     {
+      "wall_ns": 47790050,
+      "cpu_ns": 43569000,
+      "sys_ns": 7092000,
+      "switches": 665
+     },
+     {
+      "wall_ns": 46773957,
+      "cpu_ns": 43287000,
+      "sys_ns": 13467000,
+      "switches": 665
+     },
+     {
+      "wall_ns": 46638308,
+      "cpu_ns": 43111000,
+      "sys_ns": 7360000,
+      "switches": 666
+     },
+     {
+      "wall_ns": 48417529,
+      "cpu_ns": 43765000,
+      "sys_ns": 9160000,
+      "switches": 659
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 43727223,
+      "cpu_ns": 43542000,
+      "sys_ns": 10885000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 41479376,
+      "cpu_ns": 41291000,
+      "sys_ns": 3021000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 42781595,
+      "cpu_ns": 42604000,
+      "sys_ns": 7926000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 41670695,
+      "cpu_ns": 41506000,
+      "sys_ns": 7086000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 41930886,
+      "cpu_ns": 41747000,
+      "sys_ns": 9164000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 42017878,
+      "cpu_ns": 41843000,
+      "sys_ns": 8164000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 43065606,
+      "cpu_ns": 42897000,
+      "sys_ns": 11971000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 41874953,
+      "cpu_ns": 41547000,
+      "sys_ns": 6232000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 41838667,
+      "cpu_ns": 41658000,
+      "sys_ns": 5080000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 42955819,
+      "cpu_ns": 42787000,
+      "sys_ns": 9950000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 43049995,
+      "cpu_ns": 42886000,
+      "sys_ns": 9973000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 43429225,
+      "cpu_ns": 43234000,
+      "sys_ns": 5027000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 42952155,
+      "cpu_ns": 42780000,
+      "sys_ns": 13928000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 43223638,
+      "cpu_ns": 43068000,
+      "sys_ns": 7011000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 43519945,
+      "cpu_ns": 43315000,
+      "sys_ns": 8058000,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 62446309,
+      "cpu_ns": 58840000,
+      "sys_ns": 12387000,
+      "switches": 678
+     },
+     {
+      "wall_ns": 62683386,
+      "cpu_ns": 59153000,
+      "sys_ns": 16219000,
+      "switches": 678
+     },
+     {
+      "wall_ns": 62664427,
+      "cpu_ns": 59089000,
+      "sys_ns": 18711000,
+      "switches": 674
+     },
+     {
+      "wall_ns": 62803793,
+      "cpu_ns": 59105000,
+      "sys_ns": 13247000,
+      "switches": 678
+     },
+     {
+      "wall_ns": 61646799,
+      "cpu_ns": 57941000,
+      "sys_ns": 9481000,
+      "switches": 675
+     },
+     {
+      "wall_ns": 63158487,
+      "cpu_ns": 59562000,
+      "sys_ns": 18171000,
+      "switches": 670
+     },
+     {
+      "wall_ns": 62957501,
+      "cpu_ns": 59239000,
+      "sys_ns": 18073000,
+      "switches": 675
+     },
+     {
+      "wall_ns": 62977532,
+      "cpu_ns": 59372000,
+      "sys_ns": 16378000,
+      "switches": 679
+     },
+     {
+      "wall_ns": 62343046,
+      "cpu_ns": 58817000,
+      "sys_ns": 18941000,
+      "switches": 673
+     },
+     {
+      "wall_ns": 62343686,
+      "cpu_ns": 58671000,
+      "sys_ns": 16763000,
+      "switches": 679
+     },
+     {
+      "wall_ns": 62349093,
+      "cpu_ns": 58787000,
+      "sys_ns": 13176000,
+      "switches": 675
+     },
+     {
+      "wall_ns": 63002007,
+      "cpu_ns": 59256000,
+      "sys_ns": 16789000,
+      "switches": 675
+     },
+     {
+      "wall_ns": 63504308,
+      "cpu_ns": 59910000,
+      "sys_ns": 12767000,
+      "switches": 677
+     },
+     {
+      "wall_ns": 63140305,
+      "cpu_ns": 59529000,
+      "sys_ns": 22197000,
+      "switches": 676
+     },
+     {
+      "wall_ns": 62382100,
+      "cpu_ns": 58640000,
+      "sys_ns": 16460000,
+      "switches": 674
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     646284201,
+     645521920,
+     645979828,
+     645785584,
+     646319995
+    ],
+    "vu_after": [
+     646370805,
+     646204444,
+     645720369,
+     645703324,
+     645876985
+    ],
+    "rust": [
+     881428472,
+     881856142,
+     880508898,
+     881856126,
+     880737819
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     28999680,
+     28934144,
+     28983296,
+     28934144,
+     28934144
+    ],
+    "vu_after": [
+     29003776,
+     28938240,
+     28938240,
+     29003776,
+     28930048
+    ],
+    "rust": [
+     34115584,
+     34050048,
+     34115584,
+     34033664,
+     34115584
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 46405550,
+     "cpu_ns": 42775000,
+     "sys_ns": 9160000,
+     "switches": 666,
+     "instructions": 645979828,
+     "rss_bytes": 28934144,
+     "user_instructions": 599563036
+    },
+    "vu_after": {
+     "wall_ns": 42952155,
+     "cpu_ns": 42780000,
+     "sys_ns": 8058000,
+     "switches": 1,
+     "instructions": 645876985,
+     "rss_bytes": 28938240,
+     "user_instructions": 603135620
+    },
+    "rust": {
+     "wall_ns": 62683386,
+     "cpu_ns": 59105000,
+     "sys_ns": 16460000,
+     "switches": 675,
+     "instructions": 881428472,
+     "rss_bytes": 34115584,
+     "user_instructions": 763331415
+    }
+   },
+   "input_bytes": 8803536
+  },
+  "transit": {
+   "samples": {
+    "vu_before": [
+     {
+      "wall_ns": 16390797,
+      "cpu_ns": 15126000,
+      "sys_ns": 0,
+      "switches": 3
+     },
+     {
+      "wall_ns": 16506456,
+      "cpu_ns": 15265000,
+      "sys_ns": 1017000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 16448227,
+      "cpu_ns": 15198000,
+      "sys_ns": 0,
+      "switches": 8
+     },
+     {
+      "wall_ns": 15436295,
+      "cpu_ns": 15258000,
+      "sys_ns": 1017000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 16510887,
+      "cpu_ns": 15270000,
+      "sys_ns": 954000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 16536070,
+      "cpu_ns": 15295000,
+      "sys_ns": 1019000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 15534570,
+      "cpu_ns": 15380000,
+      "sys_ns": 1025000,
+      "switches": 2
+     },
+     {
+      "wall_ns": 16421095,
+      "cpu_ns": 15189000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 16540817,
+      "cpu_ns": 15262000,
+      "sys_ns": 0,
+      "switches": 7
+     },
+     {
+      "wall_ns": 15749687,
+      "cpu_ns": 15377000,
+      "sys_ns": 961000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 16433547,
+      "cpu_ns": 15156000,
+      "sys_ns": 0,
+      "switches": 3
+     },
+     {
+      "wall_ns": 15321637,
+      "cpu_ns": 15168000,
+      "sys_ns": 1011000,
+      "switches": 7
+     },
+     {
+      "wall_ns": 15605363,
+      "cpu_ns": 15251000,
+      "sys_ns": 0,
+      "switches": 8
+     },
+     {
+      "wall_ns": 15357459,
+      "cpu_ns": 15196000,
+      "sys_ns": 1013000,
+      "switches": 6
+     },
+     {
+      "wall_ns": 16559957,
+      "cpu_ns": 15309000,
+      "sys_ns": 956000,
+      "switches": 7
+     }
+    ],
+    "vu_after": [
+     {
+      "wall_ns": 14991698,
+      "cpu_ns": 14879000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14909127,
+      "cpu_ns": 14786000,
+      "sys_ns": 985000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 15687922,
+      "cpu_ns": 14870000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 16073118,
+      "cpu_ns": 14851000,
+      "sys_ns": 990000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14978807,
+      "cpu_ns": 14848000,
+      "sys_ns": 989000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 15497044,
+      "cpu_ns": 14941000,
+      "sys_ns": 996000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 15955984,
+      "cpu_ns": 14740000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14948921,
+      "cpu_ns": 14854000,
+      "sys_ns": 990000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14958808,
+      "cpu_ns": 14833000,
+      "sys_ns": 988000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 15282056,
+      "cpu_ns": 14840000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14993766,
+      "cpu_ns": 14878000,
+      "sys_ns": 1983000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 15185504,
+      "cpu_ns": 14852000,
+      "sys_ns": 0,
+      "switches": 1
+     },
+     {
+      "wall_ns": 14950376,
+      "cpu_ns": 14821000,
+      "sys_ns": 988000,
+      "switches": 1
+     },
+     {
+      "wall_ns": 15027556,
+      "cpu_ns": 14851000,
+      "sys_ns": 0,
+      "switches": 2
+     },
+     {
+      "wall_ns": 14990306,
+      "cpu_ns": 14876000,
+      "sys_ns": 0,
+      "switches": 1
+     }
+    ],
+    "rust": [
+     {
+      "wall_ns": 20339732,
+      "cpu_ns": 19782000,
+      "sys_ns": 2967000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 20591778,
+      "cpu_ns": 19996000,
+      "sys_ns": 6665000,
+      "switches": 10
+     },
+     {
+      "wall_ns": 20010097,
+      "cpu_ns": 19879000,
+      "sys_ns": 5231000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 20027592,
+      "cpu_ns": 19870000,
+      "sys_ns": 3974000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 19908830,
+      "cpu_ns": 19646000,
+      "sys_ns": 6876000,
+      "switches": 3
+     },
+     {
+      "wall_ns": 19779273,
+      "cpu_ns": 19658000,
+      "sys_ns": 5897000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 19928721,
+      "cpu_ns": 19794000,
+      "sys_ns": 4948000,
+      "switches": 6
+     },
+     {
+      "wall_ns": 20153342,
+      "cpu_ns": 19872000,
+      "sys_ns": 6275000,
+      "switches": 8
+     },
+     {
+      "wall_ns": 19900231,
+      "cpu_ns": 19770000,
+      "sys_ns": 5931000,
+      "switches": 4
+     },
+     {
+      "wall_ns": 19921942,
+      "cpu_ns": 19808000,
+      "sys_ns": 3961000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 20037183,
+      "cpu_ns": 19886000,
+      "sys_ns": 2983000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 19938277,
+      "cpu_ns": 19820000,
+      "sys_ns": 4955000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 19977635,
+      "cpu_ns": 19837000,
+      "sys_ns": 4959000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 19801160,
+      "cpu_ns": 19667000,
+      "sys_ns": 3933000,
+      "switches": 5
+     },
+     {
+      "wall_ns": 19962031,
+      "cpu_ns": 19825000,
+      "sys_ns": 5947000,
+      "switches": 5
+     }
+    ]
+   },
+   "instructions": {
+    "vu_before": [
+     168374181,
+     168339376,
+     168357592,
+     168383945,
+     168304100
+    ],
+    "vu_after": [
+     168156138,
+     168109149,
+     168191830,
+     168212025,
+     168138923
+    ],
+    "rust": [
+     166872541,
+     166523624,
+     166999957,
+     166726110,
+     167162523
+    ]
+   },
+   "rss": {
+    "vu_before": [
+     2752512,
+     2752512,
+     2621440,
+     2752512,
+     2744320
+    ],
+    "vu_after": [
+     2822144,
+     2756608,
+     2822144,
+     2756608,
+     2822144
+    ],
+    "rust": [
+     2191360,
+     2199552,
+     2195456,
+     2199552,
+     2265088
+    ]
+   },
+   "median": {
+    "vu_before": {
+     "wall_ns": 16421095,
+     "cpu_ns": 15258000,
+     "sys_ns": 956000,
+     "switches": 6,
+     "instructions": 168357592,
+     "rss_bytes": 2752512,
+     "user_instructions": 166316632
+    },
+    "vu_after": {
+     "wall_ns": 14993766,
+     "cpu_ns": 14851000,
+     "sys_ns": 985000,
+     "switches": 1,
+     "instructions": 168156138,
+     "rss_bytes": 2822144,
+     "user_instructions": 166118907
+    },
+    "rust": {
+     "wall_ns": 19962031,
+     "cpu_ns": 19820000,
+     "sys_ns": 4959000,
+     "switches": 5,
+     "instructions": 166872541,
+     "rss_bytes": 2199552,
+     "user_instructions": 157711225
+    }
+   },
+   "input_bytes": 160354
+  }
+ }
+}

@@ -1,0 +1,15 @@
+# attack: equal integer fields and a truncated suffix containing strings
+# expect: output 1,4,7,
+type Item:
+  key: Int
+  title: Str
+fn top(n: Int) -> Str:
+  var rows: [Item] = []
+  for i in 0..n: rows.push(Item((i + 2) % 3, "{i}"))
+  rows.sort(by: fn(a,b) => a.key < b.key)
+  rows.truncate(3)
+  var out = ""
+  for x in rows: out += x.title + ","
+  return out
+fn main():
+  print(top(180))

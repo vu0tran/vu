@@ -1,0 +1,10 @@
+# attack: the source changes while a split result and a word borrowed from it are still live
+# expect: output north:west:north:old
+fn words(text: Str) -> Str:
+  var source = text + ""
+  let parts = source.split()
+  let first = parts[0]
+  source = "old"
+  return first + ":" + parts[2] + ":" + parts[0] + ":" + source
+fn main():
+  print(words(" north\teast west south 42"))

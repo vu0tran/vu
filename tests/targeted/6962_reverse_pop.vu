@@ -1,0 +1,13 @@
+# attack: varied source and destination lengths, nonzero loop start, empty loop, partial and full transfer
+# expect: output 0 5 5 4 3 2 1
+fn shift(var from: [Int], var into: [Int], n: Int):
+  for j in 2..n+2:
+    let val = from.pop()
+    into.push(val)
+fn main():
+  var a = [1, 2, 3, 4]
+  var b = [5]
+  shift(&a, &b, -1)
+  shift(&a, &b, 2)
+  shift(&a, &b, 2)
+  print("{a.len} {b.len} {b[0]} {b[1]} {b[2]} {b[3]} {b[4]}")

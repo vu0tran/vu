@@ -1,0 +1,9 @@
+# attack: cannot move an owned list out of a borrowed field
+# expect: reject can't move a [Int] out of a field
+type X:
+  stuff: [Int]
+fn get(x: X, f: fn(X) -> [Int]) -> [Int]:
+  return f(x)
+fn main():
+  let xs = get(X([42]), .stuff)
+  print("{xs.len}")

@@ -15,8 +15,196 @@ struct field, that lookup was given the field's own address, which it read as an
 made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
 struct when the field was its last. AddressSanitizer reports it; plain builds were silent. The lookup now
 gets the value widened to an Int. `k in m` alone, `m[k]`, `m.get(k, d)` and sets were always right.
-Test: `tests/targeted/6952`.
+Test: `tests/targeted/6974`.
 
+## Reading standard input through a pipe
+
+`let text = os.read_stdin()?` followed by `for w in text.split(): xs.push(int(w)?)` now converts
+the complete words between the reads, while the rest is still arriving; the loop's empty list takes
+that buffer and goes on from where it stopped. `scan.ints` is written in that shape. The list, the
+text and every error are unchanged. Only for a list of 8-byte elements: one the compiler keeps
+narrow takes nothing, and its C is as it was.
+
+On macOS, `os.read_stdin()` also no longer follows a pipe's writer piece by piece. After a small
+read from a pipe or socket it sleeps 10 to 100 microseconds before the next one, so several pieces
+are waiting; the pause adapts to keep a read between two pieces and 8 KB, and is given up when it
+gathers nothing (a slow writer) or comes back to a full pipe four times in a row (the writer
+waited: a machine whose sleeps run long).
+
+Measured stage by stage on bench/field's applications on macOS, the read was 7% to 39% of all
+instructions: Python's `subprocess` sends 512 bytes at a time there, and each piece woke the reader
+(2 MB in about 4,000 reads at about 10,900 instructions each; the same bytes from a file, about 32
+reads). On Linux it sends 4 KB at a time into a 64 KB pipe, and there was little to save.
+
+Across the 15 development applications fed through a pipe, 15 alternating trials, every output
+checked, against the compiler before this round:
+
+- an M1 Max under load from other work: 8.2% fewer instructions by geometric mean (edgecache 26%,
+  segments 14.5%, arena 13.4%, editor and inventory 13.3%, pack 13.1%, motion 7.2%, track 6.2%,
+  classify 5.4%, dispatch 5.0%; the other five within 0.6%); 11.0% in the first form when the
+  machine was calmer. Its wall times are not from a quiet machine;
+- a hosted macOS runner (3 virtual CPUs): wall time −8.4%, CPU time −3.7%, no application more
+  than 4.7% slower;
+- hosted Linux runners: wall time −1.0% (x86-64) and −3.0% (ARM64), CPU time −0.7% on both,
+  instructions −0.0% and −0.4%;
+- peak RSS unchanged everywhere; with input from a file nothing changes (+0.07% instructions).
+
+The first form passed the gate and looked better on the Mac than it was. Running the applications
+on hosted runners (the new `bench-field` workflow and `ci_repeat.py`) found three things, each
+fixed and measured again. With gcc on x86-64, handing the buffer over through the list's address
+kept the list in memory afterwards: transit ran 6.8% more instructions and buildplan took 6% to 8%
+more CPU time at the same instruction count; of five forms measured side by side, an 8-byte list
+now gets its fields by value, and no form was clean for a narrow list (transit +20% and +47% by
+value), so those take nothing. On Linux the pauses made the programs that only read 2% to 10%
+slower for 1% fewer instructions, so they are macOS's. And on the hosted macOS runner the pauses
+cut CPU time by 13.8% while inventory, pack, track and segments took 9% to 17% longer, which the
+full-pipe rule ends (those four: −6%, −3%, −14%, +0.2% afterwards).
+See [the report](docs/field-v1/input/README.md) for every table, the raw samples and the tools.
+
+Also dropped on the way: a branch-free 8-byte decode of short tokens (46 instructions and 23 cycles
+a token against 37–53 and 8–22: slower, measured outside the compiler); an early-decode buffer that
+started small (peak RSS +3% to +11%); handing the buffer over with inline assignments (other loops
+of `main` compiled differently: sheet +1.65% instructions); appending early-decoded words to a
+list with elements (past 64 MB of words the text was decoded twice, +52% instructions on a 43 MB
+input); and pauses of 50 to 200 µs (instructions −10% to −27% but wall +2%: the 16 KB pipe filled
+and the writer stalled).
+
+**Attack rounds.** `tests/run_stdin_ints.py` (in `run_cli.sh`) runs eight programs, as shipped and
+with both mechanisms starting at the first byte, against a Python model of the split, `int` and its
+errors: 4,422 runs around the 64 KB threshold, with words cut by a read, limits, overflow, bad
+words, a 200,000-digit word and seeded random texts, at once, in pieces and from a file, and how
+the pauses went for a slow writer, a pipe that fills during every pause, and off macOS. The model
+matched the baseline compiler on every output first. Rounds 1 and 2 of differential fuzzing found
+nothing in the compiler (97 mismatches were the harness interleaving buffered and unbuffered
+writes). Round 3 found the double decode above. Rounds 4 and 5, 10 programs against the baseline
+compiler's builds of the same sources with ASan and UBSan, 50,700 runs plus 2,388 hand-picked ones,
+and round 6 on the by-value hand-over, 5,500 plus 1,194: no mismatches. ThreadSanitizer on the task
+programs: no reports. On Linux (Ubuntu 24.04 ARM64, gcc 13): the same fixed point, and the
+regression suite passes as shipped, under ASan+UBSan+LeakSanitizer and with the pool sanitizer
+build. The gate on CI caught a compiler warning in the full-pipe rule (a struct initializer without
+its new field), fixed. One check of how the pauses went failed once in six runs at load average
+100; those checks now get three tries. Not run: the 9-run field protocol on a quiet machine. Not tested: a read error
+after the early decode has started, and the WebAssembly build.
+
+## Repeated searches, wide records, grouped rankings and checker sessions
+
+Repeated searches can now use an index for two Int fields together, including
+loops that stop at the first match. Some sequential loops with branches now
+read one or two contiguous fields of wide numeric rows. Both decisions are
+automatic. `data.top_sums(rows, 10, .paid, .store, .amount)` filters and
+accumulates in one pass and ranks the totals using a bounded heap.
+
+`vu check --server file.vu` accepts JSON lines for disk or unsaved edits.
+It keeps successful check state across requests and can reuse unchanged
+function bodies. The server and editor quick fixes offer a single edit for
+some errors involving `let`, `own` and `&` after rechecking the whole program.
+
+On an M1 Max, 30,000 two-field queries took 13.82 ms down from 356.63 ms
+with an extra 2.49 MB of peak RSS. A wide-row scan took 720 ms down from
+1,233 ms. A five-million-row ranking saved 11.17 MB and 2.79 ms. A body
+edit among 5,000 functions took 23.67 ms per request down from 33.05 ms.
+See [the comparison](bench/collection_paths/README.md) for smaller sizes,
+the parallel control, raw measurements and limits of these examples.
+
+The first layout experiment split every field and lost a parallel reduction.
+The cost model now accounts for that case. Collision, duplicate, mutable-key,
+short-circuit, tie, overflow and invalid edit tests passed. A later test found
+that indexing an inclusive range ending at the list length could hide the
+last bounds error on a miss. Inclusive ranges now keep the original scan.
+The follow-up tests covered that trap, both layouts, editor fixes and 54
+combinations of list length and ranking limit checked against a Python model.
+No further discrepancies were found.
+
+## Field selectors in calls
+
+`rows.sort(key: .score)` expands to `rows.sort(key: fn(r) => r.score)`.
+`data.sum_by(rows, .store, .amount)` uses two independent selectors. The
+shorthand also accepts nested fields, tuple positions and lengths. It works
+in user functions and generic functions through the existing closure checker.
+
+Counting these two calls in isolation with the repository's pinned
+`gpt-tokenizer` and `o200k_base`, the sort used 7 tokens instead of 11 and
+the sum used 11 instead of 19 with `fn(r) => r.store` and `fn(r) => r.amount`.
+These figures measure source text only.
+
+**Attack rounds.** The first example ran correctly under sanitizers, but
+formatting removed spaces after commas and colons before selectors. A
+missing type also exposed the internal parameter name. Both were fixed,
+and the editor index now hides the parameter. The next round covered
+nested fields, tied keys, two selectors in one call, generic tuple paths,
+invalid fields, missing context, attempts to move a borrowed list, mutable
+parameters, bad tuple indices and comparisons requiring two arguments.
+All 22 selected tests and 65 tool tests passed, including the new formatting
+and completion checks. GCC 14 accepted the generated C for the three new
+output cases. The compiler reached a fixed point at 478,023 lines of C.
+
+## Guarded integer dot products and decimal input
+
+Vu can use widening products on arm64 Clang when it proves contiguous reads safe.
+An uncertain overflow bound sends the computation back through the checked loop.
+The compiler also simplifies increasing index checks, guards paired comparisons
+and fills spare capacity in ordinary integer lists from whitespace-separated input.
+
+Nine of [rounds 16–30](docs/field-v1/thirty/README.md) were kept. The 15 development
+programs used 5.0% fewer instructions and 4.4% less time by geometric mean of
+five-trial medians. A longer alternating repeat measured reductions of 4.3% and
+2.4%. Memory was nearly unchanged. Extending bulk fill to variable-width lists
+slowed transit by 17.1% in the repeat. Removing the extension eliminated that slowdown.
+
+**Attack rounds.** The first 58 tests passed, including partial-sum overflow,
+out-of-bounds reads and short-circuit evaluation. Reviewing generated C prompted
+three more cases to exercise the intended fast paths. All 61 passed after the
+rollback, including malformed input, signed limits and a negative dot-product offset.
+
+## Checked distances, bounded prefixes, input and list transfers
+
+Vu combines compatible overflow checks in absolute differences and positive literal scales.
+A list subscript with a nonnegative literal offset can share one check with the addition.
+Stable field sorts can keep only an observed prefix. Fixed-index whitespace splits can
+stop early and keep their views on the stack. Input can fill spare capacity directly, and
+integer parsing can estimate space for a list from the first few KiB. A loop transferring
+plain items by pop and push can copy a suffix backwards after a length check.
+
+Ten of [fifteen experiments](docs/field-v1/fifteen/README.md) were kept. Compared with the
+previous candidate on the same 15 development programs, the five-trial field runner measured
+6.3% fewer instructions, 8.4% less elapsed time and 3.5% lower peak RSS. The unchanged Rust
+references moved by −0.6%, −1.5% and +0.2% respectively. These are geometric means of
+per-application median ratios. Timing varied between runs.
+
+**Attack rounds.** The first 13 cases passed, including overflow at each operation,
+stable ties, suffix reads and split views after source mutation. A second round passed
+43 cases including full-sort comparisons around the cutoff, shadowing of `min` and
+cleanup on early loop exits. The final round passed 50 cases including invalid words,
+short transfers and negative subscripts. GCC 14 accepted the generated C for tests
+6890 through 6912. An echo test preserved 13 binary inputs in default and sanitizer builds.
+
+## Checked integer loops and parsing in the field development suite
+
+An index formed in an immutable local can now share the loop's endpoint checks. The compiler
+substitutes the initializer only in the proof. The original loop remains available if a
+subscript or an intermediate operation could go out of range.
+
+A tried sum of products of Int list elements can use widening multiplication. An OR of the
+operand magnitudes bounds both inputs. The check after the loop uses the square of that
+bound and the trip count to cover every partial sum. If the bound is too large the loop
+restarts with checks. The line marker in automatic worker chunks now allows the same
+tried loops as the serial marker. A whitespace loop starting with `int(word)?` can also
+decode short decimals while finding the word, preserving the word and the regular parser's
+errors and handling of long tokens.
+
+On the [15 field development cases](docs/field-v1/README.md) the paired repeat retired
+7.2% fewer instructions overall on macOS arm64. Transit, classify and sheet fell 33.7%,
+29.6% and 20.3% respectively. Peak RSS rose 0.2% overall. Wall time fell 10.9% for Vu
+and 12.5% for the unchanged Rust references. The comparison uses geometric means of
+per-case median ratios over five trials per language. Machine load varied too much to
+infer an overall time gain.
+
+**Attack rounds.** The first 14 targeted programs passed. Generated C showed that the
+worker line marker blocked the tried copy, which prompted the marker change. The second
+round passed 51 programs, including automatic workers with a wide operand, retained
+word views, mutable indices, cancellation after overflow and a last-pass bounds failure.
+Both rounds used ASan and UBSan on macOS. GCC 14 accepted the generated C for new tests
+6880 through 6889 with the differential audit flags.
 ## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
 
 bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than

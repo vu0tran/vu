@@ -1,0 +1,13 @@
+# attack: a bounded prefix followed by an observation at a nonconstant position needs a full sort
+# expect: output 0 1 2 126
+type Row:
+  n: Int
+fn tail(k: Int):
+  var rows: [Row] = []
+  for i in 0..128: rows.push(Row(127-i))
+  rows.sort(by: fn(a,b) => a.n < b.n)
+  var out = ""
+  for i in 0..min(3, rows.len): out += "{rows[i].n} "
+  print(out + "{rows[k].n}")
+fn main():
+  tail(126)

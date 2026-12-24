@@ -925,7 +925,7 @@ fn bulk_edges(var g: G, b: Node, i: Int, var after: Str) -> Str:
   pm_note(&g, n.line, "build final read-only adjacency rows in one compact edge buffer")
   return "VU_BULK_EDGES(" + mem + ", " + adj + ", " + bulk_data(g, ix.kids[0], src) + ", " + src + ".len, " + bulk_data(g, val.kids[0], dst) + ", " + dst + ".len)"
 
-# A numeric key sort whose only later observations are its length and a
+# A sort whose only later observations are its length and a
 # bounded prefix. Vu still runs every key function, in order, and the
 # stable prefix heap keeps equal keys in their original order. The backing
 # list must die in this block, since its unobserved suffix is unspecified.
@@ -968,6 +968,20 @@ fn rank_need(n: Node, xs: Str, bound: Str, cap: Int, ctr: Str, limit: Int) -> In
     need = max(need, amount)
   return need
 
+# A final loop over min(K, xs.len) can observe at most K rows. Check
+# name resolution at the sort, directly before the loop.
+fn rank_min(g: G, n: Node, xs: Str) -> Int:
+  if not bulk_range(n): return 0
+  let e = n.kids[1]
+  if e.k != "call" or e.kids.len != 3 or not nl_is(e.kids[0], "min"): return 0
+  if lookup(g, "min") >= 0 or "min" in g.top: return 0
+  if e.kids[1].flag or e.kids[2].flag or e.kids[1].kids.len != 1 or e.kids[2].kids.len != 1: return 0
+  for i in 1..3:
+    let k = e.kids[i].kids[0]
+    if k.k == "int" and not k.big and k.ival > 0 and k.ival <= 256 and rank_length(e.kids[3-i].kids[0], xs):
+      return rank_need(n.kids[2], xs, "", 0, n.name, k.ival)
+  return 0
+
 fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
   let v = lookup(g, xs)
   if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return 0
@@ -976,6 +990,9 @@ fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
     let s = b.kids[j]
     if s.k == "let" and s.flag and s.name == xs and s.line == g.vars[v].line: local = true
   if not local: return 0
+  if i + 2 == b.kids.len:
+    let k = rank_min(g, b.kids[i + 1], xs)
+    if k > 0: return k
   var bound = ""
   var cap = 0
   var need = 0

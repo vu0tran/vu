@@ -1,0 +1,16 @@
+# attack: a reverse lexicographic prefix with owned strings, duplicates and equal keys across the cutoff
+# expect: output 0:b:1|0:b:3|0:b:5|0:b:7|
+type Row:
+  name: Str
+  key, seq: Int
+fn main():
+  var rows: [Row] = []
+  for i in 0..160:
+    let key = 15 - i / 10
+    let label = "b" if i % 2 == 1 else "a"
+    rows.push(Row(label + "", key, i % 10))
+  rows.sort(by: fn(a, b) => a.key > b.key or (a.key == b.key and a.name < b.name), reverse: true)
+  rows.truncate(4)
+  var out = ""
+  for j in 0..4: out += "{rows[j].key}:{rows[j].name}:{rows[j].seq}|"
+  print(out)

@@ -1,0 +1,14 @@
+# attack: ties, negative keys and amounts, sparse filters, zero k, more requested than available and a rejected row that would panic
+# expect: output |2=10 |2=10 -1=5 |2=10 -1=5 4=5 |2=10 -1=5 4=5 3=-2 |
+import data
+type Row:
+  id, n: Int
+  keep: Bool
+fn main():
+  let xs = [Row(4, 7, true), Row(-1, 5, true), Row(4, -2, true), Row(3, -2, true), Row(1, 0, false), Row(2, 10, true)]
+  var out = ""
+  for k in [0, 1, 2, 3, 10]:
+    let r = data.top_sums(xs, k, .keep, .id, fn(x) => x.n + 0 / x.n)
+    for i in 0..r.keys.len: out += "{r.keys[i]}={r.vals[i]} "
+    out += "|"
+  print(out)

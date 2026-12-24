@@ -1201,6 +1201,10 @@ fn stmts(var g: G, b: Node) -> Bool:
   var edge_end = -1
   var streamed = -1
   var promote = -1
+  var si_at = -1
+  var si_from = 0
+  var si_name = ""
+  var si_pre = false
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -1209,6 +1213,24 @@ fn stmts(var g: G, b: Node) -> Bool:
       let tail = i == b.kids.len - 1 and (st.k == "return" or st.k == "fail" or st.k == "break" or st.k == "continue")
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
+    # (os.read_stdin()? whose words the next loop pushes as Ints: sints_shape)
+    var si_let = false
+    if st.k == "let" and not g.lean and not g.c_off and not g.workload_off and not g.par_on and si_at < 0:
+      si_at = sints_shape(b, i)
+      if si_at >= 0:
+        si_let = true
+        si_name = tmp(&g)
+        emit(&g, "vu_sints " + si_name + " = {{0}}; (void)" + si_name + ";")
+        g.si_call = st.kids[0].kids[0].id
+        g.si_name = si_name + ""
+        # (whether the loop's list is there before the read, and not the empty one made between them)
+        let dest = b.kids[si_at].kids[1].kids[0].kids[0].kids[0].kids[0]
+        si_pre = dest.k == "name" and (si_at == i + 1 or b.kids[i + 1].name != dest.name)
+    if i == si_at:
+      si_from = g.lines.len
+      g.si_loop = st.id
+      g.si_name = si_name + ""
+      g.si_cond = ""
     if (not g.lean or not g.bulk_off) and i + 1 < b.kids.len and st.k == "exprstmt":
       let xs = prefix_receiver(st, "sort")
       if xs != "" and prefix_receiver(b.kids[i + 1], "truncate") == xs:
@@ -1226,6 +1248,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.rest[g.rest.len - 1].ifm = (st.k == "if" and (st.op == "" or st.op == "likely")) or st.k == "match"
     g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
+    if not st.flag and split_let_cand(st) and st.kids[0].kids.len == 1:
+      let cap = split_slots(b, i)
+      if cap > 0: g.split_caps[st.id] = cap
     if st.k == "let" and st.flag and split_var_ok(b, i): g.split_vars[st.id] = true
     if st.k == "let" and hold_ok(g, b, i): g.hold_lets[st.id] = true
     var counts: {Str: Int} = {}
@@ -1319,6 +1344,17 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
+    if si_let:
+      g.si_call = 0
+      g.si_name = ""
+    if i == si_at:
+      var cond = ""
+      if si_pre: cond = g.si_cond + ""
+      g.si_loop = 0
+      g.si_name = ""
+      g.si_cond = ""
+      sints_patch(&g, si_name, si_from, cond)
+      si_at = -1
     if guard != "": close(&g)
     if decode != 0: g.bulk_json.remove(decode)
     if i == edge_end: emit(&g, edge_drop)
@@ -3798,6 +3834,31 @@ fn sv_uses_ok(e: Node, w: Str) -> Bool:
     if not sv_uses_ok(k, w): return false
   return true
 
+# A list observed only through literal indices needs no later pieces.
+# A missing index still sees the true length and fails at the original use.
+fn split_needed(n: Node, xs: Str) -> Int:
+  if n.k == "name": return -1 if n.name == xs else 0
+  if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn" or n.k == "ref":
+    return -1 if mentions(n, xs) else 0
+  if n.k == "index" and nl_is(n.kids[0], xs):
+    let at = n.kids[1]
+    if at.k == "int" and not at.big and at.ival >= 0 and at.ival < 16: return at.ival + 1
+    return -1
+  var need = 0
+  for kid in n.kids:
+    let k = split_needed(kid, xs)
+    if k < 0: return -1
+    need = max(need, k)
+  return need
+
+fn split_slots(b: Node, i: Int) -> Int:
+  var need = 0
+  for j in i + 1..b.kids.len:
+    let k = split_needed(b.kids[j], b.kids[i].name)
+    if k < 0: return 0
+    need = max(need, k)
+  return need
+
 # let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
 # nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
 # pieces are copied just before (soft_copy, own_list_views), once (a flag says whether it's done).
@@ -3825,19 +3886,30 @@ fn split_let(var g: G, n: Node) -> Bool:
   # (made on each pass of a loop: the list starts in the buffer the pass before gave back, spare_prep)
   var init = "{{0}}"
   var spare = -1
-  if n.id in g.spare_lets and not (n.id in g.stack_lets):
+  let cap = g.split_caps.get(n.id, 0)
+  let bytes = cap * csize(g, "Str")
+  let slots = cap > 0 and sep == "NULL" and g.stack_bytes + bytes <= g.stack_budget
+  if slots:
+    g.stack_bytes += bytes
+    let buf = tmp(&g)
+    emit(&g, "vu_str " + buf + "[{cap}];")
+    init = "{{.data = " + buf + "}}"
+  elif n.id in g.spare_lets and not (n.id in g.stack_lets):
     let sv = g.spare_lets[n.id]
     if lookup(g, g.vars[sv].name) == sv and g.vars[sv].ty == lt:
       spare = sv
       init = "vu_spare_take_" + mg(g, lt) + "(&" + g.vars[sv].cname + ")"
   # (on whitespace: vu_ws_next, the words a 16-byte block's mask at a time)
-  if sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  if slots:
+    emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; while (" + cname + ".len < {cap} && vu_ws_next(&" + pos + ", &(" + b.code + "), &" + cname + ".data[" + cname + ".len])) " + cname + ".len++; }}")
+  elif sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   else: emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   if spare >= 0:
     g.spare_of[v] = spare
     spare_note(&g, n)
+  elif slots: g.split_slots[v] = fl
   elif not n.flag: g.vars[v].pdrop = fl + "|"
   let si = g.scopes.len - 1
   g.scopes[si].softs.push(v)
@@ -4139,6 +4211,14 @@ fn s_assign(var g: G, n: Node) -> Bool:
   if is_set(p.ty): return set_assign(&g, n, p)
   if p.ty != "Int" and p.ty != "Float" and p.ty != "Byte":
     err(g, n.line, "'" + n.op + "' needs a number on the left, not " + tn(p.ty))
+  if g.spec and n.id in g.dot_acc:
+    # vf_body established a scalar Int sum of two Int loads multiplied together.
+    # Sequence the reads (both may record deferred failures), as in g_bin.
+    let l = value(&g, rhs.kids[0], "Int")
+    let r = value(&g, rhs.kids[1], "Int")
+    let op = n.op[0..1]
+    emit(&g, "{{ int64_t " + tv + " = " + l.code + "; int64_t " + pp + " = " + r.code + "; " + p.code + " = (int64_t)((uint64_t)" + p.code + " " + op + " (uint64_t)vu_vf_product(" + tv + ", " + pp + ", &" + g.dot_acc[n.id] + ")); }}")
+    return false
   let c = stmt_value(&g, rhs, p.ty)
   let op = n.op[0..n.op.len - 1]
   let vty = ct(g, p.ty)   # (the right side's C type: ty is int32_t for an Int32 field)
@@ -6144,7 +6224,15 @@ fn cpu_range(var g: G, n: Node) -> Bool:
       let pb = n.kids[n.kids.len - 1]
       let pid = pb.kids[push_at(pb)].kids[0].id
       g.plain_idx[pid] = "^" + dv + "[" + cn + " - " + ta + "]"
+      let source = reverse_source(g, pb, recv, lt)
+      if source != "":
+        open(&g, "if (" + trips + " <= (uint64_t)" + source + ".len) {{")
+        emit(&g, "for (int64_t vu_j = 0; vu_j < (int64_t)" + trips + "; vu_j++) " + dv + "[vu_j] = " + source + ".data[" + source + ".len - 1 - vu_j];")
+        emit(&g, source + ".len -= (int64_t)" + trips + ";")
+        close(&g)
+        open(&g, "else {{")
       versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+      if source != "": close(&g)
       g.plain_idx.remove(pid)
       emit(&g, "(" + lv + ").len += (int64_t)" + trips + ";")
       close(&g)
@@ -8536,22 +8624,37 @@ fn vaff_ops(g: G, s: VScan, e: Node, lv: Str, ts: [Str], root: Bool, var conds: 
     let c = vaff_c(g, s, e, lv, t)
     conds.push(c + " >= -4611686018427387904 && " + c + " <= 4611686018427387904")
 
-fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, ta: Str, last: Str, var conds: [Str], var plan: VPlan):
+fn vaffine_index(g: G, n: Node, s: VScan, e: Node, ix: Node, v: Int, ta: Str, last: Str, var conds: [Str], var plan: VPlan):
+  var a = VAff(true, false, 0)
+  vaff(g, s, ix, n.name, &a)
+  if a.ok and ix.k != "int" and ix.k != "name":
+    let ts = [ta, last]
+    vaff_ops(g, s, ix, n.name, ts, true, &conds, &plan)
+    let len = "(__int128)(" + var_lv(g, v) + ").len"
+    # A constant offset plus the counter increases on every iteration.
+    # Its first value proves the lower bound and its last proves the upper.
+    if ix.k == "bin" and ix.op == "+" and nl_is(ix.kids[1], n.name) and not mentions(ix.kids[0], n.name):
+      conds.push(vaff_c(g, s, ix, n.name, ta) + " >= 0 && " + vaff_c(g, s, ix, n.name, last) + " < " + len)
+    else:
+      for t in ts:
+        let c = vaff_c(g, s, ix, n.name, t)
+        conds.push(c + " >= 0 && " + c + " < " + len)
+    plan.ids[e.id] = "*"
+  elif e.kids[1].k == "bin" and e.kids[1].op == "+" and e.kids[1].kids.len == 2:
+    vaff_mod_index(g, n, s, e, v, ta, last, &conds, &plan)
+
+# Follow a top-level immutable local in a subscript, as in let p = stride*i
+# then xs[p+1]. Substitute only for the proof. Keep the original node ids so
+# the bounds guard also covers the arithmetic in the initializer.
+fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, lets: {Str: Node}, ta: Str, last: Str, var conds: [Str], var plan: VPlan):
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and not (e.id in plan.ids) and stable_list(g, s, e.kids[0].name):
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and tkind(g, g.vars[v].ty) == "list":
-      var a = VAff(true, false, 0)
-      vaff(g, s, e.kids[1], n.name, &a)
-      if a.ok and e.kids[1].k != "int" and e.kids[1].k != "name":
-        let ts = [ta, last]
-        vaff_ops(g, s, e.kids[1], n.name, ts, true, &conds, &plan)
-        let len = "(__int128)(" + var_lv(g, v) + ").len"
-        for t in ts:
-          let c = vaff_c(g, s, e.kids[1], n.name, t)
-          conds.push(c + " >= 0 && " + c + " < " + len)
-        plan.ids[e.id] = "*"
-      elif e.kids[1].k == "bin" and e.kids[1].op == "+" and e.kids[1].kids.len == 2:
-        vaff_mod_index(g, n, s, e, v, ta, last, &conds, &plan)
+      let ix = e.kids[1]
+      if lets.len > 0 and ((ix.k == "name" and ix.name in lets) or (ix.k == "bin" and ix.kids[0].k == "name" and ix.kids[0].name in lets)):
+        let sub = subst_args(ix, lets)
+        vaffine_index(g, n, s, e, sub, v, ta, last, &conds, &plan)
+      else: vaffine_index(g, n, s, e, ix, v, ta, last, &conds, &plan)
   # (a split's packed places read at an affine index, as a list's element: spl_inline in c5_build.vu.
   # The places, spans__P (a let) or spans__S (a parameter), never change.)
   if e.k == "call" and e.kids.len == 3 and e.kids[0].k == "name" and e.kids[0].name == "spans__at" and not (e.id in plan.ids) and e.kids[1].kids.len == 1 and e.kids[1].kids[0].k == "name" and e.kids[2].kids.len == 1:
@@ -8569,7 +8672,7 @@ fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, ta: Str, last: Str, var conds:
           let c = vaff_c(g, s, ix, n.name, t)
           conds.push(c + " >= 0 && " + c + " < " + len)
         plan.ids[e.id] = "*"
-  for k in e.kids: vaffine_walk(g, n, s, k, ta, last, &conds, &plan)
+  for k in e.kids: vaffine_walk(g, n, s, k, lets, ta, last, &conds, &plan)
 
 # A wrapped index: xs[A + l], xs[l * k + l2] (any sum of such terms, in any order) where the loop's
 # body has let l = X % m, X affine in the counter and m the same on every pass (life's
@@ -8669,7 +8772,14 @@ fn vaffine(g: G, n: Node, ta: Str, tb: Str, step: Str, s: VScan, var plan: VPlan
   if n.flag: last = "(__int128)" + tb
   if step != "1": last = step_last(ta, tb, step, n.flag)
   var conds: [Str] = []
-  vaffine_walk(g, n, s, n.kids[n.kids.len - 1], "(__int128)" + ta, last, &conds, &plan)
+  let body = n.kids[n.kids.len - 1]
+  var lets: {Str: Node} = {}
+  for st in body.kids:
+    vaffine_walk(g, n, s, st, lets, "(__int128)" + ta, last, &conds, &plan)
+    if not bulk_init(st) or st.flag or st.kids[0].k != "bin": continue
+    var a = VAff(true, false, 0)
+    vaff(g, s, st.kids[0], n.name, &a)
+    if a.ok and a.dep and vp_decls(body, st.name) == 1: lets[st.name] = copy_node(st.kids[0])
   if conds.len == 0: return
   var empty = ta + " >= " + tb
   if n.flag: empty = ta + " > " + tb
@@ -8763,6 +8873,21 @@ fn plain_on(var g: G, plan: VPlan):
 
 fn plain_off(var g: G, plan: VPlan):
   for id, c in plan.ids: g.plain_idx.remove(id)
+
+# A pop followed by a push of that value between distinct plain lists.
+# The checked copy still handles an empty source or a short suffix.
+fn reverse_source(g: G, b: Node, dest: Node, lt: Str) -> Str:
+  if b.kids.len != 2 or dest.k != "name" or not bulk_init(b.kids[0]) or not pz_push(b.kids[1]): return ""
+  if lt != "[Byte]" and lt != "[Int]" and lt != "[Float]": return ""
+  if g.vars[lookup(g, dest.name)].nlw != "": return ""
+  let first = b.kids[0]
+  let pop = first.kids[0]
+  if pop.k != "call" or pop.kids.len != 1 or pop.kids[0].k != "field" or pop.kids[0].name != "pop": return ""
+  let src = pop.kids[0].kids[0]
+  if src.k != "name" or src.name == dest.name or not nl_is(b.kids[1].kids[0].kids[1].kids[0], first.name): return ""
+  let v = lookup(g, src.name)
+  if v < 0 or g.vars[v].ty != lt or g.vars[v].nlw != "" or not g.vars[v].mutable: return ""
+  return "(" + var_lv(g, v) + ")"
 
 # The list a range loop's body only pushes to (for i in a..b: xs.push(e)), or "": the body is that
 # statement, after at most three lets; neither names xs; xs is a list of plain values.
@@ -8859,6 +8984,36 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   for id, _ in plan.always: g.plain_idx.remove(id)
   return d
 
+# Unit-stride reads in a tried dot product. The existing loop guard
+# proves both endpoints and all address arithmetic before this runs.
+fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
+  if e.k != "index" or e.kids.len != 2: return ""
+  let checked = g.plain_idx.get(e.id, "")
+  if checked != "*" and not (checked == cn and nl_is(e.kids[1], ctr)): return ""
+  let base = e.kids[0]
+  if base.k != "name": return ""
+  let v = lookup(g, base.name)
+  if v < 0 or g.vars[v].ty != "[Int]" or g.vars[v].nlw != "": return ""
+  let ix = e.kids[1]
+  if not nl_is(ix, ctr):
+    if ix.k != "bin" or ix.op != "+" or not nl_is(ix.kids[1], ctr) or mentions(ix.kids[0], ctr): return ""
+    var a = VAff(true, false, 0)
+    vaff(g, s, ix, ctr, &a)
+    if not a.ok: return ""
+  let start = vaff_c(g, s, ix, ctr, "(__int128)" + ta)
+  return "&(" + var_lv(g, v) + ").data[(int64_t)(" + start + ")]"
+
+fn dot_code(g: G, n: Node, s: VScan, cn: Str, ta: Str, tb: Str) -> Str:
+  if n.k != "range" or n.flag or n.flag2 or n.is_par or n.kids.len != 3 or n.kids[2].kids.len != 1: return ""
+  let st = n.kids[2].kids[0]
+  if st.k != "assign" or not (st.id in g.dot_acc) or st.kids[0].k != "name": return ""
+  let first = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta)
+  if first == "": return ""
+  let second = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta)
+  if second == "": return ""
+  let x = var_lv(g, lookup(g, st.kids[0].name))
+  return "if (" + ta + " < " + tb + ") " + x + " = (int64_t)((uint64_t)" + x + " " + st.op[0..1] + " vu_vf_dot(" + first + ", " + second + ", " + tb + " - " + ta + ", &" + g.dot_acc[st.id] + "));"
+
 # versioned's copies of loop n, for plan
 fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop) -> Bool:
   if g.spec:
@@ -8934,27 +9089,42 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
       let mx = "vu_vfmx{mxs.len}" + vk
       emit(&g, "uint64_t " + mx + " = 0;")
       mxs.push(mx)
+      var limit = ""
+      var bound = "(__int128)" + mx
       for a in s.accs:
-        if a.name == name and not (a.id in plan.ids): g.mag_acc[a.id] = mx
+        if a.name != name or a.id in plan.ids: continue
+        let rhs = a.rhs
+        if k == 1 and (a.op == "+=" or a.op == "-=") and rhs.k == "bin" and rhs.op == "*" and rhs.kids[0].k == "index" and rhs.kids[1].k == "index":
+          g.dot_acc[a.id] = mx
+          # Check before squaring. With at most 2^40 trips the bound fits in 128 bits.
+          limit = mx + " > INT32_MAX || "
+          bound = "(__int128)" + mx + " * " + mx
+        else: g.mag_acc[a.id] = mx
       # (from the value saved before the loop)
       let lvn = var_lv(g, lookup(g, name))
       var x0 = ""
       for j in 0..lvs.len:
         if lvs[j] == lvn: x0 = "(__int128)" + svs[j]
-      mchecks.push("(" + x0 + " < 0 ? -" + x0 + " : " + x0 + ") + (__int128){k} * " + trips + " * (__int128)" + mx + " > (__int128)INT64_MAX")
+      mchecks.push(limit + "(" + x0 + " < 0 ? -" + x0 + " : " + x0 + ") + (__int128){k} * " + trips + " * " + bound + " > (__int128)INT64_MAX")
     if mxs.len > 0: cond = "(" + trips + " <= ((__int128)1 << 40)) && " + cond
     open(&g, "if (" + cond + ") {{")
     let mark = g.lines.len
     g.spec = true
     g.spec_flag = "&" + fv
     plain_on(&g, plan)
+    let dot = dot_code(g, n, s, cn, ta, tb)
     loop_copy(&g, n, header, cn, "", &lp)
+    if dot != "" and spec_clean(g.lines, mark) > 0:
+      while g.lines.len > mark: g.lines.pop()
+      emit(&g, dot)
     plain_off(&g, plan)
     g.spec = false
     g.spec_flag = ""
     for name, _ in mags:
       for a in s.accs:
-        if a.name == name: g.mag_acc.remove(a.id)
+        if a.name == name:
+          g.mag_acc.remove(a.id)
+          g.dot_acc.remove(a.id)
     for c in mchecks: emit(&g, "if (" + c + ") " + fv + " = 1;")
     # (a copy with nothing deferred is no faster than the checked one)
     let clean = spec_clean(g.lines, mark) > 0
@@ -9061,6 +9231,9 @@ fn spec_clean(lines: [Str], from: Int) -> Int:
   for li in from..lines.len:
     let ln = lines[li]
     let t = ln.lstrip()
+    # A parallel chunk's line marker follows the same rules as VU_AT. It
+    # writes no shared frame while running on a pool thread.
+    if t.startswith("VU_AT_PAR("): continue
     if t.startswith("#line") or t.startswith("VU_ENTER(") or t.startswith("VU_ENTER_LEAF(") or t.startswith("VU_AT("): continue
     if "\"" in ln or "'" in ln: return -1
     var i = 0
@@ -11617,6 +11790,74 @@ fn stream_loop(var g: G, n: Node) -> Bool:
   each_split(&g, loop)
   return true
 
+# let text = os.read_stdin()? followed at once by for w in text.split(): xs.push(int(w)?) (an empty
+# list's let may stand between them: nothing there can fail, leave or look at the text). The index
+# of that loop in block b, or -1. The words are then decoded while the input arrives
+# (vu_os_read_stdin_ints) when the loop is one that fills its list in bulk (each_split).
+fn sints_shape(b: Node, i: Int) -> Int:
+  let st = b.kids[i]
+  if st.k != "let" or st.op != "" or st.kids.len != 1 or (st.ty != "" and st.ty != "Str"): return -1
+  let t = st.kids[0]
+  if t.k != "try" or t.kids.len != 1: return -1
+  let c = t.kids[0]
+  if c.k != "call" or c.kids.len != 1 or c.kids[0].k != "field" or c.kids[0].name != "read_stdin" or c.kids[0].kids.len != 1: return -1
+  var j = i + 1
+  if j < b.kids.len and b.kids[j].k == "let" and b.kids[j].op == "" and b.kids[j].kids.len == 1 and b.kids[j].kids[0].k == "list" and b.kids[j].kids[0].kids.len == 0 and b.kids[j].name != st.name: j += 1
+  if j >= b.kids.len: return -1
+  let lp = b.kids[j]
+  if lp.k != "each" or lp.flag or lp.name2 != "" or lp.kids.len != 2 or lp.kids[1].kids.len != 1: return -1
+  let sc = lp.kids[0]
+  if sc.k != "call" or sc.kids.len != 1 or sc.kids[0].k != "field" or sc.kids[0].name != "split" or sc.kids[0].kids.len != 1 or not nl_is(sc.kids[0].kids[0], st.name): return -1
+  if not pz_push(lp.kids[1].kids[0]) or word_parse_id(lp) == 0: return -1
+  return j
+
+# After that loop: when it took the words (its C since line `from` says so), the marked read before
+# it becomes the one that decodes them. Otherwise the read stays as it was, and nothing is decoded.
+fn sints_patch(var g: G, name: Str, from: Int, cond: Str):
+  var took = false
+  for k in from..g.lines.len:
+    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0: took = true
+  if not took:
+    # (nothing takes the words: the read stays the plain one, and the loop's C as it was)
+    let decl = "vu_sints " + name + " = {{0}}; (void)" + name + ";"
+    let give = "vu_sints_free(&" + name + ");"
+    var j = g.lines.len - 1
+    while j >= 0 and j >= from - 64:
+      if g.lines[j].find(decl) >= 0 or g.lines[j].find(give) >= 0: g.lines[j] = ""
+      j -= 1
+    return
+  var off = "VU_RLON_" + ct(g, "[Int]")
+  if cond != "": off = off + " || " + cond
+  let mark = "vu_os_read_stdin_all/*" + name + "*/("
+  var k = from - 1
+  while k >= 0 and k >= from - 64:
+    let at = g.lines[k].find(mark)
+    if at >= 0:
+      let ln = g.lines[k] + ""
+      g.lines[k] = ln[0..at] + "vu_os_read_stdin_ints((" + off + ") ? NULL : &" + name + ", " + ln[at + mark.len..ln.len]
+      return
+    k -= 1
+
+# An eager int(word)? at the start of a split loop. Only cache the
+# successful decimal value. The call still checks types and propagates
+# errors at its original site, including any drops on the way out.
+fn word_parse_id(n: Node) -> Int:
+  if n.flag or n.kids[1].kids.len == 0: return 0
+  let st = n.kids[1].kids[0]
+  var word = n.name
+  if n.name2 != "": word = n.name2
+  if st.k == "let" and st.kids.len == 1: return word_try(st.kids[0], word)
+  if st.k == "assign" and st.kids.len == 2: return word_try(st.kids[1], word)
+  if pz_push(st): return word_try(st.kids[0].kids[1].kids[0], word)
+  return 0
+
+fn word_try(e: Node, word: Str) -> Int:
+  if e.k != "try" or e.kids.len != 1: return 0
+  let c = e.kids[0]
+  if c.k != "call" or c.kids.len != 2 or not nl_is(c.kids[0], "int"): return 0
+  if c.kids[1].kids.len != 1 or not nl_is(c.kids[1].kids[0], word): return 0
+  return c.id
+
 # for w in s.split() / s.split(sep): the pieces one at a time, each a view of its bytes in s
 # (vu_split_view), instead of a list of them all first; for c in s.chars(): each character, a view
 # too; for x in s.codes(): each code point. s is read in place when
@@ -11655,8 +11896,39 @@ fn each_split(var g: G, n: Node) -> Bool:
     sep = "&" + sname
   let pos = tmp(&g)
   let wsit = sep == "NULL" and call.kids[0].name == "split"
-  if wsit: emit(&g, "vu_wsit " + pos + " = VU_WSIT_INIT;")
-  else: emit(&g, "int64_t " + pos + " = 0;")
+  var parse = 0
+  if wsit: parse = word_parse_id(n)
+  var initial = "0"
+  var si_mine = g.si_loop == n.id and g.si_name != ""
+  # Estimate capacity from a short prefix of a large input. The hint
+  # only affects allocation. Each push still checks for room.
+  if parse != 0 and n.kids[1].kids.len == 1 and pz_push(n.kids[1].kids[0]) and recv.k == "name":
+    let dest = n.kids[1].kids[0].kids[0].kids[0].kids[0]
+    let v = lookup(g, dest.name)
+    if dest.k == "name" and v >= 0 and g.vars[v].kind == "local" and g.vars[v].ty == "[Int]" and g.vars[v].mutable and not g.vars[v].ptr and g.vars[v].frozen.len == 0:
+      let lv = var_lv(g, v)
+      let hint = "vu_word_hint(&(" + rc + "), {lnc(n.line)})"
+      let plain = n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on
+      if g.vars[v].nlw != "":
+        # (a list kept narrow takes nothing from the read, sints_shape: every form of handing the
+        # words over changed how the C compiler compiled the list's other loops, see vu_sints_take)
+        emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
+      elif g.vars[v].lh != "":
+        if plain:
+          initial = "vu_fill_words(&(" + rc + "), " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
+          # (an empty list takes them, and the fill goes on from where they end)
+          if si_mine:
+            let sp = tmp(&g)
+            emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE(" + g.si_name + ", " + lv + ", VU_RLON_" + ct(g, "[Int]") + ", " + sp + ");")
+            initial = "vu_fill_words_from(&(" + rc + "), " + sp + ", " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
+            g.si_cond = lv + ".cap"
+            si_mine = false
+        emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
+  # (a copy of the loop that takes nothing gives back what the read decoded, if another copy's
+  # taking made it decode)
+  if si_mine: emit(&g, "vu_sints_free(&" + g.si_name + ");")
+  if wsit and parse == 0: emit(&g, "vu_wsit " + pos + " = VU_WSIT_INIT;")
+  else: emit(&g, "int64_t " + pos + " = " + initial + ";")
   let before = snapshot(g)
   # (for i, w in s.split(): i counts the pieces)
   var pix = ""
@@ -11676,6 +11948,10 @@ fn each_split(var g: G, n: Node) -> Bool:
   else:
     # (a piece is a view, which dropping leaves alone, unless a for var loop puts a new Str there)
     if kind == "chars": emit(&g, "vu_str " + pc + "; if (!vu_char_view(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
+    elif parse != 0:
+      let num = tmp(&g)
+      g.word_int[parse] = num + ""
+      emit(&g, "vu_str " + pc + "; vu_word_int " + num + "; if (!vu_word_next(&(" + rc + "), &" + pos + ", &" + pc + ", &" + num + ")) break;")
     elif wsit: emit(&g, "vu_str " + pc + "; if (!vu_ws_next(&" + pos + ", &(" + rc + "), &" + pc + ")) break;")
     else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {lnc(n.line)})) break;")
     # (a list's last line truncated before, lfl_inline in c5_build.vu: the piece the split ended at isn't one)
@@ -11720,6 +11996,7 @@ fn each_split(var g: G, n: Node) -> Bool:
           g.scopes[si].soft_paths.push("?")
   hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
+  if parse != 0: g.word_int.remove(parse)
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)
@@ -12629,6 +12906,8 @@ type LixM:
   edge: Str = ""
   column: Str = ""
   many: Bool = false
+  column2: Str = ""
+  second: [Node] = []
 
 fn lix_no() -> LixM:
   return LixM(false, "", blank_node())
@@ -12694,7 +12973,8 @@ fn lix_range_match(n: Node) -> LixM:
   return lix_match_mode(n, false)
 
 fn lix_match_mode(n: Node, many: Bool) -> LixM:
-  if n.k != "range" or n.is_par or n.flag2 or n.kids.len != 3: return lix_no()
+  # An inclusive 0..=xs.len must still trap on the final read after a miss.
+  if n.k != "range" or n.is_par or n.flag or n.flag2 or n.kids.len != 3: return lix_no()
   if n.kids[0].k != "int" or n.kids[0].ival != 0: return lix_no()
   let hi = n.kids[1]
   if hi.k != "field" or hi.name != "len" or hi.kids[0].k != "name": return lix_no()
@@ -12730,7 +13010,7 @@ fn lix_match_mode(n: Node, many: Bool) -> LixM:
   # A join visits all matches. A call or assignment must not change the
   # comparison key halfway through the inner loop. Check immutability at emit.
   let stable = x.k == "name" or (x.k == "field" and x.kids.len == 1 and x.kids[0].k == "name")
-  if many and stable and lix_no_exit(th) and not n.flag:
+  if many and stable and lix_no_exit(th):
     return LixM(true, ln + "", copy_node(x), "", "", true)
   let last = th.kids[th.kids.len - 1]
   if last.k != "break" and last.k != "return": return lix_no()
@@ -12784,7 +13064,33 @@ type LixUse:
 fn lix_index_match(n: Node) -> LixM:
   let m = lix_search(n)
   if m.ok: return m
-  return lix_search_mode(n, true)
+  let one = lix_search_mode(n, true)
+  if one.ok or n.k != "range" or n.kids.len != 3: return one
+  # Prove each equality independently against the same loop. Keep the
+  # original test in the body. Only direct, immutable Int needles can be
+  # read ahead of the short circuit (checked again in lix_range).
+  let body = n.kids[2]
+  let at = body.kids.len - 1
+  if at < 0 or at > 1 or body.kids[at].k != "if": return one
+  let test = body.kids[at].kids[0]
+  if test.k != "bin" or test.op != "and": return one
+  var half = copy_node(n)
+  half.kids[2].kids[at].kids[0] = copy_node(test.kids[0])
+  var a = lix_search_mode(half, true)
+  if not a.ok or a.column == "": return one
+  half.kids[2].kids[at].kids[0] = copy_node(test.kids[1])
+  let b = lix_search_mode(half, true)
+  if not b.ok or b.column == "" or a.column == b.column or a.many != b.many: return one
+  a.column2 = b.column + ""
+  a.second.push(copy_node(b.x))
+  return a
+
+fn lix_stable_int(g: G, x: Node) -> Bool:
+  let v = lookup(g, root_name_node(x))
+  if v < 0 or g.vars[v].mutable: return false
+  let t = g.vars[v].ty
+  if x.k == "name": return t == "Int"
+  return x.k == "field" and x.kids[0].k == "name" and t in g.structs and struct_field(g, t, x.name) == "Int"
 
 fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
   if u.bad: return
@@ -12955,13 +13261,11 @@ fn lix_range(var g: G, n: Node) -> Int:
     if et != "Int" and et != "Str": return 0
   elif tkind(g, row) == "struct": return 0
   if m.edge != "" and et != "Str": return 0
-  if many:
-    let v = lookup(g, root_name_node(m.x))
-    if et != "Int" or v < 0 or g.vars[v].mutable: return 0
-    if m.x.k == "field":
-      let t = g.vars[v].ty
-      if not (t in g.structs) or struct_field(g, t, m.x.name) != "Int": return 0
-    elif g.vars[v].ty != "Int": return 0
+  let pair = m.column2 != ""
+  if (many or pair) and (et != "Int" or not lix_stable_int(g, m.x)): return 0
+  if pair:
+    if is_n32(g, row, m.column2) or struct_field(g, row, m.column2) != "Int": return 0
+    if not lix_stable_int(g, m.second[0]) or probe_type(&g, m.second[0]) != "Int": return 0
   if probe_type(&g, m.x) != et: return 0
   open(&g, "{{")
   push_scope(&g, false)
@@ -12974,9 +13278,12 @@ fn lix_range(var g: G, n: Node) -> Int:
   emit(&g, "int64_t " + clo + " = 0, " + chi + " = 0;")
   # (an index that's off, its table dropped: the loop over all of the list)
   let ready = tmp(&g)
-  if many:
+  if many or pair:
     let ls = "(" + var_lv(g, lv) + ")"
-    if m.column == "":
+    if pair:
+      let off = "__builtin_offsetof(" + ct(g, row) + ", "
+      emit(&g, "vu_lix *" + ready + " = vu_pair_ready(&" + ix + ", " + ls + ".data, " + ls + ".len, sizeof(*" + ls + ".data), " + off + cf(m.column) + "), " + off + cf(m.column2) + "));")
+    elif m.column == "":
       emit(&g, "vu_lix *" + ready + " = vu_join_ready(&" + ix + ", " + ls + ".data, " + ls + ".len) ? &" + ix + " : NULL;")
     else:
       let offset = "__builtin_offsetof(" + ct(g, row) + ", " + cf(m.column) + ")"
@@ -13002,7 +13309,13 @@ fn lix_range(var g: G, n: Node) -> Int:
   if m.edge != "":
     search = "vu_lix_" + m.edge
   let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " " + search + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + layout + xv + "); }})"
-  let fx = bw_end(&g, m.x, xb, find, "Int")
+  var query = find + ""
+  if pair:
+    let y = bw_begin(&g, m.second[0], "Int")
+    let code = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " vu_pair_find(" + ready + ", " + lp + "->data, " + lp + "->len, sizeof(*" + lp + "->data), " + xv + ", " + y.code + "); }})"
+    let q = bw_end(&g, m.second[0], y, code, "Int")
+    query = q.code + ""
+  let fx = bw_end(&g, m.x, xb, query, "Int")
   let fl = bw_end(&g, lnode, bm, fx.code, fx.ty)
   emit(&g, "int64_t " + pv + " = " + fl.code + "; if (" + pv + " >= 0) {{ " + clo + " = " + pv + "; " + chi + " = " + pv + " + 1; }}")
   close(&g)

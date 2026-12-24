@@ -1,0 +1,14 @@
+# attack: copied words survive reassignment and an early loop exit, an absent word in a skipped branch is never read
+# expect: output xabbc
+fn words(lines: [Str]) -> Str:
+  var out = ""
+  for line in lines:
+    var text = line + ""
+    let pieces = text.split()
+    text = "x"
+    if pieces[0] == "skip": continue
+    out += text + pieces[0] + pieces[1] + pieces[1] + pieces[2]
+    break
+  return out
+fn main():
+  print(words(["skip", "a b c d e f"]))

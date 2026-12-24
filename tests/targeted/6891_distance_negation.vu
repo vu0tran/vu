@@ -1,0 +1,6 @@
+# attack: subtraction reaches Int minimum exactly but abs must still panic
+# expect: panic integer overflow
+fn distance(a: Int, b: Int) -> Int:
+  return abs(a - b)
+fn main():
+  print("{distance((-9223372036854775807 - 1), 0)}")

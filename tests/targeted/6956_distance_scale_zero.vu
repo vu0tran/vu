@@ -1,0 +1,6 @@
+# attack: multiplying by zero still evaluates the checked distance first
+# expect: panic integer overflow
+fn scaled(a: Int, b: Int) -> Int:
+  return 0 * abs(a - b)
+fn main():
+  print("{scaled(9223372036854775807, -1)}")

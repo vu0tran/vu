@@ -1,0 +1,38 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let n = a[0]
+  var xs = [0] * n
+  var ys = [0] * n
+  var hp = [100] * n
+  var hits = [0] * n
+  var ready = [0] * n
+  for i in 0..n:
+    xs[i] = i * 173 % 1024
+    ys[i] = i * 317 % 1024
+  for t in 0.. ((a.len - 1) / (n * 3)):
+    let start = 1 + t * n * 3
+    for i in 0..n:
+      if hp[i] <= 0: continue
+      xs[i] = min(1023, max(0, xs[i] + a[start + i * 3]))
+      ys[i] = min(1023, max(0, ys[i] + a[start + i * 3 + 1]))
+    var damage = [0] * n
+    for i in 0..n:
+      if hp[i] <= 0 or ready[i] > t or a[start + i * 3 + 2] == 0: continue
+      var target = -1
+      var best = 40001
+      for j in 0..n:
+        if i == j or hp[j] <= 0: continue
+        let dx = xs[i] - xs[j]
+        let dy = ys[i] - ys[j]
+        let d = dx * dx + dy * dy
+        if d < best:
+          best = d
+          target = j
+      if target >= 0:
+        damage[target] += 2
+        hits[i] += 1
+        ready[i] = t + 4
+    for i in 0..n: hp[i] = max(0, hp[i] - damage[i])
+  for i in 0..n: print("{i} {xs[i]} {ys[i]} {hp[i]} {hits[i]}")

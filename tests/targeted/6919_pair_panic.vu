@@ -1,0 +1,6 @@
+# attack: an out of bounds second read must fail if the first equality is false
+# expect: panic index -1 out of bounds for a list of length 2
+fn either(xs: [Int], i: Int, j: Int, z: Int) -> Bool:
+  return xs[i] == z or xs[j] == z
+fn main():
+  print("{either([5,7],0,-1,2)}")

@@ -1,0 +1,29 @@
+# A program with tasks: main reads while another task runs.
+fn ticker(own out: Chan[Int]):
+  for i in 0..50: out.send(i)
+  out.close()
+
+fn load(os: Os) -> [Int] throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  a.push(text.len)
+  return a
+
+fn main(os: Os) throws:
+  let t: Chan[Int] = chan(4)
+  spawn ticker(t)
+  var ticks = 0
+  var a = load(os)?
+  let n = a.pop()
+  while true:
+    let v = t.recv() else break
+    ticks += v
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003 + 1000003) % 1000000007
+  var first = 0
+  var last = 0
+  if a.len > 0:
+    first = a[0]
+    last = a[a.len - 1]
+  print("{a.len} {h} {first} {last} {n} {ticks}")
