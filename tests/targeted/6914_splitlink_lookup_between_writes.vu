@@ -1,0 +1,36 @@
+# attack: pure lookups between writes to the same map, in functions of a part other than part 0 (where the lookups are declarations): insert, lookup, remove, lookup, re-insert, get, remove, get, in a small map (scan), a big map (probe) with short and 40-byte keys, and a set-like map; a merged lookup would print a stale answer
+# expect: output 527731506 0 5000 48
+fn churn(var m: {Str: Int}, k: Str) -> Int:
+  m[k] = 5
+  let a = 1 if k in m else 0
+  m.remove(k)
+  let b = 1 if k in m else 0
+  m[k] = 9
+  let c = m.get(k, -1)
+  m.remove(k)
+  let d = m.get(k, -1)
+  return a * 1000 + b * 100 + c * 10 + (d + 1)
+
+fn churn_set(var s: {Str: Bool}, k: Str) -> Int:
+  let a = 1 if k in s else 0
+  s[k] = true
+  let b = 1 if k in s else 0
+  s.remove(k)
+  let c = 1 if k in s else 0
+  return a * 100 + b * 10 + c
+
+fn main():
+  var small: {Str: Int} = {}
+  var big: {Str: Int} = {}
+  for i in 0..5000: big["b{i}"] = i
+  var s: {Str: Bool} = {}
+  var h = 0
+  for i in 0..3000:
+    let k = "key{i % 97}"
+    let lk = "a-much-longer-key-than-sixteen-bytes-{i % 89}"
+    h = (h * 31 + churn(&small, k)) % 1000000007
+    h = (h * 31 + churn(&big, k)) % 1000000007
+    h = (h * 31 + churn(&big, lk)) % 1000000007
+    h = (h * 31 + churn_set(&s, k)) % 1000000007
+    if i % 2 == 0: s[k] = true
+  print("{h} {small.len} {big.len} {s.len}")

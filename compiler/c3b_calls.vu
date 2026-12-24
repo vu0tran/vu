@@ -1171,6 +1171,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
         elif by_value(g, pt):
           c = r.p.code + ""
           cty = ct(g, pt)
+        elif r.p.code in g.hdr_orig:
+          # (a held parameter lent on: the caller's pointer, the same header, so the copy's address is
+          # never taken: under AddressSanitizer's detect_stack_use_after_return a local whose address
+          # goes to a call gets a frame on the fake stack, at every level of a recursion such as
+          # std/re's closure2: Linux gcc ran 6439 in 245 s instead of 42)
+          c = g.hdr_orig[r.p.code]
+          cty = ct(g, pt) + "*"
         else:
           c = "&" + r.p.code
           cty = ct(g, pt) + "*"
@@ -1511,6 +1518,14 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vl_done[name] = true
       g.vl_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and cn == name and g.probing == 0 and e.id in g.os_ids and os_struct(g, name) != "":
+    # (its optional struct goes into the caller's slot: the copy writing it there, os_slot)
+    if not (name in g.os_done):
+      g.os_done[name] = true
+      g.os_want.push(name + "")
+    codes.push(g.os_ids[e.id] + "")
+    g.os_hit = e.id
+    return wrap(&g, pre, "fn_" + name + "__o(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
 
 # The tail of a copy's name, from what it's made for (kspec, nl_spec, rp_plan's __nc copies): the same

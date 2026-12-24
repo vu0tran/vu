@@ -485,12 +485,19 @@ type G:
   tf_done: {Str: Bool} = {}
   tf_on: Bool = false        # making such a copy: its returns append to *vu_out
   vr_ok: {Str: Bool} = {}    # a function returning Str that returns a parameter's string somewhere (vr_prepare)
-  vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown)
+  vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown, "-" none: no lent return reads it)
   vr_want: [Str] = []        # those whose lending copy is used (fn_f__v: gen_vr_copies)
   vr_done: {Str: Bool} = {}
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
   vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
   vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
+  os_ids: {Int: Str} = {}    # call node ids whose optional struct may go into the caller's slot (this C pointer to it): os_slot
+  os_hit: Int = 0            # (the last such call that did: its function's copy fn_f__o was called)
+  os_want: [Str] = []        # those copies used (gen_os_copies)
+  os_done: {Str: Bool} = {}
+  os_out: Str = ""           # making such a copy: the struct its returns write into *vu_out
+  os_small: {Str: Bool} = {}   # the functions small enough for such a copy (os_prepare)
+  hdr_orig: {Str: Str} = {}    # a held list parameter's header copy -> the parameter's pointer (param_hdrs)
   # Consumed parameters (oc_prepare): a function -> the read-only Str parameters (bits) its body keeps
   # (stores, returns, passes on to be kept); a call moving such arguments in calls its copy taking them
   # 'own' (fn_f__O<bits>), which keeps them without copying
@@ -529,6 +536,10 @@ type G:
   str_seed: Str = ""
   str_seed_id: Int = 0
   str_seed_used: Bool = false
+  # the names the function being generated appends to (s += ...): a var of those made from an
+  # interpolation starts at twice its size (str_slack_id, the interpolation's node; str_build_sized)
+  app_vars: {Str: Bool} = {}
+  str_slack_id: Int = 0
   # a < b or (a == b and ...) on Strs (lex_or in c3_expr.vu): the C int holding the one comparison, the
   # id of the < (which stores into it) and of the == (which reads it)
   lex_tmp: Str = ""
@@ -2342,8 +2353,11 @@ fn emit(var g: G, own line: Str):
     for i in 0..d: pad += "    "
     g.pads.push(pad)
   # Every C line gets the Vu line it came from, so gdb, sanitizers and the C compiler point at the
-  # Vu source exactly, even for statements that turn into several lines of C.
-  if g.src_line > 0: g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[lfile(g.src_line)])
+  # Vu source exactly, even for statements that turn into several lines of C. (Not a preprocessor
+  # line, #if or #define, which a #line changes nothing for: the held headers' five made a small
+  # function over split_link's copy size, SPLIT_COPY_LINES, which counts every line: bench/pipeline's
+  # index_of was no longer copied or static, nor inlined)
+  if g.src_line > 0 and not (line.len > 0 and line[0] == '#'): g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[lfile(g.src_line)])
   if g.ind == 0: g.lines.push(line)
   else: g.lines.push(g.pads[g.ind] + line)
 

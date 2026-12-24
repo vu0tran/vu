@@ -1,0 +1,15 @@
+# attack: a step of j inside an if, before the read of xs[j - 1] in the same pass (only some passes step first): the read on the last pass is xs[-1] and must stop the program
+# expect: panic index -1 out of bounds for a list of length 4
+fn f(xs: [Int], lo: Int) -> Int:
+  var j = xs.len
+  var t = 0
+  while j > lo:
+    if j == 1:
+      j -= 1
+    t += xs[j - 1]
+    if j > 0:
+      j -= 1
+  return t
+
+fn main():
+  print("{f([1, 2, 3, 4], 0)}")

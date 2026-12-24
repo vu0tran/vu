@@ -46,7 +46,11 @@ one() {  # a program: the same with and without splitting
     [ "$(head -1 "$d/off.err" | tr -d 0-9)" = "$(head -1 "$d/on.err" | tr -d 0-9)" ] && same_err=0
     cp "$d/off.out" "$d/on.out"
   fi
-  if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')"; fi
+  # (when the two sides' stderr differ, both's first 200 bytes on the FAIL line, which is the line the
+  # suite reports: a failure seen once, as 1348's in the 40-line parts, shows its text in CI's log)
+  errs=""
+  [ $same_err -ne 0 ] && errs=" // off.err: $(head -c 200 "$d/off.err" | tr '\n' ' ') // on.err: $(head -c 200 "$d/on.err" | tr '\n' ' ')"
+  if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')$errs"; fi
 }
 export -f one; export VU RUNOPT SPLIT_LINES
 # SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith, and every Nth of the checks
@@ -78,9 +82,9 @@ bad=$(echo "$res" | grep '^FAIL')
 [ -z "$bad" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 echo "split and whole the same: $n programs"
 # optimized, in parts of 40 lines, where a part gets copies of the small functions of other parts it
-# calls (split_link): the tests written for that (3000-3049) and every 25th of the others
+# calls (split_link): the tests written for that (3000-3049 and *_splitlink_*) and every 25th of the others
 if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
-  oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || NR % 25 == 0' | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
+  oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || $2 ~ /_splitlink_/ || NR % 25 == 0' | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')
   res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -c 'one "$2" "$1"' _ "$work/oruns")
   n=$(echo "$res" | grep -c '^ok')
   bad=$(echo "$res" | grep '^FAIL')
@@ -135,8 +139,10 @@ nparts=$(ls "$slot" | grep -c '\.o$')
 # writable data defined in more than one part (state each part would have its own copy of; on
 # macOS, constants show as s, so only b and d count; ltmpN are clang's local section labels there.
 # Read-only all the same: vu_file_names, a const table of pointers, which Linux puts in
-# .data.rel.ro (d), and the vu_m_* math function pointers, set to the C library's and never written)
-dup=$(for o in "$slot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+)$' | sort | uniq -d)
+# .data.rel.ro (d), the vu_m_* math function pointers, set to the C library's and never written, and const
+# lists (C_ pointer, VC_ header, VCd_ elements): `static ... const` in every part so they fold where read;
+# lists of Str hold pointers, so Linux puts them in .data.rel.ro too, and a write to one wouldn't compile)
+dup=$(for o in "$slot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+|(C|VC|VCd)_[A-Za-z0-9_]+)$' | sort | uniq -d)
 [ -z "$dup" ]; check "no part has its own copy of the runtime's state" $? "$(echo "$dup" | head -20 | tr '\n' ' ')"
 installed_c
 "$work/vuc1" build "$src" --emit-c "$work/a.c" -o "$work/vuc2" >/dev/null 2>&1
@@ -150,7 +156,7 @@ chk_golint() {
 rm -rf "$XDG_CACHE_HOME"/vu/parts
 VU_SPLIT=always "$VU" build --debug "$PWD/../golint/main.vu" -o "$work/vgl" 2>"$work/eg"; rc=$?
 gslot=$(ls -d "$XDG_CACHE_HOME"/vu/parts/*/ | head -1)
-gdup=$(for o in "$gslot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+)$' | sort | uniq -d)
+gdup=$(for o in "$gslot"/*.o; do nm "$o" 2>/dev/null | awk '$2 ~ /^[bdBD]$/ {print $3}' | sed 's/^_//; s/\.[0-9]*$//' | sort -u; done | grep -v -E '^(altstack|vu_guard_init\.altstack|__compound_literal|ltmp[0-9]+|vu_file_names|vu_m_[a-z0-9]+|(C|VC|VCd)_[A-Za-z0-9_]+)$' | sort | uniq -d)
 [ $rc -eq 0 ] && [ -z "$gdup" ] && nm "$gslot"/*.o 2>/dev/null | grep -q 'vu_memo_lock'; check "no part of vgolint has its own copy of the runtime's state (Memo, tasks, channels)" $? "rc=$rc $(head -3 "$work/eg") $(echo "$gdup" | tr '\n' ' ')"
 }
 

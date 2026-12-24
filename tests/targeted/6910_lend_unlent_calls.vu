@@ -1,0 +1,58 @@
+# attack: a view lent by pick(&rng, xs) (rng not a root) stays right when xs is changed by a callee given &xs, by .sort(), .swap, .pop() and .truncate, by a struct holding the list being replaced, and in a par loop whose passes each pick from a shared list read-only; rng changed in between (by calls given &rng) must not copy, and changes to unrelated lists neither
+# expect: output delta,BRAVO,BRAVO,CHARLIE/ALPHA,b0,[22, 24, 21, 23, 20, 22, 24, 21],435
+type Rng:
+  state: Int
+
+type Box:
+  items: [Str]
+
+fn bump(var r: Rng) -> Int:
+  r.state = r.state * 7 % 1009 + 1
+  return r.state
+
+fn pick(var r: Rng, xs: [Str]) -> Str:
+  let i = bump(&r) % xs.len
+  return xs[i]
+
+fn upper_all(var xs: [Str]):
+  for i in 0..xs.len: xs[i] = xs[i].upper()
+
+fn pick_item(var r: Rng, b: Box) -> Str:
+  let i = bump(&r) % b.items.len
+  return b.items[i]
+
+fn main():
+  var r = Rng(5)
+  var xs = ["delta", "alpha", "charlie", "bravo"]
+  var other = ["o"]
+  var out: [Str] = []
+  let a = pick(&r, xs)
+  bump(&r)
+  other.push("p")
+  upper_all(&xs)
+  out.push(a)
+  let b = pick(&r, xs)
+  xs.sort()
+  out.push(b)
+  let c = pick(&r, xs)
+  xs.swap(0, 3)
+  out.push(c)
+  let d = pick(&r, xs)
+  let popped = xs.pop()
+  xs.truncate(1)
+  out.push(d + "/" + popped)
+  var bx = Box(["b0", "b1", "b2"])
+  let e = pick_item(&r, bx)
+  bx = Box(["z"])
+  out.push(e)
+  let shared = ["s0", "s1", "s2", "s3", "s4"]
+  var res = [0] * 8
+  par for i in 0..8:
+    var rr = Rng(i + 1)
+    let s = pick(&rr, shared)
+    res[i] = s.len * 10 + (i + 1) * 7 % 1009 % 5
+  var rs: [Str] = []
+  for v in res: rs.push("{v}")
+  out.push("[" + ", ".join(rs) + "]")
+  out.push("{r.state}")
+  print(",".join(out))

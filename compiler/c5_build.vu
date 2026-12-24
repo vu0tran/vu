@@ -516,6 +516,11 @@ fn node_names_len(e: Node) -> Bool:
     if node_names_len(c): return true
   return false
 
+# The names e appends to with +=, into out (gen_fn_node's app_vars)
+fn app_scan(e: Node, var out: {Str: Bool}):
+  if e.k == "assign" and e.op == "+=" and e.kids.len == 2 and e.kids[0].k == "name": out[e.kids[0].name] = true
+  for k in e.kids: app_scan(k, &out)
+
 fn gen_fn_node(var g: G, node: Node, name: Str):
   # (the facts pre_scan found for this function, when build's queue generates it: -1 otherwise, and for
   # the copies and functions this one makes)
@@ -527,6 +532,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let s_fcur = g.fcur
   let s_fseq = g.fseq
   let s_rpn = g.rpn
+  var s_hdr: {Str: Str} = {}
+  swap(&s_hdr, &g.hdr_orig)
   # (a copy of a function, generated under its name, numbered after it: name__2; no name has a '__' and
   # digits)
   let ng = g.fgen.get(name, 0) + 1
@@ -554,6 +561,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   else: jview_scan(&g, node, params)
   g.scopes = []
   g.live = {}
+  var am: {Str: Bool} = {}
+  app_scan(node.kids[1], &am)
+  var s_app = am
+  swap(&s_app, &g.app_vars)
   push_scope(&g, false)
   declare_consts(&g, node.kids[1])
   if not g.lean:
@@ -673,6 +684,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
+    if g.os_out != "":
+      # (the copy writing its result into the caller's slot, gen_os_copies)
+      let op = ct(g, g.os_out) + " *vu_out"
+      sig = "static " + ct(g, g.rett) + " fn_" + name + "__o(" + (op if plist == "void" else plist + ", " + op) + ")"
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
@@ -680,6 +695,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   if g.main_fn and g.const_decls.len > 0: emit(&g, "vu_consts_init();")
   for pa in params:
     if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
+  if not g.lean and not g.c_off: param_hdrs(&g, node, params)
   if not g.lean: tree_sum_unchecked(&g, node, name)
   fj_find(&g, node, name)
   # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
@@ -698,6 +714,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     # (every path returns, as the checker found; the C compiler may not see it, when a return is behind
     # a flag (an if-let with a condition: 2783, -Wreturn-type under gcc 13). Also lets it drop the end.)
     emit(&g, "__builtin_unreachable();")
+  if g.hdr_orig.len > 0:
+    var und: [Str] = []
+    for hn in g.hdr_orig: und.push("#undef " + hn)
+    for u in und: emit(&g, u)
   g.src_line = 0
   g.known = {}
   g.nn = {}
@@ -713,6 +733,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fcur = s_fcur
   g.fseq = s_fseq
   g.rpn = s_rpn
+  swap(&s_app, &g.app_vars)
+  swap(&s_hdr, &g.hdr_orig)
   # (vu check throws the C away, never reading a function's body: the lines aren't joined)
   if g.c_off:
     g.bodies.push("")
@@ -724,6 +746,52 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
         body[bi] = body[bi][0..at] + "VU_ENTER_LEAF(" + body[bi][at + 9..body[bi].len]
         break
   g.bodies.push(join(body, "\n"))
+
+# A list parameter the function only reads (not own, not var) and indexes, held for the whole function
+# in a local copy of its header (data, length, capacity), as hdr_hold does for a loop: nothing can
+# change a borrowed list while the function runs (its caller lends it, and no one may change it then),
+# but the C compiler, reading it through its pointer, reads the header again after every call it can't
+# see into (the pointer went to the callee) and after every store it can't tell apart from it. A
+# recursive tree walk over a list of nodes, ev(nodes, nodes[i].l, o), checked nodes[i] against a length
+# read again after each child's call: bench/pipeline's rules stage 3.83 G -> 3.58 G instructions.
+# (Not a [Bool], which may be kept as bits; an [Int] kept narrow is a vu_nl, never held.)
+fn param_hdrs(var g: G, node: Node, params: [Param]):
+  # (Not a function with a par loop: its step function takes the parameter as the variable says, and
+  # by value the whole header went to every pass: bench/workloads/life ran 2% more instructions.)
+  if g.is_main or node.kids.len < 2 or has_par_loop(node.kids[1]): return
+  for pa in params:
+    if pa.is_own or pa.is_var or tkind(g, pa.ty) != "list" or pa.ty == "[Bool]": continue
+    let v = lookup(g, pa.name)
+    if v < 0 or g.vars[v].kind != "param" or not g.vars[v].ptr or g.vars[v].nlw != "" or g.vars[v].bits: continue
+    if not indexes_name(node.kids[1], pa.name): continue
+    let hn = "vp_" + pa.name
+    # (Not with gcc's AddressSanitizer: it gives a local whose address reaches even an inline accessor,
+    # vu_at_(&vp_xs, i), a frame of its own, and under detect_stack_use_after_return (Ubuntu's default)
+    # that frame is on the fake stack, at every level of a recursion: std/re's closure2 made 6439 run
+    # 245 s instead of 42 on Linux arm64. There the name means the parameter's own header; clang drops
+    # the copy's address once the accessor is inlined, and keeps it in registers.)
+    emit(&g, "#if defined(__SANITIZE_ADDRESS__)")
+    emit(&g, "#define " + hn + " (*" + g.vars[v].cname + ")")
+    emit(&g, "#else")
+    emit(&g, ct(g, pa.ty) + " " + hn + " = *" + g.vars[v].cname + ";")
+    emit(&g, "#endif")
+    g.hdr_orig[hn] = g.vars[v].cname + ""
+    g.vars[v].cname = hn
+    g.vars[v].ptr = false
+
+# Whether e indexes the list named name (name[i]), outside closures and nested functions
+fn has_par_loop(e: Node) -> Bool:
+  if e.is_par: return true
+  for c in e.kids:
+    if has_par_loop(c): return true
+  return false
+
+fn indexes_name(e: Node, name: Str) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  if (e.k == "index" or e.k == "uindex") and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for c in e.kids:
+    if indexes_name(c, name): return true
+  return false
 
 # The par-loop check of extern calls only where a par loop can reach (VU_FFI_OFF elsewhere: no check).
 # A function can run on a par loop's thread only if a par loop's function reaches it through the
@@ -1267,6 +1335,80 @@ fn oc_copy(var g: G, name: Str, m: Int) -> Str:
   g.fn_queue.push(cn + "")
   return cn
 
+# Whether dropping a t can't reach another t (or anything else that could nest without bound): only
+# Strs, lists, optionals and maps of such, and structs and enums of them with no cycle among their types.
+# Its drop then nests a bounded depth, and needs no VU_NEST stack check (19 instructions a drop).
+# (anything else, a closure, a channel, a Shared value, an interface, a C handle, may drop anything)
+fn drop_flat(g: G, t: Str, var path: {Str: Bool}) -> Bool:
+  if is_scalar(t) or t == "Str" or t == "~nil" or t == "~set": return true
+  if t in path: return false
+  let k = tkind(g, t)
+  if k == "cap": return true
+  path[t] = true
+  var ok = true
+  if k == "list" or k == "opt": ok = drop_flat(g, inner_of(t), &path)
+  elif k == "map": ok = drop_flat(g, map_key(t), &path) and drop_flat(g, map_val(t), &path)
+  elif k == "struct":
+    for f in g.structs[t].fields:
+      if ok and not drop_flat(g, f.ty, &path): ok = false
+  elif k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if ok and not drop_flat(g, f.ty, &path): ok = false
+  else: ok = false
+  path.remove(t)
+  return ok
+
+# ---- Results into the caller's slot (os_slot in c4_stmt.vu)
+# The struct of a function's optional-struct result (a pointer to a box), when a copy of it can write the
+# result into a slot of the caller's instead (fn_f__o): not failing, not generic, not C, and the struct one
+# whose drop of a zeroed value does nothing (what a nil result leaves in the slot is dropped as it is):
+# only Strs, lists, optionals, structs and enums, with no cycle (drop_flat) and no map. "" when not.
+fn os_struct(g: G, name: Str) -> Str:
+  if not (name in g.fns) or name in g.extern_fns or name in g.gfn_nodes or name == "main": return ""
+  if g.fns[name].fails or g.fns[name].item < 0 or not (name in g.os_small): return ""
+  let rt = g.fns[name].ret
+  if tkind(g, rt) != "opt" or opt_inline(g, rt): return ""
+  let s = inner_of(rt)
+  if tkind(g, s) != "struct": return ""
+  var path: {Str: Bool} = {}
+  if not drop_flat(g, s, &path) or os_has_map(g, s, 0): return ""
+  return s
+
+fn os_has_map(g: G, t: Str, depth: Int) -> Bool:
+  if depth > 64: return true
+  let k = tkind(g, t)
+  if k == "map": return true
+  if k == "list" or k == "opt": return os_has_map(g, inner_of(t), depth + 1)
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if os_has_map(g, f.ty, depth + 1): return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if os_has_map(g, f.ty, depth + 1): return true
+  return false
+
+# (small functions only: the copy is a second copy of the function, which pays only where the box was a
+# real part of a call's cost)
+fn os_prepare(var g: G, items: [Node]):
+  for it in items:
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or tkind(g, g.fns[it.name].ret) != "opt": continue
+    let nc = node_count(it.kids[1], 0)
+    if nc <= OS_NODES: g.os_small[it.name] = true
+
+const OS_NODES = 200
+
+# fn_f__o: f with its returns writing the struct into *vu_out and returning vu_out (or NULL for nil)
+fn gen_os_copies(var g: G, items: [Node], var wi: Int):
+  while wi < g.os_want.len:
+    let name = g.os_want[wi] + ""
+    wi += 1
+    g.os_out = os_struct(g, name)
+    gen_fn(&g, items, name)
+    g.os_out = ""
+
 # Lent strings (see c4_stmt.vu): a function returning Str (not failing, not generic) with a return of
 # a string inside a parameter that isn't own (return p.name, return t.names[i] + "")
 fn vr_prepare(var g: G, items: [Node]):
@@ -1284,8 +1426,11 @@ fn vr_prepare(var g: G, items: [Node]):
         names.push(pa.name + "")
         paths.push("#")
       if vr_lend_paths(g, it.kids[1], ps, names, &paths):
+        # ("-": a parameter no lent return reads, pick(&rng, xs) lending from xs only: its argument isn't
+        # a root of the caller's view, which then needn't copy itself before every call that changes
+        # rng: bench/pipeline's gen_body checked its 5 lent picks before every later statement)
         for j in 0..paths.len:
-          if paths[j] == "#": paths[j] = "?"
+          if paths[j] == "#": paths[j] = "-"
         g.vr_path[it.name] = paths
   # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
   # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)
@@ -1332,11 +1477,17 @@ fn vr_wrap_ok(g: G, x: Node, ps: {Str: Bool}, f: Node) -> Bool:
     elif not vr_syn_place(a.kids[0]) or not (root_name_node(a.kids[0]) in ps): return false
   return true
 
+# return s[a..b] of a string inside a parameter (s a variable, or a field or element of one): its lending
+# copy returns a view of those bytes (vr_lend_slice), as it does s itself
+fn vr_slice_ret(x: Node) -> Bool:
+  return x.k == "slice" and x.kids.len == 3 and vr_syn_place(x.kids[0])
+
 fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false
   if e.k == "return" and e.kids.len == 1:
     var x = e.kids[0].k == "bin" and e.kids[0].op == "+" and e.kids[0].kids[1].k == "str" and all_text(e.kids[0].kids[1]) and text_of(e.kids[0].kids[1]) == ""
     if x: x = vr_syn_place(e.kids[0].kids[0]) and root_name_node(e.kids[0].kids[0]) in ps
+    elif vr_slice_ret(e.kids[0]): x = root_name_node(e.kids[0].kids[0]) in ps
     else: x = vr_syn_place(e.kids[0]) and root_name_node(e.kids[0]) in ps
     if x: return true
   for c in e.kids:
@@ -1353,6 +1504,7 @@ fn vr_lend_paths(g: G, e: Node, ps: {Str: Bool}, names: [Str], var paths: [Str])
   if e.k == "return" and e.kids.len == 1:
     var x = copy_node(e.kids[0])
     if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": x = copy_node(x.kids[0])
+    elif vr_slice_ret(x): x = copy_node(x.kids[0])
     if vr_syn_place(x) and root_name_node(x) in ps:
       let rn = root_name_node(x)
       # (the node kinds and names from x down to its variable, then read from the variable up)
@@ -2930,11 +3082,19 @@ fn agg_const(var g: G, it: Node, cty: Str):
           let xc = value(&g, x, et)
           elems.push(xc.code)
         swap(&ls, &g.lines)
+    # (static in every build, a split build's parts too, each with its own copy, rather than state of part
+    # 0's (VU_G) that the other parts see through extern declarations: never written, so the C compiler
+    # folds its length and elements where it's read, as in one file. bench/pipeline's index_of(REGIONS,
+    # ...) and pick(&rng, CITIES): 0.09G instructions of the split build's 0.41G more than one file's)
+    # (const, so it's known never to change even where its address goes to a function the C compiler
+    # can't see: nothing writes a const's list, whose capacity 0 also keeps it from being freed)
     if elems.len == 0:
-      g.const_decls.push("VU_G " + tc + " VC_" + name + ";")
+      g.const_decls.push("static " + tc + " const VC_" + name + ";")
     else:
-      g.const_decls.push("VU_G " + ec + " const VCd_" + name + "[{elems.len}] VU_GI({{" + join(elems, ", ") + "}});")
-      g.const_decls.push("VU_G " + tc + " VC_" + name + " VU_GI({{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}});")
+      g.const_decls.push("static " + ec + " const VCd_" + name + "[{elems.len}] = {{" + join(elems, ", ") + "}};")
+      g.const_decls.push("static " + tc + " const VC_" + name + " = {{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}};")
+    g.const_decls.push("static " + tc + " *const C_" + name + " = (" + tc + " *)&VC_" + name + ";")
+    return
   else:
     # (used: a const that only other consts' values name is written here and never read, and gcc
     # drops such a static along with the only pointer to what it holds, a leak to LeakSanitizer)
@@ -3950,9 +4110,9 @@ fn pbuild_ok(g: G) -> Bool:
 # vf_fns, rs_want, vl_want, vr_want, spawned, fn_queue, nc_keys, struct_order, lam_ids, kspecs, fgen,
 # lam_syms, thunks, eq_types, err_enums], and the program's counts of functions made from blocks
 # (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq),
-# then tf_want
+# then os_want, tf_want
 fn pb_lens(g: G) -> [Int]:
-  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.tf_want.len]
+  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.os_want.len, g.tf_want.len]
 
 # The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
 fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
@@ -4263,7 +4423,7 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vf_fns[k] in g.vf_set):
       g.vf_set[w.vf_fns[k]] = true
       g.vf_fns.push(w.vf_fns[k] + "")
-  for k in a[24]..b[24]:
+  for k in a[25]..b[25]:
     if not (w.tf_want[k] in g.tf_done):
       g.tf_done[w.tf_want[k]] = true
       g.tf_want.push(w.tf_want[k] + "")
@@ -4279,6 +4439,10 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vr_want[k] in g.vr_done):
       g.vr_done[w.vr_want[k]] = true
       g.vr_want.push(w.vr_want[k] + "")
+  for k in a[24]..b[24]:
+    if not (w.os_want[k] in g.os_done):
+      g.os_done[w.os_want[k]] = true
+      g.os_want.push(w.os_want[k] + "")
   for k in a[9]..b[9]:
     if not has_str(g.spawned, w.spawned[k]): g.spawned.push(w.spawned[k] + "")
   for k in a[17]..b[17]:
@@ -4376,6 +4540,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
     tf_prepare(&g, items)
     onecall_prepare(&g, items)
     vr_prepare(&g, items)
+    os_prepare(&g, items)
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
     vl_prepare(&g, items)
     vp_prepare(&g, items)
@@ -4408,22 +4573,26 @@ fn build(var g: G, items: [Node]) -> [Str]:
   var ri = 0
   var wi = 0
   var li = 0
+  var oi = 0
   var ti = 0
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   gen_tried_copies(&g, items, &vi)
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
   # (vu check: every error has been found; the rest only puts the C together. c_later: the program
@@ -4810,7 +4979,12 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push(once_fn("void vu_freenode_" + m + "(void *v, int64_t n)", "(void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q);"))
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
+      var fp: {Str: Bool} = {}
+      if drop_flat(g, it, &fp):
+        # (nothing inside can hold another of these: the drop's depth is bounded, no stack check)
+        out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; " + inner + "vu_release_" + x + "(q); }}")
+      else:
+        out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -4832,7 +5006,9 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       out.push(put)
       out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); vu_lff_" + m + "(v);"))
       let dsig = "void drop_" + m + "(" + ct(g, t) + " *p)"
-      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      var dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      var fp: {Str: Bool} = {}
+      if drop_flat(g, et, &fp): dbody = "if (!p->data) return; vu_dropitems_" + m + "(p->data, p->len); vu_lfi_" + m + "(p->data, (size_t)p->cap * sizeof(" + ec + "));"
       if drop_once(g, t): out.push(once_fn(dsig, dbody))
       else: out.push(static_fn(dsig, dbody))
   for en in g.err_enums: out.push(etext(g, en))
@@ -10902,12 +11078,25 @@ fn sp_copyable(f: Str, lines: Int) -> Bool:
   if not f.startswith("VU_FN ") or f.find("/* vu-extern */", 0) >= 0: return false
   let nl = f.find("\n", 0)
   if nl < 0 or f[0..nl].find("noinline", 0) >= 0 or f[0..nl].find("VU_CLONE_NI", 0) >= 0: return false
-  if f.count("\n") > lines: return false
+  # (the held headers' #if/#define/#else/#endif/#undef (hdr_hold) don't count: they made functions of a
+  # held list parameter, bench/pipeline's index_of, too big to copy, so it stayed extern, a call)
+  if f.count("\n") - sp_directives(f) > lines: return false
   var s = f.find("static ", 0)
   while s >= 0:
     if not f[s + 7..f.len].startswith("const "): return false
     s = f.find("static ", s + 7)
   return true
+
+# The preprocessor lines of function text f other than #line
+fn sp_directives(f: Str) -> Int:
+  var n = 0
+  var i = f.find("#", 0)
+  while i >= 0:
+    var j = i - 1
+    while j >= 0 and f[j] == ' ': j -= 1
+    if (j < 0 or f[j] == '\n') and not f[i..f.len].startswith("#line "): n += 1
+    i = f.find("#", i + 1)
+  return n
 
 # The lines of function text f that aren't #line or VU_AT lines
 fn sp_code_lines(f: Str) -> Int:
@@ -11000,13 +11189,14 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
   for r in hscan.refs: href[r] = true
   # (each function's text scanned alone, on the par pool's threads: sp_scan)
   var scans: [SpScan] = []
-  for c in 0..nc: scans.push(SpScan([], [], false, false))
+  for c in 0..nc: scans.push(SpScan([], [], [], false, false))
   par for c in 0..nc:
     # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
     # as it was)
     scans[c] = sp_scan(texts[c], idx, proto[c] != "", copy_lines, ai_lines)
   var refs: [[Int]] = []
   var calls: [[Int]] = []
+  var bare: [[Int]] = []
   var small = [false] * nc
   var shared = [false] * nc
   var fit = [false] * nc
@@ -11017,12 +11207,20 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
     var cc: [Int] = []
     swap(&cc, &scans[c].calls)
     calls.push(cc)
+    var bb: [Int] = []
+    swap(&bb, &scans[c].bare)
+    bare.push(bb)
     small[c] = scans[c].small
     fit[c] = scans[c].fit
     shared[c] = href[c] or proto[c] == "" or not texts[c].startswith("VU_FN ")
+  # (named from another part, or from a small function, whose copies other parts have: a small function
+  # only ever called there needn't be, since those parts call their own copy of it, vu_cp_...; left
+  # extern, it was inlined less (no bonus for the last call of a static function, and calls of it seen
+  # from outside): bench/pipeline's index_of, called in only its own part, stayed a call there)
   for c in 0..nc:
     for r in refs[c]:
-      if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+      if r != c and (pid[r] != pid[c] or small[c]):
+        if not small[r] or fni[c] or r in bare[c]: shared[r] = true
   # A copy of at most ai_lines lines of code (#line and VU_AT lines not counted) is always inlined
   # where it's copied, when it calls no copy but leaf ones (copies that call no copy: no recursion,
   # which gcc refuses to inline). Left to clang, calls of small accessors in hot loops stayed calls
@@ -11192,12 +11390,14 @@ fn sp_nolines(t: Str) -> Str:
 type SpScan:
   refs: [Int]
   calls: [Int]
+  bare: [Int]   # (the refs it names other than by a call: a function value, an address)
   small: Bool
   fit: Bool
 
 fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) -> SpScan:
-  var out = SpScan([], [], false, false)
+  var out = SpScan([], [], [], false, false)
   var seen: {Int: Bool} = {}
+  var bared: {Int: Bool} = {}
   var i = sp_next(t, 0)
   while i < t.len:
     let j = sp_end(t, i)
@@ -11215,6 +11415,9 @@ fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) 
       if (j < t.len and t[j] == '(') or (i >= 16 and t[i - 16..i] == "(void (*)(void))"):
         out.calls.push(i)
         out.calls.push(k)
+      elif not (k in bared):
+        bared[k] = true
+        out.bare.push(k)
     i = sp_next(t, j)
   out.small = decl and sp_copyable(t, copy_lines)
   out.fit = out.small and ai_lines > 0 and sp_code_lines(t) <= ai_lines and t.count(sp_name(t) + "(") == 1 and t.find("jmp", 0) < 0

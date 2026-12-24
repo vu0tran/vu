@@ -1,0 +1,84 @@
+# attack: a lending function's parameters no lent return reads (pick(&rng, xs) lends from xs only) aren't roots of the caller's view; the ones it does read still are: the source list changed after the let (an element assigned, pushed past its capacity, truncated and refilled, the variable replaced), in a loop whose next pass changes it, before an early return, in a var holder whose field is lent, with two list parameters (one lent, one not) both changed after, and through a wrapper
+# expect: output beta,GAMMA,pad21,new,one,p,q0,p1,h1,L1,w2,e1!,539 1
+type Rng:
+  state: Int
+
+type Holder:
+  names: [Str]
+  hits: Int
+
+fn bump(var r: Rng) -> Int:
+  r.state = r.state * 7 % 1009 + 1
+  return r.state
+
+fn pick(var r: Rng, xs: [Str]) -> Str:
+  let i = bump(&r) % xs.len
+  return xs[i]
+
+fn first_of(a: [Str], b: [Str]) -> Str:
+  if b.len > 100: return "?"
+  return a[0]
+
+fn name_at(var h: Holder, i: Int) -> Str:
+  h.hits += 1
+  return h.names[i]
+
+fn wrap(var r: Rng, xs: [Str]) -> Str:
+  return pick(&r, xs)
+
+fn early(var xs: [Str], var r: Rng) -> Str:
+  let v = pick(&r, xs)
+  xs[0] = "gone"
+  xs.push("more")
+  if v.len > 0: return v + "!"
+  return "-"
+
+fn main():
+  var r = Rng(3)
+  var xs = ["alpha", "beta", "gamma"]
+  var out: [Str] = []
+  let a = pick(&r, xs)
+  bump(&r)
+  xs[0] = "ALPHA"
+  xs[1] = "BETA"
+  xs[2] = "GAMMA"
+  out.push(a)
+  let b = pick(&r, xs)
+  for i in 0..40: xs.push("pad{i}")
+  out.push(b)
+  let c = pick(&r, xs)
+  xs.truncate(0)
+  xs.push("new")
+  out.push(c)
+  let d = pick(&r, xs)
+  xs = ["replaced"]
+  out.push(d)
+  var ys = ["one", "two"]
+  let e = pick(&r, ys)
+  out.push(e)
+  var zs = ["p", "q"]
+  for i in 0..3:
+    let g = pick(&r, zs)
+    zs[0] = "p{i}"
+    zs[1] = "q{i}"
+    out.push(g)
+  var h = Holder(["h0", "h1"], 0)
+  let n = name_at(&h, 1)
+  h.names[1] = "changed"
+  out.push(n)
+  var l1 = ["L1"]
+  var l2 = ["L2"]
+  let fo = first_of(l1, l2)
+  l2[0] = "x"
+  l1[0] = "y"
+  out.push(fo)
+  var ws = ["w0", "w1", "w2"]
+  let w = wrap(&r, ws)
+  ws[0] = "W"
+  ws[1] = "W"
+  ws[2] = "W"
+  out.push(w)
+  var es = ["e0", "e1"]
+  out.push(early(&es, &r))
+  out.push("{r.state} {h.hits}")
+  print(",".join(out))

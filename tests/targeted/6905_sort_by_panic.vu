@@ -1,0 +1,7 @@
+# attack: a sort(by:) comparator that indexes a captured list out of range partway through the sort stops the program with the index message and the comparator's line
+# expect: panic index 5 out of bounds for a list of length 5
+fn main():
+  var xs = [4, 2, 0, 3, 5, 1]
+  let w = [10, 20, 30, 40, 50]
+  xs.sort(by: fn(a, b) => w[a] < w[b])
+  print("{xs[0]}")

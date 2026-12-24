@@ -1,0 +1,12 @@
+# attack: a loop counting down whose step comes before the read (j -= 1, then xs[j - 1]): on the last pass j - 1 is -1, which must still stop the program (the read isn't before the step, so it isn't checked once before the loop)
+# expect: panic index -1 out of bounds for a list of length 3
+fn f(xs: [Int], lo: Int) -> Int:
+  var j = xs.len
+  var t = 0
+  while j > lo:
+    j -= 1
+    t += xs[j - 1]
+  return t
+
+fn main():
+  print("{f([1, 2, 3], 0)}")

@@ -1,0 +1,35 @@
+# attack: loops counting down where the check before the loop must not be used: the list shrunk through a var parameter inside the loop, a step of 2, a second step, a lower bound that is a mutable local the loop leaves alone, mixed with a list index by j % len (expected values from Python)
+# expect: output 3358 247 99660135
+fn shrink(var xs: [Int]):
+  xs.pop()
+
+fn a(var xs: [Int], lo: Int) -> Int:
+  var j = xs.len
+  var t = 0
+  while j > lo:
+    t = t * 5 + xs[j - 1]
+    if j == 3: shrink(&xs)
+    j -= 1
+  return t
+
+fn b(xs: [Int], lo: Int) -> Int:
+  var j = xs.len
+  var t = 0
+  while j > lo:
+    t = t * 5 + xs[j - 1]
+    j -= 2
+    if j < 0: j = 0
+  return t
+
+fn c(xs: [Int], s: Str) -> Int:
+  var j = s.len
+  var lo = 0
+  var t = 0
+  while lo < j:
+    t = t * 7 + int(s[j - 1]) + xs[j % xs.len]
+    j -= 1
+  return t
+
+fn main():
+  var xs = [3, 1, 4, 1, 5]
+  print("{a(&xs, 0)} {b([2, 7, 1, 8, 2, 8], 0)} {c([1, 2], "hi there")}")
