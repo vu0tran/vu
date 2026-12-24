@@ -1,0 +1,16 @@
+fn load(os: Os, var a: [Int]) -> Int throws:
+  let text = os.read_stdin()?
+  for s in text.split(): a.push(int(s)?)
+  return text.len
+
+fn main(os: Os) throws:
+  var a: [Int] = []
+  let n = load(os, &a)?
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003) % 1000000007
+  var first = 0
+  var last = 0
+  if a.len > 0:
+    first = a[0]
+    last = a[a.len - 1]
+  print("{a.len} {h} {first} {last} {n}")

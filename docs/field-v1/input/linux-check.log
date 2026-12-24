@@ -1,0 +1,33 @@
+Linux 5.10.124-linuxkit aarch64
+gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+5
+vu: building the compiler from vuc_seed.c (once)
+vu 0.4.0
+ok   compiler rebuilt: fixed point, 481366 lines of C
+== regression suite, as shipped
+stdin ints: 4420 runs of 8 programs, 1398 with words decoded during the read, 0 failed
+== regression suite, --san (ASan, UBSan, LeakSanitizer)
+stdin ints: 4420 runs of 8 programs, 1398 with words decoded during the read, 0 failed
+== regression suite, --san-pool
+stdin ints: 4420 runs of 8 programs, 1398 with words decoded during the read, 0 failed
+== scan suite
+9 passed, 0 failed
+== gcc -Wall -Wextra on the regression programs' C
+narrow: 0 warnings
+wide: 0 warnings
+before: 0 warnings
+filled: 0 warnings
+twice: 0 warnings
+param: 0 warnings
+tasks: 3 warnings
+library: 0 warnings
+== reads and pauses on Linux (a 2 MB text in 512-byte pieces, then 4096-byte pieces)
+512 350000 774857487 12345 12345 2100000 | rnap: 86 reads, 17 pauses, pausing
+4096 350000 774857487 12345 12345 2100000 | rnap: 37 reads, 0 pauses, never looked
+65536 350000 774857487 12345 12345 2100000 | rnap: 33 reads, 1 pauses, pausing
+== related targeted tests (600 s limit, as the baseline gate had)
+ok   compiler rebuilt: fixed point, 481366 lines of C
+-- 179 targeted tests matching: split presize word stdin narrow fill parse hint
+179 passed, 0 failed
+QUICK CHECK PASSED
+CHECK DONE

@@ -1,0 +1,32 @@
+fn digest(a: [Int]) -> Int:
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003) % 1000000007
+  return h
+
+fn ticker(own out: Chan[Int]):
+  for i in 0..50: out.send(i)
+  out.close()
+
+fn reader(os: Os, own out: Chan[Int]):
+  let text = os.read_stdin() else ""
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s) else -1)
+  out.send(a.len)
+  out.send(digest(a))
+  out.close()
+
+fn load(os: Os) -> [Int] throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  return a
+
+fn main(os: Os) throws:
+  let t: Chan[Int] = chan(4)
+  spawn ticker(t)
+  var ticks = 0
+  let a = load(os)?
+  while true:
+    let v = t.recv() else break
+    ticks += v
+  print("{a.len} {digest(a)} {ticks}")

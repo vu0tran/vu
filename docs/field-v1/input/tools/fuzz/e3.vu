@@ -1,0 +1,31 @@
+fn digest(a: [Int]) -> Int:
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003) % 1000000007
+  return h
+
+fn load(os: Os) -> [Int] throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  return a
+
+fn reader(os: Os, own out: Chan[Int]):
+  let a = load(os) else [-1]
+  out.send(a.len)
+  out.send(digest(a))
+  out.close()
+
+fn busy(own out: Chan[Int]):
+  var t = 0
+  for i in 0..200000: t = (t * 31 + i) % 1000003
+  out.send(t)
+
+fn main(os: Os) throws:
+  let t: Chan[Int] = chan(4)
+  let u: Chan[Int] = chan(1)
+  spawn busy(u)
+  spawn reader(os, t)
+  let n = t.recv()?
+  let h = t.recv()?
+  let b = u.recv()?
+  print("{n} {h} {b}")

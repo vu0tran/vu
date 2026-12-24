@@ -7,6 +7,51 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Reading standard input through a pipe
+
+`os.read_stdin()` no longer follows a pipe's writer piece by piece. After a small read from a pipe
+or socket it sleeps 10 to 100 microseconds before the next one, so several pieces are waiting; the
+pause adapts to keep a read between two pieces and 8 KB, and is given up when it gathers nothing (a
+slow writer). And `let text = os.read_stdin()?` followed by
+`for w in text.split(): xs.push(int(w)?)` converts the complete words between the reads, while the
+rest is still arriving; the loop's empty list takes that buffer and goes on from where it stopped.
+`scan.ints` is written in that shape. The list, the text and every error are unchanged.
+
+Measured stage by stage on bench/field's applications, the read was 7% to 39% of all instructions:
+Python's `subprocess` sends 512 bytes at a time on macOS, and each piece woke the reader (2 MB in
+about 4,000 reads at about 10,900 instructions each; the same bytes from a file, about 32 reads). On an
+M1 Max, across the 15 development applications fed through a pipe, 15 alternating trials: 11.0%
+fewer instructions and 10.3% less wall time by geometric mean, peak RSS unchanged. Ten applications
+improved (edgecache 28.4% fewer instructions, inventory 25.3%, motion 21.2%, arena 20.4%, pack
+14.5%, track 14.1%, editor 13.4%, segments 8.4%, classify 6.6%, dispatch 4.3%) and five stayed
+within 0.6%. With input from a file nothing changes (+0.02%). The machine was under heavy load
+from other work throughout: the instruction counts stand, the wall times want a quiet machine or
+CI. The early decode alone changed instructions by +0.2% and wall time by about −5%.
+See [the report](docs/field-v1/input/README.md) for every table, the raw samples, other writers
+and the tools.
+
+Dropped on the way: a branch-free 8-byte decode of short tokens (46 instructions and 23 cycles a
+token against 37–53 and 8–22: slower, measured outside the compiler); an early-decode buffer that
+started small (peak RSS +3% to +11%); handing the buffer over with inline assignments (other loops
+of `main` compiled differently: sheet +1.65% instructions); appending early-decoded words to a
+list with elements (past 64 MB of words the text was decoded twice, +52% instructions on a 43 MB
+input); and pauses of 50 to 200 µs (instructions −10% to −27% but wall +2%: the 16 KB pipe filled
+and the writer stalled).
+
+**Attack rounds.** `tests/run_stdin_ints.py` (in `run_cli.sh`) runs eight programs, as shipped and
+with both mechanisms starting at the first byte, against a Python model of the split, `int` and its
+errors: 4,420 runs around the 64 KB threshold, with words cut by a read, limits, overflow, bad
+words, a 200,000-digit word and seeded random texts, at once, in pieces and from a file. The model
+matched the baseline compiler on every output first. Rounds 1 and 2 of differential fuzzing found
+nothing in the compiler (97 mismatches were the harness interleaving buffered and unbuffered
+writes). Round 3 found the double decode above. Rounds 4 and 5, 10 programs against the baseline
+compiler's builds of the same sources with ASan and UBSan, 50,700 runs plus 2,388 hand-picked ones:
+no mismatches. ThreadSanitizer on the task programs: no reports. 179 related targeted tests pass;
+GCC 14 gives no new warnings. On Linux (Ubuntu 24.04 ARM64, gcc 13): the same fixed point, and the regression suite passes as shipped, under ASan+UBSan+LeakSanitizer and with the pool sanitizer build. The 179 related targeted tests pass there too.
+Not run: the full gate, and the 9-run field protocol on the final commit (the first commit's run
+was disturbed by load and is kept as raw data). Not tested: a read error after the early decode
+has started, and the WebAssembly build. The compiler reached a fixed point at 481,366 lines of C.
+
 ## Repeated searches, wide records, grouped rankings and checker sessions
 
 Repeated searches can now use an index for two Int fields together, including
