@@ -89,6 +89,17 @@ is the same (values, lengths, checks, their messages and their order); only time
 When every value the list can be given is known to fit (`[0] * n` written only with constants, `x % k`,
 `min`/`max` with a constant and the like, and moved or `swap`ped only with lists that fit too: a Game of
 Life's two grids), it is kept at that width from the start, whatever its size.
+
+A list that a loop whose passes go to threads reads in runs, one element after the next (`a[p + i]`
+for `i` the counter of a `for i in 0..d` inside it), is looked at where that loop starts instead, not
+as it is filled, and only when the loops read some run on more than one pass (a layer's weights, read
+again for every row). The loop then has a copy for each of 1, 2 and 8 bytes, and all such lists it
+reads are brought to one of those widths before it. One read in sums of products
+(`sum += a[p + i] * b[q + i]`, or `-=`) is looked at whatever its size: at 1 or 2 bytes an element such
+a sum reads 16 or 8 elements a step where at 8 bytes it reads 2. Any other from 2^20 elements. A list
+whose elements the loops read once stays at 8 bytes: looking at it costs about as much as one reading
+gains.
+
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
 
 `vu build app.vu --explain` prints the application loop report on stderr while building.
@@ -2056,7 +2067,8 @@ much as running them on other threads saves.
 
 Only when it pays, as for a parallel map: the first chunk runs timed, and the others go to the pool if
 they would take more than 0.2 ms at its rate. A loop keeps what it gets on one thread instead when it
-reads a list kept narrow or as bits, when its nest is tiled or reordered, when it searches a list
+reads a list kept narrow (other than in runs, which it reads at the one width the list has when the
+loop starts) or as bits, when its nest is tiled or reordered, when it searches a list
 through an index, or when its lookups in an Int-key map are fetched ahead. `vu check --checks` says
 which loops run on threads. `VU_PARMAP=off` at build time turns these, and parallel maps, off.
 

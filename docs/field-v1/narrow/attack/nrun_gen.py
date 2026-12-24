@@ -320,6 +320,90 @@ P["f_two_forms"] = prog('''  var w: [Int] = []
   print("{total}")
 ''')
 
+# ---- the list changed between two starts of the loop: it is looked at where the loop starts (width 5
+# in the runtime), so each start may find it at another width, or not yet looked at
+LAYER2 = """  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = sum
+""" + MIX
+def twice(between): return prog("  var out = [0] * h\n  var total = 0\n" + LAYER2 + between + LAYER2 + '  print("{total} {a.len}")\n')
+P["g_push_after"] = twice("""  let n0 = a.len
+  for k in 0..n0: a.push(a[n0 - 1 - k] * 3)
+""")
+P["g_store_wide"] = twice("""  if a.len > x0: a[x0] = a[x0] * 1000003 + 77777
+  if a.len > w0 + 1: a[w0 + 1] = -a[w0 + 1] * 300
+""")
+P["g_pop_sort"] = twice("""  var gone = 0
+  if a.len > x0 + d * r:
+    gone = a.pop()
+  total = (total + gone % 1000) % 1000000007
+  a.sort()
+""")
+P["g_refilled"] = twice("""  let keep = a.len
+  var b: [Int] = []
+  for k in 0..keep: b.push(a[k])
+  a = []
+  for k in 0..keep: a.push(b[keep - 1 - k] / 2)
+""")
+P["g_while"] = prog("""  var out = [0] * h
+  var total = 0
+  var t = 0
+  while t < 3:
+""" + LAYER2.replace("\n  ", "\n    ").replace("  for row", "    for row", 1) + """    t += 1
+  print("{total}")
+""")
+P["g_built_in_fn"] = prog("""  var line = ""
+  for m in [1, 300, 70000, 5000000000, 1]: line = line + "{solve(a, m)} "
+  print(line)
+""", pre="""fn solve(src: [Int], m: Int) -> Int:
+  let d = src[0]
+  let h = src[1]
+  let r = src[2]
+  let s0 = src[3]
+  var a: [Int] = []
+  for k in 4..src.len: a.push(src[k] * m)
+  let w0 = 0
+  let x0 = d * h
+  var out = [0] * h
+  var total = 0
+""" + LAYER2 + """  return total
+
+""")
+P["g_rep_filled"] = prog("""  var b = [0] * a.len
+  for k in 0..a.len: b[k] = a[a.len - 1 - k]
+  var c = [0] * (d * h + d * r)
+  for k in 0..d * h + d * r: c[k] = a[w0 + k]
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += c[j * d + i] * b[row * d + i]
+      out[j] = sum
+""" + MIX + """  print("{total}")
+""")
+P["g_swapped_lists"] = prog("""  var c: [Int] = []
+  var e: [Int] = []
+  for k in 0..d * h: c.push(a[w0 + k])
+  for k in 0..d * r: e.push(a[x0 + k])
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += c[j * d + i] * e[row * d + i]
+      out[j] = sum
+""" + MIX + """  swap(&c, &e)
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += e[j * d + i] * c[row * d + i]
+      out[j] = sum
+""" + MIX + """  print("{total}")
+""")
+
 def cls(name, rng):
     E = {
         "c8": lambda: rng.randrange(-128, 128),

@@ -1,11 +1,11 @@
-# attack: two loops read the list in runs, and between them a store and a push widen it from 1 byte an element to 8: each loop takes the copy for the width it finds
-# expect: output 415868052 62687500065065
+# attack: two loops read the list in runs, and between them a store and a push widen it from 1 byte an element to 4 and then 8: each loop takes the copy for the width it finds
+# expect: output 63470619 60282809055384
 fn v(s: Str) -> Int:
   return int(s) else 0
 
 fn main():
   let d = v("24")
-  let h = v("5")
+  let h = v("44000")
   var a: [Int] = []
   let span = v("200")
   var x = v("7")

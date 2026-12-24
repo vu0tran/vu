@@ -576,6 +576,49 @@ fn nl_run_in(e: Node, name: Str) -> Bool:
     if nl_run_in(k, name): return true
   return false
 
+# Whether e holds a loop that is a sum of products of elements, one of them name's: for i in a..b:
+# x += name[..] * ys[..] (or -=). As written, whatever the indexes: what ndot_code may make one call.
+fn nl_dot_in(e: Node, name: Str) -> Bool:
+  if e.k == "range" and e.kids.len == 3 and e.kids[2].kids.len == 1:
+    let st = e.kids[2].kids[0]
+    if st.k == "assign" and (st.op == "+=" or st.op == "-=") and st.kids.len == 2 and st.kids[1].k == "bin" and st.kids[1].op == "*" and st.kids[1].kids.len == 2:
+      let l = st.kids[1].kids[0]
+      let r = st.kids[1].kids[1]
+      if l.k == "index" and r.k == "index" and l.kids.len == 2 and r.kids.len == 2 and (nl_is(l.kids[0], name) or nl_is(r.kids[0], name)): return true
+  for k in e.kids:
+    if nl_dot_in(k, name): return true
+  return false
+
+# Whether loop nest e reads some element of name on more than one pass of a loop: a read name[ix]
+# inside two loops or more of e, e included, whose index is the same on every pass of one that isn't
+# the innermost (ix names neither that loop's counter nor a name declared or assigned in its body). The loop
+# around then reads the same run again: weights read for every row, a row read for every output.
+# ctrs holds the counters of the loops around ("" for a loop without one), decl the names declared
+# under e so far, marks where each loop's own begin in decl.
+fn nl_reuse(e: Node, name: Str, var ctrs: [Str], var marks: [Int], var decl: [Str]) -> Bool:
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], name) and ctrs.len >= 2:
+    let ix = e.kids[1]
+    for li in 0..ctrs.len - 1:
+      var varies = false
+      for part in ctrs[li].split(" "):
+        if part != "" and mentions(ix, part): varies = true
+      for di in marks[li]..decl.len:
+        if mentions(ix, decl[di]): varies = true
+      if not varies: return true
+  if e.k == "let" and e.name != "": decl.push(e.name + "")
+  if e.k == "assign" and e.kids.len > 0 and e.kids[0].k == "name": decl.push(e.kids[0].name + "")
+  let lp = nl_loop(e)
+  if lp:
+    ctrs.push(e.name + " " + e.name2)
+    marks.push(decl.len)
+  var found = false
+  for k in e.kids:
+    if not found and nl_reuse(k, name, &ctrs, &marks, &decl): found = true
+  if lp:
+    ctrs.pop()
+    marks.pop()
+  return found
+
 # Whether some loop with a parallel form beside it, in e, names name
 fn nl_pm_in(e: Node, name: Str) -> Bool:
   if e.k == "if" and e.op == "parmap": return mentions(e, name)
@@ -967,6 +1010,22 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
       g.nl_fix[v] = "3"
       wide.push(v)
   else:
+    # (these lists are looked at here, not as they are filled: vu_nl_look_now. Only one the nest
+    # reads more than once, nl_reuse: looking at a list costs about 2 instructions an element and
+    # narrowing it 2 more, which a sum of products gets back in two readings and loses in one (a
+    # program of one reading ran up to 62% more instructions when its list was looked at as it was
+    # filled, and narrowed to 4 bytes only to be widened here). One read in sums of products is
+    # looked at whatever its size, others from VU_NL_MIN elements: at 1 or 2 bytes such a sum reads
+    # 16 or 8 elements a step, vu_ndot, and at 8 bytes 2, so a small list gains what a big one does,
+    # where a plain sum over a small list in cache is no faster narrow.)
+    for v in runs:
+      var ctrs: [Str] = []
+      var marks: [Int] = []
+      var decl: [Str] = []
+      if nl_reuse(n, g.vars[v].name, &ctrs, &marks, &decl):
+        var least = "VU_NL_MIN"
+        if nl_dot_in(n, g.vars[v].name): least = "1"
+        emit(&g, g.vars[v].nlw + " = vu_nl_look_now(&" + var_lv(g, v) + ", " + g.vars[v].nlw + ", " + least + ");")
     # (the widest decides: any at 4 or 8 bytes, all to 8; else any at 2, all to 2)
     let m = tmp(&g)
     emit(&g, "unsigned " + m + " = " + g.vars[runs[0]].nlw + ";")
@@ -3775,7 +3834,10 @@ fn nl_let(var g: G, n: Node) -> Bool:
     let sc = g.vars[sv].cname
     emit(&g, "vu_nl " + cname + " = {{ " + sc + ".data, 0, " + sc + ".cap }}; " + sc + ".data = NULL; " + sc + ".len = 0; " + sc + ".cap = 0; unsigned " + w + " = 3;")
   elif e.k == "list":
-    emit(&g, "vu_nl " + cname + " = {{0}}; unsigned " + w + " = 3;")
+    # (5: at 8 bytes, and looked at only where a loop that reads it in runs starts, vu_nl_look_now)
+    var w0 = "3"
+    if n.id in g.nl_run: w0 = "5"
+    emit(&g, "vu_nl " + cname + " = {{0}}; unsigned " + w + " = " + w0 + ";")
   else:
     let x = value(&g, e.kids[0].kids[0], "Int")
     let cnt = value(&g, e.kids[1], "Int")
@@ -10719,6 +10781,10 @@ fn vplan(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> V
 
 # Unit-stride reads in a tried dot product. The existing loop guard
 # proves both endpoints and all address arithmetic before this runs.
+# (An [Int] kept narrow, in the loop's copy for 8 bytes an element, is read the same way: a list
+# under VU_NL_MIN elements is at 8 bytes, and its sums of products went an element at a time through
+# vu_vf_product where a plain list's go through vu_vf_dot: 34.87M instructions to 46.59M for 960,000
+# elements in runs of 48, once such lists were kept narrow under loops whose passes go to threads.)
 fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
   if e.k != "index" or e.kids.len != 2: return ""
   let checked = g.plain_idx.get(e.id, "")
@@ -10726,7 +10792,9 @@ fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
   let base = e.kids[0]
   if base.k != "name": return ""
   let v = lookup(g, base.name)
-  if v < 0 or g.vars[v].ty != "[Int]" or g.vars[v].nlw != "": return ""
+  if v < 0 or g.vars[v].ty != "[Int]": return ""
+  let nar = g.vars[v].nlw != ""
+  if nar and (nl_gk(g, v) != "" or nl_wv(g, v) != "3"): return ""
   let ix = e.kids[1]
   if not nl_is(ix, ctr):
     if ix.k != "bin" or ix.op != "+" or not nl_is(ix.kids[1], ctr) or mentions(ix.kids[0], ctr): return ""
@@ -10734,6 +10802,7 @@ fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
     vaff(g, s, ix, ctr, &a)
     if not a.ok: return ""
   let start = vaff_c(g, s, ix, ctr, "(__int128)" + ta)
+  if nar: return "(const int64_t *)(" + var_lv(g, v) + ").p + (int64_t)(" + start + ")"
   return "&(" + var_lv(g, v) + ").data[(int64_t)(" + start + ")]"
 
 fn dot_code(g: G, n: Node, s: VScan, cn: Str, ta: Str, tb: Str) -> Str:

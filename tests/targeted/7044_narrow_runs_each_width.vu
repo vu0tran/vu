@@ -1,0 +1,41 @@
+# attack: thirteen small lists, each made and read by one call: bytes, 2-byte values, and one value at each edge of 1, 2, 4 and 8 bytes set among bytes (128 and -129 need 2 bytes; 32768, -32769 and wider keep the list at 8, since the loop has no copy for 4)
+# expect: output 620843439 129552106 281562398 532468502 0 0 849827604 877508909 68107263 587417033 600831113 667082780 860044081
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn solve(seed: Int, d: Int, h: Int, r: Int, span: Int, off: Int, extra: Int) -> Int:
+  var a: [Int] = []
+  var x = seed
+  for k in 0..d * h + d * r:
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 65536 % span - off)
+  if extra != 0: a[d * h / 2] = extra
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = 0
+      for i in 0..d: sum += a[j * d + i] * a[d * h + row * d + i]
+      out[j] = sum
+    for j in 0..h: total = (total * 31 + abs(out[j])) % 1000000007
+  return total
+
+fn main():
+  let d = v("19")
+  let h = v("30")
+  let r = v("7")
+  var line = ""
+  line = line + "{solve(7, d, h, r, v("256"), v("128"), v("0"))}" + " "
+  line = line + "{solve(8, d, h, r, v("30000"), v("15000"), v("0"))}" + " "
+  line = line + "{solve(9, d, h, r, v("256"), v("128"), v("128"))}" + " "
+  line = line + "{solve(10, d, h, r, v("256"), v("128"), v("-129"))}" + " "
+  line = line + "{solve(11, d, h, r, v("1"), v("0"), v("-128"))}" + " "
+  line = line + "{solve(12, d, h, r, v("1"), v("0"), v("127"))}" + " "
+  line = line + "{solve(13, d, h, r, v("30000"), v("15000"), v("32768"))}" + " "
+  line = line + "{solve(14, d, h, r, v("30000"), v("15000"), v("-32769"))}" + " "
+  line = line + "{solve(15, d, h, r, v("256"), v("128"), v("2147483647"))}" + " "
+  line = line + "{solve(16, d, h, r, v("256"), v("128"), v("-2147483648"))}" + " "
+  line = line + "{solve(17, d, h, r, v("256"), v("128"), v("2147483648"))}" + " "
+  line = line + "{solve(18, d, h, r, v("256"), v("128"), v("1099511627776"))}" + " "
+  line = line + "{solve(19, d, h, r, v("256"), v("128"), v("-1099511627776"))}"
+  print(line)

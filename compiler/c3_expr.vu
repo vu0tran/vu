@@ -139,7 +139,9 @@ fn nl_place(var g: G, e: Node, b: Place, i: Str) -> Place:
     sfx = "k"
   # (an unsigned width, read by vu_natf: nl_sz)
   if nl_sz(w) != w: sfx = "f"
-  rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
+  # (one looked at where a loop that reads it in runs starts, nl_versions: that loop has no copy for 4)
+  if g.vars[b.root].nlrun: rep_note(&g, node_desc(e.kids[0]) + " is kept narrow, looked at where a loop that reads it in runs starts: 1, 2 or 8 bytes an element, as its values need")
+  else: rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
   if e.id in g.plain_idx:
     var at = g.plain_idx[e.id] + ""
     if at == "*": at = i + ""

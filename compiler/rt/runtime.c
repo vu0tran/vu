@@ -5869,7 +5869,8 @@ VU_SORT_FN(vu_sort_f64, double, VU_LT_F64, vu_key_f64, 8)
    elements take 1, 2, 4 or 8 bytes, the fewest that hold every value, chosen as it runs; a scan or a
    sort of a big list then reads 2 to 8 times less memory. Values never alias, so nothing else can
    see the buffer: its layout is the list's own business. The width is a local of its own (w: log2 of
-   the bytes; 4 is 8 bytes too, for a list that won't be looked at again), passed in and returned, so
+   the bytes; 4 is 8 bytes too, for a list that won't be looked at again, and 5 for one looked at only
+   where a loop that reads it in runs starts, vu_nl_look_now), passed in and returned, so
    it stays a plain value the C compiler can follow; the compiler makes a loop's copies by the widths
    of the lists it names (nl_versions). A list starts at 8 bytes and is looked at once, when it has
    VU_NL_MIN elements (after a loop that pushed it there, or as a push takes it there in a loop's
@@ -6094,15 +6095,25 @@ static inline __attribute__((always_inline)) unsigned vu_nset(vu_nl *l, unsigned
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nset_u(l, w, i, v);
 }
-/* The fewest bytes that hold all of n 8-byte values (3: 8): stops at the first block that needs 8. */
-static unsigned vu_nl_span(const int64_t *s, int64_t n) {
-    int64_t lo = 0, hi = 0;
+/* The fewest bytes that hold all of n 8-byte values (3: 8), or most if some value needs that or more. */
+static unsigned vu_nl_span(const int64_t *s, int64_t n, unsigned most) {
+    /* (x ^ (x >> 63) is x, or ~x for a negative one: under 2^7 for what a signed byte holds, under
+       2^15 and 2^31 for 2 and 4 bytes; the or of them all has the highest bit of the largest. A shift,
+       an xor and an or an element, which the C compiler does 2 or 4 at a time: a smallest and a
+       largest kept by comparing took 9 instructions an element, a quarter of what a program that
+       reads its list once spends on it) */
+    uint64_t acc = 0;
     for (int64_t i = 0; i < n; i += 1024) {
         int64_t e = n - i < 1024 ? n - i : 1024;
-        for (int64_t j = 0; j < e; j++) { lo = s[i + j] < lo ? s[i + j] : lo; hi = s[i + j] > hi ? s[i + j] : hi; }
-        if (vu_nl_need(lo) == 3 || vu_nl_need(hi) == 3) return 3;
+        uint64_t a = 0;
+        for (int64_t j = 0; j < e; j++) { int64_t x = s[i + j]; a |= (uint64_t)(x ^ (x >> 63)); }
+        acc |= a;
+        /* (most: the first width the caller has no use for, 3, or 2 for vu_nl_look12; the scan
+           ends at the first block of 1024 with a value that needs it, so a list of wide values
+           costs one block, and only one whose wide values come late is read to there) */
+        if (acc >> (most >= 3 ? 31 : 15)) return most;
     }
-    return vu_nl_need(lo) > vu_nl_need(hi) ? vu_nl_need(lo) : vu_nl_need(hi);
+    return acc >> 15 ? 2 : acc >> 7 ? 1 : 0;
 }
 /* A push that doesn't fit: the value, or the buffer. A list at 8 bytes growing to VU_NL_MIN elements
    is looked at here, once: if every value (and v) fits in fewer bytes, it goes on that narrow. */
@@ -6117,7 +6128,7 @@ __attribute__((noinline)) VU_ONCE unsigned vu_npush_slow(vu_nl *l, unsigned w, i
         int64_t c = l->cap ? l->cap * 2 : (b >= 2 ? 4 : (int64_t)16 >> b);
         if (w == 3 && c >= VU_NL_MIN) {
             const int64_t *s = (const int64_t *)l->p;
-            unsigned nw = vu_nl_span(s, l->len);
+            unsigned nw = vu_nl_span(s, l->len, 3);
             if (vu_nl_need(v) > nw) nw = vu_nl_need(v);
             if (nw < 3) {
                 void *d = vu_lalloc((size_t)c << nw);
@@ -6203,21 +6214,40 @@ static inline __attribute__((always_inline)) void vu_npush_w(vu_nl *l, int64_t v
    it takes never grows. */
 __attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l);
 #ifndef VU_PART
-__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
+/* (the narrowing itself, for a list whose values all fit width nw, under 3: found by one scan,
+   which vu_nl_look and vu_nl_look12 each do once) */
+static unsigned vu_nl_narrow(vu_nl *l, unsigned nw) {
     int64_t *s = (int64_t *)l->p;
-    unsigned nw = vu_nl_span(s, l->len);
-    if (nw >= 3) return 4;
-    /* (through memcpy: the same bytes are read as one type and written as another) */
+    /* (through memcpy: the same bytes are read as one type and written as another. 32 elements at
+       a time, all read before any is written: element i's new place, i << nw, is never past its
+       old one, i << 3, so a block's 32 << nw bytes end before the next block's elements start, and
+       the C compiler can narrow a block with vector instructions where one element at a time, in
+       place, it could not) */
     char *b = (char *)s;
-    int64_t v;
-    if (nw == 0) for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int8_t t = (int8_t)v; memcpy(b + i, &t, 1); }
-    else if (nw == 1) for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int16_t t = (int16_t)v; memcpy(b + 2 * i, &t, 2); }
-    else for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int32_t t = (int32_t)v; memcpy(b + 4 * i, &t, 4); }
+    int64_t v, i = 0, t[32];
+    if (nw == 0) {
+        int8_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int8_t)t[j]; memcpy(b + i, o, 32); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int8_t x = (int8_t)v; memcpy(b + i, &x, 1); }
+    } else if (nw == 1) {
+        int16_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int16_t)t[j]; memcpy(b + 2 * i, o, 64); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int16_t x = (int16_t)v; memcpy(b + 2 * i, &x, 2); }
+    } else {
+        int32_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int32_t)t[j]; memcpy(b + 4 * i, o, 128); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int32_t x = (int32_t)v; memcpy(b + 4 * i, &x, 4); }
+    }
     /* (the buffer kept whole, now room for more elements: memory never grows here, and the
        allocator sees the sizes a list of 8-byte elements would have; shrinking it in place measured
        a growing peak over repeated builds on macOS, its freed big blocks kept for reuse) */
     l->cap = (l->cap << 3) >> nw;
     return nw;
+}
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
+    unsigned nw = vu_nl_span((const int64_t *)l->p, l->len, 3);
+    if (nw >= 3) return 4;
+    return vu_nl_narrow(l, nw);
 }
 #endif
 /* VU_PRESIZE for an [Int] kept narrow, at its width w (VU_NL_OUT: the list's address isn't passed
@@ -6250,6 +6280,26 @@ static inline __attribute__((always_inline)) unsigned vu_nl_settle(vu_nl *l, uns
             return VU_NL_OUT(l, vu_nl_look(&vu_lc_));
     }
     return l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
+}
+/* A list that loops whose passes go to threads read in runs is looked at where such a loop starts,
+   not as it is filled (nl_versions in the compiler): it starts at width 5, which is 8 bytes an
+   element to everything here, and unlike 3 is not looked at by a push, a presize or vu_nl_settle;
+   so until that loop it is filled as a plain list is. There it is looked at once if it has at least
+   min elements: 1 before a loop that reads it in sums of products, which go 8 or 16 elements a step
+   over 1 or 2 bytes (vu_ndot) and 2 a step over 8, so a small list gains too; VU_NL_MIN otherwise.
+   Narrowed only to 1 or 2 bytes: at 4 the loop would widen it again (its copies are for 1, 2 and
+   8), so it stays at 8 and isn't looked at again (width 4). A list still under min stays as it is,
+   to be looked at when the loop next starts. (3: a list made by [v] * n, small.) */
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look12(vu_nl *l);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look12(vu_nl *l) {
+    unsigned nw = vu_nl_span((const int64_t *)l->p, l->len, 2);
+    if (nw >= 2) return 4;
+    return vu_nl_narrow(l, nw);
+}
+#endif
+static inline __attribute__((always_inline)) unsigned vu_nl_look_now(vu_nl *l, unsigned w, int64_t min) {
+    return (w == 5 || w == 3) && l->len >= min ? VU_NL_OUT(l, vu_nl_look12(&vu_lc_)) : w;
 }
 /* Repeated values have a known range without a sampling pass.
    Pack at 64K elements, retaining the ordinary widening path. */

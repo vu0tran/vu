@@ -1,0 +1,19 @@
+# Programs made to find what keeping a list read in runs narrow costs (docs/field-v1/narrow/attack/cost/):
+# instructions, one thread (VU_THREADS=1), Linux ARM64, clang 18 -O3, callgrind
+# program | the index round's compiler (97b2b1530) | this branch's | outputs
+k01_big_4byte | 30949969 | 29851861 | same
+k02_big_bytes_one_wide | 30951281 | 34836284 | same
+k03_big_bytes_plainsum | 41130112 | 34815403 | same
+k04_small_bytes_plainsum | 16245087 | 16245080 | same
+k05_small_bytes_runs3 | 72148041 | 52746363 | same
+k06_small_bytes_runs16 | 36147903 | 31158178 | same
+k07_small_2byte_runs48 | 34868426 | 31381936 | same
+k08_small_bytes_runs48 | 34869702 | 30232143 | same
+k09_big_bytes_runs48 | 38341411 | 33240078 | same
+k10_small_4byte_runs48 | 34872755 | 33920274 | same
+k11_small_bytes_one_wide_runs48 | 34870675 | 38263237 | same
+k12_small_bytes_runs1 | 78147408 | 54896578 | same
+k13_big_bytes_small_2byte | 54078937 | 54088737 | same
+k14_tiny_repeated | 70612390 | 71312392 | same
+k15_rows2000_bytes_runs48 | 40307259 | 18743956 | same
+k16_rows2000_4byte_runs48 | 40303898 | 40203461 | same

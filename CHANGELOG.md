@@ -7,6 +7,48 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Lists read in runs, kept narrow under loops worth threads
+
+A big `[Int]` whose values fit was already kept at 1, 2 or 4 bytes an element, but not one read by a
+loop whose passes go to threads: its chunks take the list by value, at a width that must not change
+under them. Now such a list is kept narrow too when the loop reads it in runs (`a[p + i]` for `i` the
+counter of a range loop inside), and a sum of products over two such runs (`sum += w[p + i] * x[q + i]`)
+is one call of a kernel in the runtime that reads 16 elements a step at a byte each, or 8 at two.
+Rust reads the 8 bytes an `i64` is. Measured on bench/field's 15 development applications against the
+index round (`97b2b1530`); the report, the attack programs, the cost programs and the two model tests
+are in [docs/field-v1/narrow](docs/field-v1/narrow/README.md).
+
+- **One width a loop.** Before the nest, every such list it reads is brought to 1, 2 or 8 bytes, the
+  same for all, and the nest has a copy for each: three copies whatever the number of lists (four for
+  each list made 16 copies for two lists and a binary of 521 KB where 108 KB does).
+- **Looked at where the loop starts**, not as it is filled, and only when the nest reads some run on
+  more than one pass (weights read again for every row); one read in sums of products whatever its
+  size, any other from 2^20 elements. A list whose elements are read once stays at 8 bytes.
+- **The kernel** (`vu_ndot`) replaces the loop copy that has already shown its indexes in range and
+  its sums within an Int; when that can't be shown the loop runs as written, and stops where and how
+  it did.
+- The 8-byte loop copy of a list that may be narrow now uses the vectorized sum of products a plain
+  list's loop does.
+
+Instructions on Linux ARM64 (clang 18, one thread, callgrind), every output the same as Rust's:
+classify 424.7M to 282.4M (-33.5%; Rust 419.7M); the other fourteen within 0.09%. Vu now runs fewer
+instructions than Rust on all fifteen.
+
+What it costs, measured on 16 programs made to find it (`docs/field-v1/narrow/attack/cost`): two lose,
+9.7% and 12.6% more instructions, both a list of a million bytes with one value of 2^40 at its end,
+each element read twice (the scan reads the whole list and can't narrow it); one runs 1.0% more
+(20,000 lists of 96 elements); thirteen gain up to 53.5% or stay within 0.2%. The first version
+looked at these lists as they were filled and lost up to 62% on the same programs. Code grows where
+the nest is copied: classify's text by 43% (58.0 KB to 82.9 KB on Linux ARM64); the other fourteen
+cases by at most 320 bytes.
+
+Attack: five rounds of up to 40 programs on 208 inputs, each built by the baseline compiler and twice by this one (as it is, and looking at lists from 16 elements on) and run on four threads and on one: the same output, exit code and panic every time, in every round. The runtime's kernel, scan and narrowing each agree with a one-element-at-a-time model
+on millions of random cases under ASan and UBSan, and the model tests catch all 13 defects planted
+in them. Targeted tests 7028 to 7046, each with the line a Python model computes; clean under ASan,
+UBSan and LeakSanitizer, no C warnings, and seven of them three times each under ThreadSanitizer.
+My own test mistakes (lists too small to be looked at in the first two rounds, lists that got a
+fixed width from a literal modulus) are in the report; they are not counted as findings.
+
 ## Indexes read from a list
 
 A loop that indexes one list with values it reads from another (`dist[a[p]]`, `for w in adj[u]:

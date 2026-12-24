@@ -149,6 +149,17 @@ ixc() { $VU check --checks "$1" 2>&1 | grep -c "index into $2"; }
   && [ "$(ixn targeted/7027_index_values_list_read_otherwise.vu)" = "idx;" ] && [ "$(ixc targeted/7027_index_values_list_read_otherwise.vu dist)" -eq 1 ]
 check "check --checks: names the lists whose elements are tested once before a loop as indexes (none the loop stores into)" $? "7015=[$(ixn targeted/7015_index_values_records.vu)] 7020=[$(ixn targeted/7020_index_values_rows.vu)] 7019=[$(ixn targeted/7019_index_values_list_stored_into.vu)]"
 
+# --checks names the lists that loops worth threads read in runs, kept narrow all the same and looked
+# at where the loop starts (nl_run_form, c4_stmt.vu), and the sums of products over them that the
+# runtime's kernel computes (ndot_code): a in 7028; a without the kernel in 7046, whose sums are plain;
+# neither in 7040, whose list a loop holding the parallel loop changes
+nrn() { $VU check --checks "$1" 2>&1 | grep 'looked at where a loop that reads it in runs starts' | sed 's/^ *(//; s/ is kept narrow.*//' | sort -u | tr '\n' ';'; }
+nrk() { $VU check --checks "$1" 2>&1 | grep -c 'a sum of products of elements: read 16 or 8 at a time'; }
+[ "$(nrn targeted/7028_narrow_runs_bytes.vu)" = "a;" ] && [ "$(nrk targeted/7028_narrow_runs_bytes.vu)" -eq 1 ] \
+  && [ "$(nrn targeted/7046_narrow_runs_plain_sums_big.vu)" = "a;" ] && [ "$(nrk targeted/7046_narrow_runs_plain_sums_big.vu)" -eq 0 ] \
+  && [ "$(nrn targeted/7040_narrow_runs_changed_around.vu)" = "" ] && [ "$(nrk targeted/7040_narrow_runs_changed_around.vu)" -eq 0 ]
+check "check --checks: names the lists read in runs that are kept narrow under loops worth threads, and the sums of products the kernel computes" $? "7028=[$(nrn targeted/7028_narrow_runs_bytes.vu)] $(nrk targeted/7028_narrow_runs_bytes.vu) 7046=[$(nrn targeted/7046_narrow_runs_plain_sums_big.vu)] $(nrk targeted/7046_narrow_runs_plain_sums_big.vu) 7040=[$(nrn targeted/7040_narrow_runs_changed_around.vu)] $(nrk targeted/7040_narrow_runs_changed_around.vu)"
+
 # --checks says which list literals are looped over in place (lit_fusable, c4_stmt.vu): in 1423, the
 # seven of plain values; not the 300-element one, the optionals or the lists of lists
 out=$($VU check --checks targeted/1423_lit_loop_kinds.vu 2>&1); rc=$?
