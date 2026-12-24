@@ -30,7 +30,7 @@ jobs:
       BASE: ${{ inputs.base || '46b53d3294b8549f79a5d162ea1d558ba5969965' }}
       TRIALS: ${{ inputs.trials || '15' }}
       CASES: ${{ inputs.cases }}
-      FIELD_VARIANTS: ${{ inputs.variants }}
+      FIELD_VARIANTS: ${{ inputs.variants || 'norare=VU_NO_RARE' }}
     steps:
       - uses: actions/checkout@v5
         with:
