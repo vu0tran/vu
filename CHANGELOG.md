@@ -83,12 +83,21 @@ input.
 - Round 3 (91 programs, with the outer counter's positions and lists read for more than indexes): 91
   the same.
 - Round 4 (the same 91): 91 the same; the test ran in 53.
-- Round 5 (the same 91, on the final compiler, after picker's rule): 91 the same; the test ran in 52 (one fewer: a program whose only values step with the outer counter).
+- Round 5 (the same 91, on the final compiler, after picker's rule): 91 the same; the test ran in 52
+  (one fewer: a program whose only values step with the outer counter).
 
 `vu_ixscan` itself against a model that reads one element at a time: 3,000,000 random cases (four
 widths, limits at each width's edges, strides, counts and first positions inside and outside the
 list, 2^70 for both) agree, under ASan and UBSan. Targeted tests 7015 to 7027, their expected lines
 computed by Python models of the same programs (`attack/targeted_models.py`).
+
+Time on CI (run 51645553433, 15 trials a case against main, medians; `docs/field-v1/index`): on
+Linux x86-64 sheet -9.0% CPU time and buildplan -7.2%; on Linux ARM64 buildplan -5.7% and sheet the
+same as before (44 ms, +1.4%), with a fifth fewer instructions; transit the same on both (-0.8%,
+-1.3%). The geometric mean over the 15 is -0.3% on ARM64 and -1.6% on x86-64, where the programs
+whose code didn't change move by up to 11%. Vu's CPU time over Rust's, geometric mean: 0.742 on
+ARM64 (0.744 before), 0.751 on x86-64 (0.763). So the change is worth less than its instruction
+counts say: the checks that went ran beside reads the loops wait on, and cost little there.
 
 Not done: lists that are parameters (the test would then be made on every call, on a list the
 function didn't build, so it needs a bound on what it may read), loops inside other loops, and

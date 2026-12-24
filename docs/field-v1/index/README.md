@@ -116,6 +116,72 @@ positions inside and outside the list, and 2^70 for both).
 Targeted tests `tests/targeted/7015` to `7027`; `attack/targeted_models.py` writes them with the
 expected line a Python model of each program computes.
 
-## On CI
+## On CI (GitHub's hosted runners, 15 trials a case, medians)
 
-Filled in from the bench-field run of this branch.
+Run 51645553433: this compiler (`43c129173`) against main (`8ab95ecbb`) and Rust, each built on the
+runner. Raw trials: `ci/1-final-*.json`; `tools/report_tables.py 1-final` prints these tables. The
+macOS job was cancelled before it got a runner.
+
+### Change against the baseline
+
+| case | aarch64 instructions | aarch64 CPU | aarch64 wall | x86_64 CPU | x86_64 wall |
+|---|---:|---:|---:|---:|---:|
+| arena | +0.0% | +3.1% | +1.5% | +3.0% | -0.3% |
+| billiards | +0.0% | +0.1% | +0.1% | -1.4% | -0.6% |
+| buildplan | -12.1% | -5.7% | -5.7% | -7.2% | -7.1% |
+| classify | -0.1% | +0.3% | +0.2% | -0.2% | +1.1% |
+| dispatch | +0.0% | -0.0% | +0.1% | +2.8% | +2.7% |
+| edgecache | +0.1% | +0.7% | +4.7% | +3.2% | +2.5% |
+| editor | -0.0% | -2.4% | -5.3% | -8.7% | -8.7% |
+| inventory | -0.1% | +0.4% | -0.0% | -11.5% | -12.3% |
+| motion | -0.0% | +0.4% | +0.5% | +0.8% | +1.4% |
+| pack | -0.0% | -0.1% | +0.0% | -0.3% | +0.5% |
+| picker | +0.0% | -0.1% | +0.2% | -0.2% | -0.1% |
+| segments | +0.1% | -1.0% | -0.1% | +3.3% | +6.0% |
+| sheet | -20.3% | +1.4% | +1.3% | -9.0% | -9.0% |
+| track | -0.1% | -0.7% | -0.7% | +5.1% | +4.4% |
+| transit | -18.0% | -0.8% | -0.5% | -1.3% | +0.2% |
+| **geometric mean** | **-3.6%** | **-0.3%** | **-0.3%** | **-1.6%** | **-1.4%** |
+
+Peak RSS, geometric mean: aarch64 +0.4%, x86_64 -0.1%.
+
+### Vu's time over Rust's (below 1: Vu is faster)
+
+| case | aarch64 wall | aarch64 CPU | x86_64 wall | x86_64 CPU | behind on |
+|---|---:|---:|---:|---:|---|
+| arena | 0.75 | 0.78 | 0.76 | 0.78 |  |
+| billiards | 0.98 | 0.98 | 0.99 | 0.99 |  |
+| buildplan | 0.64 | 0.64 | 0.80 | 0.80 |  |
+| classify | 1.15 | 1.19 | 0.66 | 0.65 | aarch64 |
+| dispatch | 0.88 | 0.89 | 1.03 | 1.04 | x86_64 |
+| edgecache | 0.69 | 0.70 | 0.75 | 0.75 |  |
+| editor | 0.32 | 0.31 | 0.30 | 0.29 |  |
+| inventory | 0.83 | 0.82 | 1.07 | 1.08 | x86_64 |
+| motion | 0.73 | 0.81 | 0.74 | 0.78 |  |
+| pack | 0.68 | 0.67 | 0.84 | 0.82 |  |
+| picker | 0.82 | 0.82 | 0.96 | 0.96 |  |
+| segments | 0.70 | 0.69 | 0.70 | 0.67 |  |
+| sheet | 0.84 | 0.84 | 0.80 | 0.80 |  |
+| track | 0.61 | 0.64 | 0.68 | 0.70 |  |
+| transit | 0.75 | 0.75 | 0.61 | 0.59 |  |
+| **geometric mean** | **0.734** | **0.742** | **0.752** | **0.751** | |
+| before this round | 0.737 | 0.744 | 0.763 | 0.763 | |
+
+What the time says, which the instruction counts don't:
+
+- **buildplan** is faster on both runners (-5.7% and -7.2% CPU time), as its count said, by half as
+  much.
+- **sheet** is faster on x86-64 (-9.0%: 50 ms to 45, every trial of one below every trial of the
+  other) and no faster on ARM64 (44 ms before and after, trials 43-46 and 44-45) with a fifth fewer
+  instructions. Its loop waits on `dirty[a[p]]`, a read at a place the loop can't predict; on that
+  core the checks ran beside the wait for nothing.
+- **transit** is the same on both (-0.8%, -1.3%), with 18% fewer instructions, for the same reason:
+  the checks that went were not what its passes wait on.
+- The twelve programs whose code didn't change move by up to 11% on the x86-64 runner (inventory
+  -11.5%, editor -8.7%, track +5.1%) and by under 1% on ARM64 but for arena (+3.1%, 3 ms of 20) and
+  editor: read the x86-64 column for sheet and buildplan, whose trials don't overlap.
+
+So the change is worth two programs' time on one or both machines and costs none; it is not worth
+what its instruction counts say. Checks the processor predicts and runs beside a slow read are
+nearly free already. The time is in the reads: which is where the next round looks (elements kept
+at the size their values need, read many at a time).
