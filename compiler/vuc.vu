@@ -29309,6 +29309,13 @@ fn s_each(var g: G, n: Node) -> Bool:
   var lct = ct(g, t)
   if nlw != "": lct = "vu_nl"
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
+  # (the elements' address read once, as the length is: the list can't change while the loop borrows
+  # it, but the C compiler read it through the header again on every pass after a store it couldn't
+  # tell apart from it. bench/field's billiards, its neighbors loop: 236.1M instructions to 233.8M)
+  var dp = ""
+  if not is_map and nlw == "":
+    dp = tmp(&g)
+    emit(&g, "__typeof__(" + lp + "->data) " + dp + " = " + lp + "->data;")
   # (trees the body searches, laid out for it first when that pays: tree_layout)
   tree_layout(&g, n, "0", ln)
   # (room for the body's pushes made first: presize; a map's removed entries skip the body)
@@ -29381,7 +29388,7 @@ fn s_each(var g: G, n: Node) -> Bool:
       emit(&g, "int64_t " + ev + " = vu_nat" + rf + "(" + lp + "->p, " + nlw + ", " + ix + "); int64_t *" + vc + " = &" + ev + ";")
       rep_note(&g, n.kids[0].name + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
     else:
-      emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+      emit(&g, ct(g, et) + " *" + vc + " = &" + dp + "[" + ix + "];")
       # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)
       if et == "Str" and not n.flag and g.loops.len == 1 and not g.par_on:
         let pm = each_str_prefetch(g, n.kids[1], en)

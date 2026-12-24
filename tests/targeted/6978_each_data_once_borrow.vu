@@ -1,0 +1,9 @@
+# attack: a for-in loop reads its list's element address once, which holds only because the list can't change during the loop: a push to the element list being walked is still rejected
+# expect: reject 'grid' can't be modified while the loop/binding on line 6 is borrowing it
+fn main():
+  var grid: [[Int]] = [[1, 2, 3], [4]]
+  var n = 0
+  for j in grid[0]:
+    grid[0].push(j)
+    n += j
+  print("{n}")
