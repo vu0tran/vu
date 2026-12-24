@@ -237,6 +237,18 @@ def main():
         with open(f"{work}/in.bin", "rb") as f: got = run(f"{work}/narrow.rnap", stdin=f)
         runs += 1
         if rnap_of(got[2]) != [b"rnap: 1 reads, 0 pauses, never looked"] or got[:2] != model("narrow", big)[:2]: fails.append(f"narrow.rnap [a file]: {got[0]} {got[1][:80]!r} {got[2][:160]!r}")
+        # (pauses of 100 ms, pieces half a millisecond apart: each pause comes back to a full pipe, so
+        # the writer waited, and the fourth ends them)
+        r3 = subprocess.run([VU, "build", src, *os.environ.get("VU_STDIN_INTS_FLAGS", "").split(), "-o", f"{work}/narrow.long"],
+                            env={**os.environ, "VU_CDEFS": "VU_RNAP_STAT VU_RNAP_ON=1 VU_RNAP_MIN=100000 VU_RNAP_FIRST=100000 VU_RNAP_MAX=100000"}, capture_output=True)
+        if r3.returncode != 0: fails.append("build narrow (long pauses): " + r3.stderr.decode(errors="replace")[:300])
+        else:
+            wide = sevens(300000)
+            got = run(f"{work}/narrow.long", [wide[i:i + 512] for i in range(0, len(wide), 512)], 0.0005)
+            runs += 1
+            lines = rnap_of(got[2])
+            if got[:2] != model("narrow", wide)[:2] or len(lines) != 1 or not lines[0].endswith(b" gave up") or int(lines[0].split()[3]) > 4:
+                fails.append(f"narrow.long [a pipe that fills during every pause]: {got[0]} {got[1][:80]!r} {lines!r}")
         # (as shipped: 120 pieces of 500 bytes with no wait between them pause on macOS and nowhere else)
         got = run(f"{work}/narrow.shipped", [big[i:i + 500] for i in range(0, 60000, 500)])
         runs += 1

@@ -10168,6 +10168,10 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
    input after 8 of those in a row at VU_RNAP_MAX (a slow writer: the pauses gather nothing). Only
    for a pipe or a socket, once VU_RNAP_FROM bytes are in (a few bytes piped to a small program
    cost no pause); the end of the input is seen at most one pause later.
+   A pause that comes back to VU_RNAP_FULL bytes, a full pipe, made the writer wait: the pause drops
+   to VU_RNAP_MIN, and the fourth such in a row ends the pauses. That is a machine where a sleep
+   lasts much longer than asked (a hosted macOS runner, 3 virtual CPUs: without this rule the
+   pauses cut CPU time by 14% across bench/field and four of its programs took 9% to 17% longer).
    Only on macOS (VU_RNAP_ON; the tests turn it on elsewhere). On Linux the same writer sends 4 KB
    at a time into a 64 KB pipe and a sleep is longer than asked for: on Linux runners, x86-64 and
    ARM64, the pauses saved about 1% of the instructions of the programs that only read, and those
@@ -10185,10 +10189,13 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
 #define VU_RNAP_FROM 4096
 #endif
 #define VU_RNAP_BIG 8192
+#define VU_RNAP_FULL 16384
+#ifndef VU_RNAP_MIN          /* (microseconds; the tests make them long, so every pause fills the pipe) */
 #define VU_RNAP_MIN 10
 #define VU_RNAP_FIRST 20
 #define VU_RNAP_MAX 100
-typedef struct { int us, idle; int64_t piece, naps, reads; bool napped; } vu_rnap;   /* us: -1 not looked at yet, 0 no pauses */
+#endif
+typedef struct { int us, idle; int64_t piece, naps, reads; bool napped; int full; } vu_rnap;   /* us: -1 not looked at yet, 0 no pauses */
 __attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int64_t total);
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int64_t total) {
@@ -10196,7 +10203,13 @@ __attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int6
     if (!n->us) return;
     if (n->napped) {
         n->napped = false;
-        if (k >= VU_RNAP_BIG) { if (n->us > VU_RNAP_MIN) n->us /= 2; n->idle = 0; }
+        if (k >= VU_RNAP_FULL) {
+            if (n->us > VU_RNAP_MIN) n->us = VU_RNAP_MIN;
+            else if (++n->full >= 3) { n->us = 0; return; }
+            n->idle = 0;
+        } else n->full = 0;
+        if (k >= VU_RNAP_FULL) ;
+        else if (k >= VU_RNAP_BIG) { if (n->us > VU_RNAP_MIN) n->us /= 2; n->idle = 0; }
         else if (k < 2 * n->piece) {
             if (n->us < VU_RNAP_MAX) n->us = n->us * 2 < VU_RNAP_MAX ? n->us * 2 : VU_RNAP_MAX;
             else if (++n->idle >= 8) { n->us = 0; return; }
