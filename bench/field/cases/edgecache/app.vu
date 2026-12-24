@@ -1,0 +1,52 @@
+type Queue:
+  prev, next: [Int]
+  head, tail, size: Int
+
+fn unlink(var q: Queue, k: Int):
+  let l = q.prev[k]
+  let h = q.next[k]
+  if l < 0: q.head = h
+  else: q.next[l] = h
+  if h < 0: q.tail = l
+  else: q.prev[h] = l
+  q.size -= 1
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let n = a[1]
+  var q = Queue([-1] * n, [-1] * n, -1, -1, 0)
+  var sizes = [0] * n
+  var expires = [0] * n
+  var hits = 0
+  var misses = 0
+  var evicted = 0
+  var sent = 0
+  for t in 0.. ((a.len - 2) / 3):
+    let pos = 2 + t * 3
+    let k = a[pos]
+    if sizes[k] != 0:
+      unlink(&q, k)
+      if expires[k] <= t: sizes[k] = 0
+    if a[pos + 1] == 0:
+      if sizes[k] == 0:
+        misses += 1
+        continue
+      hits += 1
+      sent += sizes[k]
+    else:
+      sizes[k] = a[pos + 1]
+      expires[k] = t + a[pos + 2]
+    if q.size == a[0]:
+      let old = q.tail
+      unlink(&q, old)
+      sizes[old] = 0
+      evicted += 1
+    q.prev[k] = -1
+    q.next[k] = q.head
+    if q.head >= 0: q.prev[q.head] = k
+    else: q.tail = k
+    q.head = k
+    q.size += 1
+  print("{hits} {misses} {evicted} {sent}")

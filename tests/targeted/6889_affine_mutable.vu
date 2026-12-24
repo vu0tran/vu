@@ -1,0 +1,12 @@
+# attack: an index changed after its initializer must retain the later subscript check
+# expect: panic index 10 out of bounds for a list of length 4
+fn main():
+  let xs = [1,2,3,4]
+  var total = 0
+  for i in 0..2:
+    var p = i * 2
+    total += xs[p]
+    if i == 1:
+      p = i + 9
+      total += xs[p]
+  print("{total}")

@@ -1,0 +1,6 @@
+# attack: subtraction overflows before abs, even when wrapping would give a small value
+# expect: panic integer overflow
+fn distance(a: Int, b: Int) -> Int:
+  return abs(a - b)
+fn main():
+  print("{distance(9223372036854775807, (-9223372036854775807 - 1))}")

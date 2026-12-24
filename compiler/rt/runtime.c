@@ -1395,6 +1395,19 @@ static inline int64_t vu_ftoi(double f, int line) {
     if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0)) vu_fail(line, "%g does not fit in an Int", f);
     return (int64_t)f;
 }
+/* abs(a - b), with the same error location for both operations.
+   Their combined domain is exactly the differences of magnitude <= INT64_MAX.
+   Unsigned subtraction also covers the full distance from INT64_MIN to INT64_MAX. */
+static inline int64_t vu_scaled_dist(int64_t scale, int64_t a, int64_t b, int line) {
+    uint64_t diff = (uint64_t)a - (uint64_t)b;
+    uint64_t mag = a < b ? 0 - diff : diff;
+    /* The compiler supplies a strictly positive constant. */
+    if (__builtin_expect(mag > (uint64_t)(INT64_MAX / scale), 0)) VU_OVF(line);
+    return (int64_t)mag * scale;
+}
+static inline int64_t vu_idist(int64_t a, int64_t b, int line) {
+    return vu_scaled_dist(1, a, b, line);
+}
 static inline int64_t vu_iabs(int64_t a, int line) { return a < 0 ? vu_neg(a, line) : a; }
 static inline int64_t vu_imin(int64_t a, int64_t b) { return a < b ? a : b; }
 static inline int64_t vu_imax(int64_t a, int64_t b) { return a > b ? a : b; }
@@ -1431,6 +1444,55 @@ static inline int64_t vu_vf_mul(int64_t a, int64_t b, uint64_t *f) {
         *f |= (((uint64_t)a + 0x80000000u) | ((uint64_t)b + 0x80000000u)) >> 32;
     }
     return (int64_t)((uint64_t)a * (uint64_t)b);
+}
+/* A tried sum of products. The OR bounds every operand magnitude, including
+   INT64_MIN. The caller rejects the trial if that bound exceeds INT32_MAX
+   or if |start| + count * bound^2 could overflow. This permits widening
+   multiplies even on targets without SIMD 64-bit integer multiplication. */
+static inline int64_t vu_vf_product(int64_t a, int64_t b, uint64_t *bound) {
+    *bound |= (a < 0 ? 0 - (uint64_t)a : (uint64_t)a)
+            | (b < 0 ? 0 - (uint64_t)b : (uint64_t)b);
+    return (int64_t)(int32_t)a * (int32_t)b;
+}
+/* Unit-stride dot product inside an already guarded trial. Accumulate
+   modulo 2^64. The same magnitude check as vu_vf_product decides whether
+   any intermediate could have overflowed and requires checked replay. */
+static inline uint64_t vu_vf_dot(const int64_t *a, const int64_t *b, int64_t n, uint64_t *bound) {
+    uint64_t sum = 0;
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint64_t U2 __attribute__((vector_size(16)));
+    typedef int64_t I2 __attribute__((vector_size(16)));
+    typedef int32_t I4 __attribute__((vector_size(16)));
+    U2 acc = {0,0}, bits = {0,0};
+    U2 acc2 = {0,0}, bits2 = {0,0};
+    for (; i <= n - 8; i += 8) {
+        for (int j = 0; j < 8; j += 4) {
+            U2 x, y, u, v;
+            memcpy(&x, a+i+j, 16); memcpy(&y, a+i+j+2, 16);
+            memcpy(&u, b+i+j, 16); memcpy(&v, b+i+j+2, 16);
+            U2 sx = -(x >> 63), sy = -(y >> 63), su = -(u >> 63), sv = -(v >> 63);
+            U2 mag = ((x ^ sx) - sx) | ((y ^ sy) - sy) | ((u ^ su) - su) | ((v ^ sv) - sv);
+            I4 p = __builtin_shufflevector((I4)x, (I4)y, 0,2,4,6);
+            I4 q = __builtin_shufflevector((I4)u, (I4)v, 0,2,4,6);
+            I2 pl = __builtin_convertvector(__builtin_shufflevector(p,p,0,1), I2);
+            I2 ph = __builtin_convertvector(__builtin_shufflevector(p,p,2,3), I2);
+            I2 ql = __builtin_convertvector(__builtin_shufflevector(q,q,0,1), I2);
+            I2 qh = __builtin_convertvector(__builtin_shufflevector(q,q,2,3), I2);
+            U2 product = (U2)(pl * ql) + (U2)(ph * qh);
+            if (j == 0) { bits |= mag; acc += product; }
+            else { bits2 |= mag; acc2 += product; }
+        }
+    }
+    bits |= bits2;
+    acc += acc2;
+    sum = acc[0] + acc[1];
+    *bound |= bits[0] | bits[1];
+    /* At most seven elements remain. */
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    return sum;
 }
 static inline int64_t vu_vf_neg(int64_t a, uint64_t *f) {
     *f |= (uint64_t)(a == INT64_MIN);
@@ -5468,6 +5530,14 @@ static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
     for (; i < s->len; i++) total += vu_is_ws(d[i - 1]) && !vu_is_ws(d[i]);
     return total;
 }
+/* Reserve for 80% of the word count estimated from the first 4 KiB.
+   Presizing rounds up to a power of two, and an underestimate is safe.
+   Avoid speculating on very large or tiny inputs. */
+static inline int64_t vu_word_hint(const vu_str *s, int line) {
+    if (s->len < 16384 || s->len > 16777216) return 0;
+    vu_str sample = {s->data, 4096, -1};
+    return vu_split_count(&sample, NULL, line) * s->len / 5120;
+}
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
 }
@@ -6768,6 +6838,27 @@ static void vu_sort_cycles(void *base, int64_t n, size_t sz, int64_t *ix) {
             if (vu_i >= 0) memcpy(vu_a, vu_buf, (size_t)(vu_i + 1) * sizeof(T)); \
         } \
         free(vu_buf); \
+    } \
+} while (0)
+/* Keep a short stable prefix. Insert after equals, swapping the displaced
+   row into the suffix so that every owned value is still dropped once. */
+#define VU_SORT_BY_PREFIX(K, T, DATA, LEN, REV, CALL, F, DEREF) do { \
+    T *vu_items = (DATA); int64_t vu_count = (LEN); bool vu_back = (REV); \
+    int64_t vu_keep = vu_count < 16 * (K) ? vu_count : (K); \
+    VU_SORT_BY(T, vu_items, vu_keep, vu_back, CALL, F, DEREF); \
+    bool vu_rev = vu_back; \
+    for (int64_t vu_i = vu_keep; vu_i < vu_count; vu_i++) { \
+        T *vu_last = &vu_items[vu_keep - 1]; \
+        if (!VU_SBEFORE(CALL, F, DEREF, VU_SORT_DIRECT, &vu_items[vu_i], vu_last)) continue; \
+        int64_t vu_lo = 0, vu_hi = vu_keep - 1; \
+        while (vu_lo < vu_hi) { \
+            int64_t vu_mid = (vu_lo + vu_hi) / 2; \
+            if (VU_SBEFORE(CALL, F, DEREF, VU_SORT_DIRECT, &vu_items[vu_i], &vu_items[vu_mid])) vu_hi = vu_mid; \
+            else vu_lo = vu_mid + 1; \
+        } \
+        T vu_row = vu_items[vu_i]; vu_items[vu_i] = *vu_last; \
+        memmove(vu_items + vu_lo + 1, vu_items + vu_lo, (size_t)(vu_keep - 1 - vu_lo) * sizeof(T)); \
+        vu_items[vu_lo] = vu_row; \
     } \
 } while (0)
 #define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \
@@ -8919,7 +9010,7 @@ typedef struct {
     int width;
     uint32_t head[256], next[];
 } vu_edge;
-typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; uint32_t *next; } vu_lix;
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other, *pair; size_t field2; uint32_t *next; } vu_lix;
 static inline void vu_lix_clear(vu_lix *ix) {
     for (int i = 0; i < 2; i++) if (ix->edge[i]) {
         free(ix->edge[i]->wide);
@@ -8929,6 +9020,7 @@ static inline void vu_lix_clear(vu_lix *ix) {
 }
 static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
+    if (ix->pair) { vu_lix_clear(ix->pair); free(ix->pair); }
     vu_lix_clear(ix);
 }
 /* A loop's heap of (key, position) pairs for a hand-written minimum search over a list it changes
@@ -9239,6 +9331,53 @@ static vu_lix *vu_join_field(vu_lix *ix, const void *rows, int64_t n, size_t str
     if (col->field != off || !col->slot || !vu_join_ready(col, col->keys, n)) return NULL;
     return col;
 }
+/* One composite projection per loop, independent of single-column
+   searches. Bucket keys are lossy. The first hit must be exact (break),
+   and subsequent candidates still execute the original two comparisons. */
+static inline int64_t vu_pair_key(int64_t x, int64_t y) {
+    uint64_t h = (uint64_t)x * UINT64_C(0x9e3779b97f4a7c15);
+    return (int64_t)((h ^ (h >> 32)) + (uint64_t)y);
+}
+static inline int64_t vu_pair_at(const void *row, size_t off) {
+    int64_t x;
+    memcpy(&x, (const unsigned char *)row + off, sizeof x);
+    return x;
+}
+static vu_lix *vu_pair_ready(vu_lix *ix, const void *rows, int64_t n,
+                             size_t stride, size_t off, size_t off2) {
+    if (!ix->on || !n || (uint64_t)n > SIZE_MAX / sizeof(int64_t)) return NULL;
+    if (!ix->pair) {
+        vu_lix *p = calloc(1, sizeof *p);
+        if (!p) return NULL;
+        vu_lix_i64_init(p, n);
+        p->field = off;
+        p->field2 = off2;
+        ix->pair = p;
+    }
+    vu_lix *p = ix->pair;
+    if (!p->on || p->field != off || p->field2 != off2) return NULL;
+    if (p->next) return p;
+    p->work += n;
+    if (p->work < p->lim) return NULL;
+    int64_t *keys = malloc((size_t)n * sizeof *keys);
+    if (!keys) { p->on = false; return NULL; }
+    p->keys = keys;
+    for (int64_t i = 0; i < n; ++i) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        keys[i] = vu_pair_key(vu_pair_at(r, off), vu_pair_at(r, off2));
+    }
+    return vu_join_ready(p, keys, n) ? p : NULL;
+}
+static int64_t vu_pair_find(vu_lix *p, const void *rows, int64_t n,
+                            size_t stride, int64_t x, int64_t y) {
+    int64_t i = vu_lix_i64(p, p->keys, n, vu_pair_key(x, y));
+    while (i >= 0) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        if (vu_pair_at(r, p->field) == x && vu_pair_at(r, p->field2) == y) return i;
+        i = (int64_t)p->next[i] - 1;
+    }
+    return -1;
+}
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
    bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live
@@ -9395,6 +9534,155 @@ static void vu_slice_check(const vu_str *s, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > s->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
 }
+/* When int(word) consumes each whitespace-delimited word, decode its
+   digits during the scan. Keep a normal Str view too. Leave unusual
+   words to vu_parse_int, including 19 digits, signs alone and embedded
+   junk, to preserve the full range, leading zeros and diagnostics. */
+typedef struct { int64_t value; bool valid; } vu_word_int;
+static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, int64_t *pos, vu_str *word, vu_word_int *num) {
+    uint8_t *d = s->data;
+    int64_t i = *pos, n = s->len;
+    if (i == n) return false;
+    int64_t start = i, digits = i;
+    bool neg = false;
+    /* After a single separator the next byte often starts the next
+       decimal. Consume that digit before checking for extra space or a sign. */
+    uint64_t v = (unsigned)d[i] - '0';
+    if (v <= 9) ++i;
+    else if (d[i] == '-') {
+        neg = true;
+        digits = ++i;
+        v = 0;
+    } else {
+        while (i < n && vu_is_ws(d[i])) ++i;
+        if (i == n) return false;
+        start = i;
+        neg = d[i] == '-';
+        if (neg || d[i] == '+') ++i;
+        digits = i;
+        v = 0;
+    }
+    /* Reuse the byte that stopped the decimal scan. The end of
+       input needs neither whitespace validation nor an extra advance. */
+    while (i < n) {
+        unsigned c = (unsigned)d[i] - '0';
+        if (c > 9) {
+            if (!vu_is_ws(d[i])) {
+                i = vu_ws_skip(d, i, n, false);
+                digits = i;
+            }
+            break;
+        }
+        v = v * 10 + c;
+        ++i;
+    }
+    uint64_t count = (uint64_t)(i - digits);
+    bool valid = count - 1 < 18;
+    *word = (vu_str){d + start, i - start, -1};
+    *pos = i + (i < n);
+    *num = (vu_word_int){(int64_t)(neg ? 0 - v : v), valid};
+    return true;
+}
+/* Fill spare capacity without reallocating. On an unusual token, resume the
+   regular checked loop at its start with the successful prefix intact. */
+static inline int64_t vu_fill_words_from(const vu_str *s, int64_t pos, int64_t *a, int64_t *len, int64_t cap) {
+    int64_t n = *len;
+    while (n < cap) {
+        vu_word_int num;
+        vu_str word;
+        int64_t next = pos;
+        if (!vu_word_next(s, &next, &word, &num) || !num.valid) break;
+        a[n++] = num.value;
+        pos = next;
+    }
+    *len = n;
+    return pos;
+}
+static inline int64_t vu_fill_words(const vu_str *s, int64_t *a, int64_t *len, int64_t cap) {
+    return vu_fill_words_from(s, 0, a, len, cap);
+}
+/* The words of a text still being read, decoded as they arrive (vu_os_read_stdin_ints): the Ints of
+   the complete words so far, and where the next word starts. A reader on a pipe spends most of its
+   time waiting for the writer; this work is done in that time instead of after the last byte. Only
+   what vu_fill_words would take is taken, so the loop that follows finds the same prefix it would
+   have filled itself and goes on from pos: an unusual word, a missing final separator and every
+   error are still its own. Nothing starts before VU_SINTS_MIN bytes are in (a short input costs
+   too little to matter), and the first buffer is one of the big ones that grow where they are
+   (VU_BG_MIN), so no smaller buffers are left behind. */
+typedef struct { int64_t *data; int64_t len, cap, pos, seen; bool off; } vu_sints;
+#ifndef VU_SINTS_MIN
+#define VU_SINTS_MIN 65536
+#endif
+#ifndef VU_SINTS_CAP0
+#define VU_SINTS_CAP0 131072
+#endif
+static inline void vu_sints_free(vu_sints *si) {
+    if (si->data) vu_lfree(si->data, (size_t)si->cap * sizeof(int64_t));
+    si->data = NULL;
+    si->len = si->cap = si->pos = 0;
+}
+/* (never inlined: the read loop it is called from is inlined into its one caller, often main, and
+   with this in it too the C compiler made different code of the rest of that function) */
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s) {
+    /* (complete words only: up to the last whitespace among the bytes not looked at yet) */
+    int64_t e = s->len, lo = si->seen;
+    while (e > lo && !vu_is_ws(s->data[e - 1])) e--;
+    si->seen = s->len;
+    if (e <= lo) return;
+    vu_str view = {s->data, e, -1};
+    while (si->pos < e) {
+        if (si->len == si->cap) {
+            int64_t c = si->cap;
+            VU_PRESIZE(*si, c ? c : VU_SINTS_CAP0);
+            if (si->cap == c) { si->off = true; return; }
+        }
+        int64_t p = vu_fill_words_from(&view, si->pos, si->data, &si->len, si->cap);
+        if (p == si->pos && si->len < si->cap) {
+            /* (no word taken with room left: the rest is whitespace, or a word the loop must see) */
+            if (vu_ws_skip(view.data, p, e, true) < e) si->off = true;
+            return;
+        }
+        si->pos = p;
+    }
+}
+#endif
+/* (VU_CDEFS=VU_SINTS_STAT: what each loop was handed, on stderr, for the tests to see that it was) */
+#ifdef VU_SINTS_STAT
+#define VU_SINTS_NOTE(SI) fprintf(stderr, "sints: %lld words decoded during the read, to byte %lld\n", (long long)(SI).len, (long long)(SI).pos)
+#else
+#define VU_SINTS_NOTE(SI) ((void)0)
+#endif
+/* The loop's side: its list, empty and with no buffer, takes the buffer as it is, and the loop
+   reads on from pos (0 when nothing is handed over). The read is told not to decode for a list
+   that has a buffer already (sints_patch in the compiler), so any other list here gives the words
+   back and the loop decodes the text itself; so does one a region holds, whose buffers are the
+   region's. (Appending to a list with elements was tried: past VU_PRESIZE_MAX of words the list
+   couldn't take them and the text was decoded twice, 52% more instructions on a 43 MB input.)
+   A call the C compiler doesn't inline, with the list's fields passed and returned by value: the
+   list's address must not leave the loop's function, or the C compiler keeps the list in memory
+   for the rest of it (with gcc on x86-64, bench/field's buildplan took 6% to 8% more CPU time at
+   the same instruction count when this took the fields by address).
+   Only for a list of 8-byte elements. For an [Int] kept narrow (vu_nl) every form tried changed
+   how gcc compiled that list's other loops on x86-64 (bench/field's transit ran 7% to 47% more
+   instructions, sheet 7% fewer or 6% more with the machine), and clang ran sheet 1.7% more by
+   value: such a loop's C is left as it was, and its read decodes nothing. */
+typedef struct { int64_t *data; int64_t len, cap, pos; } vu_sints_got;
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok) {
+    vu_sints_got g = {data, len, cap, 0};
+    if (!si->data) return g;
+    if (cap || len || !ok) { vu_sints_free(si); return g; }
+    VU_SINTS_NOTE(*si);
+    g.data = si->data; g.len = si->len; g.cap = si->cap; g.pos = si->pos;
+    si->data = NULL;
+    return g;
+}
+#endif
+#define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (L).data, (L).len, (L).cap, !(RL)); \
+    (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {
     vu_slice_check(s, a, b, line);
@@ -9874,19 +10162,111 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
    write have buffered is written out first: a program reading its input as it arrives (a server over
    stdio, as vu lsp is) has the other side waiting for its answer before it sends more (Round 23G). */
 /* os.read_stdin(): everything until the end of standard input. */
-static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
+/* A pipe whose writer sends small pieces quickly wakes a blocked reader for every piece (Python's
+   subprocess sends 512 bytes at a time on macOS: a 2 MB input was 4,000 reads at about 11,000
+   instructions each, a quarter of everything bench/field's arena ran). After a read that brought
+   less than VU_RNAP_BIG, the reader pauses for a few microseconds before the next one, so several
+   pieces are there when it reads. The pause adapts to keep a read between twice a piece and
+   VU_RNAP_BIG bytes, half of the 16 KB a macOS pipe starts with, so the writer never finds the
+   pipe full because of it: halved (to VU_RNAP_MIN) after a read of VU_RNAP_BIG or more, doubled (to
+   VU_RNAP_MAX) after one that gathered less than two pieces, and given up for the rest of the
+   input after 8 of those in a row at VU_RNAP_MAX (a slow writer: the pauses gather nothing). Only
+   for a pipe or a socket, once VU_RNAP_FROM bytes are in (a few bytes piped to a small program
+   cost no pause); the end of the input is seen at most one pause later.
+   A pause that comes back to VU_RNAP_FULL bytes, a full pipe, made the writer wait: the pause drops
+   to VU_RNAP_MIN, and the fourth such in a row ends the pauses. That is a machine where a sleep
+   lasts much longer than asked (a hosted macOS runner, 3 virtual CPUs: without this rule the
+   pauses cut CPU time by 14% across bench/field and four of its programs took 9% to 17% longer).
+   Only on macOS (VU_RNAP_ON; the tests turn it on elsewhere). On Linux the same writer sends 4 KB
+   at a time into a 64 KB pipe and a sleep is longer than asked for: on Linux runners, x86-64 and
+   ARM64, the pauses saved about 1% of the instructions of the programs that only read, and those
+   took 2% to 10% longer (bench/field's inventory, pack and segments, in every run); without the
+   pauses the 15 applications took 2.8% and 3.6% less wall time than before, with them 1.8% and
+   1.7%. */
+#ifndef VU_RNAP_ON
+#ifdef __APPLE__
+#define VU_RNAP_ON 1
+#else
+#define VU_RNAP_ON 0
+#endif
+#endif
+#ifndef VU_RNAP_FROM
+#define VU_RNAP_FROM 4096
+#endif
+#define VU_RNAP_BIG 8192
+#define VU_RNAP_FULL 16384
+#ifndef VU_RNAP_MIN          /* (microseconds; the tests make them long, so every pause fills the pipe) */
+#define VU_RNAP_MIN 10
+#define VU_RNAP_FIRST 20
+#define VU_RNAP_MAX 100
+#endif
+typedef struct { int us, idle; int64_t piece, naps, reads; bool napped; int full; } vu_rnap;   /* us: -1 not looked at yet, 0 no pauses */
+__attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int64_t total);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int64_t total) {
+    n->reads++;
+    if (!n->us) return;
+    if (n->napped) {
+        n->napped = false;
+        if (k >= VU_RNAP_FULL) {
+            if (n->us > VU_RNAP_MIN) n->us = VU_RNAP_MIN;
+            else if (++n->full >= 3) { n->us = 0; return; }
+            n->idle = 0;
+        } else {
+            n->full = 0;
+            if (k >= VU_RNAP_BIG) { if (n->us > VU_RNAP_MIN) n->us /= 2; n->idle = 0; }
+            else if (k < 2 * n->piece) {
+                if (n->us < VU_RNAP_MAX) n->us = n->us * 2 < VU_RNAP_MAX ? n->us * 2 : VU_RNAP_MAX;
+                else if (++n->idle >= 8) { n->us = 0; return; }
+            } else n->idle = 0;
+        }
+    } else if (k < VU_RNAP_BIG) n->piece = k;
+    if (k >= VU_RNAP_BIG || total < VU_RNAP_FROM) return;
+#if defined(VU_WASI) || !VU_RNAP_ON
+    n->us = 0;
+#else
+    if (n->us < 0) {
+        struct stat st;
+        n->us = fstat(0, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) ? VU_RNAP_FIRST : 0;
+        if (!n->us) return;
+    }
+    struct timespec ts = {0, n->us * 1000L};
+    nanosleep(&ts, NULL);
+    n->napped = true;
+    n->naps++;
+#endif
+}
+#endif
+/* (VU_CDEFS=VU_RNAP_STAT: the reads and pauses of each os.read_stdin(), on stderr, for the tests) */
+#ifdef VU_RNAP_STAT
+#define VU_RNAP_NOTE(N) fprintf(stderr, "rnap: %lld reads, %lld pauses, %s\n", (long long)(N).reads, (long long)(N).naps, (N).us > 0 ? "pausing" : (N).us ? "never looked" : (N).naps ? "gave up" : "off")
+#else
+#define VU_RNAP_NOTE(N) ((void)0)
+#endif
+static inline __attribute__((always_inline)) bool vu_os_read_stdin_all_do(vu_cap os, vu_str *out, vu_str *err, vu_sints *si) {
     (void)os;
     vu_str s = {0};
     uint8_t buf[65536];
+    vu_rnap nap = {-1, 0, 0, 0, 0, false, 0};
     for (;;) {
-        ssize_t k = read(0, buf, sizeof buf);
+        /* Fill spare capacity directly. Keep the buffered read at a
+           growth boundary so EOF never causes a speculative doubling. */
+        bool direct = s.cap - s.len >= (int64_t)sizeof buf && s.len <= INT64_MAX / 2 - (int64_t)sizeof buf;
+        ssize_t k = read(0, direct ? s.data + s.len : buf, sizeof buf);
         if (k < 0 && errno == EINTR) continue;
-        if (k < 0) { drop_Str(&s); *err = vu_errf("can't read standard input: %s", strerror(errno)); return false; }
+        if (k < 0) { drop_Str(&s); if (si) vu_sints_free(si); *err = vu_errf("can't read standard input: %s", strerror(errno)); return false; }
         if (k == 0) break;
-        vu_str_cat_bytes(&s, buf, k);
+        if (direct) s.len += k;
+        else vu_str_cat_bytes(&s, buf, k);
+        if (si && !si->off && s.len >= VU_SINTS_MIN) vu_sints_feed(si, &s);
+        vu_rnap_after(&nap, (int64_t)k, s.len);
     }
+    VU_RNAP_NOTE(nap);
     *out = s;
     return true;
+}
+static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
+    return vu_os_read_stdin_all_do(os, out, err, NULL);
 }
 #ifdef VU_MT
 typedef struct { vu_cap os; vu_str *out; vu_str *err; bool r; } vu_os_read_stdin_all_job;
@@ -9897,6 +10277,15 @@ static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
     if (vu_blk_wanted()) { vu_os_read_stdin_all_job a = {os, out, err, 0}; vu_blk_run(vu_os_read_stdin_all_run, &a); return a.r; }
 #endif
     return vu_os_read_stdin_all_now(os, out, err);
+}
+/* os.read_stdin() for a text whose words the next loop pushes as Ints (sints_shape in the compiler):
+   si, when given, receives the words decoded while the input was arriving. On another thread (a
+   program with tasks), and for a list type a region holds, the text is read as usual. */
+__attribute__((unused)) static bool vu_os_read_stdin_ints(vu_sints *si, vu_cap os, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) return vu_os_read_stdin_all(os, out, err);
+#endif
+    return vu_os_read_stdin_all_do(os, out, err, si);
 }
 static bool vu_os_read_stdin_now(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     (void)os;

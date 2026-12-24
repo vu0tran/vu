@@ -1,0 +1,13 @@
+fn main(os: Os) throws:
+  var a: [Int] = []
+  var b: [Int] = []
+  let text = os.read_stdin()?
+  for s in text.split(): a.push(int(s)?)
+  for x in a:
+    if x % 2 == 0: b.push(x)
+  a.truncate(0)
+  let more = os.read_stdin()?
+  for s in more.split(): a.push(int(s)?)
+  var t = 0
+  for x in b: t = (t * 31 + x % 1000003) % 1000000007
+  print("{a.len} {b.len} {t} {text.len} {more.len}")

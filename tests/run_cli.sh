@@ -244,6 +244,13 @@ printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "200000" ]; check "os.read_stdin(): all of standard input" $? "rc=$rc out=[$out]"
 
+# os.read_stdin()? followed by a loop that pushes its words as Ints: the complete words are decoded
+# between the reads, while the input is still arriving, and the list, the text and every error are
+# what decoding afterwards gives (run_stdin_ints.py: eight programs against a Python model, inputs
+# around the 64 KB where it starts, words cut by a read, limits, overflow, bad words, in pieces)
+out=$(CC="$real_cc" python3 run_stdin_ints.py 2>&1); rc=$?
+check "os.read_stdin() then a loop of int pushes: decoded during the read, same list and errors" $rc "$(echo "$out" | tail -8)"
+
 # os.read_stdin(n) writes out what print and write buffered before it waits (a server over a pipe,
 # as vu lsp is: the other side waits for the answer before sending more), and os.stdin_ready(wait)
 # says whether input waits, without waiting or for at most wait seconds (Round 23G)

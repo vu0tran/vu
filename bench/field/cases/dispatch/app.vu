@@ -1,0 +1,39 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let n = a[0]
+  var free = [0] * n
+  var xs = [50] * n
+  var ys = [50] * n
+  var accepted = 0
+  var missed = 0
+  var wait = 0
+  var empty = 0
+  for i in 0.. ((a.len - 1) / 6):
+    let k = 1 + i * 6
+    let t = a[k]
+    let x = a[k + 1]
+    let y = a[k + 2]
+    var best = t + a[k + 5] + 1
+    var id = -1
+    var extra = 0
+    for j in 0..n:
+      let ready = max(t, free[j])
+      if ready >= best: continue
+      let travel = abs(xs[j] - x) + abs(ys[j] - y)
+      if ready + travel < best:
+        best = ready + travel
+        id = j
+        extra = travel
+    if id < 0:
+      missed += 1
+      continue
+    accepted += 1
+    wait += best - t
+    empty += extra
+    xs[id] = a[k + 3]
+    ys[id] = a[k + 4]
+    free[id] = best + abs(xs[id] - x) + abs(ys[id] - y)
+  print("{accepted} {missed} {wait} {empty}")
+  for j in 0..n: print("{free[j]} {xs[j]} {ys[j]}")

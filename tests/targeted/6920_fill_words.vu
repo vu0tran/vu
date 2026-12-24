@@ -1,0 +1,15 @@
+# attack: growing an existing list, then resuming on signed limits, long tokens and invalid input
+# expect: output 20006 17 -3 2 0 -9223372036854775808 9223372036854775807 bad bad bad bad
+fn read_all(s: Str) -> [Int] throws:
+  var xs: [Int] = [17]
+  for word in s.split(): xs.push(int(word)?)
+  return xs
+fn main():
+  var digits = ""
+  for i in 0..20000: digits += "-3 "
+  let xs = read_all(digits + "+2 00000000000000000000 -9223372036854775808 9223372036854775807 7") else [0]
+  var out = "{xs.len} {xs[0]} {xs[20000]} {xs[20001]} {xs[20002]} {xs[20003]} {xs[20004]}"
+  for s in ["-", "12z", "3é", "+9223372036854775808"]:
+    let bad = read_all("1 2 " + s) else []
+    if bad.len == 0: out += " bad"
+  print(out)

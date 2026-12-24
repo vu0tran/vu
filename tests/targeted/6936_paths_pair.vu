@@ -1,0 +1,25 @@
+# attack: lossy keys collide, duplicate matches are in row order, break uses the first exact match, empty and small inputs
+# expect: output 0 293646 126954
+type R:
+  a, b, id: Int
+fn probe(rows: [R]) -> Int:
+  var s = 0
+  for i in 0..160:
+    let a = i % 6
+    let b = -7046029252738873940 if a == 0 else 0
+    for r in rows:
+      if r.a == a and b == r.b: s = (s * 31 + r.id) % 1000003
+    for j in 0..rows.len:
+      if a == rows[j].a and rows[j].b == b:
+        s = (s * 17 + j) % 1000003
+        break
+  return s
+fn run(n: Int) -> Int:
+  var rows: [R] = []
+  for i in 0..n:
+    if i % 4 == 0: rows.push(R(1, 0, i))
+    elif i % 4 == 1: rows.push(R(0, -7046029252738873940, i))
+    else: rows.push(R(i % 8, 0, i))
+  return probe(rows)
+fn main():
+  print("{run(0)} {run(32)} {run(769)}")

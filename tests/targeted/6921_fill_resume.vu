@@ -1,0 +1,16 @@
+# attack: an odd separator, a long signed token, a malformed negative, and resumption after a filled prefix
+# expect: output 20004 -7 9223372036854775807 -8 -9 bad bad
+fn transfer(own xs: [Int]) -> [Int]: return xs
+fn check(s: Str) -> Str throws:
+  let text = s + ""
+  var a: [Int] = []
+  for word in text.split(): a.push(int(word)?)
+  let b = transfer(a)
+  return "{b.len} {b[0]} {b[20001]} {b[20002]} {b[20003]}"
+fn main():
+  var digits = "-7\t"
+  for i in 0..20000: digits += "2 "
+  let ok = check(digits + "9223372036854775807 -8 -9") else "err"
+  let b = check(digits + "-1_") else "bad"
+  let c = check(digits + "-") else "bad"
+  print("{ok} {b} {c}")

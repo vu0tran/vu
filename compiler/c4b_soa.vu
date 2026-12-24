@@ -540,7 +540,9 @@ fn soa_choose(var s: Soa, items: [Node]):
     for f in fs: hot[f] = true
     if half.len > 0 and half.len < fs.len:
       let hc = soa_cost(ls, fs, ts, half, false)
-      if hc < best:
+      # On a tie keep the untouched fields together. Splitting a
+      # wide row into a dozen arrays makes every push more expensive.
+      if hc < best or (hc == best and fs.len >= 8 and half.len <= 2):
         best = hc
         hot = {}
         for f, v in half: hot[f] = true
@@ -566,8 +568,8 @@ fn soa_choose(var s: Soa, items: [Node]):
 # What a layout costs per element over the loops ("weight|f1,f2", "|b" when it branches): each part a
 # loop touches costs its bytes, and each part past the first SOA_STREAM more; one list (aos) is one
 # part of the whole struct. A loop that branches is held up by its branches, not by memory
-# (bench/design/soa_branchy, as the memory branch found by hand), so it costs the whole struct in
-# any layout, plus the streams.
+# (bench/design/soa_branchy), so charge the whole struct except for narrow
+# reads from wide rows. A split can also lose a parallel reduction (flag r).
 fn soa_cost(ls: [Str], fs: [Str], ts: [Str], hot: {Str: Bool}, aos: Bool) -> Int:
   var size = 0
   var csize = 0
@@ -583,7 +585,7 @@ fn soa_cost(ls: [Str], fs: [Str], ts: [Str], hot: {Str: Bool}, aos: Bool) -> Int
       total += w * size
       continue
     let flags = parts[2] if parts.len > 2 else ""
-    let branchy = flags.len > 0 and (flags[0] == 'b' or flags[0] == 'p')
+    let branchy = flags.len > 0 and (flags[0] == 'b' or flags[0] == 'p' or flags[0] == 'r')
     # a loop over a list reached through an index (for e in adj[u], a list of a few elements among
     # many): what it costs is a cache line for each part it touches, whatever their bytes, so it costs
     # one part in one list and each part it touches split (bench/workloads/graph: its Dijkstra read
@@ -614,7 +616,13 @@ fn soa_cost(ls: [Str], fs: [Str], ts: [Str], hot: {Str: Bool}, aos: Bool) -> Int
     if cold_used:
       bytes += csize
       streams += 1
-    if branchy: bytes = size
+    # Two scalar streams from a wide, flat row can save most of a
+    # cache line even when control flow prevents vectorization. Discount
+    # the saving for branches, and keep the old penalty for parallel loops.
+    if branchy:
+      if flags[0] == 'b' and size >= 64 and not cold_used and streams <= 2:
+        bytes += (size - bytes) / 2
+      else: bytes = size
     total += w * (bytes + stream * (streams - 1))
   return total
 
@@ -634,6 +642,7 @@ fn soa_branchy(n: Node) -> Int:
 # A function's loops measured (soa_choose), on its own: each loop's entry for s.loops, in order, with
 # its candidate (ps[i] gets ls[i]), and the walk's state.
 type SoaL:
+  reduction: Bool = false
   ps: [Str] = []
   ls: [Str] = []
   touch: {Str: Int} = {}   # while measuring a loop: "P|field" -> 1
@@ -647,7 +656,10 @@ fn soa_fn_loops(s: Soa, it: Node) -> SoaL:
 
 fn soa_loops(s: Soa, var w: SoaL, n: Node, depth: Int):
   if n.k == "if" and n.op == "parmap":
+    let prev = w.reduction
+    if n.name2 == "red": w.reduction = true
     soa_loops(s, &w, n.kids[1], depth)
+    w.reduction = prev
     return
   var d = depth
   if n.k == "range" or n.k == "each" or n.k == "while":
@@ -665,7 +677,7 @@ fn soa_loops(s: Soa, var w: SoaL, n: Node, depth: Int):
       var wt = 1
       for i in 0..depth: wt *= 4
       var br = ""
-      if soa_branchy(n.kids[n.kids.len - 1]) >= 2: br = "|b"
+      if soa_branchy(n.kids[n.kids.len - 1]) >= 2: br = "|r" if w.reduction else "|b"
       if n.k == "range" and n.is_par: br = "|p"
       if w.nest: br = (br if br != "" else "|") + "n"
       # (the candidates the loop touched, from w.touch's keys "P|f", in s.cands' order)

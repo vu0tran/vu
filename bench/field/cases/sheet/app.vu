@@ -1,0 +1,28 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let n = a[0]
+  let base = a[1]
+  let start = 2 + 3 * (n - base)
+  var cells = [0] * n
+  var dirty = [0] * n
+  var total = 0
+  for i in 0.. ((a.len - start) / 2):
+    let pos = start + i * 2
+    let k = a[pos]
+    total += a[pos + 1] - cells[k]
+    cells[k] = a[pos + 1]
+    dirty[k] = i + 1
+    for j in base..n:
+      let p = 2 + (j - base) * 3
+      let l = a[p]
+      let h = a[p + 1]
+      if dirty[l] != i + 1 and dirty[h] != i + 1: continue
+      let w = a[p + 2]
+      let value = (cells[l] * w + cells[h] * (100 - w)) / 100
+      if value == cells[j]: continue
+      dirty[j] = i + 1
+      total += value - cells[j]
+      cells[j] = value
+    print("{cells[n-1]} {total}")

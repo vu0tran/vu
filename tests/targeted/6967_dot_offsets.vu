@@ -1,0 +1,16 @@
+# attack: guarded dot products, signed offsets, nonzero start, empty range and vector tails
+# expect: output 37,37,-26,45,30,54,5,3,-8,
+fn dot(xs: [Int], ys: [Int], n: Int, off: Int) -> Int:
+  var s = 37
+  for i in 2..n: s -= xs[i] * ys[off + i]
+  return s
+
+fn main():
+  var a: [Int] = []
+  var b: [Int] = []
+  for i in 0..80:
+    a.push((i * 9) % 17 - 8)
+    b.push((i * 5) % 23 - 11)
+  var out = ""
+  for n in [0,2,3,9,10,11,18,19,60]: out += "{dot(a, b, n, 3)},"
+  print(out)

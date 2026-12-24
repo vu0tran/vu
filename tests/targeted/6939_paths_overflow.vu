@@ -1,0 +1,7 @@
+# attack: partial sums still overflow even when later values cancel
+# expect: panic integer overflow
+import data
+fn main():
+  let a = [9223372036854775807, 1, -1]
+  let r = data.top_sums(a, 1, fn(x) => true, fn(x) => 2, fn(x) => x)
+  print("{r.keys.len}")

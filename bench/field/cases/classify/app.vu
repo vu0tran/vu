@@ -1,0 +1,27 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let d = a[0]
+  let h = a[1]
+  let c = a[2]
+  let layer = 3 + d * h
+  let input = layer + h * c
+  var hidden = [0] * h
+  for row in 0.. ((a.len - input) / d):
+    for j in 0..h:
+      var sum = 0
+      for i in 0..d: sum += a[3 + j * d + i] * a[input + row * d + i]
+      hidden[j] = min(127, max(0, sum / 32))
+    var best = -1000000000
+    var second = best
+    var label = 0
+    for j in 0..c:
+      var sum = 0
+      for i in 0..h: sum += hidden[i] * a[layer + j * h + i]
+      if sum > best:
+        second = best
+        best = sum
+        label = j
+      elif sum > second: second = sum
+    print("{label} {best} {best-second}")

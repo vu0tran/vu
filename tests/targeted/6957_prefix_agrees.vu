@@ -1,0 +1,23 @@
+# attack: compare stable prefixes to full ordering across the cutoff with ties in both directions
+# expect: output ok
+type Row:
+  x, y, seq: Int
+fn check(n: Int, rev: Bool) -> Bool:
+  var xs: [Row] = []
+  var full: [Row] = []
+  for i in 0..n:
+    let r = Row((37*i) % 13, i % 3, i)
+    xs.push(r)
+    full.push(r)
+  xs.sort(by: fn(a,b) => a.x < b.x or (a.x == b.x and a.y > b.y), reverse: rev)
+  xs.truncate(9)
+  full.sort(by: fn(a,b) => a.x < b.x or (a.x == b.x and a.y > b.y), reverse: rev)
+  for i in 0..xs.len:
+    if xs[i].seq != full[i].seq: return false
+  return full.len == n and xs.len == 9
+fn main():
+  for n in [9, 143, 144, 145, 5000]:
+    if not check(n, true) or not check(n, false):
+      print("bad")
+      return
+  print("ok")

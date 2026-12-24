@@ -1,0 +1,40 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let batch = a[0]
+  var keys: [Int] = []
+  var values: [Int] = []
+  var pos = 1
+  while pos < a.len:
+    let stop = min(pos + batch * 2, a.len)
+    var changes: {Int: Int} = {}
+    while pos < stop:
+      changes[a[pos]] = a[pos + 1]
+      pos += 2
+    var delta: [Int] = []
+    for k, v in changes: delta.push(k)
+    delta.sort()
+    var ks: [Int] = []
+    var vs: [Int] = []
+    var i = 0
+    var j = 0
+    var total = 0
+    while i < keys.len or j < delta.len:
+      if j == delta.len or (i < keys.len and keys[i] < delta[j]):
+        ks.push(keys[i])
+        vs.push(values[i])
+        total += values[i]
+        i += 1
+      else:
+        let k = delta[j]
+        if i < keys.len and keys[i] == k: i += 1
+        if changes[k] != -1:
+          ks.push(k)
+          vs.push(changes[k])
+          total += changes[k]
+        j += 1
+    keys = ks
+    values = vs
+    print("{keys.len} {total}")
+  for i in 0..keys.len: print("{keys[i]} {values[i]}")

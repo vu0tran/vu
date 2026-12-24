@@ -1165,7 +1165,21 @@ fn int_call(var g: G, fname: Str, l: Str, r: Str, line: Int) -> Str:
   if g.spec and fname.startswith("vu_") and not fname.startswith("vu_b"):
     return "vu_vf_" + fname[3..fname.len] + "(" + l + ", " + r + ", " + g.spec_flag + ")"
   rep_check(&g, line, op_check_desc(fname))
+  # Fold a positive literal scale into the distance check. Both operations
+  # must report overflow at the same source location.
+  if fname == "vu_mul" and (l.startswith("vu_idist(") or r.startswith("vu_idist(")):
+    let tail = ", {lnc(line)})"
+    if l.startswith("vu_idist(") and l.endswith(tail) and positive_scale(r):
+      return "vu_scaled_dist(" + r + ", " + l[9..]
+    if r.startswith("vu_idist(") and r.endswith(tail) and positive_scale(l):
+      return "vu_scaled_dist(" + l + ", " + r[9..]
   return fname + "(" + l + ", " + r + ", {lnc(line)})"
+
+fn positive_scale(s: Str) -> Bool:
+  if s.len == 0 or s[0] < '1' or s[0] > '9': return false
+  for i in 1..s.len:
+    if not is_digit(s[i]): return false
+  return true
 
 fn op_check_desc(fname: Str) -> Str:
   if fname == "vu_add" or fname == "vu_badd": return "'+' overflow"
@@ -2056,6 +2070,12 @@ fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
   if g.spec: return "vu_vfat_" + mg(g, mt) + "(&" + b + ", " + i + ", " + g.spec_flag + ")"
   if g.lt_ids.get(e.id, 0) == 1: return "(&(" + b + ").data[" + i + "])"   # (in range: lt_facts)
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  if e.kids.len == 2 and i.startswith("vu_add("):
+    let x = e.kids[1]
+    if x.k == "bin" and x.op == "+":
+      for arg in x.kids:
+        if arg.k == "int" and not arg.big and arg.ival >= 0:
+          return "vu_at_add_" + mg(g, mt) + "(&" + b + ", " + i[7..i.len - 1] + ", {lnc(e.line)})"
   if e.kids.len == 2 and nn_expr(g, e.kids[1], g.nn): return "vu_atn_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
   return "vu_at_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
 
@@ -2162,6 +2182,31 @@ fn lex_path(e: Node) -> Bool:
   if e.k == "name": return true
   return e.k == "field" and lex_path(e.kids[0])
 
+# Two equality tests on the same list with simple independent
+# indices. The predicate can read both only after checking both bounds.
+fn eager_pair(g: G, e: Node) -> Str:
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if l.k != "bin" or r.k != "bin" or l.op != r.op: return ""
+  if not ((l.op == "==" and e.op == "or") or (l.op == "!=" and e.op == "and")): return ""
+  let a = l.kids[0]
+  let b = r.kids[0]
+  if a.k != "index" or b.k != "index" or a.kids[0].k != "name" or not nl_is(b.kids[0], a.kids[0].name): return ""
+  let v = lookup(g, a.kids[0].name)
+  if v < 0 or g.vars[v].ty != "[Int]" or b.id in g.plain_idx: return ""
+  let x = a.kids[1]
+  let y = b.kids[1]
+  if x.k != "name" or y.k != "name" or x.name == y.name: return ""
+  let i = lookup(g, x.name)
+  let j = lookup(g, y.name)
+  if i < 0 or j < 0 or g.vars[i].ty != "Int" or g.vars[j].ty != "Int": return ""
+  for c in e.kids:
+    let t = c.kids[1]
+    if t.k == "name" or t.k == "int": continue
+    if t.k != "bin" or t.op != "+" or t.kids[0].k != "name" or t.kids[1].k != "int" or g.plain_idx.get(t.id, "") != "#": return ""
+  let len = "(uint64_t)(" + var_lv(g, v) + ").len"
+  return "((uint64_t)" + var_lv(g, i) + " < " + len + " && (uint64_t)" + var_lv(g, j) + " < " + len + ")"
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   let op = e.op
   if op == "or":
@@ -2177,6 +2222,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if op == "or": cop = "||"
     # (both sides computed, & or |, when the right one can't fail or change anything: the C compiler
     # then makes `if a or (b and c): x = 1 else: x = 0` a select, not a branch: eager_side)
+    if not g.spec:
+      let guard = eager_pair(g, e)
+      if guard != "":
+        return CT("(__builtin_expect(" + guard + ", 1) ? (" + l.code + " " + cop[0..1] + " " + r.code + ") : (" + l.code + " " + cop + " " + r.code + "))", "Bool")
     if eager_side(e.kids[0], e.kids[1], r.code):
       cop = "&"
       if op == "or": cop = "|"
@@ -2879,6 +2928,10 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", NULL, " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
       return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
+    if t == "Int" and call.id in g.word_int:
+      let num = g.word_int[call.id]
+      let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; if (" + num + ".valid) " + r + ".val = " + num + ".value; else " + r + ".bad = !vu_parse_int(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      return bw_end(&g, a, b, code, rt)
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
     return bw_end(&g, a, b, code, rt)
   if call.kids[0].name in g.gfn_nodes:
@@ -3379,6 +3432,9 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     let pline = e.kids[0].kids[i].line
     let wrote_own = e.kids[0].kids[i].flag2
     let wrote_var = e.kids[0].kids[i].flag
+    if pname == "0item":
+      if not has_exp and not use_hint: err(g, pline, "a field selector needs a function argument with a known input type. Write fn(x: Type) => x.field to give it a type")
+      if has_exp and ef.params[i].startswith("&"): err(g, pline, "a field selector reads its argument. For a var parameter, write own fn(var x) => x.field")
     # a var parameter is a pointer to the caller's variable: a closure that borrows variables could
     # be handed one of them, so only an own closure (which has its own copies) may take one
     if wrote_var and not e.flag2: err(g, pline, "a closure with a 'var' parameter must be 'own fn' (a closure that borrows variables could be passed one of them with '&')")

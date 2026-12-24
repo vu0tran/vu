@@ -12,6 +12,7 @@ static inline void *vu_lg_@@M@@(void *p, size_t ob, size_t nb, size_t used) { if
 /* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
 static inline void vu_lff_@@M@@(void *p) { if (!vu_rl_@@M@@.on) free(p); }
 #define VU_PRESIZE_@@M@@(L, n) do { if (vu_rl_@@M@@.on) vu_reserve_@@M@@(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#define VU_RLON_@@M@@ (vu_rl_@@M@@.on)
 #else
 #define vu_la_@@M@@ vu_lalloc
 #define vu_lai_@@M@@ vu_lalloc_in
@@ -20,7 +21,19 @@ static inline void vu_lff_@@M@@(void *p) { if (!vu_rl_@@M@@.on) free(p); }
 #define vu_lg_@@M@@ vu_lgrow
 #define vu_lff_@@M@@ free
 #define VU_PRESIZE_@@M@@ VU_PRESIZE
+#define VU_RLON_@@M@@ 0
 #endif
+/* An index plus a nonnegative literal can only overflow upward.
+   Its unsigned sum then has the high bit set. Recover the precise
+   overflow or bounds error on the failing path. */
+static inline @@E@@ *vu_at_add_@@M@@(@@L@@ *l, int64_t a, int64_t b, int add_line, int line) {
+    uint64_t i = (uint64_t)a + (uint64_t)b;
+    if (__builtin_expect(i >= (uint64_t)l->len, 0)) {
+        int64_t index = vu_add(a, b, add_line);
+        VU_OOB(index, l->len, line);
+    }
+    return &l->data[i];
+}
 static inline @@E@@ *vu_at_@@M@@(@@L@@ *l, int64_t i, int line) {
     /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);

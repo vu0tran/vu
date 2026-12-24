@@ -1,0 +1,9 @@
+# attack: truncated trial factors that would give a small answer must replay the overflowing product
+# expect: panic integer overflow
+fn calc(xs: [Int], ys: [Int], initial: Int) -> Int:
+  var s = initial
+  for i in 0..xs.len: s += xs[i] * ys[i]
+  return s
+
+fn main():
+  print("{calc([0,4294967296], [0,4294967296], 7)}")

@@ -1,0 +1,11 @@
+# attack: an out of bounds second read is skipped in both short circuit directions
+# expect: output true false true false true
+fn either(xs: [Int], i: Int, j: Int, z: Int) -> Bool:
+  return xs[i] == z or xs[j] == z
+fn neither(xs: [Int], i: Int, j: Int, z: Int) -> Bool:
+  return xs[i] != z and xs[j] != z
+fn skip(xs: [Int], i: Int, j: Int, z: Int) -> Bool:
+  return xs[i] == z or xs[j] == z+1
+fn main():
+  let a = [8,4,9223372036854775807]
+  print("{either(a,1,-1,4)} {neither(a,0,3,8)} {either(a,1,0,8)} {neither(a,1,0,8)} {skip(a,2,1,a[2])}")

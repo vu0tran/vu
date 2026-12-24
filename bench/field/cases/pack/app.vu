@@ -1,0 +1,19 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  if text.len == 0: return
+  var dict: {Int: Int} = {}
+  var result: [Byte] = []
+  var code = int(text[0])
+  for i in 1..text.len:
+    let b = int(text[i])
+    let k = code * 256 + b
+    if k in dict: code = dict[k]
+    else:
+      result.write_le(code, 2)
+      if dict.len < 3840:
+        let next = dict.len + 256
+        dict[k] = next
+      else: dict = {}
+      code = b
+  result.write_le(code, 2)
+  write(result)

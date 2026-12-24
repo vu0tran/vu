@@ -1,0 +1,12 @@
+fn main(os: Os) throws:
+  var total = 0
+  var hh = 0
+  var n = 0
+  for round in 0..2:
+    let text = os.read_stdin()?
+    var a: [Int] = []
+    for s in text.split(): a.push(int(s)?)
+    for x in a: hh = (hh * 31 + x % 1000003) % 1000000007
+    total += a.len
+    n += text.len
+  print("{total} {hh} {n}")

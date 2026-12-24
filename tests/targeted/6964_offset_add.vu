@@ -1,0 +1,6 @@
+# attack: signed negative base and a positive literal giving a valid subscript on either side
+# expect: output 21 13 34
+fn show(xs: [Int], i: Int):
+  print("{xs[i+2]} {xs[1+i]} {xs[i+3]}")
+fn main():
+  show([13,21,34], -1)

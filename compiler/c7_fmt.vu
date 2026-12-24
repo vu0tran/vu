@@ -104,7 +104,8 @@ fn fmt_line(toks: [FTok]) -> Str:
       continue
     let p = toks[k - 1]
     var space = true
-    if t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "." or t.v == "?"): space = false
+    if t.k == "op" and t.v == ".": space = p.k == "op" and (p.v == "," or p.v == ":")
+    elif t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "?"): space = false
     elif p.k == "op" and (p.v == "(" or p.v == "[" or p.v == "{{" or p.v == "."): space = false
     elif t.k == "op" and t.v == "(" and p.k == "op" and (op_word(p.v) != "" or p.v == "==") and k >= 2 and toks[k - 2].v == "fn": space = false
     elif t.k == "op" and (t.v == "(" or t.v == "[") and p.k == "op" and (p.v == "-" or p.v == "&") and fmt_unary(toks, k - 1): space = false
@@ -312,6 +313,7 @@ type LspParams:
   textDocument: LspDoc?
   contentChanges: [LspChange]?
   position: LspPos?
+  range: LspRange?
 
 type LspMsg:
   id: Int?
@@ -352,6 +354,141 @@ type LspNote:
 type LspEdit:
   range: LspRange
   newText: Str
+
+type OwnershipEdit:
+  changes: {Str: [LspEdit]}
+
+type OwnershipAction:
+  title, kind: Str
+  edit: OwnershipEdit
+
+# A checker session keeps the last good declaration and function indexes
+# in a private directory. The worker may exit on a diagnostic. Only its
+# explicit success record, emitted after checking, counts as a pass.
+type CheckRequest:
+  text: Str?
+
+type CheckReply:
+  ok: Bool
+  skipped: Int
+  message: Str
+  file: Str
+  line: Int
+  edits: [LspEdit]
+
+fn check_error(msg: Str) -> CheckReply:
+  return CheckReply(false, 0, msg + "", "", 0, [])
+
+fn check_worker(fs: Fs, os: Os, exe: Str, root: Str, path: Str, text: Str, dir: Str, reuse: Bool) -> CheckReply:
+  let buf = dir + "/check.vu"
+  fs.write(buf, text) else return check_error("cannot write checker buffer")
+  var cmd = [exe + "", "check", "--session-worker", "--focus", path + "", "--buffer", path + "", buf + ""]
+  if reuse:
+    cmd.push("--state")
+    cmd.push(dir + "/last")
+  cmd.push(root + "")
+  let output = os.output(cmd) else ""
+  for line in output.split("\n"):
+    if line.startswith("vu-checked "):
+      let skipped = int(line[11..line.len]) else continue
+      return CheckReply(true, skipped, "", "", 0, [])
+    if not line.startswith("{{"): continue
+    let c = from_json(line, CheckOut) else continue
+    var result = check_error(c.message)
+    if s = c.file: result.file = s + ""
+    if l = c.line: result.line = l
+    return result
+  return check_error("checker did not report success")
+
+# Only propose a single unambiguous token edit on an ASCII prefix (so
+# the byte offsets are also UTF-16 positions). Never write the source.
+fn ownership_edits(lines: [Str], issue: CheckReply) -> [LspEdit]:
+  var out: [LspEdit] = []
+  let msg = issue.message
+  let last = issue.line - 1
+  if last < 0 or last >= lines.len: return out
+  var own_arg = ""
+  var mut = ""
+  let parts = msg.split("'")
+  if msg.startswith("can't move '") and msg.contains("this function only borrows it. Declare the parameter") and parts.len >= 4:
+    own_arg = parts[2] + ":"
+  elif msg.startswith("'") and msg.contains("can't be modified; declare it with 'var' instead of 'let'") and parts.len >= 3:
+    mut = "let " + parts[1]
+  elif not msg.contains("is 'var', so mark the argument with '&'"): return out
+  for i in 0..last+1:
+    let line = lines[i]
+    let code = line.lstrip()
+    var at = line.len - code.len
+    var width = 0
+    var replacement = ""
+    if own_arg != "":
+      if not code.startswith("fn "): continue
+      at = line.find(own_arg)
+      if at <= 0: continue
+      let left = line[0..at].rstrip()
+      if not left.endswith("(") and not left.endswith(","): continue
+      replacement = "own "
+    elif mut != "":
+      if not code.startswith(mut) or code.len <= mut.len or is_name_char(code[mut.len]): continue
+      width = 3
+      replacement = "var"
+    else:
+      if i != last: continue
+      let left = line.find("(")
+      if left < 0 or not code.endswith(")"): continue
+      let arg = line[left+1..line.len-1].strip()
+      if arg == "" or not is_name_start(arg[0]): continue
+      for c in bytes(arg):
+        if not is_name_char(c): return []
+      at = line.find(arg, left+1)
+      replacement = "&"
+    if out.len != 0 or at < 0: return []
+    for j in 0..at:
+      if line[j] >= 128: return []
+    out.push(LspEdit(LspRange(LspPos(i, at), LspPos(i, at+width)), replacement))
+  return out
+
+fn checked_edit(fs: Fs, os: Os, exe: Str, root: Str, path: Str, text: Str, dir: Str, reuse: Bool) -> CheckReply:
+  var reply = check_worker(fs, os, exe, root, path, text, dir, reuse)
+  if reply.ok or reply.file == "" or norm_path(reply.file) != norm_path(path): return reply
+  var lines = split_lines(text)
+  let edits = ownership_edits(lines, reply)
+  if edits.len != 1: return reply
+  let e = edits[0]
+  let i = e.range.start.line
+  let old = lines[i] + ""
+  lines[i] = old[0..e.range.start.character] + e.newText + old[e.range.end.character..old.len]
+  # A proposed fix is checked from scratch, without replacing the
+  # successful state the next real edit will use.
+  let test = check_worker(fs, os, exe, root, path, "\n".join(lines), dir, false)
+  if test.ok: reply.edits.push(LspEdit(e.range, e.newText + ""))
+  return reply
+
+fn check_request(fs: Fs, os: Os, exe: Str, path: Str, dir: Str, line: Str) -> CheckReply:
+  let request = from_json(line, CheckRequest) else return check_error("expected a JSON object with optional text")
+  if text = request.text: return checked_edit(fs, os, exe, path, path, text, dir, true)
+  let source = fs.read(path) else return check_error("cannot read " + path)
+  return checked_edit(fs, os, exe, path, path, source, dir, true)
+
+fn check_server(fs: Fs, os: Os, exe: Str, path: Str) -> Int:
+  let dir = fs.temp_dir() else return 1
+  var pending = ""
+  while true:
+    let chunk = os.read_stdin(65536) else ""
+    let start = pending.len
+    pending += chunk
+    var pos = 0
+    var nl = find_byte(pending, '\n', start)
+    while nl >= 0:
+      print(to_json(check_request(fs, os, exe, path, dir, pending[pos..nl])))
+      pos = nl + 1
+      nl = find_byte(pending, '\n', pos)
+    if pos > 0: pending = pending[pos..pending.len]
+    if chunk == "": break
+  if pending != "": print(to_json(check_request(fs, os, exe, path, dir, pending)))
+  for name in ["last", "last.fns", "check.vu"]: fs.remove(dir + "/" + name) else 0
+  fs.remove(dir) else 0
+  return 0
 
 fn lsp_send(body: Str):
   write("Content-Length: {body.len}\r\n\r\n" + body)
@@ -708,7 +845,7 @@ fn lsp_serve(fs: Fs, os: Os, self_exe: Str, var ses: LspSes) -> Int:
         # (a request, and exit: what changed is checked first; a notification ($/cancelRequest) waits)
         if m.id != nil or method == "exit": lsp_flush(fs, os, self_exe, docs, &pending, &index, &ses)
         if method == "initialize":
-          lsp_send("{{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"vu\"}}}}}}")
+          lsp_send("{{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},\"serverInfo\":{{\"name\":\"vu\"}}}}}}")
         elif method == "shutdown":
           lsp_send("{{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":null}}")
         elif method == "exit": return 0
@@ -731,6 +868,26 @@ fn lsp_serve(fs: Fs, os: Os, self_exe: Str, var ses: LspSes) -> Int:
                 if u != td.uri: rest.push(u + "")
               pending = rest
               lsp_send(to_json(LspNote("2.0", "textDocument/publishDiagnostics", LspDiagParams(td.uri + "", []))))
+        elif method == "textDocument/codeAction":
+          var actions: [OwnershipAction] = []
+          if p = m.params:
+            if td = p.textDocument:
+              if ses.dir != "" and td.uri in docs:
+                let path = uri_path(td.uri)
+                let text = docs[td.uri]
+                let root = lsp_root(docs, index, td.uri, path, text)
+                if root != "":
+                  let reply = checked_edit(fs, os, self_exe, root, path, text, ses.dir, false)
+                  fs.remove(ses.dir + "/check.vu") else 0
+                  var here = true
+                  if r = p.range: here = r.start.line <= reply.line - 1 and reply.line - 1 <= r.end.line
+                  if here and reply.edits.len == 1:
+                    let e = reply.edits[0]
+                    var changes: {Str: [LspEdit]} = {}
+                    changes[td.uri] = [LspEdit(e.range, e.newText + "")]
+                    let title = "Use " + e.newText.strip() + " on line {e.range.start.line + 1}"
+                    actions.push(OwnershipAction(title, "quickfix", OwnershipEdit(changes)))
+          lsp_send("{{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":" + to_json(actions) + "}}")
         elif method == "textDocument/formatting":
           var edits: [LspEdit] = []
           if p = m.params:
