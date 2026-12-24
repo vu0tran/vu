@@ -1,0 +1,9 @@
+# attack: a loop over a let's short list of fixed values is its body once per value: the loop's variable still can't be assigned to, and the message is the loop's
+# expect: reject 's' can't be modified
+fn main():
+  let steps = [1, 2, 3]
+  var t = 0
+  for s in steps:
+    s = s + 1
+    t += s
+  print("{t}")
