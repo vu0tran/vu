@@ -10161,10 +10161,65 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
    write have buffered is written out first: a program reading its input as it arrives (a server over
    stdio, as vu lsp is) has the other side waiting for its answer before it sends more (Round 23G). */
 /* os.read_stdin(): everything until the end of standard input. */
+/* A pipe whose writer sends small pieces quickly wakes a blocked reader for every piece (Python's
+   subprocess sends 512 bytes at a time on macOS: a 2 MB input was 4,000 reads at about 11,000
+   instructions each, a quarter of everything bench/field's arena ran). After a read that brought
+   less than VU_RNAP_BIG, the reader pauses for a few microseconds before the next one, so several
+   pieces are there when it reads. The pause adapts to keep a read between twice a piece and
+   VU_RNAP_BIG bytes, half of the 16 KB a macOS pipe starts with, so the writer never finds the
+   pipe full because of it: halved (to VU_RNAP_MIN) after a read of VU_RNAP_BIG or more, doubled (to
+   VU_RNAP_MAX) after one that gathered less than two pieces, and given up for the rest of the
+   input after 8 of those in a row at VU_RNAP_MAX (a slow writer: the pauses gather nothing). Only
+   for a pipe or a socket, once VU_RNAP_FROM bytes are in (a few bytes piped to a small program
+   cost no pause); the end of the input is seen at most one pause later. */
+#ifndef VU_RNAP_FROM
+#define VU_RNAP_FROM 4096
+#endif
+#define VU_RNAP_BIG 8192
+#define VU_RNAP_MIN 10
+#define VU_RNAP_FIRST 20
+#define VU_RNAP_MAX 100
+typedef struct { int us, idle; int64_t piece, naps, reads; bool napped; } vu_rnap;   /* us: -1 not looked at yet, 0 no pauses */
+__attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int64_t total);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int64_t total) {
+    n->reads++;
+    if (!n->us) return;
+    if (n->napped) {
+        n->napped = false;
+        if (k >= VU_RNAP_BIG) { if (n->us > VU_RNAP_MIN) n->us /= 2; n->idle = 0; }
+        else if (k < 2 * n->piece) {
+            if (n->us < VU_RNAP_MAX) n->us = n->us * 2 < VU_RNAP_MAX ? n->us * 2 : VU_RNAP_MAX;
+            else if (++n->idle >= 8) { n->us = 0; return; }
+        } else n->idle = 0;
+    } else if (k < VU_RNAP_BIG) n->piece = k;
+    if (k >= VU_RNAP_BIG || total < VU_RNAP_FROM) return;
+#ifdef VU_WASI
+    n->us = 0;
+#else
+    if (n->us < 0) {
+        struct stat st;
+        n->us = fstat(0, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) ? VU_RNAP_FIRST : 0;
+        if (!n->us) return;
+    }
+    struct timespec ts = {0, n->us * 1000L};
+    nanosleep(&ts, NULL);
+    n->napped = true;
+    n->naps++;
+#endif
+}
+#endif
+/* (VU_CDEFS=VU_RNAP_STAT: the reads and pauses of each os.read_stdin(), on stderr, for the tests) */
+#ifdef VU_RNAP_STAT
+#define VU_RNAP_NOTE(N) fprintf(stderr, "rnap: %lld reads, %lld pauses, %s\n", (long long)(N).reads, (long long)(N).naps, (N).us > 0 ? "pausing" : (N).us ? "never looked" : (N).naps ? "gave up" : "off")
+#else
+#define VU_RNAP_NOTE(N) ((void)0)
+#endif
 static inline __attribute__((always_inline)) bool vu_os_read_stdin_all_do(vu_cap os, vu_str *out, vu_str *err, vu_sints *si) {
     (void)os;
     vu_str s = {0};
     uint8_t buf[65536];
+    vu_rnap nap = {-1, 0, 0, 0, 0, false};
     for (;;) {
         /* Fill spare capacity directly. Keep the buffered read at a
            growth boundary so EOF never causes a speculative doubling. */
@@ -10176,7 +10231,9 @@ static inline __attribute__((always_inline)) bool vu_os_read_stdin_all_do(vu_cap
         if (direct) s.len += k;
         else vu_str_cat_bytes(&s, buf, k);
         if (si && !si->off && s.len >= VU_SINTS_MIN) vu_sints_feed(si, &s);
+        vu_rnap_after(&nap, (int64_t)k, s.len);
     }
+    VU_RNAP_NOTE(nap);
     *out = s;
     return true;
 }
@@ -180098,4 +180155,4 @@ VU_FN VU_CLONE bool fn_nl_uses(T_G *restrict v_g, T_Node *restrict v_e, vu_str *
     #line 17551 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1362222184 */
+#include "vuc_seed_tail.h" /* 453107978 */

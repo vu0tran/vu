@@ -12,6 +12,12 @@ read, signs, every kind of whitespace, limits, overflow, malformed words, no fin
 seeded random texts; each delivered at once, in pieces with pauses, and from a file. A read that
 fails (standard input is a directory) is checked too.
 
+The read also pauses for a few microseconds between small reads from a pipe, so that a writer of
+small pieces doesn't wake it for each (vu_rnap_after in the runtime). The second build pauses from
+the first byte on (VU_RNAP_FROM=1) and reports its reads and pauses (VU_RNAP_STAT); one more build
+reports them with the shipped settings. Checked: no pause for a file, for a few bytes or for /dev/null;
+pauses given up for a writer whose pieces come 3 ms apart; and the same results throughout.
+
 run_stdin_ints.py [--keep DIR]: prints a line per failure and a summary; exit 1 on any failure.
 VU_STDIN_INTS_FLAGS="--san": more options for every build (a sanitizer's report then fails the run it
 is in, its text being no part of what the model expects)."""
@@ -22,7 +28,7 @@ VU = os.environ.get("VU", os.path.join(HERE, "..", "vu"))
 # program: (does the early decode hand words to its loop, the take its C must contain)
 PROGS = {"narrow": (True, "VU_SINTS_TAKE_N("), "wide": (True, "VU_SINTS_TAKE("), "before": (True, "VU_SINTS_TAKE("),
          "filled": (False, "VU_SINTS_TAKE("), "twice": (True, "VU_SINTS_TAKE_N("), "param": (False, None), "tasks": (True, None), "library": (True, None)}
-LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT"
+LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT VU_RNAP_FROM=1 VU_RNAP_STAT"
 WS = b" \t\n\r\x0b\x0c"
 I64 = 1 << 63
 
@@ -183,12 +189,16 @@ def main():
                 for how, (rc, out, err) in results:
                     runs += 1
                     notes = [l for l in err.split(b"\n") if l.startswith(b"sints: ")]
-                    rest = b"".join(l + b"\n" for l in err.split(b"\n") if l and not l.startswith(b"sints: "))
+                    rnap = [l for l in err.split(b"\n") if l.startswith(b"rnap: ")]
+                    rest = b"".join(l + b"\n" for l in err.split(b"\n") if l and not l.startswith((b"sints: ", b"rnap: ")))
                     if (rc, out, rest) != want:
                         fails.append(f"{p}.{flavor} [{name}, {how}]: {rc} {out[:80]!r} {rest[:160]!r}, want {want[0]} {want[1][:80]!r} {want[2][:160]!r}")
                     if notes and (flavor == "def" or not takes):
                         fails.append(f"{p}.{flavor} [{name}, {how}]: reported {notes[0]!r}")
                     if flavor == "low" and takes and notes: handed += 1
+                    if flavor == "low" and len(rnap) != (2 if p == "twice" and want[0] == 0 else 1): fails.append(f"{p}.{flavor} [{name}, {how}]: {len(rnap)} reports of its reads")
+                    if flavor == "low" and how == "a file" and any(b" 0 pauses, " not in l for l in rnap):
+                        fails.append(f"{p}.{flavor} [{name}, {how}]: {rnap[0]!r} for a file")
                     # (from a file the whole text is in before the last read: every word but perhaps the last was decoded early)
                     if flavor == "low" and takes and how == "a file" and want[0] == 0 and nwords >= 2 and not notes:
                         fails.append(f"{p}.{flavor} [{name}, {how}]: nothing was decoded during the read")
@@ -199,6 +209,29 @@ def main():
             rc, out, err = run(f"{work}/{p}.{flavor}", stdin=fd); os.close(fd); runs += 1
             if rc != 1 or out or not err.startswith(b"error: can't read standard input: "):
                 fails.append(f"{p}.{flavor} [standard input is a directory]: {rc} {out[:80]!r} {err[:160]!r}")
+    # the pauses between small reads from a pipe, with the shipped settings
+    src = os.path.join(HERE, "stdin_ints", "narrow.vu")
+    r = subprocess.run([VU, "build", src, *os.environ.get("VU_STDIN_INTS_FLAGS", "").split(), "-o", f"{work}/narrow.rnap"],
+                       env={**os.environ, "VU_CDEFS": "VU_RNAP_STAT"}, capture_output=True)
+    if r.returncode != 0: fails.append("build narrow (VU_RNAP_STAT): " + r.stderr.decode(errors="replace")[:300])
+    else:
+        def rnap_of(err): return [l for l in err.split(b"\n") if l.startswith(b"rnap: ")]
+        small = b"1 2 3\n"
+        big = sevens(60000)
+        slow = [big[i:i + 500] for i in range(0, 30000, 500)]             # 60 pieces, 3 ms apart
+        for what, got, data, ok in (
+                ("a few bytes", run(f"{work}/narrow.rnap", [small]), small, lambda l: l.endswith(b" 0 pauses, never looked")),
+                ("/dev/null", run(f"{work}/narrow.rnap", stdin=subprocess.DEVNULL), b"", lambda l: l.endswith(b" 0 pauses, never looked")),
+                ("a slow writer", run(f"{work}/narrow.rnap", slow, 0.003), big[:30000], lambda l: l.endswith(b" gave up") and int(l.split()[3]) <= 16)):
+            runs += 1
+            lines = rnap_of(got[2])
+            rest = b"".join(l + b"\n" for l in got[2].split(b"\n") if l and not l.startswith(b"rnap: "))
+            if (got[0], got[1], rest) != model("narrow", data): fails.append(f"narrow.rnap [{what}]: {got[0]} {got[1][:80]!r} {rest[:160]!r}")
+            if len(lines) != 1 or not ok(lines[0]): fails.append(f"narrow.rnap [{what}]: {lines!r}")
+        open(f"{work}/in.bin", "wb").write(big)
+        with open(f"{work}/in.bin", "rb") as f: got = run(f"{work}/narrow.rnap", stdin=f)
+        runs += 1
+        if rnap_of(got[2]) != [b"rnap: 1 reads, 0 pauses, never looked"] or got[:2] != model("narrow", big)[:2]: fails.append(f"narrow.rnap [a file]: {got[0]} {got[1][:80]!r} {got[2][:160]!r}")
     for f in fails[:25]: print("FAIL ", f)
     if os.environ.get("VU_STDIN_INTS_ALL"):
         for f in fails[25:]: print("FAIL ", f)
