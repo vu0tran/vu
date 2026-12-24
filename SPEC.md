@@ -974,7 +974,9 @@ fn main(fs: Fs) throws:
 ```
 
 On Linux and macOS, `fs.read` may request kernel read-ahead on an already-open
-regular file of at least 4 MiB. It opens paths in program order.
+regular file of at least 4 MiB. It opens paths in program order. On macOS, `fs.read` of a pipe or a
+socket (a named pipe, `/dev/stdin` when it is one) whose writer sends small pieces quickly sleeps a
+few microseconds (at most 100) between reads, as `os.read_stdin()` does.
 
 `fs.read` and `fs.write` can fail (missing file, no permission, a zero byte in the path), so
 they are handled like calls to a `throws` function: with `?`, `else` or `match`. So can

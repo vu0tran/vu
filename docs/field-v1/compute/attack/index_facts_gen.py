@@ -1,7 +1,10 @@
-# gen.py: bench/field's picker with one change each, built to break "a name that indexed a list is a
+# index_facts_gen.py OUT: bench/field's picker with one change each, built to break "a name that indexed a list is a
 # valid position" and "a loop over a fixed list yields one of its values". The base and the new
 # compiler must agree on what each prints and how it ends, on the same input.
-SRC = open("../../../../bench/field/cases/picker/app.vu").read()
+import os, sys
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..")
+SRC = open(os.path.join(ROOT, "bench/field/cases/picker/app.vu")).read()
+os.chdir(sys.argv[1])   # (the folder the programs and the input are written to)
 HELP = '''fn bump(var p: Int) -> Int:
   p = 9223372036854775803
   return 1
@@ -58,7 +61,6 @@ V2 = {
  "element_stored": body(f"    seen[pos] = rev\n    dist[pos] = 0\n    queue.truncate(0)\n    queue.push(pos)\n    if rev == n + 4: queue[0] = {HUGE}\n"),
  "queue_replaced": body(f"    seen[pos] = rev\n    dist[pos] = 0\n    queue.truncate(0)\n    queue.push(pos)\n    if rev == n + 4: queue = [{HUGE}]\n"),
  "elements_changed_in_a_loop": body(f"    seen[pos] = rev\n    dist[pos] = 0\n    queue.truncate(0)\n    queue.push(pos)\n    if rev == n + 4:\n      for var q in queue: q = {HUGE}\n"),
-}])\n"),
 }
 for name, src in V2.items():
     assert src != SRC, name
