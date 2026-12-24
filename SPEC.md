@@ -1002,11 +1002,13 @@ covers the rest of the outside world:
 - `os.read_stdin()` reads all of standard input, to its end (it can fail, so `?` or `else`).
   When the next statement is a loop that pushes its words as Ints,
   `let text = os.read_stdin()?` then `for w in text.split(): xs.push(int(w)?)` (an empty
-  `var xs: [Int] = []` may come between them), the complete words are converted between the reads,
-  while the rest is still arriving: a reader on a pipe spends most of its time waiting. The list,
-  the text and every error are the same as converting afterwards.
-  From a pipe whose writer sends small pieces quickly, it sleeps a few microseconds (at most 100)
-  between reads rather than be woken for each piece; the end of the input is seen that much later.
+  `var xs: [Int] = []` may come between them), the complete words may be converted between the
+  reads, while the rest is still arriving: a reader on a pipe spends much of its time waiting. The
+  list, the text and every error are the same as converting afterwards. (Not for a list the
+  compiler keeps in fewer than 8 bytes an element.)
+  On macOS, from a pipe whose writer sends small pieces quickly, it sleeps a few microseconds (at
+  most 100) between reads rather than be woken for each piece; the end of the input is seen that
+  much later.
   Reading it a line at a time with the `stdio` module needs no capability: standard input and
   output are the program's own streams.
 - `os.read_stdin(n)` reads up to n bytes of standard input as they arrive (`""` at its end); it
