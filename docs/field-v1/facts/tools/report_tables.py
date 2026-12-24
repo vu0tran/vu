@@ -39,10 +39,10 @@ print("| **geometric mean** | " + " | ".join("**%.3f**" % gm([med(runs[a], c, "v
 print("| before this round | " + " | ".join("%.3f" % gm([med(runs[a], c, "vu_before", k) / med(runs[a], c, "rust", k) for c in cases]) for a, k, l in cols) + " | |")
 
 print("\n### The round's runs, in order (change against the same baseline)\n")
-print("| run | code | runner | instructions | CPU | wall | picker CPU | buildplan CPU | motion CPU |")
-print("|---|---|---|---:|---:|---:|---:|---:|---:|")
+print("| run | code | runner | instructions | CPU | wall | billiards CPU | track CPU | dispatch CPU | arena CPU |")
+print("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
 for p in sorted(glob.glob(os.path.join(here, "*.json"))):
     d = json.load(open(p)); n = os.path.basename(p)[:-5]
     ch = lambda k: pct(gm([med(d, c, "vu_after", k) / med(d, c, "vu_before", k) for c in cases])) if has(d, k) else ""
     one = lambda c: pct(med(d, c, "vu_after", "cpu_ns") / med(d, c, "vu_before", "cpu_ns"))
-    print(f"| {n.rsplit('-', 1)[0]} | `{d['after'][:9]}` | {n.rsplit('-', 1)[1]} | {ch('instructions')} | {ch('cpu_ns')} | {ch('wall_ns')} | {one('picker')} | {one('buildplan')} | {one('motion')} |")
+    print(f"| {n.rsplit('-', 1)[0]} | `{d['after'][:9]}` | {n.rsplit('-', 1)[1]} | {ch('instructions')} | {ch('cpu_ns')} | {ch('wall_ns')} | {one('billiards')} | {one('track')} | {one('dispatch')} | {one('arena')} |")
