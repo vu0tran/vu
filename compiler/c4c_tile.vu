@@ -468,7 +468,7 @@ fn tile_loop(var g: G, n: Node) -> Bool:
       tlo.push(tt)
       thi.push(te)
   push_scope(&g, true)
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   for oi in 0..order.len:
     let x = order[oi]
     let cn = var_cname(&g, t.names[x])
@@ -643,7 +643,7 @@ fn acc_loop(var g: G, n: Node) -> Bool:
   emit(&g, "double *" + buf + " = !" + ok + " ? NULL : (uint64_t)" + his[1] + " - (uint64_t)" + los[1] + " <= {TILE_STACK} ? " + stk + " : (double *)malloc(sizeof(double) * (size_t)((uint64_t)" + his[1] + " - (uint64_t)" + los[1] + "));")
   open(&g, "if (" + buf + ") {{")
   push_scope(&g, true)
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   var cns: [Str] = []
   for x in 0..3:
     let cn = var_cname(&g, t.names[x])

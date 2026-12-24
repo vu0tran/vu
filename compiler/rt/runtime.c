@@ -1409,13 +1409,6 @@ static inline int64_t vu_idist(int64_t a, int64_t b, int line) {
     return vu_scaled_dist(1, a, b, line);
 }
 static inline int64_t vu_iabs(int64_t a, int line) { return a < 0 ? vu_neg(a, line) : a; }
-/* A branch the compiler knows is rarely taken: the update of a running minimum or maximum (run_best
-   in c4_stmt.vu). -DVU_NO_RARE leaves the choice to the C compiler, for measuring. */
-#ifdef VU_NO_RARE
-#define VU_RARE(c) (c)
-#else
-#define VU_RARE(c) __builtin_expect(!!(c), 0)
-#endif
 /* Whether every one of n Ints is within lo..hi: the first off bytes into data, each stride bytes
    after the one before (a list of Ints, or one field of a list of structs). The range proofs' element
    boxes (eb_cands in c4_stmt.vu): one pass before a loop that then computes with the elements

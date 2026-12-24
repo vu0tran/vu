@@ -4781,7 +4781,7 @@ fn each_lent(var g: G, n: Node) -> Bool:
   let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   push_scope(&g, true)
   var en = n.name
   if n.name2 != "":
@@ -5350,44 +5350,6 @@ fn fails_out(b: Node) -> Bool:
   if s.k == "fail": return true
   return s.k == "return" and s.kids.len == 1 and s.kids[0].k == "nil"
 
-# `if e < best: best = e ...` in a loop, best a variable from outside it (and >, <=, >=, best on
-# either side): a running minimum or maximum. It is replaced less and less often as the loop goes
-# on, so the C compiler is told the branch is rarely taken (VU_RARE): it keeps a branch where it
-# would otherwise compute both and select, which puts every pass's test behind the pass before.
-# bench/field's dispatch on ARM64: 260.7M -> 242.2M instructions, the nearest-courier loop 22
-# instructions a pass to 19.
-fn run_best(g: G, n: Node) -> Bool:
-  if g.loops.len == 0: return false
-  let c = n.kids[0]
-  let b = n.kids[1]
-  if c.k != "bin" or c.kids.len != 2 or b.k != "block" or b.kids.len == 0: return false
-  if c.op != "<" and c.op != ">" and c.op != "<=" and c.op != ">=": return false
-  let st = b.kids[0]
-  if st.k != "assign" or st.op != "=" or st.kids.len != 2 or st.kids[0].k != "name": return false
-  let x = st.kids[0].name
-  var ei = 0
-  if c.kids[0].k == "name" and c.kids[0].name == x: ei = 1
-  elif not (c.kids[1].k == "name" and c.kids[1].name == x): return false
-  if mentions_name(c.kids[ei], x) or not same_value(c.kids[ei], st.kids[1]): return false
-  let v = lookup(g, x)
-  if v < 0 or g.vars[v].kind != "local" or (g.vars[v].ty != "Int" and g.vars[v].ty != "Float"): return false
-  return v < g.loops[g.loops.len - 1].nv
-
-# Whether a and b are the same expression of names, literals, + - * /, element and field reads, and
-# abs, min and max
-fn same_value(a: Node, b: Node) -> Bool:
-  if a.k != b.k or a.kids.len != b.kids.len or a.name != b.name or a.op != b.op or a.flag != b.flag: return false
-  let k = a.k
-  if k == "int": return not a.big and not b.big and a.ival == b.ival
-  if k == "call":
-    if a.kids.len < 2 or a.kids[0].k != "name": return false
-    let f = a.kids[0].name
-    if f != "abs" and f != "min" and f != "max": return false
-  elif k != "name" and k != "bin" and k != "un" and k != "index" and k != "field" and k != "arg": return false
-  for i in 0..a.kids.len:
-    if not same_value(a.kids[i], b.kids[i]): return false
-  return true
-
 fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if not n.flag2 and in_fusion(&g, n):
     let c = n.kids[0]
@@ -5414,7 +5376,6 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     # the chunks' code beside it as an equal, clang scheduled spectral-norm's 8 lanes 12% worse)
     if n.op == "likely": open(&g, "if (__builtin_expect(" + c.code + ", 1)) {{")
     elif not g.lean and n.kids.len == 2 and fails_out(n.kids[1]): open(&g, "if (__builtin_expect(!!(" + c.code + "), 0)) {{")
-    elif not g.lean and n.kids.len == 2 and run_best(g, n): open(&g, "if (VU_RARE(" + c.code + ")) {{")
     else: open(&g, "if (" + c.code + ") {{")
     let div = block(&g, n.kids[1], false)
     if not div: ends.push(snapshot(g))
@@ -6399,7 +6360,7 @@ fn while_copy(var g: G, n: Node, cond: Str, var lp: Loop) -> Bool:
     scan_emit(&g, n.id, sctr)
     emit(&g, "if (!(" + cond + ")) break;")
   else: open(&g, "while (" + cond + ") {{")
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   let div = block(&g, n.kids[1], true)
   lp = g.loops.pop()
   close(&g)
@@ -6466,7 +6427,7 @@ fn rep_text(g: G, skip: Str) -> Str:
 fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -> Bool:
   let start = g.lines.len
   open(&g, header)
-  g.loops.push(Loop([], [], n.is_par, g.vars.len))
+  g.loops.push(Loop([], [], n.is_par))
   push_scope(&g, true)
   let lv_id = new_var(&g, n.name, "Int", cn, "loop", false, false, n.line)
   declare(&g, lv_id)
@@ -10611,7 +10572,7 @@ fn each_slice(var g: G, n: Node) -> Bool:
   let root = sv.p.root
   g.vars[root].frozen.push(Frz("read", n.line))
   let et = inner_of(t)
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   push_scope(&g, true)
   # (for i, x in xs[a..b]: i counts from 0, as for any list)
   var en = n.name
@@ -11447,7 +11408,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   push_scope(&g, false)
   let qv = new_var(&g, n.name, "Int", q, "local", false, false, n.line)
   declare(&g, qv)
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   block(&g, body, false)
   g.loops.pop()
   pop_scope(&g)
@@ -12320,7 +12281,7 @@ fn str_pf_copy(var g: G, n: Node, lp: Str, root: Int, ix: Str, head: Str, pre: [
   open(&g, head)
   for p in pre: emit(&g, p.replace("@I@", ix))
   if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   push_scope(&g, true)
   let vc = var_cname(&g, n.name)
   let vv = new_var(&g, n.name, "Str", vc, "ref", false, true, n.line)
@@ -13031,7 +12992,7 @@ fn each_split(var g: G, n: Node) -> Bool:
     open(&g, "for (int64_t " + pix + " = 0;; " + pix + "++) {{")
   else: open(&g, "for (;;) {{")
   if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   push_scope(&g, true)
   let pc = tmp(&g)
   let kind = call.kids[0].name
@@ -13307,7 +13268,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   var et = ""
   if is_map: et = map_key(t)
   else: et = inner_of(t)
-  g.loops.push(Loop([], [], false, g.vars.len))
+  g.loops.push(Loop([], [], false))
   push_scope(&g, true)
   if n.name2 != "" and is_map:
     let kc = var_cname(&g, n.name)
