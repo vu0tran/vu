@@ -30,7 +30,7 @@ jobs:
       BASE: ${{ inputs.base || '8d74cf4d80db99ac78d9ff49df187ac91a81e7d2' }}
       TRIALS: ${{ inputs.trials || '15' }}
       CASES: ${{ inputs.cases }}
-      FIELD_VARIANTS: ${{ inputs.variants }}
+      FIELD_VARIANTS: ${{ inputs.variants || 'nonap=VU_RNAP_FROM=4611686018427387904' }}
     steps:
       - uses: actions/checkout@v5
         with:
