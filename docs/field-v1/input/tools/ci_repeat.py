@@ -21,7 +21,7 @@ in an order that rotates, every output's digest checked:
 Runners are shared machines: compare within one run, not across runs. Wall time is the noisiest
 column; CPU time and context switches say what the program did.
 FIELD_BASE and FIELD_NEXT name the two checkouts. FIELD_VARIANTS ("NAME=WORDS;NAME=WORDS") adds the
-candidate's compiler with those words in VU_CDEFS (build-time switches of the runtime, for comparing
+candidate's compiler with those words in VU_CDEFS (a word CC=NAME: built with that C compiler instead) (build-time switches of the runtime, for comparing
 forms of one change) as more programs in the same rotation, with a table of each one's change."""
 import json, math, os, platform, re, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -111,7 +111,11 @@ def user_instructions(binary, data, expected):
 
 def build_variant(case, work, words):
     env = {k: v for k, v in os.environ.items() if not k.startswith("VU_")}
-    env["VU_CDEFS"] = words
+    # (a word CC=NAME picks the C compiler for the build instead)
+    cdefs = [w for w in words.split() if not w.startswith("CC=")]
+    for w in words.split():
+        if w.startswith("CC="): env["CC"] = w[3:]
+    if cdefs: env["VU_CDEFS"] = " ".join(cdefs)
     subprocess.run([cand / "vu", "build", case / "app.vu", "-o", work / "app_vu"], cwd=cand, env=env, check=True, timeout=600)
     return work / "app_vu"
 
@@ -125,6 +129,15 @@ rev = lambda d: subprocess.check_output(["git", "-C", str(d), "rev-parse", "HEAD
 result = {"corpus": split["corpus"], "trials": trials, "before": rev(base), "after": rev(cand),
           "platform": platform.platform(), "arch": platform.machine(), "cpus": os.cpu_count(),
           "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(), "cases": {}}
+
+
+def first_line(cmd):
+    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.splitlines()[0].strip()
+    except (OSError, IndexError, subprocess.TimeoutExpired): return None
+
+
+# (vu's optimized builds use clang on Linux when it is on the path, cc otherwise and everywhere else)
+result["cc"] = {"cc": first_line(["cc", "--version"]), "clang": first_line(["clang", "--version"])}
 KEYS = ("wall_ns", "cpu_ns", "sys_ns", "rss_bytes", "switches")
 for name in names:
     case = field.HERE / "cases" / name
@@ -166,7 +179,7 @@ for name in names:
 gm = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs))
 cs = result["cases"]
 print(f"## Field input: `{result['before'][:12]}` to `{result['after'][:12]}`\n")
-print(f"{result['platform']}, {result['arch']}, {result['cpus']} CPUs, {result['rustc']}, medians of {trials} alternating trials"
+print(f"{result['platform']}, {result['arch']}, {result['cpus']} CPUs, {result['rustc']}, cc: {result['cc']['cc']}, clang: {result['cc']['clang']}, medians of {trials} alternating trials"
       + ("" if any("instructions" in c["median"]["vu_after"] for c in cs.values()) else "; this machine counts no instructions"))
 COLS = (("instructions", "Retired instructions, millions", 1e6, "{:.2f}"),
         ("user_instructions", "Instructions of the program itself under valgrind (input all there, no kernel), millions", 1e6, "{:.2f}"),

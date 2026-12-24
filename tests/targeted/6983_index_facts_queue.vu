@@ -1,0 +1,36 @@
+# attack: a queue that only ever holds positions (each pushed after it indexed a list) gives its loop k + step with no overflow check, under one test of the step's range before the outer loop: the walk's result is as before
+# expect: output 301 0 81
+fn main() throws:
+  let text = "12 12 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0 0 0 1 1 0 0 0 1 1 1 0 0 0 0 1 1 0 0 0 0 0 0 0 0 0 0 1 1 0 0 0 0 0 1 0 0 0 0 1 1 0 0 0 0 0 1 0 0 0 0 1 1 0 0 0 0 0 1 1 0 0 0 1 1 0 0 0 0 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 18 67 115 43 92 17 65 114 39 89 16 64 113 38 88 15 63 112 37 87 14 62 111 34 86 13 61 110 33 85 130 58 109 32 82 129 57 106 31 81"
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let w = a[0]
+  let n = w * a[1]
+  var pos = w + 1
+  var dist = [0] * n
+  var seen = [0] * n
+  var queue: [Int] = []
+  var total = 0
+  var missed = 0
+  let steps = [-w, w, -1, 1]
+  for rev in n + 2..a.len:
+    let goal = a[rev]
+    seen[pos] = rev
+    dist[pos] = 0
+    queue.truncate(0)
+    queue.push(pos)
+    var read = 0
+    while read < queue.len and seen[goal] != rev:
+      let k = queue[read]
+      read += 1
+      for step in steps:
+        let next = k + step
+        if a[2 + next] != 0 or seen[next] == rev: continue
+        seen[next] = rev
+        dist[next] = dist[k] + 1
+        queue.push(next)
+    if seen[goal] != rev: missed += 1
+    else:
+      total += dist[goal]
+      pos = goal
+  print("{total} {missed} {pos}")
