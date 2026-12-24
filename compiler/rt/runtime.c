@@ -5957,6 +5957,113 @@ static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsig
     /* (what's left, under 16 or 8 elements) */
 #pragma clang loop vectorize(disable) interleave(disable)
     for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+#elif defined(__SSE2__) && (defined(__clang__) || __GNUC__ >= 9)
+    /* x86-64: pmaddwd multiplies 16-bit elements and adds each product to its neighbour's, 32 bits a
+       pair, 16 elements a step with AVX2 and 8 without. (Left to itself the C compiler multiplies in
+       64-bit lanes, 4 a step with AVX2: no faster than a list of 8-byte elements. The loops are
+       not unrolled: this is in every loop that calls it, and a step is 16 elements already.) */
+    typedef int8_t XB16 __attribute__((vector_size(16)));
+    typedef int16_t XH8 __attribute__((vector_size(16)));
+    typedef int16_t XH16 __attribute__((vector_size(32)));
+    typedef uint32_t XU4 __attribute__((vector_size(16)));
+    typedef uint64_t XQ2 __attribute__((vector_size(16)));
+#if !defined(__AVX2__)
+    typedef int32_t XW4 __attribute__((vector_size(16)));
+#else
+    typedef int32_t XW8 __attribute__((vector_size(32)));
+    typedef uint32_t XU8 __attribute__((vector_size(32)));
+    typedef uint64_t XQ4 __attribute__((vector_size(32)));
+#endif
+    if (wa == 0 && wb == 0) {
+        /* (bytes: a pair's sum is at most 2^15, so 2^13 steps stay within 32 bits in each lane) */
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (n - i >= 16) {
+            int64_t m = (n - i) & ~(int64_t)15;
+            if (m > 16 * 8192) m = 16 * 8192;
+#if defined(__AVX2__)
+            XW8 acc = {0,0,0,0,0,0,0,0};
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int64_t e = i + m; i < e; i += 16) {
+                XB16 x, y;
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                acc += (XW8)__builtin_ia32_pmaddwd256(__builtin_convertvector(x, XH16), __builtin_convertvector(y, XH16));
+            }
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+#else
+            XW4 acc = {0,0,0,0}, acc2 = {0,0,0,0};
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int64_t e = i + m; i < e; i += 16) {
+                XB16 x, y;
+                XH8 xs[2], ys[2];
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                XH16 xw = __builtin_convertvector(x, XH16), yw = __builtin_convertvector(y, XH16);
+                memcpy(xs, &xw, 32); memcpy(ys, &yw, 32);
+                acc += (XW4)__builtin_ia32_pmaddwd128(xs[0], ys[0]);
+                acc2 += (XW4)__builtin_ia32_pmaddwd128(xs[1], ys[1]);
+            }
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3] + acc2[0] + acc2[1] + acc2[2] + acc2[3];
+#endif
+        }
+    } else {
+        /* A pair's sum is from -2 * 32768 * 32767 to 2^31, the one sum that 32 signed bits don't hold
+           (four elements of -32768: pmaddwd gives it as the bits of -2^31, which nothing else gives).
+           With 0x7FFF0000 added it is from 0 to under 2^32 whatever the elements, so each is added as
+           an unsigned 32 bits, the even ones and the odd ones of a step in their own 64-bit lanes, and
+           what was added to them comes off the total. */
+        uint64_t u = 0, pairs = 0;
+#if defined(__AVX2__)
+        if (n - i >= 16) {
+            XQ4 ev = {0,0,0,0}, od = {0,0,0,0};
+            int64_t i0 = i;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (; n - i >= 16; i += 16) {
+                XH16 x, y;
+                if (wa == 0) { XB16 t; memcpy(&t, (const int8_t *)pa + i, 16); x = __builtin_convertvector(t, XH16); }
+                else memcpy(&x, (const int16_t *)pa + i, 32);
+                if (wb == 0) { XB16 t; memcpy(&t, (const int8_t *)pb + i, 16); y = __builtin_convertvector(t, XH16); }
+                else memcpy(&y, (const int16_t *)pb + i, 32);
+                XQ4 q = (XQ4)((XU8)__builtin_ia32_pmaddwd256(x, y) + 0x7FFF0000u);
+                ev += q & 0xFFFFFFFFu;
+                od += q >> 32;
+            }
+            ev += od;
+            u += ev[0] + ev[1] + ev[2] + ev[3];
+            pairs += (uint64_t)(i - i0) >> 1;
+        }
+#endif
+        if (n - i >= 8) {
+            XQ2 ev = {0,0}, od = {0,0};
+            int64_t i0 = i;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (; n - i >= 8; i += 8) {
+                XH8 x, y;
+                if (wa == 0) { XB16 t = {0}; memcpy(&t, (const int8_t *)pa + i, 8); XH16 w = __builtin_convertvector(t, XH16); memcpy(&x, &w, 16); }
+                else memcpy(&x, (const int16_t *)pa + i, 16);
+                if (wb == 0) { XB16 t = {0}; memcpy(&t, (const int8_t *)pb + i, 8); XH16 w = __builtin_convertvector(t, XH16); memcpy(&y, &w, 16); }
+                else memcpy(&y, (const int16_t *)pb + i, 16);
+                XQ2 q = (XQ2)((XU4)__builtin_ia32_pmaddwd128(x, y) + 0x7FFF0000u);
+                ev += q & 0xFFFFFFFFu;
+                od += q >> 32;
+            }
+            ev += od;
+            u += ev[0] + ev[1];
+            pairs += (uint64_t)(i - i0) >> 1;
+        }
+        sum = (int64_t)(u - pairs * UINT64_C(0x7FFF0000));
+    }
+    /* (what's left, under 16 or 8 elements) */
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
 #else
     if (wa == 0 && wb == 0) {
         const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
