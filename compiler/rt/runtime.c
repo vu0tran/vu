@@ -10047,6 +10047,10 @@ VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64
 #endif
 #define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (L).data, (L).len, (L).cap, !(RL)); \
     (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
+/* The same for an [Int] that loops read in runs (vu_nl at width 4 or 5, W: 8 bytes an element, and
+   no push looks at it), while it is at that width. */
+#define VU_SINTS_TAKE_NL(SI, L, W, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (int64_t *)(L).p, (L).len, (L).cap, !(RL) && (W) >= 4); \
+    (L).p = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {
     vu_slice_check(s, a, b, line);

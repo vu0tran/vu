@@ -13722,7 +13722,7 @@ fn sints_shape(b: Node, i: Int) -> Int:
 fn sints_patch(var g: G, name: Str, from: Int, cond: Str):
   var took = false
   for k in from..g.lines.len:
-    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0: took = true
+    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0 or g.lines[k].find("VU_SINTS_TAKE_NL(" + name + ",") >= 0: took = true
   if not took:
     # (nothing takes the words: the read stays the plain one, and the loop's C as it was)
     let decl = "vu_sints " + name + " = {{0}}; (void)" + name + ";"
@@ -13817,7 +13817,20 @@ fn each_split(var g: G, n: Node) -> Bool:
       let plain = n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on
       if g.vars[v].nlw != "":
         # (a list kept narrow takes nothing from the read, sints_shape: every form of handing the
-        # words over changed how the C compiler compiled the list's other loops, see vu_sints_take)
+        # words over changed how the C compiler compiled the list's other loops, see vu_sints_take.
+        # But one that loops read in runs is at 8 bytes an element, and not looked at, until such a
+        # loop starts: in the loop's 8-byte copy, and while the list is at that width, it is filled
+        # as a plain list is and takes what the read decoded)
+        if g.vars[v].nlrun and plain and nl_wv(g, v) == "3" and nl_gk(g, v) == "":
+          let w = g.vars[v].nlw + ""
+          var from = "0"
+          if si_mine:
+            let sp = tmp(&g)
+            emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE_NL(" + g.si_name + ", " + lv + ", " + w + ", VU_RLON_" + ct(g, "[Int]") + ", " + sp + ");")
+            from = sp + ""
+            g.si_cond = lv + ".cap || " + w + " < 4"
+            si_mine = false
+          initial = "(" + w + " >= 4 ? vu_fill_words_from(&(" + rc + "), " + from + ", (int64_t *)" + lv + ".p, &" + lv + ".len, " + lv + ".cap) : 0)"
         emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
       elif g.vars[v].lh != "":
         if plain:

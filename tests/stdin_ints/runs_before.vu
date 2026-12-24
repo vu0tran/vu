@@ -1,0 +1,23 @@
+# Such a list made before the read, and still empty at it.
+fn main(os: Os) throws:
+  var a: [Int] = []
+  var spare: [Int] = []
+  let text = os.read_stdin()?
+  for s in text.split(): a.push(int(s)?)
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003 + 1000003) % 1000000007
+  spare.push(a.len)
+  var first = 0
+  var last = 0
+  if a.len > 0:
+    first = a[0]
+    last = a[a.len - 1]
+  let n = a.len
+  var out = [0] * 3
+  for j in 0..3:
+    var sum = 0
+    for i in 0..n: sum = (sum + a[i] % 1000 * (j + 1)) % 1000003
+    out[j] = sum
+  var r = 0
+  for j in 0..3: r = (r * 31 + out[j] + 1000003) % 1000000007
+  print("{spare[0]} {h} {first} {last} {text.len} {r}")

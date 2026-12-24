@@ -29,7 +29,12 @@ VU = os.environ.get("VU", os.path.join(HERE, "..", "vu"))
 # (a list kept narrow, vu_nl, takes nothing: narrow and twice are here for what the read and the loop
 # do without it, and their C must not have the decoding read)
 PROGS = {"narrow": (False, None), "wide": (True, "VU_SINTS_TAKE("), "before": (True, "VU_SINTS_TAKE("),
-         "filled": (False, "VU_SINTS_TAKE("), "twice": (False, None), "param": (False, None), "tasks": (True, None), "library": (True, None)}
+         "filled": (False, "VU_SINTS_TAKE("), "twice": (False, None), "param": (False, None), "tasks": (True, None), "library": (True, None),
+         # (a list that a loop worth threads reads in runs is a vu_nl at 8 bytes an element until that
+         # loop looks at it: it takes the words. Not once it has a buffer (runs_popped, by then at a
+         # byte an element too); replaced by an empty list it is a plain list (runs_reset))
+         "runs": (True, "VU_SINTS_TAKE_NL("), "runs_before": (True, "VU_SINTS_TAKE_NL("), "runs_popped": (False, "VU_SINTS_TAKE_NL("),
+         "runs_reset": (True, "VU_SINTS_TAKE(")}
 LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT VU_RNAP_FROM=1 VU_RNAP_ON=1 VU_RNAP_STAT"
 WS = b" \t\n\r\x0b\x0c"
 I64 = 1 << 63
@@ -73,6 +78,21 @@ def model(prog, data):
     line = f"{len(a)} {h} {first} {last} {len(data)}"
     if prog == "library": line = f"{len(a)} {h} {first} {last}"
     if prog == "filled": line += " 7 -8"
+    if prog.startswith("runs"):
+        # (the loop that reads the list in runs; Vu's % keeps the dividend's sign)
+        vmod = lambda x, m: -(-x % m) if x < 0 else x % m
+        r = 0
+        for j in range(3):
+            s = 0
+            for x in a: s = vmod(s + vmod(x, 1000) * (j + 1), 1000003)
+            r = (r * 31 + s + 1000003) % 1000000007
+        line += f" {r}"
+    if prog in ("runs_popped", "runs_reset"):
+        # (the list's first contents, read by its loop before the read)
+        b = [k * 37 % 200 - 100 for k in range(40)]
+        q = 0
+        for j in range(3): q = (q * 31 + vmod(sum(b[j + i] * b[i] for i in range(38)), 1000003) + 1000003) % 1000000007
+        line += f" {q}"
     if prog == "tasks": line += " 1225"
     return 0, (line + "\n").encode(), b""
 
@@ -167,7 +187,8 @@ def main():
     fails = []
     for p, (_, take) in PROGS.items():
         src = os.path.join(HERE, "stdin_ints", p + ".vu")
-        for flavor, env in (("def", {}), ("low", {"VU_CDEFS": LOW})):
+        # (the runs programs' low build also looks at their lists from 16 elements on, not 2^20)
+        for flavor, env in (("def", {}), ("low", {"VU_CDEFS": LOW + (" VU_NL_MIN=16" if p.startswith("runs") else "")})):
             r = subprocess.run([VU, "build", src, *os.environ.get("VU_STDIN_INTS_FLAGS", "").split(), "-o", f"{work}/{p}.{flavor}", "--emit-c", f"{work}/{p}.{flavor}.c"],
                                env={**os.environ, **env}, capture_output=True)
             if r.returncode != 0:
