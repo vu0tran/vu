@@ -129,6 +129,15 @@ rev = lambda d: subprocess.check_output(["git", "-C", str(d), "rev-parse", "HEAD
 result = {"corpus": split["corpus"], "trials": trials, "before": rev(base), "after": rev(cand),
           "platform": platform.platform(), "arch": platform.machine(), "cpus": os.cpu_count(),
           "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(), "cases": {}}
+
+
+def first_line(cmd):
+    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.splitlines()[0].strip()
+    except (OSError, IndexError, subprocess.TimeoutExpired): return None
+
+
+# (vu's optimized builds use clang on Linux when it is on the path, cc otherwise and everywhere else)
+result["cc"] = {"cc": first_line(["cc", "--version"]), "clang": first_line(["clang", "--version"])}
 KEYS = ("wall_ns", "cpu_ns", "sys_ns", "rss_bytes", "switches")
 for name in names:
     case = field.HERE / "cases" / name
@@ -170,7 +179,7 @@ for name in names:
 gm = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs))
 cs = result["cases"]
 print(f"## Field input: `{result['before'][:12]}` to `{result['after'][:12]}`\n")
-print(f"{result['platform']}, {result['arch']}, {result['cpus']} CPUs, {result['rustc']}, medians of {trials} alternating trials"
+print(f"{result['platform']}, {result['arch']}, {result['cpus']} CPUs, {result['rustc']}, cc: {result['cc']['cc']}, clang: {result['cc']['clang']}, medians of {trials} alternating trials"
       + ("" if any("instructions" in c["median"]["vu_after"] for c in cs.values()) else "; this machine counts no instructions"))
 COLS = (("instructions", "Retired instructions, millions", 1e6, "{:.2f}"),
         ("user_instructions", "Instructions of the program itself under valgrind (input all there, no kernel), millions", 1e6, "{:.2f}"),
