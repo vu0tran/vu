@@ -9742,6 +9742,36 @@ static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, 
     uint8_t *d = s->data;
     int64_t i = *pos, n = s->len;
     if (i == n) return false;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* A decimal of at most 7 digits, with or without '-', that a whitespace byte ends, all within
+       the next 8 bytes, is decoded without a loop over its digits or a test of its sign: how many
+       digits a word has, and whether it is negative, is what the processor can't predict in a text
+       of numbers, and a wrong guess costs more than this whole path. */
+    if (__builtin_expect(n - i >= 8, 1)) {
+        uint64_t w; memcpy(&w, d + i, 8);
+        uint64_t sg = (w & 0xFF) == '-';
+        w >>= 8 * sg;
+        uint64_t t = w ^ UINT64_C(0x3030303030303030);
+        /* (the top bit of each byte that is no digit: t there is over 9. A byte of 0x80 or more
+           can carry into the next one's test, which is past the first such byte, the only one
+           looked for. With a '-' the last byte, shifted in as 0, is no digit.) */
+        uint64_t m = ((t + UINT64_C(0x7676767676767676)) | t) & UINT64_C(0x8080808080808080);
+        unsigned k8 = (unsigned)__builtin_ctzll(m | (UINT64_C(1) << 63)) & 56u;      /* 8 * the digits before it */
+        unsigned stop = (unsigned)(w >> k8) & 0xFF;
+        if (__builtin_expect((k8 - 8u <= 48u) & ((stop == ' ') | (stop - '\t' < 5u)), 1)) {
+            /* (the digits to the top, zeros below them as leading zeros; then pairs, fours, all eight) */
+            t <<= 64 - k8;
+            t = (t * 2561) >> 8;
+            t = ((t & UINT64_C(0x00FF00FF00FF00FF)) * 6553601) >> 16;
+            t = ((t & UINT64_C(0x0000FFFF0000FFFF)) * UINT64_C(42949672960001)) >> 32;
+            int64_t len = (int64_t)(sg + (k8 >> 3));
+            *word = (vu_str){d + i, len, -1};
+            *pos = i + len + 1;
+            *num = (vu_word_int){sg ? -(int64_t)t : (int64_t)t, true};
+            return true;
+        }
+    }
+#endif
     int64_t start = i, digits = i;
     bool neg = false;
     /* After a single separator the next byte often starts the next
@@ -180614,4 +180644,4 @@ VU_FN VU_CLONE T_CV fn_ce_expr(T_G *restrict v_g, T_CEs *restrict v_s, T_Node *r
     #line 17041 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 4079021716 */
+#include "vuc_seed_tail.h" /* 3437656019 */
