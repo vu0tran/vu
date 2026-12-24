@@ -5908,6 +5908,52 @@ static inline int vu_ebox_nl(const void *p, unsigned w, int64_t n, int64_t lo, i
     for (int64_t i = 0; i < n; i++) bad |= (uint64_t)(((uint64_t)vu_nat(p, w, i) - (uint64_t)lo) > span);
     return !bad;
 }
+/* Whether each of the count elements at first, first + stride, ... of an [Int] of len elements (at
+   width w, log2 of its bytes; 3 for a list not kept narrow) is an index into a list of limit
+   elements: 0 <= element < limit. Index values (ixv_plan in c4_stmt.vu): one pass before a loop
+   whose inner loops then index with those elements unchecked. No positions: true. A position outside
+   the list, a stride below 0 or a limit below 1: false (the loop's checked copy runs). */
+static inline int64_t vu_ixmin(int64_t a, int64_t b) { return a < b ? a : b; }
+/* (one loop a width, so the C compiler vectorizes the common case, a stride of 1: a 1-byte list is
+   tested 16 or 32 elements an instruction. A limit above the width's largest value lets every
+   element that isn't negative through.) */
+#define VU_IXLOOP(T, UT, TMAX) do { \
+        const T *d = (const T *)p + f; \
+        UT lm = limit > (int64_t)(TMAX) ? (UT)(TMAX) + 1 : (UT)limit, bad = 0; \
+        if (stride == 1) { for (int64_t i = 0; i < n; i++) bad |= (UT)((UT)d[i] >= lm); } \
+        else { for (int64_t i = 0; i < n; i++) bad |= (UT)((UT)d[i * stride] >= lm); } \
+        return !bad; \
+    } while (0)
+static inline int vu_ixscan(const void *p, unsigned w, int64_t len, __int128 first, int64_t stride, __int128 count, int64_t limit) {
+    if (count <= 0) return 1;
+    if (limit <= 0 || stride < 0 || first < 0 || first >= (__int128)len) return 0;
+    if (stride == 0) count = 1;
+    /* (positions a stride of 1 or more apart: more of them than elements can't all be inside) */
+    if (count > (__int128)len) return 0;
+    if (first + (__int128)stride * (count - 1) >= (__int128)len) return 0;
+    int64_t f = (int64_t)first, n = (int64_t)count;
+    switch (w) {
+    case 0: VU_IXLOOP(int8_t, uint8_t, INT8_MAX);
+    case 1: VU_IXLOOP(int16_t, uint16_t, INT16_MAX);
+    case 2: VU_IXLOOP(int32_t, uint32_t, INT32_MAX);
+    default: VU_IXLOOP(int64_t, uint64_t, INT64_MAX);
+    }
+}
+#undef VU_IXLOOP
+/* The same for every element of every row of a list of n lists of Ints: each row rsz bytes, its
+   elements' pointer doff bytes into it and its length loff. */
+static inline int vu_ixrows(const void *rows, int64_t n, size_t rsz, size_t doff, size_t loff, int64_t limit) {
+    uint64_t lim = limit > 0 ? (uint64_t)limit : 0, bad = 0;
+    for (int64_t r = 0; r < n; r++) {
+        const char *q = (const char *)rows + (size_t)r * rsz;
+        const int64_t *d;
+        int64_t len;
+        memcpy(&d, q + doff, sizeof d);
+        memcpy(&len, q + loff, sizeof len);
+        for (int64_t i = 0; i < len; i++) bad |= (uint64_t)((uint64_t)d[i] >= lim);
+    }
+    return !bad;
+}
 static inline __attribute__((always_inline)) void vu_nput(void *p, unsigned w, int64_t i, int64_t v) {
     switch (w) {
     case 0: ((int8_t *)p)[i] = (int8_t)v; break;

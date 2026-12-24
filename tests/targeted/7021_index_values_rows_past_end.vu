@@ -1,0 +1,27 @@
+# attack: the last row's last element is the indexed lists' length: the test finds it and the checked copy panics at the use
+# expect: panic index 40 out of bounds for a list of length 40
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("40")
+  let m = v("300")
+  var adj: [[Int]] = []
+  for i in 0..n: adj.push([])
+  var x = v("11")
+  for e in 0..m:
+    x = (x * 1103515245 + 12345) % 2147483648
+    let u = x / 65536 % n
+    x = (x * 1103515245 + 12345) % 2147483648
+    adj[u].push(x / 65536 % n)
+  adj[n - 1].push(v("40"))
+  var val = [1] * n
+  var t = 0
+  for round in 0..5:
+    var seen = [0] * n
+    for u in 0..n:
+      for w in adj[u]:
+        seen[w] += val[u]
+        val[w] = (val[w] + seen[w] + round) % 1009
+    for u in 0..n: t = (t * 31 + val[u] + seen[u]) % 1000003
+  print("{t}")
