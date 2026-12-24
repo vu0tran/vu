@@ -19440,6 +19440,8 @@ fn stmt(var g: G, n: Node) -> Bool:
     var held = hdr_hold(&g, n, &decls)
     let delta = delta_enter(&g, n, &decls)
     let wrap = decls.len > 0
+    for h in held:
+      if h.root != "": emit(&g, "void *volatile " + h.root + " __attribute__((unused));")
     if wrap:
       open(&g, "{{")
       for dl in decls: emit(&g, dl)
@@ -19459,6 +19461,7 @@ fn stmt(var g: G, n: Node) -> Bool:
       # sets the length after the loop, not at each push)
       if h.v in g.hh_back:
         for t in g.hh_back[h.v].split("\n"): emit(&g, t + " = " + g.vars[h.v].cname + ";")
+        if h.root != "": emit(&g, h.root + " = (void *)(" + g.vars[h.v].cname + ").data;")
       g.vars[h.v].cname = h.cname + ""
       g.vars[h.v].ptr = h.ptr
       g.hh_on.remove(h.v)
@@ -19485,6 +19488,12 @@ type HdrHold:
   cname: Str
   ptr: Bool
   back: Str = ""   # the outer loop's write-back targets for this list, put back after (g.hh_back)
+  # A local the loop pushes to, held by no loop around this one: where its buffer's address is kept
+  # after the loop. The loop's pushes take the copy's address, never the variable's, so the C compiler
+  # may keep the variable in registers alone and forget it after its last use; a function that never
+  # returns (a last `while true:`) frees nothing, and a panic later would end with that buffer
+  # reachable from nowhere, which LeakSanitizer reports (tests/targeted/628 under gcc on x86-64).
+  root: Str = ""
 
 fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
   var held: [HdrHold] = []
@@ -19515,7 +19524,9 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     decls.push("__typeof__(" + lv + ") " + t + " = " + lv + ";")
     # (in a loop inside another that holds it too, a push writes back to both headers)
     let prev = g.hh_back.get(v, "")
-    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr, prev))
+    var root = ""
+    if name in pushed and prev == "" and not g.vars[v].ptr and (vk == "local" or vk == "param"): root = tmp(&g)
+    held.push(HdrHold(v, g.vars[v].cname + "", g.vars[v].ptr, prev, root))
     if name in pushed: g.hh_back[v] = lv + ("\n" + prev if prev != "" else "")
     g.vars[v].cname = t
     g.vars[v].ptr = false
