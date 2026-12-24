@@ -30,7 +30,7 @@ VU = os.environ.get("VU", os.path.join(HERE, "..", "vu"))
 # do without it, and their C must not have the decoding read)
 PROGS = {"narrow": (False, None), "wide": (True, "VU_SINTS_TAKE("), "before": (True, "VU_SINTS_TAKE("),
          "filled": (False, "VU_SINTS_TAKE("), "twice": (False, None), "param": (False, None), "tasks": (True, None), "library": (True, None)}
-LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT VU_RNAP_FROM=1 VU_RNAP_STAT"
+LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT VU_RNAP_FROM=1 VU_RNAP_ON=1 VU_RNAP_STAT"
 WS = b" \t\n\r\x0b\x0c"
 I64 = 1 << 63
 
@@ -211,11 +211,14 @@ def main():
             rc, out, err = run(f"{work}/{p}.{flavor}", stdin=fd); os.close(fd); runs += 1
             if rc != 1 or out or not err.startswith(b"error: can't read standard input: "):
                 fails.append(f"{p}.{flavor} [standard input is a directory]: {rc} {out[:80]!r} {err[:160]!r}")
-    # the pauses between small reads from a pipe, with the shipped settings
+    # the pauses between small reads from a pipe, with the shipped thresholds (on wherever this runs:
+    # shipped, only macOS pauses), and then as shipped: off macOS, no writer gets a pause
     src = os.path.join(HERE, "stdin_ints", "narrow.vu")
     r = subprocess.run([VU, "build", src, *os.environ.get("VU_STDIN_INTS_FLAGS", "").split(), "-o", f"{work}/narrow.rnap"],
-                       env={**os.environ, "VU_CDEFS": "VU_RNAP_STAT"}, capture_output=True)
-    if r.returncode != 0: fails.append("build narrow (VU_RNAP_STAT): " + r.stderr.decode(errors="replace")[:300])
+                       env={**os.environ, "VU_CDEFS": "VU_RNAP_STAT VU_RNAP_ON=1"}, capture_output=True)
+    r2 = subprocess.run([VU, "build", src, *os.environ.get("VU_STDIN_INTS_FLAGS", "").split(), "-o", f"{work}/narrow.shipped"],
+                        env={**os.environ, "VU_CDEFS": "VU_RNAP_STAT"}, capture_output=True)
+    if r.returncode != 0 or r2.returncode != 0: fails.append("build narrow (VU_RNAP_STAT): " + (r.stderr + r2.stderr).decode(errors="replace")[:300])
     else:
         def rnap_of(err): return [l for l in err.split(b"\n") if l.startswith(b"rnap: ")]
         small = b"1 2 3\n"
@@ -234,6 +237,12 @@ def main():
         with open(f"{work}/in.bin", "rb") as f: got = run(f"{work}/narrow.rnap", stdin=f)
         runs += 1
         if rnap_of(got[2]) != [b"rnap: 1 reads, 0 pauses, never looked"] or got[:2] != model("narrow", big)[:2]: fails.append(f"narrow.rnap [a file]: {got[0]} {got[1][:80]!r} {got[2][:160]!r}")
+        # (as shipped: 120 pieces of 500 bytes with no wait between them pause on macOS and nowhere else)
+        got = run(f"{work}/narrow.shipped", [big[i:i + 500] for i in range(0, 60000, 500)])
+        runs += 1
+        lines = rnap_of(got[2])
+        if got[:2] != model("narrow", big)[:2] or len(lines) != 1 or (sys.platform != "darwin" and b" 0 pauses, " not in lines[0]):
+            fails.append(f"narrow.shipped [quick small pieces]: {got[0]} {got[1][:80]!r} {lines!r}")
     for f in fails[:25]: print("FAIL ", f)
     if os.environ.get("VU_STDIN_INTS_ALL"):
         for f in fails[25:]: print("FAIL ", f)

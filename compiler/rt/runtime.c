@@ -10167,7 +10167,20 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
    VU_RNAP_MAX) after one that gathered less than two pieces, and given up for the rest of the
    input after 8 of those in a row at VU_RNAP_MAX (a slow writer: the pauses gather nothing). Only
    for a pipe or a socket, once VU_RNAP_FROM bytes are in (a few bytes piped to a small program
-   cost no pause); the end of the input is seen at most one pause later. */
+   cost no pause); the end of the input is seen at most one pause later.
+   Only on macOS (VU_RNAP_ON; the tests turn it on elsewhere). On Linux the same writer sends 4 KB
+   at a time into a 64 KB pipe and a sleep is longer than asked for: on Linux runners, x86-64 and
+   ARM64, the pauses saved about 1% of the instructions of the programs that only read, and those
+   took 2% to 10% longer (bench/field's inventory, pack and segments, in every run); without the
+   pauses the 15 applications took 2.8% and 3.6% less wall time than before, with them 1.8% and
+   1.7%. */
+#ifndef VU_RNAP_ON
+#ifdef __APPLE__
+#define VU_RNAP_ON 1
+#else
+#define VU_RNAP_ON 0
+#endif
+#endif
 #ifndef VU_RNAP_FROM
 #define VU_RNAP_FROM 4096
 #endif
@@ -10190,7 +10203,7 @@ __attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int64_t k, int6
         } else n->idle = 0;
     } else if (k < VU_RNAP_BIG) n->piece = k;
     if (k >= VU_RNAP_BIG || total < VU_RNAP_FROM) return;
-#ifdef VU_WASI
+#if defined(VU_WASI) || !VU_RNAP_ON
     n->us = 0;
 #else
     if (n->us < 0) {
