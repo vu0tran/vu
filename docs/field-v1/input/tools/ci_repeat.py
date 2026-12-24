@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""ci_repeat.py OUT.json TRIALS [CASE...]: the alternating repeat for a CI runner, Linux or macOS.
+
+As repeat.py: for each development application the baseline's Vu build, the candidate's Vu build
+and the Rust reference are built once with the field runner's own build() and checked on the
+example, smoke and work inputs. Then two passes on the work input, the three programs taking turns
+in an order that rotates, every output's digest checked:
+
+  timing    TRIALS runs each, started exactly as the runner starts them (subprocess: Popen and
+            communicate, so the input arrives in the same pieces), with the child's own rusage
+            from wait4: wall time, CPU time (user + system), system time, peak RSS, and voluntary
+            context switches (a blocked read is one)
+  counters  up to 5 runs each for retired instructions, where the machine counts them:
+            /usr/bin/time -l on macOS (the runner's own execute()), perf stat on Linux.
+            A hosted runner is a virtual machine and may count nothing: then the column is left out.
+
+Runners are shared machines: compare within one run, not across runs. Wall time is the noisiest
+column; CPU time and context switches say what the program did.
+FIELD_BASE and FIELD_NEXT name the two checkouts."""
+import json, math, os, platform, re, statistics, subprocess, sys, tempfile, time
+from pathlib import Path
+
+base, cand = Path(os.environ["FIELD_BASE"]), Path(os.environ["FIELD_NEXT"])
+sys.path.insert(0, str(cand / "bench" / "field"))
+import run as field
+
+DARWIN = sys.platform == "darwin"
+
+
+class Child(subprocess.Popen):
+    """Popen whose wait keeps the child's rusage (CPython's POSIX Popen reaps in _try_wait)."""
+    ru = None
+
+    def _try_wait(self, wait_flags):
+        try:
+            pid, sts, ru = os.wait4(self.pid, wait_flags)
+        except ChildProcessError:
+            return self.pid, 0
+        if pid == self.pid: self.ru = ru
+        return pid, sts
+
+
+def timed(binary, data, expected):
+    start = time.perf_counter_ns()
+    with Child([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        out, err = p.communicate(data, timeout=240)
+    wall = time.perf_counter_ns() - start
+    field.require(p.returncode == 0, f"{binary.name} exit {p.returncode} " + err[:500].decode(errors="replace"))
+    field.require(field.digest(out) == expected, f"{binary.name} output mismatch")
+    ru = p.ru
+    return {"wall_ns": wall, "cpu_ns": round((ru.ru_utime + ru.ru_stime) * 1e9), "sys_ns": round(ru.ru_stime * 1e9),
+            "rss_bytes": ru.ru_maxrss * (1 if DARWIN else 1024), "switches": ru.ru_nvcsw}
+
+
+def perf_works():
+    try:
+        r = subprocess.run(["perf", "stat", "-x,", "-e", "instructions", "--", "true"], capture_output=True, text=True)
+    except OSError:
+        return False
+    m = re.search(r"^(\d+),", r.stderr, re.M)
+    return r.returncode == 0 and bool(m) and int(m[1]) > 0
+
+
+PERF = (not DARWIN) and perf_works()
+
+
+def instructions(binary, data, expected):
+    if DARWIN:
+        return field.execute(binary, data, expected, True).get("instructions")
+    if not PERF: return None
+    with tempfile.NamedTemporaryFile() as f:
+        child = subprocess.run(["perf", "stat", "-x,", "-e", "instructions", "-o", f.name, "--", str(binary)],
+                               input=data, capture_output=True, timeout=240)
+        field.require(child.returncode == 0 and field.digest(child.stdout) == expected, f"{binary.name} under perf")
+        m = re.search(r"^(\d+),", Path(f.name).read_text(), re.M)
+    return int(m[1]) if m and int(m[1]) > 0 else None
+
+
+out, trials = Path(sys.argv[1]), int(sys.argv[2])
+split = field.lock()
+field.verify(field.HERE / "cases", split["development"])
+names = sorted(sys.argv[3:] or split["development"])
+rev = lambda d: subprocess.check_output(["git", "-C", str(d), "rev-parse", "HEAD"], text=True).strip()
+result = {"corpus": split["corpus"], "trials": trials, "before": rev(base), "after": rev(cand),
+          "platform": platform.platform(), "arch": platform.machine(), "cpus": os.cpu_count(),
+          "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(), "cases": {}}
+KEYS = ("wall_ns", "cpu_ns", "sys_ns", "rss_bytes", "switches")
+for name in names:
+    case = field.HERE / "cases" / name
+    with tempfile.TemporaryDirectory() as tmp:
+        wb, wc = Path(tmp) / "b", Path(tmp) / "c"; wb.mkdir(); wc.mkdir()
+        progs = {"vu_before": field.build(base / "bench" / "field" / "cases" / name, wb, base)["vu"]}
+        pair = field.build(case, wc, cand)
+        progs["vu_after"], progs["rust"] = pair["vu"], pair["rust"]
+        for tag, data, expected in field.load_inputs(case):
+            for b in progs.values(): field.execute(b, data, expected, False)
+        samples = {k: [] for k in progs}
+        order = list(progs)
+        for i in range(trials):
+            for k in order[i % 3:] + order[:i % 3]:
+                samples[k].append(timed(progs[k], data, expected))
+        counted = {k: [] for k in progs}
+        for i in range(min(trials, 5)):
+            for k in order[i % 3:] + order[:i % 3]:
+                n = instructions(progs[k], data, expected)
+                if n: counted[k].append(n)
+    med = {k: {m: statistics.median(r[m] for r in rows) for m in KEYS} for k, rows in samples.items()}
+    if all(len(v) >= 3 for v in counted.values()):
+        for k, v in counted.items(): med[k]["instructions"] = statistics.median(v)
+    result["cases"][name] = {"samples": samples, "instructions": counted, "median": med, "input_bytes": len(data)}
+    out.write_text(json.dumps(result, indent=1))
+    print("measured", name, file=sys.stderr, flush=True)
+
+gm = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs))
+cs = result["cases"]
+print(f"## Field input: `{result['before'][:12]}` to `{result['after'][:12]}`\n")
+print(f"{result['platform']}, {result['arch']}, {result['cpus']} CPUs, {result['rustc']}, medians of {trials} alternating trials"
+      + ("" if any("instructions" in c["median"]["vu_after"] for c in cs.values()) else "; this machine counts no instructions"))
+COLS = (("instructions", "Retired instructions, millions", 1e6, "{:.2f}"), ("cpu_ns", "CPU time (user + system), ms", 1e6, "{:.2f}"),
+        ("wall_ns", "Wall time, ms", 1e6, "{:.2f}"), ("sys_ns", "System time, ms", 1e6, "{:.2f}"),
+        ("switches", "Voluntary context switches", 1, "{:.0f}"), ("rss_bytes", "Peak RSS, MiB", 2 ** 20, "{:.2f}"))
+for key, title, div, fmt in COLS:
+    rows = [(n, c["median"]) for n, c in sorted(cs.items()) if key in c["median"]["vu_after"]]
+    if not rows: continue
+    print(f"\n### {title}\n")
+    print("| Application | Vu before | Vu after | Change | Rust | Vu before / Rust | Vu after / Rust |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
+    ch, rb, ra = [], [], []
+    for n, m in rows:
+        b, a, r = m["vu_before"][key], m["vu_after"][key], m["rust"][key]
+        if min(b, a, r) > 0: ch.append(a / b); rb.append(b / r); ra.append(a / r)
+        pct = f"{(a / b - 1) * 100:+.1f}%" if b > 0 else "n/a"
+        rel = (f"{b / r:.3f}", f"{a / r:.3f}") if r > 0 else ("n/a", "n/a")
+        print(f"| {n} | {fmt.format(b / div)} | {fmt.format(a / div)} | {pct} | {fmt.format(r / div)} | {rel[0]} | {rel[1]} |")
+    if ch: print(f"| **Geometric mean** ({len(ch)}) | | | **{(gm(ch) - 1) * 100:+.1f}%** | | **{gm(rb):.3f}** | **{gm(ra):.3f}** |")
