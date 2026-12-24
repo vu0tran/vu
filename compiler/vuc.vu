@@ -22246,8 +22246,11 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     let kp = place(&g, c.kids[0])
     read_check(g, mp, n.line)
     read_check(g, kp, n.line)
+    # (an Int32 field reads as an Int: the lookup needs an Int's address, not the field's)
+    var kr = "&" + kp.code
+    if kp.n32 != "": kr = key_ref(&g, c.kids[0], map_key(mp.ty), n.line)
     let ev = tmp(&g)
-    emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = " + mfn(g, "mfindv", mp.ty, c.kids[0]) + "&" + mp.code + ", &" + kp.code + ");")
+    emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = " + mfn(g, "mfindv", mp.ty, c.kids[0]) + "&" + mp.code + ", " + kr + ");")
     let snap = snapshot(g)
     open(&g, "if (" + ev + ") {{")
     g.known_ents.push("{mp.root}|" + key_chain(c.kids[0]) + "|" + ev)

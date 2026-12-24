@@ -7,6 +7,16 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## `if x.f in m: ... m[x.f]` with an Int32 field was always false
+
+Found while building a browser in Vu. When the block after `if k in m` only indexes `m` with that same
+key, the test and the index share one lookup (`in_fusion`, `if_chain`). For a key that is an `Int32`
+struct field, that lookup was given the field's own address, which it read as an 8-byte Int: a key
+made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
+struct when the field was its last. AddressSanitizer reports it; plain builds were silent. The lookup now
+gets the value widened to an Int. `k in m` alone, `m[k]`, `m.get(k, d)` and sets were always right.
+Test: `tests/targeted/6952`.
+
 ## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
 
 bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than
