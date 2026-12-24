@@ -2,7 +2,8 @@
 # Python models of the same programs: `targeted_models.py OUT` writes OUT/N_name.vu, each with the
 # expected line its model computed. Most lists hold over 2^20 elements, where any [Int] kept narrow
 # is first looked at (VU_NL_MIN); 7042 to 7045 are of small lists, looked at where a loop that reads
-# them in sums of products starts.
+# them in sums of products starts; 7047 to 7053 are of an 8-byte list's elements multiplied by a narrow
+# list's (vu_vf_dotn).
 import sys, os
 from operator import mul
 
@@ -443,6 +444,80 @@ def plain():
         total = mix(total, [sum(a[j * d:j * d + d]) - t for j in range(h)])
     return str(total)
 test(7046, "narrow_runs_plain_sums_big", "a million bytes read in runs for plain sums, not products: looked at where the loop starts because the list has 2^20 elements, and read at a byte each by the loop's copy for that width", PLAIN, plain)
+
+# ---- two layers: sums of products of the list with itself, then of those sums (an 8-byte list)
+# with the list's elements (kept at 1 or 2 bytes): the runtime's vu_vf_dotn
+TWO = HEAD + """fn main():
+  let d = v("@D@")
+  let h = v("@H@")
+  let c = v("@C@")
+  let rows = v("@ROWS@")
+  let span = v("@K@")
+  var a: [Int] = []
+  var x = v("7")
+  for k in 0..@LEN@:
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 65536 % span - @K2@)
+  let layer = @LAYER@
+  let input = @INPUT@
+  var hidden = [0] * h
+  var total = 0
+  for row in 0..rows:
+    for j in 0..h:
+      var sum = 0
+      for i in 0..d: sum += a[j * d + i] * a[input + row * d + i]
+      hidden[j] = @HID@
+    for j in 0..c:
+      var sum = @S0@
+      for i in 0..h: sum @OP@ @PROD@
+      total = (total * 31 + abs(sum) % 1000003) % 1000000007
+  print("{total}")
+"""
+def prod(x, y):
+    p = x * y
+    if p > M63 or p < -M63 - 1: raise Panic("integer overflow")
+    return p
+def two(num, name, attack, d, h, c, rows, k, k2, hid_src, hid, sign=1, order=0, s0=0, layout=0, short=0):
+    n = d * h + h * c + d * rows - short
+    layer = d * h if layout == 0 else d * h + d * rows
+    inp = d * h + h * c if layout == 0 else d * h
+    src = TWO
+    for key, val in (("D", d), ("H", h), ("C", c), ("ROWS", rows), ("K2", k2), ("K", k),
+                     ("LEN", "d * h + h * c + d * rows" + (" - %d" % short if short else "")),
+                     ("LAYER", "d * h" if layout == 0 else "d * h + d * rows"), ("INPUT", "d * h + h * c" if layout == 0 else "d * h"),
+                     ("HID", hid_src), ("S0", "0" if s0 == 0 else 'v("%d")' % s0), ("OP", "+=" if sign > 0 else "-="),
+                     ("PROD", "hidden[i] * a[layer + j * h + i]" if order == 0 else "a[layer + j * h + i] * hidden[i]")):
+        src = src.replace("@" + key + "@", str(val))
+    def model():
+        a, _ = fill(n, 7, k, k2)
+        hidden = [0] * h
+        total = 0
+        for row in range(rows):
+            for j in range(h): hidden[j] = hid(dot(0, a, j * d, a, inp + row * d, d))
+            for j in range(c):
+                s = s0
+                for i in range(h):
+                    if order == 0: x = at(hidden, i); y = at(a, layer + j * h + i)
+                    else: y = at(a, layer + j * h + i); x = at(hidden, i)
+                    s = add(s, sign * prod(x, y))
+                total = (total * 31 + abs(s) % 1000003) % 1000000007
+        return str(total)
+    test(num, name, attack, src, model)
+
+two(7047, "narrow_wide_second_layer", "two layers over one list of bytes: the second multiplies the first's sums, an 8-byte list, by the list's elements, kept at a byte each: read 8 at a step by the runtime (vu_vf_dotn), each at its size",
+    48, 64, 8, 300, 256, 128, "min(127, max(0, sum / 32))", lambda s: min(127, max(0, s // 32 if s >= 0 else 0)))
+two(7048, "narrow_wide_two_bytes_reversed", "the narrow list at 2 bytes an element, first in the product, runs of 21 (two steps of 8 and 5 left), taken from a sum that doesn't start at 0, the other list's values of both signs up to millions",
+    13, 21, 5, 400, 60000, 30000, "abs(sum) / 4096 - 5000", lambda s: abs(s) // 4096 - 5000, sign=-1, order=1, s0=5)
+two(7049, "narrow_wide_past_32_bits", "the 8-byte list's values pass 32 bits: the copy that defers its checks finds that from the bound it kept and the loop runs again with them, to the same sums",
+    48, 21, 6, 200, 256, 128, "sum * 100000", lambda s: s * 100000)
+two(7050, "narrow_wide_overflows", "the 8-byte list's values are near 2^59 and the sums of their products with bytes leave an Int: the panic of the loop as written",
+    48, 21, 6, 200, 256, 128, "sum * 1099511627776", lambda s: s * 1099511627776)
+two(7051, "narrow_wide_past_end", "the second layer's last run passes the end of the narrow list: the panic of the read as written, at the first index out of range",
+    16, 24, 7, 50, 256, 128, "min(127, max(0, sum / 32))", lambda s: min(127, max(0, s // 32 if s >= 0 else 0)), layout=1, short=5)
+two(7052, "narrow_wide_short_runs", "runs of 7 and of 8: under 8 elements nothing is read 8 at a step, and exactly 8 is one step with none left",
+    7, 8, 9, 3000, 60000, 30000, "abs(sum) / 65536 - 300", lambda s: abs(s) // 65536 - 300, order=1)
+two(7053, "narrow_wide_run_of_7", "runs of 7 in the second layer, all read one at a time",
+    9, 7, 11, 3000, 256, 128, "sum", lambda s: s)
 
 if __name__ == "__main__":
     o = sys.argv[1]

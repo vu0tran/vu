@@ -10785,7 +10785,9 @@ fn vplan(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> V
 # under VU_NL_MIN elements is at 8 bytes, and its sums of products went an element at a time through
 # vu_vf_product where a plain list's go through vu_vf_dot: 34.87M instructions to 46.59M for 960,000
 # elements in runs of 48, once such lists were kept narrow under loops whose passes go to threads.)
-fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
+# (small: the read of a list kept at 1 or 2 bytes an element in this copy, and only that, as
+# "pointer to its first element|width": the other operand of a product with an 8-byte list's, dot_code)
+fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str, small: Bool) -> Str:
   if e.k != "index" or e.kids.len != 2: return ""
   let checked = g.plain_idx.get(e.id, "")
   if checked != "*" and not (checked == cn and nl_is(e.kids[1], ctr)): return ""
@@ -10794,7 +10796,12 @@ fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
   let v = lookup(g, base.name)
   if v < 0 or g.vars[v].ty != "[Int]": return ""
   let nar = g.vars[v].nlw != ""
-  if nar and (nl_gk(g, v) != "" or nl_wv(g, v) != "3"): return ""
+  var w = "3"
+  if nar:
+    if nl_gk(g, v) != "": return ""
+    w = nl_wv(g, v)
+  if small and (not nar or (w != "0" and w != "1")): return ""
+  if not small and w != "3": return ""
   let ix = e.kids[1]
   if not nl_is(ix, ctr):
     if ix.k != "bin" or ix.op != "+" or not nl_is(ix.kids[1], ctr) or mentions(ix.kids[0], ctr): return ""
@@ -10802,6 +10809,9 @@ fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
     vaff(g, s, ix, ctr, &a)
     if not a.ok: return ""
   let start = vaff_c(g, s, ix, ctr, "(__int128)" + ta)
+  if small:
+    let ty = "int8_t" if w == "0" else "int16_t"
+    return "(const " + ty + " *)(" + var_lv(g, v) + ").p + (int64_t)(" + start + ")|" + w
   if nar: return "(const int64_t *)(" + var_lv(g, v) + ").p + (int64_t)(" + start + ")"
   return "&(" + var_lv(g, v) + ").data[(int64_t)(" + start + ")]"
 
@@ -10809,11 +10819,22 @@ fn dot_code(g: G, n: Node, s: VScan, cn: Str, ta: Str, tb: Str) -> Str:
   if n.k != "range" or n.flag or n.flag2 or n.is_par or n.kids.len != 3 or n.kids[2].kids.len != 1: return ""
   let st = n.kids[2].kids[0]
   if st.k != "assign" or not (st.id in g.dot_acc) or st.kids[0].k != "name": return ""
-  let first = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta)
-  if first == "": return ""
-  let second = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta)
-  if second == "": return ""
+  let first = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta, false)
+  let second = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta, false)
+  if first == "" and second == "": return ""
   let x = var_lv(g, lookup(g, st.kids[0].name))
+  if first == "" or second == "":
+    # One list at 8 bytes an element and one kept at 1 or 2 in this copy (a layer's weights, read
+    # from the input, against sums the program made): vu_vf_dotn reads each at its size. An element
+    # at a time through vu_vf_product it was 10 instructions an element where two plain lists' are 3
+    # (classify's second layer, 9.2M products: 92M instructions of the program's 282M).
+    let wide = first if first != "" else second
+    var nar = ""
+    if first != "": nar = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta, true)
+    else: nar = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta, true)
+    if nar == "": return ""
+    let np = nar.split("|")
+    return "if (" + ta + " < " + tb + ") " + x + " = (int64_t)((uint64_t)" + x + " " + st.op[0..1] + " vu_vf_dotn(" + wide + ", " + np[0] + ", " + np[1] + ", " + tb + " - " + ta + ", &" + g.dot_acc[st.id] + "));"
   return "if (" + ta + " < " + tb + ") " + x + " = (int64_t)((uint64_t)" + x + " " + st.op[0..1] + " vu_vf_dot(" + first + ", " + second + ", " + tb + " - " + ta + ", &" + g.dot_acc[st.id] + "));"
 
 # A read of a run of an [Int] kept at 1 or 2 bytes an element in the copy being made (nl_versions,

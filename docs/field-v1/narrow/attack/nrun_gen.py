@@ -1,7 +1,8 @@
 # Programs whose loops read an [Int] in runs, one element after the next, under loops worth threads
 # (nl_run_form in compiler/c4_stmt.vu), and sums of products of such runs (ndot_code, the runtime's
 # vu_ndot): each is built by the compiler under test and by a reference compiler, and both must print
-# and end the same on every input, on one thread and on four. The inputs hold values at the edges of
+# and end the same on every input, on one thread and on four. The m_ programs multiply an 8-byte
+# list's elements by the narrow list's (dot_code's call of vu_vf_dotn). The inputs hold values at the edges of
 # 1, 2, 4 and 8 bytes, run lengths around the kernel's 16- and 8-wide steps and past its blocks,
 # sums that leave an Int, and counts that send the reads past the list's end.
 #   nrun_gen.py OUT        writes OUT/NAME.vu and OUT/inputs.txt
@@ -402,6 +403,70 @@ P["g_swapped_lists"] = prog("""  var c: [Int] = []
       for i in 0..d: sum += e[j * d + i] * c[row * d + i]
       out[j] = sum
 """ + MIX + """  print("{total}")
+""")
+
+# ---- an 8-byte list's elements (the sums a first layer made, or values copied out of the input)
+# multiplied by the narrow list's: dot_code's call of the runtime's vu_vf_dotn
+def second(step, clamp="sum", pre=""):
+    return prog(pre + """  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = s0
+      for i in 0..d: sum += a[w0 + j * d + i] * a[x0 + row * d + i]
+      out[j] = """ + clamp + """
+""" + step + """    total = (total * 31 + t % 1000003) % 1000000007
+  print("{total}")
+""")
+P["m_second"] = second("""    var t = s0
+    for i in 0..h: t += out[i] * a[w0 + i]
+""")
+P["m_second_rev"] = second("""    var t = s0
+    for i in 0..h: t += a[w0 + i] * out[i]
+""")
+P["m_second_minus"] = second("""    var t = s0
+    for i in 0..h: t -= out[i] * a[w0 + i]
+""")
+P["m_second_clamped"] = second("""    var t = 0
+    for i in 0..h: t += out[i] * a[w0 + i]
+""", clamp="min(127, max(-127, sum))")
+P["m_second_offsets"] = second("""    var t = s0
+    for i in 0..h - 1: t += out[i + 1] * a[x0 + row + i]
+""")
+P["m_second_nest"] = second("""    var t = 0
+    for q in 0..d:
+      var u = 0
+      for i in 0..h: u += out[i] * a[w0 + q * h + i]
+      t = (t * 7 + u % 1000003) % 1000000007
+""", clamp="min(32767, max(-32768, sum))")
+P["m_second_while"] = second("""    var t = s0
+    var i = 0
+    while i < h:
+      t += out[i] * a[w0 + i]
+      i += 1
+""")
+P["m_plain_copy"] = second("""    var t = s0
+    for i in 0..d: t += w[i] * a[x0 + row * d + i]
+""", pre="""  var w = [0] * d
+  for i in 0..d: w[i] = a[w0 + i]
+""")
+P["m_wide_narrow_list"] = second("""    var t = s0
+    for i in 0..d: t += c[i] * a[x0 + row * d + i]
+""", pre="""  var c: [Int] = []
+  for i in 0..d: c.push(a[w0 + i])
+  c.push(1099511627776)
+""")
+P["m_stored_between"] = second("""    var t = s0
+    for i in 0..h: t += out[i] * a[w0 + i]
+    if row == 1: a[w0] = t
+""")
+P["m_pushed_between"] = second("""    var t = s0
+    for i in 0..h: t += out[i] * a[w0 + i]
+    if row == 0: a.push(t)
+""")
+P["m_both_layers_plain"] = second("""    var t = s0
+    for i in 0..h: t += out[i] * a[w0 + i]
+    for i in 0..h: t += out[i] * out[h - 1 - i]
 """)
 
 def cls(name, rng):

@@ -6079,6 +6079,65 @@ static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsig
 #endif
     return sum;
 }
+/* As vu_vf_dot (a tried sum of products, added modulo 2^64, with the OR that bounds every operand's
+   magnitude), for one list at 8 bytes an element and one kept at 1 or 2 (wb 0 or 1): the narrow
+   list's elements are read at the size they are stored. Its magnitudes go into the bound as the
+   most that size holds where they are read 8 at a time (a bound over theirs is one the caller's
+   test can use: it only has to be no less than any operand). */
+static inline uint64_t vu_vf_dotn(const int64_t *a, const void *pb, unsigned wb, int64_t n, uint64_t *bound) {
+    uint64_t sum = 0;
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint64_t U2 __attribute__((vector_size(16)));
+    typedef int64_t I2 __attribute__((vector_size(16)));
+    typedef int32_t I4 __attribute__((vector_size(16)));
+    typedef int16_t H8 __attribute__((vector_size(16)));
+    typedef int8_t B8 __attribute__((vector_size(8)));
+    if (n >= 8) {
+        U2 acc = {0,0}, bits = {0,0};
+        U2 acc2 = {0,0}, bits2 = {0,0};
+        for (; i <= n - 8; i += 8) {
+            H8 h;
+            if (wb == 0) { B8 t; memcpy(&t, (const int8_t *)pb + i, 8); h = __builtin_convertvector(t, H8); }
+            else memcpy(&h, (const int16_t *)pb + i, 16);
+            I4 q0 = __builtin_convertvector(__builtin_shufflevector(h, h, 0,1,2,3), I4);
+            I4 q1 = __builtin_convertvector(__builtin_shufflevector(h, h, 4,5,6,7), I4);
+            for (int j = 0; j < 8; j += 4) {
+                U2 x, y;
+                memcpy(&x, a+i+j, 16); memcpy(&y, a+i+j+2, 16);
+                U2 sx = -(x >> 63), sy = -(y >> 63);
+                U2 mag = ((x ^ sx) - sx) | ((y ^ sy) - sy);
+                I4 p = __builtin_shufflevector((I4)x, (I4)y, 0,2,4,6);
+                I4 q = j == 0 ? q0 : q1;
+                I2 pl = __builtin_convertvector(__builtin_shufflevector(p,p,0,1), I2);
+                I2 ph = __builtin_convertvector(__builtin_shufflevector(p,p,2,3), I2);
+                I2 ql = __builtin_convertvector(__builtin_shufflevector(q,q,0,1), I2);
+                I2 qh = __builtin_convertvector(__builtin_shufflevector(q,q,2,3), I2);
+                U2 product = (U2)(pl * ql) + (U2)(ph * qh);
+                if (j == 0) { bits |= mag; acc += product; }
+                else { bits2 |= mag; acc2 += product; }
+            }
+        }
+        bits |= bits2;
+        acc += acc2;
+        sum = acc[0] + acc[1];
+        *bound |= bits[0] | bits[1] | (wb == 0 ? 0x80u : 0x8000u);
+    }
+    /* At most seven elements remain. */
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], vu_nat(pb, wb, i), bound);
+#else
+    /* (a loop for each size, so the C compiler vectorizes it whether or not it makes this inline) */
+    if (wb == 0) {
+        const int8_t *b = (const int8_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    } else {
+        const int16_t *b = (const int16_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    }
+#endif
+    return sum;
+}
 /* vu_ebox for an [Int] kept narrow, at width w (log2 of its bytes): below 8 bytes a width's own range
    may already be inside lo..hi, and no element is read */
 static inline int vu_ebox_nl(const void *p, unsigned w, int64_t n, int64_t lo, int64_t hi) {

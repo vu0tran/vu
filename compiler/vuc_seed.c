@@ -6080,6 +6080,65 @@ static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsig
 #endif
     return sum;
 }
+/* As vu_vf_dot (a tried sum of products, added modulo 2^64, with the OR that bounds every operand's
+   magnitude), for one list at 8 bytes an element and one kept at 1 or 2 (wb 0 or 1): the narrow
+   list's elements are read at the size they are stored. Its magnitudes go into the bound as the
+   most that size holds where they are read 8 at a time (a bound over theirs is one the caller's
+   test can use: it only has to be no less than any operand). */
+static inline uint64_t vu_vf_dotn(const int64_t *a, const void *pb, unsigned wb, int64_t n, uint64_t *bound) {
+    uint64_t sum = 0;
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint64_t U2 __attribute__((vector_size(16)));
+    typedef int64_t I2 __attribute__((vector_size(16)));
+    typedef int32_t I4 __attribute__((vector_size(16)));
+    typedef int16_t H8 __attribute__((vector_size(16)));
+    typedef int8_t B8 __attribute__((vector_size(8)));
+    if (n >= 8) {
+        U2 acc = {0,0}, bits = {0,0};
+        U2 acc2 = {0,0}, bits2 = {0,0};
+        for (; i <= n - 8; i += 8) {
+            H8 h;
+            if (wb == 0) { B8 t; memcpy(&t, (const int8_t *)pb + i, 8); h = __builtin_convertvector(t, H8); }
+            else memcpy(&h, (const int16_t *)pb + i, 16);
+            I4 q0 = __builtin_convertvector(__builtin_shufflevector(h, h, 0,1,2,3), I4);
+            I4 q1 = __builtin_convertvector(__builtin_shufflevector(h, h, 4,5,6,7), I4);
+            for (int j = 0; j < 8; j += 4) {
+                U2 x, y;
+                memcpy(&x, a+i+j, 16); memcpy(&y, a+i+j+2, 16);
+                U2 sx = -(x >> 63), sy = -(y >> 63);
+                U2 mag = ((x ^ sx) - sx) | ((y ^ sy) - sy);
+                I4 p = __builtin_shufflevector((I4)x, (I4)y, 0,2,4,6);
+                I4 q = j == 0 ? q0 : q1;
+                I2 pl = __builtin_convertvector(__builtin_shufflevector(p,p,0,1), I2);
+                I2 ph = __builtin_convertvector(__builtin_shufflevector(p,p,2,3), I2);
+                I2 ql = __builtin_convertvector(__builtin_shufflevector(q,q,0,1), I2);
+                I2 qh = __builtin_convertvector(__builtin_shufflevector(q,q,2,3), I2);
+                U2 product = (U2)(pl * ql) + (U2)(ph * qh);
+                if (j == 0) { bits |= mag; acc += product; }
+                else { bits2 |= mag; acc2 += product; }
+            }
+        }
+        bits |= bits2;
+        acc += acc2;
+        sum = acc[0] + acc[1];
+        *bound |= bits[0] | bits[1] | (wb == 0 ? 0x80u : 0x8000u);
+    }
+    /* At most seven elements remain. */
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], vu_nat(pb, wb, i), bound);
+#else
+    /* (a loop for each size, so the C compiler vectorizes it whether or not it makes this inline) */
+    if (wb == 0) {
+        const int8_t *b = (const int8_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    } else {
+        const int16_t *b = (const int16_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    }
+#endif
+    return sum;
+}
 /* vu_ebox for an [Int] kept narrow, at width w (log2 of its bytes): below 8 bytes a width's own range
    may already be inside lo..hi, and no element is read */
 static inline int vu_ebox_nl(const void *p, unsigned w, int64_t n, int64_t lo, int64_t hi) {
@@ -15563,7 +15622,7 @@ VU_FN VU_CLONE void fn_ixv_walk(T_G *restrict v_g, T_VScan *restrict v_s, T_Node
 VU_FN VU_CLONE void fn_ixv_plan(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_ta, vu_str *restrict v_tb, vu_str *restrict v_step, T_VScan *restrict v_s, T_VPlan *restrict v_plan);
 VU_FN VU_CLONE bool fn_versioned(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_header, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb, vu_str *restrict v_step, T_Snap *restrict v_before, T_Loop *restrict v_lp);
 VU_FN T_VPlan fn_vplan(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb, vu_str *restrict v_step, T_VScan *restrict v_s);
-VU_FN vu_str fn_dot_ptr(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_ctr, vu_str *restrict v_cn, vu_str *restrict v_ta);
+VU_FN vu_str fn_dot_ptr(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_ctr, vu_str *restrict v_cn, vu_str *restrict v_ta, bool v_small);
 VU_FN vu_str fn_dot_code(T_G *restrict v_g, T_Node *restrict v_n, T_VScan *restrict v_s, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb);
 VU_FN vu_str fn_ndot_ptr(T_G *restrict v_g, T_VScan *restrict v_s, T_Node *restrict v_e, vu_str *restrict v_ctr, vu_str *restrict v_cn, vu_str *restrict v_ta);
 VU_FN vu_str fn_ndot_code(T_G *restrict v_g, T_Node *restrict v_n, T_VScan *restrict v_s, vu_str *restrict v_cn, vu_str *restrict v_ta, vu_str *restrict v_tb);
@@ -16502,7 +16561,7 @@ VU_FN int64_t fn_nesting(vu_str *restrict v_c);
 VU_FN vu_str fn_shq(vu_str *restrict v_s);
 VU_FN VU_CLONE L_L_Str fn_split_parts(vu_str *restrict v_csrc, int64_t v_size, M3_StrInt *restrict v_hot);
 VU_FN bool fn_sp_movable(vu_str *restrict v_f);
-VU_FN __attribute__((noinline)) void fn_vu_par_sp_sums_1(vu_str *restrict v_csrc, L_Int v_spans__P10, L_S_SpSum v_out, int64_t _t15, bool _t20, uint64_t _t22, uint64_t _t23);
+VU_FN __attribute__((noinline)) void fn_vu_par_sp_sums_1(vu_str *restrict v_csrc, L_Int v_spans__P11, L_S_SpSum v_out, int64_t _t15, bool _t20, uint64_t _t22, uint64_t _t23);
 VU_FN void fn_vu_par_sp_sums_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN L_S_SpSum fn_sp_sums(vu_str *restrict v_csrc);
 VU_FN T_SpSum fn_sp_sum(vu_str *restrict v_f);
@@ -105686,11 +105745,11 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
     #line 7985 "vuc.vu"
     VU_AT(VU_L(7985));
     #line 7985 "vuc.vu"
-    int64_t v_view__A12 = 0;
+    int64_t v_view__A13 = 0;
     #line 7985 "vuc.vu"
     VU_AT(VU_L(7985));
     #line 7985 "vuc.vu"
-    int64_t v_view__B12 = ({ vu_str *_t1 = &(*v_v); int64_t _t2 = vu_len(((*_t1)).len); _t2; });
+    int64_t v_view__B13 = ({ vu_str *_t1 = &(*v_v); int64_t _t2 = vu_len(((*_t1)).len); _t2; });
     #line 7986 "vuc.vu"
     VU_AT(VU_L(7986));
     #line 7986 "vuc.vu"
@@ -105706,15 +105765,15 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
         #line 7988 "vuc.vu"
         vu_str _t10 = {0};
         #line 7988 "vuc.vu"
-        vu_str *v_view__C14 = &_t7;
+        vu_str *v_view__C15 = &_t7;
         #line 7988 "vuc.vu"
         VU_AT(VU_L(7988));
         #line 7988 "vuc.vu"
-        v_view__A12 = 1;
+        v_view__A13 = 1;
         #line 7988 "vuc.vu"
         VU_AT(VU_L(7988));
         #line 7988 "vuc.vu"
-        v_view__B12 = ({ vu_str *_t15 = &(*v_v); int64_t _t16 = vu_len(((*_t15)).len); _t16; });
+        v_view__B13 = ({ vu_str *_t15 = &(*v_v); int64_t _t16 = vu_len(((*_t15)).len); _t16; });
         #line 7989 "vuc.vu"
         VU_AT(VU_L(7989));
         #line 7989 "vuc.vu"
@@ -105726,7 +105785,7 @@ VU_FN bool fn_soft_overlap(vu_str *restrict v_v, vu_str *restrict v_w) {
     #line 7990 "vuc.vu"
     VU_AT(VU_L(7990));
     #line 7990 "vuc.vu"
-    vu_str _t19 = vu_str_view(&(*v_v), v_view__A12, v_view__B12, VU_L(7990));
+    vu_str _t19 = vu_str_view(&(*v_v), v_view__A13, v_view__B13, VU_L(7990));
     #line 7990 "vuc.vu"
     vu_str _t20 = {0};
     #line 7990 "vuc.vu"
@@ -180024,4 +180083,4 @@ VU_FN int64_t fn_ce_stmt(T_G *restrict v_g, T_CEs *restrict v_s, T_Node *restric
     #line 16952 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 3758607271 */
+#include "vuc_seed_tail.h" /* 1978594788 */
