@@ -2,7 +2,7 @@
 # commit's, on Linux x86-64, Linux ARM64 and macOS runners: docs/field-v1/input/tools/ci_repeat.py builds
 # each application with both compilers and its Rust reference, checks every output, and times them in
 # alternating trials (wall, CPU and system time, peak RSS, context switches; retired instructions where
-# the runner counts them). The tables are in each job's summary and the raw samples in its artifact.
+# the runner counts them, and on Linux the program's own under valgrind). The tables are in each job's summary and the raw samples in its artifact.
 # Runners are shared machines: compare within one run, not across runs.
 # Only the development set: the reserved applications are not in the repository and evaluate.py is not run.
 # Run by hand (Actions > bench-field > Run workflow), or by a push to a bench-field-* branch (a new
@@ -39,10 +39,11 @@ jobs:
       - name: OpenMP on macOS
         if: runner.os == 'macOS'
         run: brew install libomp
-      - name: perf on Linux (retired instructions, if this runner counts them)
+      - name: perf (retired instructions, if this runner counts them), GNU time and valgrind on Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
+          sudo apt-get install -y -q time valgrind >/dev/null 2>&1 || true
           sudo sysctl kernel.perf_event_paranoid=-1 || true
           perf stat -e instructions true 2>&1 | tail -6 || true
       - name: Both compilers, from their seeds

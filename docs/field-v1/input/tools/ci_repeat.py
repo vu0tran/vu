@@ -13,6 +13,10 @@ in an order that rotates, every output's digest checked:
   counters  up to 5 runs each for retired instructions, where the machine counts them:
             /usr/bin/time -l on macOS (the runner's own execute()), perf stat on Linux.
             A hosted runner is a virtual machine and may count nothing: then the column is left out.
+            On Linux also peak RSS from GNU time (wait4's figure for a child of this process is
+            never under this process's own size when it forked), and one run under valgrind for
+            the instructions the program itself executes (none of the kernel's; a program under
+            valgrind is slow, so its input is all there at nearly every read).
 
 Runners are shared machines: compare within one run, not across runs. Wall time is the noisiest
 column; CPU time and context switches say what the program did.
@@ -48,8 +52,10 @@ def timed(binary, data, expected):
     field.require(p.returncode == 0, f"{binary.name} exit {p.returncode} " + err[:500].decode(errors="replace"))
     field.require(field.digest(out) == expected, f"{binary.name} output mismatch")
     ru = p.ru
-    return {"wall_ns": wall, "cpu_ns": round((ru.ru_utime + ru.ru_stime) * 1e9), "sys_ns": round(ru.ru_stime * 1e9),
-            "rss_bytes": ru.ru_maxrss * (1 if DARWIN else 1024), "switches": ru.ru_nvcsw}
+    sample = {"wall_ns": wall, "cpu_ns": round((ru.ru_utime + ru.ru_stime) * 1e9), "sys_ns": round(ru.ru_stime * 1e9),
+              "switches": ru.ru_nvcsw}
+    if DARWIN: sample["rss_bytes"] = ru.ru_maxrss
+    return sample
 
 
 def perf_works():
@@ -76,6 +82,31 @@ def instructions(binary, data, expected):
     return int(m[1]) if m and int(m[1]) > 0 else None
 
 
+def wrapped(cmd, binary, data, expected, what):
+    child = subprocess.run([*cmd, str(binary)], input=data, capture_output=True, timeout=600)
+    if child.returncode != 0 or field.digest(child.stdout) != expected:
+        print(f"{binary.name} under {what}: exit {child.returncode}", child.stderr[-300:].decode(errors="replace"), file=sys.stderr)
+        return None
+    return child.stderr
+
+
+GNU_TIME = (not DARWIN) and os.path.exists("/usr/bin/time")
+VALGRIND = (not DARWIN) and subprocess.run(["sh", "-c", "command -v valgrind"], capture_output=True).returncode == 0
+
+
+def linux_rss(binary, data, expected):
+    with tempfile.NamedTemporaryFile() as f:
+        if wrapped(["/usr/bin/time", "-f", "%M", "-o", f.name], binary, data, expected, "time") is None: return None
+        m = re.search(r"^(\d+)\s*$", Path(f.name).read_text(), re.M)
+    return int(m[1]) * 1024 if m else None
+
+
+def user_instructions(binary, data, expected):
+    err = wrapped(["valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null"], binary, data, expected, "valgrind")
+    m = err and re.search(rb"Collected : (\d+)", err)
+    return int(m[1]) if m else None
+
+
 out, trials = Path(sys.argv[1]), int(sys.argv[2])
 split = field.lock()
 field.verify(field.HERE / "cases", split["development"])
@@ -99,15 +130,23 @@ for name in names:
         for i in range(trials):
             for k in order[i % 3:] + order[:i % 3]:
                 samples[k].append(timed(progs[k], data, expected))
-        counted = {k: [] for k in progs}
+        counted, rss, user = {k: [] for k in progs}, {k: [] for k in progs}, {}
         for i in range(min(trials, 5)):
             for k in order[i % 3:] + order[:i % 3]:
                 n = instructions(progs[k], data, expected)
                 if n: counted[k].append(n)
-    med = {k: {m: statistics.median(r[m] for r in rows) for m in KEYS} for k, rows in samples.items()}
+                n = GNU_TIME and linux_rss(progs[k], data, expected)
+                if n: rss[k].append(n)
+        if VALGRIND:
+            for k in order: user[k] = user_instructions(progs[k], data, expected)
+    med = {k: {m: statistics.median(r[m] for r in rows) for m in KEYS if m in rows[0]} for k, rows in samples.items()}
     if all(len(v) >= 3 for v in counted.values()):
         for k, v in counted.items(): med[k]["instructions"] = statistics.median(v)
-    result["cases"][name] = {"samples": samples, "instructions": counted, "median": med, "input_bytes": len(data)}
+    if all(len(v) >= 3 for v in rss.values()):
+        for k, v in rss.items(): med[k]["rss_bytes"] = statistics.median(v)
+    if user and all(user.values()):
+        for k, v in user.items(): med[k]["user_instructions"] = v
+    result["cases"][name] = {"samples": samples, "instructions": counted, "rss": rss, "median": med, "input_bytes": len(data)}
     out.write_text(json.dumps(result, indent=1))
     print("measured", name, file=sys.stderr, flush=True)
 
@@ -116,7 +155,9 @@ cs = result["cases"]
 print(f"## Field input: `{result['before'][:12]}` to `{result['after'][:12]}`\n")
 print(f"{result['platform']}, {result['arch']}, {result['cpus']} CPUs, {result['rustc']}, medians of {trials} alternating trials"
       + ("" if any("instructions" in c["median"]["vu_after"] for c in cs.values()) else "; this machine counts no instructions"))
-COLS = (("instructions", "Retired instructions, millions", 1e6, "{:.2f}"), ("cpu_ns", "CPU time (user + system), ms", 1e6, "{:.2f}"),
+COLS = (("instructions", "Retired instructions, millions", 1e6, "{:.2f}"),
+        ("user_instructions", "Instructions of the program itself under valgrind (input all there, no kernel), millions", 1e6, "{:.2f}"),
+        ("cpu_ns", "CPU time (user + system), ms", 1e6, "{:.2f}"),
         ("wall_ns", "Wall time, ms", 1e6, "{:.2f}"), ("sys_ns", "System time, ms", 1e6, "{:.2f}"),
         ("switches", "Voluntary context switches", 1, "{:.0f}"), ("rss_bytes", "Peak RSS, MiB", 2 ** 20, "{:.2f}"))
 for key, title, div, fmt in COLS:
