@@ -885,7 +885,10 @@ code 101. It never reads or writes memory it shouldn't. In hot loops the checks 
 whose range the loop shows (`xs[i + k]` with `i` the counter, `xs[0]`, `t[x & 255]`, the two
 ends of `while lo < hi`) are checked once before it starts, and so are sums that can only grow
 so much (`s += int(b)`, or `s += x` and `s += xs[i] * xs[j]` over a big `[Int]` kept at 1, 2 or 4 bytes an
-element); a loop that only computes numbers runs first with its checks recorded
+element), and sums over the elements of a list the function made and uses in that loop alone: a list
+made as `[k] * n` holds what the loop stores into it, and one made as `[]` or a literal is read once
+before the loop to see what range its elements (or its structs' `Int` fields) are in
+(`abs(xs[j] - px) + abs(ys[j] - py)`, `balls[i].x - balls[j].x`); a loop that only computes numbers runs first with its checks recorded
 instead of stopping it (so the C compiler can vectorize it), then again checked if any failed. A nest
 of two or three range loops around one assignment to an element of a `[[Float]]`, `[[Int]]` or flat list
 (`c[i][j] += a[i][k] * b[k][j]`, `t[j][i] = a[i][j]`, `out[i * n + j] = ...`, or a sum kept in a variable

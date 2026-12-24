@@ -1,0 +1,25 @@
+# attack: a local struct passed with & between its making and its store into the list: its fields aren't followed, and the list's range is given up
+# expect: panic integer overflow
+type P:
+  x, y: Int
+
+fn kick(var p: P, x: Int):
+  p.x = x
+
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("6")
+  let big = v("4611686018427387904")
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(i * 3, i * 5))
+  var t = 0
+  for s in 0..3:
+    for i in 0..n:
+      let j = (i + 1) % n
+      t = ps[i].x * 5 - ps[j].y * 7 + (ps[i].x - ps[j].y) * 2
+      var b = P(ps[j].x, ps[j].y)
+      if s == 1 and i == 2: kick(&b, big)
+      ps[j] = b
+  print("{t}")

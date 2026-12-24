@@ -555,6 +555,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   if g.lean:
     g.jview = {}
     g.elem_iv = {}
+    g.eb_kind = {}
     g.fn_lets = {}
     g.hc_names = {}
   elif pi >= 0 and not g.pre[pi].jz and not g.pre_check: g.jview = {}
@@ -588,6 +589,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     else:
       elem_facts(&g, node)
       g.hc_names = hc_names_of(node.kids[1])
+    eb_fn(&g, node)
   g.nl_fn_copies = 0
   g.loops = []
   g.par_on = false
