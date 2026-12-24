@@ -9650,38 +9650,35 @@ __attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str 
 #else
 #define VU_SINTS_NOTE(SI) ((void)0)
 #endif
-/* The loop's side: its list, empty and with no buffer, takes the buffer as it is, and *p is where
-   the loop reads on from (left alone when nothing is handed over). The read is told not to decode
-   for a list that has a buffer already (sints_patch in the compiler), so any other list here gives
-   the words back and the loop decodes the text itself; so does one a region holds, whose buffers
-   are the region's. (Appending to a list with elements was tried: past VU_PRESIZE_MAX of words
-   the list couldn't take them and the text was decoded twice, 52% more instructions on a 43 MB
-   input.) Both are calls the C compiler doesn't inline, given the list by address: handed over
-   by plain assignments in the loop's function, from a struct whose address the read was given,
-   the list's other loops in that function were compiled differently (sheet in bench/field ran
-   1.65% more instructions on input it never decodes early; this way 0.2%). */
-VU_ONCE __attribute__((noinline)) void vu_sints_take(vu_sints *si, int64_t **data, int64_t *len, int64_t *cap, bool rl, int64_t *p);
-VU_ONCE __attribute__((noinline)) void vu_sints_take_n(vu_sints *si, vu_nl *l, unsigned w, int64_t *p);
+/* The loop's side: its list, empty and with no buffer, takes the buffer as it is, and the loop
+   reads on from pos (0 when nothing is handed over). The read is told not to decode for a list
+   that has a buffer already (sints_patch in the compiler), so any other list here gives the words
+   back and the loop decodes the text itself; so does one a region holds, whose buffers are the
+   region's. (Appending to a list with elements was tried: past VU_PRESIZE_MAX of words the list
+   couldn't take them and the text was decoded twice, 52% more instructions on a 43 MB input.)
+   A call the C compiler doesn't inline, with the list's fields passed and returned by value: the
+   list's address must not leave the loop's function, or the C compiler keeps the list in memory
+   for the rest of it (with gcc on x86-64, bench/field's buildplan took 6% to 8% more CPU time at
+   the same instruction count when this took the fields by address).
+   Only for a list of 8-byte elements. For an [Int] kept narrow (vu_nl) every form tried changed
+   how gcc compiled that list's other loops on x86-64 (bench/field's transit ran 7% to 47% more
+   instructions, sheet 7% fewer or 6% more with the machine), and clang ran sheet 1.7% more by
+   value: such a loop's C is left as it was, and its read decodes nothing. */
+typedef struct { int64_t *data; int64_t len, cap, pos; } vu_sints_got;
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok);
 #ifndef VU_PART
-VU_ONCE __attribute__((noinline)) void vu_sints_take(vu_sints *si, int64_t **data, int64_t *len, int64_t *cap, bool rl, int64_t *p) {
-    if (!si->data) return;
-    if (*cap || *len || rl) { vu_sints_free(si); return; }
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok) {
+    vu_sints_got g = {data, len, cap, 0};
+    if (!si->data) return g;
+    if (cap || len || !ok) { vu_sints_free(si); return g; }
     VU_SINTS_NOTE(*si);
-    *data = si->data; *len = si->len; *cap = si->cap; *p = si->pos;
+    g.data = si->data; g.len = si->len; g.cap = si->cap; g.pos = si->pos;
     si->data = NULL;
-}
-/* (an [Int] kept narrow, vu_nl: an empty one still at 8 bytes an element takes the buffer; the read
-   is told not to decode for any other, see sints_patch in the compiler) */
-VU_ONCE __attribute__((noinline)) void vu_sints_take_n(vu_sints *si, vu_nl *l, unsigned w, int64_t *p) {
-    if (!si->data) return;
-    if (l->cap || l->len || w != 3) { vu_sints_free(si); return; }
-    VU_SINTS_NOTE(*si);
-    l->p = si->data; l->len = si->len; l->cap = si->cap; *p = si->pos;
-    si->data = NULL;
+    return g;
 }
 #endif
-#define VU_SINTS_TAKE(SI, L, RL, P) vu_sints_take(&(SI), &(L).data, &(L).len, &(L).cap, (RL), &(P))
-#define VU_SINTS_TAKE_N(SI, L, W, P) vu_sints_take_n(&(SI), &(L), (W), &(P))
+#define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (L).data, (L).len, (L).cap, !(RL)); \
+    (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {
     vu_slice_check(s, a, b, line);
@@ -180155,4 +180152,4 @@ VU_FN VU_CLONE bool fn_nl_uses(T_G *restrict v_g, T_Node *restrict v_e, vu_str *
     #line 17551 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 453107978 */
+#include "vuc_seed_tail.h" /* 307656695 */

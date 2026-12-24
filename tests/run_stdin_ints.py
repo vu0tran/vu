@@ -26,8 +26,10 @@ import os, random, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 VU = os.environ.get("VU", os.path.join(HERE, "..", "vu"))
 # program: (does the early decode hand words to its loop, the take its C must contain)
-PROGS = {"narrow": (True, "VU_SINTS_TAKE_N("), "wide": (True, "VU_SINTS_TAKE("), "before": (True, "VU_SINTS_TAKE("),
-         "filled": (False, "VU_SINTS_TAKE("), "twice": (True, "VU_SINTS_TAKE_N("), "param": (False, None), "tasks": (True, None), "library": (True, None)}
+# (a list kept narrow, vu_nl, takes nothing: narrow and twice are here for what the read and the loop
+# do without it, and their C must not have the decoding read)
+PROGS = {"narrow": (False, None), "wide": (True, "VU_SINTS_TAKE("), "before": (True, "VU_SINTS_TAKE("),
+         "filled": (False, "VU_SINTS_TAKE("), "twice": (False, None), "param": (False, None), "tasks": (True, None), "library": (True, None)}
 LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT VU_RNAP_FROM=1 VU_RNAP_STAT"
 WS = b" \t\n\r\x0b\x0c"
 I64 = 1 << 63
@@ -175,7 +177,7 @@ def main():
         decodes = "!vu_os_read_stdin_ints(" in c          # (the call; the runtime's definition is there in every program)
         if take and take + "_t" not in c: fails.append(f"{p}: no {take}...) in its C")
         if take and not decodes: fails.append(f"{p}: its read is not vu_os_read_stdin_ints")
-        if p == "param" and decodes: fails.append(f"{p}: its read decodes, with no loop to take the words")
+        if p in ("param", "narrow", "twice") and (decodes or "vu_sints _t" in c): fails.append(f"{p}: its read decodes, with no loop to take the words")
     runs = handed = 0
     for name, data, deliveries in cases():
         path = f"{work}/in.bin"

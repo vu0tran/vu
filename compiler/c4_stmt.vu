@@ -11669,8 +11669,16 @@ fn sints_shape(b: Node, i: Int) -> Int:
 fn sints_patch(var g: G, name: Str, from: Int, cond: Str):
   var took = false
   for k in from..g.lines.len:
-    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0 or g.lines[k].find("VU_SINTS_TAKE_N(" + name + ",") >= 0: took = true
-  if not took: return
+    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0: took = true
+  if not took:
+    # (nothing takes the words: the read stays the plain one, and the loop's C as it was)
+    let decl = "vu_sints " + name + " = {{0}}; (void)" + name + ";"
+    let give = "vu_sints_free(&" + name + ");"
+    var j = g.lines.len - 1
+    while j >= 0 and j >= from - 64:
+      if g.lines[j].find(decl) >= 0 or g.lines[j].find(give) >= 0: g.lines[j] = ""
+      j -= 1
+    return
   var off = "VU_RLON_" + ct(g, "[Int]")
   if cond != "": off = off + " || " + cond
   let mark = "vu_os_read_stdin_all/*" + name + "*/("
@@ -11755,15 +11763,8 @@ fn each_split(var g: G, n: Node) -> Bool:
       let hint = "vu_word_hint(&(" + rc + "), {lnc(n.line)})"
       let plain = n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on
       if g.vars[v].nlw != "":
-        # (the words os.read_stdin() decoded while they arrived, sints_shape: an empty list at 8
-        # bytes an element takes them, and the loop reads on from where they end. A copy of the
-        # loop for another width, nl_versions, never runs for such a list)
-        if plain and si_mine and not nl_const(nl_wv(g, v)):
-          let sp = tmp(&g)
-          emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE_N(" + g.si_name + ", " + lv + ", " + nl_wv(g, v) + ", " + sp + ");")
-          initial = sp + ""
-          g.si_cond = lv + ".cap || " + g.vars[v].nlw + " != 3"
-          si_mine = false
+        # (a list kept narrow takes nothing from the read, sints_shape: every form of handing the
+        # words over changed how the C compiler compiled the list's other loops, see vu_sints_take)
         emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
       elif g.vars[v].lh != "":
         if plain:

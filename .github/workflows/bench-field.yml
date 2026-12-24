@@ -16,6 +16,7 @@ on:
       base: { description: "the baseline commit (an ancestor of this one)", default: "8d74cf4d80db99ac78d9ff49df187ac91a81e7d2" }
       trials: { description: "alternating trials of each program", default: "15" }
       cases: { description: "applications, separated by spaces (empty: all 15)", default: "" }
+      variants: { description: "more builds of this compiler: NAME=VU_CDEFS words, separated by ;", default: "" }
 permissions:
   contents: read
 jobs:
@@ -29,6 +30,7 @@ jobs:
       BASE: ${{ inputs.base || '8d74cf4d80db99ac78d9ff49df187ac91a81e7d2' }}
       TRIALS: ${{ inputs.trials || '15' }}
       CASES: ${{ inputs.cases }}
+      FIELD_VARIANTS: ${{ inputs.variants }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,8 +44,10 @@ jobs:
       - name: perf (retired instructions, if this runner counts them), GNU time and valgrind on Linux
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update -q >/dev/null 2>&1 || true
           sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
-          sudo apt-get install -y -q time valgrind >/dev/null 2>&1 || true
+          sudo apt-get install -y -q time valgrind 2>&1 | tail -2 || true
+          valgrind --version || true
           sudo sysctl kernel.perf_event_paranoid=-1 || true
           perf stat -e instructions true 2>&1 | tail -6 || true
       - name: Both compilers, from their seeds
