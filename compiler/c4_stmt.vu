@@ -2319,6 +2319,7 @@ fn stmt(var g: G, n: Node) -> Bool:
         for t in g.hh_back[h.v].split("\n"): emit(&g, t + " = " + g.vars[h.v].cname + ";")
       g.vars[h.v].cname = h.cname + ""
       g.vars[h.v].ptr = h.ptr
+      g.hh_on.remove(h.v)
       if h.back != "": g.hh_back[h.v] = h.back + ""
       else: g.hh_back.remove(h.v)
     if wrap: close(&g)
@@ -2357,6 +2358,10 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     if v < 0: continue
     let vk = g.vars[v].kind + ""
     if not (vk == "local" or vk == "param" or vk == "ref" or vk == "view") or g.vars[v].bits or g.vars[v].nlw != "" or g.vars[v].rgn != "" or g.vars[v].vrh != "" or g.vars[v].take != 0: continue
+    # (a loop around this one holds it already: that header is a local nothing else can reach, and a
+    # copy of it made at every entry to this loop was 3 words moved for nothing: bench/field's picker
+    # copied its grid's header at each of its 4-step loops, once per cell visited)
+    if v in g.hh_on: continue
     let ty = g.vars[v].ty + ""
     if tkind(g, ty) != "list": continue
     let el = inner_of(ty)
@@ -2372,6 +2377,7 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     if name in pushed: g.hh_back[v] = lv + ("\n" + prev if prev != "" else "")
     g.vars[v].cname = t
     g.vars[v].ptr = false
+    g.hh_on[v] = true
   return held
 
 # (a name as the list of an index or of .len is a use that keeps its header; any other mention, or
@@ -11920,7 +11926,11 @@ fn each_split(var g: G, n: Node) -> Bool:
             let sp = tmp(&g)
             emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE(" + g.si_name + ", " + lv + ", VU_RLON_" + ct(g, "[Int]") + ", " + sp + ");")
             initial = "vu_fill_words_from(&(" + rc + "), " + sp + ", " + lv + ".data, &" + lv + ".len, " + lv + ".cap)"
-            g.si_cond = lv + ".cap"
+            # (the read comes before this loop: it names the list as it was there, not the header
+            # this loop holds for its pushes, hdr_hold)
+            var at_read = lv + ""
+            if v in g.hh_back: at_read = g.hh_back[v].split("\n")[0]
+            g.si_cond = at_read + ".cap"
             si_mine = false
         emit(&g, "if (!" + lv + ".cap) VU_PRESIZE_L_Int(" + lv + ", " + hint + ");")
   # (a copy of the loop that takes nothing gives back what the read decoded, if another copy's
@@ -12170,6 +12180,13 @@ fn s_each(var g: G, n: Node) -> Bool:
   var lct = ct(g, t)
   if nlw != "": lct = "vu_nl"
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
+  # (the elements' address read once, as the length is: the list can't change while the loop borrows
+  # it, but the C compiler read it through the header again on every pass after a store it couldn't
+  # tell apart from it. bench/field's billiards, its neighbors loop: 236.1M instructions to 233.8M)
+  var dp = ""
+  if not is_map and nlw == "":
+    dp = tmp(&g)
+    emit(&g, "__typeof__(" + lp + "->data) " + dp + " = " + lp + "->data;")
   # (trees the body searches, laid out for it first when that pays: tree_layout)
   tree_layout(&g, n, "0", ln)
   # (room for the body's pushes made first: presize; a map's removed entries skip the body)
@@ -12242,7 +12259,7 @@ fn s_each(var g: G, n: Node) -> Bool:
       emit(&g, "int64_t " + ev + " = vu_nat" + rf + "(" + lp + "->p, " + nlw + ", " + ix + "); int64_t *" + vc + " = &" + ev + ";")
       rep_note(&g, n.kids[0].name + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
     else:
-      emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+      emit(&g, ct(g, et) + " *" + vc + " = &" + dp + "[" + ix + "];")
       # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)
       if et == "Str" and not n.flag and g.loops.len == 1 and not g.par_on:
         let pm = each_str_prefetch(g, n.kids[1], en)
