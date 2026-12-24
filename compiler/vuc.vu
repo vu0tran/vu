@@ -5470,6 +5470,7 @@ type G:
   ctx: Ctx
   ro: [Shared[GRo]] = []   # (one: see GRo)
   hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
+  hh_on: {Int: Bool} = {}    # a list some loop around this point holds already (hdr_hold): a loop inside uses that header
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
   opfns: {Str: Str} = {}       # operators on types: "add|V|V" (or "neg|V") -> the function
   pscan_on: Bool = false
@@ -19458,6 +19459,7 @@ fn stmt(var g: G, n: Node) -> Bool:
         for t in g.hh_back[h.v].split("\n"): emit(&g, t + " = " + g.vars[h.v].cname + ";")
       g.vars[h.v].cname = h.cname + ""
       g.vars[h.v].ptr = h.ptr
+      g.hh_on.remove(h.v)
       if h.back != "": g.hh_back[h.v] = h.back + ""
       else: g.hh_back.remove(h.v)
     if wrap: close(&g)
@@ -19496,6 +19498,10 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     if v < 0: continue
     let vk = g.vars[v].kind + ""
     if not (vk == "local" or vk == "param" or vk == "ref" or vk == "view") or g.vars[v].bits or g.vars[v].nlw != "" or g.vars[v].rgn != "" or g.vars[v].vrh != "" or g.vars[v].take != 0: continue
+    # (a loop around this one holds it already: that header is a local nothing else can reach, and a
+    # copy of it made at every entry to this loop was 3 words moved for nothing: bench/field's picker
+    # copied its grid's header at each of its 4-step loops, once per cell visited)
+    if v in g.hh_on: continue
     let ty = g.vars[v].ty + ""
     if tkind(g, ty) != "list": continue
     let el = inner_of(ty)
@@ -19511,6 +19517,7 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     if name in pushed: g.hh_back[v] = lv + ("\n" + prev if prev != "" else "")
     g.vars[v].cname = t
     g.vars[v].ptr = false
+    g.hh_on[v] = true
   return held
 
 # (a name as the list of an index or of .len is a use that keeps its header; any other mention, or

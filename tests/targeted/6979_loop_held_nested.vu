@@ -1,0 +1,47 @@
+# attack: a loop inside one that already holds a list's header uses that header instead of a copy of its own: three loops deep, the inner ones pushing to lists the outer ones hold and reading lengths the pushes changed, a held list passed to a function between pushes, a list of lists pushed to and walked
+# expect: output 763 531853269 356 464325 11997 21
+fn tail_sum(q: [Int], from: Int) -> Int:
+  var t = 0
+  for i in from..q.len: t += q[i]
+  return t
+
+fn main():
+  var grid: [Int] = []
+  for i in 0..400: grid.push((i * 37 + 11) % 9)
+  var q: [Int] = []
+  var marks: [Bool] = []
+  for i in 0..400: marks.push(false)
+  var rows: [[Int]] = []
+  var total = 0
+  var calls = 0
+  for round in 0..6:
+    var read = q.len
+    q.push(round * 17 % 400)
+    # the outer loops hold grid, q and marks; the inner ones push to q and rows, and read lengths the
+    # pushes of a loop further in have changed
+    while read < q.len and q.len < 900:
+      let k = q[read]
+      read += 1
+      for step in [-20, 20, -1, 1]:
+        let next = k + step
+        if next < 0 or next >= grid.len: continue
+        if grid[next] == 0 or marks[next]: continue
+        marks[next] = true
+        q.push(next)
+        var d = 0
+        while d < grid[next] % 3:
+          q.push((next * 3 + d) % 400)
+          d += 1
+        total += q.len
+      if read % 50 == 0:
+        calls += tail_sum(q, q.len - 3)
+        rows.push([q.len, read])
+    for r in 0..rows.len:
+      for c in 0..rows[r].len: total += rows[r][c] * (round + 1)
+    rows.push([round])
+  var h = 0
+  for x in q: h = (h * 31 + x) % 1000000007
+  var m = 0
+  for b in marks:
+    if b: m += 1
+  print("{q.len} {h} {m} {total} {calls} {rows.len}")

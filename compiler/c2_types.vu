@@ -242,6 +242,7 @@ type G:
   ctx: Ctx
   ro: [Shared[GRo]] = []   # (one: see GRo)
   hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
+  hh_on: {Int: Bool} = {}    # a list some loop around this point holds already (hdr_hold): a loop inside uses that header
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
   opfns: {Str: Str} = {}       # operators on types: "add|V|V" (or "neg|V") -> the function
   pscan_on: Bool = false
