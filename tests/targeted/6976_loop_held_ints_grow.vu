@@ -1,0 +1,40 @@
+# attack: lists that grow inside a loop that holds their header (an [Int] var parameter, an [Int], a [Bool], a list of lists): an index in range only because of the loop's own pushes reads the new element, and one past them fails with the grown length
+# expect: panic index 23 out of bounds for a list of length 23
+# a held list's length after pushes in the loop: an index that is in range only because of them, and
+# one past them
+fn fill(var out: [Int], n: Int) -> Int:
+  var i = 0
+  var got = 0
+  while i < n:
+    out.push(i * i)
+    got += out[out.len - 1] + out[i]
+    i += 1
+  return got
+
+fn main():
+  var xs: [Int] = []
+  let a = fill(&xs, 50)
+  var ys = [7]
+  var j = 0
+  var b = 0
+  while j < 20:
+    ys.push(ys[j] + j)
+    b += ys[j + 1]
+    j += 1
+  var flags: [Bool] = [true]
+  var c = 0
+  for i in 0..12:
+    flags.push(not flags[i])
+    if flags[i + 1]: c += i
+  var rows: [[Int]] = [[1]]
+  var d = 0
+  for i in 0..6:
+    rows.push([i, i + 1])
+    rows[i].push(rows[i + 1][1])
+    d += rows[i].len + rows[i][rows[i].len - 1]
+  print("{a} {xs.len} {b} {ys.len} {c} {flags.len} {d} {rows.len}")
+  var z = 0
+  for i in 0..5:
+    ys.push(i)
+    z += ys[ys.len + i - 1]
+  print("{z}")
