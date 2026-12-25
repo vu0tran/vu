@@ -1,0 +1,31 @@
+# Such a list filled, read by its loop (which narrows it to a byte an element: a sum of products),
+# and emptied before the read: it has a buffer and is no longer at 8 bytes, so nothing is decoded
+# early and the words are pushed one at a time.
+fn main(os: Os) throws:
+  var a: [Int] = []
+  for k in 0..40: a.push(k * 37 % 200 - 100)
+  var out = [0] * 3
+  for j in 0..3:
+    var sum = 0
+    for i in 0..38: sum += a[j + i] * a[i]
+    out[j] = sum
+  var p = 0
+  for j in 0..3: p = (p * 31 + out[j] % 1000003 + 1000003) % 1000000007
+  while a.len > 0: a.pop()
+  let text = os.read_stdin()?
+  for s in text.split(): a.push(int(s)?)
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003 + 1000003) % 1000000007
+  var first = 0
+  var last = 0
+  if a.len > 0:
+    first = a[0]
+    last = a[a.len - 1]
+  let n = a.len
+  for j in 0..3:
+    var sum = 0
+    for i in 0..n: sum = (sum + a[i] % 1000 * (j + 1)) % 1000003
+    out[j] = sum
+  var r = 0
+  for j in 0..3: r = (r * 31 + out[j] + 1000003) % 1000000007
+  print("{a.len} {h} {first} {last} {text.len} {r} {p}")

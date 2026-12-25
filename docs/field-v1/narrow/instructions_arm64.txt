@@ -1,0 +1,18 @@
+# bench/field development cases: instructions, one thread (VU_THREADS=1)
+# Linux ARM64, clang 18 -O3, callgrind; before = the index round's compiler (97b2b1530), now = this branch's
+# case | before | now | Rust | outputs against Rust's
+transit | 135942031 | 135941412 | 157656366 | same
+sheet | 433946879 | 433946273 | 456875476 | same
+buildplan | 252978526 | 252977931 | 304509067 | same
+dispatch | 260694953 | 260694360 | 291580055 | same
+classify | 424679390 | 220352404 | 419715671 | same
+picker | 416721451 | 416720861 | 447640059 | same
+billiards | 141230357 | 141229762 | 143715949 | same
+arena | 60550706 | 60550100 | 105808375 | same
+edgecache | 47806894 | 47806299 | 112201587 | same
+editor | 29670662 | 29670072 | 58023148 | same
+inventory | 181473549 | 181445383 | 298014833 | same
+motion | 187065722 | 187065132 | 261639506 | same
+pack | 142606330 | 142705351 | 233835300 | same
+segments | 58323498 | 58320605 | 81315359 | same
+track | 477413165 | 477412559 | 763155828 | same

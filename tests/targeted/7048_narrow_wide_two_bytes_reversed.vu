@@ -1,0 +1,30 @@
+# attack: the narrow list at 2 bytes an element, first in the product, runs of 21 (two steps of 8 and 5 left), taken from a sum that doesn't start at 0, the other list's values of both signs up to millions
+# expect: output 399601517
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let d = v("13")
+  let h = v("21")
+  let c = v("5")
+  let rows = v("400")
+  let span = v("60000")
+  var a: [Int] = []
+  var x = v("7")
+  for k in 0..d * h + h * c + d * rows:
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 65536 % span - 30000)
+  let layer = d * h
+  let input = d * h + h * c
+  var hidden = [0] * h
+  var total = 0
+  for row in 0..rows:
+    for j in 0..h:
+      var sum = 0
+      for i in 0..d: sum += a[j * d + i] * a[input + row * d + i]
+      hidden[j] = abs(sum) / 4096 - 5000
+    for j in 0..c:
+      var sum = v("5")
+      for i in 0..h: sum -= a[layer + j * h + i] * hidden[i]
+      total = (total * 31 + abs(sum) % 1000003) % 1000000007
+  print("{total}")

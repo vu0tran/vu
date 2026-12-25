@@ -7,6 +7,81 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Lists read in runs, kept narrow under loops worth threads
+
+A big `[Int]` whose values fit was already kept at 1, 2 or 4 bytes an element, but not one read by a
+loop whose passes go to threads: its chunks take the list by value, at a width that must not change
+under them. Now such a list is kept narrow too when the loop reads it in runs (`a[p + i]` for `i` the
+counter of a range loop inside), and a sum of products over two such runs (`sum += w[p + i] * x[q + i]`)
+is one call of a kernel in the runtime that reads 16 elements a step at a byte each, or 8 at two.
+Rust reads the 8 bytes an `i64` is. Measured on bench/field's 15 development applications against the
+index round (`97b2b1530`); the report, the attack programs, the cost programs and the two model tests
+are in [docs/field-v1/narrow](docs/field-v1/narrow/README.md).
+
+- **One width a loop.** Before the nest, every such list it reads is brought to 1, 2 or 8 bytes, the
+  same for all, and the nest has a copy for each: three copies whatever the number of lists (four for
+  each list made 16 copies for two lists and a binary of 521 KB where 108 KB does).
+- **Looked at where the loop starts**, not as it is filled, and only when the nest reads some run on
+  more than one pass (weights read again for every row); one read in sums of products whatever its
+  size, any other from 2^20 elements. A list whose elements are read once stays at 8 bytes.
+- **The kernel** (`vu_ndot`) replaces the loop copy that has already shown its indexes in range and
+  its sums within an Int; when that can't be shown the loop runs as written, and stops where and how
+  it did.
+- On x86-64 the kernel is built on `pmaddwd`: 16 elements a step with AVX2, 8 without, at either
+  width. The portable loops the first build had there gained nothing with AVX2 (clang widened every
+  product to a 64-bit lane, 4 a step, which is what an 8-byte list gets).
+- **8 bytes times narrow** (`vu_vf_dotn`): a second layer's `sum += hidden[i] * a[q + i]`, an ordinary
+  list's elements times the narrow list's, reads 8 a step and keeps the bound that shows whether
+  its 32-bit products were enough, as the 8-byte kernel does. The first build read these one checked
+  product at a time, slower than before the round.
+- Such a list is filled as a plain list is, and takes the Ints `os.read_stdin()` decoded while the
+  input arrived; the first build pushed one word at a time after the last byte was in.
+- The 8-byte loop copy of a list that may be narrow now uses the vectorized sum of products a plain
+  list's loop does.
+
+Instructions on Linux ARM64 (clang 18, one thread, callgrind), every output the same as Rust's:
+classify 424.7M to 220.4M (-48.1%; Rust 419.7M; 282.4M with the first kernel alone, 224.5M with the
+8-bytes-times-narrow one); the other fourteen within 0.07%. Vu now runs fewer instructions than Rust
+on all fifteen.
+
+On CI (`bench-field.yml` against the round before, 15 trials a case, medians; `docs/field-v1/narrow/ci`):
+CPU time, geometric mean of the fifteen, -3.6% on macOS (Apple M1), -4.4% on Linux ARM64 (Neoverse N2),
+-3.0% on Linux x86-64 (Xeon 6975P-C); classify -33.3%, -44.1% and -19.8% (wall -24.8%, -43.7%, -18.6%);
+Vu's CPU time over Rust's 0.699, 0.731 and 0.744 (0.725, 0.764, 0.767 before). The other fourteen run
+the same instructions within 0.2%, and their times moved by runner noise in both directions. The first
+two runs showed three things the ARM64 instruction counts had not, each fixed before the last: no gain
+on x86-64 (classify +13.6% CPU with the portable loops; the `pmaddwd` kernel), the second layer's
+products made one at a time (`vu_vf_dotn`), and less CPU for the same wall time on macOS (CPU -25.0%,
+wall +1.1%, context switches 1,324 to 2,899: the list was filled after the whole input was in; it
+takes the Ints decoded as the input arrives now). Vu is not ahead of Rust on every processor the
+runners drew: dispatch takes 1.04 of Rust's CPU time on the Neoverse N2 (1.09 before; 0.91 on a
+Neoverse V3) and transit 1.05 on the Xeon (1.06 before; 0.57 on an EPYC 7763); this round touches
+neither.
+
+What it costs, measured on 19 programs made to find it (`docs/field-v1/narrow/attack/cost`): two lose,
+9.7% and 12.6% more instructions, both a list of a million bytes with one value of 2^40 at its end,
+each element read twice (the scan reads the whole list and can't narrow it); one runs 1.0% more
+(20,000 lists of 96 elements); sixteen gain up to 53.5% or stay within 0.2%. The first version
+looked at these lists as they were filled and lost up to 62% on the same programs. Code grows where
+the nest is copied: classify's text by 45% (58.0 KB to 84.0 KB on Linux ARM64); the other fourteen
+cases by at most 320 bytes.
+
+Attack: seven rounds of up to 64 programs on 208 inputs, each built by the baseline compiler and
+twice by this one (as it is, and looking at lists from 16 elements on) and run on four threads and
+on one: the same output, exit code and panic every time, in every round. The runtime's kernels
+(every form, the x86-64 ones under Rosetta), scan and narrowing each agree with a
+one-element-at-a-time model on millions of random cases under ASan and UBSan, and the model tests
+catch the 30 defects planted in them (a 31st changed nothing: the loop it cut short has a tail that
+does the same). Targeted tests 7028 to 7053, each with the line a Python model computes; clean under
+ASan, UBSan and LeakSanitizer, no C warnings on ARM64 or for x86-64, and eleven of them three times
+each under ThreadSanitizer. Four more programs in the stdin suite (6,638 runs against its model,
+plain and under the sanitizers, 0 failed). What the measuring found is in the report: no wrong
+output in any round, and three slowdowns that the ARM64 instruction counts didn't show and CI's
+runners did. My own test mistakes (lists too small to be looked at in the first two rounds, lists
+that got a fixed width from a literal modulus, twelve round-6 programs of which nine never reached
+the kernel they were for, a model that took `%` as Python does, a ThreadSanitizer run that stopped
+on a wrong suppressions path) are there too; they are not counted as findings.
+
 ## Indexes read from a list
 
 A loop that indexes one list with values it reads from another (`dist[a[p]]`, `for w in adj[u]:

@@ -139,7 +139,9 @@ fn nl_place(var g: G, e: Node, b: Place, i: Str) -> Place:
     sfx = "k"
   # (an unsigned width, read by vu_natf: nl_sz)
   if nl_sz(w) != w: sfx = "f"
-  rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
+  # (one looked at where a loop that reads it in runs starts, nl_versions: that loop has no copy for 4)
+  if g.vars[b.root].nlrun: rep_note(&g, node_desc(e.kids[0]) + " is kept narrow, looked at where a loop that reads it in runs starts: 1, 2 or 8 bytes an element, as its values need")
+  else: rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
   if e.id in g.plain_idx:
     var at = g.plain_idx[e.id] + ""
     if at == "*": at = i + ""
@@ -272,8 +274,8 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
   # (an [Int] kept at a fixed width, which a par loop's passes only read, nl_par_reads: its element read
   # as nl_place reads it, unchecked when the loop's check before its threads start passed)
   if g.vars[v].nlw != "":
-    let w = g.vars[v].nlw + ""
-    if not nl_const(w): err(g, e.line, "internal error: a par loop reads a list kept narrow")
+    let w = nl_wv(g, v)
+    if not nl_one(w): err(g, e.line, "internal error: a par loop reads a list kept narrow")
     let rf = "f" if nl_sz(w) != w else ""
     return Place(true, pv, "(" + g.par_ok + " ? vu_nat" + rf + "((" + l + ").p, " + w + ", " + ix + ") : vu_nget" + rf + "(&" + l + ", " + w + ", " + ix + ", {lnc(e.line)}))", "Int", false, false, "", "", w, l, ix, false, "")
   if g.par_row: return Place(true, pv, "(" + l + ").data[" + ix + "]", inner_of(vty), false, false)

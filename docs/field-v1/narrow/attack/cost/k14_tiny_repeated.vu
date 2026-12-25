@@ -1,0 +1,25 @@
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn solve(seed: Int, d: Int, h: Int, span: Int) -> Int:
+  var a: [Int] = []
+  var x = seed
+  for k in 0..d * h + d:
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 256 % span - 128)
+  var out = [0] * h
+  for j in 0..h:
+    var sum = 0
+    for i in 0..d: sum += a[j * d + i] * a[d * h + i]
+    out[j] = sum
+  var t = 0
+  for j in 0..h: t = (t * 31 + abs(out[j])) % 1000000007
+  return t
+
+fn main():
+  let d = v("16")
+  let h = v("5")
+  let span = v("256")
+  var total = 0
+  for s in 0..20000: total = (total + solve(s, d, h, span)) % 1000000007
+  print("{total}")

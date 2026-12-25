@@ -5869,7 +5869,8 @@ VU_SORT_FN(vu_sort_f64, double, VU_LT_F64, vu_key_f64, 8)
    elements take 1, 2, 4 or 8 bytes, the fewest that hold every value, chosen as it runs; a scan or a
    sort of a big list then reads 2 to 8 times less memory. Values never alias, so nothing else can
    see the buffer: its layout is the list's own business. The width is a local of its own (w: log2 of
-   the bytes; 4 is 8 bytes too, for a list that won't be looked at again), passed in and returned, so
+   the bytes; 4 is 8 bytes too, for a list that won't be looked at again, and 5 for one looked at only
+   where a loop that reads it in runs starts, vu_nl_look_now), passed in and returned, so
    it stays a plain value the C compiler can follow; the compiler makes a loop's copies by the widths
    of the lists it names (nl_versions). A list starts at 8 bytes and is looked at once, when it has
    VU_NL_MIN elements (after a loop that pushed it there, or as a push takes it there in a loop's
@@ -5896,6 +5897,246 @@ static inline __attribute__((always_inline)) int64_t vu_nat(const void *p, unsig
     case 2: return ((const int32_t *)p)[i];
     default: return ((const int64_t *)p)[i];
     }
+}
+/* The sum of a[i] * b[i] over n elements of two [Int]s kept at 1 or 2 bytes an element (vu_nl at
+   width wa, wb: 0 or 1), for a loop whose copy has shown that no partial sum leaves an Int (ndot_code
+   in the compiler). The elements are read at the size they are stored, 16 or 8 at a time; the same
+   loop over 8-byte elements goes 2 at a time, and most machines have no 64-bit multiply for it.
+   Bytes: a product is at most 2^14, kept in 16 bits and added into 32-bit lanes, two a step, so 2^14
+   steps stay within 2^29 a lane. Two bytes times two can pass 2^30: added into 64-bit lanes.
+   (classify of bench/field, 48 elements a call: 92 instructions a call with the plain loop, which
+   clang makes 32 at a time with an 8-wide loop after it, and about 45 with this)
+   Inlined where the C compiler chooses, the widths constants at each call: as one function for each
+   pair of widths, never inlined, classify ran 6% more instructions (304.9M for 287.6M), and a
+   program with 120 calls was no smaller (521 KB either way: its size was the loop's copies). */
+static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsigned wb, int64_t n) {
+    int64_t sum = 0, i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef int8_t B16 __attribute__((vector_size(16)));
+    typedef int8_t B8 __attribute__((vector_size(8)));
+    typedef int16_t H8 __attribute__((vector_size(16)));
+    typedef int32_t W4 __attribute__((vector_size(16)));
+    typedef int64_t D2 __attribute__((vector_size(16)));
+    if (wa == 0 && wb == 0) {
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (n - i >= 16) {
+            int64_t m = (n - i) & ~(int64_t)15;
+            if (m > 16 * 16384) m = 16 * 16384;
+            W4 acc = {0,0,0,0}, acc2 = {0,0,0,0};
+            for (int64_t e = i + m; i < e; i += 16) {
+                B16 x, y;
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                H8 pl = __builtin_convertvector(__builtin_shufflevector(x, x, 0,1,2,3,4,5,6,7), H8) * __builtin_convertvector(__builtin_shufflevector(y, y, 0,1,2,3,4,5,6,7), H8);
+                H8 ph = __builtin_convertvector(__builtin_shufflevector(x, x, 8,9,10,11,12,13,14,15), H8) * __builtin_convertvector(__builtin_shufflevector(y, y, 8,9,10,11,12,13,14,15), H8);
+                acc += __builtin_convertvector(__builtin_shufflevector(pl, pl, 0,1,2,3), W4);
+                acc2 += __builtin_convertvector(__builtin_shufflevector(pl, pl, 4,5,6,7), W4);
+                acc += __builtin_convertvector(__builtin_shufflevector(ph, ph, 0,1,2,3), W4);
+                acc2 += __builtin_convertvector(__builtin_shufflevector(ph, ph, 4,5,6,7), W4);
+            }
+            acc += acc2;
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3];
+        }
+    } else {
+        D2 acc = {0,0}, acc2 = {0,0};
+        for (; i + 8 <= n; i += 8) {
+            H8 x, y;
+            if (wa == 0) { B8 t; memcpy(&t, (const int8_t *)pa + i, 8); x = __builtin_convertvector(t, H8); }
+            else memcpy(&x, (const int16_t *)pa + i, 16);
+            if (wb == 0) { B8 t; memcpy(&t, (const int8_t *)pb + i, 8); y = __builtin_convertvector(t, H8); }
+            else memcpy(&y, (const int16_t *)pb + i, 16);
+            W4 pl = __builtin_convertvector(__builtin_shufflevector(x, x, 0,1,2,3), W4) * __builtin_convertvector(__builtin_shufflevector(y, y, 0,1,2,3), W4);
+            W4 ph = __builtin_convertvector(__builtin_shufflevector(x, x, 4,5,6,7), W4) * __builtin_convertvector(__builtin_shufflevector(y, y, 4,5,6,7), W4);
+            acc += __builtin_convertvector(__builtin_shufflevector(pl, pl, 0,1), D2);
+            acc2 += __builtin_convertvector(__builtin_shufflevector(pl, pl, 2,3), D2);
+            acc += __builtin_convertvector(__builtin_shufflevector(ph, ph, 0,1), D2);
+            acc2 += __builtin_convertvector(__builtin_shufflevector(ph, ph, 2,3), D2);
+        }
+        acc += acc2;
+        sum = acc[0] + acc[1];
+    }
+    /* (what's left, under 16 or 8 elements) */
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+#elif defined(__SSE2__) && (defined(__clang__) || __GNUC__ >= 9)
+    /* x86-64: pmaddwd multiplies 16-bit elements and adds each product to its neighbour's, 32 bits a
+       pair, 16 elements a step with AVX2 and 8 without. (Left to itself the C compiler multiplies in
+       64-bit lanes, 4 a step with AVX2: no faster than a list of 8-byte elements. The loops are
+       not unrolled: this is in every loop that calls it, and a step is 16 elements already.) */
+    typedef int8_t XB16 __attribute__((vector_size(16)));
+    typedef int16_t XH8 __attribute__((vector_size(16)));
+    typedef int16_t XH16 __attribute__((vector_size(32)));
+    typedef uint32_t XU4 __attribute__((vector_size(16)));
+    typedef uint64_t XQ2 __attribute__((vector_size(16)));
+#if !defined(__AVX2__)
+    typedef int32_t XW4 __attribute__((vector_size(16)));
+#else
+    typedef int32_t XW8 __attribute__((vector_size(32)));
+    typedef uint32_t XU8 __attribute__((vector_size(32)));
+    typedef uint64_t XQ4 __attribute__((vector_size(32)));
+#endif
+    if (wa == 0 && wb == 0) {
+        /* (bytes: a pair's sum is at most 2^15, so 2^13 steps stay within 32 bits in each lane) */
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (n - i >= 16) {
+            int64_t m = (n - i) & ~(int64_t)15;
+            if (m > 16 * 8192) m = 16 * 8192;
+#if defined(__AVX2__)
+            XW8 acc = {0,0,0,0,0,0,0,0};
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int64_t e = i + m; i < e; i += 16) {
+                XB16 x, y;
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                acc += (XW8)__builtin_ia32_pmaddwd256(__builtin_convertvector(x, XH16), __builtin_convertvector(y, XH16));
+            }
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+#else
+            XW4 acc = {0,0,0,0}, acc2 = {0,0,0,0};
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int64_t e = i + m; i < e; i += 16) {
+                XB16 x, y;
+                XH8 xs[2], ys[2];
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                XH16 xw = __builtin_convertvector(x, XH16), yw = __builtin_convertvector(y, XH16);
+                memcpy(xs, &xw, 32); memcpy(ys, &yw, 32);
+                acc += (XW4)__builtin_ia32_pmaddwd128(xs[0], ys[0]);
+                acc2 += (XW4)__builtin_ia32_pmaddwd128(xs[1], ys[1]);
+            }
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3] + acc2[0] + acc2[1] + acc2[2] + acc2[3];
+#endif
+        }
+    } else {
+        /* A pair's sum is from -2 * 32768 * 32767 to 2^31, the one sum that 32 signed bits don't hold
+           (four elements of -32768: pmaddwd gives it as the bits of -2^31, which nothing else gives).
+           With 0x7FFF0000 added it is from 0 to under 2^32 whatever the elements, so each is added as
+           an unsigned 32 bits, the even ones and the odd ones of a step in their own 64-bit lanes, and
+           what was added to them comes off the total. */
+        uint64_t u = 0, pairs = 0;
+#if defined(__AVX2__)
+        if (n - i >= 16) {
+            XQ4 ev = {0,0,0,0}, od = {0,0,0,0};
+            int64_t i0 = i;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (; n - i >= 16; i += 16) {
+                XH16 x, y;
+                if (wa == 0) { XB16 t; memcpy(&t, (const int8_t *)pa + i, 16); x = __builtin_convertvector(t, XH16); }
+                else memcpy(&x, (const int16_t *)pa + i, 32);
+                if (wb == 0) { XB16 t; memcpy(&t, (const int8_t *)pb + i, 16); y = __builtin_convertvector(t, XH16); }
+                else memcpy(&y, (const int16_t *)pb + i, 32);
+                XQ4 q = (XQ4)((XU8)__builtin_ia32_pmaddwd256(x, y) + 0x7FFF0000u);
+                ev += q & 0xFFFFFFFFu;
+                od += q >> 32;
+            }
+            ev += od;
+            u += ev[0] + ev[1] + ev[2] + ev[3];
+            pairs += (uint64_t)(i - i0) >> 1;
+        }
+#endif
+        if (n - i >= 8) {
+            XQ2 ev = {0,0}, od = {0,0};
+            int64_t i0 = i;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (; n - i >= 8; i += 8) {
+                XH8 x, y;
+                if (wa == 0) { XB16 t = {0}; memcpy(&t, (const int8_t *)pa + i, 8); XH16 w = __builtin_convertvector(t, XH16); memcpy(&x, &w, 16); }
+                else memcpy(&x, (const int16_t *)pa + i, 16);
+                if (wb == 0) { XB16 t = {0}; memcpy(&t, (const int8_t *)pb + i, 8); XH16 w = __builtin_convertvector(t, XH16); memcpy(&y, &w, 16); }
+                else memcpy(&y, (const int16_t *)pb + i, 16);
+                XQ2 q = (XQ2)((XU4)__builtin_ia32_pmaddwd128(x, y) + 0x7FFF0000u);
+                ev += q & 0xFFFFFFFFu;
+                od += q >> 32;
+            }
+            ev += od;
+            u += ev[0] + ev[1];
+            pairs += (uint64_t)(i - i0) >> 1;
+        }
+        sum = (int64_t)(u - pairs * UINT64_C(0x7FFF0000));
+    }
+    /* (what's left, under 16 or 8 elements) */
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+#else
+    if (wa == 0 && wb == 0) {
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (i < n) {
+            int64_t m = n - i < 32768 ? n - i : 32768;   /* 2^15 products of at most 2^14: within 32 bits */
+            int32_t s = 0;
+            for (int64_t e = i + m; i < e; i++) s += (int32_t)((int16_t)a[i] * (int16_t)b[i]);
+            sum += s;
+        }
+    } else {
+        for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+    }
+#endif
+    return sum;
+}
+/* As vu_vf_dot (a tried sum of products, added modulo 2^64, with the OR that bounds every operand's
+   magnitude), for one list at 8 bytes an element and one kept at 1 or 2 (wb 0 or 1): the narrow
+   list's elements are read at the size they are stored. Its magnitudes go into the bound as the
+   most that size holds where they are read 8 at a time (a bound over theirs is one the caller's
+   test can use: it only has to be no less than any operand). */
+static inline uint64_t vu_vf_dotn(const int64_t *a, const void *pb, unsigned wb, int64_t n, uint64_t *bound) {
+    uint64_t sum = 0;
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint64_t U2 __attribute__((vector_size(16)));
+    typedef int64_t I2 __attribute__((vector_size(16)));
+    typedef int32_t I4 __attribute__((vector_size(16)));
+    typedef int16_t H8 __attribute__((vector_size(16)));
+    typedef int8_t B8 __attribute__((vector_size(8)));
+    if (n >= 8) {
+        U2 acc = {0,0}, bits = {0,0};
+        U2 acc2 = {0,0}, bits2 = {0,0};
+        for (; i <= n - 8; i += 8) {
+            H8 h;
+            if (wb == 0) { B8 t; memcpy(&t, (const int8_t *)pb + i, 8); h = __builtin_convertvector(t, H8); }
+            else memcpy(&h, (const int16_t *)pb + i, 16);
+            I4 q0 = __builtin_convertvector(__builtin_shufflevector(h, h, 0,1,2,3), I4);
+            I4 q1 = __builtin_convertvector(__builtin_shufflevector(h, h, 4,5,6,7), I4);
+            for (int j = 0; j < 8; j += 4) {
+                U2 x, y;
+                memcpy(&x, a+i+j, 16); memcpy(&y, a+i+j+2, 16);
+                U2 sx = -(x >> 63), sy = -(y >> 63);
+                U2 mag = ((x ^ sx) - sx) | ((y ^ sy) - sy);
+                I4 p = __builtin_shufflevector((I4)x, (I4)y, 0,2,4,6);
+                I4 q = j == 0 ? q0 : q1;
+                I2 pl = __builtin_convertvector(__builtin_shufflevector(p,p,0,1), I2);
+                I2 ph = __builtin_convertvector(__builtin_shufflevector(p,p,2,3), I2);
+                I2 ql = __builtin_convertvector(__builtin_shufflevector(q,q,0,1), I2);
+                I2 qh = __builtin_convertvector(__builtin_shufflevector(q,q,2,3), I2);
+                U2 product = (U2)(pl * ql) + (U2)(ph * qh);
+                if (j == 0) { bits |= mag; acc += product; }
+                else { bits2 |= mag; acc2 += product; }
+            }
+        }
+        bits |= bits2;
+        acc += acc2;
+        sum = acc[0] + acc[1];
+        *bound |= bits[0] | bits[1] | (wb == 0 ? 0x80u : 0x8000u);
+    }
+    /* At most seven elements remain. */
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], vu_nat(pb, wb, i), bound);
+#else
+    /* (a loop for each size, so the C compiler vectorizes it whether or not it makes this inline) */
+    if (wb == 0) {
+        const int8_t *b = (const int8_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    } else {
+        const int16_t *b = (const int16_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    }
+#endif
+    return sum;
 }
 /* vu_ebox for an [Int] kept narrow, at width w (log2 of its bytes): below 8 bytes a width's own range
    may already be inside lo..hi, and no element is read */
@@ -6020,15 +6261,25 @@ static inline __attribute__((always_inline)) unsigned vu_nset(vu_nl *l, unsigned
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nset_u(l, w, i, v);
 }
-/* The fewest bytes that hold all of n 8-byte values (3: 8): stops at the first block that needs 8. */
-static unsigned vu_nl_span(const int64_t *s, int64_t n) {
-    int64_t lo = 0, hi = 0;
+/* The fewest bytes that hold all of n 8-byte values (3: 8), or most if some value needs that or more. */
+static unsigned vu_nl_span(const int64_t *s, int64_t n, unsigned most) {
+    /* (x ^ (x >> 63) is x, or ~x for a negative one: under 2^7 for what a signed byte holds, under
+       2^15 and 2^31 for 2 and 4 bytes; the or of them all has the highest bit of the largest. A shift,
+       an xor and an or an element, which the C compiler does 2 or 4 at a time: a smallest and a
+       largest kept by comparing took 9 instructions an element, a quarter of what a program that
+       reads its list once spends on it) */
+    uint64_t acc = 0;
     for (int64_t i = 0; i < n; i += 1024) {
         int64_t e = n - i < 1024 ? n - i : 1024;
-        for (int64_t j = 0; j < e; j++) { lo = s[i + j] < lo ? s[i + j] : lo; hi = s[i + j] > hi ? s[i + j] : hi; }
-        if (vu_nl_need(lo) == 3 || vu_nl_need(hi) == 3) return 3;
+        uint64_t a = 0;
+        for (int64_t j = 0; j < e; j++) { int64_t x = s[i + j]; a |= (uint64_t)(x ^ (x >> 63)); }
+        acc |= a;
+        /* (most: the first width the caller has no use for, 3, or 2 for vu_nl_look12; the scan
+           ends at the first block of 1024 with a value that needs it, so a list of wide values
+           costs one block, and only one whose wide values come late is read to there) */
+        if (acc >> (most >= 3 ? 31 : 15)) return most;
     }
-    return vu_nl_need(lo) > vu_nl_need(hi) ? vu_nl_need(lo) : vu_nl_need(hi);
+    return acc >> 15 ? 2 : acc >> 7 ? 1 : 0;
 }
 /* A push that doesn't fit: the value, or the buffer. A list at 8 bytes growing to VU_NL_MIN elements
    is looked at here, once: if every value (and v) fits in fewer bytes, it goes on that narrow. */
@@ -6043,7 +6294,7 @@ __attribute__((noinline)) VU_ONCE unsigned vu_npush_slow(vu_nl *l, unsigned w, i
         int64_t c = l->cap ? l->cap * 2 : (b >= 2 ? 4 : (int64_t)16 >> b);
         if (w == 3 && c >= VU_NL_MIN) {
             const int64_t *s = (const int64_t *)l->p;
-            unsigned nw = vu_nl_span(s, l->len);
+            unsigned nw = vu_nl_span(s, l->len, 3);
             if (vu_nl_need(v) > nw) nw = vu_nl_need(v);
             if (nw < 3) {
                 void *d = vu_lalloc((size_t)c << nw);
@@ -6129,21 +6380,40 @@ static inline __attribute__((always_inline)) void vu_npush_w(vu_nl *l, int64_t v
    it takes never grows. */
 __attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l);
 #ifndef VU_PART
-__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
+/* (the narrowing itself, for a list whose values all fit width nw, under 3: found by one scan,
+   which vu_nl_look and vu_nl_look12 each do once) */
+static unsigned vu_nl_narrow(vu_nl *l, unsigned nw) {
     int64_t *s = (int64_t *)l->p;
-    unsigned nw = vu_nl_span(s, l->len);
-    if (nw >= 3) return 4;
-    /* (through memcpy: the same bytes are read as one type and written as another) */
+    /* (through memcpy: the same bytes are read as one type and written as another. 32 elements at
+       a time, all read before any is written: element i's new place, i << nw, is never past its
+       old one, i << 3, so a block's 32 << nw bytes end before the next block's elements start, and
+       the C compiler can narrow a block with vector instructions where one element at a time, in
+       place, it could not) */
     char *b = (char *)s;
-    int64_t v;
-    if (nw == 0) for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int8_t t = (int8_t)v; memcpy(b + i, &t, 1); }
-    else if (nw == 1) for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int16_t t = (int16_t)v; memcpy(b + 2 * i, &t, 2); }
-    else for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int32_t t = (int32_t)v; memcpy(b + 4 * i, &t, 4); }
+    int64_t v, i = 0, t[32];
+    if (nw == 0) {
+        int8_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int8_t)t[j]; memcpy(b + i, o, 32); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int8_t x = (int8_t)v; memcpy(b + i, &x, 1); }
+    } else if (nw == 1) {
+        int16_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int16_t)t[j]; memcpy(b + 2 * i, o, 64); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int16_t x = (int16_t)v; memcpy(b + 2 * i, &x, 2); }
+    } else {
+        int32_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int32_t)t[j]; memcpy(b + 4 * i, o, 128); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int32_t x = (int32_t)v; memcpy(b + 4 * i, &x, 4); }
+    }
     /* (the buffer kept whole, now room for more elements: memory never grows here, and the
        allocator sees the sizes a list of 8-byte elements would have; shrinking it in place measured
        a growing peak over repeated builds on macOS, its freed big blocks kept for reuse) */
     l->cap = (l->cap << 3) >> nw;
     return nw;
+}
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
+    unsigned nw = vu_nl_span((const int64_t *)l->p, l->len, 3);
+    if (nw >= 3) return 4;
+    return vu_nl_narrow(l, nw);
 }
 #endif
 /* VU_PRESIZE for an [Int] kept narrow, at its width w (VU_NL_OUT: the list's address isn't passed
@@ -6176,6 +6446,26 @@ static inline __attribute__((always_inline)) unsigned vu_nl_settle(vu_nl *l, uns
             return VU_NL_OUT(l, vu_nl_look(&vu_lc_));
     }
     return l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
+}
+/* A list that loops whose passes go to threads read in runs is looked at where such a loop starts,
+   not as it is filled (nl_versions in the compiler): it starts at width 5, which is 8 bytes an
+   element to everything here, and unlike 3 is not looked at by a push, a presize or vu_nl_settle;
+   so until that loop it is filled as a plain list is. There it is looked at once if it has at least
+   min elements: 1 before a loop that reads it in sums of products, which go 8 or 16 elements a step
+   over 1 or 2 bytes (vu_ndot) and 2 a step over 8, so a small list gains too; VU_NL_MIN otherwise.
+   Narrowed only to 1 or 2 bytes: at 4 the loop would widen it again (its copies are for 1, 2 and
+   8), so it stays at 8 and isn't looked at again (width 4). A list still under min stays as it is,
+   to be looked at when the loop next starts. (3: a list made by [v] * n, small.) */
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look12(vu_nl *l);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look12(vu_nl *l) {
+    unsigned nw = vu_nl_span((const int64_t *)l->p, l->len, 2);
+    if (nw >= 2) return 4;
+    return vu_nl_narrow(l, nw);
+}
+#endif
+static inline __attribute__((always_inline)) unsigned vu_nl_look_now(vu_nl *l, unsigned w, int64_t min) {
+    return (w == 5 || w == 3) && l->len >= min ? VU_NL_OUT(l, vu_nl_look12(&vu_lc_)) : w;
 }
 /* Repeated values have a known range without a sampling pass.
    Pack at 64K elements, retaining the ordinary widening path. */
@@ -9757,6 +10047,10 @@ VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64
 #endif
 #define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (L).data, (L).len, (L).cap, !(RL)); \
     (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
+/* The same for an [Int] that loops read in runs (vu_nl at width 4 or 5, W: 8 bytes an element, and
+   no push looks at it), while it is at that width. */
+#define VU_SINTS_TAKE_NL(SI, L, W, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (int64_t *)(L).p, (L).len, (L).cap, !(RL) && (W) >= 4); \
+    (L).p = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {
     vu_slice_check(s, a, b, line);

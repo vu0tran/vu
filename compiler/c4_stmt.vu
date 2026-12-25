@@ -460,6 +460,10 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   if e.k == "if" and e.op == "parmap" and name in g.nl_fc and e.kids.len == 3 and mentions(e.kids[1], name):
     if not nl_uses(g, e.kids[1], name): return false
     return not nl_par_reads(e.kids[1], name) or nl_par_reads(e.kids[2], name)
+  # (a loop with a parallel form beside it whose passes read a list of this block in runs, one element
+  # after the next, and do nothing else with it: nl_run_form. The copies made of the loop around, one
+  # for each width, nl_versions, give the chunks the list at one width, as one kept at a fixed width)
+  if g.nl_blk and nl_run_form(e, name): return nl_uses(g, e.kids[1], name)
   # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written. The parallel
   # form is picked only when no list it reads is kept narrow, alone_why; a list it writes at its
   # counter isn't kept narrow, so that it can be)
@@ -502,6 +506,139 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
     return true
   for k in e.kids:
     if not nl_uses(g, k, name): return false
+  return true
+
+# Whether e reads name's elements only in runs: name[c] or name[x + c], c the counter of the innermost
+# range loop around the read, which goes up by 1, and x without c: a loop inside reads one element
+# after the next, which the C compiler can do many at a time, more of them the fewer bytes each takes.
+# Nothing else may name the list but name.len. n counts the reads, but for those at top, the counter
+# of the loop whose passes go to threads: one read a pass, which gains nothing from fewer bytes (a
+# list read only so stays at 8 bytes, and the loop isn't copied for its widths: two such lists beside
+# the sums made 16 copies of the loop, 80 chunk functions, and a binary of 537 KB for 90).
+fn nl_run_reads(e: Node, name: Str, ctr: Str, top: Str, var n: Int) -> Bool:
+  if e.k == "name": return e.name != name
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "ref" or e.k == "spawn": return not mentions(e, name)
+  if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
+  if (e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): return false
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and nl_is(e.kids[0], name): return true
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], name):
+    let ix = e.kids[1]
+    if ctr == "": return false
+    if nl_is(ix, ctr):
+      if ctr != top: n += 1
+      return true
+    if ix.k != "bin" or ix.op != "+" or ix.kids.len != 2: return false
+    var xi = 0
+    if nl_is(ix.kids[0], ctr): xi = 1
+    elif not nl_is(ix.kids[1], ctr): return false
+    if mentions(ix.kids[xi], ctr) or mentions(ix.kids[xi], name): return false
+    if ctr != top: n += 1
+    return true
+  if e.k == "range" and e.kids.len == 3 and not e.flag2 and not e.is_par and e.name != "" and e.name2 == "":
+    # (its bounds are read where the loop starts; its body with its counter)
+    if not nl_run_reads(e.kids[0], name, ctr, top, &n) or not nl_run_reads(e.kids[1], name, ctr, top, &n): return false
+    if nl_assigns(e.kids[2], e.name): return nl_run_reads(e.kids[2], name, "", top, &n)
+    return nl_run_reads(e.kids[2], name, e.name, top, &n)
+  if nl_loop(e):
+    for k in e.kids:
+      if not nl_run_reads(k, name, "", top, &n): return false
+    return true
+  for k in e.kids:
+    if not nl_run_reads(k, name, ctr, top, &n): return false
+  return true
+
+# Whether e assigns to the Int named c (c = v, c += v, &c)
+fn nl_assigns(e: Node, c: Str) -> Bool:
+  if e.k == "assign" and e.kids.len > 0 and nl_is(e.kids[0], c): return true
+  if e.k == "ref" and mentions(e, c): return true
+  if (e.k == "lambda" or e.k == "fnstmt") and mentions(e, c): return true
+  for k in e.kids:
+    if nl_assigns(k, c): return true
+  return false
+
+# Whether e is a loop with a parallel form beside it, its passes worth threads (pm_work), that reads
+# name in runs (nl_run_reads) in a loop inside each pass, and whose parallel form only reads it
+fn nl_run_form(e: Node, name: Str) -> Bool:
+  if e.k != "if" or e.op != "parmap" or e.kids.len != 3: return false
+  if not (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find" or e.name2 == "pipe"): return false
+  if has_str(e.names, name) or e.kids[1].k != "block" or e.kids[1].kids.len != 1: return false
+  let lp = pm_loop_of(e)
+  if lp.k != "range" or lp.kids.len == 0 or not mentions(lp, name): return false
+  if not pm_work(lp.kids[lp.kids.len - 1], []) or not has_loop(lp.kids[lp.kids.len - 1]): return false
+  var n = 0
+  if not nl_run_reads(e.kids[1], name, "", lp.name, &n) or n == 0: return false
+  return nl_par_reads(e.kids[1], name) and nl_par_reads(e.kids[2], name) and not mentions(e.kids[0], name)
+
+# Whether some loop of e has a form of nl_run_form for name inside
+fn nl_run_in(e: Node, name: Str) -> Bool:
+  if nl_run_form(e, name): return true
+  for k in e.kids:
+    if nl_run_in(k, name): return true
+  return false
+
+# Whether e holds a loop that is a sum of products of elements, one of them name's: for i in a..b:
+# x += name[..] * ys[..] (or -=). As written, whatever the indexes: what ndot_code may make one call.
+fn nl_dot_in(e: Node, name: Str) -> Bool:
+  if e.k == "range" and e.kids.len == 3 and e.kids[2].kids.len == 1:
+    let st = e.kids[2].kids[0]
+    if st.k == "assign" and (st.op == "+=" or st.op == "-=") and st.kids.len == 2 and st.kids[1].k == "bin" and st.kids[1].op == "*" and st.kids[1].kids.len == 2:
+      let l = st.kids[1].kids[0]
+      let r = st.kids[1].kids[1]
+      if l.k == "index" and r.k == "index" and l.kids.len == 2 and r.kids.len == 2 and (nl_is(l.kids[0], name) or nl_is(r.kids[0], name)): return true
+  for k in e.kids:
+    if nl_dot_in(k, name): return true
+  return false
+
+# Whether loop nest e reads some element of name on more than one pass of a loop: a read name[ix]
+# inside two loops or more of e, e included, whose index is the same on every pass of one that isn't
+# the innermost (ix names neither that loop's counter nor a name declared or assigned in its body). The loop
+# around then reads the same run again: weights read for every row, a row read for every output.
+# ctrs holds the counters of the loops around ("" for a loop without one), decl the names declared
+# under e so far, marks where each loop's own begin in decl.
+fn nl_reuse(e: Node, name: Str, var ctrs: [Str], var marks: [Int], var decl: [Str]) -> Bool:
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], name) and ctrs.len >= 2:
+    let ix = e.kids[1]
+    for li in 0..ctrs.len - 1:
+      var varies = false
+      for part in ctrs[li].split(" "):
+        if part != "" and mentions(ix, part): varies = true
+      for di in marks[li]..decl.len:
+        if mentions(ix, decl[di]): varies = true
+      if not varies: return true
+  if e.k == "let" and e.name != "": decl.push(e.name + "")
+  if e.k == "assign" and e.kids.len > 0 and e.kids[0].k == "name": decl.push(e.kids[0].name + "")
+  let lp = nl_loop(e)
+  if lp:
+    ctrs.push(e.name + " " + e.name2)
+    marks.push(decl.len)
+  var found = false
+  for k in e.kids:
+    if not found and nl_reuse(k, name, &ctrs, &marks, &decl): found = true
+  if lp:
+    ctrs.pop()
+    marks.pop()
+  return found
+
+# Whether some loop with a parallel form beside it, in e, names name
+fn nl_pm_in(e: Node, name: Str) -> Bool:
+  if e.k == "if" and e.op == "parmap": return mentions(e, name)
+  for k in e.kids:
+    if nl_pm_in(k, name): return true
+  return false
+
+# Whether keeping name narrow costs no loop of e its threads. Every loop with a parallel form beside
+# it that names the list only reads it, in both forms (nl_par_reads), and no loop around one changes
+# it (nl_writes): the outermost loop around the form, or the form itself, then gets copies by the
+# list's width (nl_versions), so the chunks read it at one width, as they read a list of 8-byte
+# elements; and a list that gets no copy there is widened to 8 bytes first. Nor is it passed to a
+# function, whose copy for lists kept narrow has no such copies for a parameter.
+fn nl_run_steady(e: Node, name: Str) -> Bool:
+  if e.k == "if" and e.op == "parmap" and mentions(e, name):
+    if e.kids.len != 3 or mentions(e.kids[0], name) or not nl_par_reads(e.kids[1], name) or not nl_par_reads(e.kids[2], name): return false
+  if nl_loop(e) and nl_writes(e, name) and nl_pm_in(e, name): return false
+  if e.k == "call" and nl_passed(e, name): return false
+  for k in e.kids:
+    if not nl_run_steady(k, name): return false
   return true
 
 # Whether e only reads name's elements (name[i], not stored to, nor passed with &) and its length:
@@ -827,6 +964,19 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   var total = 1
   var taken: [Bool] = []
   for _ in vs: taken.push(false)
+  # (the lists kept narrow though a loop with a parallel form beside it, inside, reads them, in runs:
+  # nl_run_steady. One group, brought to one width before the loop, with three copies for all of
+  # them: 1 byte an element, 2, or 8. A copy for each list's own width was 16 copies of the loop for
+  # two such lists, each with its chunk functions: 521 KB of program for 90, 7037_narrow_runs_four_lists.
+  # Nothing is lost to the sums of products: a list of 1 byte against one of 2 is read 8 at a time
+  # either way (vu_ndot), and 4 bytes, like 8, are read by the loop as written. n only reads them.)
+  var runs: [Int] = []
+  for i in 0..vs.len:
+    if g.vars[vs[i]].nlrun and not nl_writes(n, g.vars[vs[i]].name) and nl_pm_in(n, g.vars[vs[i]].name):
+      if budget >= 3: taken[i] = true
+      runs.push(vs[i])
+  let grp = runs.len > 0 and budget >= 3
+  if grp: total = 3
   while total * 4 <= budget:
     var best = -1
     for i in 0..vs.len:
@@ -850,7 +1000,41 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
       emit(&g, "if (" + w + " < 3) " + w + " = vu_nl_widen(&" + var_lv(g, v) + ", " + w + ", 3);")
       g.nl_fix[v] = "3"
       wide.push(v)
-  if chosen.len == 0:
+  # (a list that gets no copies which a loop with a parallel form beside it, inside, reads, and
+  # which is kept narrow all the same, nl_run_steady: at 8 bytes for good before the loop, so that
+  # the chunks have it at one width, as they had before such lists were kept narrow. n only reads it)
+  if not grp:
+    for v in runs:
+      let w = g.vars[v].nlw
+      emit(&g, "if (" + w + " < 3) " + w + " = vu_nl_widen(&" + var_lv(g, v) + ", " + w + ", 3);")
+      g.nl_fix[v] = "3"
+      wide.push(v)
+  else:
+    # (these lists are looked at here, not as they are filled: vu_nl_look_now. Only one the nest
+    # reads more than once, nl_reuse: looking at a list costs about 2 instructions an element and
+    # narrowing it 2 more, which a sum of products gets back in two readings and loses in one (a
+    # program of one reading ran up to 62% more instructions when its list was looked at as it was
+    # filled, and narrowed to 4 bytes only to be widened here). One read in sums of products is
+    # looked at whatever its size, others from VU_NL_MIN elements: at 1 or 2 bytes such a sum reads
+    # 16 or 8 elements a step, vu_ndot, and at 8 bytes 2, so a small list gains what a big one does,
+    # where a plain sum over a small list in cache is no faster narrow.)
+    for v in runs:
+      var ctrs: [Str] = []
+      var marks: [Int] = []
+      var decl: [Str] = []
+      if nl_reuse(n, g.vars[v].name, &ctrs, &marks, &decl):
+        var least = "VU_NL_MIN"
+        if nl_dot_in(n, g.vars[v].name): least = "1"
+        emit(&g, g.vars[v].nlw + " = vu_nl_look_now(&" + var_lv(g, v) + ", " + g.vars[v].nlw + ", " + least + ");")
+    # (the widest decides: any at 4 or 8 bytes, all to 8; else any at 2, all to 2)
+    let m = tmp(&g)
+    emit(&g, "unsigned " + m + " = " + g.vars[runs[0]].nlw + ";")
+    for i in 1..runs.len: emit(&g, "if (" + g.vars[runs[i]].nlw + " > " + m + ") " + m + " = " + g.vars[runs[i]].nlw + ";")
+    for v in runs:
+      let w = g.vars[v].nlw
+      emit(&g, "if (" + m + " >= 2 && " + w + " < 3) " + w + " = vu_nl_widen(&" + var_lv(g, v) + ", " + w + ", 3);")
+      if runs.len > 1: emit(&g, "if (" + m + " == 1 && " + w + " < 1) " + w + " = vu_nl_widen(&" + var_lv(g, v) + ", " + w + ", 1);")
+  if chosen.len == 0 and not grp:
     let cur = g.nl_cur
     g.nl_cur = n.id
     let d0 = stmt(&g, n)
@@ -867,7 +1051,9 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   g.nl_mult = mult * total
   var d = false
   var opened = false
-  if chosen.len < vs.len:
+  var copied = chosen.len
+  if grp: copied += runs.len
+  if copied < vs.len:
     # (first a copy for every list the loop names at 8 bytes, as small lists always are: the loop as
     # it always was, with no list read or stored by its width, wherever the budget ran out)
     var all8: [Str] = []
@@ -889,6 +1075,16 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   for c in 0..total:
     var conds: [Str] = []
     var k = c
+    if grp:
+      # (all of the group are at one width here: the first tells which)
+      let x = k % 3
+      k = k / 3
+      let w0 = g.vars[runs[0]].nlw
+      if x == 0: conds.push(w0 + " >= 3")
+      else: conds.push(w0 + " == {x - 1}")
+      for v in runs:
+        if x == 0: g.nl_fix[v] = "3"
+        else: g.nl_fix[v] = "{x - 1}"
     for i in 0..chosen.len:
       let v = chosen[i]
       let x = k % 4
@@ -915,6 +1111,8 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
     close(&g)
   g.nl_mult = mult
   for v in chosen: g.nl_fix.remove(v)
+  if grp:
+    for v in runs: g.nl_fix.remove(v)
   for v in wide: g.nl_fix.remove(v)
   for v in vs:
     if nl_pushes(n, g.vars[v].name):
@@ -1155,14 +1353,23 @@ fn stmts(var g: G, b: Node) -> Bool:
       if b.kids[i].k == "let" and nl_init(g, b.kids[i]):
         var ok = true
         var fs: [Str] = []
+        # (a list that loops worth threads read in runs: only when no loop around one changes it)
+        var run = not (b.kids[i].name in g.nl_fc)
+        var runs = false
+        for j in i + 1..b.kids.len:
+          if run and not nl_run_steady(b.kids[j], b.kids[i].name): run = false
+        g.nl_blk = run
         for j in i + 1..b.kids.len:
           if ok and not nl_uses(g, b.kids[j], b.kids[i].name):
             ok = false
           if ok: nl_callees(b.kids[j], b.kids[i].name, &fs)
+          if ok and run and nl_run_in(b.kids[j], b.kids[i].name): runs = true
+        g.nl_blk = false
         for f in fs:
           for j in 0..b.kids.len:
             if nl_binds(b.kids[j], f): ok = false
         if ok: g.nl_ok[b.kids[i].id] = true
+        if ok and runs: g.nl_run[b.kids[i].id] = true
     g.nl_fc = {}
     nl_fixed(&g, b)
   # (a let of a lending function's call the rest of the block only reads may be a lent view: vl_let)
@@ -2085,7 +2292,8 @@ fn nl_par_why(g: G, lp: Node) -> Str:
   for nm in names:
     let v = lookup(g, nm)
     if v < 0 or g.vars[v].nlw == "": continue
-    if not nl_const(g.vars[v].nlw): return "it reads " + nm + ", kept narrow"
+    # (one the copy being made has at one width, nl_versions, is read as one kept at a fixed width)
+    if not nl_one(nl_wv(g, v)): return "it reads " + nm + ", kept narrow"
     if not nl_par_reads(lp, nm): return "it changes " + nm + ", kept narrow"
   return ""
 
@@ -2267,6 +2475,13 @@ fn stmt(var g: G, n: Node) -> Bool:
       let dv = nl_versions(&g, n, vs)
       for id in sp: g.spare_lets.remove(id)
       return dv
+  # (a loop with a parallel form beside it that no loop is around: the copies for the lists kept
+  # narrow though such loops read them, nl_run_steady, are made of the whole form)
+  if g.nl_n > 0 and n.id != g.nl_cur and k == "if" and n.op == "parmap":
+    var rv: [Int] = []
+    for v in nl_loop_vars(g, n):
+      if g.vars[v].nlrun: rv.push(v)
+    if rv.len > 0: return nl_versions(&g, n, rv)
   if k == "let": return s_let(&g, n)
   if k == "exprstmt": return s_exprstmt(&g, n)
   if k == "spawn": return s_spawn(&g, n)
@@ -3619,7 +3834,10 @@ fn nl_let(var g: G, n: Node) -> Bool:
     let sc = g.vars[sv].cname
     emit(&g, "vu_nl " + cname + " = {{ " + sc + ".data, 0, " + sc + ".cap }}; " + sc + ".data = NULL; " + sc + ".len = 0; " + sc + ".cap = 0; unsigned " + w + " = 3;")
   elif e.k == "list":
-    emit(&g, "vu_nl " + cname + " = {{0}}; unsigned " + w + " = 3;")
+    # (5: at 8 bytes, and looked at only where a loop that reads it in runs starts, vu_nl_look_now)
+    var w0 = "3"
+    if n.id in g.nl_run: w0 = "5"
+    emit(&g, "vu_nl " + cname + " = {{0}}; unsigned " + w + " = " + w0 + ";")
   else:
     let x = value(&g, e.kids[0].kids[0], "Int")
     let cnt = value(&g, e.kids[1], "Int")
@@ -3627,6 +3845,7 @@ fn nl_let(var g: G, n: Node) -> Bool:
   let v = new_var(&g, n.name, "[Int]", cname, "local", true, false, n.line)
   declare(&g, v)
   g.vars[v].nlw = w
+  g.vars[v].nlrun = n.id in g.nl_run
   g.nl_n += 1
   if sv >= 0:
     g.spare_of[v] = sv
@@ -3660,6 +3879,11 @@ fn nl_let_fixed(var g: G, n: Node, fw: Int) -> Bool:
     g.spare_of[v] = sv
     spare_note(&g, n)
   return false
+
+# Whether width w (nl_wv) is one the code being made can count on: fixed for good (nl_const), or the
+# width of a loop's copy for a list the loop only reads ("0" to "3": nl_versions)
+fn nl_one(w: Str) -> Bool:
+  return nl_const(w) or w == "3"
 
 # Whether width w of an [Int] kept narrow (its C) is a constant fixed for good (nl_let_fixed)
 fn nl_const(w: Str) -> Bool:
@@ -6090,7 +6314,7 @@ fn cpu_range(var g: G, n: Node) -> Bool:
         var cty = ct(g, g.vars[v].ty)
         # (an [Int] kept at a fixed width, which the passes only read: its header, nl_par_reads)
         if g.vars[v].nlw != "":
-          if not nl_const(g.vars[v].nlw) or g.vars[v].ptr: err(g, n.line, "internal error: a par loop reads a list kept narrow")
+          if not nl_one(nl_wv(g, v)) or g.vars[v].ptr: err(g, n.line, "internal error: a par loop reads a list kept narrow")
           cty = "vu_nl"
         if g.vars[v].ptr: cty = cty + " *"
         # (restrict as in the function around it: distinct Vu variables never share what they point
@@ -10557,14 +10781,27 @@ fn vplan(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> V
 
 # Unit-stride reads in a tried dot product. The existing loop guard
 # proves both endpoints and all address arithmetic before this runs.
-fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
+# (An [Int] kept narrow, in the loop's copy for 8 bytes an element, is read the same way: a list
+# under VU_NL_MIN elements is at 8 bytes, and its sums of products went an element at a time through
+# vu_vf_product where a plain list's go through vu_vf_dot: 34.87M instructions to 46.59M for 960,000
+# elements in runs of 48, once such lists were kept narrow under loops whose passes go to threads.)
+# (small: the read of a list kept at 1 or 2 bytes an element in this copy, and only that, as
+# "pointer to its first element|width": the other operand of a product with an 8-byte list's, dot_code)
+fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str, small: Bool) -> Str:
   if e.k != "index" or e.kids.len != 2: return ""
   let checked = g.plain_idx.get(e.id, "")
   if checked != "*" and not (checked == cn and nl_is(e.kids[1], ctr)): return ""
   let base = e.kids[0]
   if base.k != "name": return ""
   let v = lookup(g, base.name)
-  if v < 0 or g.vars[v].ty != "[Int]" or g.vars[v].nlw != "": return ""
+  if v < 0 or g.vars[v].ty != "[Int]": return ""
+  let nar = g.vars[v].nlw != ""
+  var w = "3"
+  if nar:
+    if nl_gk(g, v) != "": return ""
+    w = nl_wv(g, v)
+  if small and (not nar or (w != "0" and w != "1")): return ""
+  if not small and w != "3": return ""
   let ix = e.kids[1]
   if not nl_is(ix, ctr):
     if ix.k != "bin" or ix.op != "+" or not nl_is(ix.kids[1], ctr) or mentions(ix.kids[0], ctr): return ""
@@ -10572,18 +10809,93 @@ fn dot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
     vaff(g, s, ix, ctr, &a)
     if not a.ok: return ""
   let start = vaff_c(g, s, ix, ctr, "(__int128)" + ta)
+  if small:
+    let ty = "int8_t" if w == "0" else "int16_t"
+    return "(const " + ty + " *)(" + var_lv(g, v) + ").p + (int64_t)(" + start + ")|" + w
+  if nar: return "(const int64_t *)(" + var_lv(g, v) + ").p + (int64_t)(" + start + ")"
   return "&(" + var_lv(g, v) + ").data[(int64_t)(" + start + ")]"
 
 fn dot_code(g: G, n: Node, s: VScan, cn: Str, ta: Str, tb: Str) -> Str:
   if n.k != "range" or n.flag or n.flag2 or n.is_par or n.kids.len != 3 or n.kids[2].kids.len != 1: return ""
   let st = n.kids[2].kids[0]
   if st.k != "assign" or not (st.id in g.dot_acc) or st.kids[0].k != "name": return ""
-  let first = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta)
-  if first == "": return ""
-  let second = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta)
-  if second == "": return ""
+  let first = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta, false)
+  let second = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta, false)
+  if first == "" and second == "": return ""
   let x = var_lv(g, lookup(g, st.kids[0].name))
+  if first == "" or second == "":
+    # One list at 8 bytes an element and one kept at 1 or 2 in this copy (a layer's weights, read
+    # from the input, against sums the program made): vu_vf_dotn reads each at its size. An element
+    # at a time through vu_vf_product it was 10 instructions an element where two plain lists' are 3
+    # (classify's second layer, 9.2M products: 92M instructions of the program's 282M).
+    let wide = first if first != "" else second
+    var nar = ""
+    if first != "": nar = dot_ptr(g, s, st.kids[1].kids[1], n.name, cn, ta, true)
+    else: nar = dot_ptr(g, s, st.kids[1].kids[0], n.name, cn, ta, true)
+    if nar == "": return ""
+    let np = nar.split("|")
+    return "if (" + ta + " < " + tb + ") " + x + " = (int64_t)((uint64_t)" + x + " " + st.op[0..1] + " vu_vf_dotn(" + wide + ", " + np[0] + ", " + np[1] + ", " + tb + " - " + ta + ", &" + g.dot_acc[st.id] + "));"
   return "if (" + ta + " < " + tb + ") " + x + " = (int64_t)((uint64_t)" + x + " " + st.op[0..1] + " vu_vf_dot(" + first + ", " + second + ", " + tb + " - " + ta + ", &" + g.dot_acc[st.id] + "));"
+
+# A read of a run of an [Int] kept at 1 or 2 bytes an element in the copy being made (nl_versions,
+# nl_let_fixed), as dot_ptr: "pointer to its first element|width", or "". The index is one the loop's
+# test before it showed in range on every pass. "?" for a read that is one in the loop's copies for
+# those widths, in a copy for another (nl_versions).
+fn ndot_ptr(g: G, s: VScan, e: Node, ctr: Str, cn: Str, ta: Str) -> Str:
+  if e.k != "index" or e.kids.len != 2: return ""
+  # (any mark on an index is of one read unchecked: "*", or the index in C, as (v_i + v_d + (0)))
+  let checked = g.plain_idx.get(e.id, "")
+  if checked == "" or checked.startswith("^"): return ""
+  let base = e.kids[0]
+  if base.k != "name" or base.name == ctr: return ""
+  let v = lookup(g, base.name)
+  if v < 0 or g.vars[v].ty != "[Int]" or g.vars[v].nlw == "" or nl_gk(g, v) != "": return ""
+  let w = nl_wv(g, v)
+  if w != "0" and w != "1" and not (v in g.nl_fix): return ""
+  let ix = e.kids[1]
+  if not nl_is(ix, ctr):
+    if ix.k != "bin" or ix.op != "+" or ix.kids.len != 2: return ""
+    var xi = 0
+    if nl_is(ix.kids[0], ctr): xi = 1
+    elif not nl_is(ix.kids[1], ctr): return ""
+    if mentions(ix.kids[xi], ctr): return ""
+    var a = VAff(true, false, 0)
+    vaff(g, s, ix, ctr, &a)
+    if not a.ok: return ""
+  if w != "0" and w != "1": return "?"
+  let start = vaff_c(g, s, ix, ctr, "(__int128)" + ta)
+  let ty = "int8_t" if w == "0" else "int16_t"
+  return "(const " + ty + " *)(" + var_lv(g, v) + ").p + (int64_t)(" + start + ")|" + w
+
+# The hoisted copy of loop n as one call, or "": for i in a..b: x += xs[p + i] * ys[q + i] (or -=),
+# both lists kept at 1 or 2 bytes an element in this copy, both indexes shown in range and the sum
+# shown never to leave an Int by the test before the loop (the products can't: two bytes times two).
+# The runtime's vu_ndot reads the elements at the size they are stored, 16 or 8 at a time. "?" for a
+# loop that is one call in its copies for those widths, in a copy for another (the copy the report is
+# made from: ndot_note).
+fn ndot_code(g: G, n: Node, s: VScan, cn: Str, ta: Str, tb: Str) -> Str:
+  if n.k != "range" or n.flag or n.flag2 or n.is_par or n.kids.len != 3 or n.kids[2].kids.len != 1: return ""
+  if g.spec: return ""
+  let st = n.kids[2].kids[0]
+  if st.k != "assign" or (st.op != "+=" and st.op != "-=") or st.kids.len != 2 or st.kids[0].k != "name": return ""
+  if not (st.id in g.plain_idx): return ""
+  let xv = lookup(g, st.kids[0].name)
+  if xv < 0 or g.vars[xv].ty != "Int" or st.kids[0].name == n.name: return ""
+  let r = st.kids[1]
+  if r.k != "bin" or r.op != "*" or r.kids.len != 2: return ""
+  let first = ndot_ptr(g, s, r.kids[0], n.name, cn, ta)
+  if first == "": return ""
+  let second = ndot_ptr(g, s, r.kids[1], n.name, cn, ta)
+  if second == "": return ""
+  if first == "?" or second == "?": return "?"
+  let fa = first.split("|")
+  let sa = second.split("|")
+  let x = var_lv(g, xv)
+  return "if (" + ta + " < " + tb + ") " + x + " = (int64_t)((uint64_t)" + x + " " + st.op[0..1] + " (uint64_t)vu_ndot(" + fa[0] + ", " + fa[1] + ", " + sa[0] + ", " + sa[1] + ", " + tb + " - " + ta + "));"
+
+# The report's line for a loop ndot_code made one call (nd), or would at other widths ("?")
+fn ndot_note(var g: G, nd: Str):
+  if nd != "": rep_note(&g, "a sum of products of elements: read 16 or 8 at a time where they are kept at 1 or 2 bytes")
 
 # versioned's copies of loop n, for plan
 fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop) -> Bool:
@@ -10718,14 +11030,26 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
     # (every guard always holds: the unchecked copy only, vhoist)
     rep_note(&g, "indexes it can show are in range aren't checked")
     plain_on(&g, plan)
+    let nd = ndot_code(g, n, s, cn, ta, tb)
+    let nmark = g.lines.len
     div = loop_copy(&g, n, header, cn, "", &lp)
+    if nd != "" and nd != "?":
+      while g.lines.len > nmark: g.lines.pop()
+      emit(&g, nd)
+    ndot_note(&g, nd)
     plain_off(&g, plan)
   elif plan.pre != "":
     rep_note(&g, "indexes or sums it can show are in range are checked once before it")
     if plan.ixn != "": rep_note(&g, plan.ixn)
     open(&g, "if (" + plan.pre + ") {{")
     plain_on(&g, plan)
+    let nd = ndot_code(g, n, s, cn, ta, tb)
+    let nmark = g.lines.len
     loop_copy(&g, n, header, cn, "", &lp)
+    if nd != "" and nd != "?":
+      while g.lines.len > nmark: g.lines.pop()
+      emit(&g, nd)
+    ndot_note(&g, nd)
     plain_off(&g, plan)
     close(&g)
     restore(&g, before)
@@ -13398,7 +13722,7 @@ fn sints_shape(b: Node, i: Int) -> Int:
 fn sints_patch(var g: G, name: Str, from: Int, cond: Str):
   var took = false
   for k in from..g.lines.len:
-    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0: took = true
+    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0 or g.lines[k].find("VU_SINTS_TAKE_NL(" + name + ",") >= 0: took = true
   if not took:
     # (nothing takes the words: the read stays the plain one, and the loop's C as it was)
     let decl = "vu_sints " + name + " = {{0}}; (void)" + name + ";"
@@ -13493,7 +13817,20 @@ fn each_split(var g: G, n: Node) -> Bool:
       let plain = n.name2 == "" and not ("int" in g.top) and lookup(g, "int") < 0 and not g.lean and not g.par_on
       if g.vars[v].nlw != "":
         # (a list kept narrow takes nothing from the read, sints_shape: every form of handing the
-        # words over changed how the C compiler compiled the list's other loops, see vu_sints_take)
+        # words over changed how the C compiler compiled the list's other loops, see vu_sints_take.
+        # But one that loops read in runs is at 8 bytes an element, and not looked at, until such a
+        # loop starts: in the loop's 8-byte copy, and while the list is at that width, it is filled
+        # as a plain list is and takes what the read decoded)
+        if g.vars[v].nlrun and plain and nl_wv(g, v) == "3" and nl_gk(g, v) == "":
+          let w = g.vars[v].nlw + ""
+          var from = "0"
+          if si_mine:
+            let sp = tmp(&g)
+            emit(&g, "int64_t " + sp + " = 0; VU_SINTS_TAKE_NL(" + g.si_name + ", " + lv + ", " + w + ", VU_RLON_" + ct(g, "[Int]") + ", " + sp + ");")
+            from = sp + ""
+            g.si_cond = lv + ".cap || " + w + " < 4"
+            si_mine = false
+          initial = "(" + w + " >= 4 ? vu_fill_words_from(&(" + rc + "), " + from + ", (int64_t *)" + lv + ".p, &" + lv + ".len, " + lv + ".cap) : 0)"
         emit(&g, "if (!" + lv + ".cap) VU_NPRESIZE(" + lv + ", " + nl_sz(nl_wv(g, v)) + ", " + hint + ");")
       elif g.vars[v].lh != "":
         if plain:
