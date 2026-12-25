@@ -31,7 +31,8 @@ dis() { if [ "$(uname)" = Darwin ]; then otool -tv "$1"; else objdump -d "$1"; f
 for b in now int nsr int_nsr int_novec c c_novec; do
   echo "sn_$b: divisions several at a time $(dis /tmp/sn_$b | grep -cE 'fdivr?[[:space:]]+(z|v)[0-9]|vdivpd'), one at a time $(dis /tmp/sn_$b | grep -cE 'fdiv[[:space:]]+d[0-9]|divsd'), output $(OMP_NUM_THREADS=1 /tmp/sn_$b 500)"
 done
-for round in 1 2; do
+rounds="1 2"; [ "$(uname)" = Darwin ] && rounds="1 2 3 4 5 6 7 8"
+for round in $rounds; do
   for b in now int nsr int_nsr int_novec c c_novec; do
     OMP_NUM_THREADS=1 VU_THREADS=1 python3 timeit.py "sn_$b x1" $pin /tmp/sn_$b 8000
   done
