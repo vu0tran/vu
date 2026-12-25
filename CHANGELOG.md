@@ -82,6 +82,16 @@ that got a fixed width from a literal modulus, twelve round-6 programs of which 
 the kernel they were for, a model that took `%` as Python does, a ThreadSanitizer run that stopped
 on a wrong suppressions path) are there too; they are not counted as findings.
 
+## `if x.f in m: ... m[x.f]` with an Int32 field was always false
+
+Found while building a browser in Vu. When the block after `if k in m` only indexes `m` with that same
+key, the test and the index share one lookup (`in_fusion`, `if_chain`). For a key that is an `Int32`
+struct field, that lookup was given the field's own address, which it read as an 8-byte Int: a key
+made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
+struct when the field was its last. AddressSanitizer reports it; plain builds were silent. The lookup now
+gets the value widened to an Int. `k in m` alone, `m[k]`, `m.get(k, d)` and sets were always right.
+Test: `tests/targeted/7110`.
+
 ## Indexes read from a list
 
 A loop that indexes one list with values it reads from another (`dist[a[p]]`, `for w in adj[u]:

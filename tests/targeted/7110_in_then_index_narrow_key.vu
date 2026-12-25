@@ -1,0 +1,40 @@
+# attack: `if x.f in m: ... m[x.f]` is one lookup; for an Int32 field it read 8 bytes at the field, so the key was always missing
+# expect: output v3 v49 none none | v7 none | 14 0 | in none
+type B:
+  style: Int32
+
+type Outer:
+  b: B
+  n: Int
+
+fn both(b: B, m: {Int: Str}) -> Str:
+  if b.style in m: return m[b.style]
+  return "none"
+
+fn nested(o: Outer, m: {Int: Str}) -> Str:
+  if o.b.style in m: return m[o.b.style]
+  else: return "none"
+
+fn twice(b: B, m: {Int: Int}) -> Int:
+  if b.style in m: return m[b.style] + m[b.style]
+  return 0
+
+fn in_set(b: B, s: Set[Int]) -> Str:
+  if b.style in s: return "in"
+  return "none"
+
+fn main():
+  var m: {Int: Str} = {}
+  var n: {Int: Int} = {}
+  var s: Set[Int] = {}
+  for i in 0..50:
+    m[i] = "v{i}"
+    n[i] = i
+    s.add(i)
+  let bs = [B(3), B(49), B(-1), B(60)]
+  var out = ""
+  for b in bs: out += both(b, m) + " "
+  out += "| " + nested(Outer(B(7), 1), m) + " " + nested(Outer(B(70), 1), m)
+  out += " | {twice(B(7), n)} {twice(B(-7), n)}"
+  out += " | " + in_set(B(4), s) + " " + in_set(B(-4), s)
+  print(out)
