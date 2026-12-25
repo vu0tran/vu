@@ -1,0 +1,24 @@
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let d = v("1000")
+  let h = v("2000")
+  let span = v("256")
+  var w: [Int] = []
+  var xs: [Int] = []
+  var x = v("7")
+  for k in 0..d * h:
+    x = (x * 1103515245 + 12345) % 2147483648
+    w.push(x / 256 % span - 128)
+  for k in 0..d:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x / 256 % (span * 200) - 20000)
+  var out = [0] * h
+  var total = 0
+  for j in 0..h:
+    var sum = 0
+    for i in 0..d: sum += w[j * d + i] * xs[i]
+    out[j] = sum
+  for j in 0..h: total = (total * 31 + abs(out[j])) % 1000000007
+  print("{total}")
