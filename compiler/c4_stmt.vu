@@ -4329,6 +4329,24 @@ fn steal_ok(g: G, e: Node, root: Int) -> Bool:
   return false
 
 fn s_assign(var g: G, n: Node) -> Bool:
+  if n.ret == "=":
+    # (written x = x + e or x = x - e: aug_form in c1_front.vu. An Int's or a Float's sum is the +=
+    # it now is; anything else, right or wrong, is compiled as it was written)
+    # (the types as they're declared, looked up and not computed: computing e's here would report
+    # what's wrong in e before what's wrong with assigning to x)
+    var tt = ""
+    if lookup(g, n.kids[0].name) >= 0: tt = static_type(&g, n.kids[0])
+    let same = (tt == "Int" or tt == "Float") and static_type(&g, n.kids[1]) == tt
+    if not same:
+      var b = synth_node(&g, "bin", n.line)
+      b.op = n.op[0..1]
+      b.kids.push(copy_node(n.kids[0]))
+      b.kids.push(copy_node(n.kids[1]))
+      var a = synth_node(&g, "assign", n.line)
+      a.op = "="
+      a.kids.push(copy_node(n.kids[0]))
+      a.kids.push(b)
+      return s_assign(&g, a)
   let target = n.kids[0]
   let rhs = n.kids[1]
   if n.op == "=" and g.spec and n.id in g.mag_acc and target.k == "name" and fold_term(g, target.name, rhs) >= 0: return fold_assign(&g, n)

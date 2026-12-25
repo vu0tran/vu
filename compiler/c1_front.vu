@@ -4415,6 +4415,7 @@ fn parse_simple(var p: Parser) -> Node:
     var rhs = parse_expr(&p)
     parse_handled(&p, &rhs)
     n.kids.push(rhs)
+    aug_form(&n)
     return n
   var n = new_node(&p, "exprstmt", t.line)
   parse_handled(&p, &e)
@@ -4668,11 +4669,45 @@ fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
       nx = bin_level(p)
     var nb = new_node(&p, "bin", ln)
     nb.op = op
-    nb.kids.push(left)
-    nb.kids.push(r)
+    # LITERAL + x is x + LITERAL: one sum, so one tree, and whatever knows x + 1 knows 1 + x. The
+    # literal computes nothing, so the order of what runs is the same. ret "c" keeps how it was
+    # written: g_bin compiles a sum whose x isn't an Int as written (its type and messages).
+    if op == "+" and left.k == "int" and not left.big and r.k != "int" and r.k != "float":
+      nb.kids.push(r)
+      nb.kids.push(left)
+      nb.ret = "c"
+    else:
+      nb.kids.push(left)
+      nb.kids.push(r)
     left = nb
     lv = nx
   return left
+
+# Whether e names the variable v anywhere.
+fn names_var(e: Node, v: Str) -> Bool:
+  if e.k == "name" and e.name == v: return true
+  for k in e.kids:
+    if names_var(k, v): return true
+  return false
+
+# x = x + e and x = x - e, for a variable x that e doesn't name, are x += e and x -= e: one
+# statement, so one tree, and whatever knows a sum written with += knows it written out. Nothing
+# in e can change x (a closure can't change what it reads, and &x would name it), so the order of
+# what runs is the same. ret "=" keeps how it was written: s_assign compiles as written whatever
+# isn't an Int or Float variable given a value of its type (so every message stays the same).
+fn aug_form(var n: Node):
+  if n.op != "=" or n.kids.len != 2 or n.kids[0].k != "name" or n.kids[1].k != "bin" or n.kids[1].kids.len != 2: return
+  if n.kids[1].op != "+" and n.kids[1].op != "-": return
+  # (1 + x was turned round above: x = 1 + x is x = x + 1 here)
+  if n.kids[1].kids[0].k != "name" or n.kids[1].kids[0].name != n.kids[0].name: return
+  if n.kids[1].ret == "c" or names_var(n.kids[1].kids[1], n.kids[0].name): return
+  var rhs = blank_node()
+  swap(&rhs, &n.kids[1])
+  var add = blank_node()
+  swap(&add, &rhs.kids[1])
+  n.op = rhs.op + "="
+  swap(&n.kids[1], &add)
+  n.ret = "="
 
 fn at_unary(p: Parser) -> Bool:
   return at_op(p, "-") or at_op(p, "&")

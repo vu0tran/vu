@@ -4415,6 +4415,7 @@ fn parse_simple(var p: Parser) -> Node:
     var rhs = parse_expr(&p)
     parse_handled(&p, &rhs)
     n.kids.push(rhs)
+    aug_form(&n)
     return n
   var n = new_node(&p, "exprstmt", t.line)
   parse_handled(&p, &e)
@@ -4668,11 +4669,45 @@ fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
       nx = bin_level(p)
     var nb = new_node(&p, "bin", ln)
     nb.op = op
-    nb.kids.push(left)
-    nb.kids.push(r)
+    # LITERAL + x is x + LITERAL: one sum, so one tree, and whatever knows x + 1 knows 1 + x. The
+    # literal computes nothing, so the order of what runs is the same. ret "c" keeps how it was
+    # written: g_bin compiles a sum whose x isn't an Int as written (its type and messages).
+    if op == "+" and left.k == "int" and not left.big and r.k != "int" and r.k != "float":
+      nb.kids.push(r)
+      nb.kids.push(left)
+      nb.ret = "c"
+    else:
+      nb.kids.push(left)
+      nb.kids.push(r)
     left = nb
     lv = nx
   return left
+
+# Whether e names the variable v anywhere.
+fn names_var(e: Node, v: Str) -> Bool:
+  if e.k == "name" and e.name == v: return true
+  for k in e.kids:
+    if names_var(k, v): return true
+  return false
+
+# x = x + e and x = x - e, for a variable x that e doesn't name, are x += e and x -= e: one
+# statement, so one tree, and whatever knows a sum written with += knows it written out. Nothing
+# in e can change x (a closure can't change what it reads, and &x would name it), so the order of
+# what runs is the same. ret "=" keeps how it was written: s_assign compiles as written whatever
+# isn't an Int or Float variable given a value of its type (so every message stays the same).
+fn aug_form(var n: Node):
+  if n.op != "=" or n.kids.len != 2 or n.kids[0].k != "name" or n.kids[1].k != "bin" or n.kids[1].kids.len != 2: return
+  if n.kids[1].op != "+" and n.kids[1].op != "-": return
+  # (1 + x was turned round above: x = 1 + x is x = x + 1 here)
+  if n.kids[1].kids[0].k != "name" or n.kids[1].kids[0].name != n.kids[0].name: return
+  if n.kids[1].ret == "c" or names_var(n.kids[1].kids[1], n.kids[0].name): return
+  var rhs = blank_node()
+  swap(&rhs, &n.kids[1])
+  var add = blank_node()
+  swap(&add, &rhs.kids[1])
+  n.op = rhs.op + "="
+  swap(&n.kids[1], &add)
+  n.ret = "="
 
 fn at_unary(p: Parser) -> Bool:
   return at_op(p, "-") or at_op(p, "&")
@@ -10578,6 +10613,13 @@ fn eager_pair(g: G, e: Node) -> Str:
   return "((uint64_t)" + var_lv(g, i) + " < " + len + " && (uint64_t)" + var_lv(g, j) + " < " + len + ")"
 
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
+  if e.ret == "c" and probe_type(&g, e.kids[0]) != "Int":
+    # (written LITERAL + x, bin_climb in c1_front.vu, and x isn't an Int: compiled as written)
+    var b = synth_node(&g, "bin", e.line)
+    b.op = "+"
+    b.kids.push(copy_node(e.kids[1]))
+    b.kids.push(copy_node(e.kids[0]))
+    return g_bin(&g, b, expect)
   let op = e.op
   if op == "or":
     let lx = lex_or(&g, e)
@@ -21489,6 +21531,24 @@ fn steal_ok(g: G, e: Node, root: Int) -> Bool:
   return false
 
 fn s_assign(var g: G, n: Node) -> Bool:
+  if n.ret == "=":
+    # (written x = x + e or x = x - e: aug_form in c1_front.vu. An Int's or a Float's sum is the +=
+    # it now is; anything else, right or wrong, is compiled as it was written)
+    # (the types as they're declared, looked up and not computed: computing e's here would report
+    # what's wrong in e before what's wrong with assigning to x)
+    var tt = ""
+    if lookup(g, n.kids[0].name) >= 0: tt = static_type(&g, n.kids[0])
+    let same = (tt == "Int" or tt == "Float") and static_type(&g, n.kids[1]) == tt
+    if not same:
+      var b = synth_node(&g, "bin", n.line)
+      b.op = n.op[0..1]
+      b.kids.push(copy_node(n.kids[0]))
+      b.kids.push(copy_node(n.kids[1]))
+      var a = synth_node(&g, "assign", n.line)
+      a.op = "="
+      a.kids.push(copy_node(n.kids[0]))
+      a.kids.push(b)
+      return s_assign(&g, a)
   let target = n.kids[0]
   let rhs = n.kids[1]
   if n.op == "=" and g.spec and n.id in g.mag_acc and target.k == "name" and fold_term(g, target.name, rhs) >= 0: return fold_assign(&g, n)

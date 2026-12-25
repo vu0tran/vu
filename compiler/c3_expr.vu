@@ -2210,6 +2210,13 @@ fn eager_pair(g: G, e: Node) -> Str:
   return "((uint64_t)" + var_lv(g, i) + " < " + len + " && (uint64_t)" + var_lv(g, j) + " < " + len + ")"
 
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
+  if e.ret == "c" and probe_type(&g, e.kids[0]) != "Int":
+    # (written LITERAL + x, bin_climb in c1_front.vu, and x isn't an Int: compiled as written)
+    var b = synth_node(&g, "bin", e.line)
+    b.op = "+"
+    b.kids.push(copy_node(e.kids[1]))
+    b.kids.push(copy_node(e.kids[0]))
+    return g_bin(&g, b, expect)
   let op = e.op
   if op == "or":
     let lx = lex_or(&g, e)
