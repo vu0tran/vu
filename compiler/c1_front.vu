@@ -4287,7 +4287,20 @@ fn compr_named(p: Parser, name: Str, ty: Str) -> Bool:
 fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
   var c = new_node(&p, "compr", line)
   c.name = "$c{c.id}"
-  if p.compr_take and not is_map: c.name = p.compr_as + ""   # (let NAME = this: compr_named)
+  # (let NAME = this, compr_named: the list's type where the value alone says it, in c.v: a number,
+  # text or true/false written out; a range's counter (below); and "?[Int]" for int(x)?, an Int
+  # when int is the built-in, which only the checker knows: compr_sure)
+  var guess = ""
+  var ename = ""
+  if p.compr_take and not is_map:
+    c.name = p.compr_as + ""
+    if e.k == "int" and not e.big: guess = "[Int]"
+    elif e.k == "float": guess = "[Float]"
+    elif e.k == "bool": guess = "[Bool]"
+    elif e.k == "str": guess = "[Str]"
+    elif e.k == "name": ename = e.name + ""
+    elif e.k == "try" and e.kids.len == 1 and e.kids[0].k == "call" and e.kids[0].kids.len == 2:
+      if e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == "int" and e.kids[0].kids[1].k == "arg" and e.kids[0].kids[1].name == "": guess = "?[Int]"
   p.compr_take = false
   # ({x for x in xs}: a set, is_map with no value)
   let is_set = is_map and v.k == ""
@@ -4335,6 +4348,16 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   if is_set: expect(&p, "op", "}}", "'}}' to end the set comprehension")
   elif is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
   else: expect(&p, "op", "]", "']' to end the list comprehension")
+  if ename != "":
+    # (the value is a loop's variable: an Int when the innermost loop naming it is over a range)
+    var hi = heads.len - 1
+    while hi >= 0:
+      if heads[hi].k == "range" and heads[hi].name == ename:
+        guess = "[Int]"
+        break
+      if heads[hi].k == "each" and (heads[hi].name == ename or heads[hi].name2 == ename): break
+      hi -= 1
+  c.v = guess
   var st = blank_node()
   if is_map and not is_set:
     st = new_node(&p, "assign", line)
@@ -4413,6 +4436,9 @@ fn parse_simple(var p: Parser) -> Node:
       swap(&lt, &e.kids[0])
       lt.line = t.line
       lt.ty = n.ty + ""
+      # (no type written: the one the value alone says, or the one to ask the checker about)
+      if n.ty == "" and e.v.len > 1 and e.v[0] == '?': lt.v = e.v[1..e.v.len]
+      elif n.ty == "": lt.ty = e.v + ""
       lt.ret = "compr"
       if not n.flag: lt.ret = "compr-let"
       var lp = blank_node()

@@ -1278,7 +1278,32 @@ fn has_lambda(e: Node) -> Bool:
     if has_lambda(k): return true
   return false
 
+# Whether int in the block b's statement i (let NAME = [int(x)? for ...], with no type written) and
+# its loop is the built-in: no function of the program and no variable in scope has that name, and
+# nothing in the block up to the loop declares one. Then the list is an [Int] (compr_named).
+fn compr_sure(g: G, b: Node, i: Int) -> Bool:
+  if "int" in g.top or lookup(g, "int") >= 0: return false
+  for j in 0..min(i + 2, b.kids.len):
+    if says_int(b.kids[j]): return false
+  return true
+
+fn says_int(e: Node) -> Bool:
+  if e.k != "name" and (e.name == "int" or e.name2 == "int" or has_str(e.names, "int")): return true
+  for k in e.kids:
+    if says_int(k): return true
+  return false
+
 fn stmts(var g: G, b: Node) -> Bool:
+  # (let NAME = [int(x)? for ...] with no type written, where int is the built-in: an [Int], said
+  # before anything looks at the block, as if it had been written)
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and b.kids[i].ty == "" and b.kids[i].v == "[Int]" and (b.kids[i].ret == "compr" or b.kids[i].ret == "compr-let") and compr_sure(g, b, i):
+      var typed = copy_node(b)
+      for j in i..b.kids.len:
+        if typed.kids[j].k == "let" and typed.kids[j].ty == "" and typed.kids[j].v == "[Int]" and (typed.kids[j].ret == "compr" or typed.kids[j].ret == "compr-let") and compr_sure(g, b, j):
+          typed.kids[j].ty = "[Int]"
+          typed.kids[j].v = ""
+      return stmts(&g, typed)
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
   # variable can be moved rather than copied)

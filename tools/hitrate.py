@@ -118,7 +118,7 @@ def one(path, work):
         if n: notes.add(note_kind(n.group(1)))
         n = SOA_NOTE.match(line)
         if n: notes.add("struct lists: " + n.group(1)[:60])
-    return {"marks": sorted(marks), "notes": sorted(notes), "lines": own.count("\n")}, None
+    return {"marks": sorted(marks), "notes": sorted(notes), "lines": own.count("\n"), "c": own}, None
 
 def main():
     args = sys.argv[1:]
@@ -132,6 +132,7 @@ def main():
                 res, err = one(f, work)
                 if res is None: failed.append((rel, err)); continue
                 res["group"] = g
+                del res["c"]   # (the program's own C: for tools/cliffs.py, not for the table)
                 progs[rel] = res
     names = [g for g, _, _, _ in GROUPS]
     tuned = {g for g, _, t, _ in GROUPS if t}

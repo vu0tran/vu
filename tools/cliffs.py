@@ -8,7 +8,7 @@ a time, and the compiler is asked about the original and about each rewritten co
 optimization's marks or notes go away, or leaves more checks on each pass of the loops, is a cliff:
 a program that means the same and runs slower for how it was spelled.
 
-  same     nothing the tools can see changed
+  same     nothing the tools can see changed, or the C is the same apart from source line numbers
   LOST     an optimization applied to the original is not applied to the copy (named)
   CHECKS   the copy's loops make more checks on each pass (how many more)
   gained   the copy gets something the original did not (also a difference between two spellings)
@@ -172,7 +172,29 @@ def facts(path, work, cat):
     for c in cat:
         if any(re.fullmatch(x, m) for x in c.get("marks", []) for m in res["marks"]) or any(re.match(x, n) for x in c.get("notes", []) for n in res["notes"]):
             opts.add(c["name"])
-    return {"opts": opts, "marks": set(res["marks"]), "notes": set(res["notes"]), "checks": checks_total(path)}
+    return {"opts": opts, "marks": set(res["marks"]), "notes": set(res["notes"]), "checks": checks_total(path), "c": res["c"]}
+
+C_TOKEN = re.compile(r"\d+|\w+|\S")
+
+def same_c(old_c, new_c, old_src, new_src):
+    """Whether the copy's C is the original's with only source line numbers changed: token for token
+    the same, or two numbers where the copy's is a line of the copy that came from that line of the
+    original. Then the two programs are one program to the C compiler, whatever the loop report
+    counts (it counts two identical checks on one source line once, so a one-line `if` written as a
+    block can show one more check with nothing changed)."""
+    import difflib
+    lines = {}
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_src, new_src, autojunk=False).get_opcodes():
+        for j in range(j1, j2):
+            if tag == "equal": lines[j + 1] = {i1 + (j - j1) + 1}
+            else: lines[j + 1] = set(range(i1 + 1, i2 + 1))
+    strip = lambda c: C_TOKEN.findall("\n".join(l for l in c.split("\n") if not l.lstrip().startswith("#line")))
+    a, b = strip(old_c), strip(new_c)
+    if len(a) != len(b): return False
+    for x, y in zip(a, b):
+        if x == y: continue
+        if not (x.isdigit() and y.isdigit() and int(x) in lines.get(int(y), ())): return False
+    return True
 
 def stdin_for(path):
     """The input a program is measured with: bench/field's work input (its fixture.py, at the scale and
@@ -225,6 +247,7 @@ def main():
                 gained = sorted(got["opts"] - base["opts"]) if cat else sorted(got["marks"] - base["marks"])
                 lost_notes = sorted(base["notes"] - got["notes"]); more = (got["checks"] or 0) - (base["checks"] or 0)
                 res = "LOST" if lost else "CHECKS" if more > 0 else "gained" if gained or more < 0 else "same"
+                if res != "same" and same_c(base["c"], got["c"], src, new): res, lost, gained, lost_notes = "same", [], [], []
                 cells.append(res if res in ("same", "gained") else f"{res}" + (f"+{more}" if res == "CHECKS" else f":{len(lost)}"))
                 row[name] = {"result": res, "sites": n, "lost": lost, "gained": gained, "lost_notes": lost_notes, "checks": [base["checks"], got["checks"]]}
                 if res in ("LOST", "CHECKS", "gained"): row[name]["source"] = "\n".join(new)
