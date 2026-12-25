@@ -8854,6 +8854,17 @@ static inline int64_t vu_pm_nch(int64_t a, int64_t b) {
 /* A small loop the compiler unrolls whole (s_range); not under AddressSanitizer, where gcc then
    reported a stack-use-after-scope that isn't one (a local whose address an inlined call takes).
    (Defined for WASI too: the compiler built for WebAssembly failed on it.) */
+/* float() of an Int expression proven exact in double (rprove's dex), in Int arithmetic (i) or in
+   doubles (d). The double form is there for the C compiler's vector code: wide on x86-64, where
+   spectral-norm's 8,000 runs 1.54 s against 2.56 s in Ints. On Linux ARM64 clang's vectors are two
+   doubles and the sum they feed stays in order, which is slower than plain code: Neoverse N2 4.00 s
+   in doubles, 3.79 s in Ints with the loop left alone (C: 3.78 s); see c5_build.vu, where the build
+   asks clang for that. */
+#if defined(__aarch64__) && defined(__clang__) && defined(__linux__) && !defined(VU_DEX_DBL)
+#define VU_DEX(i, d) ((double)(i))
+#else
+#define VU_DEX(i, d) (d)
+#endif
 #if defined(__SANITIZE_ADDRESS__)
 #define VU_UNROLL16
 #else

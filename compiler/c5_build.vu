@@ -14457,6 +14457,12 @@ fn main(fs: Fs, os: Os):
     if is_clang and x86_host(os):
       argl.push("-mllvm")
       argl.push("-force-ordered-reductions")
+    # On Linux ARM64 the other way: a loop whose Float sum must stay in order is left as plain code.
+    # clang's vectors there are two doubles, and adding their lanes one at a time costs more than the
+    # two lanes save (spectral-norm's 8,000 on a Neoverse N2: 3.95 s vectorized, 3.79 s plain).
+    elif is_clang and arm64_linux_host(os):
+      argl.push("-mllvm")
+      argl.push("-force-ordered-reductions=false")
     # clang's ConstraintElimination pass is off for big programs (Round 22O; those a quick build splits:
     # 6,000 lines of C past the header): 6-7% of their optimized build's clang time, and what it proved
     # in Vu's C (a loop's index in range, a slice's ends) the compiler now proves itself (lt_facts in

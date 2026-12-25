@@ -709,6 +709,17 @@ fn dbl_code(var g: G, e: Node) -> Str:
     return "(" + l + " " + e.op + " " + dbl_code(&g, e.kids[1]) + ")"
   return "((double)(" + value(&g, e, "Int").code + "))"
 
+# The same expression in Int arithmetic with no checks (exact in double, so nothing overflows; a
+# division's left side is never negative, so it's written unsigned: a shift).
+fn dex_int_code(var g: G, e: Node) -> Str:
+  if e.k == "int": return "((int64_t){e.ival})"
+  if e.k == "un" and e.kids.len == 1: return "(-" + dex_int_code(&g, e.kids[0]) + ")"
+  if e.k == "bin" and e.kids.len == 2:
+    let l = dex_int_code(&g, e.kids[0])
+    if e.op == "/": return "((int64_t)((uint64_t)" + l + " / {e.kids[1].ival}u))"
+    return "(" + l + " " + e.op + " " + dex_int_code(&g, e.kids[1]) + ")"
+  return "(" + value(&g, e, "Int").code + ")"
+
 # Whether value code vc moves (VU_MV) a variable that place code pc reads: xs[r.i] = r, or
 # groups[r.city].push(r), where the move zeroes r before the place is worked out, and the value went
 # to xs[0] (or a panic: key not found). The place's address is then taken first.
@@ -1868,8 +1879,10 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     if parse_call(&g, e):
       err(g, e.line, "float(s) reads a number from text, which can fail, so handle its error: float(s)? passes it on, float(s) else <default> replaces it, or match float(s): with ok(v) and err(e) arms")
     if g.plain_idx.get(e.id, "") == "D" and probe_type(&g, e.kids[1].kids[0]) == "Int":
-      # (proven exact in double: rprove in c4_stmt.vu)
-      return CT("(" + dbl_code(&g, e.kids[1].kids[0]) + ")", "Float")
+      # (proven exact in double: rprove in c4_stmt.vu. VU_DEX picks the form for the machine the C
+      # is compiled for: in doubles where the C compiler's vector code pays, in Ints where it doesn't)
+      let dc = dbl_code(&g, e.kids[1].kids[0])
+      return CT("VU_DEX(" + dex_int_code(&g, e.kids[1].kids[0]) + ", " + dc + ")", "Float")
     let c = value(&g, e.kids[1].kids[0], "")
     if not is_integer(c.ty): err(g, e.line, "float() converts an Int or Byte, not a " + tn(c.ty))
     return CT("((double)(" + c.code + "))", "Float")
