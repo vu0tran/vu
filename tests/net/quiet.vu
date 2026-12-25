@@ -1,0 +1,94 @@
+# What a connection does after a read that emptied its socket: the next recv waits for the poller
+# instead of asking the kernel first (vu_net_recv's rquiet). The first byte picks what the task does
+# with the connection; it answers "k", and by then that read has emptied the socket.
+#   C  counts bytes until the other side closes, then prints "count N"
+#   H  echoes until the other side stops sending, then sends "bye N" and closes
+#   T  echoes; a recv that gets nothing for 0.3 s sends "T" instead (three times at most)
+#   S  echoes, 0.1 s late: the next bytes arrive while no task waits for them
+#   L  as T, with a select on the connection before each recv
+#   B  echoes, 0.02 s late: megabytes pile up in the socket, so a recv stops at its 1 MB limit with more there
+#   P  hands the connection to another task after the first read, which echoes
+#   X  stops the program
+fn count(net: Net, own c: Conn):
+  var n = 0
+  while true:
+    let d = net.recv(c, timeout: 20.0) else ""
+    if d.len == 0: break
+    n += d.len
+  print("count {n}")
+
+fn half(net: Net, own c: Conn):
+  var n = 0
+  while true:
+    let d = net.recv(c, timeout: 20.0) else ""
+    if d.len == 0: break
+    n += d.len
+    net.send(c, d) else return
+  net.send(c, "bye {n}") else return
+
+fn timed(net: Net, own c: Conn):
+  var outs = 0
+  while outs < 3:
+    match net.recv(c, timeout: 0.3):
+      ok(d):
+        if d.len == 0: return
+        net.send(c, d) else return
+      err(e):
+        outs += 1
+        net.send(c, "T") else return
+
+fn slow(net: Net, os: Os, own c: Conn, wait: Float):
+  while true:
+    let d = net.recv(c, timeout: 20.0) else ""
+    if d.len == 0: return
+    os.sleep(wait)
+    net.send(c, d) else return
+
+fn selected(net: Net, own c: Conn):
+  var outs = 0
+  while outs < 3:
+    select:
+      net.readable(c):
+        let d = net.recv(c, timeout: 20.0) else ""
+        if d.len == 0: return
+        net.send(c, d) else return
+      timeout 0.3:
+        outs += 1
+        net.send(c, "T") else return
+
+fn worker(net: Net, own jobs: Chan[Conn]):
+  while true:
+    let c = jobs.recv() else return
+    spawn echo(net, c)
+
+fn echo(net: Net, own c: Conn):
+  while true:
+    let d = net.recv(c, timeout: 20.0) else ""
+    if d.len == 0: return
+    net.send(c, d) else return
+
+fn first(net: Net, os: Os, own c: Conn, own jobs: Chan[Conn]):
+  let d = net.recv(c, timeout: 20.0) else ""
+  if d.len == 0: return
+  net.send(c, "k") else return
+  match d[0]:
+    'C': count(net, c)
+    'H': half(net, c)
+    'T': timed(net, c)
+    'S': slow(net, os, c, 0.1)
+    'B': slow(net, os, c, 0.02)
+    'L': selected(net, c)
+    'P': jobs.send(c)
+    'X':
+      print("stopping")
+      exit(0)
+    _: return
+
+fn main(net: Net, os: Os) throws:
+  let l = net.listen(arg(1, 0))?
+  let jobs: Chan[Conn] = chan(64)
+  spawn worker(net, jobs)
+  print("ready")
+  while true:
+    let c = net.accept(l) else continue
+    spawn first(net, os, c, jobs)

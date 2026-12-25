@@ -203,6 +203,9 @@ typedef struct vu_sock {
     bool hs, moved;               /* moved: was watched by another thread's poller before */
     bool wwatch;                  /* (macOS) its poller watches it for room to write too */
     int rpend, wpend;             /* readiness that arrived while no task was waiting */
+    int rquiet;                   /* the last read took everything there was, and no poller has reported
+                                     the socket since: the next read waits first (vu_net_recv) */
+    int rhup;                     /* a poller has reported the other side closed, or an error: stays set */
     vu_loop *loop;
 } vu_sock;
 /* A scheduler: one per thread that runs tasks. A task runs on its loop's thread; a thread with
@@ -693,7 +696,12 @@ static void vu_poll(void) {
             vu_efd_drain(L->efd);
             continue;
         }
-        if (e & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) vu_fd_ready(&s->reader, &s->rpend);
+        if (e & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+            /* (rhup first: a reader that still finds rquiet set must find rhup set too) */
+            if (e & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) __atomic_store_n(&s->rhup, 1, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&s->rquiet, 0, __ATOMIC_SEQ_CST);
+            vu_fd_ready(&s->reader, &s->rpend);
+        }
         if (e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) vu_fd_ready(&s->writer, &s->wpend);
     }
     __atomic_add_fetch(&L->epoch, 1, __ATOMIC_RELEASE);
@@ -1447,13 +1455,29 @@ static bool vu_net_recv(vu_cap net, void *cp, double timeout, bool has, vu_str *
     int64_t deadline = vu_deadline(timeout, has, line);
     if (c->ssl) return vu_tls_recv(c, deadline, out, err, line);
     vu_str s = {0};
+    /* A read that returns less than it asked for has emptied the socket's buffer, and the poller is
+       told of whatever arrives after that (it watches for changes, not for a state), so the next
+       call can wait without first asking the kernel for bytes that aren't there: a server answering
+       one request at a time made that failing read once per request (20,001 of them for 20,000
+       requests). The mark is set before the read and cleared by any report from the poller, so
+       bytes that arrive while the read runs are never waited for; once the other side has closed
+       (rhup) nothing more will be reported, and every call reads. */
+    if (__atomic_load_n(&c->rquiet, __ATOMIC_SEQ_CST) && !__atomic_load_n(&c->rhup, __ATOMIC_SEQ_CST)) {
+        if (deadline >= 0 && vu_now_ns() >= deadline) { *err = vu_errf("timed out"); return false; }
+        if (!vu_wait_fd(c, false, deadline, line)) { *err = vu_errf("timed out"); return false; }
+    }
     for (;;) {
+        bool watched = c->loop != NULL && !__atomic_load_n(&c->rhup, __ATOMIC_SEQ_CST);
+        if (watched) __atomic_store_n(&c->rquiet, 1, __ATOMIC_SEQ_CST);
         ssize_t n = read(c->fd, vu_iobuf, sizeof vu_iobuf);
         if (n > 0) {
             vu_str_cat_bytes(&s, vu_iobuf, (int64_t)n);
-            if ((size_t)n < sizeof vu_iobuf || s.len >= (1 << 20)) break;
+            if ((size_t)n < sizeof vu_iobuf) break;
+            if (watched) __atomic_store_n(&c->rquiet, 0, __ATOMIC_SEQ_CST);   /* (there may be more) */
+            if (s.len >= (1 << 20)) break;
             continue;
         }
+        if (watched) __atomic_store_n(&c->rquiet, 0, __ATOMIC_SEQ_CST);
         if (n == 0) break;
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {

@@ -247,5 +247,153 @@ check('http: 50 keep-alive clients x 100 requests', sum(results) == 5000, sum(re
 rc, out, err = srv.kill()
 check('http: no errors on stderr', err == '', err)
 
+
+# ---- after a read that emptied the socket, the next recv waits for the poller without reading first
+# (vu_net_recv): whatever comes next (bytes, a close with or without bytes, a reset, nothing until the
+# timeout) must still be seen. Each connection's first byte picks the task; "k" comes back once the
+# server has read it, so the socket is empty and the connection is in that state.
+quiet = build(f'{HERE}/net/quiet.vu')
+
+
+def begin(srv, kind):
+    s = srv.conn()
+    s.sendall(kind)
+    return s if recv_exactly(s, 1) == b'k' else None
+
+
+for threads in ('1', '4'):
+    os.environ['VU_THREADS'] = threads
+    srv = Server(quiet)
+    tag = f'quiet ({threads} thread{"s" if threads != "1" else ""})'
+    # bytes and the close together, the close alone, the close a little after the bytes, a reset
+    want = []
+    socks = [begin(srv, b'C') for _ in range(300)]
+    for i, s in enumerate(socks):
+        kind = i % 5
+        if kind == 0:
+            s.sendall(b'x' * (i + 1)); s.close(); want.append(i + 1)
+        elif kind == 1:
+            s.close(); want.append(0)
+        elif kind == 2:
+            s.sendall(b'y' * 7); time.sleep(0.002); s.close(); want.append(7)
+        elif kind == 3:
+            s.sendall(b'z' * 70000); s.close(); want.append(70000)
+        else:
+            reset(s); want.append(0)
+    # exactly one buffer (65,536 bytes: a full read, then nothing), and a megabyte and a bit
+    for n in (65536, 65536 * 2, (1 << 20) + 5, 1):
+        s = begin(srv, b'C')
+        time.sleep(0.05)
+        s.sendall(b'q' * n)
+        time.sleep(0.05)
+        s.close()
+        want.append(n)
+    # the other side stops sending but keeps reading
+    s = begin(srv, b'H')
+    s.sendall(b'abc')
+    got = recv_exactly(s, 3)
+    time.sleep(0.05)
+    s.shutdown(socket.SHUT_WR)
+    got += recv_all(s)
+    check(f'{tag}: a half-closed connection still gets its last reply', got == b'abcbye 3', got)
+    s.close()
+    s = begin(srv, b'H')
+    s.sendall(b'abcd')
+    s.shutdown(socket.SHUT_WR)
+    got = recv_all(s)
+    check(f'{tag}: bytes and the half-close together', got == b'abcdbye 4', got)
+    s.close()
+    # nothing arrives: the timeout still fires, and later bytes are still read
+    for kind in (b'T', b'L'):
+        s = begin(srv, kind)
+        s.sendall(b'one')
+        got = recv_exactly(s, 3)
+        t0 = time.time()
+        got += recv_exactly(s, 1)
+        waited = time.time() - t0
+        s.sendall(b'two')
+        got += recv_exactly(s, 3)
+        s.sendall(b'3')
+        got += recv_exactly(s, 1)
+        check(f'{tag}: {"recv" if kind == b"T" else "select"} times out with nothing to read, then reads again',
+              got == b'oneTtwo3' and 0.2 < waited < 5, (got, waited))
+        got = recv_all(s)   # two more timeouts, then the server closes
+        check(f'{tag}: ... and gives up after three timeouts', got == b'TT', got)
+        s.close()
+    # bytes that arrive while the task is busy (no task waiting), one byte at a time, and many requests
+    s = begin(srv, b'S')
+    s.sendall(b'first')
+    time.sleep(0.03)
+    s.sendall(b'second')
+    got = recv_exactly(s, 11)
+    s.sendall(b'third')
+    got += recv_exactly(s, 5)
+    check(f'{tag}: bytes that arrived while the task was busy', got == b'firstsecondthird', got)
+    s.close()
+    # megabytes waiting in the socket: a recv returns its 1 MB limit with more behind it, and the
+    # sender has nothing left to send that would tell the poller
+    s = begin(srv, b'B')
+    blob = os.urandom(12 << 20)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
+    t = threading.Thread(target=s.sendall, args=(blob,))
+    t.start()
+    back = recv_exactly(s, len(blob))
+    t.join()
+    check(f'{tag}: 12 MB through a task that reads slowly', back == blob, len(back))
+    s.close()
+    s = begin(srv, b'P')
+    ok = True
+    for i in range(300):
+        m = f'm{i};'.encode()
+        if i % 3 == 0:
+            for b in m:
+                s.sendall(bytes([b]))
+        else:
+            s.sendall(m)
+        ok = ok and recv_exactly(s, len(m)) == m
+    check(f'{tag}: 300 requests on a connection handed to another task', ok)
+    s.close()
+    # a connection handed over, its next bytes sent at once (the other task may not be waiting yet)
+    # or a little later (it is)
+    ok = True
+    for i in range(60):
+        s = begin(srv, b'P')
+        if i % 2:
+            time.sleep(0.01)
+        s.sendall(b'hello')
+        ok = ok and recv_exactly(s, 5) == b'hello'
+        s.close()
+    check(f'{tag}: bytes sent just after the hand-over, and a little later', ok)
+    results = []
+
+    def pinger():
+        c = begin(srv, b'P')
+        n = 0
+        for i in range(200):
+            m = f'ping {i}'.encode()
+            c.sendall(m)
+            if recv_exactly(c, len(m)) == m:
+                n += 1
+        c.close()
+        results.append(n)
+
+    ts = [threading.Thread(target=pinger) for _ in range(40)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    check(f'{tag}: 40 clients x 200 requests, one at a time each', sum(results) == 8000, sum(results))
+    for _ in range(400):
+        if srv.sockets('08') == 0:
+            break
+        time.sleep(0.05)
+    s = srv.conn()
+    s.sendall(b'X')
+    rc, out, err = srv.finish()
+    seen = sorted(int(l.split()[1]) for l in out.splitlines() if l.startswith('count '))
+    check(f'{tag}: 304 closes seen, with every byte sent before them', rc == 0 and seen == sorted(want) and err == '',
+          (rc, len(seen), len(want), [x for x in seen if x not in want][:5], err[-300:]))
+del os.environ['VU_THREADS']
+
 print(f"{counts['passed']} passed, {counts['failed']} failed")
 sys.exit(1 if counts['failed'] else 0)
