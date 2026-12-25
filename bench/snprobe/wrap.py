@@ -14,6 +14,6 @@ if 'int' in modes:
             if OLD in s:
                 open(a, 'w').write(s.replace(OLD, NEW))
                 sys.stderr.write(f"wrap: {s.count(OLD)} rewritten in {a}\n")
-if 'nsr' in modes: args += ['-mllvm', '-enable-strict-reductions=false']
+if 'nsr' in modes: args += ['-mllvm', '-force-ordered-reductions=false']
 if 'novec' in modes: args += ['-fno-vectorize', '-fno-slp-vectorize']
 os.execvp(cc, [cc] + args)
