@@ -1,0 +1,18 @@
+# The same with a list that starts as a literal.
+fn digest(a: [Int]) -> Int:
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003 + 1000003) % 1000000007
+  return h
+
+fn main(os: Os) throws:
+  var a = [7, -8]
+  let text = os.read_stdin()?
+  for s in text.split(): a.push(int(s)?)
+  let part = a[2..a.len]
+  let h = digest(part)
+  var first = 0
+  var last = 0
+  if a.len > 2:
+    first = a[2]
+    last = a[a.len - 1]
+  print("{a.len - 2} {h} {first} {last} {a[0]} {a[1]}")

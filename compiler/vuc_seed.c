@@ -9984,8 +9984,15 @@ static inline int64_t vu_fill_words(const vu_str *s, int64_t *a, int64_t *len, i
    have filled itself and goes on from pos: an unusual word, a missing final separator and every
    error are still its own. Nothing starts before VU_SINTS_MIN bytes are in (a short input costs
    too little to matter), and the first buffer is one of the big ones that grow where they are
-   (VU_BG_MIN), so no smaller buffers are left behind. */
-typedef struct { int64_t *data; int64_t len, cap, pos, seen; bool off; } vu_sints;
+   (VU_BG_MIN), so no smaller buffers are left behind.
+   drop: the text has no reader but that loop (the compiler says so, sints_patch), so the bytes
+   decoded so far are let go after each round and the bytes still to decode move to the buffer's
+   start: the text is never in memory whole, and each read goes to the pages the last one used
+   instead of new ones (a 4.5 MB input of Ints: 1,100 pages never touched, and peak memory 4.5 MB
+   lower). pos and seen then count from the buffer's start, gone is how many bytes went. The loop
+   finds the text's rest and goes on from pos, as before. */
+typedef struct { int64_t *data; int64_t len, cap, pos, seen; bool off, drop; int64_t gone; } vu_sints;
+static inline vu_sints *vu_sints_drop(vu_sints *si, bool on) { si->drop = on; return si; }
 #ifndef VU_SINTS_MIN
 #define VU_SINTS_MIN 65536
 #endif
@@ -9999,9 +10006,9 @@ static inline void vu_sints_free(vu_sints *si) {
 }
 /* (never inlined: the read loop it is called from is inlined into its one caller, often main, and
    with this in it too the C compiler made different code of the rest of that function) */
-__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s);
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, vu_str *s);
 #ifndef VU_PART
-__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s) {
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, vu_str *s) {
     /* (complete words only: up to the last whitespace among the bytes not looked at yet) */
     int64_t e = s->len, lo = si->seen;
     while (e > lo && !vu_is_ws(s->data[e - 1])) e--;
@@ -10012,21 +10019,30 @@ __attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str 
         if (si->len == si->cap) {
             int64_t c = si->cap;
             VU_PRESIZE(*si, c ? c : VU_SINTS_CAP0);
-            if (si->cap == c) { si->off = true; return; }
+            if (si->cap == c) { si->off = true; break; }
         }
         int64_t p = vu_fill_words_from(&view, si->pos, si->data, &si->len, si->cap);
         if (p == si->pos && si->len < si->cap) {
             /* (no word taken with room left: the rest is whitespace, or a word the loop must see) */
             if (vu_ws_skip(view.data, p, e, true) < e) si->off = true;
-            return;
+            break;
         }
         si->pos = p;
+    }
+    if (si->drop && si->pos > 0) {
+        int64_t p = si->pos, rest = s->len - p;
+        memmove(s->data, s->data + p, (size_t)rest);
+        s->len = rest;
+        si->seen -= p;
+        si->gone += p;
+        si->pos = 0;
     }
 }
 #endif
 /* (VU_CDEFS=VU_SINTS_STAT: what each loop was handed, on stderr, for the tests to see that it was) */
 #ifdef VU_SINTS_STAT
-#define VU_SINTS_NOTE(SI) fprintf(stderr, "sints: %lld words decoded during the read, to byte %lld\n", (long long)(SI).len, (long long)(SI).pos)
+#define VU_SINTS_NOTE(SI) do { fprintf(stderr, "sints: %lld words decoded during the read, to byte %lld\n", (long long)(SI).len, (long long)((SI).pos + (SI).gone)); \
+    if ((SI).drop) fprintf(stderr, "sdrop: %lld bytes of the text let go\n", (long long)(SI).gone); } while (0)
 #else
 #define VU_SINTS_NOTE(SI) ((void)0)
 #endif
@@ -10648,7 +10664,7 @@ static inline __attribute__((always_inline)) bool vu_os_read_stdin_all_do(vu_cap
         if (direct) s.len += k;
         else vu_str_cat_bytes(&s, buf, k);
         if (si && !si->off && s.len >= VU_SINTS_MIN) vu_sints_feed(si, &s);
-        vu_rnap_after(&nap, 0, (int64_t)k, s.len);
+        vu_rnap_after(&nap, 0, (int64_t)k, s.len + (si ? si->gone : 0));
     }
     VU_RNAP_NOTE(nap);
     *out = s;
@@ -15748,7 +15764,7 @@ VU_FN bool fn_split_call(T_G *restrict v_g, T_Node *restrict v_e);
 VU_FN void fn_stream_prepare(T_G *restrict v_g, L_S_Node *restrict v_items);
 VU_FN bool fn_stream_loop(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN int64_t fn_sints_shape(T_Node *restrict v_b, int64_t v_i);
-VU_FN void fn_sints_patch(T_G *restrict v_g, vu_str *restrict v_name, int64_t v_from, vu_str *restrict v_cond);
+VU_FN void fn_sints_patch(T_G *restrict v_g, vu_str *restrict v_name, int64_t v_from, vu_str *restrict v_cond, bool v_drop);
 VU_FN int64_t fn_word_parse_id(T_Node *restrict v_n);
 VU_FN int64_t fn_word_try(T_Node *restrict v_e, vu_str *restrict v_word);
 VU_FN VU_CLONE bool fn_each_split(T_G *restrict v_g, T_Node *restrict v_n);
@@ -180195,4 +180211,4 @@ VU_FN int64_t fn_ce_stmt(T_G *restrict v_g, T_CEs *restrict v_s, T_Node *restric
     #line 16965 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 794019693 */
+#include "vuc_seed_tail.h" /* 1959083660 */

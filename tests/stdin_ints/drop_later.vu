@@ -1,0 +1,22 @@
+# The text is read again after the loop, inside a nested block: it is kept whole.
+fn digest(a: [Int]) -> Int:
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003 + 1000003) % 1000000007
+  return h
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let part = a[0..a.len]
+  let h = digest(part)
+  var first = 0
+  var last = 0
+  if a.len > 0:
+    first = a[0]
+    last = a[a.len - 1]
+  var n = -1
+  if a.len >= 0:
+    for round in 0..2:
+      if round == 1: n = text.len
+  print("{a.len} {h} {first} {last} {n}")

@@ -1412,6 +1412,7 @@ fn stmts(var g: G, b: Node) -> Bool:
   var si_from = 0
   var si_name = ""
   var si_pre = false
+  var si_drop = false
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -1433,6 +1434,11 @@ fn stmts(var g: G, b: Node) -> Bool:
         # (whether the loop's list is there before the read, and not the empty one made between them)
         let dest = b.kids[si_at].kids[1].kids[0].kids[0].kids[0].kids[0]
         si_pre = dest.k == "name" and (si_at == i + 1 or b.kids[i + 1].name != dest.name)
+        # (whether that loop is the text's only reader: nothing after it in the block names it. The
+        # read then lets go of what it has decoded, sints_patch)
+        si_drop = true
+        for q in si_at + 1..b.kids.len:
+          if mentions_name(b.kids[q], st.name): si_drop = false
     if i == si_at:
       si_from = g.lines.len
       g.si_loop = st.id
@@ -1560,7 +1566,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       g.si_loop = 0
       g.si_name = ""
       g.si_cond = ""
-      sints_patch(&g, si_name, si_from, cond)
+      sints_patch(&g, si_name, si_from, cond, si_drop)
       si_at = -1
     if guard != "": close(&g)
     if decode != 0: g.bulk_json.remove(decode)
@@ -13719,10 +13725,22 @@ fn sints_shape(b: Node, i: Int) -> Int:
 
 # After that loop: when it took the words (its C since line `from` says so), the marked read before
 # it becomes the one that decodes them. Otherwise the read stays as it was, and nothing is decoded.
-fn sints_patch(var g: G, name: Str, from: Int, cond: Str):
+# drop: the loop is the text's only reader. When its C is one loop that takes the words (one take,
+# for a plain list, and no copy that gives them back), whatever the read decodes is taken, so the
+# read lets go of the text it has decoded (vu_sints_drop): only a list that is empty at the read,
+# as the take asks.
+fn sints_patch(var g: G, name: Str, from: Int, cond: Str, drop: Bool):
   var took = false
+  var takes = 0
+  var others = 0
   for k in from..g.lines.len:
-    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0 or g.lines[k].find("VU_SINTS_TAKE_NL(" + name + ",") >= 0: took = true
+    if g.lines[k].find("VU_SINTS_TAKE(" + name + ",") >= 0:
+      took = true
+      takes += 1
+    if g.lines[k].find("VU_SINTS_TAKE_NL(" + name + ",") >= 0:
+      took = true
+      others += 1
+    if g.lines[k].find("vu_sints_free(&" + name + ");") >= 0: others += 1
   if not took:
     # (nothing takes the words: the read stays the plain one, and the loop's C as it was)
     let decl = "vu_sints " + name + " = {{0}}; (void)" + name + ";"
@@ -13734,13 +13752,17 @@ fn sints_patch(var g: G, name: Str, from: Int, cond: Str):
     return
   var off = "VU_RLON_" + ct(g, "[Int]")
   if cond != "": off = off + " || " + cond
+  var si = "&" + name
+  if drop and takes == 1 and others == 0:
+    if cond == "": si = "vu_sints_drop(&" + name + ", true)"
+    elif cond.ends_with(".cap") and cond.find(" ", 0) < 0: si = "vu_sints_drop(&" + name + ", " + cond[0..cond.len - 4] + ".len == 0)"
   let mark = "vu_os_read_stdin_all/*" + name + "*/("
   var k = from - 1
   while k >= 0 and k >= from - 64:
     let at = g.lines[k].find(mark)
     if at >= 0:
       let ln = g.lines[k] + ""
-      g.lines[k] = ln[0..at] + "vu_os_read_stdin_ints((" + off + ") ? NULL : &" + name + ", " + ln[at + mark.len..ln.len]
+      g.lines[k] = ln[0..at] + "vu_os_read_stdin_ints((" + off + ") ? NULL : " + si + ", " + ln[at + mark.len..ln.len]
       return
     k -= 1
 

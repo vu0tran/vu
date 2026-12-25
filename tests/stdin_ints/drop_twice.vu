@@ -1,0 +1,23 @@
+# The read and its loop run twice, the loop the text's only reader each time (the second read
+# finds the end of the input).
+fn digest(a: [Int]) -> Int:
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003 + 1000003) % 1000000007
+  return h
+
+fn main(os: Os) throws:
+  var total = 0
+  var h = 0
+  var first = 0
+  var last = 0
+  for round in 0..2:
+    let text = os.read_stdin()?
+    var a: [Int] = []
+    for s in text.split(): a.push(int(s)?)
+    let part = a[0..a.len]
+    if round == 0: h = digest(part)
+    if a.len > 0:
+      first = a[0]
+      last = a[a.len - 1]
+    total += a.len
+  print("{total} {h} {first} {last}")

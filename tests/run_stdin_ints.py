@@ -20,7 +20,14 @@ pauses given up for a writer whose pieces come 3 ms apart; and the same results 
 
 run_stdin_ints.py [--keep DIR]: prints a line per failure and a summary; exit 1 on any failure.
 VU_STDIN_INTS_FLAGS="--san": more options for every build (a sanitizer's report then fails the run it
-is in, its text being no part of what the model expects)."""
+is in, its text being no part of what the model expects).
+
+When the loop is the text's only reader, the read lets go of the text it has decoded (vu_sints_drop):
+the drop programs, and the library's scan.ints. Checked: which programs' C asks for it (not one whose
+text is read again later, drop_later, or any of the programs above, which print the text's length);
+that the second build reports bytes let go whenever it reports words handed over, and only for those
+programs; the same results as the model for every input and delivery; and that a 48 MB input then
+peaks at least 32 MB lower than in the program that keeps its text."""
 import os, random, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +41,14 @@ PROGS = {"narrow": (False, None), "wide": (True, "VU_SINTS_TAKE("), "before": (T
          # loop looks at it: it takes the words. Not once it has a buffer (runs_popped, by then at a
          # byte an element too); replaced by an empty list it is a plain list (runs_reset))
          "runs": (True, "VU_SINTS_TAKE_NL("), "runs_before": (True, "VU_SINTS_TAKE_NL("), "runs_popped": (False, "VU_SINTS_TAKE_NL("),
-         "runs_reset": (True, "VU_SINTS_TAKE(")}
+         "runs_reset": (True, "VU_SINTS_TAKE("),
+         # (the loop is the text's only reader: DROPS)
+         "drop": (True, "VU_SINTS_TAKE("), "drop_before": (True, "VU_SINTS_TAKE("), "drop_filled": (False, "VU_SINTS_TAKE("),
+         "drop_literal": (False, "VU_SINTS_TAKE("), "drop_twice": (True, "VU_SINTS_TAKE("), "drop_later": (True, "VU_SINTS_TAKE(")}
+# (the programs whose read lets go of the text it has decoded; the two whose list isn't empty at the
+# read ask for it too, and decode nothing)
+DROPS = ("drop", "drop_before", "drop_twice", "library")
+DROP_ASKS = DROPS + ("drop_filled", "drop_literal")
 LOW = "VU_SINTS_MIN=1 VU_SINTS_CAP0=4 VU_SINTS_STAT VU_RNAP_FROM=1 VU_RNAP_ON=1 VU_RNAP_STAT"
 WS = b" \t\n\r\x0b\x0c"
 I64 = 1 << 63
@@ -76,8 +90,8 @@ def model(prog, data):
         h = (h * 31 + (-m if x < 0 else m) + 1000003) % 1000000007
     first, last = (a[0], a[-1]) if a else (0, 0)
     line = f"{len(a)} {h} {first} {last} {len(data)}"
-    if prog == "library": line = f"{len(a)} {h} {first} {last}"
-    if prog == "filled": line += " 7 -8"
+    if prog == "library" or (prog.startswith("drop") and prog != "drop_later"): line = f"{len(a)} {h} {first} {last}"
+    if prog in ("filled", "drop_filled", "drop_literal"): line += " 7 -8"
     if prog.startswith("runs"):
         # (the loop that reads the list in runs; Vu's % keeps the dividend's sign)
         vmod = lambda x, m: -(-x % m) if x < 0 else x % m
@@ -199,7 +213,8 @@ def main():
         if take and take + "_t" not in c: fails.append(f"{p}: no {take}...) in its C")
         if take and not decodes: fails.append(f"{p}: its read is not vu_os_read_stdin_ints")
         if p in ("param", "narrow", "twice") and (decodes or "vu_sints _t" in c): fails.append(f"{p}: its read decodes, with no loop to take the words")
-    runs = handed = 0
+        if ("vu_sints_drop(&_t" in c) != (p in DROP_ASKS): fails.append(f"{p}: its read {'lets go of' if p not in DROP_ASKS else 'keeps'} the text it has decoded")
+    runs = handed = let_go = 0
     for name, data, deliveries in cases():
         path = f"{work}/in.bin"
         open(path, "wb").write(data)
@@ -213,13 +228,19 @@ def main():
                     runs += 1
                     notes = [l for l in err.split(b"\n") if l.startswith(b"sints: ")]
                     rnap = [l for l in err.split(b"\n") if l.startswith(b"rnap: ")]
-                    rest = b"".join(l + b"\n" for l in err.split(b"\n") if l and not l.startswith((b"sints: ", b"rnap: ")))
+                    sdrop = [l for l in err.split(b"\n") if l.startswith(b"sdrop: ")]
+                    rest = b"".join(l + b"\n" for l in err.split(b"\n") if l and not l.startswith((b"sints: ", b"rnap: ", b"sdrop: ")))
+                    if len(sdrop) != (len(notes) if p in DROPS else 0):
+                        fails.append(f"{p}.{flavor} [{name}, {how}]: {len(notes)} reports of words handed over, {len(sdrop)} of bytes let go")
+                    if sdrop and how == "a file" and want[0] == 0 and nwords >= 2 and int(sdrop[0].split()[1]) <= 0:
+                        fails.append(f"{p}.{flavor} [{name}, {how}]: {sdrop[0]!r}")
+                    if sdrop: let_go += 1
                     if (rc, out, rest) != want:
                         fails.append(f"{p}.{flavor} [{name}, {how}]: {rc} {out[:80]!r} {rest[:160]!r}, want {want[0]} {want[1][:80]!r} {want[2][:160]!r}")
                     if notes and (flavor == "def" or not takes):
                         fails.append(f"{p}.{flavor} [{name}, {how}]: reported {notes[0]!r}")
                     if flavor == "low" and takes and notes: handed += 1
-                    if flavor == "low" and len(rnap) != (2 if p == "twice" and want[0] == 0 else 1): fails.append(f"{p}.{flavor} [{name}, {how}]: {len(rnap)} reports of its reads")
+                    if flavor == "low" and len(rnap) != (2 if p in ("twice", "drop_twice") and want[0] == 0 else 1): fails.append(f"{p}.{flavor} [{name}, {how}]: {len(rnap)} reports of its reads")
                     if flavor == "low" and how == "a file" and any(b" 0 pauses, " not in l for l in rnap):
                         fails.append(f"{p}.{flavor} [{name}, {how}]: {rnap[0]!r} for a file")
                     # (from a file the whole text is in before the last read: every word but perhaps the last was decoded early)
@@ -335,13 +356,37 @@ def main():
             out, err = g.communicate(timeout=120)
             runs += 1
             if (g.returncode, out) != (0, hashed(body)) or len(rnap_of(err)) != 1: fails.append(f"fsread.rnap [a named pipe]: {g.returncode} {out[:80]!r} {err[:160]!r}")
+    # peak memory: a 48 MB input of 6,000,000 words, from a file and through a pipe. The program that
+    # keeps its text holds the text and the list; the one whose loop is the text's only reader, the list
+    # and a buffer. (Not under a sanitizer, which keeps freed memory.)
+    if not os.environ.get("VU_STDIN_INTS_FLAGS"):
+        big = b"".join(b"%07d\n" % (i * 7919 % 9999991) for i in range(6000000))
+        open(f"{work}/big.bin", "wb").write(big)
+        def peak(prog, piped):
+            with open(f"{work}/big.bin", "rb") as f:
+                feeder = subprocess.Popen(["cat"], stdin=f, stdout=subprocess.PIPE) if piped else None
+                c = subprocess.Popen([f"{work}/{prog}.def"], stdin=feeder.stdout if piped else f, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if piped: feeder.stdout.close()
+                out = c.stdout.read(); c.stderr.read()
+                _, status, ru = os.wait4(c.pid, 0)
+                c.returncode = os.waitstatus_to_exitcode(status)
+                if piped: feeder.wait()
+            return c.returncode, out, ru.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        for piped in (False, True):
+            how = "a pipe" if piped else "a file"
+            kept, let = peak("wide", piped), peak("drop", piped)
+            runs += 2
+            if (kept[0], kept[1]) != model("wide", big)[:2]: fails.append(f"wide.def [48 MB, {how}]: {kept[0]} {kept[1][:80]!r}")
+            if (let[0], let[1]) != model("drop", big)[:2]: fails.append(f"drop.def [48 MB, {how}]: {let[0]} {let[1][:80]!r}")
+            if kept[2] - let[2] < 32 << 20: fails.append(f"drop.def [48 MB, {how}]: peak {let[2] >> 20} MB, and {kept[2] >> 20} MB keeping the text")
+            print(f"peak memory, 48 MB from {how}: {kept[2] >> 20} MB keeping the text, {let[2] >> 20} MB letting it go")
     for f in fails[:25]: print("FAIL ", f)
     if os.environ.get("VU_STDIN_INTS_ALL"):
         for f in fails[25:]: print("FAIL ", f)
-    print(f"stdin ints: {runs} runs of {len(PROGS)} programs, {handed} with words decoded during the read, {len(fails)} failed")
+    print(f"stdin ints: {runs} runs of {len(PROGS)} programs, {handed} with words decoded during the read, {let_go} with text let go, {len(fails)} failed")
     if not keep:
         import shutil; shutil.rmtree(work, ignore_errors=True)
-    return 1 if fails or handed == 0 else 0
+    return 1 if fails or handed == 0 or let_go == 0 else 0
 
 
 if __name__ == "__main__":
