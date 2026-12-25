@@ -1,0 +1,43 @@
+# Inserts words into a trie kept in a map and counts words under each queried prefix.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+fn main():
+  var seed = 5
+  var kids: {Int: Int} = {}
+  var count: [Int] = [0]
+  for i in 0..200000:
+    let w = word(rnd(&seed, 512)) + word(rnd(&seed, 64))
+    var node = 0
+    for j in 0..w.len:
+      let key = node * 256 + int(w[j])
+      if key not in kids:
+        kids[key] = count.len
+        count.push(0)
+      node = kids[key]
+      count[node] += 1
+  var hits = 0
+  for i in 0..200000:
+    let full = word(rnd(&seed, 512))
+    let cut = 2 + rnd(&seed, 4)
+    let p = full[..cut]
+    var node = 0
+    var ok = true
+    for j in 0..p.len:
+      let key = node * 256 + int(p[j])
+      if key not in kids:
+        ok = false
+        break
+      node = kids[key]
+    if ok: hits += count[node]
+  print("{count.len} nodes, {hits} hits")

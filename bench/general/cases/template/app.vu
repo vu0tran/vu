@@ -1,0 +1,44 @@
+# Fills a letter template from a map of values, once per customer.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+fn render(tpl: Str, vals: {Str: Str}) -> Str:
+  var out = ""
+  var pos = 0
+  while true:
+    let a = tpl.find("$", pos)
+    if a < 0: break
+    let b = tpl.find("$", a + 1)
+    if b < 0: break
+    out += tpl[pos..a]
+    out += vals.get(tpl[a + 1..b], "?")
+    pos = b + 1
+  return out + tpl[pos..]
+
+fn main():
+  var seed = 17
+  let tpl = "Dear $name$, order $id$ of $qty$ x $item$ ships to $city$ on day $day$. Thanks, $name$! ($missing$)"
+  var bytes = 0
+  var check = 0
+  for i in 0..120000:
+    var vals: {Str: Str} = {}
+    vals["name"] = word(rnd(&seed, 512))
+    vals["id"] = "{i}"
+    vals["qty"] = "{1 + rnd(&seed, 9)}"
+    vals["item"] = word(rnd(&seed, 64))
+    vals["city"] = word(rnd(&seed, 128)) + "ville"
+    vals["day"] = "{1 + rnd(&seed, 365)}"
+    let s = render(tpl, vals)
+    bytes += s.len
+    check = (check * 31 + int(s[s.len / 2])) % 1000000007
+  print("{bytes} {check}")

@@ -1,0 +1,30 @@
+# Counts pairs of neighbouring bytes across generated words and prints the 10 most common.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+type Pair:
+  key, n: Int
+
+fn main():
+  var seed = 21
+  var counts: {Int: Int} = {}
+  for i in 0..300000:
+    let w = word(rnd(&seed, 512)) + " " + word(rnd(&seed, 512))
+    for j in 0..w.len - 1:
+      let key = int(w[j]) * 256 + int(w[j + 1])
+      counts[key] = counts.get(key, 0) + 1
+  var top: [Pair] = []
+  for k, v in counts: top.push(Pair(k, v))
+  top.sort(by: fn(a, b) => a.n > b.n or (a.n == b.n and a.key < b.key))
+  print("{top.len} pairs")
+  for i in 0..min(10, top.len): print("{top[i].key / 256} {top[i].key % 256} {top[i].n}")
