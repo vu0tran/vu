@@ -103,6 +103,26 @@ gains.
 
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
 
+`vu build app.vu --report` builds and prints which optimizations the build applied, line by line:
+
+```
+app.vu: 3 of the 50 optimizations the report knows by name applied, by line
+app.vu:3: for i in 0..4: t += i * i
+    Loop copy with deferred checks
+    Small loops written out whole
+app.vu:4: print("{t} and {t + 1}")
+    Template built at its exact size
+
+what each one needs
+  Small loops written out whole: a literal-bound range loop of 2 to 16 passes with a small body, ...
+```
+
+and then each loop's remaining checks, as `vu check --checks` gives them. The first part is read off
+the C the build wrote, so it is what the binary does; it lists the optimizations that leave a name
+of their own in the C (50 of them), in the program's files and not in the standard library's. An
+optimization missing from a line where you expected it was not applied there: the last part says
+what each one needs.
+
 `vu build app.vu --explain` prints the application loop report on stderr while building.
 It describes checks, optimization choices and conditions for adaptive execution. Actual
 scheduling depends on runtime measurements.

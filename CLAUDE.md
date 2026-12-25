@@ -73,6 +73,7 @@ them. `--no-build` skips the rebuild (then build and commit the seed yourself).
 | `c5_build.vu` | `gen_fn`, `gen_consts`, `build`, `load_program`, module resolution (`res_*`), `main` |
 | `c6_pkg.vu` | packages: `vu.pkg`, `vu get`, `vu.lock`, capability grants; `native_flag` |
 | `c7_fmt.vu` | `vu fmt`, `vu test`, `vu lsp` |
+| `c8_report.vu` | `vu build --report`: the table of optimizations and the runtime names each leaves in the C (add a row with a new optimization) |
 | `rt/*.c`, `rt/help.txt` | the C runtime, templates, and the help text |
 
 ## Writing Vu (including the compiler's own source)

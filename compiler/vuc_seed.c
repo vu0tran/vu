@@ -16756,6 +16756,10 @@ VU_FN int64_t fn_lsp_frame(vu_str *restrict v_buf);
 VU_FN void fn_lsp_flush(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_self_exe, M3_StrStr *restrict v_docs, L_Str *restrict v_pending, M3_StrL_S_IndexEntry *restrict v_index, T_LspSes *restrict v_ses);
 VU_FN int64_t fn_lsp_main(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_self_exe);
 VU_FN int64_t fn_lsp_serve(vu_cap v_fs, vu_cap v_os, vu_str *restrict v_self_exe, T_LspSes *restrict v_ses);
+VU_FN L_Str fn_report_rows(void);
+VU_FN bool fn_rp_word(uint8_t v_b);
+VU_FN bool fn_rp_at(vu_str *restrict v_s, int64_t v_i, vu_str *restrict v_t);
+VU_FN VU_CLONE vu_str fn_report_applied(vu_cap v_fs, vu_str *restrict v_csrc, vu_str *restrict v_path, vu_str *restrict v_stdd);
 VU_FN VU_CLONE vu_str fn_rt_fill(vu_str *restrict v_text, L_Str *restrict v_names, L_Str *restrict v_vals);
 VU_FN vu_str fn_rt_runtime(void);
 VU_FN vu_str fn_rt_gpu_probe(void);
@@ -52648,6 +52652,7 @@ static T_SInfo vu_cp_S_SInfo(T_SInfo const *a);
 static T_EInfo vu_cp_S_EInfo(T_EInfo const *a);
 static T_NcFn vu_cp_S_NcFn(T_NcFn const *a);
 static M3_StrInt vu_cp_M3_StrInt(M3_StrInt const *a);
+static L_Str vu_cp_L_Str(L_Str const *a);
 static T_Ctx vu_cp_S_Ctx(T_Ctx const *a);
 static L_H_S_GRo vu_cp_L_H_S_GRo(L_H_S_GRo const *a);
 static M3_IntStr vu_cp_M3_IntStr(M3_IntStr const *a);
@@ -52656,7 +52661,6 @@ static M3_IntL_S_Node vu_cp_M3_IntL_S_Node(M3_IntL_S_Node const *a);
 static M3_StrStr vu_cp_M3_StrStr(M3_StrStr const *a);
 static M3_StrBool vu_cp_M3_StrBool(M3_StrBool const *a);
 static M3_IntInt vu_cp_M3_IntInt(M3_IntInt const *a);
-static L_Str vu_cp_L_Str(L_Str const *a);
 static M3_StrL_Int vu_cp_M3_StrL_Int(M3_StrL_Int const *a);
 static M3_StrS_SInfo vu_cp_M3_StrS_SInfo(M3_StrS_SInfo const *a);
 static M3_StrS_EInfo vu_cp_M3_StrS_EInfo(M3_StrS_EInfo const *a);
@@ -52712,6 +52716,7 @@ static T_SInfo vu_cp_S_SInfo(T_SInfo const *a) { T_SInfo r = *a; r.f_name = vu_s
 static T_EInfo vu_cp_S_EInfo(T_EInfo const *a) { T_EInfo r = *a; r.f_name = vu_str_copy(&a->f_name); r.f_variants = vu_cp_L_S_Variant(&a->f_variants); return r; }
 static T_NcFn vu_cp_S_NcFn(T_NcFn const *a) { T_NcFn r = *a; r.f_fname = vu_str_copy(&a->f_fname); r.f_cname = vu_str_copy(&a->f_cname); r.f_marks = vu_cp_M3_IntStr(&a->f_marks); return r; }
 static M3_StrInt vu_cp_M3_StrInt(M3_StrInt const *a) { M3_StrInt r = {0}; vu_mcopy_M3_StrInt(&r, a); return r; }
+static L_Str vu_cp_L_Str(L_Str const *a) { L_Str r = {0}; if (a->len > 0) { r.data = (vu_str *)vu_la_L_Str((size_t)a->len * sizeof(vu_str)); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = vu_str_copy(&a->data[i]); r.len = a->len; } return r; }
 static T_Ctx vu_cp_S_Ctx(T_Ctx const *a) { T_Ctx r = *a; r.f_path = vu_str_copy(&a->f_path); r.f_lines = vu_cp_L_Str(&a->f_lines); return r; }
 static L_H_S_GRo vu_cp_L_H_S_GRo(L_H_S_GRo const *a) { L_H_S_GRo r = {0}; if (a->len > 0) { r.data = (vu_sh_S_GRo * *)vu_la_L_H_S_GRo((size_t)a->len * sizeof(vu_sh_S_GRo *)); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = VU_SHUP(*(&a->data[i])); r.len = a->len; } return r; }
 static M3_IntStr vu_cp_M3_IntStr(M3_IntStr const *a) { M3_IntStr r = {0}; for (int64_t i = 0; i < a->nents; i++) { int64_t kv; const vu_str *vp = vu_mentkv_M3_IntStr(a, i, &kv); if (!vp) continue; vu_mset_M3_IntStr(&r, &kv, vu_str_copy(vp), 0); } return r; }
@@ -52720,7 +52725,6 @@ static M3_IntL_S_Node vu_cp_M3_IntL_S_Node(M3_IntL_S_Node const *a) { M3_IntL_S_
 static M3_StrStr vu_cp_M3_StrStr(M3_StrStr const *a) { M3_StrStr r = {0}; for (int64_t i = 0; i < a->nents; i++) { const ME_M3_StrStr *en = vu_ment_M3_StrStr(a, i); if (!en) continue; vu_mset_M3_StrStr(&r, &en->key, vu_str_copy(&en->val), 0); } return r; }
 static M3_StrBool vu_cp_M3_StrBool(M3_StrBool const *a) { M3_StrBool r = {0}; vu_mcopy_M3_StrBool(&r, a); return r; }
 static M3_IntInt vu_cp_M3_IntInt(M3_IntInt const *a) { M3_IntInt r = {0}; for (int64_t i = 0; i < a->nents; i++) { int64_t kv; const int64_t *vp = vu_mentkv_M3_IntInt(a, i, &kv); if (!vp) continue; vu_mset_M3_IntInt(&r, &kv, (*(vp)), 0); } return r; }
-static L_Str vu_cp_L_Str(L_Str const *a) { L_Str r = {0}; if (a->len > 0) { r.data = (vu_str *)vu_la_L_Str((size_t)a->len * sizeof(vu_str)); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = vu_str_copy(&a->data[i]); r.len = a->len; } return r; }
 static M3_StrL_Int vu_cp_M3_StrL_Int(M3_StrL_Int const *a) { M3_StrL_Int r = {0}; for (int64_t i = 0; i < a->nents; i++) { const ME_M3_StrL_Int *en = vu_ment_M3_StrL_Int(a, i); if (!en) continue; vu_mset_M3_StrL_Int(&r, &en->key, vu_cp_L_Int(&en->val), 0); } return r; }
 static M3_StrS_SInfo vu_cp_M3_StrS_SInfo(M3_StrS_SInfo const *a) { M3_StrS_SInfo r = {0}; for (int64_t i = 0; i < a->nents; i++) { const ME_M3_StrS_SInfo *en = vu_ment_M3_StrS_SInfo(a, i); if (!en) continue; vu_mset_M3_StrS_SInfo(&r, &en->key, vu_cp_S_SInfo(&en->val), 0); } return r; }
 static M3_StrS_EInfo vu_cp_M3_StrS_EInfo(M3_StrS_EInfo const *a) { M3_StrS_EInfo r = {0}; for (int64_t i = 0; i < a->nents; i++) { const ME_M3_StrS_EInfo *en = vu_ment_M3_StrS_EInfo(a, i); if (!en) continue; vu_mset_M3_StrS_EInfo(&r, &en->key, vu_cp_S_EInfo(&en->val), 0); } return r; }
@@ -180087,4 +180091,4 @@ VU_FN int64_t fn_ce_stmt(T_G *restrict v_g, T_CEs *restrict v_s, T_Node *restric
     #line 16952 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1168589752 */
+#include "vuc_seed_tail.h" /* 678237710 */

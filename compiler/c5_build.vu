@@ -14069,6 +14069,7 @@ fn main(fs: Fs, os: Os):
   var profile = false
   var lib = false
   var explain = false
+  var applied = false
   var checks = false
   var index = false
   var caps = false
@@ -14119,6 +14120,9 @@ fn main(fs: Fs, os: Os):
       i += 1
     elif a == "--explain" and cmd == "build":
       explain = true
+      i += 1
+    elif a == "--report" and cmd == "build":
+      applied = true
       i += 1
     elif a == "--checks" and cmd == "check":
       checks = true
@@ -14289,6 +14293,15 @@ fn main(fs: Fs, os: Os):
   let t1 = os.clock()
   # (vu check has ended in compile_source, fin: every error comes from the front end, so stopping
   # there gives the full answer without gcc)
+  # --report: the optimizations applied, read off this build's C (c8_report.vu), then each loop's
+  # checks and notes as vu check --checks gives them (a run of its own: that report compiles the
+  # program again with its notes on, which a build doesn't keep)
+  if applied:
+    write(report_applied(fs, csrc, path, std_dir(os)))
+    let loops = os.output([argv[0] + "", "check", "--checks", path]) else ""
+    var head = "\nloops: the checks left on each pass, and what was done to each (vu check --checks)\n"
+    if debug: head = "\nloops, as an optimized build would have them (this one is --debug, which leaves most optimizations out)\n"
+    if loops != "": write(head + loops)
   if tsan: csrc = replace_all(csrc, "schedule(dynamic, ", "schedule(static, ")
   # --lib: a shared library of the export fn functions, and a C header declaring them
   var lib_head = ""

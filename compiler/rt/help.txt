@@ -25,13 +25,16 @@ Usage:
       Quick builds use clang when it's there (and CC isn't set); a big program's quick build is
       compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed
       (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).
-  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS]
+  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS] [--report]
       optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is
       kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same
       build again is a hard link to it (a copy on another volume; -o's file is replaced, not
       written into). --static links every library in
       (the binary runs anywhere with the same CPU and kernel; with glibc, host name lookups need glibc there).
       --wasm: a WebAssembly (WASI) module, with zig's C compiler (no tasks, sockets or processes)
+      --report: also prints, on stdout, which optimizations this build applied at which lines of
+      the program (read off the C it wrote), what each of them needs, and for each loop the checks
+      left on every pass (as vu check --checks lists them)
       --profile (build or run): optimized, and at exit the program reports where its CPU time went
       (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);
       a small function with no loop and no calls is counted in its caller, as if inlined
