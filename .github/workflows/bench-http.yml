@@ -46,6 +46,6 @@ jobs:
           for test in hello json; do
             for t in 1 2; do
               cpus=0; [ $t = 2 ] && cpus=0,1
-              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh ${{ inputs.servers || 'vu vustd go goraw rust rustraw' }} | tee -a "$GITHUB_STEP_SUMMARY"
+              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh ${{ inputs.servers || 'vubase vu vustdbase vustd rustraw vubase vu' }} | tee -a "$GITHUB_STEP_SUMMARY"
             done
           done
