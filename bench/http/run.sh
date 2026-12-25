@@ -7,9 +7,10 @@
 # Each server runs 3 times; the report is the median run (by requests/second). On a 2-core machine
 # wrk itself can be the limit for the fastest servers, so the report also gives the server's CPU
 # use and requests per CPU-second: the work each server needs per request.
-#   bench/http/run.sh [vu vustd vutree go goraw node bun noderaw bunraw]   (default: all that are installed)
-# go/node/bun use each language's standard HTTP server; goraw/noderaw/bunraw do the same minimal
-# HTTP handling as server.vu over plain TCP. The JSON work is each language's standard JSON.
+#   bench/http/run.sh [vu vustd vutree go goraw rust rustraw node bun noderaw bunraw]   (default: all that are installed)
+# go/node/bun use each language's standard HTTP server, and rust uses axum (hyper) on tokio;
+# goraw/rustraw/noderaw/bunraw do the same minimal HTTP handling as server.vu over plain TCP.
+# The JSON work is each language's standard JSON (serde_json for Rust).
 # THREADS=2 SRV_CPUS=0,1 WRK_CPUS=2,3 WRK_THREADS=2: the servers with 2 threads each (VU_THREADS,
 # GOMAXPROCS) on cores 0 and 1, wrk with 2 threads on cores 2 and 3 (default: 1 thread on core 0,
 # wrk's 1 on core 1). Server CPU is then a share of one core: 200% is both of two.
@@ -20,7 +21,7 @@ DUR=${DUR:-10s}
 CONNS=${CONNS:-50}
 TEST=${TEST:-hello}
 work=$(mktemp -d); trap 'rm -rf "$work"; kill $pid 2>/dev/null' EXIT
-names=("$@"); [ ${#names[@]} -eq 0 ] && names=(vu vustd vutree go goraw node bun noderaw bunraw)
+names=("$@"); [ ${#names[@]} -eq 0 ] && names=(vu vustd vutree go goraw rust rustraw node bun noderaw bunraw)
 case $TEST in
   hello) load=() ;;
   json)  load=(-s post.lua); [ -f order.json ] || python3 gen_order.py >/dev/null ;;
@@ -39,6 +40,10 @@ for n in "${names[@]}"; do
              [ -x "$work/go" ] || (cd go && go build -o "$work/go" .) || exit 1
              mode=http; [ $n = goraw ] && mode=raw
              cmd=(env GOMAXPROCS=$THREADS "$work/go" $port $mode) ;;
+    rust|rustraw) command -v cargo >/dev/null || continue
+             [ -x "$work/rust" ] || { (cd rust && RUSTFLAGS="-C target-cpu=native" cargo build --release --locked -q) && cp rust/target/release/server "$work/rust"; } || exit 1
+             mode=http; [ $n = rustraw ] && mode=raw
+             cmd=("$work/rust" $port $mode $THREADS) ;;
     node)    command -v node >/dev/null || continue; cmd=("${ts[@]}" ts/node_http.ts $port) ;;
     noderaw) command -v node >/dev/null || continue; cmd=("${ts[@]}" ts/raw.ts $port) ;;
     bun)     command -v bun >/dev/null || continue; cmd=(bun ts/bun.ts $port) ;;

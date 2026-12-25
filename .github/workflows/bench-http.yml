@@ -9,7 +9,7 @@ on:
     branches: ["bench-http-*"]
   workflow_dispatch:
     inputs:
-      servers: { description: "servers (bench/http/run.sh names)", default: "vu vustd go goraw" }
+      servers: { description: "servers (bench/http/run.sh names)", default: "vu vustd go goraw rust rustraw" }
       dur: { description: "seconds per run", default: "10s" }
 permissions:
   contents: read
@@ -32,10 +32,10 @@ jobs:
         env:
           DUR: ${{ inputs.dur || '10s' }}
         run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model
+          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model; rustc --version; go version
           for test in hello json; do
             for t in 1 2; do
               cpus=0; [ $t = 2 ] && cpus=0,1
-              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh ${{ inputs.servers || 'vu vustd go goraw' }} | tee -a "$GITHUB_STEP_SUMMARY"
+              TEST=$test THREADS=$t SRV_CPUS=$cpus WRK_CPUS=2,3 WRK_THREADS=2 bench/http/run.sh ${{ inputs.servers || 'vu vustd go goraw rust rustraw' }} | tee -a "$GITHUB_STEP_SUMMARY"
             done
           done
