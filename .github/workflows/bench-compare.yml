@@ -1,4 +1,4 @@
-# A probe, on this measurement branch only: spectral-norm on the ARM64 runners (bench/snprobe/run.sh).
+# A probe, on this measurement branch only: spectral-norm's inner loop built four ways (bench/snprobe/run2.sh).
 name: bench-compare
 on:
   push:
@@ -10,11 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
-    runs-on: ubuntu-24.04-arm
+        os: [ubuntu-24.04-arm, ubuntu-24.04-arm, ubuntu-24.04-arm, ubuntu-24.04-arm, ubuntu-24.04-arm, macos-15, ubuntu-24.04]
+        n: [1]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - name: Build the compiler from the seed
         run: ./vu version
       - name: Probe
-        run: bench/snprobe/run.sh 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        run: bench/snprobe/run2.sh 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
