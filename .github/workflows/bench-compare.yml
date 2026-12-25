@@ -1,52 +1,20 @@
-# bench/compare.sh (Vu against C, C++, Rust and Go on six benchmarks, median of 5) on Linux runners,
-# x86-64 and ARM64: the README's performance table, measured again. Run by hand (Actions >
-# bench-compare > Run workflow), or by a push to a bench-compare-* branch (a new workflow can't be run
-# by hand before it's on main). Runners are shared machines: compare within one run, not across runs.
+# A probe, on this measurement branch only: spectral-norm on the ARM64 runners (bench/snprobe/run.sh).
 name: bench-compare
 on:
   push:
     branches: ["bench-compare-*"]
-  workflow_dispatch:
-    inputs:
-      names: { description: "benchmarks (bench/compare.sh names; empty: all six)", default: "" }
 permissions:
   contents: read
 jobs:
-  bench:
+  probe:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
+        n: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        with: { go-version: "1.22" }
-      - name: Tools and sources
-        run: |
-          sudo apt-get install -y -q libssl-dev >/dev/null
-          git clone -q --depth 1 https://github.com/hanabi1224/Programming-Language-Benchmarks "$RUNNER_TEMP/plb"
-          # (mandelbrot's Rust links the md5 crate: a project that uses it, or cargo builds nothing of it)
-          cargo new -q "$RUNNER_TEMP/mbrs" && cd "$RUNNER_TEMP/mbrs" && echo 'md5 = "0.7"' >> Cargo.toml
-          echo 'fn main() { println!("{:x}", md5::compute(b"")); }' > src/main.rs && cargo build -q --release && find "$RUNNER_TEMP/mbrs" -name "libmd5-*.rlib"
       - name: Build the compiler from the seed
         run: ./vu version
-      - name: Measure
-        env:
-          PLB: ${{ runner.temp }}/plb/bench/algorithm
-          MBRS: ${{ runner.temp }}/mbrs
-        run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model
-          gcc --version | head -1; rustc --version; go version
-          bench/compare.sh ${{ inputs.names }} 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Probe spectral-norm (threads against code)
-        run: |
-          cd bench
-          ../vu build ../examples/spectralnorm.vu -o /tmp/sn_vu
-          CC=gcc ../vu build ../examples/spectralnorm.vu -o /tmp/sn_vu_gcc
-          gcc -O3 -march=native -fopenmp sn.c -o /tmp/sn_c -lm
-          for t in 1 2; do
-            for b in sn_vu sn_vu_gcc sn_c; do
-              OMP_NUM_THREADS=$t python3 timeit.py "$b x$t" taskset -c 0-$((t - 1)) /tmp/$b 8000
-            done
-          done 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Probe
+        run: bench/snprobe/run.sh 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
