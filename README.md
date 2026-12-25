@@ -4,8 +4,13 @@ Vu is an experimental, statically typed language for backend services and comman
 It uses indentation-based syntax and checks ownership at compile time. The compiler is written
 in Vu and emits C, which GCC or Clang compiles to a native executable.
 
+Programs keep every index and integer-overflow check, and plain `vu build` is the optimized
+build: the measurements in [Performance](#performance) use no hints in the source and no
+tuning flags. The current release is 0.4.0.
+
 [Getting started](#getting-started) · [Language examples](#what-it-looks-like) ·
-[Performance](#performance) · [Token counts](#token-counts) · [Limits](#limits)
+[Standard library](#the-standard-library) · [Performance](#performance) ·
+[Tools written in Vu](#tools-written-in-vu) · [Token counts](#token-counts) · [Limits](#limits)
 
 For a first project, [install Vu](#getting-started) and run the following commands in a
 writable directory. The check runs without a PostgreSQL server.
@@ -113,13 +118,21 @@ adjust the paths to your project.
 ./vu run examples/binarytrees.vu 16      # quick build and run, cached by default
 ./vu check examples/json.vu              # check without generating a binary
 ./vu build examples/nbody.vu -o nbody    # build an optimized binary
-./vu build app.vu --san                  # with AddressSanitizer, UBSan and LeakSanitizer
+./vu run --release app.vu                # build optimized first, then run
+./vu build app.vu --san                  # with AddressSanitizer and UBSan
 ./vu fmt app.vu                          # format in place
 ./vu test app_test.vu                    # run each fn test_... in its own process
 ./vu run --profile app.vu                # optimized, then where the CPU time went
+./vu check --checks app.vu               # the index and arithmetic checks each loop still makes
+./vu check --caps app.vu                 # what the program can reach: files, programs, network, C
+./vu build --static app.vu               # every library linked in
+./vu build --lib app.vu                  # a shared library and C header of its `export fn`s
 ./vu build --wasm app.vu                 # a WebAssembly (WASI) module, with zig
-./vu help                                # every command and flag
+./vu help                                # usage for check, run, build, packages, new and speedup
 ```
+
+A script can start with `#!/usr/bin/env -S vu run`. With `--json`, compile errors and panics
+are printed as one JSON object per line.
 
 To create a PostgreSQL backend from the repository root, choose one generator. The first serves HTML.
 The second serves a JSON API. Follow the generated README for database setup.
@@ -134,7 +147,9 @@ cd notes
 
 Both starters include a Dockerfile and `railway.json`. Review the generated authorization
 rules before adding routes. [examples/saas](examples/saas) adds Stripe, email and S3.
-[The backend guide](docs/backends.md) covers deployment on Railway.
+[The backend guide](docs/backends.md) walks from an empty folder to an app with accounts on
+Railway. Its Docker image and Railway steps haven't been run end to end yet. `vu new web NAME`
+makes a plain web app to start from.
 
 `vu lsp` gives editors the compiler's errors as you type, formatting, hover, go to definition and
 completion.
@@ -201,7 +216,7 @@ fn largest[T](xs: [T], better: fn(T, T) -> Bool) -> T?: ...
 
 let k = 3
 let scaled = map_all(xs, fn(x) => x * k)    # borrows k; can't outlive it
-let add_n = own fn(x) => x + n              # owns a copy of n, an ordinary value
+let add_n = own fn(x: Int) => x + n         # owns a copy of n, an ordinary value
 ```
 
 ```
@@ -313,7 +328,7 @@ fn main() throws:
 ```
 
 `spawn` starts a lightweight task. Tasks run on one thread per core, and each thread has its own
-scheduler and epoll loop; a thread with nothing to do takes new tasks from a busy one. Network calls and channel operations suspend only the task that makes
+scheduler and event loop (epoll on Linux, kqueue on macOS); a thread with nothing to do takes new tasks from a busy one. Network calls and channel operations suspend only the task that makes
 them. Tasks share nothing but channels and `Shared[T]` values. A `Shared[T]` is read-only, so any
 number of threads can read it without locks. If every task is waiting and nothing can wake them,
 the program reports a deadlock instead of hanging. For data parallelism, `par for` splits a loop
@@ -414,7 +429,8 @@ hashing (SHA-256, HMAC, PBKDF2) and base64, and formatting with Python's names (
 - `web`: routes, middleware, forms, file uploads, cookies, static files and escaping HTML templates, on `http`;
 - `ws`: WebSockets, server and client (and WebSocket routes in `web`);
 - `pg`: a PostgreSQL client (SCRAM-SHA-256, TLS, parameters only, `DATABASE_URL`s and a pool of
-  connections), and `sqlite` (through libsqlite3);
+  connections), and `sqlite` (through libsqlite3); `migrate`: `.sql` migration files applied in
+  name order, each once, each in a transaction;
 - `auth`: password hashes compatible with Django's, sessions stored as hashes of their tokens, and
   CSRF tokens; `jobs`: background jobs in PostgreSQL, retried, shared by any number of workers; `stripe`: Checkout, API calls and webhook signatures; `s3`: objects and presigned
   URLs on S3, R2 and the others that speak its API; `mail`: email over SMTP or Resend; `ai`:
@@ -426,16 +442,81 @@ hashing (SHA-256, HMAC, PBKDF2) and base64, and formatting with Python's names (
   and twice as fast as Go's), with no capability at all and a size limit for zip bombs
   (CHANGELOG.md, rounds 12 and 13); and compression to the same formats, within 1% of C zlib's
   size at levels 6 and 9 in 1.6x its time (round 19);
+- `zstd`: Zstandard in Vu alone, no C library and no capability: it reads every frame the
+  reference zstd makes and compresses at about level 1's speed, without dictionaries or streaming.
+  Decoding 80 MB took 0.71 to 0.80 of the reference's speed, and compressing took twice its time
+  for output 5.7% larger (a loaded M1 Max; CHANGELOG.md, "zstd");
 - `path` and `cli`: file paths as Python's `os.path` gives them, and command-line arguments;
 - `time`: UTC dates, ISO 8601 and HTTP dates, RFC 3339 parsing, and time zones from the system's tz
   database (the same answers as Python's zoneinfo for all 498 zones, 1800 to 2200);
 - `log`: timestamped or JSON log lines;
-- `heap`: a priority queue in a list, ordered by any comparison;
-- `dir`: a folder as a capability (paths resolved inside it by the kernel); `stdio`: standard input
-  by lines; `json`: JSON of any shape as a tree of values, written as JavaScript writes it; `mcp`: a
-  Model Context Protocol server over stdio.
+- `heap`: a priority queue in a list, ordered by any comparison; `vec`: 2D and 3D vectors of
+  Floats with operators and the usual geometry;
+- `data`: grouping and other operations on rows that pick their algorithm from the rows they
+  find (SPEC.md calls it a prototype);
+- `scan`: standard input as whitespace-separated integers; `lines`: a file read line by line
+  through a callback, for logs and NDJSON; `stdio`: standard input by lines;
+- `metrics`: counters that each task keeps for itself and sends in batches to a collector;
+- `dir`: a folder as a capability (paths resolved inside it by the kernel); `json`: JSON of any
+  shape as a tree of values, written as JavaScript writes it; `mcp`: a Model Context Protocol
+  server over stdio.
 
 ## Performance
+
+Every optimization is the compiler's own decision. The numbers in this section come from plain
+`vu build` on unchanged source, with every index and integer-overflow check on: a check the
+compiler can't prove away is moved, merged or made cheap, not dropped. `vu check --checks`
+shows what each loop still checks.
+
+### Fifteen applications against Rust
+
+`bench/field/cases` holds fifteen command-line applications, each written once in Vu and once
+in Rust (`rustc --edition=2021 -O`, Rust 1.85) and fed the same input. They read stdin, do the
+work and print a result, so the times include parsing and output. Each timed run's output is
+checked against the expected result.
+
+The table is Vu's CPU time over Rust's, so below 1 means Vu was faster. Medians of 15 trials on
+GitHub's runners ([run 51673358335](https://github.com/vu0tran/vu/actions/runs/51673358335),
+2026-12-24): an Apple M1, a Neoverse N2 and a Xeon 6975P-C.
+
+| application | what it does | macOS ARM64 | Linux ARM64 | Linux x86-64 |
+|---|---|---:|---:|---:|
+| arena | moves players on a map and targets the closest opponent | 0.78 | 0.80 | 0.81 |
+| billiards | advances squares, bins them into cells and resolves collisions | 0.93 | 0.96 | 0.98 |
+| buildplan | reports what each edit to a build graph invalidates, its cost and critical path | 0.68 | 0.74 | 0.93 |
+| classify | runs a two-layer integer classifier | 0.41 | 0.55 | 0.43 |
+| dispatch | assigns each ride request to the vehicle that can reach it soonest | 0.81 | **1.04** | 0.89 |
+| edgecache | serves reads and writes from a cache with sizes and expiry | 0.77 | 0.70 | 0.73 |
+| editor | applies cursor moves, inserts and deletes to a document | 0.36 | 0.31 | 0.33 |
+| inventory | sums file sizes and counts at every ancestor folder | 0.81 | 0.78 | 0.93 |
+| motion | filters grayscale frames and tracks a background estimate | 0.81 | 0.79 | 0.63 |
+| pack | compresses a log stream with LZW | 0.62 | 0.73 | 0.79 |
+| picker | routes a warehouse picker between bins on a grid | 0.94 | 0.95 | 0.94 |
+| segments | merges a journal of writes into a sorted table | 0.66 | 0.69 | 0.68 |
+| sheet | recomputes the affected cells of a spreadsheet after edits | 0.86 | 0.84 | 0.94 |
+| track | decodes a path through candidate positions (Viterbi) | 0.61 | 0.61 | 0.58 |
+| transit | answers earliest-arrival queries over a timetable | 0.79 | 0.87 | **1.05** |
+| **geometric mean** | | **0.70** | **0.73** | **0.74** |
+
+- **Vu is not ahead in every cell.** dispatch took 1.04 of Rust's time on the Neoverse N2 and
+  transit 1.05 on the Xeon. On other processors the same two were ahead (dispatch 0.91 on a
+  Neoverse V3, transit 0.57 on an EPYC 7763), so a ratio belongs to the processor it was
+  measured on. By instructions on Linux ARM64, Vu ran fewer than Rust on all fifteen (0.43 to
+  0.98 of Rust's).
+- **These are the programs the compiler was tuned on.** Twenty applications were written and
+  their sources fixed before any tuning, and five were drawn at random and set aside. Those
+  five haven't been measured, so these ratios are the tuned set's, not an estimate for new
+  programs. The applications use synthetic data, and the short ones are partly startup.
+- **How the rounds went**, with each one's measurements, costs and attack rounds:
+  [docs/field-v1](docs/field-v1). The latest is [docs/field-v1/narrow](docs/field-v1/narrow/README.md).
+
+A longer program, [`bench/pipeline`](bench/pipeline/README.md), is an order-processing batch job
+in ten stages whose Vu version was written from its spec by an agent that saw only Vu's public
+docs. It first ran 1.68 times Rust's instructions (45.4 G against 27.0 G), then 1.04 times
+(27.85 G against 26.85 G) after work on the regex library and the code `from_json` generates. Later rounds lowered
+Vu's count further, but Rust wasn't counted beside them, so no newer ratio is given here.
+
+### Six benchmarks against C, C++, Rust and Go
 
 The fastest implementation varies by workload and CPU. For example, on x86-64 Vu finished
 n-body in 2.30 seconds versus 2.72 for Rust and 3.08 for GCC. GCC finished fannkuch-redux
@@ -512,20 +593,10 @@ within a column, not with other runs.
 - On HTTP, a Vu server on one core handled 121k requests/s for a minimal reply and 25.5k for a
   5.8 KB JSON order parsed and answered, against 112k and 9.5k for a raw-TCP Go server (details and
   memory in CHANGELOG.md, round 7).
-- **`let` of a string doesn't copy it** (2026-11-08). `let name = p.name` (a field, an element, a
-  borrowed or still-used variable) used to copy the text; now the variable points at it, and the
-  compiler adds a copy only just before something that could change what it points into (a write
-  to `p`, `&p` given to a function, a move of `p`, a closure borrowing `name`), guarded so it happens
-  once. The program sees the same values either way. In vlint on AFFiNE (built-in rules, one
-  thread) the string copies made at run time went from 3.5 million to 1.6 million (107 MB to
-  86 MB); the time gained is small: on n8n, vlint with oxlint's default rules 2.13-2.16 s before,
-  2.03-2.07 s after (three runs each, 2 cores), vknip 7.5-7.7 s before, 7.3-7.8 s after (within
-  noise). The compiler's own C has 90 such views. Attack rounds: (1) writes, list growth, map
-  rehash, branches, loops, moves, `var` parameters, returns and stores of the view: nothing found;
-  (2) closures, `swap`, `for var`, early exits, generics, tasks: a closure that borrowed the view
-  kept a pointer into the field and saw its later value (fixed: a borrowing closure makes the view
-  take its copy first); (3) a key taken from the same map, self-assignment, `?`, own closures,
-  nested functions, `par for`, index loops: nothing found. Tests 756-758.
+- **`let` of a string doesn't copy it.** `let name = p.name` points at the text, and the compiler
+  adds a copy only just before something that could change what it points into. The program sees
+  the same values either way. In vlint on AFFiNE the string copies made at run time went from
+  3.5 million to 1.6 million (2026-11-08; CHANGELOG.md has the attack rounds).
 - **Rebuilds.** On a generated 20,000-line program (`bench/rebuild`, 2 cores, median of 3), an
   edit and `vu run` takes 0.64 s against 0.70 s for `cargo run`, a first `vu run` 4.36 s against
   5.19 s, and `vu check` 0.33 s against 0.53 s for `cargo check`. Builds are compiled in parts, in
@@ -535,60 +606,100 @@ within a column, not with other runs.
   operation, which Rust's release builds leave out, are about a fifth of it), and a first build for
   a debugger, 5.9 s against 5.2 s.
 
-## A TypeScript type checker in Vu
+## Tools written in Vu
 
-`ts/` holds vtsc, a TypeScript type checker written in Vu that prints the same errors as
-`tsc --noEmit --strict`. On date-fns (1334 files) on a 2-core VM it checks every file in 305 ms,
-with the same result as tsc, where tsc 7 (Go) takes 1009 ms and tsc 6 takes 5.1 s (2026-11-09).
-On other code it lists what it doesn't model yet as not checked rather than guessing (most of
-zod, remeda and jotai still are). Its parser handles the same 2.0 MB in 23 ms. Details, caveats
-and how it's tested against tsc: `ts/README.md`.
+Six of these are rewrites of an existing tool that aim to be dropped in under the original's
+command line, configuration and output. Each one's README has the method, the full results and
+what it doesn't do. The numbers here are quoted from those READMEs with their dates; none was
+measured again for this page.
 
-The same directory holds vlint, a linter that prints exactly what oxlint prints for its 96
-default rules (every warning matched on date-fns, zod, vscode, preact, excalidraw and more), and
-on n8n, vitest and tldraw with their own configurations (3688, 1377 and 82 diagnostics identical;
-`ts/README.md` has which rules it still lacks, such as the React Compiler's). It
-takes about as much CPU as oxlint (Rust), 13 times less than Biome and 130 times less than ESLint
-(measured on a loaded 2-core VM; `ts/README.md`). It's on npm as `@vu0tran/vlint`, laid out as
-oxlint is, with an `oxlint` command too (`"oxlint": "npm:@vu0tran/vlint@^0.1.0"`). With
-`VLINT_VTSC=1`, `--type-aware --type-check` needs no tsgolint on n8n's 33 core packages: vtsc
-checks every file, every line equal to oxlint's, 1.8 to 3.8 times as fast as
-oxlint (best of 3, 2026-11-18; `ts/README.md`).
+### vtsc: a TypeScript type checker
 
-## A golangci-lint replacement in Vu
+[`ts/`](ts/README.md) holds vtsc, about 17,000 lines of Vu that check TypeScript the way
+`tsc --noEmit --strict` does and print the same errors (each error's first line). On date-fns
+(1334 files, 2.0 MB) on a 2-core VM it checks every file in 305 ms with tsc's result, where
+tsc 7 (Go) takes 1009 ms and tsc 6 takes 5.1 s (2026-11-09). Its parser reads the same files
+in 52 ms. It covers strict no-emit checks only. A file or compiler option it doesn't support
+makes the check fail instead of being guessed at, and `VTSC_TSC` can hand such a check to an
+installed tsc.
 
-`golint/` holds vgolint, a drop-in replacement for `golangci-lint run` 2.5.0: it finds and reads
-the same `.golangci.yml/.yaml/.toml/.json` (v2 schema: linter sets and settings, exclusions and
-presets, `//nolint`, limits, severities, diffs against git), takes the same flags and prints the
-same nine output formats byte for byte, with the same exit codes. It implements the five default
-linters (68 of staticcheck's checks, the IR-based ones included: 1793 of golangci-lint's 1796
-findings on 21 modules, and 3151 of 3151 on six golang.org/x modules for the implemented checks,
-none extra) and ten of the most enabled optional ones (misspell, unconvert, whitespace,
-nolintlint, copyloopvar, nakedret, asciicheck, dogsled, predeclared, gocyclo: 1860 of 1861
-findings over three configs). It's 13-43x faster than golangci-lint with both caches warm,
-18-88x cold, and 15-22x in the edit loop (2-core VM, 2026-11-09). What it does and doesn't do yet: `golint/README.md`. It installs
-as golangci-lint does, from release archives through an `install.sh` with the same interface or a
-GitHub Action (`golint/README.md`, Install).
+### vlint: oxlint
 
-## A ShellCheck-compatible linter in Vu
+The same directory holds vlint, meant as a drop-in for oxlint 1.94.0: the same command line,
+configuration files, output bytes and exit codes. `--type-aware` and `--type-check` run inside
+vlint on vtsc's types, so neither tsgolint nor TypeScript needs to be installed, and every
+type-aware rule of tsgolint 7.0.2008 is ported.
 
-`shellcheck/` holds vsc, a port of ShellCheck 0.11.0 (parser, variable flow, control flow and
-data flow analysis, 315 of its codes) that prints the same `-f gcc` lines. On 5353 scripts from 19
-repositories it prints every line ShellCheck prints for those codes, with nothing extra (41,608
-of ShellCheck's 41,717 lines; the rest are 39 codes it doesn't implement yet), and it uses 31
-times less CPU (14.8 s against 463 s on a loaded 2-core VM; 17 times fewer instructions under
-callgrind on a sample). Details, method and what's missing: `shellcheck/README.md`.
+- **Default rules.** Against oxlint 1.90.0, every warning matched on date-fns, zod, preact,
+  excalidraw, vscode and others, apart from parse errors in a few vscode test fixtures. On n8n
+  with the defaults, 3688 of 3688 diagnostics were identical (2026-11-09).
+- **Type-aware rules.** On the React monorepo with its own configuration, 207,757 of tsgolint's
+  207,907 diagnostics are the same (99.93%). A cold run took 33.6 to 37.1 s against oxlint's
+  57.2 to 63.1 s on a 10-core Mac (2026-11-23). On n8n's 33 core packages every line equalled
+  oxlint's, at 2.1 to 4.6 times its speed (2-core VM, 2026-11-18).
+- **Without types** it takes about as much CPU as oxlint, 13 times less than Biome and 130 times
+  less than ESLint. That was measured on a heavily loaded 2-core VM (2026-11-01), and its README
+  says it needs repeating on an idle machine.
+- **Not done.** Many of oxlint's non-default rules are missing: counted on 1,830 real
+  `.oxlintrc.json` files, vlint has 74% of the rules they turn on by name and 85% counting what
+  their categories turn on. Files vtsc can't fully type are named on stderr and skipped by the
+  type-aware rules. There is no `--lsp`, no JavaScript config files and no Windows build.
 
-## jq in Vu
+### vgolint: golangci-lint
 
-`jq/` holds vjq, a jq 1.7.1-compatible JSON processor written in Vu (8,800 lines). It passes all
-721 cases of jq's own test files (jq.test 447/447, man, onig, base64, optional) and gives
-byte-identical stdout, stderr and exit status on 2980 of 3000 random filter/document pairs
-fuzzed against jq. On 100 MB of JSON it pretty-prints in 1.7 s of CPU where jq takes 7.5 s, gojq
-4.7 s and jaq 4.0 s, and runs `map(select(.x > 5))` in 1.4 s (jq 4.5 s, jaq 1.9 s), measured on a
-loaded 2-core VM. Details and what's not done: `jq/README.md`.
+[`golint/`](golint/README.md) holds vgolint, which accepts the command line and configuration
+of `golangci-lint run` v2.14.0 and implements every linter that version lists (115), among them
+all 161 checks of staticcheck v0.8.1. It reads the same `.golangci.yml/.yaml/.toml/.json`
+(v2 schema, exclusions and presets, `//nolint`, limits, severities, diffs against git) and
+prints the same nine output formats with the same exit codes.
 
-## Installing the drop-in tools
+Against golangci-lint 2.14.0 on an M1 Max shared with other work (best wall time of 3,
+2026-12-18), on six modules (cobra and five of golang.org/x):
+
+| situation | vgolint faster by |
+|---|---|
+| both caches warm, nothing changed | 43x to 63x and more (x/text 7.9x) |
+| cold, no caches | 5.5x to 7.9x |
+| vgolint with no cache against golangci-lint warm | 1.7x to 3.2x |
+| after editing one file (three files tried) | 16x, 22x, 11.7x |
+| pre-commit hook on two edited files | 14.7x to 16x |
+
+The matching counts in its README (1793 of golangci-lint's 1796 findings on 21 modules, 3151
+of 3151 on six golang.org/x modules) date from 2026-11-09, against golangci-lint 2.5.0. It
+needs Go's standard library source and the module cache and never downloads modules. The
+`custom` linter doesn't build, ruleguard's `Do` functions and bundles aren't run, and there is
+no Windows build.
+
+### vsc: ShellCheck
+
+[`shellcheck/`](shellcheck/README.md) holds vsc, ShellCheck 0.11.0 rewritten in about 16,500
+lines of Vu: all 511 codes and the 11 optional checks, in every output format, fixes included.
+On 7,601 scripts from 45 repositories it gives 81,887 of ShellCheck's 81,887 comments, field
+for field, 34,879 of them with fixes. On the same scripts it used 24.7 times less CPU (28.8 s
+against 711.4 s) and 226 MB against 3,316 MB, and with `--jobs 2` it finished 45 times sooner
+(an idle 2-core machine, 2026-11-02). It also checks the 9 files ShellCheck runs out of memory
+on, one of them a 1.6 MB configure script that takes vsc 3.7 GB.
+
+### vjq: jq
+
+[`jq/`](jq/README.md) holds vjq, a jq 1.7.1-compatible JSON processor in about 13,900 lines of
+Vu. It passes all 721 cases of jq's own test files (jq.test 447/447, man, onig, base64,
+optional) and gives the same output as jq on 500 of 500 random filter and document pairs per
+fuzz seed. On 100 MB of JSON it pretty-prints in 1.80 s of CPU against jq's 6.76 s and runs
+`map(select(.x > 5)) | length` in 1.29 s against 3.76 s; over ten filters it takes 2.7 to 4.2
+times less CPU (a shared 2-core VM; undated in its README). `--debug-dump-disasm` and
+`--debug-trace` print nothing, a few regex constructs need Oniguruma, and jq 1.8's additions
+are left out.
+
+### vknip: knip
+
+[`knip/`](knip/README.md) holds vknip, a rewrite of knip 6.44.1 with all 202 plugins. It gives
+identical results on 957 of 957 of knip's own test fixtures and on 23 of 23 real projects for
+the default report. On n8n it took 7.14 s against knip's 114.2 s (16.0x), and across the 23
+projects it used 2 to 107 times less CPU (a shared 2-core machine; undated in its README).
+`--debug` output isn't printed and `--watch` reruns everything.
+
+### Installing them
 
 Each tool installs the way the original does, under the original's command name too, so switching
 is one line (`RELEASING.md` has how they are released; Linux x86-64 and ARM64 static binaries, macOS
@@ -596,8 +707,8 @@ is one line (`RELEASING.md` has how they are released; Linux x86-64 and ARM64 st
 
 | tool | replaces | npm (one line in package.json) | elsewhere |
 |---|---|---|---|
-| vlint | oxlint 1.90.0 | `"oxlint": "npm:@vu0tran/vlint@^0.1.0"` | release archives |
-| vgolint | golangci-lint 2.5.0 | | `golint/install.sh` (golangci-lint's installer's interface), `golint/action` |
+| vlint | oxlint 1.94.0 | `"oxlint": "npm:@vu0tran/vlint@^0.5.0"` | release archives |
+| vgolint | golangci-lint 2.14.0 | | `golint/install.sh` (golangci-lint's installer's interface), `golint/action` |
 | vsc | ShellCheck 0.11.0 | `"shellcheck": "npm:@vu0tran/vsc@^0.1.0"` | archives named as ShellCheck's, `install.sh`, `shellcheck/action` (ludeeus/action-shellcheck's inputs), pre-commit hook |
 | vjq | jq 1.7.1 | `@vu0tran/vjq` (`jq` and `vjq`) | binaries named as jq's (`jq-linux-amd64`, ...), `install.sh`, `jq/action` |
 | vknip | knip 6.44.1 | `"knip": "npm:@vu0tran/vknip@^0.1.0"` | release archives, `install.sh` |
@@ -608,6 +719,18 @@ curl -fsSL https://raw.githubusercontent.com/vu0tran/vu/main/packaging/tools/ins
 
 Each tool's README has an Install section: `shellcheck/README.md`, `jq/README.md`, `knip/README.md`,
 `golint/README.md`, `packaging/npm/vlint/README.md`.
+
+### Other programs in the repository
+
+| | what it is | measured |
+|---|---|---|
+| [`mosaic/`](mosaic/README.md) | a local disk inventory with an interactive treemap, for macOS and Linux | nothing published |
+| `grep/` | vugrep, a ripgrep-style recursive search in about 1,700 lines | 319 of 320 comparisons with rg 14.1.1 identical (the other is a `.gitignore` re-include that rg skips); on this checkout 0.100 s against rg's 0.112 s, and rg is faster on a single big file (loaded M1 Max) |
+| [`char/`](char/README.md) | vchar: a character written as shapes on a skeleton becomes a turnaround sheet and a rigged, textured `.glb` | preview 0.24 to 0.55 s, export 1.2 to 1.6 s (M1 Max); thin, sharp features come out jagged |
+| [`proto/`](proto/README.md) | vuproto: Vu encoders and decoders generated from `.proto` files | 1,000 of 1,000 encodings byte-identical to protoc's; encoding 1.92 G instructions against protobuf C++'s 1.89 G, decoding 6.39 G against 10.45 G (200,000 messages, M1 Max) |
+| [`vips/`](vips/README.md) | vuvips: a libvips binding modelled on govips | a 200-image pipeline in 5.62 s, C 4.89 s, govips 7.12 s (loaded Apple silicon); its tests haven't been run on Linux |
+| `redis/` | vuredis: an in-memory server that speaks RESP2 | slower than Redis 7.2.4: 1.23 M SETs a second against 1.53 M pipelined, 77 k against 131 k unpipelined (loaded M1 Max); no persistence, transactions or replication |
+| `zstd/` | vuzstd, a command line over `std/zstd` | see `zstd` under [the standard library](#the-standard-library) |
 
 ## Token counts
 
@@ -630,20 +753,30 @@ That is **1.0% fewer tokens overall**. The task made a bigger difference than th
 suggests. Across the three models, Vu used 24% fewer tokens for bracket matching and 40%
 more for topological sorting.
 
-The experiment reused the first round's Rust solutions.
+Three of Sonnet's ten Vu programs in that round failed their tests, each on something the
+compiler has accepted since, and their tokens are still in the totals. Opus's and Haiku's
+passed 10 of 10. The experiment reused the first round's Rust solutions.
 It measured source text with the GPT-4o tokenizer after stripping comments. The
 [counting script](tools/count_tokens.py) also runs rustfmt on Rust and keeps Vu's layout.
 It excludes prompts, the language spec, retries and test output. These results don't
 establish a general cost advantage for writing applications with a model.
 
+[`eval/`](eval/README.md) is a larger harness for the same question: 100 tasks and 624 tests,
+each asked of a model in Vu, Rust, Go and Python. No results from it are published yet.
+
 ## Working with the compiler
 
 - **One way to write things.** The syntax is indentation-based, names are ASCII only, there is no
-  inheritance (`x.f(y)` is just `f(x, y)`), and there is no global mutable state.
+  inheritance (`x.f(y)` is just `f(x, y)`, and interfaces cover shared behavior), and there is no
+  global mutable state.
 - **Diagnostics.** Use `vu check FILE.vu` for front-end errors without a native build.
   Quick builds print the call chain on panic.
 - **Navigation.** `vu def NAME FILE.vu` finds definitions across the modules a program loads.
-  `vu check --dups FILE.vu` lists names defined in more than one module.
+  `vu check --dups FILE.vu` lists functions defined in more than one module.
+- **What the optimizer left.** `vu check --checks FILE.vu` lists, for each loop, the index and
+  arithmetic checks it still makes on every pass.
+- **For models.** [llms.txt](llms.txt) is the language in brief, and `mcp/vu` is an MCP server
+  that gives a model `vu_check` and `vu_docs`.
 - **Checks in one command.** `tests/try.sh file.vu` checks a program, runs it, runs it again under
   the sanitizers and compares the output, and audits the generated C.
 
@@ -651,8 +784,10 @@ establish a general cost advantage for writing applications with a model.
 
 [The test gate](tests/gate.sh) includes [targeted programs](tests/targeted), differential
 tests against Python, sanitizer runs and integration tests for databases and network protocols.
-[CI](.github/workflows/ci.yml) selects jobs based on the change and platform. The
-[gate workflow](.github/workflows/gate.yml) splits the selected suites across runners.
+[CI](.github/workflows/ci.yml) runs on Linux ARM64 and macOS and selects jobs based on the
+change. The [gate workflow](.github/workflows/gate.yml) runs on Linux x86-64 and splits the
+selected suites across 16 runners. Separate workflows time the benchmarks on CI's machines
+(`bench-compare`, `bench-field`, `bench-http` and others).
 
 To check a compiler change, run `./compiler/build.sh`. The rebuilt compiler must generate
 byte-identical C in stages two and three before the script installs it and updates the seed.
@@ -660,11 +795,10 @@ byte-identical C in stages two and three before the script installs it and updat
 ## Limits
 
 - CI covers Linux x86-64, Linux ARM64 and Apple silicon macOS. The suite selection varies
-  by platform. Intel macOS is outside this matrix.
+  by platform. Intel macOS is outside this matrix, and Vu doesn't target Windows.
 - The WebAssembly compiler in the playground checks and formats programs. To build a WASI
-  program locally, use `vu build --wasm` with Zig. Tasks, sockets, processes and C interop
-  are unavailable for that target.
-
+  program locally, use `vu build --wasm` with Zig. Tasks, channels, sockets, processes and C
+  interop are unavailable for that target.
 - Strings are bytes. Text functions (`chars()`, `upper()`, `normalize()`, `is_alpha()`...) read them
   as UTF-8, with Python's Unicode tables (15.1); `\w` in `re` is ASCII.
 - Only new tasks move between threads: two tasks that have started on the same thread and never
@@ -672,6 +806,8 @@ byte-identical C in stages two and three before the script installs it and updat
 - The safety rules are conservative, and some correct programs need rewriting to pass.
 - The [model-writing experiment](bench/llm/README.md) covers ten small tasks. It does
   not measure maintenance or debugging in large applications.
+- The application benchmarks against Rust are the fifteen programs the compiler was tuned on.
+  Five more, set aside before the tuning began, haven't been measured.
 
 ## Repository
 
@@ -685,15 +821,18 @@ byte-identical C in stages two and three before the script installs it and updat
 | `std/` | the standard library modules written in Vu |
 | `examples/` | sample programs, backend applications and benchmarks |
 | `mcp/filesystem/`, `mcp/time/`, `mcp/fetch/`, `mcp/sqlite/`, `mcp/git/`, `mcp/vu/` | MCP servers: filesystem, time, fetch, SQLite, git, and Vu's checker for models |
-| `tests/` | the test suites; `tests/gate.sh` runs them all |
-| `bench/` | performance comparisons, model-written programs and measurement scripts |
-| `ts/` | vtsc, a TypeScript type checker written in Vu (3.3x faster than tsc 7 on date-fns, all of it checked; see `ts/README.md`) |
-| `golint/` | vgolint, a drop-in replacement for golangci-lint (see `golint/README.md`) |
-| [`mosaic/`](mosaic/README.md) | Mosaic, a local disk inventory and interactive treemap for macOS and Linux |
-| `grep/` | vugrep, a ripgrep-style recursive search (respects .gitignore, rg's options and output; see CHANGELOG) |
-| `packaging/` | release scripts: Vu's archives, Homebrew, and the drop-in tools' builds and npm packages (`RELEASING.md`) |
+| `tests/` | the test suites; `tests/gate.sh` runs the gate |
+| `bench/` | performance comparisons, model-written programs and measurement scripts; `bench/field/` is the fifteen applications measured against Rust |
+| `eval/` | a harness that asks models for 100 tasks in Vu, Rust, Go and Python (no results published yet) |
+| `ts/`, `golint/`, `shellcheck/`, `jq/`, `knip/` | the drop-in tools: vtsc and vlint, vgolint, vsc, vjq, vknip ([above](#tools-written-in-vu)) |
+| `mosaic/`, `grep/`, `char/`, `proto/`, `vips/`, `redis/`, `zstd/` | other programs and libraries written in Vu ([above](#other-programs-in-the-repository)) |
+| `packaging/`, `Formula/`, `install.sh` | release scripts, the Homebrew formula and the installer (`RELEASING.md`) |
+| `tools/` | generators and scripts the build and the tests use (the runtime generator, the token counter, the WebAssembly build) |
+| `docs/` | the backend guide, CI runners, and the measurements of each optimization round (`docs/field-v1/`) |
 | `SPEC.md` | the language |
+| `llms.txt` | the language in brief, for models |
 | `CHANGELOG.md` | how it was built, round by round, with measurements |
+| `CONTRIBUTING.md`, `BREAK_IT.md` | how to contribute, and the promises Vu makes with how to report a break |
 | `attic/` | the retired Python compiler |
 
 ## License
