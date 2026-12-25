@@ -8,6 +8,8 @@
 # wrk itself can be the limit for the fastest servers, so the report also gives the server's CPU
 # use and requests per CPU-second: the work each server needs per request.
 #   bench/http/run.sh [vu vustd vutree go goraw rust rustraw node bun noderaw bunraw]   (default: all that are installed)
+# vubase and vustdbase are server.vu and server_std.vu built by another Vu compiler, the one VU_BASE
+# names: two compilers measured in one run, on the same machine.
 # go/node/bun use each language's standard HTTP server, and rust uses axum (hyper) on tokio;
 # goraw/rustraw/noderaw/bunraw do the same minimal HTTP handling as server.vu over plain TCP.
 # The JSON work is each language's standard JSON (serde_json for Rust).
@@ -36,6 +38,9 @@ for n in "${names[@]}"; do
     vu)      $VU build --release server.vu -o "$work/vu" || exit 1; cmd=("$work/vu" $port) ;;
     vutree)  $VU build --release server_tree.vu -o "$work/vutree" || exit 1; cmd=("$work/vutree" $port) ;;
     vustd)   $VU build --release server_std.vu -o "$work/vustd" || exit 1; cmd=("$work/vustd" $port) ;;
+    vubase|vustdbase) [ -n "$VU_BASE" ] || { echo "$n: set VU_BASE to the other compiler"; exit 1; }
+             src=server.vu; [ $n = vustdbase ] && src=server_std.vu
+             $VU_BASE build --release $src -o "$work/$n" || exit 1; cmd=("$work/$n" $port) ;;
     go|goraw) command -v go >/dev/null || continue
              [ -x "$work/go" ] || (cd go && go build -o "$work/go" .) || exit 1
              mode=http; [ $n = goraw ] && mode=raw

@@ -32,9 +32,15 @@ jobs:
         run: sudo apt-get install -y -q wrk >/dev/null
       - name: Build the compiler from the seed
         run: ./vu version
+      # main's compiler, for the vubase and vustdbase servers (the same programs built by it)
+      - uses: actions/checkout@v5
+        with: { ref: main, path: base }
+      - name: Build main's compiler from its seed
+        run: base/vu version
       - name: Measure
         env:
           DUR: ${{ inputs.dur || '10s' }}
+          VU_BASE: ${{ github.workspace }}/base/vu
         run: |
           nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model; rustc --version; go version; node --version; bun --version
           for test in hello json; do
