@@ -121,18 +121,28 @@ def rw_plus(L):
     out, n = [], 0
     for l in L:
         m = re.match(rf"^( *)({NAME}) ([+-])= (.+)$", l)
-        if m: out.append(f"{m.group(1)}{m.group(2)} = {m.group(2)} {m.group(3)} ({m.group(4)})"); n += 1
+        if m:
+            e = m.group(4) if re.fullmatch(rf"{NAME}|\d+", m.group(4)) else f"({m.group(4)})"
+            out.append(f"{m.group(1)}{m.group(2)} = {m.group(2)} {m.group(3)} {e}"); n += 1
         else: out.append(l)
     return out, n
 
 def rw_flip(L):
-    """if a < b  ->  if b > a (and <=, >, >=), for names and numbers."""
-    flip = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
+    """if a < b  ->  if b > a (and <=, >, >=, ==, !=), for names and numbers."""
+    flip = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
     out, n = [], 0
     for l in L:
-        m = re.match(rf"^( *)(if|while|elif) ({NAME}|\d+) (<=|>=|<|>) ({NAME}|\d+):(.*)$", l)
+        m = re.match(rf"^( *)(if|while|elif) ({NAME}|\d+) (<=|>=|==|!=|<|>) ({NAME}|\d+):(.*)$", l)
         if m: out.append(f"{m.group(1)}{m.group(2)} {m.group(5)} {flip[m.group(4)]} {m.group(3)}:{m.group(6)}"); n += 1
         else: out.append(l)
+    return out, n
+
+def rw_commute(L):
+    """xs[k + 1]  ->  xs[1 + k]: a sum of a name and a number inside an index, the other way round."""
+    out, n = [], 0
+    for l in L:
+        new, k = re.subn(rf"\[({NAME}) \+ (\d+)\]", r"[\2 + \1]", l) if not l.lstrip().startswith("#") and '"' not in l else (l, 0)
+        out.append(new); n += k
     return out, n
 
 def rw_wrap_main(L):
@@ -148,7 +158,7 @@ def rw_wrap_main(L):
     return out, n
 
 REWRITES = [("layout", rw_two_lines), ("comprehension", rw_comprehension), ("push-loop", rw_push_loop), ("while", rw_while),
-            ("bound-let", rw_bound_let), ("push-temp", rw_push_temp), ("plus", rw_plus), ("flip", rw_flip), ("wrap-main", rw_wrap_main)]
+            ("bound-let", rw_bound_let), ("push-temp", rw_push_temp), ("plus", rw_plus), ("flip", rw_flip), ("commute", rw_commute), ("wrap-main", rw_wrap_main)]
 
 def checks_total(path):
     r = subprocess.run([hitrate.VU, "check", "--checks", path], cwd=os.path.dirname(path), capture_output=True, text=True, timeout=600)
@@ -163,6 +173,24 @@ def facts(path, work, cat):
         if any(re.fullmatch(x, m) for x in c.get("marks", []) for m in res["marks"]) or any(re.match(x, n) for x in c.get("notes", []) for n in res["notes"]):
             opts.add(c["name"])
     return {"opts": opts, "marks": set(res["marks"]), "notes": set(res["notes"]), "checks": checks_total(path)}
+
+def stdin_for(path):
+    """The input a program is measured with: bench/field's work input (its fixture.py, at the scale and
+    seed golden.json names), and nothing for a program that reads none."""
+    d = os.path.dirname(path)
+    if os.path.exists(os.path.join(d, "golden.json")) and os.path.exists(os.path.join(d, "fixture.py")):
+        w = json.load(open(os.path.join(d, "golden.json")))["work"]
+        return subprocess.check_output([sys.executable, os.path.join(d, "fixture.py"), str(w["scale"]), str(w["seed"])], timeout=240)
+    return b"" if "read_stdin" not in open(path).read() else None
+
+def measure(src_path, data, work, tag):
+    """Build with plain vu build, run once under /usr/bin/time -l: (output, instructions) or None."""
+    exe = os.path.join(work, "m_" + tag)
+    r = subprocess.run([hitrate.VU, "build", src_path, "-o", exe], cwd=os.path.dirname(src_path), capture_output=True, text=True, timeout=900)
+    if r.returncode != 0 or not os.path.exists(exe): return None
+    r = subprocess.run(["/usr/bin/time", "-l", exe], input=data, capture_output=True, timeout=600)
+    m = re.search(rb"(\d+)\s+instructions retired", r.stderr)
+    return (r.stdout, int(m.group(1)) if m else None, r.returncode)
 
 def main():
     args = sys.argv[1:]
@@ -202,13 +230,25 @@ def main():
                 if res in ("LOST", "CHECKS", "gained"): row[name]["source"] = "\n".join(new)
                 tally[name, res] += 1
             results[rel] = row
-            print(f"{rel[-34:]:34s} " + " ".join(f"{c:>9}" for c in cells))
+            print(f"{rel[-34:]:34s} " + " ".join(f"{c:>9}" for c in cells), flush=True)
+            found = [n for n, r in row.items() if r["result"] in ("LOST", "CHECKS")]
+            data = stdin_for(f) if confirm and found else None
+            if confirm and found and data is not None:
+                base_m = measure(f, data, work, "base")
+                for name in found:
+                    vp = os.path.join(work, "v", os.path.basename(f)); open(vp, "w").write(row[name]["source"])
+                    got_m = measure(vp, data, work, "var")
+                    if not base_m or not got_m or base_m[1] is None or got_m[1] is None: row[name]["confirm"] = "not measured"; continue
+                    row[name]["confirm"] = {"same_output": base_m[0] == got_m[0] and base_m[2] == got_m[2], "instructions": [base_m[1], got_m[1]],
+                                            "percent": round(100.0 * (got_m[1] - base_m[1]) / base_m[1], 2)}
     print("\nby rewrite: " + "; ".join(f"{n}: " + ", ".join(f"{tally[n, r]} {r}" for r in ("same", "LOST", "CHECKS", "gained", "invalid", "-") if tally[n, r]) for n, _ in REWRITES))
     for rel, row in results.items():
         for name, r in row.items():
             if r["result"] in ("LOST", "CHECKS"):
-                what = ", ".join(r["lost"][:6]) or f"checks on each pass {r['checks'][0]} -> {r['checks'][1]}"
-                print(f"  {rel} [{name}, {r['sites']} places]: {what}")
+                what = "; ".join(r["lost"][:6]) or f"checks on each pass {r['checks'][0]} -> {r['checks'][1]}"
+                c = r.get("confirm")
+                meas = "" if c is None else f"  [{c}]" if isinstance(c, str) else (f"  [instructions {c['percent']:+.2f}%" + ("" if c["same_output"] else ", OUTPUT DIFFERS: the rewrite changed the program, not a finding") + "]")
+                print(f"  {rel} [{name}, {r['sites']} places]: {what}{meas}")
     if out_json: json.dump(results, open(out_json, "w"), indent=1, sort_keys=True)
 
 if __name__ == "__main__":

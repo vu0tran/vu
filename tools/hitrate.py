@@ -55,9 +55,24 @@ SOA_NOTE = re.compile(r"^\S+:\d+: \[\w+\] lists: (.*)$")
 CATALOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hitrate_catalog.json")
 
 # The runtime's own names (compiler/rt/*.c): a mark is one of these, not a name made for the program.
-RT_NAMES = set()
+# A template's names (lists, maps and boxes are written out once for each type: vu_mslot_@@M@@) are
+# known by their start, and a use of one is recorded with T for the type (vu_mslot_T).
+RT_NAMES, RT_TEMPLATES = set(), set()
 for f in glob.glob(os.path.join(ROOT, "compiler", "rt", "*.c")) + glob.glob(os.path.join(ROOT, "compiler", "rt", "*", "*.c")):
-    RT_NAMES |= set(IDENT.findall(open(f, errors="replace").read()))
+    text = open(f, errors="replace").read()
+    RT_NAMES |= set(IDENT.findall(text))
+    RT_TEMPLATES |= set(re.findall(r"\b((?:vu|VU)_[A-Za-z0-9_]*_)@@", text))
+
+def rt_marks(own):
+    out = set()
+    for name in set(IDENT.findall(own)):
+        if name in RT_NAMES and name + "_" not in RT_TEMPLATES and not name.endswith("_"): out.add(name); continue
+        parts = name.split("_")
+        for k in range(len(parts) - 1, 1, -1):
+            if "_".join(parts[:k]) + "_" in RT_TEMPLATES: out.add("_".join(parts[:k]) + "_T"); break
+        else:
+            if name in RT_NAMES: out.add(name)
+    return out
 # The words the compiler's own messages are made of: any other word in a note is a name from the program.
 VOCAB = set()
 for f in glob.glob(os.path.join(ROOT, "compiler", "c[2-5]*.vu")):
@@ -93,7 +108,7 @@ def one(path, work):
     # list, map and box code written out for its types (the compiler marks where they start)
     at = src.find("/* vu-parts */")
     own = src[at:] if at >= 0 else ""
-    marks = set(IDENT.findall(own)) & RT_NAMES
+    marks = rt_marks(own)
     r = subprocess.run([VU, "check", "--checks", path], cwd=os.path.dirname(path), capture_output=True, text=True, timeout=600)
     notes = set()
     for line in (r.stdout + r.stderr).splitlines():
