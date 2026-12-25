@@ -4,7 +4,7 @@
 # element in Int arithmetic, and each of those with clang told not to vectorize in-order Float sums.
 cd "$(dirname "$0")/.." || exit 1
 if [ "$(uname)" = Darwin ]; then
-  echo "processor: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cpus"; real=$(xcrun -f clang); pin=""
+  echo "processor: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cpus"; real=/usr/bin/clang; pin=""
 else
   echo "processor: $(lscpu | grep -m1 'Model name' | sed 's/.*: *//'), $(nproc) cpus"; real=/usr/bin/clang; pin="taskset -c 0"
 fi
