@@ -28,14 +28,6 @@
   "what": "a loop over s.split() that calls int(w) on each word decodes the digits during the whitespace scan, and sizes the list from the first 4 KiB (c4_stmt.vu: each_split)"
  },
  {
-  "name": "float() of an exact Int expression",
-  "marks": [
-   "VU_DEX(_DBL)?"
-  ],
-  "kind": "optimization",
-  "what": "float(e) of an Int expression the range proof shows is exact in a double (c3b_calls.vu, proof in c4_stmt.vu: rp_expr)"
- },
- {
   "name": "Whole loops as one bulk operation",
   "marks": [
    "VU_BULK_(JSON|GROUP|EDGES|ROWS)",

@@ -7,6 +7,63 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## `vu build --report`, and where the optimizations apply
+
+No change to the code a build makes. One new flag and three tools that show which optimizations a
+program gets, and how far they reach beyond the programs they were tuned on.
+
+- **`vu build app.vu --report`** builds as usual and prints which optimizations the build applied,
+  line by line, what each one needs, and then each loop's remaining checks (as `vu check --checks`
+  lists them). The first part is read off the C the build has just written for the program's own
+  functions: that C names the source line of each of its lines, and each optimization leaves a
+  runtime name there that only it emits. The table of them is `compiler/c8_report.vu`: 50
+  optimizations (a new one needs a row). Those with no name of their own in the C (range checks
+  made once before a loop, room for pushes, a list of structs kept as a list per field) are in the
+  loops' notes instead. The standard library's files are left out. On vlint the flag adds 3 s to
+  the front end (3 s to 6 s): the loops part compiles the program a second time.
+- **`tools/hitrate.py`** writes the C of 212 programs of this repository (no C compiler run) and
+  counts, for each of 58 optimizations (`tools/hitrate_catalog.json`), the programs it is applied
+  in: 104 the compiler was tuned on (the 15 of `bench/field`, 81 demos written for single
+  optimizations, 8 examples) and 108 it was not (22 tools and servers, 62 programs other models
+  wrote from ten task descriptions, 14 older workloads, the 10 new ones of `bench/general`). With
+  this branch's compiler: 13 are applied in none of the 108 (two of them in no program at all), 11
+  in one or two, 14 in three to ten, 20 in more than ten. Decoding Ints from stdin while the input
+  arrives is applied in 9 of the 15 and in none of the 108, though 32 of the 62 written by other
+  models read all of stdin and parse Ints: they split it into lines, index a list of words, or use
+  a comprehension.
+- **`tools/cliffs.py`** rewrites a program in ten ways that keep its meaning (a push loop as a
+  comprehension, a range loop as a while loop, `x += e` as `x = x + e`, `a[k + 1]` as `a[1 + k]`,
+  a loop bound given a name, and others) and compares what the compiler does with each copy;
+  `--confirm` builds and runs the copies that lost something and compares output and instructions.
+  Measured with round 7's compiler (not merged yet) on the 25 programs of `bench/field` and
+  `bench/general`: of 138 rewrites with somewhere to apply, 90 changed nothing, 26 lost an
+  optimization, 17 left more checks in the loops, 5 gained something. The 43 that lost something
+  all printed the same output; 19 retired over 3% more instructions (classify's input loop as a
+  comprehension +90.3%, track's range loops as while loops +61.9%, dispatch's counters as
+  `x = x + 1` +57.7%, transit's `a[k + 1]` as `a[1 + k]` +35.6%), 4 over 3% fewer, 13 within 1%.
+  One run each on macOS ARM64, and a program that decides about threads by timing varies a few
+  percent between runs. **One of its findings was wrong**: a one-line `if` written as a block showed
+  one more check in two programs, but the C is the same line for line; the loop report counts two
+  identical checks on one source line once.
+- **`tools/report.py FILE.vu`** is the flag's report plus every single-place rewrite after which
+  the compiler would apply something it did not.
+
+Attack on the flag, three rounds. Round 1 found one bug: a runtime name inside a string of the
+program (`print("vu_ndot(")`) was reported as an optimization; the C's string literals and comments
+are now skipped, with a test. It also found the message for a build with nothing applied claiming
+that a debug build applies none (it applies two). Round 2 compared the flag's answer with a separate
+reading of the same C by `tools/report.py` on all 212 programs: the same set of optimizations for
+every program, after the script was taught the one name the compiler knew and it did not (a
+function's copy with deferred checks). Round 3 (a path with a space, a line cut inside multi-byte
+text, modules, `--emit-c`, a split build, `vu run --report` and `vu check --report` refused, a
+program with an error) found nothing. `tests/run_cli.sh` has six new checks, one of which fails if
+a runtime name in the table no longer exists in the compiler; it passes 102 of 103 on this Mac (the
+one failure is `--static`, which macOS cannot link, as before). The full gate was left to CI.
+
+Not checked: the table's 50 rows were written from the compiler's source and comments; the rows
+these runs leaned on were checked by hand, the rest only by the comparison above, which would not
+see a row whose names are wrong in both readings. `bench/general` has no runner or timings yet.
+
 ## Lists read in runs, kept narrow under loops worth threads
 
 A big `[Int]` whose values fit was already kept at 1, 2 or 4 bytes an element, but not one read by a

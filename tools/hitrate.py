@@ -66,6 +66,8 @@ for f in glob.glob(os.path.join(ROOT, "compiler", "rt", "*.c")) + glob.glob(os.p
 def rt_marks(own):
     out = set()
     for name in set(IDENT.findall(own)):
+        # (a function's copy with deferred checks is named vu_vf_ and the function's own name)
+        if name.startswith("vu_vf_") and name not in RT_NAMES: out.add("vu_vf_T"); continue
         if name in RT_NAMES and name + "_" not in RT_TEMPLATES and not name.endswith("_"): out.add(name); continue
         parts = name.split("_")
         for k in range(len(parts) - 1, 1, -1):
