@@ -24,6 +24,10 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
         with: { go-version: "1.22" }
+      # for the node, noderaw, bun and bunraw servers, when they are asked for
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: oven-sh/setup-bun@v2
       - name: wrk
         run: sudo apt-get install -y -q wrk >/dev/null
       - name: Build the compiler from the seed
@@ -32,7 +36,7 @@ jobs:
         env:
           DUR: ${{ inputs.dur || '10s' }}
         run: |
-          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model; rustc --version; go version
+          nproc; grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 Model; rustc --version; go version; node --version; bun --version
           for test in hello json; do
             for t in 1 2; do
               cpus=0; [ $t = 2 ] && cpus=0,1
