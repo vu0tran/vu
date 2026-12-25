@@ -31,6 +31,11 @@ type Parser:
   i, nid, depth: Int
   # (no parallel forms of loops: vu check and debug builds, where every loop runs as written, g.pm_off)
   plain: Bool = false
+  # (let NAME = [e for x in xs]: the index, plus 1, of the '[' whose comprehension fills NAME itself,
+  # the name, and whether the comprehension being parsed is that one: compr_named, parse_compr)
+  compr_at: Int = 0
+  compr_as: Str = ""
+  compr_take: Bool = false
   # (for np_items: how many parameters have defaults, how many arguments are named, and the functions
   # with a named argument; and the functions whose body has no name token spelled as their own name)
   ndef: Int = 0
@@ -4251,6 +4256,28 @@ fn parse_for(var p: Parser) -> Node:
   n.kids.push(body)
   return n
 
+# Whether the tokens after `let name[: ty] =` are one list comprehension, the whole value, that
+# doesn't say `name` anywhere (it may read another variable of that name, or its loop may declare
+# one), with no type written or a list's. Such a comprehension fills `name` itself: parse_simple.
+fn compr_named(p: Parser, name: Str, ty: Str) -> Bool:
+  if p.dead or not at_op(p, "["): return false
+  if ty != "" and not (ty.len > 2 and ty[0] == '[' and ty[ty.len - 1] == ']'): return false
+  var depth = 0
+  var is_for = false
+  var j = p.i
+  while j < p.toks.len:
+    let t = p.toks[j]
+    if t.k == "op" and (t.v == "[" or t.v == "(" or t.v == "{{"): depth += 1
+    elif t.k == "op" and (t.v == "]" or t.v == ")" or t.v == "}}"):
+      depth -= 1
+      if depth == 0: break
+    elif t.k == "kw" and t.v == "for" and depth == 1: is_for = true
+    elif t.k == "name" and t.v == name: return false
+    elif t.k != "op" and t.k != "kw" and t.k != "name" and find_sub(t.v, name, 0) >= 0: return false   # (text that may say {{name}})
+    elif t.k == "NL" or t.k == "INDENT" or t.k == "DEDENT": return false
+    j += 1
+  return is_for and j + 1 < p.toks.len and p.toks[j].v == "]" and p.toks[j + 1].k == "NL"
+
 # [e for x in xs if c] (and {k: v for ...}): the loop people write today, kept as a node "compr"
 # (name: its hidden list or map, $cN) whose kids are `var $cN = []` (typed by the checker, comprs in
 # c4_stmt.vu) and the loop that fills it, with any parallel form beside it as for a loop written out:
@@ -4260,6 +4287,8 @@ fn parse_for(var p: Parser) -> Node:
 fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
   var c = new_node(&p, "compr", line)
   c.name = "$c{c.id}"
+  if p.compr_take and not is_map: c.name = p.compr_as + ""   # (let NAME = this: compr_named)
+  p.compr_take = false
   # ({x for x in xs}: a set, is_map with no value)
   let is_set = is_map and v.k == ""
   if is_map: c.op = "map"
@@ -4367,8 +4396,30 @@ fn parse_simple(var p: Parser) -> Node:
     if accept_op(&p, ":"): n.ty = parse_type(&p)
     expect(&p, "op", "=", "'=' (variables must be given a value)")
     n.flag = t.v == "var"
+    let named = compr_named(p, n.name, n.ty)
+    if named:
+      p.compr_at = p.i + 1
+      p.compr_as = n.name + ""
     var e = parse_expr(&p)
+    p.compr_at = 0
     parse_handled(&p, &e)
+    if named and e.k == "compr" and e.name == n.name and e.kids.len == 2:
+      # let NAME = [e for x in xs] is the loop people write: var NAME: [T] = [] and the loop pushing
+      # to NAME, two statements (as "dlet": parse_block), so whatever knows that loop knows this.
+      # ret marks the let: its type, when none is written, is the loop's values' (s_let), and a
+      # NAME declared with let can't be changed once the loop is done (stmts).
+      var d = new_node(&p, "dlet", t.line)
+      var lt = blank_node()
+      swap(&lt, &e.kids[0])
+      lt.line = t.line
+      lt.ty = n.ty + ""
+      lt.ret = "compr"
+      if not n.flag: lt.ret = "compr-let"
+      var lp = blank_node()
+      swap(&lp, &e.kids[1])
+      d.kids.push(lt)
+      d.kids.push(lp)
+      return d
     n.kids.push(e)
     return n
   if t.k == "kw" and t.v == "return":
@@ -4938,6 +4989,7 @@ fn parse_primary(var p: Parser) -> Node:
     return e
   if t.k == "op" and t.v == "[":
     var n = new_node(&p, "list", t.line)
+    let named = p.compr_at > 0 and p.i == p.compr_at   # (the '[' of let NAME = [...]: compr_named)
     while not p.dead and not at_op(p, "]"):
       var x = parse_expr(&p)
       parse_handled(&p, &x)
@@ -4945,6 +4997,7 @@ fn parse_primary(var p: Parser) -> Node:
         if n.kids.len > 0:
           perr(&p, cur_line(p), "a list comprehension has one value before its 'for': [e for x in xs]")
           return blank_node()
+        p.compr_take = named
         return parse_compr(&p, t.line, x, blank_node(), false)
       n.kids.push(x)
       if not accept_op(&p, ","): break
@@ -5646,6 +5699,7 @@ type G:
   synth: Int = 0  # ids for nodes the compiler makes itself (min(a, b, c)): negative, so never a parser id
   own_str: Bool = false # some function has an 'own' Str parameter: blocks then track each name's last use
   prefix: Str = "" # the module prefix of the function being generated (geo__ for geo__area)
+  compr_ty: {Int: Str} = {}   # let NAME = [e for x in xs] with no type written: its let's id -> the loop's values' type (stmts, s_let)
   hoisted: {Int: Str} = {} # ? node id -> the hidden variable holding its value (see hoist_tries)
   probing: Int = 0         # inside probe_type: a comprehension not yet run gives its type (comprs)
   ntry: Int = 0
@@ -18622,6 +18676,12 @@ fn stmts(var g: G, b: Node) -> Bool:
       let tail = i == b.kids.len - 1 and (st.k == "return" or st.k == "fail" or st.k == "break" or st.k == "continue")
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
+    if st.k == "let" and st.ty == "" and (st.ret == "compr" or st.ret == "compr-let") and i + 1 < b.kids.len:
+      # (let NAME = [e for x in xs] with no type written: the type of what its loop adds: s_let)
+      let snap = snapshot(g)
+      let ct = compr_type(&g, compr_loop(b.kids[i + 1]))
+      restore(&g, snap)
+      g.compr_ty[st.id] = ct
     # (os.read_stdin()? whose words the next loop pushes as Ints: sints_shape)
     var si_let = false
     if st.k == "let" and not g.lean and not g.c_off and not g.workload_off and not g.par_on and si_at < 0:
@@ -18753,6 +18813,10 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
+    if i > 0 and b.kids[i - 1].k == "let" and b.kids[i - 1].ret == "compr-let":
+      # (let NAME = [e for x in xs]: its loop is done, and NAME is the let it was written as)
+      let sv = lookup(g, b.kids[i - 1].name)
+      if sv >= 0: g.vars[sv].mutable = false
     if si_let:
       g.si_call = 0
       g.si_name = ""
@@ -20698,6 +20762,16 @@ fn spare_let(var g: G, n: Node, ty: Str) -> Bool:
 
 fn s_let(var g: G, n: Node) -> Bool:
   if n.op == "take": return take_let(&g, n)
+  if n.ty == "" and (n.ret == "compr" or n.ret == "compr-let"):
+    # (let NAME = [e for x in xs], no type written: the type of the values its loop, the next
+    # statement, adds: stmts found it. The messages are comprs', for a comprehension anywhere else)
+    let t = g.compr_ty.get(n.id, "")
+    if contains(t, "~void"): err(g, n.line, "this comprehension's value has no value (it calls a function that returns nothing); write the loop out")
+    if t == "" or contains(t, "~") or contains(t, "[]"):
+      err(g, n.line, "can't tell the type of this comprehension's elements; give it one: let xs: [T] = [...]")
+    var lt = copy_node(n)
+    lt.ty = t
+    return s_let(&g, lt)
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
   let e = n.kids[0]

@@ -1420,6 +1420,12 @@ fn stmts(var g: G, b: Node) -> Bool:
       let tail = i == b.kids.len - 1 and (st.k == "return" or st.k == "fail" or st.k == "break" or st.k == "continue")
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
+    if st.k == "let" and st.ty == "" and (st.ret == "compr" or st.ret == "compr-let") and i + 1 < b.kids.len:
+      # (let NAME = [e for x in xs] with no type written: the type of what its loop adds: s_let)
+      let snap = snapshot(g)
+      let ct = compr_type(&g, compr_loop(b.kids[i + 1]))
+      restore(&g, snap)
+      g.compr_ty[st.id] = ct
     # (os.read_stdin()? whose words the next loop pushes as Ints: sints_shape)
     var si_let = false
     if st.k == "let" and not g.lean and not g.c_off and not g.workload_off and not g.par_on and si_at < 0:
@@ -1551,6 +1557,10 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
+    if i > 0 and b.kids[i - 1].k == "let" and b.kids[i - 1].ret == "compr-let":
+      # (let NAME = [e for x in xs]: its loop is done, and NAME is the let it was written as)
+      let sv = lookup(g, b.kids[i - 1].name)
+      if sv >= 0: g.vars[sv].mutable = false
     if si_let:
       g.si_call = 0
       g.si_name = ""
@@ -3496,6 +3506,16 @@ fn spare_let(var g: G, n: Node, ty: Str) -> Bool:
 
 fn s_let(var g: G, n: Node) -> Bool:
   if n.op == "take": return take_let(&g, n)
+  if n.ty == "" and (n.ret == "compr" or n.ret == "compr-let"):
+    # (let NAME = [e for x in xs], no type written: the type of the values its loop, the next
+    # statement, adds: stmts found it. The messages are comprs', for a comprehension anywhere else)
+    let t = g.compr_ty.get(n.id, "")
+    if contains(t, "~void"): err(g, n.line, "this comprehension's value has no value (it calls a function that returns nothing); write the loop out")
+    if t == "" or contains(t, "~") or contains(t, "[]"):
+      err(g, n.line, "can't tell the type of this comprehension's elements; give it one: let xs: [T] = [...]")
+    var lt = copy_node(n)
+    lt.ty = t
+    return s_let(&g, lt)
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
   let e = n.kids[0]
