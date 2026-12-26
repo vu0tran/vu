@@ -761,6 +761,12 @@ fn flags_read(out: [Str], i: Int) -> Bool:
     j += 1
   return false
 
+# Does s name the register r ("x9"), as x9 or w9?
+fn mentions(s: Str, r: Str) -> Bool:
+  for i in 0..s.len - r.len:
+    if (s[i] == 'x' or s[i] == 'w') and s[i + 1..i + r.len] == r[1..r.len] and not (s[i + r.len] >= '0' and s[i + r.len] <= '9'): return true
+  return false
+
 fn after(out: [Str], i: Int) -> Int:
   var j = i + 1
   while j < out.len and out[j] == "": j += 1
@@ -795,6 +801,12 @@ fn polish(var out: [Str]):
       let j = after(out, i)
       if j >= out.len or out[j].len < 6 or out[j][0] != ' ': continue
       let two = from(out[i], 5).split(",")
+      # mov A,B; cmp C,D; cset A: the first does nothing
+      if out[j].startswith(" cmp ") and not mentions(out[j], two[0]):
+        let k = after(out, j)
+        if k < out.len and out[k].startswith(" cset w{two[0][1..two[0].len]},"):
+          out[i] = ""
+          continue
       if two.len != 2 or two[1][0] != 'x' or two[1] == "xzr": continue
       let sp = out[j].find(" ", 1)
       if sp < 0: continue

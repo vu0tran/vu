@@ -254,10 +254,12 @@ fn find_cell(g:Info,var b:B,m:N,k:N):
     b.code+=" mov {old},%rax\n"
     return
   let p=argval(g,&b,m)
+  let cut=k.k=="slice"
+  b.peek=cut
   let x=argval(g,&b,k)
   if typ(g,b,m).startswith("{{Str:"): call(&b,"Vdxfind",[p,x,"$1"])
   else: call(&b,"Vdxfindi",[p,x])
-  drop_temp(g,&b,k,x,true)
+  if not cut: drop_temp(g,&b,k,x,true)
   note(&b,name)
 
 fn hit(b:B,key:Str)->Str:
@@ -783,7 +785,9 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
     if kinds[i]==1: b.code+=" mov {slots[i]},%rcx\n add 8(%rcx),%rdx\n"
     elif kinds[i]==2: b.code+=" mov {slots[i]},%rcx\n cmp $99999999,%rcx\n ja {slow}\n"
   let at=tmp(&b)
-  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n add %rcx,%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n add (%rax),%rcx\n mov %rcx,{at}\n"
+  # (without a number the new length is known already: what's appended next needn't wait for the pieces)
+  let exact=not (2 in kinds)
+  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n add %rcx,%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n add (%rax),%rcx\n mov %rcx,{at}\n{" mov %rdx,8(%rax)\n" if exact else ""}"
   var off=0
   for i in 0..ps.len:
     var x=slots[i]+""
@@ -803,9 +807,11 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
     if off>0: b.code+=" add ${off},%rdi\n"
     off=0
     b.code+=" mov {x},%rsi\n call {"dxputint" if kinds[i]==2 else "dxput"}\n mov %rax,{at}\n"
-  b.code+=" mov {p},%rcx\n mov {at},%rax\n"
-  if off>0: b.code+=" add ${off},%rax\n"
-  b.code+=" sub (%rcx),%rax\n mov %rax,8(%rcx)\n{done}:\n"
+  if not exact:
+    b.code+=" mov {p},%rcx\n mov {at},%rax\n"
+    if off>0: b.code+=" add ${off},%rax\n"
+    b.code+=" sub (%rcx),%rax\n mov %rax,8(%rcx)\n"
+  b.code+="{done}:\n"
   aside(&b,slow,late,done)
   for i in 0..ps.len:
     if kinds[i]==1: drop_temp(g,&b,ps[i],slots[i],false)
@@ -881,9 +887,11 @@ fn cat(g:Info,var b:B,p:Str,e:N):
     elif e.o=="x": call(&b,"vu_str_cat_hexw",[p,x,"${width}",flag(e.n=="0")])
     else: call(&b,"dxcatint",[p,x])
   else:
+    let cut=e.k=="slice"
+    b.peek=cut
     let x = argval(g,&b,e)
     call(&b,"dxcat",[p,x])
-    drop_temp(g,&b,e,x,false)
+    if not cut: drop_temp(g,&b,e,x,false)
 
 fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str):
   if op=="*" and e.t.startswith("[") and e.c[0].k=="list" and e.c[0].c.len==1:
@@ -1333,6 +1341,12 @@ fn select_value(g:Info,var b:B,e:N):
     expr(g,&b,e)
     return
   let c=e.c[0]
+  let one=scalar(g,b,e.c[1])
+  let other=scalar(g,b,e.c[2])
+  if (one=="$1" and other=="$0") or (one=="$0" and other=="$1"):
+    flat_value(g,&b,c)
+    if one=="$0": b.code+=" xor $1,%rax\n"
+    return
   var test=""
   var cc="ne"
   if c.o=="and" or c.o=="or":
@@ -1471,7 +1485,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords"]
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords","dxmemchr"]
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -1934,6 +1948,8 @@ fn invoke1(g:Info,var b:B,e:N):
     elif n=="startswith" or n=="endswith" or n=="is_utf8":
       call(&b,"vu_"+n,p)
       b.code += " movzbq %al,%rax\n"
+    elif n=="find" and istext(e.c[1].c[0]) and textbytes(e.c[1].c[0]).len==1:
+      call(&b,"Vdxfindbyte",[x,"${int(textbytes(e.c[1].c[0])[0])}",z if p.len>2 else "$0"])
     elif n=="find" and p.len==3: call(&b,"vu_str_find_from",p)
     elif n=="find" or n=="rfind" or n=="count": call(&b,"vu_str_"+n,p)
     elif n=="read_le":
@@ -2653,8 +2669,10 @@ fn prelude(arm:Bool,mac:Bool):
   print(" call dxgrow")
   print(" jmp 1b")
   print("3:")
+  # (the next one will be wanted soon, and is most often not in the cache)
   print(" mov (%rax),%rcx")
   print(" mov %rcx,(%rdx,%rdi)")
+  print(" prefetcht0 (%rcx)")
   print(" lea (%rax,%rdi),%rcx")
   print(" and $24,%rdi")
   print(" jz 32f")
@@ -3287,6 +3305,8 @@ fn prelude(arm:Bool,mac:Bool):
     print("8:")
     print("9:")
     print(" ret")
+  print("Vdxmemchr:")
+  print(" jmp memchr")
   print("Vdxfetch:")
   print(" prefetcht0 (%rdi)")
   print(" ret")
@@ -3600,8 +3620,10 @@ fn prelude(arm:Bool,mac:Bool):
   print(" jz 5f")
   print(" mov (%rsi),%r8")
   print(" mov %r8,(%rcx)")
+  print(" prefetcht0 (%r8)")
   print(" mov (%rax),%r8")
   print(" mov %r8,24(%rdx)")
+  print(" prefetcht0 (%r8)")
   print(" mov %rsi,(%rax)")
   print(" movq $0,8(%rax)")
   print(" mov %rdi,16(%rax)")

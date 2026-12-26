@@ -198,6 +198,30 @@ fn dxsplit1(out,s,c: Int):
     i += 1
   dxpiece(out,from,end-from)
 
+fn dxmemchr(p,c,n: Int) -> Int: return 0
+
+# s.find(byte c, from): 8 bytes at a time as in dxsplit1, for the first 128
+fn dxfindbyte(s,c,from: Int) -> Int:
+  let len = dxload(s,1)
+  let p = dxload(s,0)
+  var i = from
+  if i < 0: i = max(0,i+len)
+  let every = c * 72340172838076673
+  let low = 9187201950435737471
+  let near = min(len,i+128)
+  while i + 8 <= near:
+    let x = dxload(p+i,0) ^ every
+    let t = (((x & low) +% low) | x | low) ^ -1
+    if t != 0: return i + (dxctz(t) >>> 3)
+    i += 8
+  if len - i > 8:
+    let at = dxmemchr(p+i,c,len-i)
+    return -1 if at == 0 else at - p
+  while i < len:
+    if (dxload4((p+i) & -4,0) >>> (((p+i) & 3) * 8)) & 255 == c: return i
+    i += 1
+  return -1
+
 fn dxhas(p,x,s: Int) -> Bool:
   for i in 0..dxload(p,1):
     let y = dxload(dxload(p,0),i)
@@ -325,7 +349,10 @@ fn dxdrop(d,p: Int):
       if dxload(e,0)==4:
         for i in 0..dxload(p,1): dxdropstr(dxload(a,i))
       else:
-        for i in 0..dxload(p,1): dxdrop(e,dxload(a,i))
+        let n=dxload(p,1)
+        for i in 0..n:
+          if i+6<n: dxfetch(dxload(a,i+6))
+          dxdrop(e,dxload(a,i))
     dxfree(a,cap*8)
     dxfree(p,24)
     return
