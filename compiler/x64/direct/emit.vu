@@ -1470,7 +1470,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz"]
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords"]
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -2035,6 +2035,21 @@ fn invoke1(g:Info,var b:B,e:N):
   else: missed(&b,h,"builtin")
 
 
+# The map, a local, in which e looks the variable `key` up; false if there's none.
+fn looked_up(g:Info,b:B,e:N,key:Str,var m:N)->Bool:
+  if e.k=="lambda" or e.k=="spawn": return false
+  var at= -1
+  if e.k=="index" or (e.k=="bin" and e.o=="in"): at=0 if e.k=="index" else 1
+  if at>=0 and e.c[1-at].k=="name" and e.c[1-at].n==key and e.c[at].k=="name" and typ(g,b,e.c[at]).startswith("{{") and lookup(b,e.c[at].n)>=0:
+    m=copy_path(e.c[at])
+    return true
+  if e.k=="call" and e.c[0].k=="field" and e.c[0].n=="get" and e.c.len>1 and e.c[1].c[0].k=="name" and e.c[1].c[0].n==key and e.c[0].c[0].k=="name" and typ(g,b,e.c[0].c[0]).startswith("{{") and lookup(b,e.c[0].c[0].n)>=0:
+    m=copy_path(e.c[0].c[0])
+    return true
+  for x in e.c:
+    if looked_up(g,b,x,key,&m): return true
+  return false
+
 fn loopstmt(g:Info,var b:B,e:N):
   let br = b.br + ""
   let cont = b.cont + ""
@@ -2117,6 +2132,14 @@ fn loopstmt(g:Info,var b:B,e:N):
     else:
       b.code += " mov (%rcx,%rax,8),%rax\n"
       let item = bind(&b,e.n,t[1..t.len-1] if t.len>1 else "Str",false)
+      if t=="[Str]" or t=="[Int]":
+        var m=copy_path(e.c[0])
+        if looked_up(g,b,e.c[1],e.n,&m):
+          let map=argval(g,&b,m)
+          let far=newlabel(&b)
+          let back=newlabel(&b)
+          b.code+=" mov {map},%rcx\n cmpq $65536,16(%rcx)\n jae {far}\n{back}:\n"
+          aside(&b,far," mov {map},%rdi\n mov {i},%rax\n mov {data},%rsi\n lea (%rsi,%rax,8),%rsi\n mov {n},%rdx\n sub %rax,%rdx\n call {"Vdxahead" if t=="[Str]" else "Vdxaheadi"}\n",back)
     stmt(g,&b,e.c[1])
     b.code += "{step}:\n incq {i}\n"
   b.code += " jmp {begin}\n{end}:\n"
@@ -3056,15 +3079,50 @@ fn prelude(arm:Bool,mac:Bool):
   # bytes and their count in the top byte, or for a longer one its hash and 255 with the length. So a
   # short key is compared without touching the key's own memory. A slot is 32 bits: 0, or the entry's
   # number + 1 in the low bits and the top of the hash above them. A key's slot is the first free one
-  # from its hash on (support.vu's dxentry).
+  # from its hash on, starting at an even slot (support.vu's dxslot): most often it's one of that
+  # pair, and which one is worked out without a branch. A map of up to 8 keys has no slots.
   print(".balign 16")
   print("Vdxfind:")
-  print(" xor %eax,%eax")
   print(" cmpq $0,8(%rdi)")
-  print(" je 9f")
+  print(" je 8f")
   print(" test %rdx,%rdx")
   print(" jz 5f")
   key_words()
+  print(" cmpq $0,24(%rdi)")
+  print(" je 40f")
+  key_hash()
+  probe_pair("30f")
+  print(" cmp %r8,-16(%rax)")
+  print(" jne 30f")
+  print(" cmp %r9,-8(%rax)")
+  print(" jne 30f")
+  print(" test %r9,%r9")
+  print(" js 6f")
+  print(" sub $24,%rax")
+  print(" ret")
+  # a long key with the same length and 64-bit hash: its bytes
+  print("6:")
+  print(" mov -32(%rax),%rdx")
+  print(" mov (%rdx),%rdx")
+  print(" mov 8(%rsi),%rcx")
+  print(" mov (%rsi),%r11")
+  print("3:")
+  print(" mov -8(%rdx,%rcx),%r10")
+  print(" cmp -8(%r11,%rcx),%r10")
+  print(" jne 30f")
+  print(" sub $8,%rcx")
+  print(" cmp $8,%rcx")
+  print(" ja 3b")
+  print(" mov (%rdx),%r10")
+  print(" cmp (%r11),%r10")
+  print(" jne 30f")
+  print(" sub $24,%rax")
+  print(" ret")
+  print("8:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  # not in its pair: one slot after another
+  print("30:")
   key_hash()
   probe_start()
   print("1:")
@@ -3082,41 +3140,84 @@ fn prelude(arm:Bool,mac:Bool):
   print(" jmp 1b")
   print("8:")
   print(" xor %eax,%eax")
-  print("9:")
   print(" ret")
-  # a long key with the same length and 64-bit hash: its bytes
   print("6:")
   print(" push %rax")
   print(" push %rcx")
+  print(" push %rdx")
+  print(" push %rdi")
   print(" push %rsi")
+  print(" push %r8")
   print(" push %r9")
-  print(" mov -32(%r11),%rax")
-  print(" mov (%rax),%rax")
-  print(" mov 8(%rsi),%rcx")
-  print(" mov (%rsi),%rsi")
-  print("3:")
-  print(" mov -8(%rax,%rcx),%r9")
-  print(" cmp -8(%rsi,%rcx),%r9")
-  print(" jne 4f")
-  print(" sub $8,%rcx")
-  print(" cmp $8,%rcx")
-  print(" ja 3b")
-  print(" mov (%rax),%r9")
-  print(" cmp (%rsi),%r9")
-  print("4:")
+  print(" push %r10")
+  print(" push %r11")
+  print(" mov -32(%r11),%rdi")
+  print(" call Vdxequal")
+  print(" pop %r11")
+  print(" pop %r10")
   print(" pop %r9")
+  print(" pop %r8")
+  print(" pop %rsi")
+  print(" pop %rdi")
+  print(" pop %rdx")
+  print(" mov %rax,%rcx")
+  print(" test %rcx,%rcx")
+  print(" pop %rcx")
+  print(" pop %rax")
+  print(" jz 2b")
+  print(" lea -24(%r11),%rax")
+  print(" ret")
+  # up to 8 keys: one entry after another
+  print("40:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rax")
+  print("41:")
+  print(" cmp %r8,16(%rax)")
+  print(" jne 42f")
+  print(" cmp %r9,24(%rax)")
+  print(" jne 42f")
+  print(" test %r9,%r9")
+  print(" js 43f")
+  print(" add $8,%rax")
+  print(" ret")
+  print("42:")
+  print(" add $32,%rax")
+  print(" dec %rcx")
+  print(" jnz 41b")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("43:")
+  print(" push %rax")
+  print(" push %rcx")
+  print(" push %rsi")
+  print(" push %r8")
+  print(" push %r9")
+  print(" mov (%rax),%rdi")
+  print(" call Vdxequal")
+  print(" mov %rax,%rdx")
+  print(" pop %r9")
+  print(" pop %r8")
   print(" pop %rsi")
   print(" pop %rcx")
   print(" pop %rax")
-  print(" jne 2b")
-  print(" lea -24(%r11),%rax")
+  print(" test %rdx,%rdx")
+  print(" jz 42b")
+  print(" add $8,%rax")
   print(" ret")
   print("5:")
-  print(" movabs $-7046029254386353131,%rax")
-  print(" imul %rsi,%rax")
-  print(" mov %rax,%r8")
-  print(" shr $32,%r8")
-  print(" xor %r8,%rax")
+  print(" cmpq $0,24(%rdi)")
+  print(" je 50f")
+  int_hash()
+  probe_pair("30f")
+  print(" cmp %rsi,-32(%rax)")
+  print(" jne 30f")
+  print(" sub $24,%rax")
+  print(" ret")
+  print("8:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("30:")
+  int_hash()
   probe_start()
   print("1:")
   probe_slot()
@@ -3129,6 +3230,69 @@ fn prelude(arm:Bool,mac:Bool):
   print(" jmp 1b")
   print("8:")
   print(" xor %eax,%eax")
+  print(" ret")
+  print("50:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rax")
+  print("51:")
+  print(" cmp %rsi,(%rax)")
+  print(" je 52f")
+  print(" add $32,%rax")
+  print(" dec %rcx")
+  print(" jnz 51b")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("52:")
+  print(" add $8,%rax")
+  print(" ret")
+  # dxahead(map, items, left) and dxaheadi: a loop over a list is about to look its items up in a big
+  # map (loopstmt). Fetches the slots of the item 16 on, and the entry of the one 8 on.
+  for text in [true,false]:
+    print("Vdxahead:" if text else "Vdxaheadi:")
+    print(" cmp $16,%rdx")
+    print(" jbe 9f")
+    print(" cmpq $0,24(%rdi)")
+    print(" je 9f")
+    print(" push %rsi")
+    print(" mov 128(%rsi),%rsi")
+    if text:
+      key_words()
+      key_hash()
+    else: int_hash()
+    print(" mov 16(%rdi),%rcx")
+    print(" lea -2(%rcx,%rcx),%rcx")
+    print(" and %rcx,%rax")
+    print(" mov 24(%rdi),%rdx")
+    print(" lea (%rdx,%rax,4),%rax")
+    print(" prefetcht0 (%rax)")
+    print(" pop %rsi")
+    print(" mov 64(%rsi),%rsi")
+    if text:
+      key_words()
+      key_hash()
+    else: int_hash()
+    probe_pair("9f")
+    print(" prefetcht0 -32(%rax)")
+    print("8:")
+    print("9:")
+    print(" ret")
+  print("Vdxfetch:")
+  print(" prefetcht0 (%rdi)")
+  print(" ret")
+  print("Vdxraw:")
+  print(" mov %fs:dxbinp@tpoff,%rdx")
+  print(" test %rdx,%rdx")
+  print(" jz dxsmall")
+  print(" mov (%rdx,%rdi),%rax")
+  print(" test %rax,%rax")
+  print(" jz dxsmall")
+  print(" mov (%rax),%rcx")
+  print(" mov %rcx,(%rdx,%rdi)")
+  print(" ret")
+  print("Vdxwords:")
+  key_words()
+  print(" mov %r8,16(%rdi)")
+  print(" mov %r9,24(%rdi)")
   print(" ret")
   print("Vdxfill:")
   key_words()
@@ -3616,6 +3780,42 @@ fn key_hash():
   print(" mul %rdx")
   print(" xor %rdx,%rax")
 
+# An Int key's (%rsi), in %rax (support.vu's dxinthash).
+fn int_hash():
+  print(" movabs $-7046029254386353131,%rax")
+  print(" imul %rsi,%rax")
+  print(" mov %rax,%r11")
+  print(" shr $32,%r11")
+  print(" xor %r11,%rax")
+
+# From a hash in %rax and a map in %rdi: %rax is the end of the entry one of the key's first two slots
+# most likely names. Jumps to 8 if the first is free, to `other` if neither is this key's. %rdi, %rsi,
+# %r8 and %r9 stay.
+fn probe_pair(other:Str):
+  print(" mov 16(%rdi),%rcx")
+  print(" lea -1(%rcx,%rcx),%rcx")
+  print(" mov 24(%rdi),%rdx")
+  print(" mov %rax,%r10")
+  print(" shr $32,%r10")
+  print(" or %rcx,%r10")
+  print(" xor %rcx,%r10")
+  print(" and %rcx,%rax")
+  print(" and $-2,%rax")
+  print(" mov (%rdx,%rax,4),%r11")
+  print(" mov %r11d,%eax")
+  print(" test %eax,%eax")
+  print(" jz 8f")
+  print(" shr $32,%r11")
+  print(" xor %r10,%rax")
+  print(" xor %r10,%r11")
+  print(" cmp %rcx,%rax")
+  print(" cmova %r11,%rax")
+  print(" lea -1(%rax),%rdx")
+  print(" cmp %rcx,%rdx")
+  print(" jae {other}")
+  print(" shl $5,%rax")
+  print(" add (%rdi),%rax")
+
 # From a hash in %rax and a map in %rdi: the slots' mask in %rcx, the slots in %rdx, the entries in
 # %rdi, and in %r10 the part of the hash a slot of this key shows.
 fn probe_start():
@@ -3627,6 +3827,7 @@ fn probe_start():
   print(" shr $32,%r10")
   print(" or %rcx,%r10")
   print(" xor %rcx,%r10")
+  print(" and $-2,%rax")
 
 # The slot at %rax: jumps to 8 at a free one, to 2 past another key's, else %r11 is the entry's end.
 fn probe_slot():

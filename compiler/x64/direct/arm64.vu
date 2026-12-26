@@ -662,6 +662,9 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
     "addsd", "subsd", "mulsd", "divsd":
       let ins = "f" + op[0..3]
       put(&l, "{ins} {xmm(b)},{xmm(b)},{xmm(a)}")
+    "prefetcht0":
+      let at = address(&l, a, 8, "x14")
+      put(&l, "prfm pldl1keep,{at}")
     "sqrtsd": put(&l, "fsqrt {xmm(b)},{xmm(a)}")
     "ucomisd":
       put(&l, "fcmp {xmm(b)},{xmm(a)}")

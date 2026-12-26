@@ -1,0 +1,66 @@
+# Maps around the sizes where their layout changes (8 keys, 65,536 for fetching ahead), with keys of
+# every length around 15 bytes, that are missing, taken out and put back.
+fn pad(n: Int, len: Int) -> Str:
+  var s = "{n}"
+  while s.len < len: s += "abcdefg"[s.len % 7..s.len % 7 + 1]
+  return s
+
+fn total(m: {Str: Int}, ks: [Str]) -> Int:
+  var s = 0
+  for k in ks:
+    if k in m: s += m[k]
+    s = s * 3 % 1000003
+  return s
+
+fn total_ints(m: {Int: Int}, ks: [Int]) -> Int:
+  var s = 0
+  for k in ks: s = (s * 3 + m.get(k, 7)) % 1000003
+  return s
+
+fn main():
+  for size in [0, 1, 2, 7, 8, 9, 31, 32, 33, 130]:
+    for len in [0, 1, 4, 14, 15, 16, 17, 24, 40]:
+      var m: {Str: Int} = {}
+      var ks: [Str] = []
+      for i in 0..size:
+        m[pad(i, len)] = i + 1
+        ks.push(pad(i, len))
+        ks.push(pad(i + 1000, len))
+      ks.push("")
+      var line = "{size} {len}: {m.len} {total(m, ks)}"
+      if size > 2:
+        m.remove(pad(1, len))
+        m.remove(pad(size, len))
+        line += " {m.len} {total(m, ks)}"
+        m[pad(1, len)] = 50
+        m[""] = 9
+        line += " {m.len} {total(m, ks)}"
+      for k, v in m: line += "" if v % 5 > 0 else " {k.len}/{v}"
+      print(line)
+    var n: {Int: Int} = {}
+    var ns: [Int] = []
+    for i in 0..size:
+      n[(i - 3) * 1000003] = i
+      ns.push((i - 3) * 1000003)
+      ns.push(i)
+    ns.push(0)
+    ns.push(-1)
+    var was = total_ints(n, ns)
+    if size > 4: n.remove(0)
+    print("ints {n.len} {was} {total_ints(n, ns)}")
+  var lists: {Str: [Int]} = {}
+  for i in 0..60:
+    let k = pad(i % 12, 5 + i % 12)
+    if k not in lists: lists[k] = []
+    lists[k].push(i)
+  for k, v in lists: print("{k} {v.len} {v[v.len - 1]}")
+  var big: {Str: Int} = {}
+  var bigs: [Str] = []
+  var ints: {Int: Int} = {}
+  var some: [Int] = []
+  for i in 0..90000:
+    big[pad(i, i % 23)] = i
+    bigs.push(pad(i * 7 % 120000, i * 7 % 120000 % 23))
+    ints[i * i] = i
+    some.push(i * i / (1 + i % 2))
+  print("{big.len} {total(big, bigs)} {ints.len} {total_ints(ints, some)}")
