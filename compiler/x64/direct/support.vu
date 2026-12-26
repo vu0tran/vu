@@ -144,6 +144,44 @@ fn dxsort(p,f: Int):
 
 fn main(): return
 
+# The number of zero bits under x's lowest one.
+fn dxctz(x: Int) -> Int: return 0
+
+fn dxpiece(out,at,n: Int):
+  let q = dxnew(3)
+  dxstore(q,0,at)
+  dxstore(q,1,n)
+  let len = dxload(out,1)
+  if len >= dxload(out,2): dxreserve(out,len+1)
+  dxstore(dxload(out,0),len,q)
+  dxstore(out,1,len+1)
+
+# The pieces of the text s between bytes c, as views, pushed to out: 8 bytes at a time. In t a byte's
+# top bit is set where the byte is c.
+fn dxsplit1(out,s,c: Int):
+  let p = dxload(s,0)
+  let end = p + dxload(s,1)
+  let every = c * 72340172838076673
+  let low = 9187201950435737471
+  var from = p
+  var i = p
+  while i + 8 <= end:
+    let x = dxload(i,0) ^ every
+    var t = (((x & low) +% low) | x | low) ^ -1
+    while t != 0:
+      let at = i + (dxctz(t) >>> 3)
+      dxpiece(out,from,at-from)
+      from = at + 1
+      t = t & (t -% 1)
+    i += 8
+  # (the last 7 or fewer: no read past the text's end)
+  while i < end:
+    if (dxload4(i & -4,0) >>> ((i & 3) * 8)) & 255 == c:
+      dxpiece(out,from,i-from)
+      from = i + 1
+    i += 1
+  dxpiece(out,from,end-from)
+
 fn dxhas(p,x,s: Int) -> Bool:
   for i in 0..dxload(p,1):
     let y = dxload(dxload(p,0),i)
@@ -267,7 +305,10 @@ fn dxdrop(d,p: Int):
   let cap=dxload(p,2)
   if tag==1:
     if e!=0:
-      for i in 0..dxload(p,1): dxdrop(e,dxload(a,i))
+      if dxload(e,0)==4:
+        for i in 0..dxload(p,1): dxdropstr(dxload(a,i))
+      else:
+        for i in 0..dxload(p,1): dxdrop(e,dxload(a,i))
     dxfree(a,cap*8)
     dxfree(p,24)
     return

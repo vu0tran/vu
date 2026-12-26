@@ -151,7 +151,7 @@ fn classify(var v: Vars, var x: Ins):
   let op = x.op + ""
   var u: [Int] = []
   var d: [Int] = []
-  if op.startswith("mov") or op == "lea" or op.startswith("cvt"):
+  if op.startswith("mov") or op == "lea" or op.startswith("cvt") or op == "bsf":
     read_operand(&v, x.a, &u)
     let low = x.b.len > 0 and x.b[0] == '%' and (x.b.endswith("l") or x.b.endswith("b")) and x.b.len == 3
     write_operand(&v, x.b, low and op != "movzbq", &u, &d)

@@ -548,6 +548,30 @@ fn only_return(f:N)->Bool:
   let body=f.c[1]
   return not fallible(f) and body.k=="block" and body.c.len==1 and body.c[0].k=="return" and body.c[0].c.len==1
 
+# x >= lo and x <= hi (or x < lo or x > hi) of numbers known here, as one comparison.
+fn between(g:Info,var b:B,e:N,l:Str,yes:Bool)->Bool:
+  let p=e.c[0]
+  let q=e.c[1]
+  if p.k!="bin" or q.k!="bin" or simple_path(p.c[0])=="" or simple_path(p.c[0])!=simple_path(q.c[0]): return false
+  if not (typ(g,b,p.c[0]) in ["Int","Byte"]): return false
+  let x=scalar(g,b,p.c[1])
+  let y=scalar(g,b,q.c[1])
+  if not x.startswith("$") or not y.startswith("$") or x.startswith("$.") or y.startswith("$."): return false
+  var lo=val(x[1..x.len])
+  var hi=val(y[1..y.len])
+  if e.o=="and":
+    if (p.o!=">=" and p.o!=">") or (q.o!="<=" and q.o!="<"): return false
+    if p.o==">": lo+=1
+    if q.o=="<": hi-=1
+  else:
+    if (p.o!="<" and p.o!="<=") or (q.o!=">" and q.o!=">="): return false
+    if p.o=="<=": lo+=1
+    if q.o==">=": hi-=1
+  if hi<lo or lo<-1000000 or hi>1000000: return false
+  let v=argval(g,&b,p.c[0])
+  b.code+=" mov {v},%rax\n sub ${lo},%rax\n cmp ${hi-lo},%rax\n j{"be" if yes==(e.o=="and") else "a"} {l}\n"
+  return true
+
 fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
   if e.k=="bool":
     if e.a==yes: b.code+=" jmp {l}\n"
@@ -577,7 +601,7 @@ fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
     cond(g,&b,e.c[0],l,not yes)
     return
   if e.k=="bin" and (e.o=="and" or e.o=="or"):
-    if bytecond(g,&b,e,l,yes):
+    if bytecond(g,&b,e,l,yes) or between(g,&b,e,l,yes):
       b.sure=b.seen.len
       return
     if (e.o=="or")==yes:
@@ -1171,21 +1195,96 @@ fn expr(g:Info,var b:B,e:N):
   else: missed(&b,e,"expr")
 
 
-# a if x < y else b of values that are there already: no branch to guess wrong.
-fn chosen(g:Info,var b:B,e:N)->Bool:
+# Choices worked out without a branch to guess wrong: both values are ready, or made of what is.
+fn plain_num(g:Info,b:B,e:N)->Bool: return typ(g,b,e) in ["Int","Byte","Bool"]
+
+# Costs nothing and can't fail: a number, or a variable (not one reached through an address).
+fn ready(g:Info,b:B,e:N)->Bool:
+  if scalar(g,b,e).startswith("$"): return true
+  if not plain_num(g,b,e): return false
+  if e.k!="name": return false
+  let i=lookup(b,e.n)
+  return i>=0 and not b.locals[i].ref
+
+# A condition of a few comparisons. first: its left end runs in any case, so it may be any
+# expression that changes nothing.
+fn flat(g:Info,b:B,e:N,first:Bool)->Bool:
+  if e.k!="bin": return false
+  if e.o=="and" or e.o=="or": return flat(g,b,e.c[0],first) and flat(g,b,e.c[1],false)
+  if not (e.o in ["==","!=","<",">","<=",">="]) or not plain_num(g,b,e.c[0]) or not plain_num(g,b,e.c[1]): return false
+  return ready(g,b,e.c[1]) and (ready(g,b,e.c[0]) or (first and not impure(e.c[0])))
+
+fn count_nodes(e:N)->Int:
+  var n=1
+  for x in e.c: n+=count_nodes(x)
+  return n
+
+fn selectable(g:Info,b:B,e:N,first:Bool)->Bool:
+  if ready(g,b,e): return true
+  return e.k=="ifx" and flat(g,b,e.c[0],first) and selectable(g,b,e.c[1],false) and selectable(g,b,e.c[2],false)
+
+fn condition_code(o:Str)->Str:
+  return "e" if o=="==" else "ne" if o=="!=" else "l" if o=="<" else "g" if o==">" else "le" if o=="<=" else "ge"
+
+# The condition as 0 or 1 in %rax.
+fn flat_value(g:Info,var b:B,e:N):
+  if e.o=="and" or e.o=="or":
+    flat_value(g,&b,e.c[0])
+    let x=save(&b)
+    flat_value(g,&b,e.c[1])
+    b.code+=" {e.o} {x},%rax\n"
+    return
+  let x=argval(g,&b,e.c[0])
+  let y=argval(g,&b,e.c[1])
+  b.code+=" mov {x},%rax\n cmp {y},%rax\n set{condition_code(e.o)} %al\n movzbq %al,%rax\n"
+
+fn select_value(g:Info,var b:B,e:N):
+  if e.k!="ifx":
+    expr(g,&b,e)
+    return
   let c=e.c[0]
-  if c.k!="bin" or not (c.o in ["==","!=","<",">","<=",">="]): return false
-  let t=typ(g,b,c.c[0])
-  if not (t in ["Int","Byte","Bool"]) or impure(c): return false
+  var test=""
+  var cc="ne"
+  if c.o=="and" or c.o=="or":
+    flat_value(g,&b,c)
+    let v=save(&b)
+    test=" cmpq $0,{v}\n"
+  else:
+    let x=argval(g,&b,c.c[0])
+    let y=argval(g,&b,c.c[1])
+    test=" mov {x},%rax\n cmp {y},%rax\n"
+    cc=condition_code(c.o)
+  select_value(g,&b,e.c[1])
+  let yes=save(&b)
+  select_value(g,&b,e.c[2])
+  let no=save(&b)
+  b.code+="{test} mov {no},%rax\n mov {yes},%rcx\n cmov{cc} %rcx,%rax\n"
+
+fn chosen(g:Info,var b:B,e:N)->Bool:
+  if not selectable(g,b,e,true) or count_nodes(e)>24: return false
+  select_value(g,&b,e)
+  return true
+
+fn same_tree(x:N,y:N)->Bool:
+  if x.k!=y.k or x.n!=y.n or x.o!=y.o or x.v!=y.v or x.num!=y.num or x.c.len!=y.c.len: return false
+  for i in 0..x.c.len:
+    if not same_tree(x.c[i],y.c[i]): return false
+  return true
+
+# if c: x = a else: x = b, as x = a if c else b
+fn one_target(g:Info,var b:B,e:N)->Bool:
+  if e.b or e.c.len!=3: return false
   for i in 1..3:
-    if not (typ(g,b,e.c[i]) in ["Int","Byte","Bool"]) or scalar(g,b,e.c[i])=="": return false
-  let x=argval(g,&b,c.c[0])
-  let y=argval(g,&b,c.c[1])
-  # (looked up again: what the comparison loaded may be theirs)
-  let yes=scalar(g,b,e.c[1])
-  let no=scalar(g,b,e.c[2])
-  let cc={"==":"e","!=":"ne","<":"l",">":"g","<=":"le",">=":"ge"}
-  b.code+=" mov {x},%rax\n cmp {y},%rax\n mov {no},%rax\n mov {yes},%rcx\n cmov{cc[c.o]} %rcx,%rax\n"
+    if e.c[i].k!="block" or e.c[i].c.len!=1 or e.c[i].c[0].k!="assign" or e.c[i].c[0].o!="=": return false
+  let lhs=e.c[1].c[0].c[0]
+  if not plain_num(g,b,lhs) or typ(g,b,lhs)=="Byte" or impure(lhs) or not same_tree(lhs,e.c[2].c[0].c[0]): return false
+  if lhs.k=="index" and not typ(g,b,lhs.c[0]).startswith("["): return false
+  if not flat(g,b,e.c[0],true) or not selectable(g,b,e.c[1].c[0].c[1],false) or not selectable(g,b,e.c[2].c[0].c[1],false): return false
+  if count_nodes(e)>60: return false
+  let ty=typ(g,b,lhs)
+  let value=N("ifx","","","","","","",ty,"",e.line,0,0,-1,false,false,false,[copy_path(e.c[0]),copy_path(e.c[1].c[0].c[1]),copy_path(e.c[2].c[0].c[1])])
+  let whole=N("assign","","","=","","","","","",e.line,0,0,-1,false,false,false,[copy_path(lhs),value])
+  stmt(g,&b,whole)
   return true
 
 # The value of an Int literal or const, or 0.
@@ -1213,10 +1312,15 @@ fn sret(var b:B,name:Str,p:[Str]):
   for x in p: args1.push(x+"")
   call(&b,("sret:" if b.arm else "")+name,args1)
 
-fn splitloop(var b:B,x:Str,y:Str,chars:Bool):
+# only: the separator, if it's one byte known here, else -1
+fn splitloop(var b:B,x:Str,y:Str,chars:Bool,only:Int):
   b.code+=" mov {x},%rcx\n"
   give_up(&b,"%rcx")
   let out = alloc(&b,3)
+  if only>=0:
+    call(&b,"Vdxsplit1",[out,x,"${only}"])
+    b.code+=" mov {out},%rax\n"
+    return
   # (its buffer is nobody's to change or free now, so the pieces can lie in it)
   let words = not chars and y=="$0"
   let i = tmp(&b)
@@ -1262,7 +1366,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4"]
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz"]
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -1629,6 +1733,12 @@ fn invoke1(g:Info,var b:B,e:N):
     if n=="dxload": b.code+=" mov (%rcx,%rdx,8),%rax\n"
     else: b.code+=" mov {p[2]},%rax\n mov %rax,(%rcx,%rdx,8)\n"
     return
+  if n=="dxctz":
+    b.code+=" mov {p[0]},%rcx\n bsf %rcx,%rax\n"
+    return
+  if n=="dxnew" and p[0].startswith("$") and val(p[0][1..p[0].len])<=128:
+    b.code+=" mov ${val(p[0][1..p[0].len])*8},%edi\n call dxsmall\n"
+    return
   if n=="dxload4" or n=="dxstore4":
     b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n"
     if n=="dxload4": b.code+=" mov (%rcx,%rdx,4),%eax\n"
@@ -1712,7 +1822,10 @@ fn invoke1(g:Info,var b:B,e:N):
       call(&b,"Vdxsort",[x,cmp])
     elif n=="swap":
       b.code += " mov {x},%rax\n mov {y},%rcx\n mov {z},%rdx\n cmp 8(%rax),%rcx\n jae .Lbounds\n cmp 8(%rax),%rdx\n jae .Lbounds\n mov (%rax),%rax\n lea (%rax,%rcx,8),%rdi\n lea (%rax,%rdx,8),%rsi\n call dxswap\n"
-    elif n=="split" or n=="chars": splitloop(&b,x,y,n=="chars")
+    elif n=="split" or n=="chars":
+      var only= -1
+      if n=="split" and e.c.len==2 and istext(e.c[1].c[0]) and textbytes(e.c[1].c[0]).len==1: only=int(textbytes(e.c[1].c[0])[0])
+      splitloop(&b,x,y,n=="chars",only)
     elif n=="startswith" or n=="endswith" or n=="is_utf8":
       call(&b,"vu_"+n,p)
       b.code += " movzbq %al,%rax\n"
@@ -2095,6 +2208,7 @@ fn stmt1(g:Info,var b:B,e:N):
     let base=b.base
     drop_from(&b,base)
     b.code += " jmp "+b.cont+"\n"
+  elif k=="if" and one_target(g,&b,e): return
   elif k=="if":
     let no = newlabel(&b)
     let end = newlabel(&b)
