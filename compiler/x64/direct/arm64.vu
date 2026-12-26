@@ -756,7 +756,7 @@ fn flags_read(out: [Str], i: Int) -> Bool:
       j += 1
       continue
     # (but for the label behind a loop's test: regalloc.vu's tidy)
-    if s.startswith(".LD") and s.endswith("r:\n"):
+    if s.startswith(".LD") and (s.endswith("r:\n") or s.endswith("rb:\n")):
       j += 1
       continue
     if s[0] != ' ' or s.len < 5: return false
@@ -896,5 +896,8 @@ fn main(fs: Fs) throws:
     line(&l, lines[i])
   failures(&l)
   polish(&l.out)
+  # (where loops jump back to)
+  for i in 0..l.out.len:
+    if l.out[i].startswith(".LD") and (l.out[i].endswith("rb:\n") or (l.out[i].endswith("r:\n") and not l.out[after(l.out, i)].startswith(" b.hs "))): l.out[i] = ".p2align 5\n" + l.out[i]
   let text = "".join(l.out)
   write(text.replace(".L", "L") if l.mac else text)

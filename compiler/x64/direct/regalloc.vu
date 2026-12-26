@@ -776,7 +776,31 @@ fn tidy(var code: [Ins]) -> [Ins]:
     # (a label behind a loop's test, `behind` above: every jump to it follows the same comparison)
     elif out[i].label != "" and out[i].label.endswith("r"): continue
     elif out[i].label != "" or not is_jump(out[i].op): last = -1
-  return out
+  # while i < n: ... x[i] with n = x.len: after `jge out; jae .Lbounds` there's a label for the jump back,
+  # which then needs one branch: unsigned below n is in bounds, and else less than n is negative
+  var over: {Str: Bool} = {}
+  for i in 0..out.len:
+    if out[i].label == "" or not out[i].label.endswith("r"): continue
+    var j = i + 1
+    var gone = false
+    while j < out.len and out[j].dead:
+      if out[j].op == "cmp": gone = true
+      j += 1
+    if gone and j < out.len and out[j].op == "jae" and out[j].a == ".Lbounds":
+      over[out[i].label] = true
+      out[j].b = out[i].label + "b"
+  if over.len == 0: return out
+  var all: [Ins] = []
+  for x in out:
+    if x.dead: continue
+    if x.op == "jl" and x.a in over:
+      all.push(Ins("jb", x.a + "b", "", "", [], [], false))
+      all.push(Ins("jl", ".Lbounds", "", "", [], [], false))
+    elif x.op == "jae" and x.b != "":
+      all.push(Ins("jae", ".Lbounds", "", "", [], [], false))
+      all.push(Ins("", "", "", x.b + "", [], [], false))
+    else: all.push(Ins(x.op + "", x.a + "", x.b + "", x.label + "", [], [], false, x.args))
+  return all
 
 # ---- jump tables: a run of tests of one unchanged value against constants
 

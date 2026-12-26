@@ -1,0 +1,13 @@
+# A scan that starts below 0: the loop's own test lets it in, the text's bounds don't.
+fn count(s: Str, from: Int) -> Int:
+  var i = from
+  var n = 0
+  while i < s.len and s[i] != 'x':
+    n += 1
+    i += 1
+  while i < s.len and s[i] == 'x': i -= 2
+  return n * 100 + i
+
+fn main():
+  print("{count("", 0)} {count("abc", 0)} {count("abc", 3)} {count("abc", 9)}")
+  if count("abxx", 3) < 0: print("not reached")

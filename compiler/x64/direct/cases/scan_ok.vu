@@ -1,0 +1,23 @@
+# Scans up to a length known in two ways, from places inside and past the end.
+fn words(s: Str, from: Int) -> Int:
+  let n = s.len
+  var i = from
+  var out = 0
+  while i < n:
+    while i < n and s[i] == ' ': i += 1
+    if i < n: out += 1
+    while i < n and s[i] != ' ': i += 1
+  return out * 1000 + i
+
+fn sums(xs: [Int], from: Int) -> Int:
+  var i = from
+  var s = 0
+  while i < xs.len and xs[i] > 0:
+    s += xs[i]
+    i += 1
+  return s
+
+fn main():
+  for t in ["", " ", "a", " a", "a ", "a b", "  aa  bb  ", "abcdefghijk"]:
+    print("{words(t, 0)} {words(t, 1)} {words(t, t.len)} {words(t, t.len + 5)}")
+  print("{sums([1, 2, 3], 0)} {sums([1, 0, 3], 0)} {sums([], 0)} {sums([4, 5], 1)} {sums([4, 5], 7)}")
