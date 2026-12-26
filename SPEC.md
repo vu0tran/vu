@@ -1829,8 +1829,9 @@ a list or map, gives it instead (`let fs: [Float] = [1 for x in xs]`). An elemen
 told (`nil`, `[]`) needs that annotation; one with no value (a call returning nothing) is an error.
 
 `let ys = [e for x in xs]` (or `var`, with a list type or none) is those two statements with `ys`
-itself the list its loop fills, so it compiles to what the loop written out by hand compiles to. A
-`ys` declared with `let` can't be changed once its loop is done.
+itself the list its loop fills, so it compiles to what the loop written out by hand compiles to
+(given the same type: with none written, the list's type is found from `e`). A `ys` declared with
+`let` can't be changed once its loop is done.
 
 Since it runs before its statement, a comprehension can't be where the statement might not compute
 it: on the right of `and`/`or`, in an `if` expression's value, an `else` fallback, an `elif` or `while`
