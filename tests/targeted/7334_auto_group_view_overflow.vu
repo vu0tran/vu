@@ -1,0 +1,20 @@
+# attack: outlier in the final partial batch overflows before a later row can cancel it
+# expect: panic integer overflow
+type Row:
+  k, v: Int
+
+fn row(var pos: Int) -> Row:
+  let i = pos
+  pos += 1
+  if i == 0: return Row(-10, 1)
+  if i == 70000: return Row(-10, 9223372036854775807)
+  if i == 70001: return Row(-10, -1)
+  return Row(i * 11172133, 2)
+
+fn main():
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70002: rows.push(row(&pos))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  for k, v in sums: print("{v}")

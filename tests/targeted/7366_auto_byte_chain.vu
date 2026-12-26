@@ -1,0 +1,29 @@
+# attack: a chain of declarations in reverse order with different parameter names, varied prefixes and both sides of 16
+# expect: output 5628 39004
+fn valid(z: Byte) -> Bool:
+  return ident(z) or z == '-' or z == '$'
+
+fn ident(c: Byte) -> Bool:
+  return letter(c) or digit(c)
+
+fn digit(k: Byte) -> Bool:
+  return '0' <= k and k <= '9'
+
+fn letter(f: Byte) -> Bool:
+  return ('a' <= f and f <= 'z') or ('A' <= f and f <= 'Z') or f == '_'
+
+fn finish(text: Str, begin: Int) -> Int:
+  var pos = begin
+  while pos < text.len and valid(text[pos]): pos += 1
+  return pos
+
+fn main():
+  var hits = 0
+  var ends = 0
+  for i in 0..256:
+    if valid(byte(i)): hits += i + 1
+  for n in 0..98:
+    for base in 0..4:
+      let value = str(['x'] * base) + str(['Z'] * n) + "_" + str(['9'] * n) + "!" + str(['X'] * 31)
+      ends += finish(value, base)
+  print("{hits} {ends}")

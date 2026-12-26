@@ -1,0 +1,11 @@
+# attack: a call with observable output must run each time, and lazily reached calls only on the selected passes
+# expect: output aBaB4
+fn label(s: Str) -> Int:
+  write(s)
+  return s.strip().len
+fn main():
+  let data = ["a","B"]
+  var total = 0
+  for i in 0..500:
+    if i < 4: total += label(data[i%2])
+  print("{total}")

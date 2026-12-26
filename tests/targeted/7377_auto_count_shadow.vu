@@ -1,0 +1,8 @@
+# attack: a name introduced by a replaced loop still cannot shadow a local
+# expect: reject 'x' is already defined
+fn main():
+  let xs = [1, 2, 3]
+  var seen: {Int: Bool} = {}
+  let x = 4
+  for x in xs: seen[x] = true
+  print("{seen.len} {x}")

@@ -1,0 +1,8 @@
+# attack: an always true byte comparison still reads the short input
+# expect: panic index 38 out of bounds for a string of length 38
+fn main():
+  let s = str(['q'] * 38)
+  let t = str(['v'] * 80)
+  var i = 0
+  while i < t.len and s[i] <= 255 and t[i] != 'a': i += 1
+  print("{i}")

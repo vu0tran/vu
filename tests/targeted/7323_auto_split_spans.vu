@@ -1,0 +1,17 @@
+# attack: bounded whitespace spans, threshold and reversed comparisons, and a returned field after the array expires
+# expect: output no:no:no:7|no:no:no:7|one:no:no:7|one:two:no:6|a:b:c:0|one:two:three:0|ä:Ö:K:0
+fn summarize(s: Str) -> Str:
+  let fields = s.split()
+  let x = fields[0] if 1 <= fields.len else "no"
+  let y = fields[1] if fields.len >= 2 else "no"
+  let z = fields[2] if 3 <= fields.len else "no"
+  var bits = 0
+  if fields.len < 2: bits += 1
+  if 3 > fields.len: bits += 2
+  if 2 >= fields.len: bits += 4
+  return "{x}:{y}:{z}:{bits}"
+
+fn main():
+  var all: [Str] = []
+  for s in [""," ","one","one two"," a  b  c ","one  two three\tfour","ä \tÖ K"]: all.push(summarize(s))
+  print("|".join(all))
