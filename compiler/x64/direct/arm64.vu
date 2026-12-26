@@ -9,7 +9,7 @@
 #   r10 r11                 x10 x11
 #   rbx r12 r13 r14 r15     x19 to x23 kept across calls, as C keeps them
 #   r16 to r19              x24 to x27 the same (names of this machine's own: regalloc.vu)
-#   r20 r21                 x6 x7
+#   r20 to r23              x6 x7 x8 x30 (a function with a frame has saved its return address)
 #   rbp rsp                 x29 sp
 #   %fs                     x28        the thread's variables (the prelude's .tbss section)
 #
@@ -39,10 +39,10 @@ fn put(var l: L, s: Str): l.out.push(" " + s + "\n")
 
 fn registers() -> {Str: Str}:
   var m: {Str: Str} = {}
-  let wide = ["rax","rcx","rdx","rsi","rdi","r8","r9","r10","r11","rbx","r12","r13","r14","r15","rbp","r16","r17","r18","r19","r20","r21"]
-  let d = ["eax","ecx","edx","esi","edi","r8d","r9d","r10d","r11d","ebx","r12d","r13d","r14d","r15d","ebp","r16d","r17d","r18d","r19d","r20d","r21d"]
-  let b = ["al","cl","dl","sil","dil","r8b","r9b","r10b","r11b","bl","r12b","r13b","r14b","r15b","bpl","r16b","r17b","r18b","r19b","r20b","r21b"]
-  let to = ["9","3","2","1","0","4","5","10","11","19","20","21","22","23","29","24","25","26","27","6","7"]
+  let wide = ["rax","rcx","rdx","rsi","rdi","r8","r9","r10","r11","rbx","r12","r13","r14","r15","rbp","r16","r17","r18","r19","r20","r21","r22","r23"]
+  let d = ["eax","ecx","edx","esi","edi","r8d","r9d","r10d","r11d","ebx","r12d","r13d","r14d","r15d","ebp","r16d","r17d","r18d","r19d","r20d","r21d","r22d","r23d"]
+  let b = ["al","cl","dl","sil","dil","r8b","r9b","r10b","r11b","bl","r12b","r13b","r14b","r15b","bpl","r16b","r17b","r18b","r19b","r20b","r21b","r22b","r23b"]
+  let to = ["9","3","2","1","0","4","5","10","11","19","20","21","22","23","29","24","25","26","27","6","7","8","30"]
   for i in 0..wide.len:
     m["%" + wide[i]] = "x" + to[i]
     m["%" + d[i]] = "w" + to[i]
@@ -544,8 +544,16 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       put(&l, "negs {xreg(l, a)},{xreg(l, a)}")
       l.flags = ""
     "imul":
-      let s = source(&l, a, 8, "x14")
       let d = xreg(l, b)
+      if a[0] == '$' and is_num(a[1..a.len]) and not l.next.startswith(" jo "):
+        let k = num(a[1..a.len])
+        if k > 0 and k & (k - 1) == 0:
+          var n = 0
+          while (1 << n) < k: n += 1
+          if n > 0: put(&l, "lsl {d},{d},#{n}")
+          l.flags = ""
+          return
+      let s = source(&l, a, 8, "x14")
       if not l.next.startswith(" jo "):
         put(&l, "mul {d},{d},{s}")
         l.flags = ""
@@ -561,6 +569,16 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       put(&l, "mov x2,x13")
     "divk": divide(&l, xreg(l, b), num(a[1..a.len]), false)
     "modk": divide(&l, xreg(l, b), num(a[1..a.len]), true)
+    "divr", "modr":
+      let s = source(&l, a, 8, "x14")
+      let d = xreg(l, b)
+      l.fails = true
+      put(&l, "cbz {s},.Lf{l.nf}")
+      if op == "divr": put(&l, "sdiv {d},{d},{s}")
+      else:
+        put(&l, "sdiv x13,{d},{s}")
+        put(&l, "msub {d},x13,{s},{d}")
+      l.flags = ""
     "cqto": return
     "idiv":
       let s = source(&l, a, 8, "x14")

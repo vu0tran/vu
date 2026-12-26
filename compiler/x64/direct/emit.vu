@@ -81,6 +81,7 @@ type B:
   peek: Bool = false  # the text slice about to be emitted is only compared
   view: Bool = false  # the slice about to be emitted may share its source's storage
   inl: Bool = false   # the call just emitted was expanded, and dropped what it changed itself
+  cold: Str = ""      # what's seldom run: it goes behind the function's code
 
 fn newlabel(var b: B) -> Str:
   b.id += 1
@@ -95,6 +96,10 @@ fn save(var b: B) -> Str:
   let s = tmp(&b)
   b.code += " mov %rax,{s}\n"
   return s
+
+# Code out of the way: a jump to `from` runs it, and it comes back at `back`.
+fn aside(var b: B, from: Str, code: Str, back: Str):
+  b.cold += "{from}:\n" + code + " jmpc {back}\n"
 
 fn lookup(b: B, name: Str) -> Int:
   var i = b.locals.len
@@ -797,6 +802,9 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str):
     if b.arm and (op=="/" or op=="%") and y.startswith("$") and val(y[1..y.len])>0:
       b.code+=" mov {x},%rax\n {"divk" if op=="/" else "modk"} {y},%rax\n"
       return
+    if b.arm and (op=="/" or op=="%"):
+      b.code+=" mov {x},%rax\n mov {y},%rcx\n {"divr" if op=="/" else "modr"} %rcx,%rax\n"
+      return
     if cc!="" and y.startswith("$"): b.code += " mov {x},%rax\n cmp {y},%rax\n"
     else: b.code += " mov {x},%rax\n mov {y},%rcx\n"
     if cc!="" and y.startswith("$"): b.code += ""
@@ -1035,6 +1043,11 @@ fn expr(g:Info,var b:B,e:N):
     let ins={"+":"add","-":"sub","&":"and","|":"or","^":"xor","*":"imul"}
     let v=scalar(g,b,e.c[1])
     expr(g,&b,e.c[0])
+    b.code+=" {ins[e.o]} {v},%rax\n"
+  elif k=="bin" and e.t=="Int" and e.o in ["+","&","|","^","*"] and not impure(e.c[1]) and scalar(g,b,e.c[0]).startswith("$"):
+    let ins={"+":"add","&":"and","|":"or","^":"xor","*":"imul"}
+    let v=scalar(g,b,e.c[0])
+    expr(g,&b,e.c[1])
     b.code+=" {ins[e.o]} {v},%rax\n"
   elif k=="bin" and (e.o=="and" or e.o=="or"):
     boolean(g,&b,e)
@@ -1424,7 +1437,7 @@ fn push_record(g:Info,var b:B,p:Str,e:N):
     vals.push(v)
   let new=newlabel(&b)
   let fill=newlabel(&b)
-  b.code+=" mov {p},%rdi\n mov 8(%rdi),%rcx\n cmp 16(%rdi),%rcx\n jae {new}\n mov (%rdi),%rax\n mov (%rax,%rcx,8),%rax\n test %rax,%rax\n jz {new}\n incq 8(%rdi)\n jmp {fill}\n{new}:\n"
+  b.code+=" mov {p},%rdi\n mov 8(%rdi),%rcx\n cmp 16(%rdi),%rcx\n jae {new}\n mov (%rdi),%rax\n mov (%rax,%rcx,8),%rax\n test %rax,%rax\n jz {new}\n add $1,%rcx\n mov %rcx,8(%rdi)\n jmp {fill}\n{new}:\n"
   let obj=alloc(&b,vals.len)
   call(&b,"Vdxpush",[p,obj])
   b.code+=" mov {obj},%rax\n{fill}:\n"
@@ -1585,8 +1598,15 @@ fn invoke1(g:Info,var b:B,e:N):
     if n=="push":
       let slow=newlabel(&b)
       let done=newlabel(&b)
-      b.code+=" mov {x},%rdi\n mov {y},%rsi\n mov 8(%rdi),%rcx\n cmp 16(%rdi),%rcx\n jae {slow}\n mov (%rdi),%rax\n mov %rsi,(%rax,%rcx,8)\n incq 8(%rdi)\n jmp {done}\n{slow}:\n call Vdxpush_slow\n{done}:\n"
-    elif n=="pop": b.code += " mov {x},%rcx\n subq $1,8(%rcx)\n js .Lbounds\n mov 8(%rcx),%rax\n mov (%rcx),%rcx\n mov (%rcx,%rax,8),%rdx\n movq $0,(%rcx,%rax,8)\n mov %rdx,%rax\n"
+      b.code+=" mov {x},%rax\n mov 8(%rax),%rcx\n cmp 16(%rax),%rcx\n jae {slow}\n mov (%rax),%rdx\n"
+      if y.startswith("$"): b.code+=" movq {y},(%rdx,%rcx,8)\n"
+      else: b.code+=" mov {y},%rsi\n mov %rsi,(%rdx,%rcx,8)\n"
+      b.code+=" add $1,%rcx\n mov %rcx,8(%rax)\n{done}:\n"
+      aside(&b,slow," mov {x},%rdi\n mov {y},%rsi\n call Vdxpush_slow\n",done)
+    elif n=="pop":
+      b.code += " mov {x},%rcx\n mov 8(%rcx),%rdx\n sub $1,%rdx\n js .Lbounds\n mov %rdx,8(%rcx)\n mov (%rcx),%rcx\n mov (%rcx,%rdx,8),%rax\n"
+      # (push_record fills the struct a place past the end still points at: not one taken out)
+      if not t.startswith("[") or t[1..max(1,t.len-1)] in g.rec: b.code += " movq $0,(%rcx,%rdx,8)\n"
     elif n=="truncate":
       b.code += " mov {x},%rcx\n mov {y},%rax\n cmp %rax,8(%rcx)\n jb .Lbounds\n mov %rax,8(%rcx)\n"
     elif n=="reserve":
@@ -1811,6 +1831,15 @@ fn arms(g:Info,var b:B,e:N):
       b.code += " mov {sel},%rcx\n movq ${kind},{i*32}(%rcx)\n mov %rax,{i*32+8}(%rcx)\n lea {v},%rax\n mov %rax,{i*32+16}(%rcx)\n"
     call(&b,"vu_select",[sel,"$"+strint(e.c.len),"$0","$1"])
   else: expr(g,&b,e.c[0])
+  # an enum: its variant's number read once (and enough tests of it make a jump table: regalloc.vu)
+  var value=""
+  var tag0=""
+  if not choice:
+    for i in 1..e.c.len:
+      if e.c[i].n in g.variants and e.c[i].n!="ok" and e.c[i].n!="err" and e.c[i].n!="_" and tag0=="":
+        value=save(&b)
+        b.code+=" mov (%rax),%rax\n"
+        tag0=save(&b)
   let sure=b.seen.len
   for i in 0..e.c.len:
     if not choice and i==0: continue
@@ -1826,9 +1855,9 @@ fn arms(g:Info,var b:B,e:N):
     elif a.n!="_":
       if not (a.n in g.variants): missed(&b,e,"match arm")
       let tag = g.variants.get(a.n,-1)
-      b.code += " cmpq ${tag},(%rax)\n jne {skip}\n"
+      b.code += " cmpq ${tag},{tag0}\n jne {skip}\n"
       if a.a:
-        b.code += " mov 8(%rax),%rax\n"
+        b.code += " mov {value},%rax\n mov 8(%rax),%rax\n"
         let item = bind(&b,a.ns,"",false)
     stmt(g,&b,a.c[a.c.len-1])
     forget(&b,sure)
@@ -2068,7 +2097,9 @@ fn assign(g:Info,var b:B,e:N):
       let x = save(&b)
       if t=="Str" and e.o=="+=":
         let l = newlabel(&b)
-        b.code += " cmpq $0,16(%rax)\n jg {l}\n mov %rax,%rdi\n call dxmutable\n mov {addr},%rcx\n mov %rax,(%rcx)\n mov %rax,{x}\n{l}:\n"
+        let own = newlabel(&b)
+        b.code += " cmpq $0,16(%rax)\n jle {own}\n{l}:\n"
+        aside(&b,own," mov {x},%rdi\n call dxmutable\n mov {addr},%rcx\n mov %rax,(%rcx)\n mov %rax,{x}\n",l)
         if uses(rhs,root(lhs)):
           let part=alloc(&b,3)
           cat(g,&b,part,rhs)
@@ -2089,7 +2120,7 @@ fn params(var b:B,p:N):
     let slot = bind(&b,x.n,x.ty,x.a)
 
 fn body(b:B,label:Str)->Str:
-  let r=regalloc.run(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n",".L"+label.replace(".",""),b.arm)
+  let r=regalloc.run(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"+b.cold,".L"+label.replace(".",""),b.arm)
   return ".text\n.balign 16\n{label}:\n push %rbp\n mov %rsp,%rbp\n sub ${r.frame},%rsp\n"+r.code+b.aux+".data\n"+b.data+r.data
 
 fn uses(e:N,name:Str)->Bool:
