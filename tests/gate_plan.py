@@ -10,8 +10,12 @@ Which suites (test-impact selection, conservative: anything it can't place runs 
   - a file under tests/ (a suite's script, its Python half, a helper, a folder of test programs): the
     suites whose scripts name it, by file name or folder; everything if none does;
   - anything else (compiler/, std/, lib/, tools/, the vu script, tests/gate.sh, the workflows): every suite.
-How: each suite's weight is in tests/gate_times.tsv; a suite that can be sharded (SHARD=I/N) gets as many
-shards as it takes to fit a part; then longest first into the part that has least so far.
+How: tests/gate_times.tsv has, for each suite, its load (the seconds of a runner it takes when the runner
+is busy: its processor seconds over the cores, or its own seconds if the gate runs it alone) and its floor
+(the least it takes however idle the runner). A part runs its suites side by side, then the ones that
+must run alone, so it takes about  max(the loads added up, the largest floor) + the alone ones' seconds.
+A suite that can be sharded (SHARD=I/N) is cut into shards of about half a part; then, longest first,
+each unit goes to the part that would take least with it.
 Prints a summary, or with --json the matrix for GitHub Actions ({"include": [{"part", "suites"}...]}).
 """
 import json, math, os, re, subprocess, sys
@@ -32,9 +36,16 @@ def times():
     for line in open(os.path.join(here, "gate_times.tsv")):
         if line.startswith("#") or not line.strip():
             continue
-        name, sec, shards, fixed = line.split("\t")
-        t[name] = (float(sec), int(shards), float(fixed))
+        f = line.rstrip("\n").split("\t")
+        t[f[0]] = (float(f[1]), int(f[2]), float(f[3]), float(f[4]) if len(f) > 4 else 0.0)
     return t
+
+
+def alone_suites():
+    """The suites the gate runs one at a time, after the others (its `alone=(...)` list)."""
+    src = open(os.path.join(here, "gate.sh")).read()
+    m = re.search(r"^alone=\((.*?)\)", src, re.S | re.M)
+    return set(m.group(1).split()) if m else set()
 
 
 def script_text(suite):
@@ -88,26 +99,41 @@ def affected(paths, suites):
     return pick, why
 
 
-def plan(selected, parts, t):
-    units = []   # (weight, name)
-    total = sum(t.get(s, (30, 1, 0))[0] for s in selected)
+def estimate(b):
+    return max(b["load"], b["floor"]) + b["alone"]
+
+
+def plan(selected, parts, t, alone=()):
+    unknown = (30.0, 1, 0.0, 0.0)
+    total = sum(t.get(s, unknown)[0] for s in selected)
     target = max(total / parts, 1)
+    units = []   # (load, floor, runs alone, name)
     for s in selected:
-        sec, maxsh, fixed = t.get(s, (30.0, 1, 0.0))
-        k = min(maxsh, max(1, math.ceil((sec - fixed) / max(target - fixed, target / 4)))) if maxsh > 1 else 1
+        load, maxsh, fixed, floor = t.get(s, unknown)
+        # (half a part each: with shards as long as a part, one that ran long made its part the last)
+        k = min(maxsh, max(1, math.ceil((load - fixed) / (target / 2)))) if maxsh > 1 else 1
         if k == 1:
-            units.append((sec, s))
+            units.append((load, floor, s in alone, s))
         else:
-            share = (sec - fixed) / k
             for i in range(1, k + 1):
-                units.append((share + (fixed if i == 1 else 0), f"{s}@{i}of{k}"))
-    units.sort(reverse=True)
+                units.append(((load - fixed) / k + (fixed if i == 1 else 0), floor / k, False, f"{s}@{i}of{k}"))
+    units.sort(key=lambda u: (-max(u[0], u[1]), u[3]))
     n = min(parts, len(units)) or 1
-    bins = [[0.0, []] for _ in range(n)]
-    for w, u in units:
-        b = min(bins, key=lambda b: b[0])
-        b[0] += w; b[1].append(u)
-    return [b for b in bins if b[1]]
+    bins = [{"load": 0.0, "floor": 0.0, "alone": 0.0, "units": []} for _ in range(n)]
+
+    def with_unit(b, u):
+        c = dict(b)
+        if u[2]:
+            c["alone"] += u[0]
+        else:
+            c["load"] += u[0]; c["floor"] = max(c["floor"], u[1])
+        return c
+
+    for u in units:
+        i = min(range(n), key=lambda i: (estimate(with_unit(bins[i], u)), estimate(bins[i]), i))
+        names = bins[i]["units"] + [u[3]]
+        bins[i] = with_unit(bins[i], u); bins[i]["units"] = names
+    return [[estimate(b), b["units"]] for b in bins if b["units"]]
 
 
 def changed(base):
@@ -136,7 +162,7 @@ def main():
     if "--skip" in a:
         # (suites run elsewhere: CI's gate leaves out run_arm64.sh, which ci.yml's ARM64 jobs cover)
         selected = set(selected) - set(a[a.index("--skip") + 1].split(","))
-    bins = plan(sorted(selected), parts, t)
+    bins = plan(sorted(selected), parts, t, alone_suites())
     if "--json" in a:
         inc = [{"part": i + 1, "suites": " ".join(b[1]), "est": int(b[0])} for i, b in enumerate(bins)]
         print(json.dumps({"include": inc}))

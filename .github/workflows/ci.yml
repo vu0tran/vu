@@ -69,8 +69,11 @@ jobs:
           # jobs at once on this plan, and a pull request asked for 10: with two in flight their macOS jobs
           # queued for half an hour, and GitHub dropped some it couldn't place ("not acquired by Runner").
           # A push to main still runs all of them on macOS.)
+          # (and the targeted tests there as 2 jobs, not 4: SHARD=I/2 below. A pull request then asks for
+          # 4 macOS jobs, under the 5 that run at once; with 6, one always waited, and one that found no
+          # runner at all failed a run whose tests had all passed.)
           if "macos-15" in oses and os.environ.get("EVENT") == "pull_request":
-              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
+              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services", "targeted3", "targeted4") if x in groups]
           if ex:
               m["exclude"] = ex
           print("m=" + json.dumps(m, separators=(",", ":")))
@@ -96,7 +99,11 @@ jobs:
         run: brew install coreutils libomp openssl@3 && echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: "Linux: AddressSanitizer's address space (newer kernels randomize mmap past what it expects), libsqlite3"
         if: runner.os == 'Linux'
-        run: sudo sysctl vm.mmap_rnd_bits=28 && sudo apt-get install -y -q libsqlite3-dev >/dev/null
+        # (the image has libsqlite3-dev: nothing is asked of the package mirrors then; if it ever doesn't,
+        # the install gives up after 4 minutes instead of waiting on a mirror for the job's limit)
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28
+          dpkg -s libsqlite3-dev >/dev/null 2>&1 || sudo timeout 240 apt-get install -y -q -o Acquire::Retries=3 libsqlite3-dev >/dev/null
       # binaries from earlier runs: the key names the runner's image too (a binary depends on the system's
       # headers and libraries, which the store's own keys don't see); a new image starts empty
       - name: The runner's image
@@ -145,7 +152,8 @@ jobs:
       - name: Targeted tests
         if: startsWith(matrix.group, 'targeted')
         run: |
-          g="${{ matrix.group }}"; export SHARD="${g#targeted}/4"   # targeted1 .. targeted4
+          n=4; [ "${{ matrix.os }}" = macos-15 ] && [ "${{ github.event_name }}" = pull_request ] && n=2
+          g="${{ matrix.group }}"; export SHARD="${g#targeted}/$n"   # targeted1 .. targeted4 (macOS on a pull request: 1 and 2)
           # (AddressSanitizer is slow on the ARM runners: two allocation-heavy tests take 40-50 s there
           # with it, 0.08 s without; measured in CI. They get more time there.)
           [ "${{ runner.arch }}" = ARM64 ] && export VU_TARGETED_TIMEOUT=120
