@@ -68,6 +68,7 @@ type B:
   seen: [Seen] = []
   sure: Int = 0       # after cond: the entries of seen that hold whether or not it jumped
   safe: [Str] = []    # "path|index slot" pairs a range loop already keeps in bounds
+  under: [Str] = []   # "counter's slot|limit's slot" of the loops for i in 0..n around this code
   lits: {Str: Str} = {}   # texts and tables laid out so far, in the whole program
   status: Bool = true # whether the function can fail or give nil: a caller reads %rdx then
   base: Int = 0       # the locals outside the innermost loop
@@ -1106,6 +1107,9 @@ fn expr(g:Info,var b:B,e:N):
   elif k=="bin" and b.arm and e.t=="Int" and (e.o=="/" or e.o=="%") and known(g,b,e.c[1])>2147483647 and known(g,b,e.c[1])<4611686018427387904:
     expr(g,&b,e.c[0])
     b.code+=" {"divk" if e.o=="/" else "modk"} ${known(g,b,e.c[1])},%rax\n"
+  elif k=="bin" and e.o=="%" and e.t=="Int" and wraps(b,e.c[0],e.c[1]):
+    expr(g,&b,e.c[0])
+    b.code+=" mov %rax,%rcx\n sub {local_slot(b,e.c[1])},%rcx\n cmovns %rcx,%rax\n"
   elif k=="bin" and (e.o=="and" or e.o=="or"):
     boolean(g,&b,e)
   elif k=="bin" and e.o=="in" and typ(g,b,e.c[1]).startswith("{{"):
@@ -1286,6 +1290,21 @@ fn one_target(g:Info,var b:B,e:N)->Bool:
   let whole=N("assign","","","=","","","","","",e.line,0,0,-1,false,false,false,[copy_path(lhs),value])
   stmt(g,&b,whole)
   return true
+
+fn local_slot(b:B,e:N)->Str:
+  if e.k!="name": return ""
+  let i=lookup(b,e.n)
+  return b.locals[i].slot+"" if i>=0 and not b.locals[i].ref else ""
+
+# (i + 1) % n and (i + n - 1) % n in for i in 0..n: a neighbour on a ring. What's divided is under 2n.
+fn wraps(b:B,x:N,n:N)->Bool:
+  let limit=local_slot(b,n)
+  if limit=="" or x.k!="bin" or x.c[1].k!="int" or x.c[1].num!=1: return false
+  if x.o=="+": return local_slot(b,x.c[0])+"|"+limit in b.under
+  if x.o!="-" or x.c[0].k!="bin" or x.c[0].o!="+": return false
+  let p=local_slot(b,x.c[0].c[0])
+  let q=local_slot(b,x.c[0].c[1])
+  return (q==limit and p+"|"+limit in b.under) or (p==limit and q+"|"+limit in b.under)
 
 # The value of an Int literal or const, or 0.
 fn known(g:Info,b:B,e:N)->Int:
@@ -1965,6 +1984,9 @@ fn loopstmt(g:Info,var b:B,e:N):
     if e.c[0].k=="int" and e.c[0].num>=0 and e.c[1].k=="field" and e.c[1].n=="len":
       let key=path(g,b,e.c[1].c[0],false)
       if hit(b,key+".len")!="": b.safe.push(key+"|"+i)
+    let limit=local_slot(b,e.c[1])
+    let bounded=e.c[0].k=="int" and e.c[0].num>=0 and limit.startswith("-") and not changes(e.c[2],e.c[1].n) and not changes(e.c[2],e.n)
+    if bounded: b.under.push(i+"|"+limit)
     b.locals.push(Local(e.n+"",i+"","Int",false))
     b.code += "{begin}:\n"
     # for i in a..s.len: if s[i] >= 128: ... does nothing until the first such byte
@@ -1977,6 +1999,7 @@ fn loopstmt(g:Info,var b:B,e:N):
           b.code+=" mov {str},%rdi\n mov {i},%rsi\n call dxwide\n mov %rax,{i}\n"
     b.code += " mov {i},%rax\n cmp {hi},%rax\n jge {end}\n"
     stmt(g,&b,e.c[2])
+    if bounded: b.under.pop()
     b.code += "{step}:\n incq {i}\n"
   else:
     # (what's looped over can't change until the loop ends)
