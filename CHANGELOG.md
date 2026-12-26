@@ -69,6 +69,24 @@ sanitizer build that recurses until the stack ends, takes 10 s on a quiet runner
 targeted tests' 20-second limit beside four workers and three suites. The gate's parts now give
 a test's run 60 s (the limit is there to end a hang).
 
+**Later** (the first run with stores to read, a manual gate on main, run 51913622364, against
+the run that filled them, 51909198330): 199 job-minutes against 265. Seven parts used their
+store, three of them done in 71-132 s where they had taken 13-14 minutes; the other nine got
+nothing from it, for two reasons, both now out of CI's gate:
+
+- Six emptied the store they had just fetched: `gate.sh`'s checksum of the system's packages
+  differed between two runners of the same image (what differs isn't known; each part now prints
+  its packages', libraries' and CPU's marks). CI's gate now names the system by its runner image
+  (`GATE_SYSTEM`), which its stores are kept by already.
+- Three found nothing to reuse: a `-march=native` binary is kept under its CPU's name and flags
+  (rightly: such a binary can stop with "illegal instruction" elsewhere), and GitHub's runners
+  are of several CPUs. CI's gate now builds for `x86-64-v3` (`VU_MARCH`), which every hosted
+  x86-64 runner has, so a binary is the same whichever runner made it. The gate no longer tests
+  what a build for the runner's own CPU does beyond that level (the sanitizer builds already
+  left AVX-512 out).
+
+RESULT_WARM
+
 `run_wasm.sh` is now the gate's longest piece that can't be cut: 17 minutes with a runner to
 itself. The gate can't finish sooner than that until it takes shards.
 

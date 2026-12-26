@@ -74,6 +74,11 @@ jobs:
       # 465, which recurses until the stack ends under the sanitizers, 10 s alone, took over 20 beside
       # four workers and three suites. The limit is there to end a hang, which 60 s still does.)
       VU_TARGETED_TIMEOUT: '60'
+      # (binaries for a CPU every hosted x86-64 runner has, not for the one this part landed on: a
+      # -march=native binary is kept under its CPU's name and flags, the runners are of several CPUs,
+      # and a part that landed on another found its store useless: 3 parts of the 10 that kept theirs
+      # in the first run with stores. Empty, as for a runner named by hand, means this CPU's.)
+      VU_MARCH: ${{ (!inputs.runner || inputs.runner == 'ubuntu-24.04') && 'x86-64-v3' || '' }}
       # each test's seconds, for tests/shard_times (tools/shard_times.py RUN reads the artifacts)
       VU_SHARD_LOG: /tmp/vu-shard-log
     steps:
@@ -129,6 +134,8 @@ jobs:
           python3 -m pip install -q --no-index --find-links ~/gate-tools/wheels $pys \
             || timeout 600 python3 -m pip install -q --retries 3 --timeout 30 $pys
           ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
+          # (what differs between two runners of one image, if anything does)
+          echo "this runner: packages $(dpkg-query -W -f='${Package} ${Version} ${Status}\n' | sort | sha256sum | cut -c1-12), libraries $(ls -1 /usr/lib/x86_64-linux-gnu | sha256sum | cut -c1-12), $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
       # binaries from earlier runs, per part (gate.sh keeps only what the part used): a part's suites
       # change with the plan, so a part falls back on any part's store
       # (read by every run, written by main's and manual ones, after the part: a pull request starts
@@ -169,6 +176,8 @@ jobs:
           path: compiler/vuc
           key: vuc-ubuntu-24.04-${{ steps.image.outputs.v }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
       - name: The gate's part
+        env:
+          GATE_SYSTEM: ${{ steps.image.outputs.v }}
         run: |
           if [ -z "$GATE_SUITES" ]; then echo "no suite affected by this change"; exit 0; fi
           echo "suites: $GATE_SUITES"
