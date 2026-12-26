@@ -35,5 +35,6 @@ fn main():
   var ts = 0
   for i in 0..t.len: ts = ts * 3 % 1000003 + t[i]
   print("{far(ps, 50)} {s} {ts} {t.len} {ps.len}")
-  let last = ps.pop()
-  print("{last.x} {last.y} {last.w} {ps.len}")
+  ps.truncate(3)
+  ps.push(P(1, 2, 3))
+  for p in ps: print("{p.x} {p.y} {p.w}")

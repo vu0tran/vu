@@ -23,7 +23,9 @@ fn parse(src: Str, var pos: Int) -> N:
   for i in 0..count:
     let child = parse(src, &pos)
     kids.push(child)
-  return N(p[1] + "",dec(p[4]),dec(p[5]),dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids)
+  # (uindex: an element the front end knows is there. It's an index whose bounds aren't tested)
+  let sure = p[1] == "uindex"
+  return N("index" if sure else p[1] + "",dec(p[4]),dec(p[5]),"u" if sure else dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids)
 
 type Info:
   items: [N] = []
@@ -397,10 +399,12 @@ fn element(g:Info,var b:B,e:N):
   let p=argval(g,&b,e.c[0]) if not ready else ""
   expr(g,&b,e.c[1])
   if key=="":
-    b.code+=" mov {p},%rcx\n cmp 8(%rcx),%rax\n jae .Lbounds\n mov (%rcx),%rcx\n"
+    b.code+=" mov {p},%rcx\n"
+    if e.o!="u": b.code+=" cmp 8(%rcx),%rax\n jae .Lbounds\n"
+    b.code+=" mov (%rcx),%rcx\n"
     return
   let at=path(g,b,e.c[1],false)
-  if at=="" or not (key+"|"+at in b.safe):
+  if e.o!="u" and (at=="" or not (key+"|"+at in b.safe)):
     var len=hit2(b,key+".len",key+".row")
     if len=="":
       len=tmp(&b)
@@ -1210,22 +1214,26 @@ fn splitloop(var b:B,x:Str,y:Str,chars:Bool):
   b.code+=" mov {x},%rcx\n"
   give_up(&b,"%rcx")
   let out = alloc(&b,3)
-  # (its buffer is nobody's to change or free now, so the pieces can lie in it: a header with cap 0
-  # makes vu_split_next give views)
-  let src = x+"" if chars else alloc(&b,3)
-  if not chars: b.code+=" mov {x},%rcx\n mov (%rcx),%rdx\n mov %rdx,(%rax)\n mov 8(%rcx),%rdx\n mov %rdx,8(%rax)\n"
+  # (its buffer is nobody's to change or free now, so the pieces can lie in it)
+  let words = not chars and y=="$0"
   let i = tmp(&b)
   let ip = address(&b,i)
+  # vu_wsit: how far the blocks of 16 bytes are, a word's start, and whitespace just before (the state
+  # vu_ws_next's masks are kept in has 4 bits a byte with NEON, 1 with SSE2)
+  let at = alloc(&b,5) if words else ""
+  if words: b.code+=" movq $-1,16(%rax)\n movabs ${"-1152921504606846976" if b.arm else "32768"},%rcx\n mov %rcx,32(%rax)\n"
   let l = newlabel(&b)
   let end = newlabel(&b)
   b.code += " movq $0,{i}\n{l}:\n"
   let item = alloc(&b,3)
   if chars: call(&b,"vu_char_next",[x,ip,item])
-  else: call(&b,"vu_split_next",[src,y,ip,item,"$1"])
+  elif words: call(&b,"vu_ws_next",[at,x,item])
+  else: call(&b,"vu_split_view",[x,y,ip,item,"$1"])
   b.code += " test %al,%al\n jz {end}\n"
+  if not chars: b.code += " mov {item},%rcx\n movq $0,16(%rcx)\n"
   call(&b,"Vdxpush",[out,item])
   b.code += " jmp {l}\n{end}:\n mov {item},%rdi\n mov $24,%esi\n call Vdxfree\n"
-  if not chars: b.code += " mov {src},%rdi\n mov $24,%esi\n call Vdxfree\n"
+  if words: b.code += " mov {at},%rdi\n mov $40,%esi\n call Vdxfree\n"
   b.code += " mov {out},%rax\n"
 
 fn descriptor(g:Info,var b:B,t:Str)->Str:

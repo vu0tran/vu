@@ -21,7 +21,10 @@ fn main(fs: Fs, os: Os) throws:
   var rep = ""
   var items: [Node] = []
   var tables: [G] = []
-  let unused = compile_source(fs, ctx, src, &par_used, &links, &ext, std_dir(os), [], {}, false, &rep, os.env("VU_X64_SOA") != "0", "", false, "", true, false, false, false, true, true, false, false, os, false, false, false, 0.0, IncOpts({}, "", "", ""), &items, &tables)
+  # Lists of plain structs become a list per field wherever they can: here a [P] holds pointers, so the
+  # rewrite's own estimate, made for C, is too careful. (VU_X64_SOA=auto keeps to it, 0 turns it off.)
+  let how = os.env("VU_X64_SOA")
+  let unused = compile_source(fs, ctx, src, &par_used, &links, &ext, std_dir(os), [], {}, false, &rep, how != "0", "" if how == "auto" else "full", false, "", true, false, false, false, true, true, false, false, os, false, false, false, 0.0, IncOpts({}, "", "", ""), &items, &tables)
   for it in items:
     var buf = ""
     tree_line(it, tables[0].ety, &buf)
