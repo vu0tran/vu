@@ -7,6 +7,20 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct backend on ARM64: maps, texts and loops
+
+`compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 vknip went from 83.1% to 87.5% of the
+LLVM build's speed on pdf-lib and from 100.9% to 111.8% on 1,002 files, and the median of 33 other programs
+from 46% to 69%, with a cold build of 2.9 s. Maps keep short keys in their entries, texts are
+written piece by piece without storing the length each time, neighbours on a ring need no division, and
+lists of plain structs use the front end's own rewrite into a list per field.
+
+The first try of that rewrite made vknip crash while all of the test programs passed: the second pass ran with
+other settings, and 43 expressions lost their types. cases/ has a program for it now. fuzz.py found nothing in
+about 1,900 programs. No Mac was free to measure: its cold build was 8.4 to 8.8 s before this, over the
+7.5 s limit, and hasn't been timed since. The full gate wasn't run. Details:
+`compiler/x64/direct/RESULTS.md`.
+
 ## The direct backend on ARM64: Linux and macOS
 
 The experimental backend in `compiler/x64/direct` (stock vuc unchanged) also builds for ARM64 Linux and

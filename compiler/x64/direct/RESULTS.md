@@ -1,11 +1,45 @@
-# vknip on Linux x86-64: direct backend against stock vuc with Clang 19
+# Results
+
+## ARM64, 2026-12-26
+
+One c8g.xlarge (Graviton4, 4 cores), Ubuntu 24.04, stock vuc with clang-19 run in turn with it.
+
+| | Start | End |
+|---|---:|---:|
+| vknip, pdf-lib (paired.py), of LLVM | 83.1% | 87.5% |
+| vknip, 1,002 files | 100.9% | 111.8% |
+| 33 other programs (dev.py bench), median | 46% | 69% |
+| the same, geometric mean | 39% | 58% |
+| cold vknip build (five: 2.88 to 2.93 s) | 2.93 s | 2.90 s |
+
+Benchmarks were run on batches of changes, the tests on each one, fuzz.py on most. What moved most, of LLVM:
+
+| Change | Program: before, after |
+|---|---|
+| Maps: a key of up to 15 bytes in its entry, 32-bit slots with part of the hash | ledger 32, 67; sessions 58, 114; wc 34, 61 |
+| (i + 1) % n and (i + n - 1) % n in for i in 0..n without a division | grid 63, 123; life 66, 85 |
+| Pieces of a text written through one place, its length stored once | strbuild 46, 83 |
+| A local changed through & or += stays in its register; small texts from the free lists | bigrams 63, 85; template 62, 73 |
+| Choices without a branch, `% 2147483648` without the divider | calc 42, 60; bigrams 52, 63 |
+| split and strip give views; a split on one byte 8 bytes at a time | parse_strip 48, 66; csvroll 61, 71 |
+| Lists of plain structs as a list per field (the front end's own rewrite) | graph 54, 60 |
+| Division by constants, copies looked through, seldom-run code moved away | vknip 83.1, 85.1 |
+
+stress.py: 279 comparisons, 1 differs, as on x86-64 (the reference runs out of stack on `1+1+...`, this
+backend finishes). fuzz.py: about 1,900 programs over the round, none differ; 490 of them on the
+last commit. Peak memory of vknip on 4,000 files: 46.8 MiB against 43.1. As on x86-64, integer overflow
+isn't checked here and is in the stock build, which flatters these figures a little.
+
+The programs furthest behind: join 2%, rays 11%, stc 16%, hof 18%, sum 21% (HANDOFF.md says why).
+
+## Linux x86-64: vknip: direct backend against stock vuc with Clang 19
 
 Targets: 80% of LLVM throughput on both larger projects, cold build under 7.5 s. Both are met.
 Everything here was measured on one 2-core cloud VM (Intel Xeon 2.1 GHz, clang-19, GCC 13.3). Its
 speed drifts: LLVM's own pdf-lib median ranged from 55 to 74 ms over the session, so only figures
 from the same run compare. Raw samples are in [measurements](measurements/).
 
-## Result
+### Result
 
 These are from the build before strings were freed by their last holder. The current one gave 82.9%
 on pdf-lib with paired.py, within the noise of the 84.0% and 85.8% of an earlier side-by-side run, and

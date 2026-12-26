@@ -2,27 +2,28 @@
 
 ## Start here
 
-The main targets are now ARM64: Macs (Apple silicon) and Graviton. The backend works on both and is
-correct on every test, but is slower against LLVM than on x86-64. **The task: vknip on pdf-lib at 80%
-of LLVM or more on ARM64, then the median of the other programs.** Every change is tested, and
-benchmarked against LLVM side by side.
+The main targets are ARM64: Graviton and Macs (Apple silicon). vknip on pdf-lib is over its target, 80%
+of LLVM or more, on every machine measured. **What's left: the median of the other programs, and the
+Mac's cold build**, which was over its 7.5 s limit when last measured.
 
-Measured on real machines on 2026-12-26, run 52004338402 of the direct-arm workflow
-(before the last code commit, see below):
+Measured on 2026-12-26. Graviton4 is a c8g.xlarge with nothing else running, at commit d93c8ecd. The other
+two are GitHub's runners: Neoverse V3 at e65cfe78, the M1 at 2bdb5d47, before this round (no Mac runner
+was free since).
 
-| | Neoverse V3 (GitHub's ARM runner) | Apple M1 (GitHub's macos-15) |
-|---|---|---|
-| dev.py test, 8 fuzz batches, check.py | all match | all match |
-| vknip, pdf-lib, of LLVM | 70.7% | 76.7% |
-| vknip, 1,002 files, of LLVM | 94.8% | 118.2% (noisy) |
-| cold vknip build | 2.1 s | 6.7 to 7.5 s |
-| 33 other programs, median of LLVM | 45% | 35% |
-| memory, geometric mean, of LLVM's | 1.7x | 2.6x |
+| | Graviton4 (Neoverse V2) | Neoverse V3 | Apple M1, older commit |
+|---|---|---|---|
+| dev.py test, fuzz.py, check.py | all match | all match | all match |
+| vknip, pdf-lib, of LLVM | 87.5% (was 83.1%) | 84.3% (was 80.3%) | 84.9% |
+| vknip, 1,002 files, of LLVM | 111.8% (was 100.9%) | 105.4% (was 93.5%) | 103.6% |
+| cold vknip build | 2.9 s | 3.0 s | **8.4 to 8.8 s** |
+| 33 other programs, median of LLVM | 69% (was 46%) | 73% (was 43%) | 32% |
+| memory, geometric mean, of LLVM's | 1.6x | 1.6x | 2.6x |
 
-**Not measured yet:** the commit "ARM64: six more registers, compare-and-branch, pairs, three-operand
-arithmetic". It passes all 69 programs and 8 fuzz batches under qemu-aarch64. Its speed is unknown, and
-it hasn't been confirmed on macOS. Measure it first. Its direct-arm run, if it finished, has the
-numbers in the summary, and a perf profile of vknip against LLVM in the Linux job's log.
+Merged with main at c2a92d4f, against that LLVM path: 87.0%, 113.8% and a median of 71%, all 77 tests match.
+
+**Not known:** anything about a Mac since 2bdb5d47: tests, speed, or whether allocating registers on every
+core brings its cold build back under 7.5 s. On a Mac: `sh front.sh`, `python3 dev.py test`, then
+`VU_X64_TIME=1 sh build.sh /tmp/vknip`, which says when each step was done.
 
 On an ARM64 Linux machine (Graviton), everything runs natively:
 
@@ -32,11 +33,12 @@ On an ARM64 Linux machine (Graviton), everything runs natively:
     PDF_LIB=/path/to/pdf-lib-1.17.1/package python3 compiler/x64/direct/dev.py vknip
     python3 compiler/x64/direct/dev.py bench
 
-Not tried on Amazon Linux: its clang package may have another name (CLANG in dev.py), and its glibc
-and binutils differ from Ubuntu 24.04's. A t4g.nano has 512 MB, too little for LLVM's vknip build:
-use 8 GB or more, and a machine that isn't burstable for timings. macOS numbers still come from the
-workflow, .github/workflows/direct-arm.yml, which runs on each push to this branch that touches the
-backend. A new push cancels the run in progress.
+Graviton4 above ran Ubuntu 24.04 with clang-19 from apt; Amazon Linux isn't tried (its clang package may
+have another name: CLANG in dev.py). Use 8 GB of memory or more, and a machine that isn't burstable for
+timings. There, after an edit of the emitter: one test 1.4 s, all of them 13 s, vknip's checks and speed
+16 s, all 33 programs against LLVM 68 s, and front.sh, only after front.vu or the checker changed, 130 s.
+The workflow .github/workflows/direct-arm.yml runs on each push to this branch that touches the backend; a
+new push cancels the run in progress. Its Mac job often waits for a machine that never comes.
 
 ## State on x86-64
 
@@ -91,13 +93,8 @@ qemu-aarch64 (correctness only), and fuzz.py takes --arm64.
 
 1. Memory per file on very large projects (stress.py --memory). A text stored in two places is marked
    shared (give_up) and then never freed. More moves on a last use (given) would leave fewer of them.
-2. Parser speed. Lists of structs hold pointers to separately allocated structs. Storing structs of
-   plain values inline would save a load and an allocation each, and needs changes in push_record,
-   element, dxclone, dxdrop, dxsort and slices together.
-3. Programs other than vknip: a median of 48% of LLVM (dev.py bench). Next, in the order they seem
-   worth it: keep Floats in xmm registers (rays, stc, addt); store
-   structs of plain values and bytes inline in lists (sum, recs, csvroll); fewer cache misses in map
-   lookups (sessions, dict: Vdxfind's first touch of the entry and of the key).
+2. Parser speed: an allocation and a load for each struct in a list the front end's rewrite leaves alone.
+3. Programs other than vknip: the list under "What to try next" below.
 4. Optimization levels for the emitter itself. VU_RT_OPT covers only the C runtime.
 5. The language gaps in [README.md](README.md), Limits.
 
@@ -107,22 +104,24 @@ emit.vu and regalloc.vu still write their small subset of x86-64 text, and [arm6
 it instruction by instruction, the prelude too. Its header has the register map. The pieces:
 
 * `emit --arm64` or `--macos`: the few places where calls or system constants differ (b.arm, mac).
-* regalloc.run takes `arm`: six more registers, named r16 to r21 (x24 to x27, x6, x7).
+* regalloc.run takes `arm`: eight more registers, named r16 to r23 (x24 to x27, x6 to x8, x30).
 * arm64.vu: `entry` sets x28, the thread's variables, on each way in from C. `call` handles `sret:`
   (a struct result's address goes in x8). `polish` is the peephole pass over the ARM64 text.
 * macOS (runtime.sh, build.sh, dev.py): no --wrap or objcopy there, so runtime.sh edits the C
   runtime's assembly: static functions become visible, malloc's family is pointed at the prelude's.
 
-What to try next, most promising first. None of it is measured:
+What to try next. The figures are Graviton4's, of LLVM:
 
-1. Profile vknip against LLVM on the machine (perf) before choosing.
-2. Copies: `mov x9,x19; cmp x9,x20` and the like are still everywhere (mov is over a quarter of
-   vknip's instructions). forward() in regalloc.vu only looks through rax and rcx.
-3. Slots further than 256 bytes under x29 take two instructions. Addressing them up from sp takes one.
-4. Floats in d registers across operations, not through x registers and slots (stc 6% and rays 12% of
-   LLVM on M1, 17% and 18% on V3).
-5. collection_paths/join is at 2 to 3% on both: some work LLVM removes or hoists, not looked into.
-6. The cold build on M1 is close to the 7.5 s limit. Which step takes the time isn't known.
+1. The Mac, as above. The C runtime's build runs beside the rest: whichever ends last is the one to cut.
+2. Structs of plain values inside lists, where the front end's rewrite into a list per field can't be
+   used (generic functions, sort, a whole element read): msort 53%, graph 60% (twice LLVM's cache misses).
+3. Floats in d registers across operations, not through x registers and slots: rays 11%, stc 16%.
+4. A local list's length and storage in registers while a loop pushes and pops: vm 54% (it waits for
+   the length it has just stored).
+5. Closures passed to a small function, called where they are: hof 18%. Vector loops: sum 21%.
+6. collection_paths/join is at 2%: stock vuc builds an index for the inner loop. That decision is made
+   while C is written; made on the checked tree, both backends would have it. The same goes for the
+   rule wraps() in emit.vu ((i + 1) % n in for i in 0..n), which took grid from 63% to 123%.
 
 Things that cost time to find:
 
@@ -133,6 +132,10 @@ Things that cost time to find:
 * Moving a register's last use later must update the liveness forward() works from.
 * `x.f = [v] * n` refills x.f's list in place, so the old value must not be freed (in_place).
 * Only a path without an index may be loaded before a loop: a[i].b's bounds check can't run early.
+* The second pass over a program (the rewrite of struct lists) must run under the first one's settings:
+  with narrow lists on, 43 expressions of vknip lost their types, and `[0] * 256` became a product.
+  All of the test programs passed; only vknip crashed. Run dev.py vknip as well as dev.py test.
+* An append waits for the length the last one stored: pieces are written through one place (cat_all).
 * An operand that is a variable's own slot is read when it is used, not when it is evaluated (early).
 
 Use disposable projects. Avoid --fix on real workspaces. This is a subset
