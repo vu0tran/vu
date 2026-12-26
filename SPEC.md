@@ -196,6 +196,11 @@ Strings are
 immutable byte strings; the text functions in Built-ins read them as UTF-8. `bytes(s)` copies one
 into a `[Byte]` list, and `str(bs)` copies back.
 
+A short interpolation passed to a borrowed Str parameter can use temporary
+space in the caller. Keeping the text beyond that call still preserves its
+bytes. A string borrowed from a table stays valid across changes to a separate
+numeric record. If its owner can change, Vu preserves the old text first.
+
 Text over several lines goes in a `"""` string. Its text starts on the line after the opening `"""`
 and ends before the closing one, which stands on a line of its own; the closing `"""`'s indentation
 is removed from every line (a line indented less is an error), and so is the last line break. Quotes
@@ -805,6 +810,15 @@ let counts = from_json(text, {Str: [Int]}) else {}
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
   twice must be valid both times, and the last one is kept. The decoder can predict the next
   field even in indented input. It checks the complete name and colon before taking that path.
+  A compact object in declaration order can take this shortcut for several fields in a row.
+  Whitespace, other keys and changes of order resume the ordinary decoder at the first difference.
+- When a helper returns an optional decoded value and a caller only reads it inside an
+  `if` binding, the compiler may borrow unescaped strings from the input for that block.
+  Retained strings remain valid after the input goes out of scope.
+  The same borrowing rules apply to a compact record containing a list of simple
+  values or flat records. If a later field requires a fresh parse, Vu releases
+  the temporary list first. Duplicate fields still have to be valid on every
+  occurrence, and the last value wins.
 - An enum variant without fields is a string (`"Dot"`); one with fields is an object with one
   key: `{"Rect": {"w": 2, "h": 3}}`. Variants are named without their module.
 - `nil` is `null`. A Float that is infinite or NaN is written as `null`; reading a number too
@@ -1561,6 +1575,12 @@ without a loop or a call (the C compiler already inlines those), a function that
 on, calls inside closures, tasks or `par` loops, or method calls (`x.f()`). `vu check --checks`
 lists each call kept this way under its loop.
 
+For a recursive function that reads a tag from a list element and returns
+early for several tags, Vu can inline those cases and one small recursive arm.
+The tag read checks the index. Later reads of the same immutable element can
+reuse that check. Recursive calls check their own indexes when reached, so
+a short-circuited expression never reads an unused child.
+
 ## Adaptive memoization
 
 ```
@@ -1605,6 +1625,13 @@ For a small numeric record, Vu can use just the fields a pure function reads as
 its automatic cache key, including through simple calls to other pure functions.
 A changed field that the calculation ignores can then reuse the result. Passing
 the whole record to an unknown reader keeps all its fields in the key.
+
+Some pure formatting helpers take one Int and append their result directly to
+another string. For example, `label(day)` in `"start={label(day)}"` might compute
+several integer fields. An optimized build can cache up to 16 bytes of output
+per key on the calling thread. It checks the whole key, copies the bytes into
+the destination and stops probing if the initial lookups miss too often.
+Longer results use the usual formatting code. `VU_MEMO=off` disables this cache too.
 
 The optimized `vu run` cache can remember a slow pure integer loop across runs.
 For example, `mix(19)` in `main` can reuse its answer if `mix` takes and returns
@@ -2306,6 +2333,22 @@ break`, or a call of a function that is such a search) builds a hash index of it
 have looked at a few times its length (Int, Float and Str lists), and frees it when the loop ends:
 the same answers (the first position, by `==`), without a scan each.
 
+A first-index function like this also works on a constant list of strings.
+
+```
+fn position(labels: [Str], label: Str) -> Int:
+  for i in 0..labels.len:
+    if labels[i] == label: return i
+  return -1
+```
+
+With a small literal list the compiler can group candidates by byte length.
+Duplicate labels still give the first matching index.
+
+For `ids.sort(by: fn(i, j) => before(rows[i], rows[j]))` the compiler can
+pack an ordering by several Int fields into a single key when their ranges
+fit. The order stays stable, including when `reverse: true`.
+
 Text: strings are bytes, and these read them as UTF-8 characters, with Python's names and results:
 
 ```
@@ -2980,6 +3023,10 @@ the DFAs can't express (loops whose body can match nothing), or would make too b
 states or 50,000 cells), run on a Pike VM. A pattern that is text, or `|` between texts, builds no DFA:
 memmem finds it. Backreferences and lookaround aren't
 supported (they can't run in linear time); `\d \w \s` are ASCII. Offsets are byte offsets.
+For some short, end-anchored patterns with a literal prefix, Vu can record
+capture boundaries while reading ASCII input. A failed prediction restarts
+the ordinary search with fresh captures. The order of alternatives, unmatched
+groups and UTF-8 byte offsets are unchanged.
 `re.check(pattern)` is `""` when the pattern compiles and compile's error message when it doesn't,
 without building the DFAs (most of a compile's work), for patterns that are only checked.
 `tests/run_re.sh` compares it with Python's `re` on thousands of random patterns.

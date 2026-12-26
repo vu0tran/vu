@@ -1,0 +1,17 @@
+# attack: preserve the numeric index outside row accesses and string literals spelling generated calls
+# expect: output 22 26 4 fn_walk( vu_at_L_S_Row(&vp_xs, v_i, VU_L(90))
+type Row:
+  k, l, r: Int
+
+fn walk(xs: [Row], i: Int, x: Int) -> Int:
+  let k = xs[i].k
+  if k == 0: return xs[i].l
+  if k == 1: return x
+  if k == 2: return walk(xs, xs[i].l, x) + walk(xs, xs[i].r, x)
+  if k == 3: return walk(xs, xs[i].l, x) * walk(xs, xs[i].r, x)
+  if x == 1 and "fn_walk( vu_at_L_S_Row(&vp_xs, v_i, VU_L(90))".len != 45: return -1
+  return i
+
+fn main():
+  let xs = [Row(0, 11, 0), Row(1, 8, 0), Row(2, 0, 1), Row(3, 2, 1), Row(4, 3, 0), Row(2, 4, 2)]
+  print("{walk(xs, 5, 7)} {walk(xs, 3, 2)} {walk(xs, 4, 1)} fn_walk( vu_at_L_S_Row(&vp_xs, v_i, VU_L(90))")

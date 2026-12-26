@@ -1,0 +1,14 @@
+# attack: forwarded interpolation with a visible side effect must execute every time
+# expect: output @ @ @ @ @ 00-0101-0200-0101-0200-01
+fn next(n: Int) -> Int:
+  write("@ ")
+  return n + 1
+
+fn pair(n: Int) -> Str:
+  let m = next(n)
+  return "{n:02}-{m:02}"
+
+fn main():
+  var s = ""
+  for i in 0..5: s += pair(i % 2)
+  print(s)

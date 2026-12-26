@@ -744,7 +744,12 @@ fn push(var g: G, e: Node) -> CT:
     err(g, e.line, "can only push to a list stored in a variable")
   if tkind(g, p.ty) != "list": err(g, e.line, tn(p.ty) + " has no .push")
   write_check(&g, p, e.line, false)
-  let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
+  let arg = e.kids[1].kids[0]
+  var code = value(&g, arg, inner_of(p.ty)).code
+  if p.is_name and g.vars[p.root].gather and not g.par_on and arg.k == "index" and arg.kids[0].k == "name" and code.startswith("vu_str_copy("):
+    let v = lookup(g, arg.kids[0].name)
+    if v >= 0 and g.vars[v].kind == "param" and g.vars[v].ty == "[Str]" and not g.vars[v].mutable:
+      code = "vu_str_lend(" + code[12..code.len]
   let tv = tmp(&g)
   if p.is_name and g.vars[p.root].nlw != "":
     # (an [Int] kept narrow: the push returns its width, which a value that doesn't fit changes)
@@ -1494,6 +1499,9 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     if g.par_on: ck = "vu_ffi_here("
     else: g.ffi_ck += 1
     return wrap(&g, pre, "(" + ck + g.extern_where[name] + "), fn_" + name + "(" + join(codes, ", ") + "))", post, ret)
+  if g.text_index.len > 0 and not g.spec and name in g.text_index:
+    let hit = text_index_call(g, e, g.text_index[name], codes)
+    if hit != "": return wrap(&g, pre, hit, post, ret)
   let ks = kspec(&g, name, params, codes, pre)
   if ks != "": return wrap(&g, pre, "fn_" + ks + "(" + join(codes, ", ") + ")", post, ret)
   if spawn_line == 0 and ret == "Str" and g.vr_ids.get(e.id, false) and g.vr_ok.get(name, false):
@@ -1527,6 +1535,31 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     g.os_hit = e.id
     return wrap(&g, pre, "fn_" + name + "__o(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
+
+# A name that still denotes the aggregate constant, not a local shadow.
+# Dispatch on byte length, then compare complete literals in source order.
+# The normal call's argument setup and teardown run once, including any
+# lifetime extension needed by a temporary search string.
+fn text_index_call(g: G, e: Node, j: Int, codes: [Str]) -> Str:
+  if e.kids.len != 3 or e.kids[j + 1].kids.len != 1 or codes.len != 2: return ""
+  let xs = e.kids[j + 1].kids[0]
+  if xs.k != "name" or xs.name not in g.agg_nodes: return ""
+  let v = lookup(g, xs.name)
+  if v < 0 or g.vars[v].kind != "const": return ""
+  let list = g.agg_nodes[xs.name]
+  if list.k != "list" or list.kids.len < 3 or list.kids.len > 48: return ""
+  var groups: {Int: Str} = {}
+  var bytes = 0
+  for i in 0..list.kids.len:
+    let x = list.kids[i]
+    if x.k != "str" or not all_text(x): return ""
+    let s = text_of(x)
+    bytes += s.len
+    if bytes > 1024: return ""
+    groups[s.len] = groups.get(s.len, "") + "if (vu_str_eq_lit(vu_key, " + cstr(s) + ", {s.len})) {{ vu_ix = {i}; break; }} "
+  var block = "({{ (void)(" + codes[j] + "); const vu_str *vu_key = " + codes[1 - j] + "; int64_t vu_ix = -1; switch (vu_key->len) {{ "
+  for n, tests in groups: block += "case {n}: " + tests + "break; "
+  return block + "}} vu_ix; }})"
 
 # The tail of a copy's name, from what it's made for (kspec, nl_spec, rp_plan's __nc copies): the same
 # whatever was generated before it, so that a copy added doesn't rename the others (a split build's parts
@@ -2358,6 +2391,37 @@ fn rank_comparison(g: G, et: Str, fe: Node) -> Bool:
     if f.ty != "Str" and not is_copy(g, f.ty): return false
   return rank_order(g, et, fe.kids[1], fe.kids[0].kids[0].name, fe.kids[0].kids[1].name)
 
+
+# ix.sort(by: fn(a, b) => before(rows[a], rows[b])). The closure and
+# comparator have been checked normally. A failed packing guard leaves
+# the index list unchanged, so the normal comparison sort can run.
+fn sort_index_call(g: G, p: Place, fe: Node, rev: Str) -> Str:
+  if g.sort_orders.len == 0 or not p.is_name or p.ty != "[Int]" or g.vars[p.root].nlw != "": return ""
+  if rev != "0" and rev != "true" and rev != "false" and rev != "1": return ""
+  if fe.k != "lambda" or fe.flag2 or fe.is_par or fe.kids[0].kids.len != 2: return ""
+  let c = fe.kids[1]
+  if c.k != "call" or c.kids.len != 3 or c.kids[0].k != "name": return ""
+  let fnm = c.kids[0].name
+  if fnm not in g.sort_orders or lookup(g, fnm) >= 0: return ""
+  if c.kids[1].kids.len != 1 or c.kids[2].kids.len != 1: return ""
+  let a = c.kids[1].kids[0]
+  let b = c.kids[2].kids[0]
+  if not bulk_at(a, fe.kids[0].kids[0].name) or not bulk_at(b, fe.kids[0].kids[1].name): return ""
+  if a.kids[0].name != b.kids[0].name: return ""
+  let v = lookup(g, a.kids[0].name)
+  let t = g.fns[fnm].params[0].ty
+  if v < 0 or g.vars[v].state != "no" or g.vars[v].ty != "[" + t + "]": return ""
+  let rows = "(" + var_lv(g, v) + ")"
+  let fields = g.sort_orders[fnm]
+  var desc = 0
+  var offsets: [Str] = []
+  for i in 0..fields.len:
+    let f = fields[i]
+    if f[0] == '>': desc = desc | (1 << i)
+    offsets.push("__builtin_offsetof(" + ct(g, t) + ", " + cf(f[1..f.len]) + ")")
+  let ix = "(" + p.code + ")"
+  return "if (!vu_sort_index_fields(" + ix + ".data, " + ix + ".len, " + rows + ".data, " + rows + ".len, sizeof(" + ct(g, t) + "), (const size_t[]){{" + join(offsets, ", ") + "}}, {fields.len}, {desc}, " + rev + ")) "
+
 # xs.sort(by: fn(a, b) -> Bool): sorted so that a comes before b where the function says so (stable:
 # elements it doesn't order keep their order), any element type; reverse: true as well.
 fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
@@ -2385,10 +2449,11 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   # (the sort is written out here, VU_SORT_BY in the runtime, so the comparison can be inlined)
   var deref = ""
   if by_value(g, et): deref = "*"
+  let guard = sort_index_call(g, p, fe, rev)
   var sort = "VU_SORT_BY("
   if p.is_name and e.id in g.sort_keep and g.sort_keep[e.id] <= 64 and rank_comparison(g, et, fe):
     sort = "VU_SORT_BY_PREFIX({g.sort_keep[e.id]}, "
-  return CT("({{ vu_fn " + fv + " = " + r.code + "; " + sort + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
+  return CT("({{ vu_fn " + fv + " = " + r.code + "; " + guard + sort + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
 # xs.sift_up(i, by: f) and xs.sift_down(i, by: f): the moves of a heap kept in xs (std/heap.vu), where
 # by says whether a goes before b. sift_up moves the element at i up while it goes before its parent;
@@ -3177,6 +3242,48 @@ fn vlist_used(g: G, t: Str, fs: [Fld]) -> Str:
   if xs.len == 0: return "0"
   return join(xs, ", ")
 
+# Decode a compact record with one local cursor. Most fields can be
+# borrowed without allocation. Permit one list of simple values too, but
+# never a nested speculative list (a miss must cost at most a second scan).
+fn jcompact_item(g: G, t: Str) -> Bool:
+  if t == "Str" or t == "Int": return true
+  if t not in g.structs or is_tuple_name(t): return false
+  for f in g.structs[t].fields:
+    if f.ty != "Str" and f.ty != "Int": return false
+  return true
+
+fn jcompact(g: G, t: Str, fs: [Fld]) -> Str:
+  if fs.len == 0 or fs.len > 12: return ""
+  var body = "const uint8_t *p = j->p, *end = j->end; if (p == end || !j->views || j->depth >= VU_JSON_DEPTH) goto slow; "
+  var miss = "goto slow;"
+  var rollback = ""
+  var commit = ""
+  for i in 0..fs.len:
+    let f = fs[i].name
+    let ty = fs[i].ty
+    if not jused(g, t, f) or is_n32(g, t, f): return ""
+    let opt = ty == "Str?" and i + 1 == fs.len and i > 0 and not opt_inline(g, ty)
+    let key = ("{{" if i == 0 else ",") + "\"" + f + "\":" + ("\"" if ty == "Str" or opt else "")
+    # A missing trailing optional is nil. Don't allocate its box until
+    # we have checked the closing brace, including on explicit null.
+    if opt:
+      body += "vu_str tmp, *v{i} = NULL; if (end - p >= {key.len} && !memcmp(p, " + cstr(key) + ", {key.len})) {{ p += {key.len}; if (!vu_jflat_str(&p, end, &tmp)) " + miss + " v{i} = &tmp; }} "
+      commit = "if (v{i}) v{i} = vu_box_Str(tmp); "
+      continue
+    body += "if (end - p < {key.len} || memcmp(p, " + cstr(key) + ", {key.len})) " + miss + " p += {key.len}; "
+    if ty == "Str" or ty == "Int":
+      let read = "vu_jflat_str" if ty == "Str" else "vu_jflat_int"
+      body += ct(g, ty) + " v{i}; if (!" + read + "(&p, end, &v{i})) " + miss + " "
+    elif tkind(g, ty) == "list" and rollback == "" and jcompact_item(g, inner_of(ty)):
+      # Invoke the normal decoder at the normal depth. It cleans up and
+      # reports its own errors. If a later field doesn't fit, undo the
+      # one allocation we own, then let the general decoder handle it.
+      body += ct(g, ty) + " v{i} = {{0}}; const uint8_t *orig = j->p; j->depth++; j->p = p; if (!vu_jdec_" + mg(g, ty) + "(j, &v{i})) {{ vu_jpath(j, " + jlit(f) + ", 0); return false; }} p = j->p; j->depth--; "
+      miss = "goto rollback;"
+      rollback = "rollback: " + drop_code(g, ty, "v{i}") + " j->p = orig; "
+    else: return ""
+  return body + "if (p == end || *p != '}}') " + miss + " " + commit + "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}}; j->p = p + 1; return true; " + rollback + "slow: "
+
 fn jdec(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let c = ct(g, t)
@@ -3208,7 +3315,10 @@ fn jdec(g: G, t: Str) -> Str:
     return head + body + "return false; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
+    let body = jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
+    let probe = jcompact(g, t, fs)
+    if probe == "": return head + body
+    return "static bool vu_jother_" + m + "(vu_jp *j, " + c + " *out) {{ " + body + "\nstatic VU_AINL bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out) {{ " + probe + "return vu_jother_" + m + "(j, out); }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
@@ -3260,6 +3370,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
   var drops: [Str] = []
   var arms: [Str] = []
   var need: [Str] = []
+  var ordered: [Str] = []
   for i in 0..fs.len:
     let f = fs[i].name
     let ft = fs[i].ty
@@ -3282,6 +3393,12 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       if n32: call = "vu_jchk_I32(j)"
     var seen = ""
     if keep or not opt: seen = " s{i} = true;"
+    # Common prefix in declaration order. Compare the separator and the
+    # complete key before advancing. A different order or whitespace resumes
+    # dispatch at exactly this byte with all seen flags and owned values intact.
+    if sn != "" and not check and fs.len <= 16:
+      let key = ("" if i == 0 else ",") + "\"" + f + "\":"
+      ordered.push("if (j->end - j->p < {key.len} || memcmp(j->p, " + cstr(key) + ", {key.len})) goto scan; j->p += {key.len}; if (!" + call + ") {{ vu_jpath(j, " + jlit(f) + ", 0); goto fail; }}" + seen + " nx = {i + 1};")
     arms.push("case {i}: " + again + "if (!" + call + ") {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }}" + seen + " nx = {i + 1}; break;")
     if not opt: need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
   arms.push("default: if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
@@ -3310,7 +3427,9 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       learn = " if (field >= 0) pred[nx] = (unsigned char)(field+1);"
     # (and a '}' right after the last value ends the object here, as vu_jobj_key would)
     dispatch = "int field = -1; int guess = " + guess + "; const uint8_t *p = j->p; if (p < j->end && *p == '}}') {{ j->p = p + 1; j->depth--; break; }} if (first || (p < j->end && *p == ',')) {{ if (!first) p++; if (p < j->end && *p <= ' ') {{ while (p < j->end && vu_jisws(*p)) p++; }} int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + learn + " }}"
-  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
+  var prefix = ""
+  if ordered.len > 0: prefix = join(ordered, " ") + " scan: "
+  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; " + prefix + "for (bool first = nx == 0;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 # ---------------------------------------------------------------------------- from_json's strings as views
 # A string with no escapes can be a view of the text from_json reads (vu_jp.views: its bytes, not a

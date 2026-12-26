@@ -3326,10 +3326,22 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
 #ifndef VU_PRESIZE_MAX
 #define VU_PRESIZE_MAX ((uint64_t)1 << 26)
 #endif
+VU_ONCE void *vu_presize(void *p, int64_t len, int64_t *cap, size_t es, uint64_t n);
+/* Most list-building loops start empty. The first two capacities are
+   constants at each call site, including the size of the pool slot.
+   Retain the normal push capacity and the speculative memory limit. */
+static VU_AINL void *vu_presize_in(void *p, int64_t len, int64_t *cap, size_t es, uint64_t n) {
+    uint64_t first = VU_CAP0(es);
+    if (!p && !len && !*cap && es && n <= first * 2 && n <= VU_PRESIZE_MAX / es) {
+        uint64_t c = n <= first ? first : first * 2;
+        *cap = (int64_t)c;
+        return vu_lalloc_in((size_t)c * es);
+    }
+    return vu_presize(p, len, cap, es, n);
+}
 #define VU_PRESIZE(L, n) do { __typeof__(&(L)) vu_pl_ = &(L); uint64_t vu_pn_ = (uint64_t)(n); \
     if ((uint64_t)(vu_pl_->cap - vu_pl_->len) < vu_pn_) \
-        vu_pl_->data = (__typeof__(vu_pl_->data))vu_presize(vu_pl_->data, vu_pl_->len, &vu_pl_->cap, sizeof(*vu_pl_->data), vu_pn_); } while (0)
-VU_ONCE void *vu_presize(void *p, int64_t len, int64_t *cap, size_t es, uint64_t n);
+        vu_pl_->data = (__typeof__(vu_pl_->data))vu_presize_in(vu_pl_->data, vu_pl_->len, &vu_pl_->cap, sizeof(*vu_pl_->data), vu_pn_); } while (0)
 #ifndef VU_PART
 VU_ONCE void *vu_presize(void *p, int64_t len, int64_t *cap, size_t es, uint64_t n) {
     uint64_t lim = es ? VU_PRESIZE_MAX / es : 0;
@@ -3348,8 +3360,10 @@ static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, 
    allocation, growing, a borrowed buffer, a bad count) in vu_str_grow. */
 VU_ONCE void vu_str_grow(vu_str *s, int64_t extra);
 static inline void vu_str_reserve(vu_str *s, int64_t extra) {
-    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
-    if (s->cap < -1 && extra >= 0 && s->len <= -s->cap - 1 - extra) return;
+    /* Stack buffers store the complement of their capacity. Literals
+       and borrowed strings both have zero writable capacity. */
+    int64_t cap = s->cap < 0 ? ~s->cap : s->cap;
+    if (__builtin_expect(extra >= 0 && s->len <= cap - extra, 1)) return;
     vu_str_grow(s, extra);
 }
 VU_ONCE void vu_str_grow(vu_str *s, int64_t extra);
@@ -3467,7 +3481,7 @@ __attribute__((noinline)) VU_ONCE void vu_str_tmpl(vu_str *s, const vu_tpiece *d
     }
 }
 #endif
-static inline void vu_str_cat(vu_str *s, const vu_str *t) {
+static VU_AINL void vu_str_cat(vu_str *s, const vu_str *t) {
     if (__builtin_expect(s == t, 0)) {  /* s += s: copy the length first, since growing s moves its bytes */
         int64_t n = s->len;
         vu_str_reserve(s, n);
@@ -3573,6 +3587,11 @@ static void vu_str_cat_int_any(vu_str *s, long long v) {
     s->len += n;
 }
 static VU_AINL void vu_str_cat_int(vu_str *s, long long v) {
+    if ((unsigned long long)v < 10) {
+        vu_str_reserve(s, 1);
+        s->data[s->len++] = (uint8_t)('0' + v);
+        return;
+    }
     if ((unsigned long long)v < 10000) {
         int64_t n = vu_ilen4((uint32_t)v);
         vu_str_reserve(s, n);
@@ -3807,8 +3826,9 @@ static inline bool vu_str_eqn(const uint8_t *p, const uint8_t *q, int64_t n) {
    second number is looked at). Only bytes below n are read. */
 static inline uint64_t vu_be64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return __builtin_bswap64(v); }
 static inline uint32_t vu_be32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
-static inline int vu_str_cmp(const vu_str *a, const vu_str *b) {
+static VU_AINL int vu_str_cmp(const vu_str *a, const vu_str *b) {
     int64_t n = a->len < b->len ? a->len : b->len;
+    if (n && a->data[0] != b->data[0]) return (int)a->data[0] - b->data[0];
     int c;
     if (n <= 16) {
         /* short strings, in any buffer, without a call of memcmp */
@@ -4258,7 +4278,7 @@ __attribute__((noinline)) VU_ONCE vu_str vu_str_piece_g(const vu_str *s, int64_t
 #ifndef VU_PART
 __attribute__((noinline)) VU_ONCE vu_str vu_str_piece_g(const vu_str *s, int64_t a, int64_t n) {
     vu_str r = {0};
-    if (n == 0) return r;
+    if (n <= 0) return r;  /* keep the short copy in the positive range after conversion to size_t */
     if (s->cap == 0) { r.data = s->data + a; r.len = n; return r; }
     if (n <= 16) {
         uint8_t *p = vu_spop16();
@@ -4514,7 +4534,10 @@ static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu
 static inline vu_str vu_own_result(vu_str s) {
     return s.cap < 0 ? vu_str_dup(&s) : s;
 }
-/* s lent (a lending copy's return, gen_vr_copies): a view of its bytes, never freed; static text as it is */
+/* A read from an array of string literals: the bytes live forever.
+   Discard the capacity explicitly, even across translation units. */
+static inline vu_str vu_str_static(const vu_str *s) { return (vu_str){s->data, s->len, 0}; }
+/* A lent string is never freed. Preserve static text as it is. */
 static inline vu_str vu_str_lend(const vu_str *s) { vu_str r = *s; if (r.cap != 0) r.cap = -1; return r; }
 /* m.get(k, d)'s value lent where the result is only read (vr_get_roots): vu_str_lend, under a name
    the compiler finds in the code it made (vr_mark) */
@@ -6654,6 +6677,70 @@ VU_ONCE void vu_nsort(vu_nl *l, unsigned w, bool rev) {
 typedef struct { uint64_t k; int64_t i; } vu_kix;
 static inline uint64_t vu_kix_key(vu_kix x) { return x.k; }
 VU_RADIX_FN(vu_radix_kix, vu_kix, vu_kix_key, 8)
+/* Sorting indexes by a lexicographic sequence of signed Int fields. Only
+   for a pure field comparator and a validated list of indexes. Use the
+   observed ranges to pack up to four fields into one stable radix key.
+   Invalid indexes and wide keys take the original comparison path. */
+static VU_AINL bool vu_sort_index_fields(int64_t *ix, int64_t n, const void *rows, int64_t nr,
+                                         size_t stride, const size_t *offs, unsigned nk, unsigned desc, bool rev) {
+    if (nk == 0 || nk > 4 || n < 2048 || (uint64_t)n > PTRDIFF_MAX / (2 * sizeof(vu_kix))) return false;
+    /* A monotone prefix suggests a run the comparison sort can handle
+       using its smaller buffer. Avoid the radix allocation in that case. */
+    unsigned directions = 0;
+    for (int j = 1; j < 32 && directions != 3; j++) {
+        if ((uint64_t)ix[j-1] >= (uint64_t)nr || (uint64_t)ix[j] >= (uint64_t)nr) return false;
+        const char *a = (const char *)rows + (size_t)ix[j-1] * stride;
+        const char *b = (const char *)rows + (size_t)ix[j] * stride;
+        for (unsigned k = 0; k < nk; k++) {
+            int64_t x, y;
+            memcpy(&x, a + offs[k], sizeof x);
+            memcpy(&y, b + offs[k], sizeof y);
+            if (x == y) continue;
+            directions |= 1u << ((x < y) ^ ((desc >> k) & 1u));
+            break;
+        }
+    }
+    if (directions != 3) return false;
+    int64_t lo[4] = {INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX};
+    int64_t hi[4] = {INT64_MIN, INT64_MIN, INT64_MIN, INT64_MIN};
+    for (int64_t j = 0; j < n; j++) {
+        if ((uint64_t)ix[j] >= (uint64_t)nr) return false;
+        const char *row = (const char *)rows + (size_t)ix[j] * stride;
+        for (unsigned k = 0; k < nk; k++) {
+            int64_t x;
+            memcpy(&x, row + offs[k], sizeof x);
+            if (x < lo[k]) lo[k] = x;
+            if (x > hi[k]) hi[k] = x;
+        }
+    }
+    /* Unsigned subtraction represents even INT64_MAX - INT64_MIN.
+       If the suffix already uses 64 bits, any further field must be
+       constant. Shift its zero by zero instead of shifting by 64. */
+    unsigned shift[4], width = 0;
+    for (unsigned k = nk; k-- > 0;) {
+        uint64_t span = (uint64_t)hi[k] - (uint64_t)lo[k];
+        shift[k] = width & 63;
+        if (span) width += 64 - __builtin_clzll(span);
+    }
+    if (width > 64) return false;
+    if (!width) return true;
+    vu_kix *p = (vu_kix *)vu_scratch((size_t)n * 2 * sizeof *p);
+    for (int64_t j = 0; j < n; j++) {
+        const char *row = (const char *)rows + (size_t)ix[j] * stride;
+        uint64_t key = 0;
+        for (unsigned k = 0; k < nk; k++) {
+            int64_t x;
+            memcpy(&x, row + offs[k], sizeof x);
+            uint64_t delta = (desc >> k) & 1 ? (uint64_t)hi[k] - (uint64_t)x : (uint64_t)x - (uint64_t)lo[k];
+            key |= delta << shift[k];
+        }
+        p[j] = (vu_kix){key, ix[j]};
+    }
+    vu_radix_kix(p, p + n, n, rev);
+    for (int64_t j = 0; j < n; j++) ix[j] = p[j].i;
+    free(p);
+    return true;
+}
 /* Bytes [d, d+8) of s as a big-endian number, zero past its end. */
 static inline uint64_t vu_chunk8(const vu_str *s, int64_t d) {
     uint64_t v = 0;

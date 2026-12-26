@@ -827,6 +827,33 @@ fn bulk_rows(g: G, n: Node) -> Str:
   if rows == "" or vec == "" or cols == "" or dst == "": return ""
   return "VU_BULK_ROWS(" + rows + ", " + vec + ", " + cols + ", " + dst + ")"
 
+# A rolling accumulator over bytes. Its passes depend on the preceding value,
+# so a vectorizer can't combine them. Ask for eight in order per loop test.
+# Leave the original reads, evaluation order, checks and tail to normal codegen.
+fn byte_fold(g: G, n: Node) -> Bool:
+  if g.bulk_off or not bulk_range(n) or n.kids[2].kids.len != 1: return false
+  let size = n.kids[1]
+  if size.k != "field" or size.name != "len" or size.kids[0].k != "name": return false
+  let put = n.kids[2].kids[0]
+  if not bulk_op(put, "=") or put.kids[0].k != "name": return false
+  let rhs = put.kids[1]
+  if rhs.k != "bin" or node_count(rhs, 0) > 16: return false
+  if bulk_var(g, put.kids[0], "Int", true) == "": return false
+  if bulk_var(g, size.kids[0], "Str", false) == "" and bulk_var(g, size.kids[0], "[Byte]", false) == "": return false
+  return byte_fold_expr(rhs, n.name, size.kids[0].name, put.kids[0].name) == 3
+
+# Bits 1 and 2 mark the accumulator and a byte respectively. Bit 4
+# excludes calls and operations other than bitwise or wrapping arithmetic.
+fn byte_fold_expr(e: Node, i: Str, src: Str, acc: Str) -> Int:
+  if e.k == "name": return 1 if e.name == acc else 0
+  if e.k == "int": return 0
+  if e.k == "bin" and (e.op == "^" or e.op == "&" or e.op == "|" or e.op == "+%" or e.op == "-%" or e.op == "*%"):
+    return byte_fold_expr(e.kids[0], i, src, acc) | byte_fold_expr(e.kids[1], i, src, acc)
+  if e.k == "call" and e.kids.len == 2 and nl_is(e.kids[0], "int") and e.kids[1].kids.len == 1:
+    let read = e.kids[1].kids[0]
+    if bulk_at(read, i) and nl_is(read.kids[0], src): return 2
+  return 4
+
 fn bulk_lookup(g: G, n: Node) -> Str:
   if not bulk_range(n) or n.kids[2].kids.len != 1: return ""
   let size = n.kids[1]

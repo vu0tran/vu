@@ -699,6 +699,18 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
+  # A split part only sees declarations of other parts' literals.
+  # Restate the layout of a nonempty static string table from agg_const
+  # so indexing and length checks still fold without a private header.
+  if not g.lean and g.literal_strings.len > 0:
+    var facts: [Str] = []
+    for table, _ in g.literal_strings:
+      let v = lookup(g, table)
+      if v >= 0 and g.vars[v].kind == "const" and g.agg_nodes[table].kids.len > 0:
+        let arr = "VCd_" + table
+        let ptr = "C_" + table
+        facts.push("if (" + ptr + "->len != (int64_t)(sizeof(" + arr + ") / sizeof(*" + arr + ")) || " + ptr + "->data != " + arr + ") __builtin_unreachable();")
+    for fact in facts: emit(&g, fact)
   if g.main_fn and g.const_decls.len > 0: emit(&g, "vu_consts_init();")
   for pa in params:
     if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
@@ -1199,7 +1211,13 @@ fn gen_tf_copies(var g: G, items: [Node], var ti: Int):
     let ps = sig[at + head.len..sig.len - 1]
     var np = "vu_str *vu_out"
     if ps != "void": np = np + ", " + ps
-    g.sigs.push("static void fn_" + name + "__tf(" + np + ")")
+    # A small leaf template can write straight into the caller's buffer
+    # without a call boundary between the pieces. Leave recursive and
+    # nested templates to ordinary inlining.
+    var decl = "static "
+    if not g.lean and not (name in g.stack_rec) and body.len <= 1400 and "fn_" not in body and "jmp" not in body:
+      decl = "static inline __attribute__((always_inline)) "
+    g.sigs.push(decl + "void fn_" + name + "__tf(" + np + ")")
     g.bodies.push(body)
 
 # fn_f__rs(T *vu_o, f's parameters): f with its returns writing into vu_o (rs_out: s_return)
@@ -1569,6 +1587,11 @@ fn gen_vr_copies(var g: G, items: [Node], var wi: Int):
     let head = " fn_" + name + "("
     let at = sig.find(head)
     sig = sig[0..at] + " fn_" + name + "__v(" + sig[at + head.len..sig.len]
+    # Small nonrecursive selectors often return only borrowed fields or
+    # static table elements. Inlining lets the caller remove ownership
+    # checks and release paths for those strings.
+    if name in g.stack_known and name not in g.stack_rec and body.len < 3200 and "jmp" not in body and "vu_str_lend(" in body and sig.startswith("static vu_str "):
+      sig = "static inline __attribute__((always_inline)) " + sig[7..sig.len]
     g.sigs.push(sig)
     g.bodies.push(body)
 
@@ -3089,6 +3112,7 @@ fn agg_const(var g: G, it: Node, cty: Str):
           let xc = value(&g, x, et)
           elems.push(xc.code)
         swap(&ls, &g.lines)
+    if et == "Str": g.literal_strings[name] = true
     # (static in every build, a split build's parts too, each with its own copy, rather than state of part
     # 0's (VU_G) that the other parts see through extern declarations: never written, so the C compiler
     # folds its length and elements where it's read, as in one file. bench/pipeline's index_of(REGIONS,
@@ -4528,6 +4552,89 @@ fn gen_entry(var g: G, items: [Node], name: Str):
     if name in g.fj_fns: gen_fjs_fn(&g, items, name)
     if name in g.len_spec: gen_len_fn(&g, items, name)
 
+# Recognize the ordinary first-index search, with a -1 miss. Requiring the
+# exact range, comparison and returns excludes side effects, alternate miss
+# conventions and searches that favor the last occurrence.
+fn text_index_prepare(var g: G, items: [Node]):
+  if g.bulk_off or g.c_off or g.agg_nodes.len == 0: return
+  var found: {Str: Int} = {}
+  for it in items:
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name not in g.fns: continue
+    let f = g.fns[it.name]
+    if f.fails or f.ret != "Int" or f.params.len != 2: continue
+    let j = 0 if f.params[0].ty == "[Str]" else 1
+    let xs = f.params[j]
+    let key = f.params[1 - j]
+    if xs.ty != "[Str]" or key.ty != "Str" or xs.is_var or xs.is_own or key.is_var or key.is_own: continue
+    let b = it.kids[1]
+    if b.kids.len != 2: continue
+    let loop = b.kids[0]
+    let miss = b.kids[1]
+    if not bulk_range(loop) or loop.kids[2].kids.len != 1 or miss.k != "return" or miss.kids.len != 1: continue
+    let m = miss.kids[0]
+    if m.k != "un" or m.op != "-" or not bulk_num(m.kids[0], 1): continue
+    let hi = loop.kids[1]
+    if hi.k != "field" or hi.name != "len" or not nl_is(hi.kids[0], xs.name): continue
+    let test = loop.kids[2].kids[0]
+    if test.k != "if" or test.op != "" or test.flag2 or test.kids.len != 2 or test.kids[1].kids.len != 1: continue
+    let hit = test.kids[1].kids[0]
+    if hit.k != "return" or hit.kids.len != 1 or not nl_is(hit.kids[0], loop.name): continue
+    let cmp = test.kids[0]
+    if cmp.k != "bin" or cmp.op != "==": continue
+    let side = 0 if cmp.kids[0].k == "index" else 1
+    let read = cmp.kids[side]
+    if not bulk_at(read, loop.name) or not nl_is(read.kids[0], xs.name) or not nl_is(cmp.kids[1 - side], key.name): continue
+    found[it.name] = j
+  g.text_index = found
+
+# Strict lexicographic comparisons of up to four signed Int fields.
+# Each early return must compare exactly the field tested for inequality.
+fn sort_field_pair(e: Node, a: Str, b: Str) -> Str:
+  if e.k != "bin" or e.kids.len != 2: return ""
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if l.k != "field" or r.k != "field" or l.name != r.name: return ""
+  if not nl_is(l.kids[0], a) or not nl_is(r.kids[0], b): return ""
+  return l.name + ""
+
+fn sort_return(g: G, t: Str, a: Str, b: Str, ret: Node) -> Str:
+  if ret.k != "return" or ret.kids.len != 1: return ""
+  let cmp = ret.kids[0]
+  if cmp.op != "<" and cmp.op != ">": return ""
+  let field = sort_field_pair(cmp, a, b)
+  if field == "" or struct_field(g, t, field) != "Int" or is_n32(g, t, field): return ""
+  return cmp.op + field
+
+fn sort_order(g: G, t: Str, a: Str, b: Str, block: Node) -> [Str]:
+  var fields: [Str] = []
+  if block.kids.len == 0 or block.kids.len > 4: return []
+  for i in 0..block.kids.len:
+    let s = block.kids[i]
+    let last = i == block.kids.len - 1
+    if not last:
+      if s.k != "if" or s.op != "" or s.flag2 or s.kids.len != 2 or s.kids[1].kids.len != 1: return []
+      if s.kids[0].op != "!=": return []
+    let f = sort_return(g, t, a, b, s) if last else sort_return(g, t, a, b, s.kids[1].kids[0])
+    if f == "": return []
+    if not last and f[1..f.len] != sort_field_pair(s.kids[0], a, b): return []
+    fields.push(f)
+  return fields
+
+fn sort_order_prepare(var g: G, items: [Node]):
+  if g.bulk_off or g.c_off: return
+  var orders: {Str: [Str]} = {}
+  for i in 0..items.len:
+    let it = items[i]
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name not in g.fns: continue
+    let f = g.fns[it.name]
+    if f.item != i or f.fails or f.ret != "Bool" or f.params.len != 2: continue
+    let a = f.params[0]
+    let b = f.params[1]
+    if a.ty != b.ty or a.ty not in g.structs or a.is_var or b.is_var or a.is_own or b.is_own: continue
+    let fields = sort_order(g, a.ty, a.name, b.name, it.kids[1])
+    if fields.len > 0: orders[it.name] = fields
+  g.sort_orders = orders
+
 fn build(var g: G, items: [Node]) -> [Str]:
   # (the analyses only optimizations read: none in a lean build, whose C is plain; each map they fill
   # left empty means the plain form everywhere, and a function with no entry in g.small isn't small)
@@ -4542,6 +4649,8 @@ fn build(var g: G, items: [Node]) -> [Str]:
     lix_prepare(&g, items)
     stream_prepare(&g, items)
     ph_prepare(&g, items)
+    text_index_prepare(&g, items)
+    sort_order_prepare(&g, items)
     len_prepare(&g, items)
     nl_prepare(&g, items)
     rs_prepare(&g, items)
@@ -4612,6 +4721,223 @@ fn build(var g: G, items: [Node]) -> [Str]:
     swap(&g.consts_c, &consts)
     return []
   return build_c(&g, items, consts)
+
+# A short leaf that folds bytes between two parameter bounds is often
+# called with fixed offsets into a larger string. Inlining lets the C
+# optimizer see those offsets and any preceding length check together,
+# even across parts of a split build. Keep bounds and overflow checks in
+# the generated body. The ordinary C simplifier removes only proven ones.
+fn byte_span(g: G, item: Node, name: Str, body: Str) -> Bool:
+  if item.k != "fn" or item.op != "" or item.name != name or item.kids.len < 2: return false
+  let f = g.fns[name]
+  if f.ret != "Int" or f.fails or f.params.len != 3: return false
+  for p in f.params:
+    if p.is_var or p.is_own: return false
+  let ps = f.params
+  if ps[0].ty != "Str" and ps[0].ty != "[Byte]": return false
+  if ps[1].ty != "Int" or ps[2].ty != "Int": return false
+  let b = item.kids[1]
+  if b.kids.len != 3 or not bulk_init(b.kids[0]) or b.kids[2].k != "return": return false
+  let lp = b.kids[1]
+  if lp.k != "range" or lp.flag or lp.flag2 or lp.is_par or lp.kids.len != 3: return false
+  if not nl_is(lp.kids[0], ps[1].name) or not nl_is(lp.kids[1], ps[2].name): return false
+  if node_count(b, 0) > 48 or "fn_" in body or "jmp" in body: return false
+  return byte_span_read(b, lp.name, ps[0].name) == 1
+
+# A scalar expression or statement (0), with a byte read (1), or
+# unsuitable (2). No calls other than the builtin conversion.
+fn byte_span_read(e: Node, i: Str, src: Str) -> Int:
+  if bulk_at(e, i) and nl_is(e.kids[0], src): return 1
+  if e.k == "call":
+    if e.kids.len != 2 or not nl_is(e.kids[0], "int"): return 2
+  elif not (e.k in ["name", "int", "char", "bin", "un", "let", "assign", "arg", "return", "if", "block", "range"]): return 2
+  var bits = 0
+  for k in e.kids: bits = bits | byte_span_read(k, i, src)
+  return bits
+
+# Only when some call supplies a short, fixed interval. Leave dynamic-only
+# helpers to the C compiler, and skip the call scan without candidates.
+fn byte_span_hints(g: G, items: [Node], var sigs: [Str]):
+  if g.lean or g.bulk_off: return
+  var candidates: {Str: Int} = {}
+  for i in 0..sigs.len:
+    if not sigs[i].startswith("VU_FN int64_t fn_"): continue
+    let cname = c_fn_name(sigs[i])
+    if not cname.startswith("fn_"): continue
+    let name = cname[3..cname.len]
+    if not (name in g.fns): continue
+    let ii = g.fns[name].item
+    if ii >= 0 and byte_span(g, items[ii], name, g.bodies[i]): candidates[name] = i
+  for item in items:
+    if candidates.len == 0: break
+    byte_span_calls(item, &candidates, &sigs)
+
+fn byte_span_calls(n: Node, var candidates: {Str: Int}, var sigs: [Str]):
+  if n.k == "call" and n.kids.len == 4 and n.kids[0].k == "name" and n.kids[0].name in candidates:
+    let a = n.kids[2]
+    let b = n.kids[3]
+    if a.name == "" and b.name == "" and a.kids.len == 1 and b.kids.len == 1:
+      let lo = a.kids[0]
+      let hi = b.kids[0]
+      if lo.k == "int" and hi.k == "int" and not lo.big and not hi.big and hi.ival > lo.ival and hi.ival - lo.ival <= 16:
+        let i = candidates[n.kids[0].name]
+        sigs[i] = "VU_FNI __attribute__((always_inline)) " + sigs[i][6..sigs[i].len]
+        candidates.remove(n.kids[0].name)
+  for k in n.kids:
+    if candidates.len == 0: break
+    if k.kids.len > 0: byte_span_calls(k, &candidates, &sigs)
+
+# In a recursive tree walk, test the cheap leaf cases before paying for
+# another call frame. The first statement reads a tag from an immutable
+# list. The first few branches each return immediately. Split the already
+# checked code there, so the tag (and its bounds check) runs once and the
+# remaining body, including all recursive calls, stays out of line.
+fn tree_leaves(g: G, node: Node, name: Str) -> Int:
+  if node.k != "fn" or node.name != name or node.op != "" or node.kids.len < 2: return 0
+  let f = g.fns[name]
+  if f.ret != "Int" or f.fails or f.params.len < 2 or f.params.len > 5: return 0
+  let b = node.kids[1]
+  if b.kids.len < 4: return 0
+  let st = b.kids[0]
+  if st.k != "let" or st.flag or st.op != "" or st.kids.len != 1 or st.name == "_": return 0
+  let read = st.kids[0]
+  if read.k != "field" or read.kids[0].k != "index": return 0
+  let at = read.kids[0]
+  var list = false
+  var index = false
+  for p in f.params:
+    if p.is_own or p.is_var or p.is_const or p.name == st.name: return 0
+    if nl_is(at.kids[1], p.name) and p.ty == "Int": index = true
+    if nl_is(at.kids[0], p.name) and tkind(g, p.ty) == "list":
+      let row = inner_of(p.ty)
+      if row in g.structs and struct_field(g, row, read.name) == "Int": list = true
+  if not list or not index: return 0
+  var n = 0
+  for j in 1..min(5, b.kids.len):
+    let test = b.kids[j]
+    if test.k != "if" or test.flag or test.flag2 or test.op != "" or test.kids.len != 2: break
+    let cmp = test.kids[0]
+    if cmp.k != "bin" or cmp.op != "==" or not nl_is(cmp.kids[0], st.name): break
+    if cmp.kids[1].k != "name" and cmp.kids[1].k != "int": break
+    if test.kids[1].kids.len != 1 or test.kids[1].kids[0].k != "return": break
+    if mentions_name(test, name) or node_count(test, 0) > 24: break
+    n += 1
+  return n
+
+# Only generated C tokens, never the contents of strings or filenames.
+fn tree_rewrite(text: Str, access: Str, called: Str, child: Str) -> Str:
+  var out = ""
+  var start = 0
+  var i = 0
+  while i < text.len:
+    let ch = text[i]
+    if ch == '"' or ch == '\'':
+      i += 1
+      while i < text.len and text[i] != ch:
+        if text[i] == '\\': i += 1
+        i += 1
+    elif called != "" and ch == 'f' and (i == 0 or not is_name_char(text[i - 1])) and i + called.len < text.len and text[i..i + called.len] == called and text[i + called.len] == '(':
+      out += text[start..i] + child
+      start = i + called.len
+      i = start
+      continue
+    elif access != "" and ch == 'v' and (i == 0 or not is_name_char(text[i - 1])) and i + access.len < text.len and text[i..i + access.len] == access:
+      var j = i + access.len
+      while j < text.len and text[j] >= '0' and text[j] <= '9': j += 1
+      if j > i + access.len and j + 2 <= text.len and text[j..j + 2] == "))":
+        out += text[start..i] + "vu_trow"
+        start = j + 2
+        i = start
+        continue
+    i += 1
+  return out + text[start..text.len]
+
+fn tree_entries(var g: G, items: [Node]):
+  if g.lean or g.bulk_off or (g.memo != "" and g.memo != "auto") or g.stack_rec.len == 0: return
+  let count = g.sigs.len
+  for i in 0..count:
+    if not g.sigs[i].startswith("static int64_t fn_"): continue
+    let cname = c_fn_name(g.sigs[i])
+    if not cname.startswith("fn_"): continue
+    let name = cname[3..cname.len]
+    if name not in g.stack_rec or name not in g.fns: continue
+    let k = g.fns[name].item
+    if k < 0: continue
+    let n = tree_leaves(g, items[k], name)
+    if n < 2 or g.bodies[i].count(cname + "(") < 3: continue
+    let tag = "v_" + items[k].kids[1].kids[0].name
+    let lines = g.bodies[i].split("\n")
+    var decl = -1
+    var cut = 0
+    var seen = 0
+    for j in 0..min(100, lines.len):
+      if lines[j].startswith("    int64_t " + tag + " = "): decl = j
+      if lines[j] == "    }}":
+        seen += 1
+        if seen == n:
+          cut = j + 1
+          break
+    if decl < 0 or cut <= decl or cut >= lines.len: continue
+    let prefix = lines[..cut]
+    let head = "\n".join(prefix)
+    if head.len > 3600 or cname + "(" in head or "goto " in head or "jmp" in head or "VU_FFI_" in g.bodies[i]: continue
+    let sig = g.sigs[i] + ""
+    let branch = "vu_branch_" + name
+    var ps = sig[sig.find("(") + 1..sig.len - 1]
+    var args: [Str] = []
+    for p in g.fns[name].params: args.push("v_" + p.name)
+    # A branch that reads more fields of the same immutable row can
+    # receive its address. The tag load already checked this very index.
+    # Require the original parameter names throughout, and replace only
+    # exact checked reads with a numeric source location in generated C.
+    let block = items[k].kids[1]
+    let index = block.kids[0].kids[0].kids[0]
+    let xs = index.kids[0].name
+    let ix = index.kids[1].name
+    var ty = ""
+    for p in g.fns[name].params:
+      if p.name == xs: ty = p.ty + ""
+    let pre = lines[..decl]
+    let setup = "\n".join(pre)
+    let tail = lines[cut..]
+    var rest = "\n".join(tail)
+    if ty != "" and vp_decls(block, ix) == 0 and vp_decls(block, xs) == 0:
+      let access = "vu_at_" + mg(g, ty) + "(&vp_" + xs + ", v_" + ix + ", VU_L("
+      if access in lines[decl] and access in rest:
+        let revised = tree_rewrite(rest, access, "", "")
+        let index_arg = "int64_t v_" + ix
+        # Keep the original calling convention if the index itself is
+        # still needed (for example, a branch returning its own position).
+        if ("v_" + ix) not in revised and ("v_" + ix) not in setup and (ps + ",").count(index_arg + ",") == 1:
+          let proto = (ps + ",").replace(index_arg + ",", ct(g, inner_of(ty)) + " *vu_trow,")
+          ps = proto[..proto.len - 1]
+          for h in 0..args.len:
+            if args[h] == "v_" + ix: args[h] = "v_" + xs + "->data + v_" + ix
+          rest = revised + ""
+    # Inline one small recursive arm at entry. Its calls and those of
+    # the out-of-line branch use the leaves-only entry, bounding growth
+    # regardless of recursion depth. Keep the original trace prologue.
+    let inline_sig = "static inline __attribute__((always_inline)) " + sig[7..sig.len]
+    let finish = "\n    vu_tag = " + tag + ";\n    }}\n    return " + branch + "(" + join(args, ", ") + ", vu_tag);"
+    let start = "    int64_t vu_tag;\n    {{\n" + head
+    g.sigs[i] = inline_sig + ""
+    g.bodies[i] = start + finish
+    if n + 1 < block.kids.len:
+      let arm = block.kids[n + 1]
+      if arm.k == "if" and not arm.flag and not arm.flag2 and arm.op == "" and arm.kids.len == 2 and arm.kids[1].kids.len == 1 and arm.kids[1].kids[0].k == "return" and mentions_name(arm, name) and node_count(arm, 0) <= 48:
+        var stop = cut
+        while stop < lines.len and lines[stop] != "    }}": stop += 1
+        if stop < lines.len:
+          let arm_lines = lines[cut..stop + 1]
+          let code = "\n".join(arm_lines)
+          if code.len < 2500 and "goto " not in code and "jmp" not in code and cname + "(" in code:
+            let child = cname + "__leaf"
+            g.sigs.push(replace_calls(inline_sig, cname, child))
+            g.bodies.push(start + finish)
+            g.bodies[i] = start + "\n" + tree_rewrite(code, "", cname, child) + finish
+            rest = tree_rewrite(rest, "", cname, child)
+    g.sigs.push("static __attribute__((noinline)) int64_t " + branch + "(" + ps + ", int64_t " + tag + ")")
+    g.bodies.push(setup + "\n" + rest)
 
 # The C file from what build generated (its functions, types, constants: consts).
 fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
@@ -4847,6 +5173,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("/* -- Adaptive memoization: the caches of struct and enum results */")
     for d in g.memo_decls_t: out.push(d)
     out.push("/* end of the caches of struct and enum results */")
+  tree_entries(&g, items)
   # (each function's declaration, as its definition below starts too: worked out once, on the pool's
   # threads past PAR_MIN, since vis_clone searches the whole body (twice per function, 12 ms of vlint's
   # build). ffi_reach, between the two, only turns a VU_FFI_ENTRY; line into VU_FFI_OFF;)
@@ -4857,6 +5184,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   else:
     par for i in 0..g.sigs.len:
       vcs[i] = vis_clone(g.sigs[i], g.bodies[i])
+  byte_span_hints(g, items, &vcs)
   var lvcs: {Int: Str} = {}
   for k in 1..nlam + 1:
     if k in g.lam_sigs: lvcs[k] = vis_clone(g.lam_sigs[k], g.lam_bodies[k])
@@ -9076,9 +9404,51 @@ fn memo_run_inputs(e: Node, name: Str, var literals: [Str]):
       if not has_str(literals, value0): literals.push(value0)
   for c in e.kids: memo_run_inputs(c, name, &literals)
 
+# A formatting helper that computes several integer pieces from one key.
+# Its __tf variant appends to the caller's current buffer, so ordinary
+# return-value memoization doesn't see these calls. Keep only short
+# results, by value. Bound space across helpers and stop probing when
+# mostly distinct inputs make the extra work unprofitable.
+fn memo_templates(var g: G, mw: {Str: Str}):
+  var remaining = 2
+  let limit = g.sigs.len
+  for i in 0..limit:
+    if remaining == 0: break
+    if not g.sigs[i].startswith("static void fn_"): continue
+    let cn = c_fn_name(g.sigs[i])
+    if not cn.endswith("__tf"): continue
+    let name = cn[3..cn.len - 4]
+    if name not in g.tf_ok or name not in g.fns or name in g.stack_rec or mw.get(name, "?") != "": continue
+    if g.fns[name].params.len != 1 or g.fns[name].params[0].ty != "Int" or g.fns[name].params[0].is_var or g.fns[name].params[0].is_own or g.fns[name].params[0].is_const: continue
+    if "fn_" not in g.bodies[i] or g.bodies[i].count("vu_str_cat_int") < 2: continue
+    let key = "v_" + g.fns[name].params[0].name
+    let sig = g.sigs[i] + ""
+    if sig != "static void " + cn + "(vu_str *vu_out, int64_t " + key + ")": continue
+    remaining -= 1
+    let miss = cn + "_write"
+    g.sigs.push(replace_calls(sig, cn, miss))
+    let old = g.bodies[i] + ""
+    g.bodies.push(old)
+    g.sigs[i] = "static __attribute__((noinline)) " + sig[7..]
+    let write = miss + "(vu_out, " + key + ");"
+    var lines: [Str] = []
+    lines.push("    typedef struct {{ int64_t key, n; uint8_t text[16]; }} vu_piece;")
+    lines.push("    static VU_TL struct {{ vu_piece entries[1024]; unsigned misses, calls; }} vu_tab;")
+    lines.push("    if (vu_tab.misses >= 3072) {{ " + write + " return; }}")
+    lines.push("    vu_piece *vu_e = &vu_tab.entries[(uint64_t)" + key + " & 1023];")
+    lines.push("    if (vu_tab.calls < 4096) vu_tab.calls++;")
+    lines.push("    if (vu_e->key == " + key + " && vu_e->n) {{ vu_str_cat_bytes(vu_out, vu_e->text, vu_e->n); return; }}")
+    lines.push("    if (vu_tab.calls < 4096) vu_tab.misses++;")
+    lines.push("    int64_t vu_start = vu_out->len;")
+    lines.push("    " + write)
+    lines.push("    int64_t vu_n = vu_out->len - vu_start;")
+    lines.push("    if (vu_n > 0 && vu_n <= 16) {{ memcpy(vu_e->text, vu_out->data + vu_start, (size_t)vu_n); vu_e->key = " + key + "; vu_e->n = vu_n; }}")
+    g.bodies[i] = join(lines, "\n")
+
 fn memo_pass(var g: G, items: [Node]):
   let train = g.memo == "train"
   let mw = memo_why(g, items)
+  if g.memo == "auto" and g.tf_want.len > 0: memo_templates(&g, mw)
   # (automatic, in every optimized build without --memo-*: memo_auto picks; each cache turns itself off
   # when its hits are too few to pay for its lookups)
   if g.memo == "auto":

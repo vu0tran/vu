@@ -157,22 +157,7 @@ static bool vu_jnum(vu_jp *j, const uint8_t **a, bool *whole) {
     j->p = p;
     return true;
 }
-static bool vu_jdec_Int(vu_jp *j, int64_t *out) {
-    /* Common positive integers need one pass. Leave the cursor on
-       the token for the general scanner on fractions, exponents and long
-       values so their range checks and diagnostic offsets stay identical. */
-    vu_jws(j);
-    const uint8_t *p = j->p, *end = j->end;
-    if (p < end && *p >= '1' && *p <= '9') {
-        int64_t small = *p++ - '0';
-        while (p < end && *p >= '0' && *p <= '9' && p - j->p < 18)
-            small = small * 10 + (*p++ - '0');
-        if (p == end || *p == ',' || *p == '}' || *p == ']' || vu_jisws(*p)) {
-            *out = small;
-            j->p = p;
-            return true;
-        }
-    }
+static __attribute__((noinline)) bool vu_jdec_int_slow(vu_jp *j, int64_t *out) {
     const uint8_t *a;
     bool whole;
     if (!vu_jnum(j, &a, &whole)) return false;
@@ -191,6 +176,68 @@ static bool vu_jdec_Int(vu_jp *j, int64_t *out) {
     }
     *out = neg ? (int64_t)(0 - v) : (int64_t)v;
     return true;
+}
+/* A flat object's speculative decoder checks the delimiter itself. Leave
+   the parser and output untouched until the whole object is recognized.
+   At most 18 digits fit unconditionally. A nineteenth fails the following
+   delimiter check and is parsed with the usual signed range checks. */
+static VU_AINL bool vu_jflat_int(const uint8_t **cursor, const uint8_t *end, int64_t *out) {
+    const uint8_t *p = *cursor;
+    if (p == end || (unsigned)*p - '0' > 9) return false;
+    int64_t n = *p++ - '0';
+    if (n) {
+        const uint8_t *a = p;
+        while (p < end && (unsigned)*p - '0' < 10 && p - a < 17)
+            n = n * 10 + (*p++ - '0');
+    }
+    *cursor = p;
+    *out = n;
+    return true;
+}
+/* Opening quote included in the field prefix. No allocation is needed
+   even when a later field forces the entire probe to be discarded. */
+static VU_AINL bool vu_jflat_str(const uint8_t **cursor, const uint8_t *end, vu_str *out) {
+    const uint8_t *p = *cursor, *q = p;
+#if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* A vector load only when it is entirely in the document. Check
+       halves separately so a short field needs one scalar test. */
+    typedef uint8_t vu_bytes16 __attribute__((vector_size(16)));
+    while (end - q >= 16) {
+        vu_bytes16 x;
+        memcpy(&x, q, 16);
+        vu_bytes16 special = ((x - 32) >= 96) | (x == 34) | (x == 92);
+        uint64_t mask;
+        memcpy(&mask, &special, 8);
+        if (mask) { q += __builtin_ctzll(mask) >> 3; goto found; }
+        memcpy(&mask, (const uint8_t *)&special + 8, 8);
+        if (mask) { q += 8 + (__builtin_ctzll(mask) >> 3); goto found; }
+        q += 16;
+    }
+    q = vu_jplain(q, end);
+found:
+#else
+    q = vu_jplain(q, end);
+#endif
+    if (q == end || *q != '"') return false;
+    *out = q == p ? (vu_str){0} : (vu_str){(uint8_t *)p, q - p, -1};
+    *cursor = q + 1;
+    return true;
+}
+
+static VU_AINL bool vu_jdec_Int(vu_jp *j, int64_t *out) {
+    /* Common positive integers need one pass. Leave the cursor on
+       the token for the general scanner on fractions, exponents and long
+       values so their range checks and diagnostic offsets stay identical. */
+    vu_jws(j);
+    const uint8_t *p = j->p, *end = j->end;
+    int64_t small;
+    if (vu_jflat_int(&p, end, &small) &&
+        (p == end || *p == ',' || *p == '}' || *p == ']' || vu_jisws(*p))) {
+        *out = small;
+        j->p = p;
+        return true;
+    }
+    return vu_jdec_int_slow(j, out);
 }
 static bool vu_jdec_Byte(vu_jp *j, uint8_t *out) {
     const uint8_t *a = j->p;
@@ -237,7 +284,7 @@ static void vu_jutf8(vu_str *o, int cp) {
     vu_str_cat_bytes(o, b, n);
 }
 /* A string (the opening quote is next): escapes decoded, UTF-8 checked. */
-static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
+static __attribute__((noinline)) bool vu_jdec_str_slow(vu_jp *j, vu_str *out) {
     vu_jws(j);
     if (j->p >= j->end || *j->p != '"') return vu_jfail(j, "expected a string");
     const uint8_t *p = ++j->p, *e = j->end;
@@ -300,6 +347,33 @@ static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
         vu_jutf8(&s, cp);
     }
 }
+/* Most keys and values are single runs of printable ASCII. A short copy
+   may read a whole block only when it is still within this input. */
+static VU_AINL bool vu_jdec_Str(vu_jp *j, vu_str *out) {
+    const uint8_t *p = j->p, *end = j->end;
+    if (p < end && *p++ == '"') {
+        const uint8_t *q = vu_jplain(p, end);
+        if (q < end && *q == '"') {
+            int64_t n = q - p;
+            j->p = q + 1;
+            if (!n) { *out = (vu_str){0}; return true; }
+            if (j->views) { *out = (vu_str){(uint8_t *)p, n, -1}; return true; }
+#ifdef VU_JWORDS
+            if (n <= 32) {
+                const char *word = vu_intern_literal(p, n);
+                if (word) { *out = vu_str_lit(word, n); return true; }
+            }
+#endif
+            if (n <= 16 && end - p >= 16) {
+                uint8_t *dst = vu_spop16();
+                if (dst) { memcpy(dst, p, 16); *out = (vu_str){dst, n, 16}; return true; }
+            }
+            *out = vu_str_dup_g(&(vu_str){(uint8_t *)p, n, -1});
+            return true;
+        }
+    }
+    return vu_jdec_str_slow(j, out);
+}
 /* Checks a string as vu_jdec_Str reads it (the same errors at the same bytes), keeping nothing: for
    values the program never reads (a field it has no use for, an unknown key). */
 static bool vu_jchk_Str(vu_jp *j) {
@@ -349,7 +423,8 @@ static bool vu_jarr_begin(vu_jp *j) {
     j->p++;
     return vu_jdeeper(j);
 }
-static int vu_jarr_next(vu_jp *j, bool first) {
+static VU_AINL int vu_jarr_next(vu_jp *j, bool first) {
+    if (!first && j->p < j->end && *j->p == ',') { j->p++; return 1; }
     vu_jws(j);
     if (j->p < j->end && *j->p == ']') { j->p++; j->depth--; return 0; }
     if (!first) {
