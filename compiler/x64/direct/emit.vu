@@ -686,6 +686,23 @@ fn place(g:Info,var b:B,e:N,put:Bool):
       else: b.code += " lea (%rcx,%rax,8),%rax\n"
   else: missed(&b,e,"place")
 
+# About how many bytes the pieces of e come to: a text's own, 8 for anything else.
+fn estimate(g:Info,b:B,e:N)->Int:
+  if istext(e): return textbytes(e).len
+  if e.k=="text": return e.v.len
+  if e.k=="str" or (e.k=="bin" and e.o=="+" and typ(g,b,e)=="Str"):
+    var n=0
+    for x in e.c: n+=estimate(g,b,x)
+    return n
+  return 8
+
+# An empty text to put e's pieces in, with a buffer that most often holds them all.
+fn newtext(g:Info,var b:B,e:N)->Str:
+  let n=(estimate(g,b,e)+15)/16*16
+  if n==0 or n>512: return alloc(&b,3)
+  b.code+=" mov ${n},%edi\n call dxstrnew\n"
+  return save(&b)
+
 fn cat(g:Info,var b:B,p:Str,e:N):
   if e.k=="str":
     for x in e.c: cat(g,&b,p,x)
@@ -701,7 +718,7 @@ fn cat(g:Info,var b:B,p:Str,e:N):
     if (e.o!="" and e.o!="x") or (e.n!="" and e.n!="0") or ((e.n!="" or e.m!="") and t!="Int" and t!="Float"): missed(&b,e,"format "+e.n+e.m+e.o)
     let width=int(e.m) else 0
     if t=="Str":
-      call(&b,"vu_str_cat",[p,x])
+      call(&b,"dxcat",[p,x])
       drop_temp(g,&b,e.c[0],x,false)
     elif t=="Float" and (e.prec>=0 or e.m!=""):
       if e.prec<0: missed(&b,e,"format width")
@@ -714,12 +731,12 @@ fn cat(g:Info,var b:B,p:Str,e:N):
     elif t=="Bool":
       let a = literal(&b,"true")
       let z = literal(&b,"false")
-      b.code += " mov {a},%rax\n mov {z},%rsi\n mov {x},%rcx\n test %rcx,%rcx\n cmovne %rax,%rsi\n mov {p},%rdi\n call vu_str_cat\n"
+      b.code += " mov {a},%rax\n mov {z},%rsi\n mov {x},%rcx\n test %rcx,%rcx\n cmovne %rax,%rsi\n mov {p},%rdi\n call dxcat\n"
     elif e.o=="x": call(&b,"vu_str_cat_hexw",[p,x,"${width}",flag(e.n=="0")])
     else: call(&b,"vu_str_cat_int_any",[p,x])
   else:
     let x = argval(g,&b,e)
-    call(&b,"vu_str_cat",[p,x])
+    call(&b,"dxcat",[p,x])
     drop_temp(g,&b,e,x,false)
 
 fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str):
@@ -1007,7 +1024,7 @@ fn expr(g:Info,var b:B,e:N):
     expr(g,&b,e.c[0])
     b.code+=" mov %rax,%rdi\n call {"Vdxstrclone" if cut else "dxdup"}\n"
   elif k=="str" or (k=="bin" and e.o=="+" and typ(g,b,e)=="Str"):
-    let p = alloc(&b,3)
+    let p = newtext(g,&b,e)
     cat(g,&b,p,e)
     b.code += " mov {p},%rax\n"
   elif k=="bin" and e.t=="Int" and e.o in ["+","-","&","|","^","*"] and not impure(e.c[0]) and scalar(g,b,e.c[1])!="":
@@ -2050,7 +2067,7 @@ fn assign(g:Info,var b:B,e:N):
         if uses(rhs,root(lhs)):
           let part=alloc(&b,3)
           cat(g,&b,part,rhs)
-          call(&b,"vu_str_cat",[x,part])
+          call(&b,"dxcat",[x,part])
         else: cat(g,&b,x,rhs)
       else:
         let y = argval(g,&b,rhs)
@@ -2732,8 +2749,75 @@ fn prelude(arm:Bool,mac:Bool):
   print(" mov 8(%rcx),%rdx")
   print(" xor %r10,%rdx")
   print(" jmp 1b")
+  # dxcat(s, t): s += t, up to 32 bytes where s has room for them
+  print("dxcat:")
   print("Vdxcat:")
+  print(" mov 8(%rsi),%rdx")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rsi),%r8")
+  print(" lea (%rcx,%rdx),%r9")
+  print(" cmp 16(%rdi),%r9")
+  print(" jg 8f")
+  print(" cmp $32,%rdx")
+  print(" ja 8f")
+  print(" add (%rdi),%rcx")
+  print(" mov %r9,8(%rdi)")
+  print(" cmp $8,%rdx")
+  print(" jb 2f")
+  print(" cmp $16,%rdx")
+  print(" ja 3f")
+  print(" mov (%r8),%r9")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rcx)")
+  print(" mov %r8,-8(%rcx,%rdx)")
+  print(" ret")
+  print("2:")
+  print(" cmp $4,%rdx")
+  print(" jb 4f")
+  print(" mov (%r8),%r9d")
+  print(" mov -4(%r8,%rdx),%r8d")
+  print(" mov %r9d,(%rcx)")
+  print(" mov %r8d,-4(%rcx,%rdx)")
+  print(" ret")
+  print("3:")
+  print(" mov (%r8),%r9")
+  print(" mov 8(%r8),%r10")
+  print(" mov -16(%r8,%rdx),%r11")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rcx)")
+  print(" mov %r10,8(%rcx)")
+  print(" mov %r11,-16(%rcx,%rdx)")
+  print(" mov %r8,-8(%rcx,%rdx)")
+  print(" ret")
+  print("4:")
+  print(" test %rdx,%rdx")
+  print(" jz 9f")
+  print(" movzbl (%r8),%r9d")
+  print(" movzbl -1(%r8,%rdx),%r10d")
+  print(" mov %rdx,%r11")
+  print(" shr $1,%r11")
+  print(" movzbl (%r8,%r11),%r8d")
+  print(" mov %r9b,(%rcx)")
+  print(" mov %r8b,(%rcx,%r11)")
+  print(" mov %r10b,-1(%rcx,%rdx)")
+  print("9:")
+  print(" ret")
+  print("8:")
   print(" jmp vu_str_cat")
+  # dxstrnew(bytes): an empty text that owns a buffer of that size (a multiple of 16)
+  print("dxstrnew:")
+  print(" push %rdi")
+  print(" call __wrap_malloc")
+  print(" push %rax")
+  print(" sub $8,%rsp")
+  print(" mov $24,%edi")
+  print(" call dxsmall")
+  print(" add $8,%rsp")
+  print(" pop %rcx")
+  print(" pop %rdx")
+  print(" mov %rcx,(%rax)")
+  print(" mov %rdx,16(%rax)")
+  print(" ret")
   print("Vdxcmp:")
   print(" mov %rdi,%r10")
   print(" mov %rsi,%rdi")
