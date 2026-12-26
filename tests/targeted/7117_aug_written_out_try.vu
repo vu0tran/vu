@@ -1,0 +1,17 @@
+# attack: total = total + ch.recv()?, a ? that is the whole right side of a written-out sum whose type isn't known until it is computed: hoisted as the sum's, not refused
+# expect: output 3594 4
+fn work(own out: Chan[Int], k: Int, n: Int):
+  var s = 0
+  for i in 0..n: s = s + k * i % 7
+  out.send(s)
+fn main() throws:
+  let tasks = arg(1, 4)
+  let out: Chan[Int] = chan(tasks)
+  for k in 1..=tasks:
+    spawn work(out, k, 300)
+  var total = 0
+  var got = 0
+  for k in 0..tasks:
+    total = total + out.recv()?
+    got = got + 1
+  print("{total} {got}")

@@ -1,0 +1,8 @@
+# attack: a function of the program named int (so that int(w)? in a comprehension would not be the built-in): refused, as before
+# expect: reject 'int' is a built-in name
+fn int(s: Str) -> Str throws:
+  return s + "!"
+fn main() throws:
+  let t = "1 2"
+  let xs = [int(w)? for w in t.split()]
+  print("{xs[1]} {xs.len}")

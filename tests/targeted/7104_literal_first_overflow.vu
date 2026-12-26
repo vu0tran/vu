@@ -1,0 +1,5 @@
+# attack: 1 + k overflows with the literal first: the panic k + 1 gives
+# expect: panic integer overflow
+fn main():
+  let k = 9223372036854775807 - arg(1, 0)
+  print("{1 + k}")

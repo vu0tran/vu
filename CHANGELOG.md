@@ -7,6 +7,86 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## One spelling's code for four pairs of spellings
+
+`tools/cliffs.py` (below) found programs that lost an optimization when a line was written another
+way. Four of those pairs now compile to the same code. All of it is in the front end; no flag, no
+change to what a program computes or to its messages, with one exception named below.
+
+- **`x = x + e` is `x += e`** (and `x = x - e` is `x -= e`), for a variable `x` that `e` doesn't
+  name. The parser gives both one tree (`aug_form` in `c1_front.vu`), so everything that knows an
+  accumulator written `+=` (sums on threads, unordered sums, counters, the stdin decode's loop
+  shape) knows it written out. Where the statement isn't an Int or Float variable given a value of
+  its own type (a Str, a list, a struct with its own `+`, a Byte, anything ill-typed), the
+  statement is compiled as it was written, so its result and message are the old ones.
+- **`1 + k` is `k + 1`**: a sum with an Int literal first is parsed with the literal second
+  (`bin_climb`), and compiled as written when the other operand isn't an Int (`1 + f` for a Float
+  `f` is still a Float, `1 + s` still the same error).
+- **`let xs = [e for y in ys]` is the push loop**: a `let` or `var` whose whole value is a list
+  comprehension, not naming the variable itself, is parsed as `var xs: [T] = []` and the loop
+  pushing to `xs` (`compr_named`), where it used to fill a hidden list and move it. With no type
+  written, the type is the one the old inference gave, and it is said before the block is analysed
+  where the value alone says it (`int(w)?` where `int` is the built-in, a literal, a range's
+  counter), as a written loop's is. A list declared with `let` is sealed when its loop is done:
+  `xs.push(1)` after it is refused as before.
+- **A one-line `if` and its block form** already compiled to the same C. What differed was the
+  loop report, which counts two identical checks on one source line once; `tools/cliffs.py` now
+  calls a copy the same when its C differs only in source line numbers. I tried counting index
+  checks by expression in the compiler instead; it changed 2,021 loops' counts across the
+  repository (a small loop written out whole showed each of its copies) and was dropped.
+
+The exception: an `unordered for` whose sums are written `s = s + e` used to be refused ("an
+unordered loop needs a sum to split") and is now the unordered loop it describes; one whose
+written-out "sum" is a Str or a list gets the message `s += e` gets ("splits sums of Floats and
+Ints; 's' is Str").
+
+Measured with `tools/cliffs.py`, before and after, on the 25 programs of `bench/field` and
+`bench/general` (first row) and on 76 written by other models or older (`bench/llm`,
+`bench/workloads`; second row). Each cell is copies that changed nothing of all copies the rewrite
+could make:
+
+| | `x += e` as `x = x + e` | `a[k + 1]` as `a[1 + k]` | push loop as comprehension | comprehension as push loop | one-line `if` as a block |
+|---|---|---|---|---|---|
+| 25, before | 9 of 18 | 3 of 10 | 1 of 13 | none to make | 22 of 24 |
+| 25, after | 18 of 18 | 10 of 10 | 13 of 13 | none to make | 24 of 24 |
+| 76, before | 42 of 61 | 11 of 18 | 5 of 9 | 0 of 2 | 39 of 44 |
+| 76, after | 59 of 59 | 18 of 18 | 9 of 9 | 2 of 2 | 44 of 44 |
+
+(The 76's `x = x + e` row lost two copies between the runs: rewrites that don't compile, which the
+first run counted. The "before" rows are round 7's compiler, not merged; the "after" rows this
+branch's.) A stronger check on the same 197 copies: the C the compiler writes for each copy's own
+functions is the original's, character for character once `#line` lines are dropped and every
+number is masked (identifiers and line numbers shift). Built and run with their work inputs, the
+25 programs print the same output under the old and the new compiler, and all 71 copies print
+their original's output. The copies that cost most before: classify's input loop as a
+comprehension retired 90.3% more instructions and now 3.6% more; dispatch's counters as
+`x = x + 1`, 57.7% more and now 0.8% fewer; transit's `a[1 + k]`, 35.6% more and now 0.1% more.
+Those are one run each on a loaded macOS ARM64 machine, and they are noisy: copies whose C is
+identical to the original's measured between 16.5% fewer and 9.9% more instructions on the
+programs that decide about threads by timing (edgecache, motion). The identical C is the evidence;
+the instruction counts only show nothing large is left.
+
+In the 108 programs the compiler was never tuned on, decoding Ints from stdin while the input
+arrives went from none to 2 (`tools/hitrate.py`): two of the three that read their input with
+`let input = [int(s)? for s in text.split()]`.
+
+Attack. Round 1 (the old compiler against the new on 203 small programs, valid and invalid: 53 on
+the two sums, 66 on comprehension lets, 84 more aimed at what the changes touch, such as a
+function or variable of the program named `int`, lists sealed after stdin decoding, loops that go
+to the pool, consts, operators the program defines, a `?` failing mid-comprehension) found, in the
+compiler: error order (a wrong `x = x + e` on a `let` reported the value's error before the
+target's; the choice now reads declared types and computes nothing), and the unordered-loop
+difference above, kept. Everything else that differed was my own test programs: `-> !Int` for a
+function that can fail, `=>` in match arms, a loop that never ended. Round 2 (the 197 copies' C,
+and the 25 programs run under both compilers) found nothing. 17 targeted tests (`7100`-`7116`),
+expected values from Python models. The 517 targeted tests about comprehensions, sums, parallel
+loops, narrow lists and stdin pass on this Mac; the full gate is CI's.
+
+Not done: `x = 1 + x` stays as written (a Float `x` takes it, and `x += 1` doesn't); `s = s + a + b`
+is `(s + a) + b`, which overflows differently from `s += a + b`, so it stays too; a comprehension
+anywhere but a whole `let` value still fills a hidden list. The cliff finder's other two losing
+rewrites (a range loop as a `while`, a loop bound given a name) are untouched.
+
 ## `vu build --report`, and where the optimizations apply
 
 No change to the code a build makes. One new flag and three tools that show which optimizations a

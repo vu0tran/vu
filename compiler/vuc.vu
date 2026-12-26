@@ -18816,7 +18816,12 @@ fn stmts(var g: G, b: Node) -> Bool:
     let bulk = not dc_done and not g.bulk_off and not g.par_on and not st.is_par
     var decode = 0
     if bulk and st.k == "let": decode = bulk_decode(&g, b, i)
-    if not dc_done: hoist_tries(&g, st)
+    # (x = x + e compiled as written, aug_same: its ?s are found as that statement's are, where a ?
+    # that is the whole of e is inside the sum, not the statement's own)
+    if not dc_done and st.k == "assign" and st.ret == "=" and st.kids.len == 2 and not aug_same(&g, st):
+      let written = aug_written(&g, st)
+      hoist_tries(&g, written)
+    elif not dc_done: hoist_tries(&g, st)
     var guard = ""
     if bulk and (st.k == "range" or st.k == "each"):
       guard = dense_group(g, b, i)
@@ -21655,25 +21660,34 @@ fn steal_ok(g: G, e: Node, root: Int) -> Bool:
     return v >= 0 and v != root and g.vars[v].ty == "Str"
   return false
 
+# Whether x = x + e (or x = x - e), parsed as x += e (aug_form in c1_front.vu), is that: an Int or
+# Float variable given a value of its type. The types as they're declared, looked up and not
+# computed: computing e's would report what's wrong in e before what's wrong with assigning to x.
+fn aug_same(var g: G, n: Node) -> Bool:
+  var tt = ""
+  if lookup(g, n.kids[0].name) >= 0: tt = static_type(&g, n.kids[0])
+  return (tt == "Int" or tt == "Float") and static_type(&g, n.kids[1]) == tt
+
+# The statement as it was written, x = x + e (its x and e the same nodes: what was hoisted out of e
+# is found by id).
+fn aug_written(var g: G, n: Node) -> Node:
+  var b = synth_node(&g, "bin", n.line)
+  b.op = n.op[0..1]
+  b.kids.push(copy_node(n.kids[0]))
+  b.kids.push(copy_node(n.kids[1]))
+  var a = synth_node(&g, "assign", n.line)
+  a.op = "="
+  a.kids.push(copy_node(n.kids[0]))
+  a.kids.push(b)
+  return a
+
 fn s_assign(var g: G, n: Node) -> Bool:
   if n.ret == "=":
     # (written x = x + e or x = x - e: aug_form in c1_front.vu. An Int's or a Float's sum is the +=
     # it now is; anything else, right or wrong, is compiled as it was written)
-    # (the types as they're declared, looked up and not computed: computing e's here would report
-    # what's wrong in e before what's wrong with assigning to x)
-    var tt = ""
-    if lookup(g, n.kids[0].name) >= 0: tt = static_type(&g, n.kids[0])
-    let same = (tt == "Int" or tt == "Float") and static_type(&g, n.kids[1]) == tt
-    if not same:
-      var b = synth_node(&g, "bin", n.line)
-      b.op = n.op[0..1]
-      b.kids.push(copy_node(n.kids[0]))
-      b.kids.push(copy_node(n.kids[1]))
-      var a = synth_node(&g, "assign", n.line)
-      a.op = "="
-      a.kids.push(copy_node(n.kids[0]))
-      a.kids.push(b)
-      return s_assign(&g, a)
+    if not aug_same(&g, n):
+      let written = aug_written(&g, n)
+      return s_assign(&g, written)
   let target = n.kids[0]
   let rhs = n.kids[1]
   if n.op == "=" and g.spec and n.id in g.mag_acc and target.k == "name" and fold_term(g, target.name, rhs) >= 0: return fold_assign(&g, n)

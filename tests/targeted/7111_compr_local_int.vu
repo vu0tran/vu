@@ -1,0 +1,10 @@
+# attack: a parameter named int holding a function, called in a comprehension: a [Float], as that function gives
+# expect: output 1.5 2
+fn half(s: Str) -> Float throws:
+  return 1.5
+fn run(int: fn(Str) -> Float throws, t: Str) -> Float throws:
+  let xs = [int(w)? for w in t.split()]
+  return xs[0] + float(xs.len) - 2.0
+fn main() throws:
+  let r = run(half, "1 2")?
+  print("{r} 2")

@@ -15380,6 +15380,8 @@ VU_FN bool fn_calls_any(T_Node *restrict v_e);
 VU_FN T_Node fn_drop_leftmost(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN bool fn_leftmost_is(T_Node *restrict v_e, vu_str *restrict v_name);
 VU_FN bool fn_steal_ok(T_G *restrict v_g, T_Node *restrict v_e, int64_t v_root);
+VU_FN bool fn_aug_same(T_G *restrict v_g, T_Node *restrict v_n);
+VU_FN T_Node fn_aug_written(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN bool fn_nl_move(T_G *restrict v_g, T_Node *restrict v_n, int64_t v_xv, int64_t v_yv);
 VU_FN bool fn_nl_assign(T_G *restrict v_g, T_Node *restrict v_n, T_Place *restrict v_p);
@@ -180769,4 +180771,4 @@ VU_FN int64_t fn_ce_stmt(T_G *restrict v_g, T_CEs *restrict v_s, T_Node *restric
     #line 17074 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2364219806 */
+#include "vuc_seed_tail.h" /* 1690041672 */
