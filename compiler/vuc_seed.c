@@ -2643,6 +2643,12 @@ VU_ONCE void vu_cv_scav(void) {
         size_t i = (size_t)(*cur - 1 - vu_cv_lo) >> 16;
         vu_cv_hdr *h = (vu_cv_hdr *)(vu_cv_lo + (i << 16));
         if (!cnt[i] || !h->size || *end != vu_cv_lo + (i << 16) + VU_CV_SLAB) continue;
+        /* (a slab this thread carved to its end can have been taken by another thread's walk since and be
+           carved for another size: the bytes left over here, too few for one buffer of the old size,
+           aren't free buffers of the new one. Counted as some, they made up for buffers still in use,
+           and the slab was handed out again under them.) */
+        uint32_t pool = k < 5 ? 0 : k < 5 + 1024 / 8 + 1 ? 1 : 2;
+        if (h->pool != pool || h->k != (uint32_t)(pool == 0 ? k : pool == 1 ? k - 5 : k - 5 - 1024 / 8 - 1)) continue;
         cnt[i] += (uint16_t)((size_t)(*end - *cur) / h->size);
         cs[ncs].cur = cur; cs[ncs].end = end; cs[ncs].i = i; ncs++;
     }
@@ -180259,4 +180265,4 @@ VU_FN VU_CLONE void fn_jz(T_G *restrict v_g, T_Node *restrict v_n, bool v_safe, 
     #line 16558 "vuc.vu"
     drop_Str(&_t1);
 }
-#include "vuc_seed_tail.h" /* 702978707 */
+#include "vuc_seed_tail.h" /* 693993960 */
