@@ -137,7 +137,8 @@ fn mirrored(b: B, e: N) -> Int:
 
 fn reload(var b: B, i: Int):
   if i < 0: return
-  b.code += " mov {b.locals[i].slot},%rcx\n mov 8(%rcx),%rdx\n mov %rdx,{b.locals[i].len}\n mov (%rcx),%rcx\n mov %rcx,{b.locals[i].data}\n"
+  # (%rax and %rdx may hold a call's result and whether it failed)
+  b.code += " mov {b.locals[i].slot},%rcx\n mov 8(%rcx),%rcx\n mov %rcx,{b.locals[i].len}\n mov {b.locals[i].slot},%rcx\n mov (%rcx),%rcx\n mov %rcx,{b.locals[i].data}\n"
 
 fn scope(var b: B, depth: Int):
   while b.locals.len > depth: b.locals.pop()
@@ -616,6 +617,13 @@ fn between(g:Info,var b:B,e:N,l:Str,yes:Bool)->Bool:
   b.code+=" mov {v},%rax\n sub ${lo},%rax\n cmp ${hi-lo},%rax\n j{"be" if yes==(e.o=="and") else "a"} {l}\n"
   return true
 
+# Whether the call e gets the address of a list whose length and storage are in slots. (They're loaded
+# again after it, which a jump out of its condition would skip.)
+fn resizes(b:B,e:N)->Bool:
+  for i in 1..e.c.len:
+    if e.c[i].c[0].k=="ref" and mirrored(b,e.c[i].c[0].c[0])>=0: return true
+  return false
+
 fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
   if e.k=="bool":
     if e.a==yes: b.code+=" jmp {l}\n"
@@ -623,7 +631,7 @@ fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
     return
   if e.k=="call" and e.c[0].k=="name" and lookup(b,e.c[0].n)<0 and e.c[0].n in g.fun:
     let f=g.items[g.fun[e.c[0].n]]
-    if f.o!="extern" and f.ret=="Bool" and e.c.len-1==f.c[0].c.len and only_return(f) and inlinable(g,b,f):
+    if f.o!="extern" and f.ret=="Bool" and e.c.len-1==f.c[0].c.len and only_return(f) and inlinable(g,b,f) and not resizes(b,e):
       # branch on the callee's own condition
       var p:[Str]=[]
       var at:[Int]=[]

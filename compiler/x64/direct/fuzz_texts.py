@@ -37,6 +37,12 @@ def program(r):
     byte = [r.choice(["$", " ", ",", "a", "0"]) for _ in range(3)]
     out = ["fn count_if[T](xs: [T], p: fn(T) -> Bool) -> Int:", "  var n = 0", "  for x in xs:", "    if p(x): n += 1", "  return n", ""]
     out += ["fn fold[T](xs: [T], init: Int, f: fn(Int, T) -> Int) -> Int:", "  var acc = init", "  for x in xs: acc = f(acc, x)", "  return acc", ""]
+    out += ["fn last(var xs: [Int]) -> Bool:", "  return xs.pop() > %d" % r.randint(0, 20), ""]
+    out += ["fn more(var xs: [Int], n: Int) -> Int:", "  xs.push(n)", "  return xs.len", ""]
+    out += ["fn full(var xs: [Int], n: Int) -> Bool:", "  return more(&xs, n) > %d" % r.randint(1, 9), ""]
+    out += ["fn take(var xs: [Int], n: Int) -> Int throws:", "  if xs.len < n: fail \"short\"", "  return xs.pop() + xs.len", ""]
+    out += ["fn maybe(var xs: [Int], n: Int) -> Int?:", "  if n % 3 == 0: return nil", "  xs.push(n)", "  return n", ""]
+    out += ["fn drain(var xs: [Int], var to: [Int], n: Int):", "  while xs.len > n: to.push(xs.pop())", ""]
     out += ["fn one(s: Str, var m: {Str: Int}):", "  var line = \"\""]
     out += ["  line += \"{int(s) else -7} {float(s) else -0.5} \""]
     for t in sets:
@@ -56,8 +62,10 @@ def program(r):
     out += ["  for i in 0..400:", "    seed = (seed * 1103515245 + 12345) % 2147483648", "    let k = seed / 65536 % 16"]
     ops = ["xs.push(i * %d)" % a_, "xs.push(ys.len)", "ys.push(k)", "if xs.len > %d: ys.push(xs.pop())" % b_, "if ys.len > 1: xs.push(ys.pop() + xs.len)",
            "if xs.len > 0: xs[xs.len - 1] = i", "if k == %d: swap(&xs, &ys)" % c_, "if xs.len > 2: xs.swap(0, xs.len - 1)", "if k == 3: xs.sort()",
-           "if xs.len > 40: xs.truncate(%d)" % a_, "while ys.len > 30: ys.pop()", "if k == 5: xs = [k, i]"]
-    for i, op in enumerate(r.sample(ops, r.randint(5, len(ops)))): out += ["    " + ("if k %% %d == %d:\n      " % (a_, i % a_) if r.random() < 0.6 else "") + op]
+           "if xs.len > 40: xs.truncate(%d)" % a_, "while ys.len > 30: ys.pop()", "if ys.len > 0 and last(&ys): xs.push(k)", "if full(&xs, i) or k == 2: ys.push(i)",
+           "if not full(&ys, k): xs.push(more(&xs, 1))", "while ys.len > 9 and last(&ys): xs.push(ys.len)", "if k == 7: drain(&xs, &ys, 4)", "ys.push(take(&xs, k) else -100)", "xs.push(maybe(&ys, k) else -5)", "if v = maybe(&xs, i): ys.push(v + xs.len)",
+           "ys.push(more(&xs, k) + xs.len)", "xs.push(1 if full(&ys, 3) else 2)", "if k == 5: xs = [k, i]"]
+    for i, op in enumerate(r.sample(ops, r.randint(5, 14))): out += ["    " + ("if k %% %d == %d:\n      " % (a_, i % a_) if r.random() < 0.6 else "") + op]
     out += ["    if i % 40 == 7: print(\"{xs.len} {ys.len} {fold(xs, k, fn(s, x) => (s * 31 + x) % 1000003)} {count_if(ys, fn(y) => y > k and y != i)}\")"]
     # maps
     out += ["  for size in [%s]:" % ", ".join(str(r.randint(0, n)) for n in (3, 8, 9, 12, 40, 300)), "    var im: {Int: Int} = {}", "    var sm: {Str: Int} = {}",

@@ -1,0 +1,45 @@
+# A list a loop fills, changed by a function called in a condition.
+fn last(var xs: [Int]) -> Bool:
+  return xs.pop() > 3
+
+fn more(var xs: [Int], n: Int) -> Int:
+  xs.push(n)
+  return xs.len
+
+fn full(var xs: [Int], n: Int) -> Bool:
+  return more(&xs, n) > 6
+
+fn main():
+  var xs: [Int] = []
+  var hits = 0
+  for i in 0..20:
+    xs.push(i)
+    xs.push(i + 1)
+    if last(&xs): hits += 1
+    if not last(&xs) or full(&xs, i): hits += 10
+    xs.push(7)
+    print("{xs.len} {hits} {xs[xs.len - 1]}")
+    while xs.len > 5 and last(&xs): hits += 100
+  print("{xs.len} {hits}")
+  tries()
+
+fn take(var xs: [Int], n: Int) -> Int throws:
+  if xs.len < n: fail "short of {n}"
+  xs.pop()
+  return xs.len
+
+fn maybe(var xs: [Int], n: Int) -> Int?:
+  if n % 3 == 0: return nil
+  xs.push(n)
+  return n
+
+fn tries():
+  var xs: [Int] = []
+  var s = 0
+  for i in 0..12:
+    xs.push(i)
+    let a = take(&xs, i / 2) else -100
+    let b = maybe(&xs, i) else -5
+    if c = maybe(&xs, i + 1): s += c
+    s = s * 3 % 10007 + a + b
+    print("{i} {a} {b} {s} {xs.len}")
