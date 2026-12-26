@@ -852,6 +852,86 @@ round passed 51 programs, including automatic workers with a wide operand, retai
 word views, mutable indices, cancellation after overflow and a last-pass bounds failure.
 Both rounds used ASan and UBSan on macOS. GCC 14 accepted the generated C for new tests
 6880 through 6889 with the differential audit flags.
+## from_json's strings as views through a function that returns the value (pipeline -1.2G)
+
+from_json already decoded a string with no escapes as a view of its text (no copy, nothing to free)
+when the function calling it could prove the text outlives the value (jview_scan). A function that
+only decodes and returns, as bench/pipeline's `parse_line(line) -> JOrder?` does, never qualified:
+its result leaves by `return`. Now the proof crosses the call (jv_scan in c3b_calls.vu, before the
+build queue): a function whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str
+parameter x, where T is a struct, the function returns T or T?, and o leaves only by `return o`,
+makes views when every mention of its name in the program is a call that keeps its argument past the
+result: `let r = f(a)` (with ? or else, or neither) or `if r = f(a):`, r not var, in a function of the
+same module, where a is a borrowed Str parameter, a let made by a call, or a for loop's variable over
+a name, a name's split or lines, or a slice of one (the parallel forms of a loop read a chunk that
+way), and r and a pass jview_scan's rules in that function (nothing that may hold r's strings is
+stored, returned, moved, captured or sent). Which binding a names is resolved by scope, so a name
+declared in several blocks (bench/pipeline's `line`) is fine. Any other mention (a function value, a
+method call, another module's call, a call in a closure, a recursive `return f(...)`) keeps copies
+everywhere. A function holding such a result keeps jview's other rule too: its strings are never
+moved instead of copied (JV_HOLDER in g.jview).
+
+bench/pipeline at 1M orders, VU_THREADS=1, against the comb of #235, #236 and #228 (133379a24) built
+the same way (best of 3 on a busy machine, same checksum): 20.40G -> 19.21G instructions (-5.9%),
+peak memory the same (639 MB). Its 1M order lines each had five strings and every item's sku copied
+out of the text and freed again. bench/workloads, bench/mem, examples and the other programs using
+from_json in bench (rows, http servers, lib/json, next, rtscan, railway): the same C as before. Building
+the pipeline (C generation only): 0.738G -> 0.753G instructions; the compiler generating its own C:
+the same (8.35G, no function qualifies).
+
+Profiled first (stage cut-offs of a scratch copy, instructions each): generate 3.48G, parse and
+validate 9.0G (of which from_json and its frees 4.2G, the sku regex 0.73G, the address regex 0.82G),
+group 0.36G, rank 0.84G, stats 0.32G, text 2.72G, rules 3.66G. Setting views by hand in the emitted
+C gave the same 1.25G before the compiler did it.
+
+**Attack rounds.** Round 1, tests 7223-7225: views through the split loop, a list loop, a let made by
+a call and a borrowed parameter, fields copied out before the text is freed; a failing function read
+with ? and with else, a plain let of a non-optional result, a split loop whose body replaces the text
+after the call (still clean under ASan: the loop splits the text as it was), two calls on one text;
+and 7224: one function per escape (result pushed to an outer list, returned, kept in an outer var or a
+struct, captured by an own closure, sent to a task, the function used as a value, its text a var
+changed after the call, moved to an own parameter, a slice, a name held one way in one block and as
+a var in the next), each with a safe call beside it, so each escape alone must keep its function's
+copies (checked: without the escapes all twelve make views). Found: nothing wrong, but two misses,
+both fixed: calls in a loop's parallel forms (each over a slice of the iterable) weren't recognized,
+and a result or text name declared twice in the function turned it off. Round 2, test 7226: a var
+parameter, a map's keys, a call in a closure, a recursive function returning its own call on a local
+text (views there would dangle: it keeps copies), a text in the second parameter, a while loop whose
+text is a var: nothing. Round 3, test 7227: an interface function implemented for Str (called by the
+interface's name, through an interface value, and through a generic bound), whose implementation's
+name is never written at a call: it kept copies already, and implementations are now excluded by name
+so that never depends on how they're listed. With the check that every mention is a safe call turned off, 7224 and 7226
+fail under ASan (heap-use-after-free), so they do test it.
+## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
+
+A project embedding Vu in a macOS app (a browser's document library, 8,000 lines of CSS and layout
+code among others, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
+shared library nobody used (22 s), and then a C adapter that included the C compiled all of it again
+(21 s). Libraries were always one C file; now they're built in parts as programs are, and:
+
+- `--glue FILE.c` compiles the adapter as a piece of the library's part 0, where every type and
+  function of the generated C can be used, without the whole C going through the compiler with it.
+- `-o NAME.o` gives one object (the parts joined by `ld -r`, hidden names made local) for another
+  program's link.
+- `--c-only` writes the C and the header and runs no C compiler.
+
+That library, M-series Mac, 10 cores: 43 s -> 9.5 s from nothing, 1.8 s for the first edit of a
+function, 0.5 s for the next ones, 0.5 s with nothing changed, 5-7 s for an edit to the glue
+(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A parse, style and layout benchmark on it:
+3.82G -> 3.55G instructions (7% fewer), the same output; the browser's document, CSSOM, canvas and
+collection tests and its 1,973 HTML parsing cases pass with both. The object is bigger (each part has its
+own copies of small functions): linked with `-dead_strip`, 2.28 MB against 2.26 MB.
+
+Attack rounds:
+1. The first real build: the glue's own functions were hidden with everything else (made visible), and
+   the runtime's variables with no value stayed visible, as common symbols (`-fno-common`).
+2. An edit to a header the glue includes by `<...>`, through a macro, or with a comment in the directive
+   left the old object in the parts' cache and in VU_CACHE. The keys now hold the hash of the
+   preprocessed glue, not a scan of its text.
+3. A Vu function called only from a header two levels down, or by a name pasted together in a macro,
+   didn't compile in a split build. The functions the glue calls are now read from the same
+   preprocessed text.
+
 ## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
 
 bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than
@@ -1971,6 +2051,31 @@ First numbers (M1 Max, load average ~50, best of 2): **Vu 45.4G instructions, 5.
 Also: run_targeted.sh's build timeout goes from 60 s to 180 s. A sanitizer build of a program using std/re takes
 8–9 s here (12 runs each of 1053 and 6435, no outliers). It passed 60 s on busy CI machines twice (#213 and
 #224), where it was reported as a compiler hang.
+
+## Streaming JSON totals by service
+
+An ordinary `from_json` followed by an integer sum can now initialize the
+accumulator between the decode and loop. An empty string-to-integer map
+there can collect totals by a field in the same pass. The fast path
+accepts JSON whitespace and checks escaped strings in unused fields.
+It copies each distinct key into the map. Overflow or a spelling outside
+the fast path discards partial results before trying the ordinary decoder.
+
+On one M1 Max, [the batch HTTP benchmark](bench/rollup) went from 26,212
+to 35,861 verified responses per two seconds (+36.8%, six alternating
+pairs against 873bb2eb6). Each request had 1,000 events. The file benchmark
+also checks results against Python. Grouping 300,000 compact events and
+returning the top 20 took 11.05 ms, down from 18.66 ms. Streaming C++ with
+simdjson took 16.19 ms. See the benchmark for repeated measurements and limits.
+
+The first round found a compiler panic when registering the scalar temporary
+as a composite type. Only the map needs registration. The next round covered
+field order, skipped escapes, an empty key, a late syntax error after overflow,
+overflow on valid input, mismatched grouping keys and a second reader. It
+found no further issue. Generated C checks verify both activation and refusal.
+A further comparison of 3,000 generated documents, truncations and edits
+matched the ordinary decoder in default, sanitizer and pool sanitizer builds.
+GCC 14 reported no warnings on the generated comparison program.
 
 ## Carved buffers and the x28 register decided on the glue as compiled
 

@@ -1,0 +1,24 @@
+type Item:
+  name: Str
+  n: Int
+
+fn make(name: Str, n: Int) -> Item:
+  return Item(name + "!", n)
+
+fn unused_by_vu(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn show(i: Item) -> Str:
+  return "{i.name}:{i.n}"
+
+fn boom(xs: [Int], i: Int) -> Int:
+  return xs[i]
+
+export fn ex_len(s: Str) -> Int:
+  return show(make(s, s.len)).len
+
+export fn ex_boom(xs: [Int], i: Int) -> Int throws:
+  if xs.len == 0: fail "empty"
+  return boom(xs, i)

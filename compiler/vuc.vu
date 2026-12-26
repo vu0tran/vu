@@ -5731,6 +5731,8 @@ type G:
   jwords: {Str: Bool} = {}   # short comparison literals eligible for JSON interning
   fread: {Str: Bool} = {}
   jview: {Int: Bool} = {}   # the from_json calls of the function being generated whose strings may be views (jview_scan)
+  jv_fns: {Str: Bool} = {}   # functions returning from_json's value whose strings may be views of their text parameter (jv_scan)
+  jv_callers: {Str: Bool} = {}   # functions holding such a value (jv_scan): no moves of strings that may be views
   uses_tls: Bool = false
   # generics: templates by name; each instance (Pair__G3_Int3_Str) is an ordinary struct, enum or
   # function made from its template with the type parameters bound (see instantiate_type / _fn)
@@ -15727,10 +15729,14 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   if e.id in g.bulk_json and tkind(g, t) == "list":
     let plan = g.bulk_json[e.id].split("|")
     let el = inner_of(t)
-    let schema = bulk_schema(g, el, plan[1])
+    let schema = bulk_schema(g, el, plan[1], plan[2])
     if schema != "":
-      rep_note(&g, "stream JSON into a checked integer sum")
-      code = "(VU_BULK_JSON(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
+      var op = "VU_BULK_JSON"
+      if plan[2] != "":
+        op = "VU_BULK_JSON_GROUP"
+        rep_note(&g, "stream JSON into checked sums by string key")
+      else: rep_note(&g, "stream JSON into a checked integer sum")
+      code = "(" + op + "(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
   return bw_end(&g, a, b, code, rt)
 
 # vu_jenc_T / vu_jdec_T for every type that to_json / from_json use, and vu_jchk_T for the types of
@@ -16049,6 +16055,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
 type Jz:
   taint: {Str: Str}   # names that may hold o's strings -> their type ("" when not known)
   ok, grew: Bool
+  ret: Str            # the name `return` may give back whole (jv_scan's functions), or ""
 
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}
@@ -16068,10 +16075,12 @@ fn jview_scan(var g: G, node: Node, params: [Param]):
     if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: continue
     let x = call.kids[1].kids[0].name
     if decls.get(x, 0) != 1: continue
-    var st = Jz({}, true, false)
+    var st = Jz({}, true, false, "")
     var src = ""   # how the text is held: a borrowed parameter, or a let made by a call
     for pa in params:
       if pa.name == x and not pa.is_own and not pa.is_var and pa.ty == "Str": src = "param"
+    # (o may be returned whole when every call of the function keeps the text past the result: jv_scan)
+    if src == "param" and node.name in g.jv_fns: st.ret = c.name + ""
     if src == "":
       if not jz_fresh_let(node.kids[1], x): continue
       st.taint[x] = "Str"   # (the text itself mustn't be moved or stored while o lives)
@@ -16264,6 +16273,7 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
     for i in 0..n.kids.len:
       jz(g, n.kids[i], safe or (i > 0 and k != "orelse"), &st)
     return
+  if k == "return" and st.ret != "" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == st.ret: return
   if k == "return" or k == "fail" or k == "list" or k == "map" or k == "pair":
     jz_kids(g, n, false, &st)
     return
@@ -16329,6 +16339,203 @@ fn jz_call(g: G, n: Node, var st: Jz):
     for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
     return
   if jz_mentions(n, st): st.ok = false
+
+# ---------------------------------------------------------------------------- from_json's views through a call
+# A function f whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str parameter x,
+# where T is a struct, f returns T or T?, and o leaves only by `return o` (jview_scan's rules otherwise),
+# makes views too when every call of f keeps its argument past the result: each mention of f's name is
+# the call in `let r = f(a)` (with ? or else, or neither) or `if r = f(a):` (r not var), in a function
+# of f's module, with a a name made as jview_scan's texts are (a borrowed Str parameter, a let made by a
+# call) or a for loop's variable (not var, over a name or a name's split or lines: what the loop reads
+# can't change while it runs, and r, declared in the loop, ends with each pass), and r (and a, but for
+# a parameter) pass jview_scan's rules in that function. Any other mention (a function value, a method
+# or another module's call, a closure, a task) keeps copies. bench/pipeline's parse_line: its order
+# lines' strings no longer copied, 20.39G -> 19.1G instructions.
+const JV_HOLDER = 4611686018427387903   # (g.jview's key in a function holding such a value: no node's id)
+
+fn jv_scan(var g: G, items: [Node]):
+  g.jv_fns = {}
+  g.jv_callers = {}
+  var cand: {Str: Int} = {}    # function -> the index of its text parameter
+  var short: {Str: Str} = {}   # a candidate's name without its module's prefix -> the candidate
+  var dup: {Str: Bool} = {}    # (short names two candidates have: neither is taken)
+  for ii in 0..items.len:
+    let it = items[ii]
+    # (an interface's implementation is called by the interface function's name: never a candidate)
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name == "main" or impl_mark(it.name) >= 0: continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or it.name in g.fn_inst or g.fns[it.name].item != ii: continue
+    if it.name in g.pre_of and not g.pre[g.pre_of[it.name]].jz: continue   # (no let reads from_json: pre_scan)
+    let xi = jv_callee(&g, it)
+    if xi < 0: continue
+    cand[it.name] = xi
+    let sn = it.name[module_prefix(it.name).len..it.name.len]
+    if sn in short: dup[sn] = true
+    short[sn] = it.name + ""
+  if cand.len == 0: return
+  var bad: {Str: Bool} = {}
+  var callers: {Str: [Str]} = {}
+  for ii in 0..items.len:
+    let it = items[ii]
+    var refs: {Str: Int} = {}
+    jv_refs(it, short, &refs)
+    if refs.len == 0: continue
+    var safe: {Str: Int} = {}
+    if it.k == "fn" and it.op != "extern" and it.kids.len >= 2 and it.name in g.fns and not (it.name in g.gfn_nodes) and not (it.name in g.fn_inst) and g.fns[it.name].item == ii:
+      jv_sites(&g, it, cand, &safe)
+    for sn, n in refs:
+      let f = short[sn]
+      if safe.get(f, 0) != n: bad[f] = true
+      elif not (f in callers): callers[f] = [it.name + ""]
+      else: callers[f].push(it.name + "")
+  for f, xi in cand:
+    let sn = f[module_prefix(f).len..f.len]
+    if f in bad or sn in dup: continue
+    g.jv_fns[f] = true
+    if f in callers:
+      for c in callers[f]: g.jv_callers[c] = true
+
+# The index of the parameter f's from_json reads when f is one jv_scan may take, else -1.
+fn jv_callee(var g: G, it: Node) -> Int:
+  var cands: [Node] = []
+  jz_lets(it.kids[1], &cands)
+  if cands.len != 1: return -1
+  let c = cands[0]
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: return -1
+  let call = c.kids[0].kids[0]
+  if not (call.k == "call" and call.kids.len == 3 and call.kids[0].k == "name" and call.kids[0].name == "from_json"): return -1
+  if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: return -1
+  let x = call.kids[1].kids[0].name
+  if decls.get(x, 0) != 1: return -1
+  var xi = -1
+  for i in 0..params.len:
+    let pa = params[i]
+    if pa.name == x and not pa.is_own and not pa.is_var and not pa.is_const and pa.ty == "Str": xi = i
+  if xi < 0 or not jv_returns(it.kids[1], c.name): return -1
+  let t = resolve(&g, call.kids[2].kids[0].ty, call.kids[2].kids[0].line)
+  let ret = g.fns[it.name].ret + ""
+  if tkind(g, t) != "struct" or (ret != t and ret != t + "?"): return -1
+  var st = Jz({}, true, false, c.name + "")
+  st.taint[c.name] = t
+  var rounds = 0
+  st.grew = true
+  while st.grew and st.ok and rounds < 20:
+    st.grew = false
+    rounds += 1
+    jz(g, it.kids[1], true, &st)
+  if st.ok and not st.grew: return xi
+  return -1
+
+# whether n has a `return name` (outside closures and nested functions)
+fn jv_returns(n: Node, name: Str) -> Bool:
+  if n.k == "lambda" or n.k == "fnstmt": return false
+  if n.k == "return" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == name: return true
+  for c in n.kids:
+    if jv_returns(c, name): return true
+  return false
+
+# how many times n names each of the short names (as a name, or a field or method: m.f, x.f())
+fn jv_refs(n: Node, short: {Str: Str}, var refs: {Str: Int}):
+  if (n.k == "name" or n.k == "field") and n.name in short: refs[n.name] = refs.get(n.name, 0) + 1
+  for c in n.kids: jv_refs(c, short, &refs)
+
+# The calls of jv_scan's candidates in function it that keep their argument past the result, counted
+# by candidate into safe.
+fn jv_sites(var g: G, it: Node, cand: {Str: Int}, var safe: {Str: Int}):
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  # (how each name is held where it's named: "held" for a let made by a call or a for loop's variable as
+  # jv_scan takes them, "param" for a borrowed Str parameter named nowhere else, "no" for anything else)
+  var env: {Str: Str} = {}
+  for pa in params:
+    if not pa.is_own and not pa.is_var and pa.ty == "Str" and decls.get(pa.name, 0) == 1: env[pa.name] = "param"
+    else: env[pa.name] = "no"
+  var sites: [Node] = []
+  var srcs: [Str] = []
+  jv_site_nodes(g, it.kids[1], module_prefix(it.name), cand, &env, &sites, &srcs)
+  for si in 0..sites.len:
+    let s = sites[si]
+    let src = srcs[si]
+    let wrapped = s.kids[0].k == "try" or s.kids[0].k == "orelse"
+    let call = copy_node(s.kids[0].kids[0]) if wrapped else copy_node(s.kids[0])
+    let f = module_prefix(it.name) + call.kids[0].name
+    let x = call.kids[cand[f] + 1].kids[0].name
+    let ret = g.fns[f].ret + ""
+    var t = ret + ""
+    if s.k == "if" or wrapped:
+      if tkind(g, ret) == "opt": t = inner_of(ret)
+      elif s.k == "if": continue
+    # (names are tainted wherever they're declared: another r or a in the function is only held to
+    # the same rules)
+    var st = Jz({}, true, false, "")
+    st.taint[s.name] = t
+    if src != "param": st.taint[x] = "Str"   # (the text mustn't be moved or stored while r lives)
+    var rounds = 0
+    st.grew = true
+    while st.grew and st.ok and rounds < 20:
+      st.grew = false
+      rounds += 1
+      jz(g, it.kids[1], true, &st)
+    if st.ok and not st.grew: safe[f] = safe.get(f, 0) + 1
+
+# The calls of jv_scan's candidates (pre: the module's prefix) as `let r = f(a)` (with ? or else, or
+# neither; r not var) or `if r = f(a):` (one binding, no conditions), outside closures and nested
+# functions, whose argument a (f's text) is a name held as jv_sites takes it (env: how the names in
+# scope are held, as jv_sites says), with how it's held.
+fn jv_site_nodes(g: G, n: Node, pre: Str, cand: {Str: Int}, var env: {Str: Str}, var out: [Node], var srcs: [Str]):
+  let k = n.k
+  if k == "lambda" or k == "fnstmt": return
+  var e = blank_node()
+  if k == "let" and not n.flag and n.kids.len == 1 and n.name != "":
+    let w = n.kids[0]
+    if w.k == "call": e = copy_node(w)
+    elif (w.k == "try" or w.k == "orelse") and w.kids.len > 0 and w.kids[0].k == "call": e = copy_node(w.kids[0])
+  if k == "if" and n.flag2 and not n.flag and n.op != "while" and n.name != "" and n.kids.len >= 2 and n.kids[0].k == "call": e = copy_node(n.kids[0])
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and pre + e.kids[0].name in cand:
+    let f = pre + e.kids[0].name
+    var plain = e.kids.len == g.fns[f].params.len + 1
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.k != "arg" or a.name != "" or a.op == "default" or a.kids.len != 1: plain = false
+    if plain and e.kids[cand[f] + 1].kids[0].k == "name":
+      let how = env.get(e.kids[cand[f] + 1].kids[0].name, "no")
+      if how != "no":
+        out.push(copy_node(n))
+        srcs.push(how + "")
+  if k == "block":
+    var inner = copy(env)
+    for c in n.kids:
+      jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+      if c.k == "let" and c.name != "":
+        inner[c.name] = "held" if not c.flag and c.kids.len == 1 and jz_made(c.kids[0]) else "no"
+    return
+  if (k == "each" or k == "range" or (k == "if" and n.flag2) or k == "arm" or k == "sarm") and n.kids.len > 0:
+    # (the names these bind, taken as bound in all their kids)
+    var inner = copy(env)
+    if n.name != "": inner[n.name] = "held" if k == "each" and jv_each_ok(n) else "no"
+    if n.name2 != "": inner[n.name2] = "no"
+    for nm in n.names: inner[nm] = "no"
+    for c in n.kids: jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+    return
+  for c in n.kids: jv_site_nodes(g, c, pre, cand, &env, &out, &srcs)
+
+# whether a for loop's variable holds its text as jv_scan takes it: not var, alone, over a name or a
+# name's split or lines, or a slice of one (as the parallel forms of a loop read their chunk: pm_loop)
+fn jv_each_ok(n: Node) -> Bool:
+  if n.flag or n.name2 != "": return false
+  return jv_iter_ok(n.kids[0])
+
+fn jv_iter_ok(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "slice" and e.kids.len >= 1: return jv_iter_ok(e.kids[0])
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name":
+    return e.kids[0].name == "split" or e.kids[0].name == "lines"
+  return false
 
 # ============================================================================ structural == and copy(x)
 # a == b on lists, maps, sets, optionals, structs, tuples and enums compares what they hold: lists
@@ -18549,6 +18756,7 @@ fn fills(e: Node, name: Str) -> Bool:
   return false
 
 fn stmts(var g: G, b: Node) -> Bool:
+  var json_pending = ""
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
   # variable can be moved rather than copied)
@@ -18785,7 +18993,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     let dc_done = not g.lean and not g.par_on and not g.spec and dc_plan(&g, b, i)
     let bulk = not dc_done and not g.bulk_off and not g.par_on and not st.is_par
     var decode = 0
-    if bulk and st.k == "let": decode = bulk_decode(&g, b, i)
+    var json_init = ""
+    swap(&json_init, &json_pending)
+    if bulk and st.k == "let": decode = bulk_decode(&g, b, i, &json_pending)
     # (x = x + e compiled as written, aug_same: its ?s are found as that statement's are, where a ?
     # that is the whole of e is inside the sum, not the statement's own)
     if not dc_done and st.k == "assign" and st.ret == "=" and st.kids.len == 2 and not aug_same(&g, st):
@@ -18859,6 +19069,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       si_at = -1
     if guard != "": close(&g)
     if decode != 0: g.bulk_json.remove(decode)
+    if json_init != "": emit(&g, var_lv(g, lookup(g, st.name)) + " = " + json_init + ";")
     if i == edge_end: emit(&g, edge_drop)
     if i == promote:
       let vc = var_lv(g, lookup(g, b.kids[i - 1].name))
@@ -36803,26 +37014,71 @@ fn bulk_range(n: Node) -> Bool:
 fn bulk_at(n: Node, i: Str) -> Bool:
   return n.k == "index" and n.kids.len == 2 and n.kids[0].k == "name" and nl_is(n.kids[1], i)
 
-# On success the decoder returns an empty list. Only the immediately
-# following addition could have observed its elements.
-fn bulk_decode(var g: G, b: Node, i: Int) -> Int:
+# Recognize only the same grouping key on both sides of the assignment.
+fn bulk_json_key(put: Node, row: Str, dst: Str) -> Str:
+  if not bulk_op(put, "="): return ""
+  let lhs = put.kids[0]
+  let rhs = put.kids[1]
+  if lhs.k != "index" or not nl_is(lhs.kids[0], dst): return ""
+  let key = lhs.kids[1]
+  if key.k != "field" or not nl_is(key.kids[0], row): return ""
+  if rhs.k != "bin" or rhs.op != "+": return ""
+  let val = rhs.kids[1]
+  if val.k != "field" or not nl_is(val.kids[0], row): return ""
+  let get = rhs.kids[0]
+  if get.k != "call" or get.kids.len != 3 or get.kids[1].flag or get.kids[2].flag: return ""
+  let f = get.kids[0]
+  if f.k != "field" or f.name != "get" or not nl_is(f.kids[0], dst): return ""
+  let k = get.kids[1].kids[0]
+  if k.k != "field" or k.name != key.name or not nl_is(k.kids[0], row) or not bulk_num(get.kids[2].kids[0], 0): return ""
+  return key.name
+
+# On success the decoder returns an empty list. Keep the original loop for
+# fallback. A fresh accumulator declared after the decode gets its result
+# through a temporary so neither scope nor error ordering changes.
+fn bulk_decode(var g: G, b: Node, i: Int, var pending: Str) -> Int:
   let s = b.kids[i]
   if i + 1 >= b.kids.len or not bulk_init(s) or s.flag or s.kids[0].k != "try": return 0
   let c = s.kids[0].kids[0]
   if c.k != "call" or c.id <= 0 or c.kids.len != 3 or not nl_is(c.kids[0], "from_json") or c.kids[1].kids[0].k != "name": return 0
-  let loop = b.kids[i + 1]
+  let init = b.kids[i + 1]
+  var at = i + 1
+  var ty = ""
+  if init.k == "let" and init.flag and init.op == "" and init.name != "_" and init.kids.len == 1:
+    if init.id in g.spare_lets or init.id in g.stack_lets: return 0
+    if (init.ty == "" or init.ty == "Int") and bulk_num(init.kids[0], 0): ty = "Int"
+    elif init.ty == "{{Str: Int}}" and init.kids[0].k == "map" and init.kids[0].kids.len == 0: ty = init.ty + ""
+    else: return 0
+    at += 1
+  if at >= b.kids.len: return 0
+  let loop = b.kids[at]
   if not bulk_each(loop) or not nl_is(loop.kids[0], s.name) or loop.kids[1].kids.len != 1: return 0
-  let add = loop.kids[1].kids[0]
-  if not bulk_op(add, "+="): return 0
-  let dst = bulk_var(g, add.kids[0], "Int", true)
-  if dst == "": return 0
-  let val = add.kids[1]
-  var field = ""
-  if val.k == "field" and nl_is(val.kids[0], loop.name): field = val.name + ""
-  elif not nl_is(val, loop.name): return 0
-  for j in i + 2..b.kids.len:
+  for j in at + 1..b.kids.len:
     if mentions(b.kids[j], s.name): return 0
-  g.bulk_json[c.id] = dst + "|" + field
+  let add = loop.kids[1].kids[0]
+  var dst = ""
+  var field = ""
+  var key = ""
+  if ty == "{{Str: Int}}":
+    key = bulk_json_key(add, loop.name, init.name)
+    if key == "": return 0
+    field = add.kids[1].kids[1].name + ""
+  else:
+    if not bulk_op(add, "+="): return 0
+    if ty == "Int":
+      if not nl_is(add.kids[0], init.name): return 0
+    else:
+      dst = bulk_var(g, add.kids[0], "Int", true)
+      if dst == "": return 0
+    let val = add.kids[1]
+    if val.k == "field" and nl_is(val.kids[0], loop.name): field = val.name + ""
+    elif not nl_is(val, loop.name): return 0
+  if ty != "":
+    dst = tmp(&g)
+    if ty != "Int": reg(&g, ty)
+    emit(&g, ct(g, ty) + " " + dst + " = {{0}};")
+    pending = dst + ""
+  g.bulk_json[c.id] = dst + "|" + field + "|" + key
   return c.id
 
 # Independent dot products can share the vector load. Each lane adds its
@@ -37141,12 +37397,13 @@ fn dense_group(g: G, b: Node, i: Int) -> Str:
   let insert = "VU_DENSE_MARK" if sum == "false" else "vu_mset_" + mg(g, ty)
   return "VU_BULK_DENSE(" + m + ", " + size + ", " + key + ", " + val + ", " + sum + ", " + insert + ", " + lnc(put.line) + ")"
 
-# Only exact schemas of compact records. Include the punctuation in
-# each literal so a field comparison validates the separator as well.
-fn bulk_schema(g: G, el: Str, selected: Str) -> Str:
+# Field order and types must match exactly. A rejected spelling retries
+# the ordinary decoder, including duplicate fields and escaped keys.
+fn bulk_schema(g: G, el: Str, selected: Str, key: Str) -> Str:
   let read = "vu_bulk_int(&vu_p, vu_json_end, &vu_v)"
-  if el == "Int" and selected == "": return read
+  if el == "Int" and selected == "" and key == "": return read
   if not (el in g.structs) or is_tuple_name(el) or struct_field(g, el, selected) != "Int": return ""
+  if key != "" and struct_field(g, el, key) != "Str": return ""
   let fields = g.structs[el].fields
   if fields.len > 8: return ""
   var parts: [Str] = []
@@ -37156,7 +37413,9 @@ fn bulk_schema(g: G, el: Str, selected: Str) -> Str:
     parts.push("vu_bulk_token(&vu_p, vu_json_end, " + jlit(token) + ")")
     if f.ty == "Int" and not is_n32(g, el, f.name):
       parts.push(read + "" if f.name == selected else "vu_bulk_int(&vu_p, vu_json_end, &(int64_t){{0}})")
-    elif f.ty == "Str": parts.push("vu_bulk_ascii(&vu_p, vu_json_end)")
+    elif f.ty == "Str":
+      let out = "&vu_key" if f.name == key else "NULL"
+      parts.push("vu_bulk_str(&vu_p, vu_json_end, " + out + ")")
     else: return ""
   parts.push("vu_bulk_token(&vu_p, vu_json_end, " + jlit("}}") + ")")
   return join(parts, " && ")
@@ -37722,6 +37981,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.hc_names = {}
   elif pi >= 0 and not g.pre[pi].jz and not g.pre_check: g.jview = {}
   else: jview_scan(&g, node, params)
+  # (a function holding a value whose strings may be views made by a function it calls (jv_scan): what
+  # jview turns off, a string moved instead of copied, stays off; the key is no from_json call's)
+  if not g.lean and g.kbase.get(name, name) in g.jv_callers: g.jview[JV_HOLDER] = true
   g.scopes = []
   g.live = {}
   var am: {Str: Bool} = {}
@@ -41719,7 +41981,9 @@ fn build(var g: G, items: [Node]) -> [Str]:
         if k.startswith(g.wp_dump): eprint("WO " + k + " " + q)
     bp_prepare(&g, items)
     field_ranges(&g, items)
-  if not g.lean: pre_scan(&g, items)
+  if not g.lean:
+    pre_scan(&g, items)
+    jv_scan(&g, items)
   if not g.c_off: stack_rec_prepare(&g, items)
   var qi = 0
   g.oc_live = g.oc_mask.len > 0
@@ -42205,6 +42469,15 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   out.push("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}")
   out.push("#endif")
   ffi_reach(&g, out, nlam)
+  # (exported functions' helpers: before the functions, for a library's own C too, --glue)
+  var exporting = false
+  for it in items:
+    if it.op == "export": exporting = true
+  if exporting:
+    out.push("#ifndef VU_PART")
+    out.push("static vu_str vu_lib_in(const char *p, int64_t n) {{ if (!p) n = 0; else if (n < 0) n = (int64_t)strlen(p); vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}")
+    out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
+    out.push("#endif")
   # (a split build compiles what follows in parts: each function's definition starts with a marker)
   out.push("/* vu-parts */")
   # (each body moved, not copied: nothing reads them after this)
@@ -42232,9 +42505,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       wraps.push(pc[1] + "")
   g.exports = wraps.len > 0
   if wraps.len > 0:
+    # (a split build puts them in part 0, with the helpers above, as it does what calls the C glue)
+    out.push("/* vu-part */")
+    out.push("/* vu-extern */")
     out.push("#line 1 \"(exported functions)\"")
-    out.push("static vu_str vu_lib_in(const char *p, int64_t n) {{ if (!p) n = 0; else if (n < 0) n = (int64_t)strlen(p); vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}")
-    out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
     for w in wraps: out.push(w)
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
   twin_drops(&out)
@@ -50567,6 +50841,61 @@ fn glue_text(fs: Fs, csrc: Str) -> Str:
     i = csrc.find("\n#include \"", e)
   return out
 
+# A library's own C (vu build --lib --glue FILE.c), compiled with it: included once, after every type and
+# declaration of the generated C, so it can use them all. It frees with the C library's free what the
+# program may hand it, so no buffer is carved out of another (VU_NO_CARVE, as for extern C). Its
+# functions that aren't static are the library's too, beside the exported ones.
+fn with_glue(csrc: Str, file: Str) -> Str:
+  let at = csrc.find("\n/* vu-parts */\n", 0)
+  return "#define VU_NO_CARVE 1\n" + csrc[0..at] + "\n#ifndef VU_PART\n/* vu-lib-glue */\n#pragma GCC visibility push(default)\nstruct vu_lib_glue_begin_;\n#include \"" + file + "\"\nstruct vu_lib_glue_end_;\n#pragma GCC visibility pop\n#endif" + csrc[at..csrc.len]
+
+# A library with C of its own (--glue): its C up to the functions as the C compiler's preprocessor
+# leaves it ("" when it fails: the build then reports the errors). It has every file the glue includes,
+# however it names it, so the build caches' keys hold its hash (lib_glue_key), and the glue in it
+# (lib_glue_part, between two declarations with_glue writes) names every function the glue calls.
+fn lib_glue_text(fs: Fs, os: Os, argl: [Str], cfile: Str, csrc: Str, split: Bool, work: Str) -> Str:
+  let f = work + "/glue.c"
+  let at = csrc.find("\n/* vu-parts */\n", 0)
+  let top = csrc[0..at + 1] if at >= 0 else csrc + ""
+  fs.write(f, ("#define VU_PART0 1\n" if split else "") + top) else 0
+  var a: [Str] = []
+  var k = 0
+  while k < argl.len:
+    let x = argl[k]
+    if x == "-o": k += 1
+    elif x != cfile and not x.startswith("-l") and not x.startswith("-L") and not x.startswith("-Wl,") and x != "-shared" and x != "-dynamiclib" and x != "-r": a.push(x + "")
+    k += 1
+  for x in ["-w", "-E", f]: a.push(x)
+  let text = os.output(a) else ""
+  fs.remove(f) else 0
+  # (its #line marks name the temporary folder)
+  return text.replace(work, "")
+
+fn lib_glue_key(text: Str) -> Str:
+  if text == "": return random_bytes(16).hex()
+  return sha256(text).hex()
+
+fn lib_glue_part(text: Str) -> Str:
+  let a = text.find("struct vu_lib_glue_begin_;", 0)
+  let b = text.find("struct vu_lib_glue_end_;", 0)
+  if a < 0 or b < a: return ""
+  return text[a..b]
+
+# The object file of a library (vu build --lib -o NAME.o) from its parts' objects: one relocatable
+# object, for another program's link, that shows only the exported functions (and the --glue file's
+# that aren't static): the rest is made local, so two Vu libraries go into one program. macOS's linker makes
+# hidden names local itself; elsewhere objcopy does.
+fn lib_object(fs: Fs, os: Os, cc: Str, objs: [Str], out: Str) -> Int:
+  var a = [cc + "", "-r", "-nostdlib"]
+  for o in objs: a.push(o + "")
+  a.push("-o")
+  a.push(out + "")
+  let rc = os.run(a) else 127
+  if rc != 0 or mac_host(fs): return rc
+  var oc = (os.output([cc + "", "-print-prog-name=objcopy"]) else "").strip()
+  if oc == "": oc = "objcopy"
+  return os.run([oc, "--localize-hidden", out + ""]) else 127
+
 # A split build (quick builds of big programs): the parts are compiled as separate C files, as many
 # at once as there are cores, and each part's object file is kept, under the hash of its C and the
 # options, in $XDG_CACHE_HOME/vu/parts (or ~/.cache/vu/parts), one folder per program and options.
@@ -50636,7 +50965,12 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       else: rest.push(f)
     if rest.len > 0: lists.push(rest)
   # (part 0's key holds the glue files it includes, which aren't in the C here)
-  let glue = glue_text(fs, head)
+  var glue = glue_text(fs, head)
+  var gcalls = glue + ""
+  if head.find("\n/* vu-lib-glue */\n", 0) >= 0:
+    let text = lib_glue_text(fs, os, argl, cfile, head, true, work)
+    glue += lib_glue_key(text)
+    gcalls += lib_glue_part(text)
   # (the parts arranged for inlining across them: split_link; VU_SPLIT_LINK=off for comparisons)
   var part0 = ""
   var tab = ""   # (the functions' line bases, sp_lines: a part of its own, the last)
@@ -50656,7 +50990,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if os.env("VU_SPLIT_AI_LINES") != "": al = int(os.env("VU_SPLIT_AI_LINES")) else al
     # (VU_SPLIT_REL=off: the line numbers as they are, each function's C changed by any edit above it)
     let rel = os.env("VU_SPLIT_REL") != "off"
-    let linked = split_link(head, glue, lists, fnis, cl, al, rel)
+    let linked = split_link(head, gcalls, lists, fnis, cl, al, rel)
     head = linked[0] + ""
     part0 = linked[1] + ""
     var nl = linked.len
@@ -50775,7 +51109,8 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if pch_job and job0: drive += "wait $p0 || r=1; "
     drive += "exit $r"
     rc = os.run(["sh", "-c", drive, pdir]) else 127
-  if rc == 0:
+  if rc == 0 and "-r" in lflags: rc = lib_object(fs, os, argl[0], objs, out)
+  elif rc == 0:
     var link = copy_strs(cflags)
     for o in objs: link.push(o)
     link.push("-o")
@@ -50932,6 +51267,18 @@ fn remove_dir(fs: Fs, d: Str):
 # The C compiler's run: one file, or the parts of a split build.
 fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
   if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  # (a library's object: compiled, then its hidden names made local)
+  if "-r" in argl:
+    let whole = work + "/whole.o"
+    var c1: [Str] = []
+    for a in argl:
+      if a == "-r" or a.startswith("-l") or a.startswith("-L"): continue
+      c1.push(whole if a == out else a + "")
+    c1.push("-c")
+    var rc = os.run(c1) else 127
+    if rc == 0: rc = lib_object(fs, os, argl[0], [whole], out)
+    fs.remove(whole) else 0
+    return rc
   # Only a cache miss pays for calibration. The normal CPU command stays
   # intact if the target compiler rejects anything in this program.
   if auto_gpu and gpu_wins(fs, os, work):
@@ -51242,6 +51589,8 @@ fn main(fs: Fs, os: Os):
   var wasm = false
   var profile = false
   var lib = false
+  var cglue = ""   # (--glue: a library's own C)
+  var c_only = false
   var explain = false
   var applied = false
   var checks = false
@@ -51264,15 +51613,19 @@ fn main(fs: Fs, os: Os):
         prog_args.push(argv[i])
         i += 1
       break
-    if a == "-o" or a == "--emit-c":
+    if a == "-o" or a == "--emit-c" or (a == "--glue" and cmd == "build"):
       if i + 1 >= argv.len:
         eprint("vu: " + a + " needs a value")
         exit(2)
       if a == "-o": o = argv[i + 1]
+      elif a == "--glue": cglue = argv[i + 1]
       else: emit_c = argv[i + 1]
       i += 2
     elif a == "--lib" and cmd == "build":
       lib = true
+      i += 1
+    elif a == "--c-only" and cmd == "build":
+      c_only = true
       i += 1
     elif a == "--pgo" and cmd == "build":
       if i + 1 >= argv.len:
@@ -51355,6 +51708,27 @@ fn main(fs: Fs, os: Os):
   if pgo_runs.len > 0 and (debug or profile or san or san_pool or tsan or wasm or lib):
     eprint("vu: --pgo makes an optimized binary, so it can't be combined with --debug, --profile, --san, --san-pool, --tsan, --wasm or --lib")
     exit(2)
+  if cglue != "":
+    if not lib:
+      eprint("vu: --glue compiles a C file into a library (vu build --lib); a program names its C files in extern blocks")
+      exit(2)
+    if not fs.exists(cglue):
+      eprint("vu: --glue: there's no file " + cglue)
+      exit(2)
+    if not cglue.startswith("/"): cglue = (os.output(["pwd"]) else "").strip() + "/" + cglue
+    if cglue.find("\"", 0) >= 0 or cglue.find("\n", 0) >= 0 or not cglue.endswith(".c"):
+      eprint("vu: --glue takes a .c file, with no quote in its path")
+      exit(2)
+  if c_only:
+    if wasm or static or profile or pgo_runs.len > 0 or memo_runs.len > 0:
+      eprint("vu: --c-only writes the C and compiles nothing, so it can't be combined with --wasm, --static, --profile, --pgo or --memo-train")
+      exit(2)
+    # (its C: --emit-c's file, or -o's, or NAME.c; a library's header is next to it)
+    if emit_c == "": emit_c = o if o != "" else without_ext(path) + ".c"
+    if o == "": o = emit_c + ""
+    if not emit_c.endswith(".c"):
+      eprint("vu: --c-only writes C: name a .c file (-o NAME.c)")
+      exit(2)
   let memo_any = memo_runs.len > 0 or memo_use != "" or memo_force != "" or memo_instr
   if memo_any and (lib or wasm):
     eprint("vu: memoization (--memo-*) can't be combined with --lib or --wasm")
@@ -51492,6 +51866,7 @@ fn main(fs: Fs, os: Os):
     lib_head = csrc[hs + 17..csrc.find("\nvu-lib-header */", hs)]
     csrc = csrc.replace("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}", "static char *vu_lib_argv[] = {{(char *)\"lib\", NULL}};\n__attribute__((constructor)) static void vu_lib_init(void) {{ vu_argc = 1; vu_argv = vu_lib_argv; vu_files = vu_file_names; vu_seed_init();\n#ifdef VU_CONSTS\n    vu_consts_init();\n#endif\n    (void)vu_main; (void)vu_start; }}")
     mac = (os.output(["uname", "-s"]) else "").strip() == "Darwin"
+    if cglue != "": csrc = with_glue(csrc, cglue)
   let work = fs.temp_dir() else ""
   if work == "":
     eprint("vu: can't make a temporary folder for the C compiler's input")
@@ -51519,7 +51894,7 @@ fn main(fs: Fs, os: Os):
   # with CC=true, the scripts' way to write the C and compile nothing, where no part's object is made)
   var split = false
   let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and not (emit_c != "" and os.env("CC") == "true") and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
+  if not c_only and not wasm and not (emit_c != "" and os.env("CC") == "true") and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
     let pat = csrc.find("\n/* vu-parts */\n", 0)
     if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # (a split build writes its parts, not the whole C: vlint's is 70 MB, 0.14 s to write)
@@ -51731,6 +52106,13 @@ fn main(fs: Fs, os: Os):
     argl.push("-ffixed-x28")
     argl.push("-DVU_X28")
     argl.push("-DVU_X28_GLUE")
+  # a library's object, for another program's link (lib_object), rather than a shared library
+  let obj = lib and out.endswith(".o")
+  if lib:
+    argl.push("-fPIC")
+    argl.push("-fvisibility=hidden")
+    # (a variable with no value would stay a common symbol, which ld -r leaves visible)
+    if obj: argl.push("-fno-common")
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
@@ -51757,13 +52139,12 @@ fn main(fs: Fs, os: Os):
   # --static: no shared libraries needed where it runs (glibc's name lookup still wants its own at run time)
   if static: argl.push("-static")
   if lib:
-    if mac:
+    if obj: argl.push("-r")
+    elif mac:
       argl.push("-dynamiclib")
       # (found through the loading program's rpath, not the folder it was built in)
       argl.push("-Wl,-install_name,@rpath/" + out[find_last(out, "/") + 1..out.len])
     else: argl.push("-shared")
-    argl.push("-fPIC")
-    argl.push("-fvisibility=hidden")
     # (libwords.so: words.h)
     var hname = without_ext(out) + ".h"
     let hs0 = find_last(hname, "/") + 1
@@ -51801,6 +52182,9 @@ fn main(fs: Fs, os: Os):
           for x in ["-ffixed-x28", "-DVU_X28", "-DVU_X28_GLUE"]: a2.push(x)
         a2.push(a + "")
       argl = a2
+  if c_only:
+    clean_up(fs, work, temps)
+    exit(0)
   # VU_CACHE=dir keeps each binary under the SHA-256 of everything it's made from (the C, the C
   # compiler's command and version, and the extern blocks' C files it includes), so building the same
   # program the same way again is a copy.
@@ -51891,6 +52275,7 @@ fn main(fs: Fs, os: Os):
       if glue_deps.len > 0:
         for d in glue_deps: glue += d + "\n" + (fs.read(d) else "") + "\n"
       else: glue = glue_text(fs, csrc)
+    if cglue != "": glue += lib_glue_key(lib_glue_text(fs, os, argl, cfile, csrc, split, work))
     key = sha256(join(parts, "\n") + "\n" + ver + "\n" + cpu + csrc + glue).hex()
     let hit = cache + "/" + key
     # (a hit is a hard link to the cached file, and a new binary goes into the cache the same way: macOS
@@ -51920,6 +52305,9 @@ fn main(fs: Fs, os: Os):
     clean_up(fs, work, temps)
     if has_ext:
       eprint("vu: the C compiler rejected the program; errors in an extern C file are shown above")
+      exit(1)
+    if cglue != "":
+      eprint("vu: the C compiler rejected the library; errors in " + cglue + " are shown above")
       exit(1)
     if lib:
       eprint("vu: the C compiler rejected the library; if it named an exported function or one of its parameters (\"(exported functions)\" above), that name is already the C library's: rename it")
@@ -54046,7 +54434,7 @@ fn rt_smap() -> Str:
 
 fn rt_json() -> Str:
   var s = ""
-  s += "/* JSON for to_json and from_json: string escaping for the encoder, and the decoder's scanner. The\n   code for each type (vu_jenc_T, vu_jdec_T) is generated; these handle the plain values. */\n/* (inline: most pieces are a few bytes and fit in what the output already has) */\nstatic inline void vu_jcat(vu_str *o, const char *s, int64_t n) {{\n    if (__builtin_expect(o->cap - o->len >= n, 1)) {{ memcpy(o->data + o->len, s, (size_t)n); o->len += n; }}\n    else vu_str_cat_bytes(o, (const uint8_t *)s, n);\n}}\nstatic inline bool vu_jisws(uint8_t c) {{ return c == ' ' || c == '\\n' || c == '\\r' || c == '\\t'; }}\n/* The end of the run of plain bytes in a string from p (printable ASCII but '\"' and '\\\\'): the scan\n   every string, key and skipped value goes through, and to_json's escaping. 8 bytes at a time in a\n   register, with the usual has-a-zero-byte trick (its lowest flagged byte is exact). NEON measured\n   slower (M1: 30% fewer instructions, 35% more time: each 16-byte step waits on moving its result back\n   to a general register, and JSON's runs are mostly shorter than 16 bytes). */\nstatic inline const uint8_t *vu_jplain(const uint8_t *p, const uint8_t *e) {{\n#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__\n    const uint64_t L = 0x0101010101010101ULL, H = 0x8080808080808080ULL;\n    while (e - p >= 8) {{\n        uint64_t w, q, b;\n        memcpy(&w, p, 8);\n        q = w ^ (0x22 * L);\n        b = w ^ (0x5C * L);\n        uint64_t m = (((w - 0x20 * L) & ~w) | w | ((q - L) & ~q) | ((b - L) & ~b)) & H;\n        if (m) return p + (__builtin_ctzll(m) >> 3);\n        p += 8;\n    }}\n#endif\n    while (p < e && *p >= 0x20 && *p != '\"' && *p != '\\\\' && *p < 0x80) p++;\n    return p;\n}}\n/* A JSON string: quotes, backslashes and control characters escaped; bytes that aren't UTF-8 become U+FFFD. */\nstatic void vu_jenc_bytes(vu_str *o, const uint8_t *s, int64_t n) {{\n    static const char hex[] = \"0123456789abcdef\";\n    vu_str_reserve(o, n + 2);\n    vu_jcat(o, \"\\\"\", 1);\n    int64_t i = 0, run = 0;\n    while (i < n) {{\n        i = vu_jplain(s + i, s + n) - s;\n        if (i >= n) break;\n        uint8_t c = s[i];\n        if (i > run) vu_str_cat_bytes(o, s + run, i - run);\n        if (c == '\"' || c == '\\\\') {{ char e[2] = {{'\\\\', (char)c}}; vu_jcat(o, e, 2); i++; }}\n        else if (c < 0x20) {{\n            const char *sh = c == '\\n' ? \"\\\\n\" : c == '\\t' ? \"\\\\t\" : c == '\\r' ? \"\\\\r\" : c == '\\b' ? \"\\\\b\" : c == '\\f' ? \"\\\\f\" : NULL;\n            if (sh) vu_jcat(o, sh, 2);\n            else {{ char e[6] = {{'\\\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]}}; vu_jcat(o, e, 6); }}\n            i++;\n        }} else {{\n            size_t k = vu_utf8_len(s + i, (size_t)(n - i));\n            if (!k) {{ vu_jcat(o, \"\\\\ufffd\", 6); i++; }}\n            else {{ vu_str_cat_bytes(o, s + i, (int64_t)k); i += (int64_t)k; }}\n        }}\n        run = i;\n    }}\n    if (i > run) vu_str_cat_bytes(o, s + run, i - run);\n    vu_jcat(o, \"\\\"\", 1);\n}}\nstatic void vu_jenc_Str(vu_str *o, const vu_str *v) {{ vu_jenc_bytes(o, v->data, v->len); }}\nstatic void vu_jenc_Int(vu_str *o, const int64_t *v) {{\n    char b[24], *p = b + sizeof b;\n    unsigned long long u = *v < 0 ? 0ULL - (unsigned long long)*v : (unsigned long long)*v;\n    p = vu_utoa(p, u);\n    if (*v < 0) *--p = '-';\n    vu_jcat(o, p, (int64_t)(b + sizeof b - p));\n}}\nstatic void vu_jenc_Byte(vu_str *o, const uint8_t *v) {{ int64_t x = *v; vu_jenc_Int(o, &x); }}\nstatic void vu_jenc_Bool(vu_str *o, const bool *v) {{ if (*v) vu_jcat(o, \"true\", 4); else vu_jcat(o, \"false\", 5); }}\n/* NaN and the infinities have no JSON form: they become null, as in JavaScript. */\nstatic void vu_jenc_Float(vu_str *o, const double *v) {{\n    if (!isfinite(*v)) {{ vu_jcat(o, \"null\", 4); return; }}\n    vu_str_cat_float(o, *v);\n}}\n#define VU_JSON_DEPTH 1000\ntypedef struct {{\n    const uint8_t *s, *p, *end;\n    int depth;\n    vu_str err;    /* what went wrong, and where */\n    vu_str path;   /* where in the value: items[3].qty (built as the decoders return) */\n    bool views;    /* a string with no escapes may be a view of the text, which outlives the value\n                      (the compiler proves it: jview_scan) */\n}} vu_jp;\nstatic bool vu_jfail(vu_jp *j, const char *what) {{\n    if (!j->err.len) {{\n        drop_Str(&j->err);\n        j->err = vu_errf(\"%s at byte %lld\", what, (long long)(j->p - j->s));\n    }}\n    return false;\n}}\n/* Puts a field name or a list index in front of the path to the error. Past 200 bytes the outer\n   part is left out (\"...\") so deep data can't make a huge message. */\nstatic void vu_jpath(vu_jp *j, const char *name, int64_t n, int64_t index) {{\n    if (j->path.len >= 200) {{\n        if (j->path.data[0] != '.') {{ vu_str p = {{0}}; vu_jcat(&p, \"...\", 3); vu_str_cat_bytes(&p, j->path.data, j->path.len); drop_Str(&j->path); j->path = p; }}\n        return;\n    }}\n    vu_str p = {{0}};\n    if (name) vu_str_cat_bytes(&p, (const uint8_t *)name, n);\n    else {{ char b[32]; int k = snprintf(b, sizeof b, \"[%lld]\", (long long)index); vu_jcat(&p, b, k); }}\n    if (j->path.len && j->path.data[0] != '[') vu_jcat(&p, \".\", 1);\n    vu_str_cat_bytes(&p, j->path.data, j->path.len);\n    drop_Str(&j->path);\n    j->path = p;\n}}\n/* Whitespace: most calls start on a token (inline, one compare); a run's first two bytes one by one\n   (\": \", \",\\n\"), then 8 spaces at a time (indentation). (Finding the first non-space of a word with\n   a count of trailing zeros measured slower: each step's address waits on the last one's result,\n   where the byte loop runs ahead on prediction. Not inlined measured slower too: the call cost more\n   than it saved, M1, bench/rtscan/jdec 0.61 s against 0.52 s inlined.) */\nstatic inline void vu_jws_run(vu_jp *j) {{\n    const uint8_t *p = j->p, *e = j->end;\n    for (int k = 0; k < 2; k++) {{ if (p >= e || !vu_jisws(*p)) {{ j->p = p; return; }} p++; }}\n    for (uint64_t w; e - p >= 8 && (memcpy(&w, p, 8), w == 0x2020202020202020ULL);) p += 8;\n    while (p < e && vu_jisws(*p)) p++;\n    j->p = p;\n}}\nstatic inline void vu_jws(vu_jp *j) {{\n    if (j->p < j->end && *j->p <= ' ') vu_jws_run(j);\n}}\nstatic bool vu_jword(vu_jp *j, const char *w, size_t n) {{\n    if ((size_t)(j->end - j->p) >= n && memcmp(j->p, w, n) == 0) {{ j->p += n; return true; }}\n    return false;\n}}\n/* Is the next value null? (Then it's read.) */\nstatic bool vu_jnull(vu_jp *j) {{\n    vu_jws(j);\n    return j->p < j->end && *j->p == 'n' && vu_jword(j, \"null\", 4);\n}}\nstatic bool vu_jdec_Bool(vu_jp *j, bool *out) {{\n    vu_jws(j);\n    if (vu_jword(j, \"true\", 4)) {{ *out = true; return true; }}\n    if (vu_jword(j, \"false\", 5)) {{ *out = false; return true; }}\n    return vu_jfail(j, \"expected true or false\");\n}}\n/* The extent of a JSON number: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?; whole says it has no\n   fraction or exponent. */\nstatic bool vu_jnum(vu_jp *j, const uint8_t **a, bool *whole) {{\n    vu_jws(j);\n    const uint8_t *p = j->p, *e = j->end;\n    *a = p;\n    *whole = true;\n    if (p < e && *p == '-') p++;\n    if (p < e && *p == '0') p++;\n    else if (p < e && *p >= '1' && *p <= '9') {{ while (p < e && *p >= '0' && *p <= '9') p++; }}\n    else return vu_jfail(j, \"expected a number\");\n    if (p < e && *p == '.') {{\n        p++;\n        *whole = false;\n        if (!(p < e && *p >= '0' && *p <= '9')) {{ j->p = p; return vu_jfail(j, \"expected a digit after '.'\"); }}\n        while (p < e && *p >= '0' && *p <= '9') p++;\n    }}\n    if (p < e && (*p == 'e' || *p == 'E')) {{\n        p++;\n        *whole = false;\n        if (p < e && (*p == '+' || *p == '-')) p++;\n        if (!(p < e && *p >= '0' && *p <= '9')) {{ j->p = p; return vu_jfail(j, \"expected a digit in the exponent\"); }}\n        while (p < e && *p >= '0' && *p <= '9') p++;\n    }}\n    j->p = p;\n    return true;\n}}\nstatic bool vu_jdec_Int(vu_jp *j, int64_t *out) {{\n    /* Common positive integers need one pass. Leave the cursor on\n       the token for the general scanner on fractions, exponents and long\n       values so their range checks and diagnostic offsets stay identical. */\n    vu_jws(j);\n    const uint8_t *p = j->p, *end = j->end;\n    if (p < end && *p >= '1' && *p <= '9') {{\n        int64_t small = *p++ - '0';\n        while (p < end && *p >= '0' && *p <= '9' && p - j->p < 18)\n            small = small * 10 + (*p++ - '0');\n        if (p == end || *p == ',' || *p == '}}' || *p == ']' || vu_jisws(*p)) {{\n            *out = small;\n            j->p = p;\n            return true;\n        }}\n    }}\n    const uint8_t *a;\n    bool whole;\n    if (!vu_jnum(j, &a, &whole)) return false;\n    if (!whole) {{ j->p = a; return vu_jfail(j, \"expected a whole number\"); }}\n    bool neg = *a == '-';\n    uint64_t v = 0, lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;\n    if (j->p - (a + neg) <= 18) {{   /* (18 digits can't overflow: no check per digit) */\n        for (const uint8_t *q = a + neg; q < j->p; q++) v = v * 10 + (uint64_t)(*q - '0');\n        *out = neg ? (int64_t)(0 - v) : (int64_t)v;\n        return true;\n    }}\n    for (const uint8_t *q = a + neg; q < j->p; q++) {{\n        uint64_t d = (uint64_t)(*q - '0');\n        if (v > (lim - d) / 10) {{ j->p = a; return vu_jfail(j, \"number too large for an Int\"); }}\n        v = v * 10 + d;\n    }}\n    *out = neg ? (int64_t)(0 - v) : (int64_t)v;\n    return true;\n}}\nstatic bool vu_jdec_Byte(vu_jp *j, uint8_t *out) {{\n    const uint8_t *a = j->p;\n    int64_t v;\n    if (!vu_jdec_Int(j, &v)) return false;\n    if (v < 0 || v > 255) {{ j->p = a; vu_jws(j); return vu_jfail(j, \"expected a number from 0 to 255\"); }}\n    *out = (uint8_t)v;\n    return true;\n}}\n/* An Int32 field's value, read into an Int. */\nstatic bool vu_jdec_I32(vu_jp *j, int64_t *out) {{\n    const uint8_t *a = j->p;\n    int64_t v;\n    if (!vu_jdec_Int(j, &v)) return false;\n    if (v != (int64_t)(int32_t)v) {{ j->p = a; vu_jws(j); return vu_jfail(j, \"expected a number from -2147483648 to 2147483647\"); }}\n    *out = v;\n    return true;\n}}\nstatic bool vu_jdec_Float(vu_jp *j, double *out) {{\n    const uint8_t *a;\n    bool whole;\n    if (!vu_jnum(j, &a, &whole)) return false;\n    vu_str view = {{(uint8_t *)a, (int64_t)(j->p - a), 0}}, e = {{0}};\n    if (!vu_parse_float(&view, out, &e)) {{ drop_Str(&e); j->p = a; return vu_jfail(j, \"expected a number\"); }}\n    if (!isfinite(*out)) {{ j->p = a; return vu_jfail(j, \"number too large for a Float\"); }}\n    return true;\n}}\nstatic int vu_jhex4(const uint8_t *p) {{\n    int v = 0;\n    for (int i = 0; i < 4; i++) {{\n        int c = p[i], d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;\n        if (d < 0) return -1;\n        v = v * 16 + d;\n    }}\n    return v;\n}}\nstatic void vu_jutf8(vu_str *o, int cp) {{\n    uint8_t b[4];\n    int n;\n    if (cp < 0x80) {{ b[0] = (uint8_t)cp; n = 1; }}\n    else if (cp < 0x800) {{ b[0] = (uint8_t)(0xC0 | (cp >> 6)); b[1] = (uint8_t)(0x80 | (cp & 0x3F)); n = 2; }}\n    else if (cp < 0x10000) {{ b[0] = (uint8_t)(0xE0 | (cp >> 12)); b[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (uint8_t)(0x80 | (cp & 0x3F)); n = 3; }}\n    else {{ b[0] = (uint8_t)(0xF0 | (cp >> 18)); b[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (uint8_t)(0x80 | (cp & 0x3F)); n = 4; }}\n    vu_str_cat_bytes(o, b, n);\n}}\n/* A string (the opening quote is next): escapes decoded, UTF-8 checked. */\nstatic bool vu_jdec_Str(vu_jp *j, vu_str *out) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '\"') return vu_jfail(j, \"expected a string\");\n    const uint8_t *p = ++j->p, *e = j->end;\n    if (j->views) {{\n        /* (an empty string stays {{0}}, as below: an empty map key is named [0] in an error's path) */\n        const uint8_t *q = p;\n        for (;;) {{\n            q = vu_jplain(q, e);\n            if (q >= e || *q < 0x80) break;\n            size_t k = vu_utf8_len(q, (size_t)(e - q));\n            if (!k) break;\n            q += k;\n        }}\n        if (q < e && *q == '\"' && q > p) {{ *out = (vu_str){{(uint8_t *)p, (int64_t)(q - p), -1}}; j->p = q + 1; return true; }}\n    }}\n    vu_str s = {{0}};\n    for (;;) {{\n        const uint8_t *run = p;\n        p = vu_jplain(p, e);\n#ifdef VU_JWORDS\n        /* Only a fully scanned, unescaped ASCII value. Escapes, UTF-8 and\n           incomplete tokens still use the normal validating decoder. */\n        if (!s.len && run == j->p && p > run && p-run <= 32 && p < e && *p == '\"') {{\n            const char *word = vu_intern_literal(run, p-run);\n            if (word) {{\n                *out = vu_str_lit(word, p-run);\n                j->p = p+1;\n                return true;\n            }}\n        }}\n#endif\n        if (p > run) vu_str_cat_bytes(&s, run, (int64_t)(p - run));\n        if (p >= e) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t c = *p;\n        if (c == '\"') {{ j->p = p + 1; *out = s; return true; }}\n        if (c < 0x20) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"control character in a string\"); }}\n        if (c >= 0x80) {{\n            size_t k = vu_utf8_len(p, (size_t)(e - p));\n            if (!k) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"invalid UTF-8 in a string\"); }}\n            vu_str_cat_bytes(&s, p, (int64_t)k);\n            p += k;\n            continue;\n        }}\n        /* a backslash */\n        if (p + 1 >= e) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t x = p[1];\n        const char *simple = x == '\"' ? \"\\\"\" : x == '\\\\' ? \"\\\\\" : x == '/' ? \"/\" : x == 'n' ? \"\\n\" : x == 't' ? \"\\t\"\n                           : x == 'r' ? \"\\r\" : x == 'b' ? \"\\b\" : x == 'f' ? \"\\f\" : NULL;\n        if (simple) {{ vu_jcat(&s, simple, 1); p += 2; continue; }}\n        if (x != 'u') {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"bad escape in a string\"); }}\n        int cp = e - p >= 6 ? vu_jhex4(p + 2) : -1;\n        if (cp < 0) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"bad \\\\u escape\"); }}\n        p += 6;\n        if (cp >= 0xD800 && cp < 0xDC00) {{\n            int lo = e - p >= 6 && p[0] == '\\\\' && p[1] == 'u' ? vu_jhex4(p + 2) : -1;\n            if (lo < 0xDC00 || lo >= 0xE000) {{ j->p = p - 6; drop_Str(&s); return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);\n            p += 6;\n        }} else if (cp >= 0xDC00 && cp < 0xE000) {{ j->p = p - 6; drop_Str(&s); return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n        vu_jutf8(&s, cp);\n    }}\n}}\n/* Checks a string as vu_jdec_Str reads it (the same errors at the same bytes), keeping nothing: for\n   values the program never reads (a field it has no use for, an unknown key). */\nstatic bool vu_jchk_Str(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '\"') return vu_jfail(j, \"expected a string\");\n    const uint8_t *p = ++j->p, *e = j->end;\n    for (;;) {{\n        p = vu_jplain(p, e);\n        if (p >= e) {{ j->p = p; return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t c = *p;\n        if (c == '\"') {{ j->p = p + 1; return true; }}\n        if (c < 0x20) {{ j->p = p; return vu_jfail(j, \"control character in a string\"); }}\n        if (c >= 0x80) {{\n            size_t k = vu_utf8_len(p, (size_t)(e - p));\n            if (!k) {{ j->p = p; return vu_jfail(j, \"invalid UTF-8 in a string\"); }}\n            p += k;\n            continue;\n        }}\n        if (p + 1 >= e) {{ j->p = p; return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t x = p[1];\n        if (x == '\"' || x == '\\\\' || x == '/' || x == 'n' || x == 't' || x == 'r' || x == 'b' || x == 'f') {{ p += 2; continue; }}\n        if (x != 'u') {{ j->p = p; return vu_jfail(j, \"bad escape in a string\"); }}\n        int cp = e - p >= 6 ? vu_jhex4(p + 2) : -1;\n        if (cp < 0) {{ j->p = p; return vu_jfail(j, \"bad \\\\u escape\"); }}\n        p += 6;\n        if (cp >= 0xD800 && cp < 0xDC00) {{\n            int lo = e - p >= 6 && p[0] == '\\\\' && p[1] == 'u' ? vu_jhex4(p + 2) : -1;\n            if (lo < 0xDC00 || lo >= 0xE000) {{ j->p = p - 6; return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n            p += 6;\n        }} else if (cp >= 0xDC00 && cp < 0xE000) {{ j->p = p - 6; return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n    }}\n}}\n/* The other plain values, checked the same way */\nstatic bool vu_jchk_Int(vu_jp *j) {{ int64_t v; return vu_jdec_Int(j, &v); }}\nstatic bool vu_jchk_I32(vu_jp *j) {{ int64_t v; return vu_jdec_I32(j, &v); }}\nstatic bool vu_jchk_Byte(vu_jp *j) {{ uint8_t v; return vu_jdec_Byte(j, &v); }}\nstatic bool vu_jchk_Bool(vu_jp *j) {{ bool v; return vu_jdec_Bool(j, &v); }}\nstatic bool vu_jchk_Float(vu_jp *j) {{ double v; return vu_jdec_Float(j, &v); }}\nstatic bool vu_jdeeper(vu_jp *j) {{\n    if (++j->depth > VU_JSON_DEPTH) return vu_jfail(j, \"nested deeper than 1000 levels\");\n    return true;\n}}\n/* Arrays: begin reads '['; next says whether a value follows (1), the array ended (0), or it's malformed (-1). */\nstatic bool vu_jarr_begin(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '[') return vu_jfail(j, \"expected a list\");\n    j->p++;\n    return vu_jdeeper(j);\n}}\nstatic int vu_jarr_next(vu_jp *j, bool first) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == ']') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or ']'\"); return -1; }}\n        j->p++;\n    }}\n    return 1;\n}}\n/* Objects: next reads a key and its ':' (1), the end '}}' (0), or fails (-1). */\nstatic bool vu_jobj_begin(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, \"expected an object\");\n    j->p++;\n    return vu_jdeeper(j);\n}}\nstatic int vu_jobj_next(vu_jp *j, bool first, vu_str *key) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n        j->p++;\n        vu_jws(j);\n    }}\n    if (!vu_jdec_Str(j, key)) return -1;\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != ':') {{ drop_Str(key); vu_jfail(j, \"expected ':'\"); return -1; }}\n    j->p++;\n    return 1;\n}}\n/* vu_jobj_next for a struct's or an enum's fields, whose names are only compared: a name without\n   escapes (almost every one) is a view into the text, not a copy (dropping it frees nothing). */\nstatic int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n        j->p++;\n        vu_jws(j);\n    }}\n    const uint8_t *q = j->p;\n    if (q < j->end && *q == '\"') q = vu_jplain(q + 1, j->end);\n    if (q < j->end && *q == '\"') {{\n        *key = (vu_str){{(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1}};\n        j->p = q + 1;\n    }} else if (!vu_jdec_Str(j, key)) return -1;\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != ':') {{ drop_Str(key); vu_jfail(j, \"expected ':'\"); return -1; }}\n    j->p++;\n    return 1;\n}}\nstatic bool vu_jkey(const vu_str *k, const char *name, int64_t n) {{ return k->len == n && memcmp(k->data, name, (size_t)n) == 0; }}\n/* vu_jobj_key for an object whose keys are only checked (a skipped value): 1 when a key and its ':'\n   were read, 0 at the end '}}', -1 on an error. */\nstatic int vu_jobj_skipkey(vu_jp *j, bool first) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n        j->p++;\n        vu_jws(j);\n    }}\n    if (!vu_jchk_Str(j)) return -1;\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != ':') {{ vu_jfail(j, \"expected ':'\"); return -1; }}\n    j->p++;\n    return 1;\n}}\n/* Skips any value (a field the type doesn't have, or one the program never reads), checking it as\n   reading it would but building nothing. */\nstatic bool vu_jskip(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end) return vu_jfail(j, \"expected a value\");\n    uint8_t c = *j->p;\n    if (c == '\"') return vu_jchk_Str(j);\n    if (c == 't' || c == 'f') {{ bool b; return vu_jdec_Bool(j, &b); }}\n    if (c == 'n') {{ if (vu_jnull(j)) return true; return vu_jfail(j, \"expected a value\"); }}\n    if (c == '[') {{\n        if (!vu_jarr_begin(j)) return false;\n        for (bool first = true;; first = false) {{\n            int r = vu_jarr_next(j, first);\n            if (r <= 0) return r == 0;\n            if (!vu_jskip(j)) return false;\n        }}\n    }}\n    if (c == '{{') {{\n        if (!vu_jobj_begin(j)) return false;\n        for (bool first = true;; first = false) {{\n            int r = vu_jobj_skipkey(j, first);\n            if (r <= 0) return r == 0;\n            if (!vu_jskip(j)) return false;\n        }}\n    }}\n    const uint8_t *a;\n    bool whole;\n    return vu_jnum(j, &a, &whole);\n}}\n/* After the whole value: only whitespace may follow. Then the error, if any, gets its path. */\nstatic bool vu_jdone(vu_jp *j, bool ok, vu_str *err) {{\n    if (ok) {{\n        vu_jws(j);\n        if (j->p != j->end) ok = vu_jfail(j, \"extra data after the JSON value\");\n    }}\n    if (!ok) {{\n        if (j->path.len) {{\n            vu_str m = {{0}};\n            vu_str_cat_bytes(&m, j->path.data, j->path.len);\n            vu_jcat(&m, \": \", 2);\n            vu_str_cat_bytes(&m, j->err.data, j->err.len);\n            drop_Str(&j->err);\n            *err = m;\n        }} else *err = j->err;\n        j->err = (vu_str){{0}};\n    }}\n    drop_Str(&j->path);\n    return ok;\n}}\n\n/* A conservative subset of the typed decoder. Leave every other spelling\n   and every diagnostic to the full decoder. No partial sum escapes. */\nstatic inline __attribute__((always_inline)) bool vu_bulk_int(const uint8_t **cursor, const uint8_t *end, int64_t *out) {{\n    const uint8_t *p = *cursor;\n    bool neg = p < end && *p == '-';\n    p += neg;\n    if (p == end || (unsigned)(*p - '0') > 9) return false;\n    int64_t v = *p++ - '0';\n    if (v) {{\n        const uint8_t *first = p;\n        while (p < end && (unsigned)(*p - '0') <= 9) {{\n            if (p - first >= 17) return false;\n            v = v * 10 + (*p++ - '0');\n        }}\n    }}\n    *out = neg ? -v : v;\n    *cursor = p;\n    return true;\n}}\n\nstatic inline __attribute__((always_inline)) bool vu_bulk_token(const uint8_t **cursor, const uint8_t *end, const char *key, size_t len) {{\n    if ((size_t)(end - *cursor) < len || memcmp(*cursor, key, len)) return false;\n    *cursor += len;\n    return true;\n}}\n\nstatic inline __attribute__((always_inline)) bool vu_bulk_ascii(const uint8_t **cursor, const uint8_t *end) {{\n    const uint8_t *p = *cursor;\n    if (p == end || *p++ != '\"') return false;\n    while (p < end && *p != '\"') {{\n        if (*p < 32 || *p >= 128 || *p == '\\\\') return false;\n        ++p;\n    }}\n    if (p == end) return false;\n    *cursor = p + 1;\n    return true;\n}}\n\n/* ROW contains one checked read per field, in declaration order. */\n#define VU_BULK_JSON(TEXT, OUT, ROW) ({{ \\\n    vu_str vu_src = (TEXT); \\\n    bool vu_ok = false; \\\n    if (vu_src.len >= 32 && vu_src.data[0] == '[') {{ \\\n        const uint8_t *vu_p = vu_src.data + 1, *vu_json_end = vu_src.data + vu_src.len; \\\n        int64_t vu_sum = (OUT), vu_v = 0; \\\n        while ((ROW) && vu_p < vu_json_end && !__builtin_add_overflow(vu_sum, vu_v, &vu_sum)) {{ \\\n            if (*vu_p == ']') {{ \\\n                if (vu_p + 1 == vu_json_end) {{ (OUT) = vu_sum; vu_ok = true; }} \\\n                break; \\\n            }} \\\n            if (*vu_p++ != ',') break; \\\n        }} \\\n    }} \\\n    vu_ok; \\\n}})\n"
+  s += "/* JSON for to_json and from_json: string escaping for the encoder, and the decoder's scanner. The\n   code for each type (vu_jenc_T, vu_jdec_T) is generated; these handle the plain values. */\n/* (inline: most pieces are a few bytes and fit in what the output already has) */\nstatic inline void vu_jcat(vu_str *o, const char *s, int64_t n) {{\n    if (__builtin_expect(o->cap - o->len >= n, 1)) {{ memcpy(o->data + o->len, s, (size_t)n); o->len += n; }}\n    else vu_str_cat_bytes(o, (const uint8_t *)s, n);\n}}\nstatic inline bool vu_jisws(uint8_t c) {{ return c == ' ' || c == '\\n' || c == '\\r' || c == '\\t'; }}\n/* The end of the run of plain bytes in a string from p (printable ASCII but '\"' and '\\\\'): the scan\n   every string, key and skipped value goes through, and to_json's escaping. 8 bytes at a time in a\n   register, with the usual has-a-zero-byte trick (its lowest flagged byte is exact). NEON measured\n   slower (M1: 30% fewer instructions, 35% more time: each 16-byte step waits on moving its result back\n   to a general register, and JSON's runs are mostly shorter than 16 bytes). */\nstatic inline const uint8_t *vu_jplain(const uint8_t *p, const uint8_t *e) {{\n#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__\n    const uint64_t L = 0x0101010101010101ULL, H = 0x8080808080808080ULL;\n    while (e - p >= 8) {{\n        uint64_t w, q, b;\n        memcpy(&w, p, 8);\n        q = w ^ (0x22 * L);\n        b = w ^ (0x5C * L);\n        uint64_t m = (((w - 0x20 * L) & ~w) | w | ((q - L) & ~q) | ((b - L) & ~b)) & H;\n        if (m) return p + (__builtin_ctzll(m) >> 3);\n        p += 8;\n    }}\n#endif\n    while (p < e && *p >= 0x20 && *p != '\"' && *p != '\\\\' && *p < 0x80) p++;\n    return p;\n}}\n/* A JSON string: quotes, backslashes and control characters escaped; bytes that aren't UTF-8 become U+FFFD. */\nstatic void vu_jenc_bytes(vu_str *o, const uint8_t *s, int64_t n) {{\n    static const char hex[] = \"0123456789abcdef\";\n    vu_str_reserve(o, n + 2);\n    vu_jcat(o, \"\\\"\", 1);\n    int64_t i = 0, run = 0;\n    while (i < n) {{\n        i = vu_jplain(s + i, s + n) - s;\n        if (i >= n) break;\n        uint8_t c = s[i];\n        if (i > run) vu_str_cat_bytes(o, s + run, i - run);\n        if (c == '\"' || c == '\\\\') {{ char e[2] = {{'\\\\', (char)c}}; vu_jcat(o, e, 2); i++; }}\n        else if (c < 0x20) {{\n            const char *sh = c == '\\n' ? \"\\\\n\" : c == '\\t' ? \"\\\\t\" : c == '\\r' ? \"\\\\r\" : c == '\\b' ? \"\\\\b\" : c == '\\f' ? \"\\\\f\" : NULL;\n            if (sh) vu_jcat(o, sh, 2);\n            else {{ char e[6] = {{'\\\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]}}; vu_jcat(o, e, 6); }}\n            i++;\n        }} else {{\n            size_t k = vu_utf8_len(s + i, (size_t)(n - i));\n            if (!k) {{ vu_jcat(o, \"\\\\ufffd\", 6); i++; }}\n            else {{ vu_str_cat_bytes(o, s + i, (int64_t)k); i += (int64_t)k; }}\n        }}\n        run = i;\n    }}\n    if (i > run) vu_str_cat_bytes(o, s + run, i - run);\n    vu_jcat(o, \"\\\"\", 1);\n}}\nstatic void vu_jenc_Str(vu_str *o, const vu_str *v) {{ vu_jenc_bytes(o, v->data, v->len); }}\nstatic void vu_jenc_Int(vu_str *o, const int64_t *v) {{\n    char b[24], *p = b + sizeof b;\n    unsigned long long u = *v < 0 ? 0ULL - (unsigned long long)*v : (unsigned long long)*v;\n    p = vu_utoa(p, u);\n    if (*v < 0) *--p = '-';\n    vu_jcat(o, p, (int64_t)(b + sizeof b - p));\n}}\nstatic void vu_jenc_Byte(vu_str *o, const uint8_t *v) {{ int64_t x = *v; vu_jenc_Int(o, &x); }}\nstatic void vu_jenc_Bool(vu_str *o, const bool *v) {{ if (*v) vu_jcat(o, \"true\", 4); else vu_jcat(o, \"false\", 5); }}\n/* NaN and the infinities have no JSON form: they become null, as in JavaScript. */\nstatic void vu_jenc_Float(vu_str *o, const double *v) {{\n    if (!isfinite(*v)) {{ vu_jcat(o, \"null\", 4); return; }}\n    vu_str_cat_float(o, *v);\n}}\n#define VU_JSON_DEPTH 1000\ntypedef struct {{\n    const uint8_t *s, *p, *end;\n    int depth;\n    vu_str err;    /* what went wrong, and where */\n    vu_str path;   /* where in the value: items[3].qty (built as the decoders return) */\n    bool views;    /* a string with no escapes may be a view of the text, which outlives the value\n                      (the compiler proves it: jview_scan) */\n}} vu_jp;\nstatic bool vu_jfail(vu_jp *j, const char *what) {{\n    if (!j->err.len) {{\n        drop_Str(&j->err);\n        j->err = vu_errf(\"%s at byte %lld\", what, (long long)(j->p - j->s));\n    }}\n    return false;\n}}\n/* Puts a field name or a list index in front of the path to the error. Past 200 bytes the outer\n   part is left out (\"...\") so deep data can't make a huge message. */\nstatic void vu_jpath(vu_jp *j, const char *name, int64_t n, int64_t index) {{\n    if (j->path.len >= 200) {{\n        if (j->path.data[0] != '.') {{ vu_str p = {{0}}; vu_jcat(&p, \"...\", 3); vu_str_cat_bytes(&p, j->path.data, j->path.len); drop_Str(&j->path); j->path = p; }}\n        return;\n    }}\n    vu_str p = {{0}};\n    if (name) vu_str_cat_bytes(&p, (const uint8_t *)name, n);\n    else {{ char b[32]; int k = snprintf(b, sizeof b, \"[%lld]\", (long long)index); vu_jcat(&p, b, k); }}\n    if (j->path.len && j->path.data[0] != '[') vu_jcat(&p, \".\", 1);\n    vu_str_cat_bytes(&p, j->path.data, j->path.len);\n    drop_Str(&j->path);\n    j->path = p;\n}}\n/* Whitespace: most calls start on a token (inline, one compare); a run's first two bytes one by one\n   (\": \", \",\\n\"), then 8 spaces at a time (indentation). (Finding the first non-space of a word with\n   a count of trailing zeros measured slower: each step's address waits on the last one's result,\n   where the byte loop runs ahead on prediction. Not inlined measured slower too: the call cost more\n   than it saved, M1, bench/rtscan/jdec 0.61 s against 0.52 s inlined.) */\nstatic inline void vu_jws_run(vu_jp *j) {{\n    const uint8_t *p = j->p, *e = j->end;\n    for (int k = 0; k < 2; k++) {{ if (p >= e || !vu_jisws(*p)) {{ j->p = p; return; }} p++; }}\n    for (uint64_t w; e - p >= 8 && (memcpy(&w, p, 8), w == 0x2020202020202020ULL);) p += 8;\n    while (p < e && vu_jisws(*p)) p++;\n    j->p = p;\n}}\nstatic inline void vu_jws(vu_jp *j) {{\n    if (j->p < j->end && *j->p <= ' ') vu_jws_run(j);\n}}\nstatic bool vu_jword(vu_jp *j, const char *w, size_t n) {{\n    if ((size_t)(j->end - j->p) >= n && memcmp(j->p, w, n) == 0) {{ j->p += n; return true; }}\n    return false;\n}}\n/* Is the next value null? (Then it's read.) */\nstatic bool vu_jnull(vu_jp *j) {{\n    vu_jws(j);\n    return j->p < j->end && *j->p == 'n' && vu_jword(j, \"null\", 4);\n}}\nstatic bool vu_jdec_Bool(vu_jp *j, bool *out) {{\n    vu_jws(j);\n    if (vu_jword(j, \"true\", 4)) {{ *out = true; return true; }}\n    if (vu_jword(j, \"false\", 5)) {{ *out = false; return true; }}\n    return vu_jfail(j, \"expected true or false\");\n}}\n/* The extent of a JSON number: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?; whole says it has no\n   fraction or exponent. */\nstatic bool vu_jnum(vu_jp *j, const uint8_t **a, bool *whole) {{\n    vu_jws(j);\n    const uint8_t *p = j->p, *e = j->end;\n    *a = p;\n    *whole = true;\n    if (p < e && *p == '-') p++;\n    if (p < e && *p == '0') p++;\n    else if (p < e && *p >= '1' && *p <= '9') {{ while (p < e && *p >= '0' && *p <= '9') p++; }}\n    else return vu_jfail(j, \"expected a number\");\n    if (p < e && *p == '.') {{\n        p++;\n        *whole = false;\n        if (!(p < e && *p >= '0' && *p <= '9')) {{ j->p = p; return vu_jfail(j, \"expected a digit after '.'\"); }}\n        while (p < e && *p >= '0' && *p <= '9') p++;\n    }}\n    if (p < e && (*p == 'e' || *p == 'E')) {{\n        p++;\n        *whole = false;\n        if (p < e && (*p == '+' || *p == '-')) p++;\n        if (!(p < e && *p >= '0' && *p <= '9')) {{ j->p = p; return vu_jfail(j, \"expected a digit in the exponent\"); }}\n        while (p < e && *p >= '0' && *p <= '9') p++;\n    }}\n    j->p = p;\n    return true;\n}}\nstatic bool vu_jdec_Int(vu_jp *j, int64_t *out) {{\n    /* Common positive integers need one pass. Leave the cursor on\n       the token for the general scanner on fractions, exponents and long\n       values so their range checks and diagnostic offsets stay identical. */\n    vu_jws(j);\n    const uint8_t *p = j->p, *end = j->end;\n    if (p < end && *p >= '1' && *p <= '9') {{\n        int64_t small = *p++ - '0';\n        while (p < end && *p >= '0' && *p <= '9' && p - j->p < 18)\n            small = small * 10 + (*p++ - '0');\n        if (p == end || *p == ',' || *p == '}}' || *p == ']' || vu_jisws(*p)) {{\n            *out = small;\n            j->p = p;\n            return true;\n        }}\n    }}\n    const uint8_t *a;\n    bool whole;\n    if (!vu_jnum(j, &a, &whole)) return false;\n    if (!whole) {{ j->p = a; return vu_jfail(j, \"expected a whole number\"); }}\n    bool neg = *a == '-';\n    uint64_t v = 0, lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;\n    if (j->p - (a + neg) <= 18) {{   /* (18 digits can't overflow: no check per digit) */\n        for (const uint8_t *q = a + neg; q < j->p; q++) v = v * 10 + (uint64_t)(*q - '0');\n        *out = neg ? (int64_t)(0 - v) : (int64_t)v;\n        return true;\n    }}\n    for (const uint8_t *q = a + neg; q < j->p; q++) {{\n        uint64_t d = (uint64_t)(*q - '0');\n        if (v > (lim - d) / 10) {{ j->p = a; return vu_jfail(j, \"number too large for an Int\"); }}\n        v = v * 10 + d;\n    }}\n    *out = neg ? (int64_t)(0 - v) : (int64_t)v;\n    return true;\n}}\nstatic bool vu_jdec_Byte(vu_jp *j, uint8_t *out) {{\n    const uint8_t *a = j->p;\n    int64_t v;\n    if (!vu_jdec_Int(j, &v)) return false;\n    if (v < 0 || v > 255) {{ j->p = a; vu_jws(j); return vu_jfail(j, \"expected a number from 0 to 255\"); }}\n    *out = (uint8_t)v;\n    return true;\n}}\n/* An Int32 field's value, read into an Int. */\nstatic bool vu_jdec_I32(vu_jp *j, int64_t *out) {{\n    const uint8_t *a = j->p;\n    int64_t v;\n    if (!vu_jdec_Int(j, &v)) return false;\n    if (v != (int64_t)(int32_t)v) {{ j->p = a; vu_jws(j); return vu_jfail(j, \"expected a number from -2147483648 to 2147483647\"); }}\n    *out = v;\n    return true;\n}}\nstatic bool vu_jdec_Float(vu_jp *j, double *out) {{\n    const uint8_t *a;\n    bool whole;\n    if (!vu_jnum(j, &a, &whole)) return false;\n    vu_str view = {{(uint8_t *)a, (int64_t)(j->p - a), 0}}, e = {{0}};\n    if (!vu_parse_float(&view, out, &e)) {{ drop_Str(&e); j->p = a; return vu_jfail(j, \"expected a number\"); }}\n    if (!isfinite(*out)) {{ j->p = a; return vu_jfail(j, \"number too large for a Float\"); }}\n    return true;\n}}\nstatic int vu_jhex4(const uint8_t *p) {{\n    int v = 0;\n    for (int i = 0; i < 4; i++) {{\n        int c = p[i], d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;\n        if (d < 0) return -1;\n        v = v * 16 + d;\n    }}\n    return v;\n}}\nstatic void vu_jutf8(vu_str *o, int cp) {{\n    uint8_t b[4];\n    int n;\n    if (cp < 0x80) {{ b[0] = (uint8_t)cp; n = 1; }}\n    else if (cp < 0x800) {{ b[0] = (uint8_t)(0xC0 | (cp >> 6)); b[1] = (uint8_t)(0x80 | (cp & 0x3F)); n = 2; }}\n    else if (cp < 0x10000) {{ b[0] = (uint8_t)(0xE0 | (cp >> 12)); b[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (uint8_t)(0x80 | (cp & 0x3F)); n = 3; }}\n    else {{ b[0] = (uint8_t)(0xF0 | (cp >> 18)); b[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (uint8_t)(0x80 | (cp & 0x3F)); n = 4; }}\n    vu_str_cat_bytes(o, b, n);\n}}\n/* A string (the opening quote is next): escapes decoded, UTF-8 checked. */\nstatic bool vu_jdec_Str(vu_jp *j, vu_str *out) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '\"') return vu_jfail(j, \"expected a string\");\n    const uint8_t *p = ++j->p, *e = j->end;\n    if (j->views) {{\n        /* (an empty string stays {{0}}, as below: an empty map key is named [0] in an error's path) */\n        const uint8_t *q = p;\n        for (;;) {{\n            q = vu_jplain(q, e);\n            if (q >= e || *q < 0x80) break;\n            size_t k = vu_utf8_len(q, (size_t)(e - q));\n            if (!k) break;\n            q += k;\n        }}\n        if (q < e && *q == '\"' && q > p) {{ *out = (vu_str){{(uint8_t *)p, (int64_t)(q - p), -1}}; j->p = q + 1; return true; }}\n    }}\n    vu_str s = {{0}};\n    for (;;) {{\n        const uint8_t *run = p;\n        p = vu_jplain(p, e);\n#ifdef VU_JWORDS\n        /* Only a fully scanned, unescaped ASCII value. Escapes, UTF-8 and\n           incomplete tokens still use the normal validating decoder. */\n        if (!s.len && run == j->p && p > run && p-run <= 32 && p < e && *p == '\"') {{\n            const char *word = vu_intern_literal(run, p-run);\n            if (word) {{\n                *out = vu_str_lit(word, p-run);\n                j->p = p+1;\n                return true;\n            }}\n        }}\n#endif\n        if (p > run) vu_str_cat_bytes(&s, run, (int64_t)(p - run));\n        if (p >= e) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t c = *p;\n        if (c == '\"') {{ j->p = p + 1; *out = s; return true; }}\n        if (c < 0x20) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"control character in a string\"); }}\n        if (c >= 0x80) {{\n            size_t k = vu_utf8_len(p, (size_t)(e - p));\n            if (!k) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"invalid UTF-8 in a string\"); }}\n            vu_str_cat_bytes(&s, p, (int64_t)k);\n            p += k;\n            continue;\n        }}\n        /* a backslash */\n        if (p + 1 >= e) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t x = p[1];\n        const char *simple = x == '\"' ? \"\\\"\" : x == '\\\\' ? \"\\\\\" : x == '/' ? \"/\" : x == 'n' ? \"\\n\" : x == 't' ? \"\\t\"\n                           : x == 'r' ? \"\\r\" : x == 'b' ? \"\\b\" : x == 'f' ? \"\\f\" : NULL;\n        if (simple) {{ vu_jcat(&s, simple, 1); p += 2; continue; }}\n        if (x != 'u') {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"bad escape in a string\"); }}\n        int cp = e - p >= 6 ? vu_jhex4(p + 2) : -1;\n        if (cp < 0) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"bad \\\\u escape\"); }}\n        p += 6;\n        if (cp >= 0xD800 && cp < 0xDC00) {{\n            int lo = e - p >= 6 && p[0] == '\\\\' && p[1] == 'u' ? vu_jhex4(p + 2) : -1;\n            if (lo < 0xDC00 || lo >= 0xE000) {{ j->p = p - 6; drop_Str(&s); return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);\n            p += 6;\n        }} else if (cp >= 0xDC00 && cp < 0xE000) {{ j->p = p - 6; drop_Str(&s); return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n        vu_jutf8(&s, cp);\n    }}\n}}\n/* Checks a string as vu_jdec_Str reads it (the same errors at the same bytes), keeping nothing: for\n   values the program never reads (a field it has no use for, an unknown key). */\nstatic bool vu_jchk_Str(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '\"') return vu_jfail(j, \"expected a string\");\n    const uint8_t *p = ++j->p, *e = j->end;\n    for (;;) {{\n        p = vu_jplain(p, e);\n        if (p >= e) {{ j->p = p; return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t c = *p;\n        if (c == '\"') {{ j->p = p + 1; return true; }}\n        if (c < 0x20) {{ j->p = p; return vu_jfail(j, \"control character in a string\"); }}\n        if (c >= 0x80) {{\n            size_t k = vu_utf8_len(p, (size_t)(e - p));\n            if (!k) {{ j->p = p; return vu_jfail(j, \"invalid UTF-8 in a string\"); }}\n            p += k;\n            continue;\n        }}\n        if (p + 1 >= e) {{ j->p = p; return vu_jfail(j, \"unterminated string\"); }}\n        uint8_t x = p[1];\n        if (x == '\"' || x == '\\\\' || x == '/' || x == 'n' || x == 't' || x == 'r' || x == 'b' || x == 'f') {{ p += 2; continue; }}\n        if (x != 'u') {{ j->p = p; return vu_jfail(j, \"bad escape in a string\"); }}\n        int cp = e - p >= 6 ? vu_jhex4(p + 2) : -1;\n        if (cp < 0) {{ j->p = p; return vu_jfail(j, \"bad \\\\u escape\"); }}\n        p += 6;\n        if (cp >= 0xD800 && cp < 0xDC00) {{\n            int lo = e - p >= 6 && p[0] == '\\\\' && p[1] == 'u' ? vu_jhex4(p + 2) : -1;\n            if (lo < 0xDC00 || lo >= 0xE000) {{ j->p = p - 6; return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n            p += 6;\n        }} else if (cp >= 0xDC00 && cp < 0xE000) {{ j->p = p - 6; return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n    }}\n}}\n/* The other plain values, checked the same way */\nstatic bool vu_jchk_Int(vu_jp *j) {{ int64_t v; return vu_jdec_Int(j, &v); }}\nstatic bool vu_jchk_I32(vu_jp *j) {{ int64_t v; return vu_jdec_I32(j, &v); }}\nstatic bool vu_jchk_Byte(vu_jp *j) {{ uint8_t v; return vu_jdec_Byte(j, &v); }}\nstatic bool vu_jchk_Bool(vu_jp *j) {{ bool v; return vu_jdec_Bool(j, &v); }}\nstatic bool vu_jchk_Float(vu_jp *j) {{ double v; return vu_jdec_Float(j, &v); }}\nstatic bool vu_jdeeper(vu_jp *j) {{\n    if (++j->depth > VU_JSON_DEPTH) return vu_jfail(j, \"nested deeper than 1000 levels\");\n    return true;\n}}\n/* Arrays: begin reads '['; next says whether a value follows (1), the array ended (0), or it's malformed (-1). */\nstatic bool vu_jarr_begin(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '[') return vu_jfail(j, \"expected a list\");\n    j->p++;\n    return vu_jdeeper(j);\n}}\nstatic int vu_jarr_next(vu_jp *j, bool first) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == ']') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or ']'\"); return -1; }}\n        j->p++;\n    }}\n    return 1;\n}}\n/* Objects: next reads a key and its ':' (1), the end '}}' (0), or fails (-1). */\nstatic bool vu_jobj_begin(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, \"expected an object\");\n    j->p++;\n    return vu_jdeeper(j);\n}}\nstatic int vu_jobj_next(vu_jp *j, bool first, vu_str *key) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n        j->p++;\n        vu_jws(j);\n    }}\n    if (!vu_jdec_Str(j, key)) return -1;\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != ':') {{ drop_Str(key); vu_jfail(j, \"expected ':'\"); return -1; }}\n    j->p++;\n    return 1;\n}}\n/* vu_jobj_next for a struct's or an enum's fields, whose names are only compared: a name without\n   escapes (almost every one) is a view into the text, not a copy (dropping it frees nothing). */\nstatic int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n        j->p++;\n        vu_jws(j);\n    }}\n    const uint8_t *q = j->p;\n    if (q < j->end && *q == '\"') q = vu_jplain(q + 1, j->end);\n    if (q < j->end && *q == '\"') {{\n        *key = (vu_str){{(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1}};\n        j->p = q + 1;\n    }} else if (!vu_jdec_Str(j, key)) return -1;\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != ':') {{ drop_Str(key); vu_jfail(j, \"expected ':'\"); return -1; }}\n    j->p++;\n    return 1;\n}}\nstatic bool vu_jkey(const vu_str *k, const char *name, int64_t n) {{ return k->len == n && memcmp(k->data, name, (size_t)n) == 0; }}\n/* vu_jobj_key for an object whose keys are only checked (a skipped value): 1 when a key and its ':'\n   were read, 0 at the end '}}', -1 on an error. */\nstatic int vu_jobj_skipkey(vu_jp *j, bool first) {{\n    vu_jws(j);\n    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n    if (!first) {{\n        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n        j->p++;\n        vu_jws(j);\n    }}\n    if (!vu_jchk_Str(j)) return -1;\n    vu_jws(j);\n    if (j->p >= j->end || *j->p != ':') {{ vu_jfail(j, \"expected ':'\"); return -1; }}\n    j->p++;\n    return 1;\n}}\n/* Skips any value (a field the type doesn't have, or one the program never reads), checking it as\n   reading it would but building nothing. */\nstatic bool vu_jskip(vu_jp *j) {{\n    vu_jws(j);\n    if (j->p >= j->end) return vu_jfail(j, \"expected a value\");\n    uint8_t c = *j->p;\n    if (c == '\"') return vu_jchk_Str(j);\n    if (c == 't' || c == 'f') {{ bool b; return vu_jdec_Bool(j, &b); }}\n    if (c == 'n') {{ if (vu_jnull(j)) return true; return vu_jfail(j, \"expected a value\"); }}\n    if (c == '[') {{\n        if (!vu_jarr_begin(j)) return false;\n        for (bool first = true;; first = false) {{\n            int r = vu_jarr_next(j, first);\n            if (r <= 0) return r == 0;\n            if (!vu_jskip(j)) return false;\n        }}\n    }}\n    if (c == '{{') {{\n        if (!vu_jobj_begin(j)) return false;\n        for (bool first = true;; first = false) {{\n            int r = vu_jobj_skipkey(j, first);\n            if (r <= 0) return r == 0;\n            if (!vu_jskip(j)) return false;\n        }}\n    }}\n    const uint8_t *a;\n    bool whole;\n    return vu_jnum(j, &a, &whole);\n}}\n/* After the whole value: only whitespace may follow. Then the error, if any, gets its path. */\nstatic bool vu_jdone(vu_jp *j, bool ok, vu_str *err) {{\n    if (ok) {{\n        vu_jws(j);\n        if (j->p != j->end) ok = vu_jfail(j, \"extra data after the JSON value\");\n    }}\n    if (!ok) {{\n        if (j->path.len) {{\n            vu_str m = {{0}};\n            vu_str_cat_bytes(&m, j->path.data, j->path.len);\n            vu_jcat(&m, \": \", 2);\n            vu_str_cat_bytes(&m, j->err.data, j->err.len);\n            drop_Str(&j->err);\n            *err = m;\n        }} else *err = j->err;\n        j->err = (vu_str){{0}};\n    }}\n    drop_Str(&j->path);\n    return ok;\n}}\n\n/* A conservative subset of the typed decoder. Leave every other spelling\n   and every diagnostic to the full decoder. No partial sum escapes. */\nstatic inline __attribute__((always_inline)) bool vu_bulk_int(const uint8_t **cursor, const uint8_t *end, int64_t *out) {{\n    const uint8_t *p = *cursor;\n    bool neg = p < end && *p == '-';\n    p += neg;\n    if (p == end || (unsigned)(*p - '0') > 9) return false;\n    int64_t v = *p++ - '0';\n    if (v) {{\n        const uint8_t *first = p;\n        while (p < end && (unsigned)(*p - '0') <= 9) {{\n            if (p - first >= 17) return false;\n            v = v * 10 + (*p++ - '0');\n        }}\n    }}\n    *out = neg ? -v : v;\n    *cursor = p;\n    return true;\n}}\n\nstatic inline const uint8_t *vu_bulk_ws(const uint8_t *p, const uint8_t *end) {{\n    while (p < end && *p <= 32 && vu_jisws(*p)) ++p;\n    return p;\n}}\n\n/* The compact spelling is one constant-width comparison. A field token\n   includes its leading '{{' or ',' and trailing colon. Never skip inside a key. */\nstatic inline __attribute__((always_inline)) bool vu_bulk_token(const uint8_t **cursor, const uint8_t *end, const char *key, size_t len) {{\n    const uint8_t *p = *cursor;\n    if ((size_t)(end - p) >= len && !memcmp(p, key, len)) {{\n        p += len;\n    }} else {{\n        p = vu_bulk_ws(p, end);\n        if (p == end || *p++ != (uint8_t)key[0]) return false;\n        if (len > 1) {{\n            p = vu_bulk_ws(p, end);\n            if ((size_t)(end - p) < len - 2 || memcmp(p, key + 1, len - 2)) return false;\n            p = vu_bulk_ws(p + len - 2, end);\n            if (p == end || *p++ != ':') return false;\n        }}\n    }}\n    *cursor = len == 1 ? p : vu_bulk_ws(p, end);\n    return true;\n}}\n\n/* A nontrivial unused string can still be validated without decoding\n   the rest of the array. Escaped grouping keys need the full decoder. */\nstatic __attribute__((noinline)) bool vu_bulk_check_str(const uint8_t **cursor, const uint8_t *end) {{\n    vu_jp j = {{.s = *cursor, .p = *cursor, .end = end}};\n    bool ok = vu_jchk_Str(&j);\n    if (ok) *cursor = j.p;\n    drop_Str(&j.err);\n    return ok;\n}}\n\nstatic inline __attribute__((always_inline)) bool vu_bulk_str(const uint8_t **cursor, const uint8_t *end, vu_str *key) {{\n    const uint8_t *p = *cursor;\n    if (p == end || *p++ != '\"') return false;\n    const uint8_t *start = p;\n    p = vu_jplain(p, end);\n    if (p == end || *p != '\"') return !key && vu_bulk_check_str(cursor, end);\n    if (key) *key = (vu_str){{(uint8_t *)start, p - start, -1}};\n    *cursor = p + 1;\n    return true;\n}}\n\n/* ROW and STEP only update private state. On overflow or a parse miss\n   discard it all before retrying, so a later parse error still wins. */\n#define VU_BULK_READ(TEXT, ROW, STEP) do {{ \\\n    vu_str vu_src = (TEXT); \\\n    if (vu_src.len < 32) break; \\\n    const uint8_t *vu_json_end = vu_src.data + vu_src.len; \\\n    const uint8_t *vu_p = vu_bulk_ws(vu_src.data, vu_json_end); \\\n    if (vu_p == vu_json_end || *vu_p++ != '[') break; \\\n    int64_t vu_v = 0; \\\n    for (;;) {{ \\\n        vu_p = vu_bulk_ws(vu_p, vu_json_end); \\\n        if (!(ROW)) break; \\\n        vu_p = vu_bulk_ws(vu_p, vu_json_end); \\\n        if (vu_p == vu_json_end) break; \\\n        STEP; \\\n        if (*vu_p == ']') {{ vu_ok = vu_bulk_ws(vu_p + 1, vu_json_end) == vu_json_end; break; }} \\\n        if (*vu_p++ != ',') break; \\\n    }} \\\n}} while (0)\n\n#define VU_BULK_JSON(TEXT, OUT, ROW) ({{ \\\n    bool vu_ok = false; \\\n    int64_t vu_sum = (OUT); \\\n    VU_BULK_READ(TEXT, ROW, if (__builtin_add_overflow(vu_sum, vu_v, &vu_sum)) break); \\\n    if (vu_ok) (OUT) = vu_sum; \\\n    vu_ok; \\\n}})\n\n/* The map copies each distinct key on insertion, in first-seen order. */\n#define VU_BULK_JSON_GROUP(TEXT, OUT, ROW) ({{ \\\n    bool vu_ok = false; \\\n    vu_str vu_key = {{0}}; \\\n    M3_StrInt vu_groups = {{0}}; \\\n    VU_BULK_READ(TEXT, ROW, {{ \\\n        int64_t *vu_slot = vu_mslot_M3_StrInt(&vu_groups, &vu_key, 0, false); \\\n        if (__builtin_add_overflow(*vu_slot, vu_v, vu_slot)) break; \\\n    }}); \\\n    if (vu_ok) (OUT) = vu_groups; else drop_M3_StrInt(&vu_groups); \\\n    vu_ok; \\\n}})\n"
   return s
 
 fn rt_ffi() -> Str:
@@ -54056,7 +54444,7 @@ fn rt_ffi() -> Str:
 
 fn rt_help() -> Str:
   var s = ""
-  s += "Vu 0.4.0 compiler: translates .vu source to C, then builds a native binary with the C compiler.\n\nUsage:\n  vu check FILE.vu [--time] [--json] [--checks] [--caps]\n      report errors only: no binary and no C compiler, so it takes milliseconds.\n      --checks: for each loop, the index and arithmetic checks it still makes on every pass\n      --caps: what the program can reach outside itself (files, programs, network, C code)\n      --buffer F TEXT: read file F's text from TEXT; --focus F: index F's variables; --state S:\n      incremental after a check that found nothing (vu lsp's check)\n  vu check --server FILE.vu\n      check JSON lines from stdin. Send {{}} to read the file or {{\"text\":\"...\"}} for a buffer.\n      Each reply reports success, skipped bodies and verified ownership edits.\n  vu check --dups FILE.vu\n      the functions defined under the same name in more than one of the program's modules\n  vu def NAME FILE.vu\n      where NAME (a function, type, const or method) is defined in FILE.vu and the modules it\n      imports: file, line and the definition's first line\n  vu run [--release] [--json] FILE.vu [ARGS...]\n      quick build (-O1, or -O0 for a program past 3,000 lines of C functions; VU_QUICK_OPT=0 or 1\n      picks one), then run it with ARGS; --release builds optimized first.\n      A slow cached run of a loop-based script can promote later runs to an optimized build.\n      A panic prints the chain of calls that led to it (in quick builds).\n      The binary is kept (in ~/.cache/vu/run), so the same program runs again without building;\n      VU_RUN_CACHE=off builds every time. A script can start with: #!/usr/bin/env -S vu run\n      Quick builds use clang when it's there (and CC isn't set); a big program's quick build is\n      compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed\n      (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).\n  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS] [--report]\n      optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is\n      kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same\n      build again is a hard link to it (a copy on another volume; -o's file is replaced, not\n      written into). --static links every library in\n      (the binary runs anywhere with the same CPU and kernel; with glibc, host name lookups need glibc there).\n      --wasm: a WebAssembly (WASI) module, with zig's C compiler (no tasks, sockets or processes)\n      --report: also prints, on stdout, which optimizations this build applied at which lines of\n      the program (read off the C it wrote), what each of them needs, and for each loop the checks\n      left on every pass (as vu check --checks lists them)\n      --profile (build or run): optimized, and at exit the program reports where its CPU time went\n      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n      a small function with no loop and no calls is counted in its caller, as if inlined\n      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with\n      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n      --memo-train ARGS (repeatable): adaptive memoization: built with the functions that could be\n      cached counted, run with ARGS (as --pgo), built again with a cache for those whose repeated calls\n      cost clearly more than a lookup; the others' C is unchanged (--memo-use/--memo-save PROFILE)\n      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n  vu get [FILE.vu]\n      fetch the packages in vu.pkg (and the ones they need) and write vu.lock\n  vu search [WORDS...] / vu add NAME [VERSION]\n      the registry (VU_REGISTRY, else https://vulang.org/registry/index.txt): list packages, or add\n      one to vu.pkg with the capabilities it takes, then fetch it (checked against the registry)\n  vu publish NAME VERSION [DIR] [fs net os ffi]\n      print the registry's lines for a git tag of a package (they go in by pull request)\n  vu version\n      prints the release (vu 0.4.0)\n  vu new web NAME\n      a folder NAME with a web app to start from: main.vu, public/, a Dockerfile, fly.toml,\n      railway.json, README.md\n  vu new app NAME\n      a folder NAME with a web app with accounts on PostgreSQL, rendered on the server: sign-up,\n      sign-in, a page for each user; main.vu, migrations/, public/, a Dockerfile, railway.json\n  vu new api NAME\n      a folder NAME with a JSON API on PostgreSQL, with accounts and sessions: main.vu,\n      migrations/, a Dockerfile, railway.json, README.md\n  vu speedup FILE.py:FUNC [--port FILE.vu] [--model NAME] [--record SCRIPT ARGS...] [--no-apply] [--prompt]\n      a slow Python function (with type hints) ported to Vu, checked to give the same answers as\n      the original on thousands of inputs, measured, and swapped in (a few lines after it). The port\n      comes from --port (yours or a coding agent's) or from a model (ANTHROPIC_API_KEY or\n      OPENAI_API_KEY); --prompt prints what to ask an agent. Needs Python 3 and a C compiler.\n  --json: compile errors and panics are printed to stderr as one JSON object per line"
+  s += "Vu 0.4.0 compiler: translates .vu source to C, then builds a native binary with the C compiler.\n\nUsage:\n  vu check FILE.vu [--time] [--json] [--checks] [--caps]\n      report errors only: no binary and no C compiler, so it takes milliseconds.\n      --checks: for each loop, the index and arithmetic checks it still makes on every pass\n      --caps: what the program can reach outside itself (files, programs, network, C code)\n      --buffer F TEXT: read file F's text from TEXT; --focus F: index F's variables; --state S:\n      incremental after a check that found nothing (vu lsp's check)\n  vu check --server FILE.vu\n      check JSON lines from stdin. Send {{}} to read the file or {{\"text\":\"...\"}} for a buffer.\n      Each reply reports success, skipped bodies and verified ownership edits.\n  vu check --dups FILE.vu\n      the functions defined under the same name in more than one of the program's modules\n  vu def NAME FILE.vu\n      where NAME (a function, type, const or method) is defined in FILE.vu and the modules it\n      imports: file, line and the definition's first line\n  vu run [--release] [--json] FILE.vu [ARGS...]\n      quick build (-O1, or -O0 for a program past 3,000 lines of C functions; VU_QUICK_OPT=0 or 1\n      picks one), then run it with ARGS; --release builds optimized first.\n      A slow cached run of a loop-based script can promote later runs to an optimized build.\n      A panic prints the chain of calls that led to it (in quick builds).\n      The binary is kept (in ~/.cache/vu/run), so the same program runs again without building;\n      VU_RUN_CACHE=off builds every time. A script can start with: #!/usr/bin/env -S vu run\n      Quick builds use clang when it's there (and CC isn't set); a big program's quick build is\n      compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed\n      (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).\n  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib [--glue FILE.c]] [--c-only] [--pgo ARGS] [--memo-train ARGS] [--report]\n      optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is\n      kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same\n      build again is a hard link to it (a copy on another volume; -o's file is replaced, not\n      written into). --static links every library in\n      (the binary runs anywhere with the same CPU and kernel; with glibc, host name lookups need glibc there).\n      --wasm: a WebAssembly (WASI) module, with zig's C compiler (no tasks, sockets or processes)\n      --report: also prints, on stdout, which optimizations this build applied at which lines of\n      the program (read off the C it wrote), what each of them needs, and for each loop the checks\n      left on every pass (as vu check --checks lists them)\n      --profile (build or run): optimized, and at exit the program reports where its CPU time went\n      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n      a small function with no loop and no calls is counted in its caller, as if inlined\n      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with\n      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n      --memo-train ARGS (repeatable): adaptive memoization: built with the functions that could be\n      cached counted, run with ARGS (as --pgo), built again with a cache for those whose repeated calls\n      cost clearly more than a lookup; the others' C is unchanged (--memo-use/--memo-save PROFILE)\n      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n      (-o NAME.o: an object for another program's link instead; a big library is built in parts, as\n      big programs are, so a rebuild compiles only what changed)\n      --glue FILE.c (with --lib): C of the library's own, compiled with it, which can use every\n      function and type of the generated C; its functions that aren't static are the library's too\n      --c-only: write the C (NAME.c, or -o's or --emit-c's file; with --lib, the header too) and\n      compile nothing\n  vu get [FILE.vu]\n      fetch the packages in vu.pkg (and the ones they need) and write vu.lock\n  vu search [WORDS...] / vu add NAME [VERSION]\n      the registry (VU_REGISTRY, else https://vulang.org/registry/index.txt): list packages, or add\n      one to vu.pkg with the capabilities it takes, then fetch it (checked against the registry)\n  vu publish NAME VERSION [DIR] [fs net os ffi]\n      print the registry's lines for a git tag of a package (they go in by pull request)\n  vu version\n      prints the release (vu 0.4.0)\n  vu new web NAME\n      a folder NAME with a web app to start from: main.vu, public/, a Dockerfile, fly.toml,\n      railway.json, README.md\n  vu new app NAME\n      a folder NAME with a web app with accounts on PostgreSQL, rendered on the server: sign-up,\n      sign-in, a page for each user; main.vu, migrations/, public/, a Dockerfile, railway.json\n  vu new api NAME\n      a folder NAME with a JSON API on PostgreSQL, with accounts and sessions: main.vu,\n      migrations/, a Dockerfile, railway.json, README.md\n  vu speedup FILE.py:FUNC [--port FILE.vu] [--model NAME] [--record SCRIPT ARGS...] [--no-apply] [--prompt]\n      a slow Python function (with type hints) ported to Vu, checked to give the same answers as\n      the original on thousands of inputs, measured, and swapped in (a few lines after it). The port\n      comes from --port (yours or a coding agent's) or from a model (ANTHROPIC_API_KEY or\n      OPENAI_API_KEY); --prompt prints what to ask an agent. Needs Python 3 and a C compiler.\n  --json: compile errors and panics are printed to stderr as one JSON object per line"
   return s
 
 fn rt_speedup_py() -> Str:

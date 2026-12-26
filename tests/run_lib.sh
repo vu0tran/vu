@@ -82,6 +82,58 @@ out=$($VU build --lib "$work/clash.vu" -o "$work/libclash.$ext" 2>&1); rc=$?
 out=$($VU run --lib "$work/both.vu" 2>&1); rc=$?
 [ $rc -eq 2 ]; check "--lib is only for build" $? "rc=$rc $out"
 
+# --glue FILE.c (a library's own C, calling Vu functions that aren't exported, some only from a nested
+# header or through a macro), -o NAME.o (an object for another program's link) and the split build, in
+# every combination; only the exported functions and the glue's are visible
+cp "$d/lib/glued.vu" "$d/lib/glue_driver.c" "$work/"; cp -r "$d/lib/glue" "$work/glue"
+want="101 1 ab!:7 6 6 2 - 0 panic: index 9 out of bounds for a list  empty"
+XDG_CACHE_HOME="$work/cache"; export XDG_CACHE_HOME
+for sp in off always; do for o in glued.o libglued.$ext; do for f in "" --debug --san; do
+  s=""; [ "$f" = --san ] && s="-fsanitize=address,undefined"
+  out=$(cd "$work" && rm -f $o && VU_SPLIT=$sp VU_SPLIT_LINES=20 $VU build --lib $f --glue glue/glue.c glued.vu -o $o 2>&1 && $cc -w $s glue_driver.c $o -Wl,-rpath,"$work" -lpthread -lm -o gdrv 2>&1 && ./gdrv 2>&1)
+  [ "$out" = "$want" ]; check "--glue $o ${f:-optimized}, split $sp" $? "$(echo "$out" | head -8)"
+done; done
+  syms=$(cd "$work" && VU_SPLIT=$sp VU_SPLIT_LINES=20 $VU build --lib --glue glue/glue.c glued.vu -o glued.o && nm -g glued.o | awk '$2 ~ /^[TDBSC]$/ {print $3}' | sed 's/^_//' | sort | tr '\n' ' ')
+  [ "$syms" = "counter ex_boom ex_len glue_show glue_sum glue_value " ]; check "the object shows only the library's functions, split $sp" $? "[$syms]"
+done
+
+# an edit to any file the glue includes, however it names it, is seen by the caches
+gv() { (cd "$work" && VU_SPLIT=$sp VU_SPLIT_LINES=20 VU_CACHE=$vc CPATH="$work/cp" $VU build --lib --glue glue/glue.c glued.vu -o glued.o 2>&1 && $cc -w glue_driver.c glued.o -lpthread -lm -o gdrv 2>&1 && ./gdrv | cut -d' ' -f1); }
+mkdir -p "$work/cp"
+for sp in off always; do for vc in "" "$work/vcache"; do
+  got=""
+  deep='#include "deep/c.h"'
+  printf '%s\n#include <zz.h>\n' "$deep" > "$work/glue/inc/a.h"
+  for v in 1 2; do echo "#define A_VALUE $v" > "$work/cp/zz.h"; got="$got $(gv)"; done
+  printf '%s\n#define H "b.h"\n#include H\n' "$deep" > "$work/glue/inc/a.h"
+  for v in 3 4; do echo "#define A_VALUE $v" > "$work/glue/inc/b.h"; got="$got $(gv)"; done
+  printf '%s\n#if __has_include("opt.h")\n#include "opt.h"\n#else\n#define A_VALUE 5\n#endif\n' "$deep" > "$work/glue/inc/a.h"
+  rm -f "$work/glue/inc/opt.h"; got="$got $(gv)"
+  echo '#define A_VALUE 6' > "$work/glue/inc/opt.h"; got="$got $(gv)"
+  [ "$got" = " 2 3 4 5 6 7" ]; check "an edit to a file the glue includes is built, split $sp, VU_CACHE ${vc:+on}" $? "[$got]"
+done; done
+
+# two libraries' objects in one program; --c-only; what's refused
+sed 's/ex_len/ex2_len/;s/ex_boom/ex2_boom/' "$work/glued.vu" > "$work/two.vu"
+printf '#include <stdio.h>\n#include "one.h"\n#include "two.h"\nint main(void) { printf("%%d %%d\\n", (int)ex_len("abc", -1), (int)ex2_len("abcd", -1)); return 0; }\n' > "$work/both_main.c"
+cp "$work/glued.vu" "$work/one.vu"
+for sp in off always; do
+  out=$(cd "$work" && VU_SPLIT=$sp VU_SPLIT_LINES=20 && export VU_SPLIT VU_SPLIT_LINES && $VU build --lib one.vu -o one.o 2>&1 && $VU build --lib two.vu -o two.o 2>&1 && $cc both_main.c one.o two.o -lpthread -lm -o bothm 2>&1 && ./bothm)
+  [ "$out" = "6 7" ]; check "two libraries' objects in one program, split $sp" $? "$out"
+done
+mkdir "$work/conly"; cp "$work/one.vu" "$work/conly/"
+out=$(cd "$work/conly" && CC=/nonexistent $VU build --lib --c-only one.vu 2>&1; ls | tr '\n' ' ')
+[ "$out" = "one.c one.h one.vu " ]; check "--c-only writes the C and the header, and runs no C compiler" $? "$out"
+(cd "$work/conly" && $VU build --lib --emit-c want.c one.vu -o libone.$ext && sed "s/^#include.*//" want.c > w1 && sed "s/^#include.*//" one.c > w2 && cmp w1 w2) > "$work/cmp.log" 2>&1; check "--c-only's C is --emit-c's" $? "$(head -3 "$work/cmp.log")"
+out=$($VU build --glue "$work/glue/glue.c" "$work/one.vu" 2>&1); rc=$?
+[ $rc -eq 2 ] && echo "$out" | grep -q "extern blocks"; check "--glue without --lib is refused" $? "rc=$rc $out"
+out=$($VU build --lib --glue "$work/none.c" "$work/one.vu" 2>&1); rc=$?
+[ $rc -eq 2 ] && echo "$out" | grep -q "there's no file"; check "--glue with no such file is refused" $? "rc=$rc $out"
+echo 'int bad(void) { return nope; }' > "$work/bad.c"
+out=$($VU build --lib --glue "$work/bad.c" "$work/one.vu" -o "$work/bad.o" 2>&1); rc=$?
+[ $rc -eq 1 ] && echo "$out" | grep -q "bad.c:1:" && echo "$out" | grep -q "errors in .*bad.c are shown above"; check "an error in the glue names its file and line" $? "rc=$rc $(echo "$out" | head -5)"
+unset XDG_CACHE_HOME
+
 # the Python package template (packaging/python): pip builds the Vu code into the wheel
 if python3 -m venv "$work/venv" >/dev/null 2>&1; then
   cp -r "$d/../packaging/python" "$work/pkg"

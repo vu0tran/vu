@@ -1,0 +1,122 @@
+# attack: which binding a call's text names, and calls jv_scan must not count as keeping it: a for loop's variable, a let in one block and a var of the same name in a later one, a var parameter, a map's keys, a call inside a closure, a function calling itself, and a text passed in a second parameter; results read after their texts are replaced or freed
+# expect: output a1-long-name-for-the-heap-x a2-long-name-for-the-heap-x|b3-long-name-for-the-heap-x|c4-long-name-for-the-heap-x|k5-long-name-for-the-heap-x|l6-long-name-for-the-heap-x|r9-long-name-for-the-heap-x|s7-long-name-for-the-heap-x|w8-long-name-for-the-heap-x
+type Rec:
+  name: Str
+  next: Str
+
+fn doc(p: Str, i: Int, next: Str) -> Str:
+  return "{{\"name\": \"{p}{i}-long-name-for-the-heap-x\", \"next\": \"{next}\"}}"
+
+fn junk():
+  var xs: [Str] = []
+  for i in 0..64: xs.push(doc("junk-junk-junk-", i, ""))
+
+fn pa(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn shadowed() -> Str:
+  var out = ""
+  let texts = [doc("a", 1, ""), doc("a", 2, "")]
+  for line in texts:
+    if r = pa(line):
+      if out != "": out += " "
+      out += r.name
+  return out
+
+fn pb(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn later_var() -> Str:
+  var out = ""
+  if out == "":
+    let t = doc("b", 0, "")
+    if r = pb(t): out = "x"
+  if out == "x":
+    var t = doc("b", 3, "")
+    let r = pb(t) else return "?"
+    t = ""
+    junk()
+    out = r.name + ""
+  return out
+
+fn pc(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn from_var(var t: Str) -> Str:
+  let r = pc(t) else return "?"
+  t = "gone"
+  junk()
+  return r.name + ""
+
+fn pk(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn keys() -> Str:
+  var m: {Str: Int} = {}
+  m[doc("k", 5, "")] = 1
+  var out = ""
+  for k in m:
+    if r = pk(k): out = r.name + ""
+  return out
+
+fn pl(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn apply(f: fn(Str) -> Str, s: Str) -> Str:
+  return f(s)
+
+fn in_closure() -> Str:
+  return apply(fn(s) => (pl(s) else Rec("?", "")).name + "", doc("l", 6, ""))
+
+fn pr(line: Str, depth: Int) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  if depth > 0 and r.next != "":
+    let inner = doc("r", 9, "")
+    return pr(inner, depth - 1)
+  return r
+
+fn ps(n: Int, line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  if n < 0: return nil
+  return r
+
+fn second() -> Str:
+  let t = doc("s", 7, "")
+  let r = ps(1, t) else return "?"
+  return r.name + ""
+
+fn pw(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn walk() -> Str:
+  var t = doc("w", 8, "")
+  var out = ""
+  var k = 0
+  while k < 2:
+    if r = pw(t):
+      t = "{{}}"
+      junk()
+      out = r.name + ""
+    k += 1
+  return out
+
+fn main():
+  var parts: [Str] = []
+  parts.push(shadowed())
+  parts.push(later_var())
+  var v = doc("c", 4, "")
+  parts.push(from_var(&v))
+  parts.push(keys())
+  parts.push(in_closure())
+  let deep = pr(doc("r", 1, "more"), 1) else return
+  junk()
+  parts.push(deep.name)
+  parts.push(second())
+  parts.push(walk())
+  print("|".join(parts))

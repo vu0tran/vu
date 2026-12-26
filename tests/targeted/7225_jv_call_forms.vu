@@ -1,0 +1,77 @@
+# attack: views through a function returning from_json's value in its other forms: a failing function read with ? and with else, a plain let of a non-optional result, a loop over a split whose body replaces the text after the call, a loop's parallel form, a name declared in two loops, a result's strings handed to borrowing callees and compared; every text freed or replaced before the program ends
+# expect: output t1-name-long-enough-for-heap=1|t2-name-long-enough-for-heap=2|bad|p3-name-long-enough-for-heap|p4-name-long-enough-for-heap|s5-name-long-enough-for-heap:replaced|s6-name-long-enough-for-heap:replaced|30|q7-name-long-enough-for-heap q8-name-long-enough-for-heap|36|true
+type Rec:
+  name: Str
+  n: Int
+  tags: [Str]
+
+fn parse_t(line: Str) -> Rec throws:
+  let r = from_json(line, Rec)?
+  return r
+
+fn parse_o(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn doc(p: Str, i: Int) -> Str:
+  return "{{\"name\": \"{p}{i}-name-long-enough-for-heap\", \"n\": {i}, \"tags\": [\"tag-{i}-long-enough-for-the-heap\", \"x\"]}}"
+
+fn junk():
+  var xs: [Str] = []
+  for i in 0..64: xs.push(doc("junk-junk-junk-", i))
+
+fn tried(i: Int) -> Str throws:
+  let t = doc("t", i)
+  let r = parse_t(t)?
+  junk()
+  return "{r.name}={r.n}"
+
+fn with_else(t: Str) -> Str:
+  let r = parse_t(t) else return "bad"
+  return r.name + ""
+
+fn plain(i: Int) -> Str:
+  let t = doc("p", i)
+  let r = parse_o(t)
+  if x = r: return x.name + ""
+  return "?"
+
+fn count_tag(s: Str) -> Int:
+  return s.count("-")
+
+fn main() throws:
+  var parts: [Str] = []
+  parts.push(tried(1)?)
+  parts.push(tried(2)?)
+  parts.push(with_else("{{"))
+  parts.push(plain(3))
+  parts.push(with_else(doc("p", 4)))
+  var text = doc("s", 5) + "\n" + doc("s", 6)
+  for line in text.split("\n"):
+    if r = parse_o(line):
+      text = "replaced"
+      junk()
+      parts.push(r.name + ":" + text)
+  var docs: [Str] = []
+  for i in 0..5: docs.push(doc("d", i))
+  var dashes = 0
+  for line in docs:
+    if r = parse_o(line): dashes += count_tag(r.tags[0])
+  parts.push("{dashes}")
+  var both = ""
+  let qs = [doc("q", 7), doc("q", 8)]
+  for line in qs:
+    if r = parse_o(line):
+      if both != "": both += " "
+      both += r.name
+  parts.push(both)
+  var total = 0
+  for i in 0..8:
+    let line = doc("n", i)
+    if r = parse_o(line): total += r.n + r.tags.len * 0 + 1
+  parts.push("{total + 0}")
+  let one = doc("e", 9)
+  if a = parse_o(one):
+    if b = parse_o(one): parts.push("{a.name == b.name and a.tags[0] == b.tags[0]}")
+  junk()
+  print("|".join(parts))

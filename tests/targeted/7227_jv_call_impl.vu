@@ -1,0 +1,51 @@
+# attack: a function returning from_json's value that is called without its name being written: an interface's function implemented for Str (called as the interface's function, by a Str and through an interface value) and a generic function's bound; its results kept past their texts must be copies
+# expect: output i1-a-name-long-enough-to-allocate|i2-a-name-long-enough-to-allocate|i3-a-name-long-enough-to-allocate
+type Rec:
+  name: Str
+  n: Int
+
+interface Reader:
+  fn read_rec(s: Self) -> Rec?
+
+impl Reader for Str:
+  fn read_rec(s: Str) -> Rec?:
+    let r = from_json(s, Rec) else return nil
+    return r
+
+fn doc(p: Str, i: Int) -> Str:
+  return "{{\"name\": \"{p}{i}-a-name-long-enough-to-allocate\", \"n\": {i}}}"
+
+fn junk():
+  var xs: [Str] = []
+  for i in 0..64: xs.push(doc("junk-junk-junk-", i))
+
+fn direct(i: Int) -> Rec?:
+  let t = doc("i", i)
+  let r = read_rec(t) else return nil
+  return r
+
+fn through(i: Int) -> Rec?:
+  let v: Reader = doc("i", i)
+  let r = read_rec(v) else return nil
+  return r
+
+fn bound[T: Reader](x: T) -> Rec?:
+  let r = read_rec(x) else return nil
+  return r
+
+fn generic(i: Int) -> Rec?:
+  let t = doc("i", i)
+  return bound(t)
+
+fn main():
+  var parts: [Str] = []
+  let a = direct(1) else return
+  junk()
+  parts.push(a.name)
+  let b = through(2) else return
+  junk()
+  parts.push(b.name)
+  let c = generic(3) else return
+  junk()
+  parts.push(c.name)
+  print("|".join(parts))
