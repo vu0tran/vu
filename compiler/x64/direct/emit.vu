@@ -1462,6 +1462,22 @@ fn one_target(g:Info,var b:B,e:N)->Bool:
   stmt(g,&b,whole)
   return true
 
+# if c: n += 1, as n += 1 if c else 0: no branch to guess wrong
+fn counted(g:Info,var b:B,e:N)->Bool:
+  if e.b or e.c.len!=2 or e.c[1].k!="block" or e.c[1].c.len!=1: return false
+  let x=e.c[1].c[0]
+  if x.k!="assign" or (x.o!="+=" and x.o!="-=") or typ(g,b,x.c[0])!="Int" or scalar(g,b,x.c[1])!="$1": return false
+  let slot=local_slot(b,x.c[0])
+  if not slot.startswith("-"): return false
+  let c=e.c[0]
+  if c.k=="call" and c.c[0].k=="name" and lookup(b,c.c[0].n)>=0 and b.locals[lookup(b,c.c[0].n)].lam>=0: expr(g,&b,c)
+  elif flat(g,b,c,true) and count_nodes(c)<=20: flat_value(g,&b,c)
+  else: return false
+  b.code+=" {"add" if x.o=="+=" else "sub"} %rax,{slot}\n"
+  let p=path(g,b,x.c[0],true)
+  kill(&b,p,false)
+  return true
+
 fn local_slot(b:B,e:N)->Str:
   if e.k!="name": return ""
   let i=lookup(b,e.n)
@@ -2585,6 +2601,7 @@ fn stmt1(g:Info,var b:B,e:N):
     drop_from(&b,base)
     b.code += " jmp "+b.cont+"\n"
   elif k=="if" and one_target(g,&b,e): return
+  elif k=="if" and counted(g,&b,e): return
   elif k=="if":
     let no = newlabel(&b)
     let end = newlabel(&b)

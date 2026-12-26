@@ -54,7 +54,18 @@ fn main():
   print(joined(["a", "bb", ""], fn(s) => "<{s}{n}>" if s.len < 2 else s + s))
   for lim in 0..12: write("{first(xs, fn(v) => v > lim)} ")
   print("")
-  let f = keep(fn(v) => v + acc)
+  let f = keep(own fn(v) => v + acc)
   print("{f(1)} {twice(f, 2)}")
-  var counts: {Str: Int} = {"a": 2}
+  var counts: {Str: Int} = {}
+  counts["a"] = 2
   print("{fold(["a", "b", "a"], 0, fn(s, w) => s + counts.get(w, 10))}")
+  var up = 0
+  var down = 50
+  let ys = [5, 1, 5, 0, 5, 2]
+  var at = 0
+  for y in ys:
+    if y > 3: up += 1
+    if y == 0 or y == 1: down -= 1
+    if ys[at] == 5: at += 1
+    if ys[at] == 1 and up < 9: at += 1
+  print("{up} {down} {at}")
