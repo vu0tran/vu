@@ -47,6 +47,7 @@ def kept(name, make):
         os.replace(tmp, out)
     return out
 
+VERBOSE = "VERBOSE" in os.environ
 ARM = platform.machine() in ("aarch64", "arm64")   # this machine
 CROSS = "" if ARM else "aarch64-linux-gnu-"
 
@@ -97,7 +98,10 @@ def launch(exe, core, cwd, emulate=False):
         how = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"] if emulate else ["taskset", "-c", str(core)]
         p = subprocess.Popen(how + [exe], stdout=o, stderr=subprocess.DEVNULL,
                              stdin=subprocess.DEVNULL, cwd=cwd)
+        limit = threading.Timer(120, p.kill)   # (a hang shows as exit code -9)
+        limit.start()
         _, st, u = os.wait4(p.pid, 0)
+        limit.cancel()
         ms = (time.perf_counter() - t) * 1000
         p.returncode = os.waitstatus_to_exitcode(st)
         o.seek(0)
@@ -130,7 +134,9 @@ def test(names, arm=ARM):
     def one(job):
         kind, name, src = job
         exe = Path(tmp.name) / name.replace("/", "_")
+        t = time.time()
         why = build(emit, src, exe, arm)
+        if VERBOSE: print("%-40s built in %.1f s" % (name, time.time() - t), flush=True)
         if kind == "case":
             want = src.with_suffix(".out").read_text()
             if why: got = "refused\n"
@@ -143,9 +149,13 @@ def test(names, arm=ARM):
         code, out, _, _ = launch(exe, CORES[-1], src.parent, emulate)
         ref = reference(src)[1]
         return None if (code, digest(out.hex())) == (ref["code"], ref["out"]) else (name, ref, (code, out[:200]))
+    def told(job):
+        r = one(job)
+        if VERBOSE: print("%-40s %s" % (job[1], "DIFFERS" if r else "ok"), flush=True)
+        return r
     jobs = [("case", p.stem, p) for p in sorted((D / "cases").glob("*.vu")) if not names or any(n in p.stem for n in names)]
     jobs += [("bench", f, src) for _, f, src in programs(names)]
-    with ThreadPoolExecutor(len(CORES)) as pool: bad = [r for r in pool.map(one, jobs) if r]
+    with ThreadPoolExecutor(len(CORES)) as pool: bad = [r for r in pool.map(told, jobs) if r]
     for name, want, got in bad: print("DIFFERS %s\n  want %r\n  got  %r" % (name, want, got))
     print("%d of %d match" % (len(jobs) - len(bad), len(jobs)))
     return bool(bad)
