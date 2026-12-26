@@ -1047,6 +1047,10 @@ shared list (TSan clean), and a var counter beside a lent Str, slice or field. R
 
 ## Fewer instructions in the order pipeline
 
+(Merged with a main that had grown some of the same passes: its template functions, sized
+interpolations, constant lists in every part and `from_json` views through a parse function are the ones
+kept, and this section's own pass for the last is dropped. The figures below are from before that merge.)
+
 `bench/pipeline/run.sh 1000000 3` on an Apple M1 Max with the default
 optimized build. The harness reports the lowest instruction count and
 wall time of three runs independently, plus the last run's peak memory.
