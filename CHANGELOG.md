@@ -884,23 +884,23 @@ validate 9.0G (of which from_json and its frees 4.2G, the sku regex 0.73G, the a
 group 0.36G, rank 0.84G, stats 0.32G, text 2.72G, rules 3.66G. Setting views by hand in the emitted
 C gave the same 1.25G before the compiler did it.
 
-**Attack rounds.** Round 1, tests 6960-6962: views through the split loop, a list loop, a let made by
+**Attack rounds.** Round 1, tests 7223-7225: views through the split loop, a list loop, a let made by
 a call and a borrowed parameter, fields copied out before the text is freed; a failing function read
 with ? and with else, a plain let of a non-optional result, a split loop whose body replaces the text
 after the call (still clean under ASan: the loop splits the text as it was), two calls on one text;
-and 6961: one function per escape (result pushed to an outer list, returned, kept in an outer var or a
+and 7224: one function per escape (result pushed to an outer list, returned, kept in an outer var or a
 struct, captured by an own closure, sent to a task, the function used as a value, its text a var
 changed after the call, moved to an own parameter, a slice, a name held one way in one block and as
 a var in the next), each with a safe call beside it, so each escape alone must keep its function's
 copies (checked: without the escapes all twelve make views). Found: nothing wrong, but two misses,
 both fixed: calls in a loop's parallel forms (each over a slice of the iterable) weren't recognized,
-and a result or text name declared twice in the function turned it off. Round 2, test 6963: a var
+and a result or text name declared twice in the function turned it off. Round 2, test 7226: a var
 parameter, a map's keys, a call in a closure, a recursive function returning its own call on a local
 text (views there would dangle: it keeps copies), a text in the second parameter, a while loop whose
-text is a var: nothing. Round 3, test 6964: an interface function implemented for Str (called by the
+text is a var: nothing. Round 3, test 7227: an interface function implemented for Str (called by the
 interface's name, through an interface value, and through a generic bound), whose implementation's
 name is never written at a call: it kept copies already, and implementations are now excluded by name
-so that never depends on how they're listed. With the check that every mention is a safe call turned off, 6961 and 6963
+so that never depends on how they're listed. With the check that every mention is a safe call turned off, 7224 and 7226
 fail under ASan (heap-use-after-free), so they do test it.
 ## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
 
