@@ -49,6 +49,7 @@ jobs:
       - name: Instructions, and where they go
         continue-on-error: true
         timeout-minutes: 15
+        if: false
         env: { SURVEY_CG: "1" }
         run: python3 bench/automatic/survey.py "$RUNNER_TEMP/survey" 1 $ARGS | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
