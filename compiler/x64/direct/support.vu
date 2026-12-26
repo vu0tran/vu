@@ -14,7 +14,8 @@ fn dxdropkey(s: Int): return
 fn dxdropstr(s: Int): return
 fn dxreserve(p,n: Int):
   if n <= dxload(p,2): return
-  let cap = max(n,max(4,dxload(p,2)*2))
+  # (4, 16, 32: most lists that outgrow 4 outgrow 8)
+  let cap = max(n,max(4,dxload(p,2)*(4 if dxload(p,2)==4 else 2)))
   let a = dxnew(cap)
   let size = max(dxload(p,1),dxload(p,2))
   if size > 0: dxcopy(a,dxload(p,0),size)

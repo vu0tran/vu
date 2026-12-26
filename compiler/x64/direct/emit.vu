@@ -147,7 +147,7 @@ fn call(var b: B, dest: Str, p: [Str]):
     i -= 1
     b.code += " pushq " + p[i] + "\n"
   for j in 0..i: b.code += " mov " + p[j] + "," + reg(j) + "\n"
-  b.code += " call " + dest + "\n"
+  b.code += " call {dest},{i}\n"
   # (a push takes 16 bytes on ARM64: arm64.vu)
   if extra > 0: b.code += " add ${extra * 16 if b.arm else (extra + 1) / 2 * 16},%rsp\n"
 
@@ -393,7 +393,8 @@ fn enter_loop(g:Info,var b:B,e:N):
     let k=keys[i]+""
     if hit(b,k+".len")!="" and hit(b,k+".*")!="": continue
     let row=lists[i].k=="index"
-    let len=tmp(&b)
+    let old=hit(b,k+".len") if not row else ""
+    let len=tmp(&b) if old=="" else old+""
     let data=tmp(&b)
     if row:
       let outer=path(g,b,lists[i].c[0],false)
@@ -406,7 +407,8 @@ fn enter_loop(g:Info,var b:B,e:N):
     else:
       let p=argval(g,&b,lists[i])
       b.code+=" mov {p},%rdx\n"
-    b.code+=" mov 8(%rdx),%rcx\n mov %rcx,{len}\n mov (%rdx),%rcx\n mov %rcx,{data}\n"
+    if old=="": b.code+=" mov 8(%rdx),%rcx\n mov %rcx,{len}\n"
+    b.code+=" mov (%rdx),%rcx\n mov %rcx,{data}\n"
     # (a row's under names only element() asks for: list[i].len must fail out of bounds)
     b.seen.push(seen(k+(".row" if row else ".len"),len))
     b.seen.push(seen(k+(".rowdata" if row else ".*"),data))
@@ -2394,7 +2396,11 @@ fn stmt1(g:Info,var b:B,e:N):
       # (a text just made is this variable's already)
       if not fresh_text(g,b,e.c[0]): b.code += " mov %rax,%rdi\n call dxdup\n"
     elif t=="Str" or t=="Str?" or e.a or b.copied: keep_value(g,&b,e.c[0])
-    let s = bind(&b,e.n,t,false)
+    # (let n = xs.len: the slot that is known under xs.len)
+    let known=hit(b,path(g,b,e.c[0],false)) if not e.a and e.c[0].k=="field" and e.c[0].n=="len" else ""
+    if known!="": b.locals.push(Local(e.n+"",known+"",t+"",false))
+    else:
+      let s=bind(&b,e.n,t,false)
     if not is_place(b,e.c[0]):
       let at=b.locals.len-1
       b.locals[at].mine=true

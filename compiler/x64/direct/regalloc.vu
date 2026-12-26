@@ -205,8 +205,14 @@ fn classify(var v: Vars, var x: Ins):
 
 fn pass_(): return
 
-# The argument registers each call reads: those written since the call or label before it. A call
-# that follows a label (the slow path of push) takes its arguments from before the branch there.
+# How many arguments the prelude's functions read, for the calls emit.vu writes without a count.
+fn arity(name: Str) -> Int:
+  if name in ["dxsmall", "dxstrnew", "dxdup", "dxmutable", "dxdropstr", "Vdxstrclone", "Vdxown"]: return 1
+  if name in ["dxput", "dxputint", "dxcat", "dxcatint", "dxalloc", "dxwide", "Vdxpush_slow", "Vdxfree", "Vdxdrop", "Vdxequal"]: return 2
+  return -1
+
+# The argument registers each call reads: as many as it says (call NAME,N), or else those written since
+# the call or label before it.
 fn call_uses(var code: [Ins]):
   var set: [Bool] = [false] * NREG
   let args = [RDI, RSI, RDX, RCX, R8, R8 + 1]
@@ -217,7 +223,10 @@ fn call_uses(var code: [Ins]):
       continue
     if code[i].op == "call":
       var mask = 0
-      if code[i].a == "Vdxpush_slow": mask = (1 << RDI) | (1 << RSI)
+      let n = (int(code[i].b) else -1) if code[i].b != "" else arity(code[i].a)
+      code[i].b = ""
+      if n >= 0:
+        for k in 0..n: mask = mask | (1 << args[k])
       else:
         for r in args:
           if set[r]: mask = mask | (1 << r)
@@ -758,6 +767,13 @@ fn tidy(var code: [Ins]) -> [Ins]:
       continue
     out.push(Ins(code[i].op + "", code[i].a + "", code[i].b + "", code[i].label + "", [], [], false, code[i].args))
     if i in behind: out.push(Ins("", "", "", behind[i] + "", [], [], false))
+  # the same comparison again behind a branch: the flags still hold it
+  var last = -1
+  for i in 0..out.len:
+    if out[i].op == "cmp":
+      if last >= 0 and out[i].a == out[last].a and out[i].b == out[last].b: out[i].dead = true
+      else: last = i
+    elif out[i].label != "" or not is_jump(out[i].op): last = -1
   return out
 
 # ---- jump tables: a run of tests of one unchanged value against constants
