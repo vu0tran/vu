@@ -481,18 +481,9 @@ def repair(lines, tmp, prefix):
 
 ARM = dev.ARM   # --arm64 sets it on another machine, where qemu runs the programs
 
-def native(tree, out, tmp, lib, support):
-    cross = dev.CROSS if ARM else ""
-    with open(tmp / "app.s", "w") as f:
-        e = subprocess.run([os.environ.get("EMIT") or dev.emitter(True), support, tree] + ["--arm64"] * ARM,
-                           stdout=f, stderr=subprocess.PIPE, timeout=60)
-    if e.returncode: return e.stderr.decode()
-    if ARM:
-        with open(tmp / "arm.s", "w") as f: subprocess.run([dev.lowering(), tmp / "app.s"], stdout=f, check=True)
-        os.replace(tmp / "arm.s", tmp / "app.s")
-    subprocess.run([cross + "as", tmp / "app.s", "-o", tmp / "app.o"], check=True, timeout=60)
-    subprocess.run([cross + "gcc", "-no-pie", WRAP, tmp / "app.o", lib, "-lm", "-pthread",
-                    "-o", out], check=True, timeout=60)
+def native(tree, out):
+    e = dev.build(os.environ.get("EMIT") or dev.emitter(True), None, out, ARM, tree)
+    return e
 
 def run(binary, arg, emulate=False):
     try: r = subprocess.run(["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"] * emulate + [binary, str(arg)], capture_output=True, timeout=10)
@@ -516,10 +507,6 @@ def main():
     total = bad = traps = 0
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        lib, support = tmp / "lib.o", tmp / "support"
-        lib = dev.runtime(ARM)
-        support.write_bytes(subprocess.run([D / "front", D / "support.vu"], env=ENV, check=True,
-                                           capture_output=True).stdout)
         for batch in range(a.batches):
             cases = {}
             for c in range(a.cases):
@@ -535,7 +522,7 @@ def main():
             r = front(prog)
             if r.returncode: sys.exit("batch rejected: " + r.stderr.decode()[:500])
             tree.write_bytes(r.stdout)
-            err = native(tree, tmp / "native", tmp, lib, support)
+            err = native(tree, tmp / "native")
             if err:
                 print(f"batch {a.seed + batch}: not emitted: {err[:400]}")
                 continue

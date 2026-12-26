@@ -1,10 +1,30 @@
 #!/bin/sh
+# The C runtime as one object, runtime.sh OUT.o, with every function callable by name.
+# VU_TARGET=macos (the default on a Mac) with VU_X64_CC builds it for ARM64 macOS.
 set -eu
 cd "$(dirname "$0")/../../.."
 d=compiler/x64/direct
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
+[ "$(uname)" != Darwin ] || VU_TARGET=macos
+defs="-w -fwrapv -DVU_MT -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
+parts=
+for f in compiler/rt/runtime.c compiler/rt/case.c compiler/rt/norm.c compiler/rt/pow10.c \
+  compiler/rt/float.c compiler/rt/tasks.c compiler/rt/ffi.c std/dir_glue.c std/stdio_glue.c; do
+  parts="$parts -include $f"
+done
 # VU_RT_OPT: -Og builds about 1 s faster, -O2 about 2 s slower (see RESULTS.md)
-${VU_X64_CROSS:-}gcc -w ${VU_RT_OPT:--O1} -fwrapv -fkeep-static-functions -fkeep-inline-functions -ffunction-sections -fdata-sections -DVU_MT -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES -pthread -include compiler/rt/runtime.c -include compiler/rt/case.c -include compiler/rt/norm.c -include compiler/rt/pow10.c -include compiler/rt/float.c -include compiler/rt/tasks.c -include compiler/rt/ffi.c -include std/dir_glue.c -include std/stdio_glue.c -c knip/term_glue.c -o "$w/base.o"
+if [ "${VU_TARGET:-}" = macos ]; then
+  # No objcopy and no --wrap there, so its assembly is edited: "used" keeps the static functions,
+  # .globl makes them visible, and the runtime's malloc family becomes the prelude's.
+  echo '#define static __attribute__((used)) static' >"$w/used.h"
+  ${VU_X64_CC:-cc} ${VU_RT_OPT:--O1} $defs -include "$w/used.h" $parts -S knip/term_glue.c -o "$w/base.s"
+  awk '/^_v[a-z]*_[A-Za-z0-9_]*:/ {n = $1; sub(/:.*/, "", n); print "\t.globl\t" n}
+       !/\.no_dead_strip/ {print}' "$w/base.s" |
+    sed -E 's/([^A-Za-z0-9_$.])_(malloc|calloc|realloc|free)([^A-Za-z0-9_$]|$)/\1___wrap_\2\3/g' >"$w/lib.s"
+  ${VU_X64_CC:-cc} -c "$w/lib.s" -o "$1"
+  exit
+fi
+${VU_X64_CROSS:-}gcc $defs ${VU_RT_OPT:--O1} -fkeep-static-functions -fkeep-inline-functions -ffunction-sections -fdata-sections -pthread $parts -c knip/term_glue.c -o "$w/base.o"
 ${VU_X64_CROSS:-}nm "$w/base.o" | awk '$2=="t" && $3!~/\./ {print $3}' >"$w/public"
 ${VU_X64_CROSS:-}objcopy --globalize-symbols="$w/public" "$w/base.o" "$1"

@@ -2101,15 +2101,17 @@ fn closure(g:Info,var b:B,e:N):
   b.id=sub.id
   swap(&sub.lits,&b.lits)
   b.aux += body(sub,label)
+  # (C starts a task: arm64.vu sets up the thread's register first)
+  if task and b.arm: b.aux += ".text\n{label}t:\n dxthread {label}\n"
   for key,v in sub.errors: b.errors[key]=v
   for key,v in sub.drops: b.drops[key]=v
-  if task: call(&b,"vu_task_spawn",["$"+label,out,"$1"])
+  if task: call(&b,"vu_task_spawn",["$"+label+("t" if b.arm else ""),out,"$1"])
   else: b.code += " mov {out},%rax\n"
 
 # Runtime thunks and the process-lifetime, per-thread bump allocator.
 # emit.vu writes GNU as syntax directly. The standard Vu runtime and the
 # program's handwritten FFI use the platform ABI.
-fn prelude(arm:Bool):
+fn prelude(arm:Bool,mac:Bool):
   print(".section .tbss,\"awT\",@nobits")
   print(".balign 8")
   print("dxptr: .quad 0")
@@ -2250,18 +2252,19 @@ fn prelude(arm:Bool):
   print(" ja .Lbounds")
   print(" mov %rdi,%fs:dxptr@tpoff")
   print(" mov %rax,%fs:dxend@tpoff")
-  # MADV_POPULATE_WRITE: one call instead of a fault a page (an older kernel refuses, and faults)
-  print(" cmp $2097152,%rsi")
-  print(" jne 1f")
-  print(" push %rdi")
-  print(" push %rsi")
-  print(" mov $14,%edx")
-  print(" call madvise")
-  print(" pop %rsi")
-  print(" pop %rdi")
-  print("1:")
-  print(" mov $23,%edx")
-  print(" call madvise")
+  if not mac:
+    # MADV_POPULATE_WRITE: one call instead of a fault a page (an older kernel refuses, and faults)
+    print(" cmp $2097152,%rsi")
+    print(" jne 1f")
+    print(" push %rdi")
+    print(" push %rsi")
+    print(" mov $14,%edx")
+    print(" call madvise")
+    print(" pop %rsi")
+    print(" pop %rdi")
+    print("1:")
+    print(" mov $23,%edx")
+    print(" call madvise")
   print(" pop %rdi")
   print(" ret")
   # the address space every thread's chunks come from; pages are only used once touched
@@ -2273,7 +2276,8 @@ fn prelude(arm:Bool):
   print(" xor %edi,%edi")
   print(" mov %rbx,%rsi")
   print(" mov $3,%edx")
-  print(" mov $16418,%ecx")
+  # (private, anonymous, no swap set aside)
+  print(" mov ${4162 if mac else 16418},%ecx")
   print(" mov $-1,%r8")
   print(" xor %r9d,%r9d")
   print(" call mmap")
@@ -2288,10 +2292,16 @@ fn prelude(arm:Bool):
   print(" mov %rax,dxnext(%rip)")
   print(" add %rbx,%rax")
   print(" mov %rax,dxhigh(%rip)")
+  if not mac:
+    # MADV_DONTDUMP: a crash report written through a pipe would otherwise hold all 64 GB, as zeros
+    print(" mov dxlow(%rip),%rdi")
+    print(" mov %rbx,%rsi")
+    print(" mov $16,%edx")
+    print(" call madvise")
   print(" mov $dxkey,%edi")
   print(" mov $16,%esi")
   print(" xor %edx,%edx")
-  print(" call getrandom")
+  print(" call "+("getentropy" if mac else "getrandom"))
   print(" orq $1,dxkey(%rip)")
   print(" orq $1,dxkey+8(%rip)")
   print(" pop %rbx")
@@ -3209,9 +3219,11 @@ fn loadtree(var g:Info,src:Str,support:Bool):
 fn main(fs:Fs) throws:
   var av:[Str]=[]
   var arm=false
+  var mac=false
   for x in args():
-    if x=="--arm64": arm=true
+    if x=="--arm64" or x=="--macos": arm=true
     else: av.push(x+"")
+    if x=="--macos": mac=true
   if av.len==2 and av[1]=="--version":
     print("Vu x64 direct emitter (experimental)")
     return
@@ -3219,7 +3231,7 @@ fn main(fs:Fs) throws:
   var g=Info()
   loadtree(&g,fs.read(av[1])?,true)
   loadtree(&g,fs.read(av[2])?,false)
-  prelude(arm)
+  prelude(arm,mac)
   var scopes: {Str: {Str: Str}} = {}
   for i in 3..av.len:
     let parts = av[i].split(":")

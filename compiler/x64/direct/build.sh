@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fresh x86-64 build of vknip. No generated C, bitcode, or object cache.
+# Fresh build of vknip, for this machine (x86-64 or ARM64 Linux, or a Mac). No generated C, bitcode, or object cache.
 set -eu
 cd "$(dirname "$0")/../../.."
 d=$PWD/compiler/x64/direct
@@ -18,13 +18,21 @@ lib=$!
 # result and the clock samples leave it. kw is the caller's own map: the parser swaps it out and
 # back without adding to it.
 arm=
+mac=
 case ${VU_TARGET:-$(uname -m)} in aarch64|arm64) arm=--arm64;; esac
+if [ "$(uname)" = Darwin ]; then arm=--macos mac=--macos; fi
 x=${VU_X64_CROSS:-}
 "${VU_X64_EMIT:-$d/emit}" "$w/support" "$w/program" $arm \
   extract__analyze_tc:kw=keep,t=ast__new_ast,tm=out >"$w/app.s"
 if [ -n "$arm" ]; then
-  "${VU_X64_ARM64:-$d/arm64}" "$w/app.s" >"$w/arm.s"
+  "${VU_X64_ARM64:-$d/arm64}" "$w/app.s" $mac >"$w/arm.s"
   mv "$w/arm.s" "$w/app.s"
+fi
+if [ -n "$mac" ]; then
+  cc -c "$w/app.s" -o "$w/app.o"
+  wait "$lib"
+  cc -Wl,-dead_strip "$w/app.o" "$libo" -o "$out"
+  exit
 fi
 "${x}as" "$w/app.s" -o "$w/app.o"
 wait "$lib"

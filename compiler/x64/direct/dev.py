@@ -19,7 +19,9 @@ VUC = ROOT / "compiler/vuc"
 STORE = Path(os.environ.get("VU_X64_CACHE", Path.home() / ".cache/vu-x64"))
 ENV = dict(os.environ, VU_STD=str(ROOT / "std"))
 WRAP = "-Wl,--gc-sections,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free"
-CORES = sorted(os.sched_getaffinity(0))
+MAC = platform.system() == "Darwin"
+CORES = list(range(os.cpu_count())) if MAC else sorted(os.sched_getaffinity(0))
+CLANG = "cc" if MAC else "clang-19"
 PROGRAMS = {
     "everyday": ["general/cases/%s/app" % x for x in
                  "bigrams calc deps join ledger logstats sessions template trie wordfreq".split()],
@@ -78,24 +80,28 @@ def tree_of(src):   # (the checked tree depends on the source and what it import
     parts = [D / "front", *sorted(src.parent.glob("*.vu")), *sorted((ROOT / "std").glob("*.vu"))]
     return kept("tree-" + digest(str(src), *parts), lambda out: out.write_bytes(tree(src)))
 
-def build(emit, src, out, arm=ARM):
+def build(emit, src, out, arm=ARM, tree=None):
     """None, or why the backend refused the program."""
     with tempfile.TemporaryDirectory() as t:
         with open(t + "/a.s", "w") as f:
-            r = subprocess.run([emit, tree_of(D / "support.vu"), tree_of(src)] + ["--arm64"] * arm,
+            r = subprocess.run([emit, tree_of(D / "support.vu"), tree or tree_of(src)] + ["--macos" if MAC else "--arm64"] * arm,
                                stdout=f, stderr=subprocess.PIPE)
         if r.returncode: return r.stderr.decode().split("\n")[0]
         cross = CROSS if arm else ""
         if arm:
-            with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s"], stdout=f, check=True)
+            with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s"] + ["--macos"] * MAC, stdout=f, check=True)
             os.replace(t + "/b.s", t + "/a.s")
+        if MAC:
+            subprocess.run(["cc", "-c", t + "/a.s", "-o", t + "/a.o"], check=True)
+            subprocess.run(["cc", "-Wl,-dead_strip", t + "/a.o", runtime(), "-o", out], check=True)
+            return
         subprocess.run([cross + "as", t + "/a.s", "-o", t + "/a.o"], check=True)
         subprocess.run([cross + "gcc", "-no-pie", WRAP, t + "/a.o", runtime(arm), "-lm", "-pthread", "-o", out], check=True)
 
 def launch(exe, core, cwd, emulate=False):
     with tempfile.TemporaryFile() as o:
         t = time.perf_counter()
-        how = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"] if emulate else ["taskset", "-c", str(core)]
+        how = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"] if emulate else [] if MAC else ["taskset", "-c", str(core)]
         p = subprocess.Popen(how + [exe], stdout=o, stderr=subprocess.DEVNULL,
                              stdin=subprocess.DEVNULL, cwd=cwd)
         limit = threading.Timer(120, p.kill)   # (a hang shows as exit code -9)
@@ -105,15 +111,15 @@ def launch(exe, core, cwd, emulate=False):
         ms = (time.perf_counter() - t) * 1000
         p.returncode = os.waitstatus_to_exitcode(st)
         o.seek(0)
-        return p.returncode, o.read(), ms, u.ru_maxrss / 1024
+        return p.returncode, o.read(), ms, u.ru_maxrss / (1 << 20 if MAC else 1024)   # (macOS counts bytes)
 
 def reference(src):
     """Stock vuc's build of a program, and {code, out (its output's hash)}."""
-    key = "ref-" + digest(VUC, str(src), *sorted(src.parent.glob("*.vu")))
+    key = "ref-" + digest(VUC, CLANG, str(src), *sorted(src.parent.glob("*.vu")))
     def make(out):
         with tempfile.TemporaryDirectory() as t:
             subprocess.run([VUC, "build", src, "-o", out], check=True, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, env=dict(ENV, CC="clang-19", XDG_CACHE_HOME=t))
+                           stderr=subprocess.DEVNULL, env=dict(ENV, CC=CLANG, XDG_CACHE_HOME=t))
     exe = kept(key, make)
     def result(out):
         code, text, _, _ = launch(exe, CORES[-1], src.parent)
@@ -199,7 +205,7 @@ def bench(names, save=None):
 def vknip():
     exe = STORE / "vknip-native"
     ref = kept("vknip-llvm-" + digest(VUC, *sorted((ROOT / "knip").glob("*.vu"))), lambda out: subprocess.run(
-        [VUC, "build", ROOT / "knip/vknip.vu", "-o", out], check=True, env=dict(ENV, CC="clang-19")))
+        [VUC, "build", ROOT / "knip/vknip.vu", "-o", out], check=True, env=dict(ENV, CC=CLANG)))
     kit = dict(VU_X64_LIB=str(runtime()), VU_X64_EMIT=str(emitter(False)))
     if ARM: kit["VU_X64_ARM64"] = str(lowering())
     subprocess.run(["sh", D / "build.sh", exe], check=True, env=dict(ENV, **kit))

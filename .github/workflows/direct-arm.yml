@@ -1,4 +1,4 @@
-# The direct backend (compiler/x64/direct) on real ARM64 hardware: its tests, then its speed next
+# The direct backend (compiler/x64/direct) on real ARM64 hardware, Linux and macOS: its tests, then its speed next
 # to stock vuc's (clang-19) in the same job. Results are in the run's summary.
 name: direct-arm
 on:
@@ -12,8 +12,12 @@ concurrency:
   group: direct-arm-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  linux:
-    runs-on: ubuntu-24.04-arm
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
       D: compiler/x64/direct
@@ -21,27 +25,29 @@ jobs:
       - uses: actions/checkout@v5
       - name: Tools and pdf-lib
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy clang-19
+          if [ "$(uname)" = Linux ]; then
+            sudo apt-get update -q
+            sudo apt-get install -qy clang-19
+          fi
           curl -sSfo "$RUNNER_TEMP/p.tgz" https://registry.npmjs.org/pdf-lib/-/pdf-lib-1.17.1.tgz
-          echo "a7cc1eaf12e41e612a7be581162a63b18118aefc01e90f6a1f35347b1f324a1c  $RUNNER_TEMP/p.tgz" | sha256sum -c
+          echo "a7cc1eaf12e41e612a7be581162a63b18118aefc01e90f6a1f35347b1f324a1c  $RUNNER_TEMP/p.tgz" | shasum -a 256 -c
           mkdir "$RUNNER_TEMP/pdf" && tar xzf "$RUNNER_TEMP/p.tgz" -C "$RUNNER_TEMP/pdf"
           echo "PDF_LIB=$RUNNER_TEMP/pdf/package" >> "$GITHUB_ENV"
-          lscpu
+          if [ "$(uname)" = Linux ]; then lscpu; else sysctl -n machdep.cpu.brand_string; cc --version; fi
       - name: Build the front end and the backend
         run: ./vu check compiler/x64/direct/emit.vu && sh $D/front.sh
       - name: Tests
-        run: VERBOSE=1 timeout 1200 python3 $D/dev.py test
+        run: VERBOSE=1 python3 $D/dev.py test
       - name: Random programs
         run: set -o pipefail; python3 $D/fuzz.py --seed ${{ github.run_number }}000 --batches 8 --cases 25 --known | tail -3
       - name: vknip, cold builds and against LLVM
         run: |
           set -o pipefail
-          for i in 1 2 3; do /usr/bin/time -f 'cold build %e s' sh $D/build.sh /tmp/v$i; done 2>&1 | tee /tmp/vknip.txt
+          for i in 1 2 3; do s=$(python3 -c 'import time;print(time.time())'); sh $D/build.sh /tmp/v$i; python3 -c "import time;print('cold build %.2f s' % (time.time()-$s))"; done 2>&1 | tee /tmp/vknip.txt
           python3 $D/dev.py vknip 2>&1 | tee -a /tmp/vknip.txt
       - name: Other programs against LLVM
         run: set -o pipefail; python3 $D/dev.py bench 2>&1 | tee /tmp/bench.txt
       - name: Summary
         if: always()
         run: |
-          { echo '```'; lscpu | grep 'Model name' || true; cat /tmp/vknip.txt /tmp/bench.txt || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; echo '${{ matrix.os }}'; cat /tmp/vknip.txt /tmp/bench.txt || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

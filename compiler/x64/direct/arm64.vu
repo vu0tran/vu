@@ -1,4 +1,4 @@
-# ARM64 from the emitter's assembly: arm64 INPUT.s > OUTPUT.s
+# ARM64 from the emitter's assembly: arm64 INPUT.s [--macos] > OUTPUT.s
 #
 # The emitter and regalloc.vu write a small, regular subset of x86-64. This lowers it instruction by
 # instruction, the hand-written prelude too, so both machines share everything that rests on Vu's
@@ -9,6 +9,10 @@
 #   r10 r11                 x10 x11
 #   rbx r12 r13 r14 r15     x19 to x23 kept across calls, as C keeps them
 #   rbp rsp                 x29 sp
+#   %fs                     x28        the thread's variables (the prelude's .tbss section)
+#
+# C code keeps x28 but may hold anything in it when it calls in, so each way in from C (main, a task,
+# malloc and its family) sets it first: see entry. On macOS that saves a call for each variable read.
 #
 # x12 to x17 are scratch within one lowered instruction. A push takes 16 bytes, since sp must stay a
 # multiple of that. "call sret:f" is a call of a C function that returns a struct in memory: its
@@ -20,6 +24,9 @@ type L:
   framed: Bool = false  # inside a function with a frame, which has saved the return address
   regs: {Str: Str} = {} # an x86 register's name -> its number here, and w for a narrow one
   n: Int = 0
+  mac: Bool = false
+  tls: {Str: Int} = {}  # a thread variable's place in the block x28 points at
+  size: Int = -1        # the block's size so far, while its section is read
 
 fn put(var l: L, s: Str): l.out.push(" " + s + "\n")
 
@@ -79,9 +86,42 @@ fn constant(var l: L, r: Str, v: Int):
       else: put(&l, "movk {r},#{part},lsl #{16 * i}")
       first = false
 
-fn symbol(var l: L, r: Str, s: Str):
-  put(&l, "adrp {r},{s}")
-  put(&l, "add {r},{r},:lo12:{s}")
+# A name as the system's assembler writes it: C's names start with _ on macOS.
+fn mangle(l: L, s: Str) -> Str:
+  if not l.mac or (s[0] >= 'A' and s[0] <= 'Z') or s.startswith("dx") or s.startswith(".L"): return s + ""
+  return "_" + s
+
+fn symbol(var l: L, r: Str, s0: Str):
+  let s = mangle(l, s0)
+  if l.mac:
+    put(&l, "adrp {r},{s}@PAGE")
+    put(&l, "add {r},{r},{s}@PAGEOFF")
+  else:
+    put(&l, "adrp {r},{s}")
+    put(&l, "add {r},{r},:lo12:{s}")
+
+# `to`, called from C: the thread's register is set, and C's value put back after.
+fn entry(var l: L, to: Str):
+  put(&l, "stp x29,x30,[sp,#-16]!")
+  put(&l, "mov x29,sp")
+  put(&l, "stp x28,x0,[sp,#-16]!")
+  if l.mac:
+    # (the system's function keeps every register but x0, x16 and x17)
+    put(&l, "adrp x0,dxtls@TLVPPAGE")
+    put(&l, "ldr x0,[x0,dxtls@TLVPPAGEOFF]")
+    put(&l, "ldr x16,[x0]")
+    put(&l, "blr x16")
+    put(&l, "mov x28,x0")
+    put(&l, "ldr x0,[sp,#8]")
+  else:
+    put(&l, "mrs x28,tpidr_el0")
+    put(&l, "add x28,x28,:tprel_hi12:dxtls,lsl #12")
+    put(&l, "add x28,x28,:tprel_lo12_nc:dxtls")
+  put(&l, "bl {to}")
+  put(&l, "mov x0,x9")
+  put(&l, "ldr x28,[sp],#16")
+  put(&l, "ldp x29,x30,[sp],#16")
+  put(&l, "ret")
 
 # r = the immediate operand s ($5 or $name)
 fn immediate(var l: L, r: Str, s: Str):
@@ -127,13 +167,8 @@ fn shift(scale: Int) -> Str:
 # The operand of a load or store of `size` bytes. t is a scratch register for the address.
 fn address(var l: L, s: Str, size: Int, t: Str) -> Str:
   let m = memory(l, s)
-  if m.tls:
-    put(&l, "mrs {t},tpidr_el0")
-    if m.sym != "":
-      put(&l, "add {t},{t},:tprel_hi12:{m.sym},lsl #12")
-      put(&l, "add {t},{t},:tprel_lo12_nc:{m.sym}")
-    # (%fs:0 holds the thread pointer itself; and a name with a register, lea only: see lea)
-    return "[{t}]"
+  # (%fs:0 holds the thread pointer itself: see load; and a name with a register, lea only)
+  if m.tls: return "[x28,#{l.tls[m.sym]}]"
   if m.sym != "":
     symbol(&l, t, m.sym)
     if m.base != "": return "[{t},{m.base}]"
@@ -172,7 +207,7 @@ fn source(var l: L, s: Str, size: Int, t: Str) -> Str:
 
 fn load(var l: L, s: Str, size: Int, t: Str):
   if s.startswith("%fs:0"):
-    put(&l, "mrs {t},tpidr_el0")
+    put(&l, "mov {t},x28")
     return
   let a = address(&l, s, size, "x16")
   let w = "w" + t[1..t.len]
@@ -225,10 +260,13 @@ fn foreign(name: Str) -> Bool:
   if is_num(name[0..name.len - 1]): return false
   return not name.startswith("__wrap_")
 
-fn target(name: Str) -> Str:
+fn target(l: L, name: Str) -> Str:
   # (C calls __wrap_malloc and gets its result in x0; this code calls the body behind it)
   if name.startswith("__wrap_"): return "dxc" + name[7..name.len]
-  return name + ""
+  # (macOS has no --wrap: runtime.sh points the runtime's calls at __wrap_, and these at the real ones)
+  if l.mac and name.startswith("__real_"): return "_" + name[7..name.len]
+  if is_num(name[0..name.len - 1]): return name + ""
+  return mangle(l, name)
 
 fn call(var l: L, name0: Str):
   var name = name0 + ""
@@ -247,7 +285,7 @@ fn call(var l: L, name0: Str):
     load(&l, name[1..name.len], 8, "x16")
     put(&l, "blr x16")
   else:
-    put(&l, "bl {target(name)}")
+    put(&l, "bl {target(l, name)}")
     if foreign(name) and not sret: put(&l, "mov x9,x0")
   if not l.framed: put(&l, "ldr x30,[sp],#16")
   if sret: put(&l, "ldr x9,[sp],#16")
@@ -265,7 +303,7 @@ fn tail(var l: L, name: Str):
   elif foreign(name):
     call(&l, name)
     put(&l, "ret")
-  else: put(&l, "b {target(name)}")
+  else: put(&l, "b {target(l, name)}")
 
 fn arith(var l: L, op: Str, a: Str, b: Str, size: Int):
   # b = b op a
@@ -297,6 +335,15 @@ fn arith(var l: L, op: Str, a: Str, b: Str, size: Int):
 fn compare(var l: L, a: Str, b: Str, size: Int):
   # flags of b - a
   l.flags = ""
+  if a == "$_end" and l.mac:
+    # below: part of the program itself, as below _end elsewhere (here memory may lie under it too)
+    symbol(&l, "x16", "_mh_execute_header")
+    put(&l, "adrp x17,segment$end$__DATA@PAGE")
+    put(&l, "add x17,x17,segment$end$__DATA@PAGEOFF")
+    put(&l, "sub x17,x17,x16")
+    put(&l, "sub x16,{xreg(l, b)},x16")
+    put(&l, "cmp x16,x17")
+    return
   let x = source(&l, b, size, "x15")
   var small = ""
   if a[0] == '$' and is_num(a[1..a.len]):
@@ -377,9 +424,11 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       let d = xreg(l, b)
       if a.find("@tpoff") >= 0:
         let m = memory(l, a)
-        put(&l, "add x16,{m.base},:tprel_hi12:{m.sym},lsl #12")
-        put(&l, "add x16,x16,:tprel_lo12_nc:{m.sym}")
-        put(&l, "add {d},x16,{m.index}" if m.index != "" else "mov {d},x16")
+        var from = m.base + ""
+        if m.index != "":
+          put(&l, "add {d},{m.base},{m.index}")
+          from = d + ""
+        put(&l, "add {d},{from},#{l.tls[m.sym]}")
       else:
         let m = memory(l, a)
         if m.sym != "": symbol(&l, d, m.sym)
@@ -470,6 +519,7 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       put(&l, "mov sp,x29")
       put(&l, "ldp x29,x30,[sp],#16")
     "ret": put(&l, "ret")
+    "dxthread": entry(&l, a)
     "call": call(&l, a)
     "jmp": tail(&l, a)
     "lock":
@@ -516,8 +566,36 @@ fn line(var l: L, s: Str):
     if s == ".text": l.framed = false
     if s.startswith("__wrap_") and s.endswith(":"):
       let name = s[7..s.len - 1] + ""
-      l.out.push("__wrap_{name}:\n stp x29,x30,[sp,#-16]!\n bl dxc{name}\n mov x0,x9\n ldp x29,x30,[sp],#16\n ret\ndxc{name}:\n")
+      l.out.push("{mangle(l, s)}\n")
+      entry(&l, "dxc" + name)
+      l.out.push("dxc{name}:\n")
       return
+    if s.startswith(".section .tbss"):
+      l.size = 0
+      return
+    if s == ".bss" and l.size >= 0:
+      if l.mac:
+        l.out.push(".tbss dxtls$tlv$init,{l.size},3\n.section __DATA,__thread_vars,thread_local_variables\n")
+        l.out.push("dxtls: .quad __tlv_bootstrap\n.quad 0\n.quad dxtls$tlv$init\n")
+      else: l.out.push(".section .tbss,\"awT\",@nobits\n.balign 8\ndxtls: .zero {l.size}\n")
+      l.size = -1
+      l.out.push(".data\n" if l.mac else ".bss\n")
+      return
+    if l.size >= 0:
+      let colon = s.find(":")
+      if colon < 0: return
+      l.tls[s[0..colon] + ""] = l.size
+      let what = s[colon + 2..s.len].split(" ")
+      l.size += num(what[1]) if what[0] == ".zero" else 8
+      return
+    if l.mac:
+      if s.startswith(".section .note"): return
+      if s.startswith(".globl "):
+        l.out.push(".globl {mangle(l, s[7..s.len])}\n")
+        return
+      if s == "main:":
+        l.out.push("_main:\n")
+        return
     l.out.push(s + "\n")
     return
   let text = s[1..s.len] + ""
@@ -538,11 +616,16 @@ fn line(var l: L, s: Str):
 
 fn main(fs: Fs) throws:
   let av = args()
-  if av.len != 2: fail "usage: arm64 input.s"
+  if av.len != 2 and not (av.len == 3 and av[2] == "--macos"): fail "usage: arm64 input.s [--macos]"
   let src = fs.read(av[1])?
   var l = L()
   l.regs = registers()
+  l.mac = av.len == 3
+  # (macOS's assembler wants a name of its own at the start of a section its local labels are in)
+  if l.mac: l.out.push(".data\n.balign 16\ndxdata: .quad 0,0\n")
   # (C calls Vmain and takes its result from x0)
-  l.out.push(".text\ndxmain:\n stp x29,x30,[sp,#-16]!\n bl Vmain\n mov x0,x9\n ldp x29,x30,[sp],#16\n ret\n")
+  l.out.push(".text\ndxmain:\n")
+  entry(&l, "Vmain")
   for s in src.split("\n"): line(&l, s)
-  write("".join(l.out))
+  let text = "".join(l.out)
+  write(text.replace(".L", "L") if l.mac else text)
