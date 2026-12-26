@@ -3,8 +3,10 @@
 
 Every program is built by each checkout's ./vu (a plain `vu build`) and, where it has a Rust twin, by
 rustc -O. Outputs must be equal. Then TRIALS runs each, taking turns in a rotating order: wall and CPU
-(user + system) medians. Then one run each under callgrind for instructions, and the functions that
-hold them for the last label and Rust (OUT_DIR/NAME.LABEL.txt). SURVEY_ONLY="a b" picks programs.
+(user + system) medians, saved and printed before anything else. With SURVEY_CG=1 it times nothing: it takes that run's
+binaries and counts each program's instructions once under callgrind, and lists the functions that hold them
+(OUT_DIR/NAME.LABEL.txt), two at a time, only programs of at most SURVEY_CG_MS (250) CPU ms (a program is
+some 50 times slower there). SURVEY_ONLY="a b*" picks programs.
 For CI runners (bench-auto.yml): compare within one run, not across runs."""
 import json, math, os, re, statistics, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -55,8 +57,11 @@ def build(job):
     if r.returncode: print(f"BUILD FAILED {label} {src}: {r.stderr[-600:]}", file=sys.stderr); return job, None
     return job, exe
 
-jobs = {(l, s) for v, r, _, _ in P.values() for l, s in [*((l, v) for l in labels), ("rust", r)] if s and s.exists()}
-with ThreadPoolExecutor(2) as ex: built = dict(ex.map(build, sorted(jobs, key=str)))
+CG = os.environ.get("SURVEY_CG") == "1"
+saved = out / "survey.json"
+if not CG:
+    jobs = {(l, s) for v, r, _, _ in P.values() for l, s in [*((l, v) for l in labels), ("rust", r)] if s and s.exists()}
+    with ThreadPoolExecutor(2) as ex: built = dict(ex.map(build, sorted(jobs, key=str)))
 
 def run(exe, args, stdin, pre=()):
     fin = open(stdin, "rb") if stdin else subprocess.DEVNULL
@@ -70,7 +75,7 @@ def callgrind(job):
     name, label, exe, args, stdin = job
     f = out / f"{name}.{label}.cg"
     fin = open(stdin, "rb") if stdin else subprocess.DEVNULL
-    try: p = subprocess.run(["valgrind", "--tool=callgrind", f"--callgrind-out-file={f}", str(exe), *map(str, args)], stdin=fin, capture_output=True, timeout=400, env={**env, "VU_THREADS": "1", "OMP_NUM_THREADS": "1"})
+    try: p = subprocess.run(["valgrind", "--tool=callgrind", f"--callgrind-out-file={f}", str(exe), *map(str, args)], stdin=fin, capture_output=True, timeout=120, env={**env, "VU_THREADS": "1", "OMP_NUM_THREADS": "1"})
     except subprocess.TimeoutExpired: return name, label, None
     m = re.search(rb"Collected : (\d+)", p.stderr)
     if m:
@@ -80,30 +85,36 @@ def callgrind(job):
     return name, label, int(m[1]) if m else None
 
 res, bad = {}, []
-for name, (v, r, args, stdin) in P.items():
-    exes = {l: built.get((l, v)) for l in labels} | ({"rust": built.get(("rust", r))} if r and r.exists() else {})
-    exes = {l: e for l, e in exes.items() if e}
-    S, want = {l: [] for l in exes}, None
-    order = list(exes)
-    for i in range(trials + 1):
-        k = i % len(order)
-        for l in order[k:] + order[:k]:
-            w, c, rc, data, err = run(exes[l], args, stdin)
-            if want is None: want = data
-            if rc or data != want:
-                bad.append(f"{name} {l}: exit {rc}, output differs: {data[:80]!r} / {want[:80]!r} {err[-200:]!r}"); break
-            if i: S[l].append((w, c))
-    res[name] = {l: {"wall": statistics.median(x[0] for x in s), "cpu": statistics.median(x[1] for x in s), "samples": s} for l, s in S.items() if s}
-    print("timed", name, file=sys.stderr, flush=True)
-if os.environ.get("SURVEY_CG", "1") == "1":
-    cg = [(n, l, built[(l, r if l == "rust" else v)], args, stdin) for n, (v, r, args, stdin) in P.items() for l in res[n]]
-    with ThreadPoolExecutor(os.cpu_count()) as ex:
-        for n, l, c in ex.map(callgrind, cg): res[n][l]["instr"] = c
-(out / "survey.json").write_text(json.dumps({"labels": labels, "res": res, "bad": bad}, indent=1))
+def save(): saved.write_text(json.dumps({"labels": labels, "res": res, "bad": bad}, indent=1))
+
+if CG:
+    was = json.loads(saved.read_text()); res, bad = was["res"], was["bad"]
+    top = float(os.environ.get("SURVEY_CG_MS", "250"))
+    cg = [(n, l, bins / f"{l}-{(r if l == 'rust' else v).parent.name}-{(r if l == 'rust' else v).stem}", args, stdin)
+          for n, (v, r, args, stdin) in P.items() for l in res.get(n, {}) if max(m["cpu"] for m in res[n].values()) <= top]
+    with ThreadPoolExecutor(2) as ex:
+        for n, l, c in ex.map(callgrind, cg):
+            res[n][l]["instr"] = c; save()
+else:
+    for name, (v, r, args, stdin) in P.items():
+        exes = {l: built.get((l, v)) for l in labels} | ({"rust": built.get(("rust", r))} if r and r.exists() else {})
+        exes = {l: e for l, e in exes.items() if e}
+        S, want = {l: [] for l in exes}, None
+        order = list(exes)
+        for i in range(trials + 1):
+            k = i % len(order)
+            for l in order[k:] + order[:k]:
+                w, c, rc, data, err = run(exes[l], args, stdin)
+                if want is None: want = data
+                if rc or data != want:
+                    bad.append(f"{name} {l}: exit {rc}, output differs: {data[:80]!r} / {want[:80]!r} {err[-200:]!r}"); break
+                if i: S[l].append((w, c))
+        res[name] = {l: {"wall": statistics.median(x[0] for x in s), "cpu": statistics.median(x[1] for x in s), "samples": s} for l, s in S.items() if s}
+        save(); print("timed", name, file=sys.stderr, flush=True)
 
 L = [*labels, "rust"]; new, old = list(labels)[-1], list(labels)[0]
 gm = lambda xs: math.exp(sum(map(math.log, xs)) / len(xs)) if xs else float("nan")
-for key, title, div in (("cpu", "CPU ms", 1), ("wall", "Wall ms", 1), ("instr", "Instructions, M (one thread)", 1e6)):
+for key, title, div in ((("instr", "Instructions, M (one thread)", 1e6),) if CG else (("cpu", "CPU ms", 1), ("wall", "Wall ms", 1))):
     print(f"\n### {title}\n\n| program | " + " | ".join(L) + f" | {new}/{old} | {new}/rust |\n|---|" + "---:|" * (len(L) + 2))
     R1, R2 = [], []
     for n, m in res.items():

@@ -19,7 +19,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
@@ -39,6 +39,14 @@ jobs:
           nproc; lscpu | grep -m1 'Model name'; rustc --version; clang --version | head -1
       - name: Measure
         run: python3 bench/automatic/survey.py "$RUNNER_TEMP/survey" "${TRIALS:-9}" $ARGS | tee -a "$GITHUB_STEP_SUMMARY"; exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "times-${{ matrix.os }}", path: "${{ runner.temp }}/survey/survey.json" }
+      - name: Instructions, and where they go
+        continue-on-error: true
+        timeout-minutes: 15
+        env: { SURVEY_CG: "1" }
+        run: python3 bench/automatic/survey.py "$RUNNER_TEMP/survey" 1 $ARGS | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
