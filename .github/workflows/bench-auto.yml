@@ -42,6 +42,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "times-${{ matrix.os }}", path: "${{ runner.temp }}/survey/survey.json" }
+      - name: Everyday code, written the obvious way and by hand
+        run: |
+          vus=""; for a in $ARGS; do vus="$vus $a/vu"; done
+          python3 bench/automatic/idioms.py $vus | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Instructions, and where they go
         continue-on-error: true
         timeout-minutes: 15

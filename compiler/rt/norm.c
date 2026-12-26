@@ -3113,17 +3113,31 @@ static int vu_cls(uint32_t cp) {
 /* s.is_alpha() and the rest, as Python's isalpha(), isdigit(), isspace(), isalnum(), isupper(),
    islower() and isdecimal(): false for "" and for bytes that aren't UTF-8. which: the flag bit;
    upper and lower are the cased tests (bit 16 / 32). */
+/* (vu_cls of each ASCII character: a string of them is told without decoding it or searching the tables) */
+static const uint8_t vu_cls_ascii[128] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    138, 138, 138, 138, 138, 138, 138, 138, 138, 138, 0, 0, 0, 0, 0, 0,
+    0, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 0, 0, 0, 0, 0,
+    0, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 0, 0, 0, 0, 0};
 static bool vu_str_is(const vu_str *s, int which) {
     const uint8_t *p = s->data;
     int64_t n = s->len, i = 0;
     if (n == 0) return false;
     bool cased = false;
     while (i < n) {
-        int32_t cp;
-        size_t len = vu_utf8_next(p + i, (size_t)(n - i), &cp);
-        if (cp < 0) return false;
-        i += (int64_t)len;
-        int f = vu_cls((uint32_t)cp);
+        int f;
+        if (p[i] < 0x80) f = vu_cls_ascii[p[i++]];
+        else {
+            int32_t cp;
+            size_t len = vu_utf8_next(p + i, (size_t)(n - i), &cp);
+            if (cp < 0) return false;
+            i += (int64_t)len;
+            f = vu_cls((uint32_t)cp);
+        }
         if (which == 16) {
             if (f & (32 | 64)) return false;
             if (f & 16) cased = true;

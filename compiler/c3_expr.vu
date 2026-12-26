@@ -2312,6 +2312,27 @@ fn count_presence(var g: G, e: Node) -> CT:
   if any: return CT("(" + result.code + " >= 0)", "Bool")
   return CT("(" + result.code + " < 0)", "Bool")
 
+# s.find(x) == 0: whether s starts with x. The search went on to the first x wherever it was, through
+# all of s when there is none.
+fn find_start(var g: G, e: Node) -> CT:
+  if e.op != "==" and e.op != "!=": return CT("", "")
+  let side = 1 if e.kids[0].k == "int" else 0
+  let call = e.kids[side]
+  let zero = e.kids[1 - side]
+  if zero.k != "int" or zero.big or zero.ival != 0 or call.k != "call" or call.kids.len != 2: return CT("", "")
+  let method = call.kids[0]
+  if method.k != "field" or method.op != "" or method.name != "find" or method.kids.len != 1: return CT("", "")
+  let x = call.kids[1]
+  if x.k != "arg" or x.flag or x.name != "" or x.kids.len != 1: return CT("", "")
+  if probe_type(&g, method.kids[0]) != "Str" or probe_type(&g, x.kids[0]) != "Str": return CT("", "")
+  var starts = copy_node(call)
+  renumber(&g, &starts)
+  starts.kids[0].name = "startswith"
+  opt_note(&g, e.line, "compare the start instead of searching the whole string")
+  let test = value(&g, starts, "Bool")
+  if e.op == "!=": return CT("(!" + test.code + ")", "Bool")
+  return test
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   if e.ret == "c" and probe_type(&g, e.kids[0]) != "Int":
     # (written LITERAL + x, bin_climb in c1_front.vu, and x isn't an Int: compiled as written)
@@ -2324,6 +2345,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   if not g.lean and not g.workload_off and is_cmp_op(op) and (e.kids[0].k == "call" or e.kids[1].k == "call"):
     let test = count_presence(&g, e)
     if test.ty != "": return test
+    let start = find_start(&g, e)
+    if start.ty != "": return start
   if op == "or":
     let lx = lex_or(&g, e)
     if lx.ty != "": return lx

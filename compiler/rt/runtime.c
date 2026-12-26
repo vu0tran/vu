@@ -5876,6 +5876,20 @@ static inline __attribute__((always_inline)) int64_t vu_span_at(const vu_str *p,
     if (__builtin_expect((uint64_t)e >= (uint64_t)n, 0)) VU_OOB(e, n, line);
     return vu_span_at_nc(p, e);
 }
+/* The first and last pieces of a split at one byte, both found from the text's ends: as views, and as
+   their places */
+static inline void vu_split_ends_view(const vu_str *s, uint8_t sep, vu_str *out) {
+    const vu_str one = { &sep, 1, 0 };
+    int64_t a = vu_str_find(s, &one), z = vu_str_rfind(s, &one) + 1;
+    out[0] = (vu_str){ s->data, a < 0 ? s->len : a, -1 };
+    out[1] = (vu_str){ s->data ? s->data + z : NULL, s->len - z, -1 };
+}
+static inline void vu_split_ends(const vu_str *s, uint8_t sep, int64_t *out) {
+    vu_str v[2];
+    vu_split_ends_view(s, sep, v);
+    out[0] = vu_span_pack(s, v[0]);
+    out[1] = vu_span_pack(s, v[1]);
+}
 /* A literal index needs only one field. Scan to the end on a
    miss so the bounds diagnostic still reports the exact list length. */
 static vu_str vu_split_at_view(const vu_str *s, const vu_str *sep, int64_t index, int line, int index_line) {
@@ -6242,6 +6256,42 @@ static void NAME(T *a, int64_t n, bool rev) { \
     free(buf); \
 }
 VU_SORT_FN(vu_sort_i64, int64_t, VU_LT_NUM, vu_key_i64, 8)
+/* Puts the lo smallest of a's Ints first and the hi largest last, each end in order (rev: the largest
+   first), where the program reads nothing between them but the length: those are left as they were.
+   One end's best so far are kept sorted, and a block of 64 whose own best is no better than the worst
+   of them is passed over with one comparison. An order that keeps improving on them (each block has
+   to be merged in) is given up for the sort. */
+static __attribute__((noinline)) bool vu_ends_pick(const int64_t *a, int64_t n, int64_t *best, int64_t k, bool most) {
+    int64_t used = 0, moved = 0;
+    for (int64_t i = 0; i < n; i += 64) {
+        int64_t e = n - i < 64 ? n : i + 64;
+        if (used == k) {
+            int64_t b = a[i];
+            if (most) for (int64_t j = i; j < e; j++) b = a[j] > b ? a[j] : b;
+            else for (int64_t j = i; j < e; j++) b = a[j] < b ? a[j] : b;
+            if (most ? b <= best[k - 1] : b >= best[k - 1]) continue;
+            if (k == 1) { best[0] = b; continue; }
+        }
+        for (int64_t j = i; j < e; j++) {
+            int64_t x = a[j];
+            if (used == k && (most ? x <= best[k - 1] : x >= best[k - 1])) continue;
+            int64_t p = used < k ? used++ : k - 1;
+            for (; p > 0 && (most ? best[p - 1] < x : best[p - 1] > x); p--, moved++) best[p] = best[p - 1];
+            best[p] = x;
+        }
+        if (moved > 2 * n + 65536) return false;
+    }
+    return true;
+}
+static void vu_sort_ends(int64_t *a, int64_t n, int64_t lo, int64_t hi, bool rev) {
+    int64_t first[256], last[256];
+    if (n < 64 || n < 4 * (lo + hi) || (lo && !vu_ends_pick(a, n, first, lo, rev)) || (hi && !vu_ends_pick(a, n, last, hi, !rev))) {
+        vu_sort_i64(a, n, rev);
+        return;
+    }
+    for (int64_t i = 0; i < lo; i++) a[i] = first[i];
+    for (int64_t i = 0; i < hi; i++) a[n - 1 - i] = last[i];
+}
 VU_SORT_FN(vu_sort_u8, uint8_t, VU_LT_NUM, vu_key_u8, 1)
 VU_SORT_FN(vu_sort_bool, bool, VU_LT_NUM, vu_key_bool, 1)
 VU_SORT_FN(vu_sort_f64, double, VU_LT_F64, vu_key_f64, 8)

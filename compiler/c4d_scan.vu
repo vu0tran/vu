@@ -1188,14 +1188,17 @@ fn rank_page(g: G, b: Node, i: Int, xs: Str) -> Str:
     if not page_reads(g, b.kids[j], xs, "", &limit): return ""
   return limit
 
-fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
+# Whether xs is a list made in this block, before statement i, that nothing outside it can see
+fn rank_local(g: G, b: Node, i: Int, xs: Str) -> Bool:
   let v = lookup(g, xs)
-  if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return 0
-  var local = false
+  if v < 0 or g.vars[v].kind != "local" or not g.vars[v].mutable or g.vars[v].ptr: return false
   for j in 0..i:
     let s = b.kids[j]
-    if s.k == "let" and s.flag and s.name == xs and s.line == g.vars[v].line: local = true
-  if not local: return 0
+    if s.k == "let" and s.flag and s.name == xs and s.line == g.vars[v].line: return true
+  return false
+
+fn rank_prefix(g: G, b: Node, i: Int, xs: Str) -> Int:
+  if not rank_local(g, b, i, xs): return 0
   if i + 2 == b.kids.len:
     let k = rank_min(g, b.kids[i + 1], xs)
     if k > 0: return k

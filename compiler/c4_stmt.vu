@@ -1541,8 +1541,11 @@ fn stmts(var g: G, b: Node) -> Bool:
           let lim = tr.kids[1].kids[0]
           if lim.k == "int" and not lim.big and lim.ival > 0 and lim.ival <= 256:
             g.sort_keep[st.kids[0].id] = "{lim.ival}"
-      elif xs != "" and not g.bulk_off and not g.par_on:
+            g.sort_ends[st.kids[0].id] = "{lim.ival}, 0"
+      elif xs != "" and not g.bulk_off and (not g.par_on or g.par_auto):
         let cap = rank_prefix(g, b, i, xs)
+        let ends = "{cap}, 0" if cap > 0 else (sort_ends(b, i, xs) if rank_local(g, b, i, xs) else "")
+        if ends != "": g.sort_ends[st.kids[0].id] = ends
         if cap > 0: g.sort_keep[st.kids[0].id] = "{cap}"
         else:
           let limit = rank_page(g, b, i, xs)
@@ -1559,9 +1562,16 @@ fn stmts(var g: G, b: Node) -> Bool:
       if cap > 0: g.split_caps[st.id] = cap
     if st.k == "let" and st.flag and split_var_ok(b, i): g.split_vars[st.id] = true
     if st.k == "let" and hold_ok(g, b, i): g.hold_lets[st.id] = true
-    if st.k == "let" and not g.workload_off and not g.lean and not g.par_on:
+    # (a parallel map's chunk is an ordinary loop over locals of its own)
+    if st.k == "let" and not g.workload_off and not g.lean and (not g.par_on or g.par_auto):
       let bound = split_prefix(b, i)
       if bound > 0: g.split_limit[st.id] = bound
+      elif compact_split(st) or (split_let_cand(st) and st.kids.len == 1):
+        let ends = split_ends(b, i)
+        if ends > 0: g.split_ends[st.id] = ends
+      if not st.flag and st.kids.len == 1 and st.kids[0].k == "call" and nl_is(st.kids[0].kids[0], "sorted") and lookup(g, "sorted") < 0 and not ("sorted" in g.fns):
+        let ends = sort_ends(b, i, st.name)
+        if ends != "": g.sort_ends[st.kids[0].id] = ends
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
     var multi = false
@@ -1713,6 +1723,8 @@ fn stmts(var g: G, b: Node) -> Bool:
     if guard != "": close(&g)
     if g.sort_keep.len > 0 and st.k == "exprstmt": g.sort_keep.remove(st.kids[0].id)
     if g.split_limit.len > 0 and st.k == "let": g.split_limit.remove(st.id)
+    if g.split_ends.len > 0 and st.k == "let": g.split_ends.remove(st.id)
+    if g.sort_ends.len > 0 and (st.k == "let" or st.k == "exprstmt"): g.sort_ends.remove(st.kids[0].id)
     if g.word_cases.len > 0 and st.k == "if": g.word_cases.remove(st.id)
     if pending_sink.dest != "":
       let dst = var_lv(g, lookup(g, pending_sink.dest))
@@ -3719,6 +3731,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     elif sk != "split" and lookup(g, g.vars[g.spare_lets[n.id]].name) == g.spare_lets[n.id]:
       spare = g.spare_lets[n.id]
   if n.id in g.stack_lets and stack_let(&g, n, ty): return false
+  if n.id in g.split_ends and compact_split(n): return split_ends_let(&g, n, g.split_ends[n.id])
   # (places packed in a Str are read from an array here only when the frame has room for it)
   if n.id in g.split_limit and compact_split(n) and (not nl_is(e.kids[0], "spans__pack") or g.stack_bytes + 8 * g.split_limit[n.id] <= g.stack_budget): return bounded_spans(&g, n)
   if e.k == "lambda":
@@ -4397,6 +4410,114 @@ fn bounded_spans(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, value0.ty) + " " + cname + " = " + value0.code + ";")
   return false
 
+# How the statements after a split's places read them: 1 through their count alone, 2 through the
+# first piece and the last (p[p.len - 1]) alone, 0 any other way.
+fn split_ends(b: Node, i: Int) -> Int:
+  let st = b.kids[i]
+  if st.flag: return 0
+  var seen = 0
+  for j in i + 1..b.kids.len:
+    let u = ends_seen(b.kids[j], st.name)
+    if u < 0: return 0
+    seen = seen | u
+  if seen == 1: return 1
+  # (one byte between pieces: with more, the pieces found from the end may not be the split's)
+  let e = st.kids[0]
+  let at = 2 if compact_split(st) else 1
+  if (seen == 4 or seen == 6) and e.kids.len == at + 1 and e.kids[at].kids[0].k == "str" and all_text(e.kids[at].kids[0]) and text_of(e.kids[at].kids[0]).len == 1: return 2
+  return 0
+
+# (bit 1: the count, 2: the first piece, 4: the last; -1 for any other use)
+fn ends_seen(e: Node, w: Str) -> Int:
+  if e.k == "name": return -1 if e.name == w else 0
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "ref" or e.k == "select" or e.is_par: return -1 if mentions_name(e, w) else 0
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == w or e.name2 == w): return -1
+  if span_count(e, w) or rank_length(e, w): return 1
+  if e.k == "call" and e.kids.len == 3 and nl_is(e.kids[0], "spans__at") and nl_is(e.kids[1].kids[0], w): return end_at(e.kids[2].kids[0], w)
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], w): return end_at(e.kids[1], w)
+  var seen = 0
+  for k in e.kids:
+    let u = ends_seen(k, w)
+    if u < 0: return -1
+    seen = seen | u
+  return seen
+
+# (the index of a first or last piece, as ends_seen)
+fn end_at(x: Node, w: Str) -> Int:
+  if x.k == "int" and not x.big and x.ival == 0: return 2
+  if x.k == "bin" and x.op == "-" and x.kids[1].k == "int" and not x.kids[1].big and x.kids[1].ival == 1 and (span_count(x.kids[0], w) or rank_length(x.kids[0], w)): return 4
+  return -1
+
+# The places of a split read only through its count (no piece is looked at again), or through its
+# first and last pieces (both found from the text's ends): two places, or a count with none.
+fn split_ends_let(var g: G, n: Node, how: Int) -> Bool:
+  let e = n.kids[0]
+  let tp = place(&g, e.kids[1].kids[0])
+  if tp.ty != "Str": err(g, e.line, ".split() is a Str method; this is " + tn(tp.ty))
+  read_check(g, tp, e.line)
+  let cname = var_cname(&g, n.name)
+  let r = tmp(&g)
+  let packed = nl_is(e.kids[0], "spans__pack")
+  let lt = "Str" if packed else reg(&g, "[Int]")
+  var sep = "NULL"
+  if how == 2:
+    emit(&g, "int64_t " + r + "[2];")
+    g.stack_bytes += 16
+  else: emit(&g, "int64_t " + r + ";")
+  open(&g, "{{")
+  if e.kids.len > 2:
+    let sv = value(&g, e.kids[2].kids[0], "Str")
+    emit(&g, "vu_str " + r + "s = " + sv.code + ";")
+    sep = "&" + r + "s"
+  let line = lnc(e.line)
+  if how == 1:
+    opt_note(&g, e.line, "count a split's pieces without keeping their places")
+    emit(&g, r + " = vu_split_count(&(" + tp.code + "), " + sep + ", " + line + ");")
+  else:
+    opt_note(&g, e.line, "find a split's last piece from the end")
+    emit(&g, "vu_split_ends(&(" + tp.code + "), " + r + "s.data[0], " + r + ");")
+  if sep != "NULL": emit(&g, "drop_Str(" + sep + ");")
+  close(&g)
+  let count = r if how == 1 else "2"
+  let data = "NULL" if how == 1 else r
+  let v = new_var(&g, n.name, lt, cname, "local", false, false, n.line)
+  declare(&g, v)
+  g.stack_vars[v] = true
+  if packed: emit(&g, "vu_str " + cname + " = {{ (uint8_t *)" + data + ", 8 * " + count + ", 0 }};")
+  else: emit(&g, ct(g, lt) + " " + cname + " = {{ " + data + ", " + count + ", 0 }};")
+  return false
+
+# How many elements at each end of the sorted list xs the statements after b.kids[i] read, "2, 1", when
+# they read nothing else of it but its length; else "".
+fn sort_ends(b: Node, i: Int, xs: Str) -> Str:
+  var lo = 0
+  var hi = 0
+  for j in i + 1..b.kids.len:
+    let front = rank_need(b.kids[j], xs, "", 0, "", 0)
+    if front >= 0: lo = max(lo, front)
+    elif not sort_reads(b.kids[j], xs, &lo, &hi): return ""
+  if lo + hi == 0 or lo + hi > 256: return ""
+  return "{lo}, {hi}"
+
+fn sort_reads(e: Node, xs: Str, var lo: Int, var hi: Int) -> Bool:
+  if rank_length(e, xs): return true
+  if e.k == "name": return e.name != xs
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "ref" or e.k == "select" or e.is_par: return not mentions_name(e, xs)
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == xs or e.name2 == xs): return false
+  if e.k == "assign" and mentions(e.kids[0], xs): return false
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], xs):
+    let x = e.kids[1]
+    if x.k == "int" and not x.big and x.ival >= 0 and x.ival < 64:
+      lo = max(lo, x.ival + 1)
+      return true
+    if x.k == "bin" and x.op == "-" and rank_length(x.kids[0], xs) and x.kids[1].k == "int" and not x.kids[1].big and x.kids[1].ival >= 1 and x.kids[1].ival <= 64:
+      hi = max(hi, x.kids[1].ival)
+      return true
+    return false
+  for k in e.kids:
+    if not sort_reads(k, xs, &lo, &hi): return false
+  return true
+
 fn split_prefix(b: Node, i: Int) -> Int:
   let st = b.kids[i]
   if st.flag or st.kids.len != 1 or st.name == "_": return 0
@@ -4429,6 +4550,16 @@ fn split_let(var g: G, n: Node) -> Bool:
     order_push(&g, sv)
     sep = "&" + sname
   let lt = reg(&g, "[Str]")
+  let how = g.split_ends.get(n.id, 0)
+  if how == 1:
+    # (its count alone: no piece is kept, so nothing of s is held either)
+    let count = var_cname(&g, n.name)
+    opt_note(&g, n.line, "count a split's pieces without keeping them")
+    emit(&g, ct(g, lt) + " " + count + " = {{ NULL, vu_split_count(&(" + b.code + "), " + sep + ", {lnc(n.line)}), 0 }};")
+    let v = new_var(&g, n.name, lt, count, "local", false, false, n.line)
+    declare(&g, v)
+    g.split_slots[v] = "true"
+    return false
   let fl = tmp(&g)
   emit(&g, "bool " + fl + " = true;")
   let cname = var_cname(&g, n.name)
@@ -4437,9 +4568,10 @@ fn split_let(var g: G, n: Node) -> Bool:
   # (made on each pass of a loop: the list starts in the buffer the pass before gave back, spare_prep)
   var init = "{{0}}"
   var spare = -1
-  let cap = g.split_caps.get(n.id, 0)
+  var cap = 2 if how == 2 else max(g.split_caps.get(n.id, 0), g.split_limit.get(n.id, 0))
+  if sep != "NULL" and g.workload_off: cap = 0
   let bytes = cap * csize(g, "Str")
-  let slots = cap > 0 and sep == "NULL" and g.stack_bytes + bytes <= g.stack_budget
+  let slots = cap > 0 and g.stack_bytes + bytes <= g.stack_budget
   if slots:
     g.stack_bytes += bytes
     let buf = tmp(&g)
@@ -4456,7 +4588,12 @@ fn split_let(var g: G, n: Node) -> Bool:
     test = cname + ".len < {limit} && "
     split_note(&g, n.line, limit)
   # (on whitespace: vu_ws_next, the words a 16-byte block's mask at a time)
-  if slots:
+  if slots and how == 2:
+    opt_note(&g, n.line, "find a split's last piece from the end")
+    emit(&g, ct(g, lt) + " " + cname + " = " + init + "; " + cname + ".len = 2; vu_split_ends_view(&(" + b.code + "), (" + sep + ")->data[0], " + cname + ".data);")
+  elif slots and sep != "NULL":
+    emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; while (" + cname + ".len < {cap} && vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + cname + ".data[" + cname + ".len], {lnc(n.line)})) " + cname + ".len++; }}")
+  elif slots:
     emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; while (" + cname + ".len < {cap} && vu_ws_next(&" + pos + ", &(" + b.code + "), &" + cname + ".data[" + cname + ".len])) " + cname + ".len++; }}")
   elif sep == "NULL": emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ vu_wsit " + pos + " = VU_WSIT_INIT; vu_str " + piece + "; while (" + test + "vu_ws_next(&" + pos + ", &(" + b.code + "), &" + piece + ")) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   else: emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (" + test + "vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")

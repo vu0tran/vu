@@ -2,9 +2,9 @@
 """idioms.py LABEL=VU... [NAME...]: everyday code written the obvious way (a) and tuned by hand (b).
 
 Each pair adds the same into t. A pair whose a runs far more instructions than its b is work the
-compiler could do by itself. For each compiler: instructions and cycles of one pass (21 passes less
-one, on one thread, perf stat), both ways. Outputs must be equal. Linux with hardware counters."""
-import json, os, re, subprocess, sys, tempfile
+compiler could do by itself. For each compiler, one pass both ways (21 passes less one, on one thread):
+instructions (0 where the machine counts none: a hosted runner) and CPU time. Outputs must be equal."""
+import os, re, resource, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 # name: (the obvious way, by hand); lines, words: [Str], nums, small: [Int]
@@ -77,11 +77,19 @@ only = [a for a in sys.argv[1:] if "=" not in a]
 names = [n for n in I if not only or n in only]
 env = {**os.environ, "VU_THREADS": "1", "OMP_NUM_THREADS": "1"}
 
+def counts():
+    try: r = subprocess.run(["perf", "stat", "-x,", "-e", "instructions", "true"], capture_output=True, text=True)
+    except OSError: return False
+    return r.returncode == 0 and re.search(r"^\d+,", r.stderr, re.M) is not None
+PERF = ["perf", "stat", "-x,", "-e", "instructions"] if counts() else []
+
 def measure(exe, n):
-    p = subprocess.run(["perf", "stat", "-x,", "-e", "instructions,cycles", exe, str(n)], capture_output=True, text=True, env=env)
-    v = [int(l.split(",")[0]) for l in p.stderr.splitlines() if re.match(r"\d+,", l)]
-    if p.returncode or len(v) != 2: raise RuntimeError(f"{exe}: exit {p.returncode} {p.stderr[-300:]}")
-    return v + [p.stdout.strip()]
+    a = resource.getrusage(resource.RUSAGE_CHILDREN)
+    p = subprocess.run([*PERF, exe, str(n)], capture_output=True, text=True, env=env)
+    b = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if p.returncode: raise RuntimeError(f"{exe}: exit {p.returncode} {p.stderr[-300:]}")
+    m = re.search(r"^(\d+),", p.stderr, re.M)
+    return int(m[1]) if m else 0, (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) * 1e6, p.stdout.strip()
 
 with tempfile.TemporaryDirectory() as tmp:
     def build(job):
@@ -95,7 +103,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with ThreadPoolExecutor(os.cpu_count() // 2 or 1) as ex:
         for job, bad in ex.map(build, [(n, w, l) for n in names for w in "ab" for l in vus]):
             if bad: sys.exit(f"{job}: {bad}")
-    print("M instructions / M cycles a pass; x: the obvious way over the hand-tuned one, in cycles")
+    print("M instructions / CPU us a pass; x: the obvious way over the hand-tuned one, in time")
     print(f"{'':16}" + "".join(f"{l + ' obvious':>22}{'by hand':>16}{'x':>7}" for l in vus))
     wrong = 0
     for n in names:
@@ -104,9 +112,9 @@ with tempfile.TemporaryDirectory() as tmp:
             q = []
             for w in "ab":
                 exe = f"{tmp}/{n}_{w}.{l}"
-                one = measure(exe, 1); many = min((measure(exe, 21) for _ in range(3)), key=lambda v: v[1])
-                q.append([(many[0] - one[0]) / 20e6, (many[1] - one[1]) / 20e6]); outs.add(many[2])
-            line += f"{q[0][0]:12.2f} /{q[0][1]:8.2f}{q[1][0]:7.2f} /{q[1][1]:7.2f}{q[0][1] / max(q[1][1], .01):7.1f}"
+                one = measure(exe, 1); many = min((measure(exe, 21) for _ in range(5)), key=lambda v: v[1])
+                q.append([(many[0] - one[0]) / 20e6, max((many[1] - one[1]) / 20, 1)]); outs.add(many[2])
+            line += f"{q[0][0]:12.2f} /{q[0][1]:8.0f}{q[1][0]:7.2f} /{q[1][1]:7.0f}{q[0][1] / q[1][1]:7.1f}"
         if len(outs) > 1: line += f"  OUTPUTS DIFFER {outs}"; wrong = 1
         print(line, flush=True)
 sys.exit(wrong)

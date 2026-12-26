@@ -2385,6 +2385,9 @@ fn sort_method(var g: G, e: Node) -> CT:
   let rev = reverse_arg(&g, e, false)
   if p.is_name and g.vars[p.root].nlw != "" and nl_sz(nl_wv(g, p.root)) != nl_wv(g, p.root): err(g, e.line, "internal error: sort() of a list kept at an unsigned width")
   if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nsort(&" + p.code + ", " + nl_wv(g, p.root) + ", " + rev + ")", "~void")
+  if sf == "i64" and e.id in g.sort_ends:
+    opt_note(&g, e.line, "sort only the ends of a list that are read")
+    return CT("vu_sort_ends((" + p.code + ").data, (" + p.code + ").len, " + g.sort_ends[e.id] + ", " + rev + ")", "~void")
   return CT("vu_sort_" + sf + "((" + p.code + ").data, (" + p.code + ").len, " + rev + ")", "~void")
 
 # A prefix sort changes which comparisons run. Only accept a strict
@@ -2599,7 +2602,11 @@ fn b_sorted(var g: G, e: Node) -> CT:
   var fill = ""
   if inner_of(t) == "Str": fill = "for (int64_t " + i + " = 0; " + i + " < (" + c + ").len; " + i + "++) " + r + ".data[" + i + "] = vu_str_copy(&(" + c + ").data[" + i + "]);"
   else: fill = "if ((" + c + ").len) memcpy(" + r + ".data, (" + c + ").data, (size_t)(" + c + ").len * sizeof(" + et + "));"
-  let code = "({{ " + ct(g, t) + " " + r + " = {{0}}; vu_reserve_" + m + "(&" + r + ", (" + c + ").len, {lnc(e.line)}); " + fill + " " + r + ".len = (" + c + ").len; vu_sort_" + sort_fn(inner_of(t)) + "(" + r + ".data, " + r + ".len, " + rev + "); " + r + "; }})"
+  var sort = "vu_sort_" + sort_fn(inner_of(t)) + "(" + r + ".data, " + r + ".len, "
+  if inner_of(t) == "Int" and e.id in g.sort_ends:
+    opt_note(&g, e.line, "sort only the ends of a list that are read")
+    sort = "vu_sort_ends(" + r + ".data, " + r + ".len, " + g.sort_ends[e.id] + ", "
+  let code = "({{ " + ct(g, t) + " " + r + " = {{0}}; vu_reserve_" + m + "(&" + r + ", (" + c + ").len, {lnc(e.line)}); " + fill + " " + r + ".len = (" + c + ").len; " + sort + rev + "); " + r + "; }})"
   return bw_end(&g, a, b, code, t)
 
 fn is_str_method(n: Str) -> Bool:
