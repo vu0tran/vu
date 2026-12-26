@@ -1,0 +1,6 @@
+# attack: a comprehension let of empty lists: the empty list's own message, as before
+# expect: reject can't tell the type of an empty list; write it like: let xs: [Int] = []
+fn main():
+  let ys = [3, 1, 4]
+  let xs = [[] for y in ys]
+  print("{xs.len}")

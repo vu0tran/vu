@@ -1,16 +1,17 @@
-# data: operations on rows that say what result is wanted, not how to get it. Each call picks its
+# data: operations on rows that say what result is wanted, not how to get it. Grouping picks its
 # algorithm from what it finds in the rows (their number, the keys' range, a sample of how often
 # keys repeat), so the same call is a dense array on ids, a hash table on a few keys, and a
 # partitioned hash on many scattered keys.
 #
 #   import data
-#   let g = data.sum_by(rows, fn(r) => r.store, fn(r) => r.amount)   # sums per store, stores ascending
+#   let g = data.sum_by(rows, .store, .amount)  # sums per store, stores ascending
 #   for i in 0..g.keys.len: print("{g.keys[i]}: {g.vals[i]}")
-#   let total = g.get(7, 0)                                           # store 7's sum, 0 if none
-#   let c = data.count_by(rows, fn(r) => r.store)                    # rows per store, ascending
-#   let n = data.count_distinct(rows, fn(r) => r.user)               # how many different users
-#   let best = data.top_k(rows, 10, fn(r) => r.score)                # indices of the 10 highest scores
-#   let w = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)     # Str keys (byte order)
+#   let total = g.get(7, 0)                     # store 7's sum, 0 if none
+#   let c = data.count_by(rows, .store)         # rows per store, ascending
+#   let n = data.count_distinct(rows, .user)    # how many different users
+#   let best = data.top_k(rows, 10, .score)     # indices of the 10 highest scores
+#   let paid = data.top_sums(rows, 10, .paid, .store, .amount)  # best paid totals
+#   let w = data.sum_by_str(rows, .name, .n)    # Str keys (byte order)
 #   let x = w.get_str("bob", 0)
 #
 # What each promises, whichever algorithm runs:
@@ -22,7 +23,8 @@
 # - top_k(rows, k, key) gives the indices of the k rows with the largest keys, largest first; rows
 #   with equal keys come in their order in rows (stable). Fewer than k rows: all of them. bottom_k
 #   gives the smallest first.
-# - The key and value functions are called a few times for each row (once per pass), so they should
+# - top_sums calls keep once per row, then key and amount once per accepted row.
+# - In the other operations key and value can run once per pass, so they should
 #   be cheap and give the same answer each time: a field, or arithmetic on fields.
 #
 # How the algorithm is chosen (Int keys): one pass finds the keys' smallest and largest. When their
@@ -41,6 +43,43 @@
 type Groups[K]:
   keys: [K]
   vals: [Int]
+
+# A ranking stores parallel keys and totals in score order, so the binary
+# search on the key-sorted Groups type would not apply.
+type Ranking:
+  keys: [Int]
+  vals: [Int]
+
+# Filter and aggregate in input order. Only the best k totals enter the
+# heap, with smaller keys first for ties (the same order as a stable
+# descending sort of sum_by's output). No filtered list or full sort.
+fn top_sums[T](rows: [T], k: Int, keep: fn(T) -> Bool, key: fn(T) -> Int, amount: fn(T) -> Int) -> Ranking:
+  if k < 0: panic("data.top_sums: k is negative ({k})")
+  var totals: {Int: Int} = {}
+  for row in rows:
+    if keep(row):
+      let id = key(row)
+      let value = amount(row)
+      totals[id] = totals.get(id, 0) + value
+  var keys: [Int] = []
+  var vals: [Int] = []
+  if k == 0: return Ranking(keys, vals)
+  for id, total in totals:
+    if keys.len < k:
+      let at = keys.len
+      keys.push(id)
+      vals.push(total)
+      sift_up(&vals, &keys, at)
+    elif worse(vals[0], keys[0], total, id):
+      keys[0] = id
+      vals[0] = total
+      sift_down(&vals, &keys, k, 0)
+  var n = keys.len
+  while n > 1:
+    n -= 1
+    swap_at(&vals, &keys, 0, n)
+    sift_down(&vals, &keys, n, 0)
+  return Ranking(keys, vals)
 
 const GOLD = -7046029254386353131    # 0x9E3779B97F4A7C15, Fibonacci hashing's multiplier
 const PART_ROWS = 4096               # rows per part when partitioning

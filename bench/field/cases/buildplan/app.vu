@@ -1,0 +1,27 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let n = a[0]
+  let m = a[1]
+  var users: [[Int]] = []
+  for i in 0..n: users.push([])
+  for i in 0..m:
+    let p = 2 + n + i * 2
+    users[a[p]].push(a[p + 1])
+  for p in 2 + n + 2 * m..a.len:
+    let root = a[p]
+    var finish = [0] * n
+    finish[root] = a[2 + root]
+    var cpu = 0
+    var span = 0
+    var count = 0
+    for i in root..n:
+      let done = finish[i]
+      if done == 0: continue
+      cpu += a[2 + i]
+      count += 1
+      span = max(span, done)
+      for j in users[i]:
+        finish[j] = max(finish[j], done + a[2 + j])
+    print("{count} {cpu} {span}")

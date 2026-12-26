@@ -1,0 +1,23 @@
+# Benchmark only. This route explicitly allows anonymous requests.
+import web
+import http
+
+type Event:
+  service, path: Str
+  bytes: Int
+
+fn summarize(text: Str) -> Str throws:
+  let events = from_json(text, [Event])?
+  var totals: {Str: Int} = {}
+  for e in events:
+    totals[e.service] = totals.get(e.service, 0) + e.bytes
+  return to_json(totals)
+
+fn usage(req: http.Request, ctx: web.Ctx) -> http.Response:
+  let summary = summarize(req.body) else return http.text(400, "invalid batch")
+  return http.json(200, summary)
+
+fn main(net: Net, os: Os) throws:
+  var app = web.app()
+  web.post(&app, "/usage", web.Anyone, usage)
+  web.serve(net, os, app, arg(1, 8080))?

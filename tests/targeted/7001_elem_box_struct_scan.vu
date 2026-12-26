@@ -1,0 +1,41 @@
+# attack: a list of structs filled before the loop: one pass over its Int fields before the loop shows their range, the loop's sums over them run unchecked, and a local struct stored into the list is followed field by field
+# expect: output 208 21 -5
+type B:
+  x, y, vx, vy: Int
+  name: Str
+  hits: Int
+
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let n = v("9")
+  let w = v("640")
+  var bs: [B] = []
+  var x = v("777")
+  for i in 0..n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    bs.push(B(8 + x % 600, 8 + x / 600 % 600, x / 360000 % 9 - 4, x / 3240000 % 9 - 4, "b{i}", 0))
+  var t = 0
+  for s in 0..300:
+    for i in 0..n:
+      var b = B(bs[i].x, bs[i].y, bs[i].vx, bs[i].vy, "b{i}", bs[i].hits)
+      b.x += b.vx
+      b.y += b.vy
+      if b.x < 8 or b.x > w - 8: b.vx = -b.vx
+      if b.y < 8 or b.y > w - 8: b.vy = -b.vy
+      b.x = min(w - 8, max(8, b.x))
+      b.y = min(w - 8, max(8, b.y))
+      bs[i] = b
+    for i in 0..n:
+      for j in 0..n:
+        if j <= i: continue
+        let dx = bs[i].x - bs[j].x
+        let dy = bs[i].y - bs[j].y
+        if abs(dx) >= 16 or abs(dy) >= 16: continue
+        if dx * dx + dy * dy < 256:
+          t += dx * bs[i].vx + dy * bs[j].vy + 1
+          bs[i].hits = min(1000, bs[i].hits + 1)
+  var hits = 0
+  for i in 0..n: hits += bs[i].hits
+  print("{t} {hits} {bs[0].vx + bs[1].vy}")

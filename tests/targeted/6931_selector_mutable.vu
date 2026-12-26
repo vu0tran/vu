@@ -1,0 +1,6 @@
+# attack: reading shorthand cannot supply a mutable parameter
+# expect: reject a field selector reads its argument
+type X:
+  n: Int
+fn pick(f: fn(var X) -> Int): print("x")
+fn main(): pick(.n)

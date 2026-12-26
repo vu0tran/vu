@@ -1,0 +1,9 @@
+# attack: let NAME = [comprehension] in a loop's body is still a let after its loop
+# expect: reject 'xs' can't be modified; declare it with 'var' instead of 'let'
+fn main():
+  var t = 0
+  for r in 0..3:
+    let xs = [r + i for i in 0..2]
+    xs.push(9)
+    t += xs.len
+  print("{t}")

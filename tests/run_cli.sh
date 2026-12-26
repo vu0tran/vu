@@ -115,6 +115,38 @@ printf 'fn f(xs: [Int]) -> Int:\n  var t = 0\n  for i in 0..xs.len: t = t * 3 + 
 [ $rc -eq 0 ] && echo "$out" | grep -q "for i: 2 checks on each pass" && echo "$out" | grep -q "'+' overflow" && echo "$out" | grep -q "'\*' overflow" && [ ! -s "$work/cc.log" ]
 check "check --checks: lists the checks each loop makes on every pass, without the C compiler" $? "rc=$rc out=[$out]"
 
+# build --report: the optimizations this build applied, by line, read off its C (c8_report.vu), then
+# the loops as --checks lists them; the program is still built
+printf 'fn main():\n  var t = 0\n  for i in 0..4: t += i * i\n  print("{t} and {t + 1}")\n' > "$work/rp.vu"
+: > "$work/cc.log"; out=$($VU build --report "$work/rp.vu" -o "$work/rp" 2>&1); rc=$?
+[ $rc -eq 0 ] && echo "$out" | grep -q "rp.vu: 3 of the [0-9]* optimizations the report knows by name applied, by line" \
+  && echo "$out" | grep -A2 "rp.vu:3: for i in 0..4: t += i \* i" | grep -q "    Small loops written out whole" \
+  && echo "$out" | grep -A1 "rp.vu:4: print" | grep -q "    Template built at its exact size" \
+  && echo "$out" | grep -q "^  Small loops written out whole: a literal-bound range loop" \
+  && echo "$out" | grep -q "^loops: the checks left on each pass" && echo "$out" | grep -q "rp.vu:3: for i: no checks on each pass" \
+  && [ -s "$work/cc.log" ] && [ "$("$work/rp")" = "14 and 15" ]
+check "build --report: the optimizations applied at each line, what each needs, the loops' checks, and the binary" $? "rc=$rc out=[$out]"
+printf 'fn main():\n  return\n' > "$work/rp0.vu"
+out=$($VU build --report "$work/rp0.vu" -o "$work/rp0" 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$out" = "$work/rp0.vu: none of the $(grep -c '^  t.push("[^-]' ../compiler/c8_report.vu) optimizations the report knows by name is applied" ]
+check "build --report: a program with nothing to optimize says so, and counts the table's rows" $? "rc=$rc out=[$out]"
+out=$($VU build --report "$work/bad.vu" -o "$work/rpb" 2>&1); rc=$?
+[ $rc -eq 1 ] && ! echo "$out" | grep -q "optimizations the report knows"; check "build --report: a program with an error prints the error and no report" $? "rc=$rc out=[$out]"
+# (runtime names in the program's own text, in a string or in what looks like a C comment, are not optimizations)
+printf 'fn main():\n  let s = "vu_sints_drop VU_GPF vu_ndot( \\" vu_idist"\n  print(s)\n  print("x /* vu_fj_begin */ y")\n  print("it'"'"'s vu_ebox")\n' > "$work/rps.vu"
+out=$($VU build --report "$work/rps.vu" -o "$work/rps" 2>&1); rc=$?
+[ $rc -eq 0 ] && ! echo "$out" | grep -q "Dot product\|Gathers\|decoded from stdin\|checked distance\|forked\|Element ranges" && [ "$("$work/rps" | head -1)" = 'vu_sints_drop VU_GPF vu_ndot( " vu_idist' ]
+check "build --report: runtime names inside the program's strings are not reported" $? "rc=$rc out=[$out]"
+out=$($VU check --report "$work/rp.vu" 2>&1); rc=$?
+[ $rc -eq 2 ] && [ "$out" = "vu: unknown option --report" ]; check "check --report: not an option of vu check" $? "rc=$rc out=[$out]"
+# every runtime name in the report's table is still one the compiler or its runtime writes (a
+# renamed name would silently stop being reported)
+missing=""
+for p in $(grep '^  t.push("' ../compiler/c8_report.vu | cut -d'|' -f2); do
+  grep -q -- "${p%\*}" ../compiler/rt/*.c ../compiler/c[1-7]*.vu || missing="$missing $p"
+done
+[ -z "$missing" ]; check "build --report: every runtime name in its table exists in the compiler" $? "missing:$missing"
+
 # --checks also says which structs' lists are kept as a list per field (c4b_soa.vu), and which aren't
 printf 'type P:\n  x, y, z: Float\ntype Q:\n  a, b: Int\nfn main():\n  var ps: [P] = []\n  var qs: [Q] = []\n  for i in 0..9:\n    ps.push(P(1.0, 2.0, 3.0))\n    qs.push(Q(i, i))\n  var t = 0.0\n  for i in 0..ps.len: t += ps[i].x\n  var u = 0\n  for q in qs: u += q.a + q.b\n  print("{t} {u}")\n' > "$work/soa.vu"
 out=$($VU check --checks "$work/soa.vu" 2>&1); rc=$?
@@ -134,6 +166,31 @@ out=$($VU check --checks targeted/1082_prefetch_order.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1085_prefetch_changed.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 4 ] && ! echo "$out2" | grep -q "lookups in . fetched"
 check "check --checks: names the loops whose map lookups are fetched ahead (none that change the map)" $? "rc=$rc out=[$out] out2=[$out2]"
+
+# --checks names the lists whose elements, used as indexes, are tested once before a loop (ixv_plan,
+# c4_stmt.vu): the records list of 7015 and 7022, the list of lists of 7020, the index list of 7025;
+# then no index of theirs into the lists tested for is checked on a pass. Not 7019's list, which the
+# loop stores into; in 7027, read for a value too, only the for-in's index is unchecked.
+ixn() { $VU check --checks "$1" 2>&1 | grep 'tested once before it' | sed 's/.*indexes read from //; s/ are tested.*//' | sort -u | tr '\n' ';'; }
+ixc() { $VU check --checks "$1" 2>&1 | grep -c "index into $2"; }
+[ "$(ixn targeted/7015_index_values_records.vu)" = "a;" ] && [ "$(ixc targeted/7015_index_values_records.vu dist)" -eq 0 ] \
+  && [ "$(ixn targeted/7022_index_values_outer_counter.vu)" = "a;" ] && [ "$(ixc targeted/7022_index_values_outer_counter.vu)" -eq 0 ] \
+  && [ "$(ixn targeted/7020_index_values_rows.vu)" = "adj;" ] && [ "$(ixc targeted/7020_index_values_rows.vu seen)" -eq 0 ] && [ "$(ixc targeted/7020_index_values_rows.vu val)" -eq 0 ] \
+  && [ "$(ixn targeted/7025_index_values_whole_list.vu)" = "idx;" ] && [ "$(ixc targeted/7025_index_values_whole_list.vu dist)" -eq 0 ] \
+  && [ "$(ixn targeted/7019_index_values_list_stored_into.vu)" = "" ] && [ "$(ixc targeted/7019_index_values_list_stored_into.vu dist)" -eq 2 ] \
+  && [ "$(ixn targeted/7027_index_values_list_read_otherwise.vu)" = "idx;" ] && [ "$(ixc targeted/7027_index_values_list_read_otherwise.vu dist)" -eq 1 ]
+check "check --checks: names the lists whose elements are tested once before a loop as indexes (none the loop stores into)" $? "7015=[$(ixn targeted/7015_index_values_records.vu)] 7020=[$(ixn targeted/7020_index_values_rows.vu)] 7019=[$(ixn targeted/7019_index_values_list_stored_into.vu)]"
+
+# --checks names the lists that loops worth threads read in runs, kept narrow all the same and looked
+# at where the loop starts (nl_run_form, c4_stmt.vu), and the sums of products over them that the
+# runtime's kernel computes (ndot_code): a in 7028; a without the kernel in 7046, whose sums are plain;
+# neither in 7040, whose list a loop holding the parallel loop changes
+nrn() { $VU check --checks "$1" 2>&1 | grep 'looked at where a loop that reads it in runs starts' | sed 's/^ *(//; s/ is kept narrow.*//' | sort -u | tr '\n' ';'; }
+nrk() { $VU check --checks "$1" 2>&1 | grep -c 'a sum of products of elements: read 16 or 8 at a time'; }
+[ "$(nrn targeted/7028_narrow_runs_bytes.vu)" = "a;" ] && [ "$(nrk targeted/7028_narrow_runs_bytes.vu)" -eq 1 ] \
+  && [ "$(nrn targeted/7046_narrow_runs_plain_sums_big.vu)" = "a;" ] && [ "$(nrk targeted/7046_narrow_runs_plain_sums_big.vu)" -eq 0 ] \
+  && [ "$(nrn targeted/7040_narrow_runs_changed_around.vu)" = "" ] && [ "$(nrk targeted/7040_narrow_runs_changed_around.vu)" -eq 0 ]
+check "check --checks: names the lists read in runs that are kept narrow under loops worth threads, and the sums of products the kernel computes" $? "7028=[$(nrn targeted/7028_narrow_runs_bytes.vu)] $(nrk targeted/7028_narrow_runs_bytes.vu) 7046=[$(nrn targeted/7046_narrow_runs_plain_sums_big.vu)] $(nrk targeted/7046_narrow_runs_plain_sums_big.vu) 7040=[$(nrn targeted/7040_narrow_runs_changed_around.vu)] $(nrk targeted/7040_narrow_runs_changed_around.vu)"
 
 # --checks says which list literals are looped over in place (lit_fusable, c4_stmt.vu): in 1423, the
 # seven of plain values; not the 300-element one, the optionals or the lists of lists
@@ -243,6 +300,13 @@ check "parallel maps and unordered loops: a panic's backtrace names the line in 
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "200000" ]; check "os.read_stdin(): all of standard input" $? "rc=$rc out=[$out]"
+
+# os.read_stdin()? followed by a loop that pushes its words as Ints: the complete words are decoded
+# between the reads, while the input is still arriving, and the list, the text and every error are
+# what decoding afterwards gives (run_stdin_ints.py: eight programs against a Python model, inputs
+# around the 64 KB where it starts, words cut by a read, limits, overflow, bad words, in pieces)
+out=$(CC="$real_cc" python3 run_stdin_ints.py 2>&1); rc=$?
+check "os.read_stdin() then a loop of int pushes: decoded during the read, same list and errors" $rc "$(echo "$out" | tail -8)"
 
 # os.read_stdin(n) writes out what print and write buffered before it waits (a server over a pipe,
 # as vu lsp is: the other side waits for the answer before sending more), and os.stdin_ready(wait)

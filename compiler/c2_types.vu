@@ -26,6 +26,7 @@ type Var:
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
   gather: Bool = false    # local [Str] whose elements cannot escape (gather_local)
+  nlrun: Bool = false   # ... one that loops worth threads read in runs (nl_run_form): at one width wherever a loop with a parallel form beside it starts (nl_run_steady)
   lh: Str = ""   # var xs: [T] = [] filled by pushes: the C static holding its site's capacity hint (lh_site)
   vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
   pdrop: Str = ""   # a [Str] of views, or a struct holding one in a field: "flag|path" (the field's C path,
@@ -243,6 +244,9 @@ type G:
   ctx: Ctx
   ro: [Shared[GRo]] = []   # (one: see GRo)
   hh_back: {Int: Str} = {}   # a list a loop holds in a local header and pushes to (hdr_hold): where the header is written back after each push
+  hh_on: {Int: Bool} = {}    # a list some loop around this point holds already (hdr_hold): a loop inside uses that header
+  lit_elems: {Int: [Node]} = {}   # a let's list of at most 4 fixed elements, kept on the stack: variable -> the elements (lit_note)
+  lit_binds: {Int: Str} = {}      # ... and the names they read, each with the variable it meant there: "w=12 n=15"
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
   opfns: {Str: Str} = {}       # operators on types: "add|V|V" (or "neg|V") -> the function
   pscan_on: Bool = false
@@ -267,7 +271,7 @@ type G:
   bulk_json: {Int: Str} = {}
   bulk_keys: {Int: Str} = {}
   sort_orders: {Str: [Str]} = {}  # pure comparison -> signed fields in priority order
-  sort_keep: {Int: Int} = {}   # numeric key sort with only a bounded prefix observed
+  sort_keep: {Int: Int} = {}   # sort with only a bounded prefix observed
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth
@@ -292,6 +296,8 @@ type G:
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
   nlbind: {Str: [Int]} = {}    # a function's copy (name__N<tag>: copy_tag) -> the parameters it takes kept narrow
   nl_fix: {Int: Str} = {}      # ... the width the loop copy being made is for ("3": 8 bytes; "g1": guessed)
+  nl_blk: Bool = false   # (while a block's lists are scanned) nl_uses is asked about a list of the block, not a parameter
+  nl_run: {Int: Bool} = {}   # the lets of nl_ok whose lists loops worth threads read in runs (nl_run_reads)
   nl_fc: {Str: Bool} = {}   # (while a block's lists are scanned, nl_uses) the names of those whose element facts fit 1, 2 or 4 bytes: a par loop may read them (nl_par_reads)
   nl_ok: {Int: Bool} = {}   # var xs: [Int] the rest of its block only indexes, pushes to, sorts and loops over (nl_uses)
   nl_fixw: {Int: Int} = {}   # ... of those, the ones every value of which is proven to fit in 1, 2 or 4 bytes: the width (0, 1, 2), fixed (nl_fixed)
@@ -348,6 +354,8 @@ type G:
   ecache: {Int: Bool} = {}
   boxed: {Str: Bool} = {}
   enum_size: {Str: Int} = {}
+  enum_align: {Str: Int} = {}
+  enum_niche: {Str: Str} = {}   # an enum whose tag is kept in a Str's or list's capacity: "D|.f_s" (its one variant holding it, the path to it: plan_box)
   lines: [Str] = []
   ind: Int = 0
   scopes: [Scope] = []
@@ -377,6 +385,7 @@ type G:
   synth: Int = 0  # ids for nodes the compiler makes itself (min(a, b, c)): negative, so never a parser id
   own_str: Bool = false # some function has an 'own' Str parameter: blocks then track each name's last use
   prefix: Str = "" # the module prefix of the function being generated (geo__ for geo__area)
+  compr_ty: {Int: Str} = {}   # let NAME = [e for x in xs] with no type written: its let's id -> the loop's values' type (stmts, s_let)
   hoisted: {Int: Str} = {} # ? node id -> the hidden variable holding its value (see hoist_tries)
   probing: Int = 0         # inside probe_type: a comprehension not yet run gives its type (comprs)
   ntry: Int = 0
@@ -403,6 +412,8 @@ type G:
   jwords: {Str: Bool} = {}   # short comparison literals eligible for JSON interning
   fread: {Str: Bool} = {}
   jview: {Int: Bool} = {}   # the from_json calls of the function being generated whose strings may be views (jview_scan)
+  jv_fns: {Str: Bool} = {}   # functions returning from_json's value whose strings may be views of their text parameter (jv_scan)
+  jv_callers: {Str: Bool} = {}   # functions holding such a value (jv_scan): no moves of strings that may be views
   uses_tls: Bool = false
   # generics: templates by name; each instance (Pair__G3_Int3_Str) is an ordinary struct, enum or
   # function made from its template with the type parameters bound (see instantiate_type / _fn)
@@ -464,7 +475,6 @@ type G:
   hold_got_r: [Int] = []
   hold_got_o: [Str] = []
   hold_skip: Int = -1        # a [Str] of views being moved into such a field: own_list_views leaves it
-  jlend: {Str: Int} = {}    # optional decoders -> from_json call in their borrowing copy
   vp_ok: {Str: Int} = {}     # a function returning [Str] that pushes slices of read-only parameter j (vp_prepare)
   vp_slices: {Int: Bool} = {}   # (those slices' node ids: views in its lending copy, fn_f__vp)
   vp_on: Bool = false        # making such a copy
@@ -472,6 +482,8 @@ type G:
   hold_got_p: Str = ""       # (a held [Str] field of nothing but views: pdrop)
   vp_hit: Int = 0   # the call node whose lending copy (fn_f__vp) was really emitted: vp_let checks it
   vp_ids: {Int: Bool} = {}   # call node ids whose result's pieces may be views (vp_let)
+  split_caps: {Int: Int} = {}   # immutable split read only at small literal indices
+  split_slots: {Int: Str} = {}  # variable -> views flag for a stack array of pieces
   split_vars: {Int: Bool} = {}   # var parts = s.split(...) whose block never passes &parts: views as for a let (split_var_ok)
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
   stack_vars: {Int: Bool} = {}
@@ -484,12 +496,19 @@ type G:
   tf_done: {Str: Bool} = {}
   tf_on: Bool = false        # making such a copy: its returns append to *vu_out
   vr_ok: {Str: Bool} = {}    # a function returning Str that returns a parameter's string somewhere (vr_prepare)
-  vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown)
+  vr_path: {Str: [Str]} = {}    # for each of its parameters, the fields its lent strings come from ("a.b", "" all of it, "?" unknown, "-" none: no lent return reads it)
   vr_want: [Str] = []        # those whose lending copy is used (fn_f__v: gen_vr_copies)
   vr_done: {Str: Bool} = {}
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
   vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
   vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
+  os_ids: {Int: Str} = {}    # call node ids whose optional struct may go into the caller's slot (this C pointer to it): os_slot
+  os_hit: Int = 0            # (the last such call that did: its function's copy fn_f__o was called)
+  os_want: [Str] = []        # those copies used (gen_os_copies)
+  os_done: {Str: Bool} = {}
+  os_out: Str = ""           # making such a copy: the struct its returns write into *vu_out
+  os_small: {Str: Bool} = {}   # the functions small enough for such a copy (os_prepare)
+  hdr_orig: {Str: Str} = {}    # a held list parameter's header copy -> the parameter's pointer (param_hdrs)
   # Consumed parameters (oc_prepare): a function -> the read-only Str parameters (bits) its body keeps
   # (stores, returns, passes on to be kept); a call moving such arguments in calls its copy taking them
   # 'own' (fn_f__O<bits>), which keeps them without copying
@@ -528,6 +547,10 @@ type G:
   str_seed: Str = ""
   str_seed_id: Int = 0
   str_seed_used: Bool = false
+  # the names the function being generated appends to (s += ...): a var of those made from an
+  # interpolation starts at twice its size (str_slack_id, the interpolation's node; str_build_sized)
+  app_vars: {Str: Bool} = {}
+  str_slack_id: Int = 0
   # a < b or (a == b and ...) on Strs (lex_or in c3_expr.vu): the C int holding the one comparison, the
   # id of the < (which stores into it) and of the == (which reads it)
   lex_tmp: Str = ""
@@ -604,12 +627,29 @@ type G:
   nc_fns: [NcFn] = []          # copies of functions with some arithmetic unchecked (fn_<name>__nc<tag>: copy_tag)
   nc_keys: {Str: Int} = {}     # function and its arguments' ranges -> its copy in nc_fns
   const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
+  dot_acc: {Int: Str} = {}     # tried product sums: assignment -> magnitude bound for both operands
+  word_int: {Int: Str} = {}    # int(word) call -> digits read by the enclosing split iterator
+  si_call: Int = 0             # the os.read_stdin() call whose words the next loop pushes as Ints (sints_shape)
+  si_loop: Int = 0             # that loop
+  si_name: Str = ""            # and the C variable the words decoded during the read are kept in
+  si_cond: Str = ""            # what must hold of the loop's list before the read for decoding to be of use ("" for nothing)
   mag_acc: {Int: Str} = {}     # sums in a tried loop: assignment node -> its largest-term variable
   len_spec: {Str: Str} = {}    # function -> the list parameter it has a copy for one length of (len_prepare)
   len_val: {Str: Int} = {}     # and that length
   const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
   nn_ctr: {Str: Bool} = {}     # range counters that start at 0 or more (so never go below it): nn_key
   elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  eb_kind: {Str: Int} = {}     # element boxes (eb_fn in c4_stmt.vu): the lists the function declares once, outside any loop: 1 as [] or a literal, 2 as [literal] * n
+  eb_fill: {Str: Int} = {}     # (2: the literal)
+  eb_line: {Str: Int} = {}     # (the declaration's line)
+  eb_sites: {Str: [Int]} = {}  # (every node that uses one other than to read an element or its length)
+  eb_top: {Int: Bool} = {}     # (its range loops inside no other loop: eb_tops)
+  eb_live: [Str] = []          # versioned: the lists the proofs of the loop being compiled rely on the elements' ranges of
+  eb_abort: Bool = false       # (a parallel form's chunks compiled inside it do more than read one: s_parmap)
+  eb_deny: Bool = false        # (it is compiled again without those proofs)
+  eb_skip: [Str] = []          # (... or without those of these lists)
+  eb_bad: [Str] = []           # the lists s_parmap found a picked form doing more than read
+  eb_pm: [Int] = []            # the parallel forms (s_parmap) being compiled, by their wrappers' ids
   field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   agg_consts: {Str: Str} = {}  # const NAME = [...] / {...} / Struct(...): its type (a read-only variable of kind const in each function that names it)
@@ -2118,11 +2158,12 @@ fn calign(g: G, t: Str) -> Int:
   if t == "Int32": return 4
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(g, t): return calign(g, inner_of(t))
   if k == "struct":
     return layout_align(g, struct_ctys(g, t))
   if k == "enum":
-    if g.enum_size[t] > 4: return 8
-    return 4
+    if t in g.enum_align: return g.enum_align[t]
+    return 8
   return 8
 
 # A struct's field types as C lays them out: Int32 for the Int fields kept in 4 bytes.
@@ -2173,8 +2214,116 @@ fn plan_box(var g: G, n: Str):
           sizes[k] = 8
     var biggest = 0
     for s in sizes: biggest = max(biggest, s)
-    if biggest == 0: g.enum_size[n] = 4
-    else: g.enum_size[n] = (8 + biggest + 7) / 8 * 8
+    # The payloads' alignment (8 with a box's pointer)
+    var al = 1
+    for k in 0..sizes.len:
+      if boxed_key(n, k) in g.boxed: al = 8
+      else:
+        for f in g.enums[n].variants[k].fields: al = max(al, calign(g, f.ty))
+    # The tag: in a Str's or list's capacity when one variant holds one and every other variant's
+    # payload fits before it (a niche, as Rust's Option<String>: niche_at); otherwise a field of its own
+    # in front of the payloads: one byte (two past 256 variants), widened to their alignment (etag_ty).
+    let nk = niche_at(g, n, sizes)
+    if nk != "":
+      g.enum_niche[n] = nk
+      g.enum_size[n] = (biggest + 7) / 8 * 8
+      g.enum_align[n] = 8
+      return
+    let ts = etag_size(g, n)
+    let a = max(al, ts)
+    g.enum_align[n] = a
+    if biggest == 0: g.enum_size[n] = ts
+    else: g.enum_size[n] = ((ts + al - 1) / al * al + (biggest + al - 1) / al * al + a - 1) / a * a
+
+# The variant whose Str or list capacity can hold enum n's tag, and the path to that capacity
+# ("D|.f_s.cap"), or "". The capacity of a Str is >= -1, or below -1 for a stack buffer (-cap - 1
+# bytes, at most a few KB); a list's is >= 0: so -(k + 2) << 32, for another variant k (its high half
+# -(k + 2), its low half 0: a buffer of over 4 GB), is never one. A variant is told by the high half
+# alone: one 32-bit load and a compare with a small constant. Variant D's payload is kept in place and
+# holds the Str (or a struct holding one, by value); every other variant's payload is at most 16 bytes,
+# so it ends before the capacity (at 16 or more into D's payload: build_c checks it with a
+# _Static_assert), and writing it can't change the tag. A zeroed value (a moved-out one) reads as D
+# holding an empty Str or list, which its drop frees as nothing.
+fn niche_at(g: G, n: Str, sizes: [Int]) -> Str:
+  if g.enums[n].copy: return ""
+  let nv = g.enums[n].variants.len
+  for d in 0..nv:
+    if boxed_key(n, d) in g.boxed: continue
+    let path = niche_path(g, g.enums[n].variants[d].fields, 0)
+    if path == "": continue
+    var fits = true
+    for k in 0..nv:
+      if k != d and sizes[k] > 16: fits = false
+    if fits: return "{d}|" + path
+  return ""
+
+fn niche_path(g: G, fs: [Fld], depth: Int) -> Str:
+  if depth > 4: return ""
+  for f in fs:
+    let k = tkind(g, f.ty)
+    if k == "str" or k == "list": return "." + cf(f.name) + ".cap"
+    if k == "struct" and not g.structs[f.ty].copy:
+      var sub: [Fld] = []
+      for sf in g.structs[f.ty].fields:
+        if not is_n32(g, f.ty, sf.name): sub.push(Fld(sf.name, sf.ty))
+      let p = niche_path(g, sub, depth + 1)
+      if p != "": return "." + cf(f.name) + p
+  return ""
+
+fn etag_size(g: G, en: Str) -> Int:
+  if g.enums[en].variants.len > 256: return 2
+  return 1
+
+# The tag's C type: as wide as the payloads' alignment (at least etag_size), so no padding is left
+# between it and them. A byte tag before 8-byte payloads made clang write the padding of every new value
+# apart from its tag (bench/mem/expr: 3.9% more instructions); a word is one store with them.
+fn etag_ty(g: G, en: Str) -> Str:
+  let a = g.enum_align[en]
+  if a >= 8: return "uint64_t"
+  if a >= 4: return "uint32_t"
+  if a >= 2: return "uint16_t"
+  return "uint8_t"
+
+fn niche_d(g: G, en: Str) -> Int:
+  let nk = g.enum_niche[en]
+  return int(nk[0..find_byte(nk, '|', 0)]) else 0
+
+fn niche_cap(g: G, en: Str) -> Str:
+  let nk = g.enum_niche[en]
+  return ".u.v{niche_d(g, en)}" + nk[find_byte(nk, '|', 0) + 1..nk.len]
+
+# The variant number of the enum ptr points to, in C
+fn etag(g: G, en: Str, ptr: Str) -> Str:
+  if en in g.enum_niche: return "vu_etag_" + en + "(" + ptr + ")"
+  return "(" + ptr + ")->tag"
+
+# Whether the enum ptr points to is variant k, in C
+fn etag_is(g: G, en: Str, ptr: Str, k: Int) -> Str:
+  if not (en in g.enum_niche): return "(" + ptr + ")->tag == {k}"
+  if g.enums[en].variants.len == 1: return "1"
+  let hi = "(uint32_t)((uint64_t)(" + ptr + ")->" + niche_cap(g, en)[1..niche_cap(g, en).len] + " >> 32)"
+  if k == niche_d(g, en): return "0xFFFFFFFEu - " + hi + " >= {g.enums[en].variants.len}u"
+  return hi + " == 0xFFFFFFFEu - {k}u"
+
+# Variant k of enum en, in C: inits is its payload's initializer list, or for a boxed variant the box's
+# pointer ("" when it holds nothing). Another variant than the niche's (niche_at) zeroes the whole value
+# through the niche's payload (the largest), writes its own and then the tag into the capacity.
+fn elit(g: G, en: Str, k: Int, inits: Str) -> Str:
+  let bx = boxed_key(en, k) in g.boxed
+  var init = ""
+  if g.enums[en].variants[k].fields.len > 0:
+    if bx: init = ".u.b{k} = " + inits
+    else: init = ".u.v{k} = {{" + inits + "}}"
+  if not (en in g.enum_niche):
+    if init == "": return "((T_" + en + "){{.tag = {k}}})"
+    return "((T_" + en + "){{.tag = {k}, " + init + "}})"
+  let d = niche_d(g, en)
+  if k == d: return "((T_" + en + "){{" + init + "}})"
+  var s = "({{ T_" + en + " vu_el_; __builtin_memset(&vu_el_, 0, sizeof vu_el_); "
+  if init != "":
+    if bx: s = s + "vu_el_.u.b{k} = " + inits + "; "
+    else: s = s + "__typeof__(vu_el_.u.v{k}) vu_ep_ = {{" + inits + "}}; vu_el_.u.v{k} = vu_ep_; "
+  return s + "vu_el_" + niche_cap(g, en) + " = -{k + 2}LL * 4294967296LL; vu_el_; }})"
 
 fn payload(g: G, en: Str, k: Int, ptr: Str) -> Str:
   if boxed_key(en, k) in g.boxed: return ptr + "->u.b{k}->"
@@ -2228,8 +2377,11 @@ fn emit(var g: G, own line: Str):
     for i in 0..d: pad += "    "
     g.pads.push(pad)
   # Every C line gets the Vu line it came from, so gdb, sanitizers and the C compiler point at the
-  # Vu source exactly, even for statements that turn into several lines of C.
-  if g.src_line > 0: g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[lfile(g.src_line)])
+  # Vu source exactly, even for statements that turn into several lines of C. (Not a preprocessor
+  # line, #if or #define, which a #line changes nothing for: the held headers' five made a small
+  # function over split_link's copy size, SPLIT_COPY_LINES, which counts every line: bench/pipeline's
+  # index_of was no longer copied or static, nor inlined)
+  if g.src_line > 0 and not (line.len > 0 and line[0] == '#'): g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[lfile(g.src_line)])
   if g.ind == 0: g.lines.push(line)
   else: g.lines.push(g.pads[g.ind] + line)
 
@@ -2291,7 +2443,7 @@ fn declare(var g: G, v: Int):
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and not g.index_mute and name != "_" and lfile(g.vars[v].line) == g.index_file and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
+  if g.index_on and not g.index_mute and name != "_" and lfile(g.vars[v].line) == g.index_file and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__") and name != "0item":
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
@@ -2387,6 +2539,9 @@ fn local_drop(g: G, v: Int) -> Str:
   # each_str_pf, is dropped through it when the loop returns)
   let lv = var_lv(g, v)
   # (a lending copy's result: a view, never freed, has no capacity)
+  if v in g.split_slots:
+    # The source may have changed, giving the pieces their own strings.
+    return "if (!" + g.split_slots[v] + ") {{ for (int64_t vu_j = 0; vu_j < " + lv + ".len; vu_j++) drop_Str(&" + lv + ".data[vu_j]); }}"
   if v in g.cond_drops: return "if (" + lv + ".cap) " + drop_code(g, g.vars[v].ty, lv)
   if v in g.spare_of:
     # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)

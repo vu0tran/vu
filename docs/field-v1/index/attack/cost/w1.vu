@@ -1,0 +1,23 @@
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn work(n: Int, m: Int, seed: Int, never: Int) -> Int:
+  var a: [Int] = []
+  for e in 0..m: a.push((seed + e * 7) % n)
+  var dist = [0] * n
+  var t = 0
+  for round in 0..2:
+    for e in 0..m:
+      if round > never:
+        let u = a[e]
+        dist[u] += 1
+      t += e & round
+  return t + dist[0]
+
+fn main():
+  let n = v("50")
+  let m = v("1000")
+  let never = v("5")
+  var t = 0
+  for k in 0..20000: t = (t + work(n, m, k, never)) % 1000003
+  print("{t}")

@@ -1,0 +1,11 @@
+# attack: let NAME = [comprehension] over several lines in a loop's body, then a later loop pushing to NAME: refused, as for any let
+# expect: reject 'xs' can't be modified; declare it with 'var' instead of 'let'
+fn main():
+  let ys = [3, 1, 4]
+  for r in 0..3:
+    let xs = [y * 2
+              for y in ys
+              if y > r]
+    for y in ys:
+      if y > 2: xs.push(y)
+  print("x")

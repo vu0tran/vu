@@ -1,0 +1,60 @@
+# attack: payload-less enums with a one-byte tag: lists of them, == and !=, struct fields packed next to Bools and Int32s, optionals ([Dir?]), a map from Str to them, and every variant matched
+# expect: output 666 333 65015 1388 55
+type Dir:
+  North
+  East
+  South
+  West
+
+type Cell:
+  d: Dir
+  on: Bool
+  n: Int32
+  e: Dir
+  k: Int
+
+fn turn(d: Dir) -> Dir:
+  match d:
+    North: return East
+    East: return South
+    South: return West
+    West: return North
+
+fn code(d: Dir) -> Int:
+  match d:
+    North: return 1
+    East: return 2
+    South: return 3
+    West: return 4
+
+fn main():
+  var ds: [Dir] = []
+  var d = North
+  for i in 0..1000:
+    if i % 3 == 0: d = turn(d)
+    ds.push(d)
+  var same = 0
+  var diff = 0
+  for i in 1..ds.len:
+    if ds[i] == ds[i - 1]: same += 1
+    if ds[i] != ds[i - 1]: diff += 1
+  var cells: [Cell] = []
+  for i in 0..200:
+    cells.push(Cell(ds[i * 5], i % 2 == 0, i * 3, turn(ds[i]), i * 1000))
+  var cs = 0
+  for c in cells:
+    cs += code(c.d) * 7 + code(c.e) + c.n + c.k % 13
+    if c.on: cs += 1
+  var opts: [Dir?] = []
+  for i in 0..50:
+    if i % 4 == 0: opts.push(nil)
+    else: opts.push(ds[i * 7])
+  var os = 0
+  for o in opts:
+    if v = o: os += code(v)
+    else: os += 100
+  var m: {Str: Dir} = {}
+  for i in 0..30: m["k{i % 11}"] = ds[i * 31]
+  var ms = 0
+  for k, v in m: ms += code(v) * k.len
+  print("{same} {diff} {cs} {os} {ms}")

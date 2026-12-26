@@ -94,7 +94,11 @@ fn os_call(var g: G, e: Node, handled: Bool) -> CT:
     # os.read_stdin(): all of standard input, to its end
     let srt0 = reg(&g, "!Str")
     let sr0 = tmp(&g)
-    return CT("({{ " + ct(g, srt0) + " " + sr0 + " = {{0}}; " + sr0 + ".bad = !vu_os_read_stdin_all(" + code + ", &" + sr0 + ".val, &" + sr0 + ".err); " + sr0 + "; }})", srt0)
+    # (a text the next loop turns into Ints: the call is marked, and stmts makes it the reading that
+    # decodes them as they arrive once that loop has taken them, sints_patch)
+    var mark = ""
+    if g.si_call == e.id and g.si_name != "": mark = "/*" + g.si_name + "*/"
+    return CT("({{ " + ct(g, srt0) + " " + sr0 + " = {{0}}; " + sr0 + ".bad = !vu_os_read_stdin_all" + mark + "(" + code + ", &" + sr0 + ".val, &" + sr0 + ".err); " + sr0 + "; }})", srt0)
   if n != 1: err(g, e.line, "os." + name + "() takes one argument")
   let a = e.kids[1].kids[0]
   if name == "sleep":
@@ -1172,6 +1176,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
         elif by_value(g, pt):
           c = r.p.code + ""
           cty = ct(g, pt)
+        elif r.p.code in g.hdr_orig:
+          # (a held parameter lent on: the caller's pointer, the same header, so the copy's address is
+          # never taken: under AddressSanitizer's detect_stack_use_after_return a local whose address
+          # goes to a call gets a frame on the fake stack, at every level of a recursion such as
+          # std/re's closure2: Linux gcc ran 6439 in 245 s instead of 42)
+          c = g.hdr_orig[r.p.code]
+          cty = ct(g, pt) + "*"
         else:
           c = "&" + r.p.code
           cty = ct(g, pt) + "*"
@@ -1499,7 +1510,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vr_done[name] = true
       g.vr_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
-  if spawn_line == 0 and ((g.vp_ids.get(e.id, false) and name in g.vp_ok) or (name in g.jlend and e.id in g.jview)):
+  if spawn_line == 0 and g.vp_ids.get(e.id, false) and name in g.vp_ok:
     # (its result's pieces of a parameter may be views: the lending copy, vp_prepare; asked for through
     # vr_want, as name#vp)
     let key = name + "#vp"
@@ -1515,6 +1526,14 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vl_done[name] = true
       g.vl_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and cn == name and g.probing == 0 and e.id in g.os_ids and os_struct(g, name) != "":
+    # (its optional struct goes into the caller's slot: the copy writing it there, os_slot)
+    if not (name in g.os_done):
+      g.os_done[name] = true
+      g.os_want.push(name + "")
+    codes.push(g.os_ids[e.id] + "")
+    g.os_hit = e.id
+    return wrap(&g, pre, "fn_" + name + "__o(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
 
 # A name that still denotes the aggregate constant, not a local shadow.
@@ -1914,7 +1933,14 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     let c = value(&g, e.kids[1].kids[0], "")
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "abs() needs an Int or Float, not " + tn(c.ty))
     if c.ty == "Int":
+      # (its value's range proven within +-2^62: rp_call)
+      if g.plain_idx.get(e.id, "") == "A": return CT("vu_iabs_nc(" + c.code + ")", "Int")
       if g.spec: return CT("vu_vf_iabs(" + c.code + ", " + g.spec_flag + ")", "Int")
+      # Only a direct checked subtraction on this line. g_bin keeps
+      # effectful operands in a statement expression with ordered temporaries.
+      let arg = e.kids[1].kids[0]
+      if arg.k == "bin" and arg.op == "-" and arg.line == e.line and c.code.startswith("vu_sub("):
+        return CT("vu_idist" + c.code[6..], "Int")
       return CT("vu_iabs(" + c.code + ", {lnc(e.line)})", "Int")
     return CT("fabs(" + c.code + ")", "Float")
   if n == "min" or n == "max":
@@ -2334,6 +2360,38 @@ fn sort_method(var g: G, e: Node) -> CT:
   if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nsort(&" + p.code + ", " + nl_wv(g, p.root) + ", " + rev + ")", "~void")
   return CT("vu_sort_" + sf + "((" + p.code + ").data, (" + p.code + ").len, " + rev + ")", "~void")
 
+# A prefix sort changes which comparisons run. Only accept a strict
+# lexicographic order on primitive fields with no effects or traps.
+fn rank_field(g: G, et: Str, e: Node, a: Str, b: Str) -> Str:
+  if e.k != "bin": return ""
+  let x = e.kids[0]
+  let y = e.kids[1]
+  if x.k != "field" or y.k != "field" or x.name != y.name: return ""
+  if not nl_is(x.kids[0], a) or not nl_is(y.kids[0], b): return ""
+  let t = struct_field(g, et, x.name)
+  if t == "Int" or t == "Byte" or t == "Str": return x.name
+  return ""
+
+fn rank_order(g: G, et: Str, e: Node, a: Str, b: Str) -> Bool:
+  if e.k != "bin": return false
+  if e.op == "<" or e.op == ">": return rank_field(g, et, e, a, b) != ""
+  if e.op != "or": return false
+  let first = e.kids[0]
+  let more = e.kids[1]
+  if first.k != "bin" or (first.op != "<" and first.op != ">") or more.k != "bin" or more.op != "and": return false
+  let tie = more.kids[0]
+  let field = rank_field(g, et, first, a, b)
+  if field == "" or tie.k != "bin" or tie.op != "==" or rank_field(g, et, tie, a, b) != field: return false
+  return rank_order(g, et, more.kids[1], a, b)
+
+fn rank_comparison(g: G, et: Str, fe: Node) -> Bool:
+  if fe.k != "lambda" or fe.is_par or fe.kids[0].kids.len != 2 or tkind(g, et) != "struct": return false
+  # Reordering the discarded tail must not change resource cleanup.
+  for f in g.structs[et].fields:
+    if f.ty != "Str" and not is_copy(g, f.ty): return false
+  return rank_order(g, et, fe.kids[1], fe.kids[0].kids[0].name, fe.kids[0].kids[1].name)
+
+
 # ix.sort(by: fn(a, b) => before(rows[a], rows[b])). The closure and
 # comparator have been checked normally. A failed packing guard leaves
 # the index list unchanged, so the normal comparison sort can run.
@@ -2392,7 +2450,10 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   var deref = ""
   if by_value(g, et): deref = "*"
   let guard = sort_index_call(g, p, fe, rev)
-  return CT("({{ vu_fn " + fv + " = " + r.code + "; " + guard + "VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
+  var sort = "VU_SORT_BY("
+  if p.is_name and e.id in g.sort_keep and g.sort_keep[e.id] <= 64 and rank_comparison(g, et, fe):
+    sort = "VU_SORT_BY_PREFIX({g.sort_keep[e.id]}, "
+  return CT("({{ vu_fn " + fv + " = " + r.code + "; " + guard + sort + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
 # xs.sift_up(i, by: f) and xs.sift_down(i, by: f): the moves of a heap kept in xs (std/heap.vu), where
 # by says whether a goes before b. sift_up moves the element at i up while it goes before its parent;
@@ -3004,10 +3065,14 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   if e.id in g.bulk_json and tkind(g, t) == "list":
     let plan = g.bulk_json[e.id].split("|")
     let el = inner_of(t)
-    let schema = bulk_schema(g, el, plan[1])
+    let schema = bulk_schema(g, el, plan[1], plan[2])
     if schema != "":
-      rep_note(&g, "stream JSON into a checked integer sum")
-      code = "(VU_BULK_JSON(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
+      var op = "VU_BULK_JSON"
+      if plan[2] != "":
+        op = "VU_BULK_JSON_GROUP"
+        rep_note(&g, "stream JSON into checked sums by string key")
+      else: rep_note(&g, "stream JSON into a checked integer sum")
+      code = "(" + op + "(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
   return bw_end(&g, a, b, code, rt)
 
 # vu_jenc_T / vu_jdec_T for every type that to_json / from_json use, and vu_jchk_T for the types of
@@ -3148,7 +3213,7 @@ fn jenc(g: G, t: Str) -> Str:
       cases.push("case {kk}: vu_jcat(o, " + jlit(json_str(name)) + "); break;")
     else:
       cases.push("case {kk}: vu_jcat(o, " + jlit("{{" + json_str(name) + ":") + "); " + jenc_fields(g, "", vs[kk].fields, payload(g, t, kk, "v")) + " vu_jcat(o, \"}}\", 1); break;")
-  return head + "switch (v->tag) {{ " + join(cases, " ") + " default: break; }} }}"
+  return head + "switch (" + etag(g, t, "v") + ") {{ " + join(cases, " ") + " default: break; }} }}"
 
 fn jenc_fields(g: G, sn: Str, fs: [Fld], ptr: Str) -> Str:
   var parts: [Str] = []
@@ -3264,7 +3329,7 @@ fn jdec(g: G, t: Str) -> Str:
     names.push(name + "")
     if vs[kk].fields.len == 0:
       pl.push(name + "")
-      plain.push("if (vu_jkey(&s, " + jlit(name) + ")) {{ drop_Str(&s); *out = (T_" + t + "){{.tag = {kk}}}; return true; }}")
+      plain.push("if (vu_jkey(&s, " + jlit(name) + ")) {{ drop_Str(&s); *out = " + elit(g, t, kk, "") + "; return true; }}")
     else:
       wf.push(name + "")
   let all_names = join(names, ", ")
@@ -3283,9 +3348,9 @@ fn jdec(g: G, t: Str) -> Str:
     let name = jname(vs[kk].name)
     var build = ""
     if boxed_key(t, kk) in g.boxed:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
+      build = "*out = " + elit(g, t, kk, "vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})") + ";"
     else:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
+      build = "*out = " + elit(g, t, kk, vlist(fs)) + ";"
     helpers += jfind("vu_jf_" + m + "_{kk}", fs) + "\n"
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build, "vu_jf_" + m + "_{kk}", false) + " }}\n"
     var dr = ""
@@ -3380,75 +3445,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
 type Jz:
   taint: {Str: Str}   # names that may hold o's strings -> their type ("" when not known)
   ok, grew: Bool
-
-# A decoder can lend from its input through a single call boundary. Only
-# accept a direct decode of the sole borrowed parameter, optional guards
-# returning nil and a return of the decoded value. No other store or call.
-fn jlend_nil(e: Node) -> Bool:
-  return e.k == "return" and e.kids.len == 1 and e.kids[0].k == "nil"
-
-fn jlend_guard(e: Node) -> Bool:
-  if e.k != "field" and e.k != "name" and e.k != "int" and e.k != "nil" and e.k != "bin" and e.k != "bool": return false
-  for c in e.kids:
-    if not jlend_guard(c): return false
-  return true
-
-fn jlend_prepare(var g: G, items: [Node]):
-  var found: {Str: Int} = {}
-  for i in 0..items.len:
-    let f = items[i]
-    if f.k != "fn" or f.kids.len < 2 or f.op == "extern" or f.op == "sig" or f.name in g.gfn_nodes or not (f.name in g.fns): continue
-    let sig = g.fns[f.name]
-    if sig.item != i or sig.params.len != 1 or not sig.ret.endswith("?"): continue
-    let p = sig.params[0]
-    if p.ty != "Str" or p.is_own or p.is_var: continue
-    let body = f.kids[1].kids
-    if body.len < 2: continue
-    let b = body[0]
-    if b.k != "let" or b.flag or b.kids.len != 1 or b.name == p.name: continue
-    let init = b.kids[0]
-    if init.k != "orelse" or not init.flag or init.kids.len != 2 or not jlend_nil(init.kids[1]): continue
-    let call = init.kids[0]
-    if call.k != "call" or call.kids.len != 3 or not nl_is(call.kids[0], "from_json"): continue
-    if call.kids[1].kids.len != 1 or not nl_is(call.kids[1].kids[0], p.name): continue
-    let last = body[body.len - 1]
-    if last.k != "return" or last.kids.len != 1 or not nl_is(last.kids[0], b.name): continue
-    var ok = true
-    for j in 1..body.len - 1:
-      let a = body[j]
-      if a.k != "if" or a.flag2 or a.kids.len != 2 or not jlend_guard(a.kids[0]) or a.kids[1].kids.len != 1 or not jlend_nil(a.kids[1].kids[0]): ok = false
-    if ok: found[f.name] = call.id
-  g.jlend = found
-
-# if x = decode(text): ... . The caller holds a read-only reference to
-# text throughout the arm. Apply the same escape rules to the arm as to
-# a local from_json, including every name bound from x. The usual owning
-# decoder remains available at all other call sites.
-fn jlend_if(var g: G, n: Node):
-  let c = n.kids[0]
-  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "name" or c.kids[1].kids.len != 1: return
-  let f = c.kids[0].name
-  if not (f in g.jlend) or lookup(g, f) >= 0 or c.kids[1].flag: return
-  let x = c.kids[1].kids[0]
-  if x.k != "name": return
-  let v = lookup(g, x.name)
-  if v < 0 or g.vars[v].ty != "Str" or g.vars[v].mutable or not g.vars[v].ptr: return
-  if g.vars[v].kind != "param" and g.vars[v].kind != "ref": return
-  let arm = n.kids[1]
-  if mentions_name(arm, x.name): return
-  var decls: {Str: Int} = {}
-  decls[n.name] = 1
-  jz_decls(arm, &decls)
-  for _, count in decls:
-    if count > 1: return
-  var st = Jz({}, true, true)
-  st.taint[n.name] = inner_of(g.fns[f].ret)
-  var rounds = 0
-  while st.grew and st.ok and rounds < 20:
-    st.grew = false
-    rounds += 1
-    jz(g, arm, true, &st)
-  if st.ok and not st.grew: g.jview[c.id] = true
+  ret: Str            # the name `return` may give back whole (jv_scan's functions), or ""
 
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}
@@ -3468,10 +3465,12 @@ fn jview_scan(var g: G, node: Node, params: [Param]):
     if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: continue
     let x = call.kids[1].kids[0].name
     if decls.get(x, 0) != 1: continue
-    var st = Jz({}, true, false)
+    var st = Jz({}, true, false, "")
     var src = ""   # how the text is held: a borrowed parameter, or a let made by a call
     for pa in params:
       if pa.name == x and not pa.is_own and not pa.is_var and pa.ty == "Str": src = "param"
+    # (o may be returned whole when every call of the function keeps the text past the result: jv_scan)
+    if src == "param" and node.name in g.jv_fns: st.ret = c.name + ""
     if src == "":
       if not jz_fresh_let(node.kids[1], x): continue
       st.taint[x] = "Str"   # (the text itself mustn't be moved or stored while o lives)
@@ -3664,6 +3663,7 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
     for i in 0..n.kids.len:
       jz(g, n.kids[i], safe or (i > 0 and k != "orelse"), &st)
     return
+  if k == "return" and st.ret != "" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == st.ret: return
   if k == "return" or k == "fail" or k == "list" or k == "map" or k == "pair":
     jz_kids(g, n, false, &st)
     return
@@ -3729,6 +3729,203 @@ fn jz_call(g: G, n: Node, var st: Jz):
     for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
     return
   if jz_mentions(n, st): st.ok = false
+
+# ---------------------------------------------------------------------------- from_json's views through a call
+# A function f whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str parameter x,
+# where T is a struct, f returns T or T?, and o leaves only by `return o` (jview_scan's rules otherwise),
+# makes views too when every call of f keeps its argument past the result: each mention of f's name is
+# the call in `let r = f(a)` (with ? or else, or neither) or `if r = f(a):` (r not var), in a function
+# of f's module, with a a name made as jview_scan's texts are (a borrowed Str parameter, a let made by a
+# call) or a for loop's variable (not var, over a name or a name's split or lines: what the loop reads
+# can't change while it runs, and r, declared in the loop, ends with each pass), and r (and a, but for
+# a parameter) pass jview_scan's rules in that function. Any other mention (a function value, a method
+# or another module's call, a closure, a task) keeps copies. bench/pipeline's parse_line: its order
+# lines' strings no longer copied, 20.39G -> 19.1G instructions.
+const JV_HOLDER = 4611686018427387903   # (g.jview's key in a function holding such a value: no node's id)
+
+fn jv_scan(var g: G, items: [Node]):
+  g.jv_fns = {}
+  g.jv_callers = {}
+  var cand: {Str: Int} = {}    # function -> the index of its text parameter
+  var short: {Str: Str} = {}   # a candidate's name without its module's prefix -> the candidate
+  var dup: {Str: Bool} = {}    # (short names two candidates have: neither is taken)
+  for ii in 0..items.len:
+    let it = items[ii]
+    # (an interface's implementation is called by the interface function's name: never a candidate)
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name == "main" or impl_mark(it.name) >= 0: continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or it.name in g.fn_inst or g.fns[it.name].item != ii: continue
+    if it.name in g.pre_of and not g.pre[g.pre_of[it.name]].jz: continue   # (no let reads from_json: pre_scan)
+    let xi = jv_callee(&g, it)
+    if xi < 0: continue
+    cand[it.name] = xi
+    let sn = it.name[module_prefix(it.name).len..it.name.len]
+    if sn in short: dup[sn] = true
+    short[sn] = it.name + ""
+  if cand.len == 0: return
+  var bad: {Str: Bool} = {}
+  var callers: {Str: [Str]} = {}
+  for ii in 0..items.len:
+    let it = items[ii]
+    var refs: {Str: Int} = {}
+    jv_refs(it, short, &refs)
+    if refs.len == 0: continue
+    var safe: {Str: Int} = {}
+    if it.k == "fn" and it.op != "extern" and it.kids.len >= 2 and it.name in g.fns and not (it.name in g.gfn_nodes) and not (it.name in g.fn_inst) and g.fns[it.name].item == ii:
+      jv_sites(&g, it, cand, &safe)
+    for sn, n in refs:
+      let f = short[sn]
+      if safe.get(f, 0) != n: bad[f] = true
+      elif not (f in callers): callers[f] = [it.name + ""]
+      else: callers[f].push(it.name + "")
+  for f, xi in cand:
+    let sn = f[module_prefix(f).len..f.len]
+    if f in bad or sn in dup: continue
+    g.jv_fns[f] = true
+    if f in callers:
+      for c in callers[f]: g.jv_callers[c] = true
+
+# The index of the parameter f's from_json reads when f is one jv_scan may take, else -1.
+fn jv_callee(var g: G, it: Node) -> Int:
+  var cands: [Node] = []
+  jz_lets(it.kids[1], &cands)
+  if cands.len != 1: return -1
+  let c = cands[0]
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: return -1
+  let call = c.kids[0].kids[0]
+  if not (call.k == "call" and call.kids.len == 3 and call.kids[0].k == "name" and call.kids[0].name == "from_json"): return -1
+  if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: return -1
+  let x = call.kids[1].kids[0].name
+  if decls.get(x, 0) != 1: return -1
+  var xi = -1
+  for i in 0..params.len:
+    let pa = params[i]
+    if pa.name == x and not pa.is_own and not pa.is_var and not pa.is_const and pa.ty == "Str": xi = i
+  if xi < 0 or not jv_returns(it.kids[1], c.name): return -1
+  let t = resolve(&g, call.kids[2].kids[0].ty, call.kids[2].kids[0].line)
+  let ret = g.fns[it.name].ret + ""
+  if tkind(g, t) != "struct" or (ret != t and ret != t + "?"): return -1
+  var st = Jz({}, true, false, c.name + "")
+  st.taint[c.name] = t
+  var rounds = 0
+  st.grew = true
+  while st.grew and st.ok and rounds < 20:
+    st.grew = false
+    rounds += 1
+    jz(g, it.kids[1], true, &st)
+  if st.ok and not st.grew: return xi
+  return -1
+
+# whether n has a `return name` (outside closures and nested functions)
+fn jv_returns(n: Node, name: Str) -> Bool:
+  if n.k == "lambda" or n.k == "fnstmt": return false
+  if n.k == "return" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == name: return true
+  for c in n.kids:
+    if jv_returns(c, name): return true
+  return false
+
+# how many times n names each of the short names (as a name, or a field or method: m.f, x.f())
+fn jv_refs(n: Node, short: {Str: Str}, var refs: {Str: Int}):
+  if (n.k == "name" or n.k == "field") and n.name in short: refs[n.name] = refs.get(n.name, 0) + 1
+  for c in n.kids: jv_refs(c, short, &refs)
+
+# The calls of jv_scan's candidates in function it that keep their argument past the result, counted
+# by candidate into safe.
+fn jv_sites(var g: G, it: Node, cand: {Str: Int}, var safe: {Str: Int}):
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  # (how each name is held where it's named: "held" for a let made by a call or a for loop's variable as
+  # jv_scan takes them, "param" for a borrowed Str parameter named nowhere else, "no" for anything else)
+  var env: {Str: Str} = {}
+  for pa in params:
+    if not pa.is_own and not pa.is_var and pa.ty == "Str" and decls.get(pa.name, 0) == 1: env[pa.name] = "param"
+    else: env[pa.name] = "no"
+  var sites: [Node] = []
+  var srcs: [Str] = []
+  jv_site_nodes(g, it.kids[1], module_prefix(it.name), cand, &env, &sites, &srcs)
+  for si in 0..sites.len:
+    let s = sites[si]
+    let src = srcs[si]
+    let wrapped = s.kids[0].k == "try" or s.kids[0].k == "orelse"
+    let call = copy_node(s.kids[0].kids[0]) if wrapped else copy_node(s.kids[0])
+    let f = module_prefix(it.name) + call.kids[0].name
+    let x = call.kids[cand[f] + 1].kids[0].name
+    let ret = g.fns[f].ret + ""
+    var t = ret + ""
+    if s.k == "if" or wrapped:
+      if tkind(g, ret) == "opt": t = inner_of(ret)
+      elif s.k == "if": continue
+    # (names are tainted wherever they're declared: another r or a in the function is only held to
+    # the same rules)
+    var st = Jz({}, true, false, "")
+    st.taint[s.name] = t
+    if src != "param": st.taint[x] = "Str"   # (the text mustn't be moved or stored while r lives)
+    var rounds = 0
+    st.grew = true
+    while st.grew and st.ok and rounds < 20:
+      st.grew = false
+      rounds += 1
+      jz(g, it.kids[1], true, &st)
+    if st.ok and not st.grew: safe[f] = safe.get(f, 0) + 1
+
+# The calls of jv_scan's candidates (pre: the module's prefix) as `let r = f(a)` (with ? or else, or
+# neither; r not var) or `if r = f(a):` (one binding, no conditions), outside closures and nested
+# functions, whose argument a (f's text) is a name held as jv_sites takes it (env: how the names in
+# scope are held, as jv_sites says), with how it's held.
+fn jv_site_nodes(g: G, n: Node, pre: Str, cand: {Str: Int}, var env: {Str: Str}, var out: [Node], var srcs: [Str]):
+  let k = n.k
+  if k == "lambda" or k == "fnstmt": return
+  var e = blank_node()
+  if k == "let" and not n.flag and n.kids.len == 1 and n.name != "":
+    let w = n.kids[0]
+    if w.k == "call": e = copy_node(w)
+    elif (w.k == "try" or w.k == "orelse") and w.kids.len > 0 and w.kids[0].k == "call": e = copy_node(w.kids[0])
+  if k == "if" and n.flag2 and not n.flag and n.op != "while" and n.name != "" and n.kids.len >= 2 and n.kids[0].k == "call": e = copy_node(n.kids[0])
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and pre + e.kids[0].name in cand:
+    let f = pre + e.kids[0].name
+    var plain = e.kids.len == g.fns[f].params.len + 1
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.k != "arg" or a.name != "" or a.op == "default" or a.kids.len != 1: plain = false
+    if plain and e.kids[cand[f] + 1].kids[0].k == "name":
+      let how = env.get(e.kids[cand[f] + 1].kids[0].name, "no")
+      if how != "no":
+        out.push(copy_node(n))
+        srcs.push(how + "")
+  if k == "block":
+    var inner = copy(env)
+    for c in n.kids:
+      jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+      if c.k == "let" and c.name != "":
+        inner[c.name] = "held" if not c.flag and c.kids.len == 1 and jz_made(c.kids[0]) else "no"
+    return
+  if (k == "each" or k == "range" or (k == "if" and n.flag2) or k == "arm" or k == "sarm") and n.kids.len > 0:
+    # (the names these bind, taken as bound in all their kids)
+    var inner = copy(env)
+    if n.name != "": inner[n.name] = "held" if k == "each" and jv_each_ok(n) else "no"
+    if n.name2 != "": inner[n.name2] = "no"
+    for nm in n.names: inner[nm] = "no"
+    for c in n.kids: jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+    return
+  for c in n.kids: jv_site_nodes(g, c, pre, cand, &env, &out, &srcs)
+
+# whether a for loop's variable holds its text as jv_scan takes it: not var, alone, over a name or a
+# name's split or lines, or a slice of one (as the parallel forms of a loop read their chunk: pm_loop)
+fn jv_each_ok(n: Node) -> Bool:
+  if n.flag or n.name2 != "": return false
+  return jv_iter_ok(n.kids[0])
+
+fn jv_iter_ok(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "slice" and e.kids.len >= 1: return jv_iter_ok(e.kids[0])
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name":
+    return e.kids[0].name == "split" or e.kids[0].name == "lines"
+  return false
 
 # ============================================================================ structural == and copy(x)
 # a == b on lists, maps, sets, optionals, structs, tuples and enums compares what they hold: lists
@@ -3912,7 +4109,7 @@ fn eq_code(var g: G) -> [Str]:
         let pb = payload(g, t, vk, "b")
         for f in fs: tests.push(eq_expr(&g, f.ty, "&" + pa + cf(f.name), "&" + pb + cf(f.name)))
         cases.push("case {vk}: return " + join(tests, " && ") + ";")
-      body = "if (a->tag != b->tag) return false; switch (a->tag) {{ " + join(cases, " ") + " default: return true; }}"
+      body = "if (" + etag(g, t, "a") + " != " + etag(g, t, "b") + ") return false; switch (" + etag(g, t, "a") + ") {{ " + join(cases, " ") + " default: return true; }}"
     defs.push(head + " {{ " + body + " }}")
   for d in defs: protos.push(d)
   return protos
@@ -4081,7 +4278,7 @@ fn cp_code(var g: G) -> [Str]:
           for f in fs:
             if not is_copy(g, f.ty): sets.push("r.u.v{vk}." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.v{vk}." + cf(f.name)) + ";")
           if sets.len > 0: cases.push("case {vk}: " + join(sets, " ") + " break;")
-      body = c + " r = *a; switch (a->tag) {{ " + join(cases, " ") + " default: break; }} return r;"
+      body = c + " r = *a; switch (" + etag(g, t, "a") + ") {{ " + join(cases, " ") + " default: break; }} return r;"
     defs.push(head + " {{ " + body + " }}")
   for d in defs: protos.push(d)
   return protos

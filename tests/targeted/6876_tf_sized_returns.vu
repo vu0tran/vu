@@ -1,0 +1,28 @@
+# attack: template functions whose returns are sized runs (ints, Strs) broken by a padded Str, a nested template call and a float, chosen by branches, from a par loop and a plain one
+# expect: output 151981 2135bb9035abcc26 ok 0
+fn cell(k: Int, s: Str) -> Str:
+  if k % 3 == 0: return "{k}:{s}"
+  if k % 3 == 1: return "[{s:>5}]{k:04}"
+  return "{k % 10}{s}{k:3}"
+
+fn row(i: Int, s: Str) -> Str:
+  if i < 0: return ""
+  return "{i}|{cell(i, s)}|{cell(i + 1, s + "z")}|{i * -3}\n"
+
+fn fnv(s: Str) -> Int:
+  var h = -3750763034362895579
+  for i in 0..s.len:
+    h = (h ^ int(s[i])) *% 1099511628211
+  return h
+
+fn main():
+  let n = 5000
+  var out: [Str] = []
+  for i in 0..n: out.push("")
+  par for i in 0..n:
+    out[i] = row(i, "s{i % 13}")
+  var all = ""
+  for s in out: all += s
+  var seq = ""
+  for i in 0..n: seq += row(i, "s{i % 13}")
+  print("{all.len} {fnv(all):016x} {"ok" if seq == all else "bad"} {row(-1, "q").len}")

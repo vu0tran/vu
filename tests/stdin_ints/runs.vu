@@ -1,0 +1,22 @@
+# The list is one that a loop worth threads reads in runs (vu_nl, at 8 bytes an element until such a
+# loop looks at it): it takes the words decoded during the read, as a list of 8-byte elements does.
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003 + 1000003) % 1000000007
+  var first = 0
+  var last = 0
+  if a.len > 0:
+    first = a[0]
+    last = a[a.len - 1]
+  let n = a.len
+  var out = [0] * 3
+  for j in 0..3:
+    var sum = 0
+    for i in 0..n: sum = (sum + a[i] % 1000 * (j + 1)) % 1000003
+    out[j] = sum
+  var r = 0
+  for j in 0..3: r = (r * 31 + out[j] + 1000003) % 1000000007
+  print("{a.len} {h} {first} {last} {text.len} {r}")

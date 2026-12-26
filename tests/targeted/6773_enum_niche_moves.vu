@@ -1,0 +1,45 @@
+# attack: niche enums moved into own parameters and back out, swapped in a list, taken out at their last use in a for loop and a match on a dead local, reassigned after a move, and a match binding borrowed while another variant is assigned to a different variable
+# expect: output 472028 dead 22
+type Name:
+  Named(s: Str)
+  Anon
+  Num(n: Int)
+
+fn keep(own n: Name) -> Name:
+  match n:
+    Named(s): return Named(s + "!")
+    Anon: return Num(-1)
+    Num(k): return Num(k + 1)
+
+fn len_of(n: Name) -> Int:
+  match n:
+    Named(s): return s.len
+    Anon: return 0
+    Num(k): return k
+
+fn main():
+  var a = Named("hello")
+  let b = a
+  a = Anon
+  var c = keep(b)
+  c = keep(c)
+  var xs: [Name] = [Named("one"), Anon, Num(5), Named("four")]
+  xs.swap(0, 3)
+  xs.swap(1, 2)
+  var t = len_of(a) + len_of(c) * 10
+  for x in xs: t = t * 3 + len_of(x)
+  while xs.len > 0:
+    let y = keep(xs.pop())
+    t = t * 3 + len_of(y)
+  let d = Named("dead")
+  var got = ""
+  match d:
+    Named(s): got = s
+    _: got = "?"
+  var e = Named("e0")
+  for i in 0..20:
+    let f = e
+    match f:
+      Named(s): e = Named(s + "{i % 10}")
+      _: e = Anon
+  print("{t} {got} {len_of(e)}")

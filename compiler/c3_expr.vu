@@ -139,7 +139,9 @@ fn nl_place(var g: G, e: Node, b: Place, i: Str) -> Place:
     sfx = "k"
   # (an unsigned width, read by vu_natf: nl_sz)
   if nl_sz(w) != w: sfx = "f"
-  rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
+  # (one looked at where a loop that reads it in runs starts, nl_versions: that loop has no copy for 4)
+  if g.vars[b.root].nlrun: rep_note(&g, node_desc(e.kids[0]) + " is kept narrow, looked at where a loop that reads it in runs starts: 1, 2 or 8 bytes an element, as its values need")
+  else: rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
   if e.id in g.plain_idx:
     var at = g.plain_idx[e.id] + ""
     if at == "*": at = i + ""
@@ -272,8 +274,8 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
   # (an [Int] kept at a fixed width, which a par loop's passes only read, nl_par_reads: its element read
   # as nl_place reads it, unchecked when the loop's check before its threads start passed)
   if g.vars[v].nlw != "":
-    let w = g.vars[v].nlw + ""
-    if not nl_const(w): err(g, e.line, "internal error: a par loop reads a list kept narrow")
+    let w = nl_wv(g, v)
+    if not nl_one(w): err(g, e.line, "internal error: a par loop reads a list kept narrow")
     let rf = "f" if nl_sz(w) != w else ""
     return Place(true, pv, "(" + g.par_ok + " ? vu_nat" + rf + "((" + l + ").p, " + w + ", " + ix + ") : vu_nget" + rf + "(&" + l + ", " + w + ", " + ix + ", {lnc(e.line)}))", "Int", false, false, "", "", w, l, ix, false, "")
   if g.par_row: return Place(true, pv, "(" + l + ").data[" + ix + "]", inner_of(vty), false, false)
@@ -689,7 +691,7 @@ fn g_name(var g: G, e: Node, expect: Str) -> CT:
     let k = variant_index(g, en, e.name)
     if g.enums[en].variants[k].fields.len > 0:
       err(g, e.line, disp(e.name) + " holds values; create it with " + disp(e.name) + "(...)")
-    return CT("((T_" + en + "){{.tag = {k}}})", en)
+    return CT(elit(g, en, k, ""), en)
   if e.name in g.enums or (e.name in g.gtype_nodes and g.gtype_nodes[e.name].k == "enum"): err(g, e.line, "'" + disp(e.name) + "' is an enum type; use one of its variants")
   if e.name in g.ro[0].value.str_consts:
     let lit = copy_node(g.ro[0].value.str_consts[e.name])
@@ -727,24 +729,10 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
       sl.push("uint8_t " + sb + "[VU_BUILD_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_BUILD_BUF - 1}};")
       stacked = true
     else: sl.push("vu_str " + tv + " = " + seed + ";")
-  for part in e.kids:
-    if part.k == "text":
-      sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
-      continue
-    let x = part.kids[0]
-    if fmt_padded(&g, part):
-      sl.push(fmt_pad_piece(&g, part, tv))
-      continue
-    if tf_call(g, x):
-      sl.push(tf_piece(&g, x, tv))
-      continue
-    if probe_type(&g, x) == "Str":
-      let b = bw_begin(&g, x, "")
-      let r = bw_end(&g, x, b, "vu_str_cat(&" + tv + ", &" + b.code + ")", "~void")
-      sl.push(r.code + ";")
-    else:
-      let fo = fmt_one(&g, x, part)
-      sl.push(fmt_cat(tv, fo.code, fo.ty))
+  # (the pieces put in runs of sized ones, interp_stmts)
+  var plain: [Bool] = []
+  for part in e.kids: plain.push(part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str")
+  for st in interp_stmts(&g, e, tv, plain): sl.push(st)
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
@@ -757,13 +745,16 @@ fn str_sized_ok(var g: G, e: Node) -> Bool:
   for part in e.kids:
     if part.k == "text": continue
     n += 1
-    let x = part.kids[0]
-    if part.v != "" or part.prec != -1 or part.op != "": return false
-    let t = probe_type(&g, x)
-    if t == "Str":
-      if part.name2 != "" or part.name != "" or tf_call(g, x): return false
-    elif not is_integer(t): return false
+    if not piece_sized(&g, part): return false
   return n > 0 and n <= APPEND_PIECES_MAX
+
+# Whether interpolation piece part (not text) has a length known before it's written (str_sized_ok)
+fn piece_sized(var g: G, part: Node) -> Bool:
+  let x = part.kids[0]
+  if part.v != "" or part.prec != -1 or part.op != "": return false
+  let t = probe_type(&g, x)
+  if t == "Str": return part.name2 == "" and part.name == "" and not tf_call(g, x)
+  return is_integer(t)
 
 # str_build_to of a sized interpolation (str_sized_ok): each piece's value taken in order (a Str
 # borrowed as usual, an integer into a temporary), then the total length summed, the string allocated
@@ -774,12 +765,25 @@ fn str_build_sized(var g: G, e: Node) -> CT:
   let sv = tmp(&g)
   let nv = tmp(&g)
   let seed = str_seed_take(&g, e)
+  let r = sized_run(&g, e, 0, e.kids.len, sv, nv)
+  var room = nv + ""
+  # (a var appended to later: twice its size, up to the small-string sizes; past them the size classes
+  # leave room of their own)
+  if e.id == g.str_slack_id and seed == "{{0}}": room = "(" + nv + " <= 128 ? " + nv + " * 2 : " + nv + ")"
+  let core = r[1] + " vu_str " + sv + " = " + seed + "; vu_str_reserve(&" + sv + ", " + room + "); " + r[2] + " " + rv + " = " + sv + ";"
+  return CT("({{ vu_str " + rv + "; " + r[0] + core + r[3] + "; " + rv + "; }})", "Str")
+
+# The C of sized pieces e.kids[lo..hi] (text, or piece_sized) put into the Str sv, their total length summed in
+# nv: [the values taken in order (each Str's borrow opened), "int64_t nv = ...; " with every length
+# added, the puts (no check of room: reserve nv first), the borrows closed]
+fn sized_run(var g: G, e: Node, lo: Int, hi: Int, sv: Str, nv: Str) -> [Str]:
   var pre = ""
   var post: [Str] = []
   var lens: [Str] = []
   var puts: [Str] = []
   var text_len = 0
-  for part in e.kids:
+  for pi in lo..hi:
+    let part = e.kids[pi]
     if part.k == "text":
       if part.v.len > 0:
         text_len += part.v.len
@@ -810,13 +814,7 @@ fn str_build_sized(var g: G, e: Node) -> CT:
   while k >= 0:
     tail += post[k]
     k -= 1
-  # The literals alone require text_len bytes. Make that lower bound
-  # explicit before reserving, even when lengths come from dynamic slices.
-  # Accumulate in a wide type so no combination of lengths wraps to a
-  # smaller positive allocation before the range check.
-  let size = "__int128 " + nv + " = {text_len}; " + join(lens, " ") + " if (" + nv + " < {text_len} || " + nv + " > INT64_MAX / 2) vu_oom(); "
-  let core = size + "vu_str " + sv + " = " + seed + "; vu_str_reserve(&" + sv + ", (int64_t)" + nv + "); " + join(puts, " ") + " " + rv + " = " + sv + ";"
-  return CT("({{ vu_str " + rv + "; " + pre + core + tail + "; " + rv + "; }})", "Str")
+  return [pre, "int64_t " + nv + " = {text_len}; " + join(lens, " "), join(puts, " "), tail]
 
 # Whether x calls a template function (tf_prepare in c5_build.vu) by its name, with plain arguments
 fn tf_call(g: G, x: Node) -> Bool:
@@ -1169,7 +1167,21 @@ fn int_call(var g: G, fname: Str, l: Str, r: Str, line: Int) -> Str:
   if g.spec and fname.startswith("vu_") and not fname.startswith("vu_b"):
     return "vu_vf_" + fname[3..fname.len] + "(" + l + ", " + r + ", " + g.spec_flag + ")"
   rep_check(&g, line, op_check_desc(fname))
+  # Fold a positive literal scale into the distance check. Both operations
+  # must report overflow at the same source location.
+  if fname == "vu_mul" and (l.startswith("vu_idist(") or r.startswith("vu_idist(")):
+    let tail = ", {lnc(line)})"
+    if l.startswith("vu_idist(") and l.endswith(tail) and positive_scale(r):
+      return "vu_scaled_dist(" + r + ", " + l[9..]
+    if r.startswith("vu_idist(") and r.endswith(tail) and positive_scale(l):
+      return "vu_scaled_dist(" + l + ", " + r[9..]
   return fname + "(" + l + ", " + r + ", {lnc(line)})"
+
+fn positive_scale(s: Str) -> Bool:
+  if s.len == 0 or s[0] < '1' or s[0] > '9': return false
+  for i in 1..s.len:
+    if not is_digit(s[i]): return false
+  return true
 
 fn op_check_desc(fname: Str) -> Str:
   if fname == "vu_add" or fname == "vu_badd": return "'+' overflow"
@@ -2060,6 +2072,12 @@ fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
   if g.spec: return "vu_vfat_" + mg(g, mt) + "(&" + b + ", " + i + ", " + g.spec_flag + ")"
   if g.lt_ids.get(e.id, 0) == 1: return "(&(" + b + ").data[" + i + "])"   # (in range: lt_facts)
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  if e.kids.len == 2 and i.startswith("vu_add("):
+    let x = e.kids[1]
+    if x.k == "bin" and x.op == "+":
+      for arg in x.kids:
+        if arg.k == "int" and not arg.big and arg.ival >= 0:
+          return "vu_at_add_" + mg(g, mt) + "(&" + b + ", " + i[7..i.len - 1] + ", {lnc(e.line)})"
   if e.kids.len == 2 and nn_expr(g, e.kids[1], g.nn): return "vu_atn_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
   return "vu_at_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
 
@@ -2166,7 +2184,39 @@ fn lex_path(e: Node) -> Bool:
   if e.k == "name": return true
   return e.k == "field" and lex_path(e.kids[0])
 
+# Two equality tests on the same list with simple independent
+# indices. The predicate can read both only after checking both bounds.
+fn eager_pair(g: G, e: Node) -> Str:
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if l.k != "bin" or r.k != "bin" or l.op != r.op: return ""
+  if not ((l.op == "==" and e.op == "or") or (l.op == "!=" and e.op == "and")): return ""
+  let a = l.kids[0]
+  let b = r.kids[0]
+  if a.k != "index" or b.k != "index" or a.kids[0].k != "name" or not nl_is(b.kids[0], a.kids[0].name): return ""
+  let v = lookup(g, a.kids[0].name)
+  if v < 0 or g.vars[v].ty != "[Int]" or b.id in g.plain_idx: return ""
+  let x = a.kids[1]
+  let y = b.kids[1]
+  if x.k != "name" or y.k != "name" or x.name == y.name: return ""
+  let i = lookup(g, x.name)
+  let j = lookup(g, y.name)
+  if i < 0 or j < 0 or g.vars[i].ty != "Int" or g.vars[j].ty != "Int": return ""
+  for c in e.kids:
+    let t = c.kids[1]
+    if t.k == "name" or t.k == "int": continue
+    if t.k != "bin" or t.op != "+" or t.kids[0].k != "name" or t.kids[1].k != "int" or g.plain_idx.get(t.id, "") != "#": return ""
+  let len = "(uint64_t)(" + var_lv(g, v) + ").len"
+  return "((uint64_t)" + var_lv(g, i) + " < " + len + " && (uint64_t)" + var_lv(g, j) + " < " + len + ")"
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
+  if e.ret == "c" and probe_type(&g, e.kids[0]) != "Int":
+    # (written LITERAL + x, bin_climb in c1_front.vu, and x isn't an Int: compiled as written)
+    var b = synth_node(&g, "bin", e.line)
+    b.op = "+"
+    b.kids.push(copy_node(e.kids[1]))
+    b.kids.push(copy_node(e.kids[0]))
+    return g_bin(&g, b, expect)
   let op = e.op
   if op == "or":
     let lx = lex_or(&g, e)
@@ -2181,6 +2231,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if op == "or": cop = "||"
     # (both sides computed, & or |, when the right one can't fail or change anything: the C compiler
     # then makes `if a or (b and c): x = 1 else: x = 0` a select, not a branch: eager_side)
+    if not g.spec:
+      let guard = eager_pair(g, e)
+      if guard != "":
+        return CT("(__builtin_expect(" + guard + ", 1) ? (" + l.code + " " + cop[0..1] + " " + r.code + ") : (" + l.code + " " + cop + " " + r.code + "))", "Bool")
     if eager_side(e.kids[0], e.kids[1], r.code):
       cop = "&"
       if op == "or": cop = "|"
@@ -2793,9 +2847,9 @@ fn construct_variant(var g: G, e: Node, vname: Str, expect: Str) -> CT:
   let fi = field_inits(&g, e, vname, fields)
   var lit = ""
   if boxed_key(en, k) in g.boxed:
-    lit = "((T_" + en + "){{.tag = {k}, .u.b{k} = vu_box_{k}_" + en + "((T_{k}_" + en + "){{" + join(fi.inits, ", ") + "}})}})"
+    lit = elit(g, en, k, "vu_box_{k}_" + en + "((T_{k}_" + en + "){{" + join(fi.inits, ", ") + "}})")
   else:
-    lit = "((T_" + en + "){{.tag = {k}, .u.v{k} = {{" + join(fi.inits, ", ") + "}}}})"
+    lit = elit(g, en, k, join(fi.inits, ", "))
   if fi.pre.len > 0: lit = "({{ " + join(fi.pre, " ") + " " + lit + "; }})"
   return CT(lit, en)
 
@@ -2883,6 +2937,10 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", NULL, " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
       return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
+    if t == "Int" and call.id in g.word_int:
+      let num = g.word_int[call.id]
+      let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; if (" + num + ".valid) " + r + ".val = " + num + ".value; else " + r + ".bad = !vu_parse_int(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      return bw_end(&g, a, b, code, rt)
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
     return bw_end(&g, a, b, code, rt)
   if call.kids[0].name in g.gfn_nodes:
@@ -3383,6 +3441,9 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     let pline = e.kids[0].kids[i].line
     let wrote_own = e.kids[0].kids[i].flag2
     let wrote_var = e.kids[0].kids[i].flag
+    if pname == "0item":
+      if not has_exp and not use_hint: err(g, pline, "a field selector needs a function argument with a known input type. Write fn(x: Type) => x.field to give it a type")
+      if has_exp and ef.params[i].startswith("&"): err(g, pline, "a field selector reads its argument. For a var parameter, write own fn(var x) => x.field")
     # a var parameter is a pointer to the caller's variable: a closure that borrows variables could
     # be handed one of them, so only an own closure (which has its own copies) may take one
     if wrote_var and not e.flag2: err(g, pline, "a closure with a 'var' parameter must be 'own fn' (a closure that borrows variables could be passed one of them with '&')")
@@ -3514,7 +3575,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
       # a small plain struct: copied into a local at entry, so the C compiler can keep its fields in
       # registers (read through the pointer, a comparison closure branched on loads it couldn't move:
       # bench/design/hof2 0.42 s -> 0.32 s)
-      pcopies.push("    const " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
+      pcopies.push("    " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
       let cv = new_var(&g, pname, t, "vl_" + pname, "param", false, false, e.kids[0].kids[i].line)
       declare(&g, cv)
       continue
@@ -3543,6 +3604,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.vr_on = false
   let s_vl = g.vl_on
   g.vl_on = false
+  let s_os = g.os_out + ""
+  g.os_out = ""
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -3576,6 +3639,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.ret = s_ret
   g.rett = s_rett
   g.boxret = s_boxret
+  g.os_out = s_os
   g.is_main = s_main
   g.main_fn = s_main_fn
   g.run_once = s_run_once

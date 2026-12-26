@@ -1,0 +1,62 @@
+# attack: niche and byte-tag enums sent over channels between tasks (their Strs and lists freed on the other thread), and a Shared list of them read by several tasks at once
+# expect: output 79861 8464
+type Msg:
+  Text(s: Str)
+  Stop
+  Num(n: Int)
+
+type Job:
+  Batch(xs: [Int])
+  Idle
+
+fn worker(own inp: Chan[Msg], own out: Chan[Job]):
+  while true:
+    let m = inp.recv() else break
+    match m:
+      Text(s):
+        var xs: [Int] = []
+        for q in 0..s.len: xs.push(int(s[q]))
+        out.send(Batch(xs))
+      Num(n): out.send(Batch([n, n * 2]))
+      Stop:
+        out.send(Idle)
+        break
+
+fn reader(own sh: Shared[[Msg]], own out: Chan[Int], k: Int):
+  var t = 0
+  for m in sh.value:
+    match m:
+      Text(s): t += s.len * k
+      Num(n): t += n % (k + 3)
+      Stop: t += 1
+  out.send(t)
+
+fn main():
+  let inp: Chan[Msg] = chan(4)
+  let out: Chan[Job] = chan(4)
+  spawn worker(inp, out)
+  var total = 0
+  for i in 0..200:
+    if i % 2 == 0: inp.send(Text("msg-{i}"))
+    else: inp.send(Num(i))
+    let j = out.recv() else break
+    match j:
+      Batch(xs):
+        for x in xs: total += x
+      Idle: total += 0
+  inp.send(Stop)
+  let last = out.recv() else Batch([])
+  match last:
+    Idle: total += 1
+    Batch(_): total += 2
+  var ms: [Msg] = []
+  for i in 0..500:
+    if i % 3 == 0: ms.push(Text("t{i}"))
+    elif i % 3 == 1: ms.push(Num(i))
+    else: ms.push(Stop)
+  let sh = share(ms)
+  let res: Chan[Int] = chan(8)
+  for k in 1..5: spawn reader(sh, res, k)
+  var rs = 0
+  for k in 1..5: rs += res.recv() else 0
+  print("{total} {rs}")

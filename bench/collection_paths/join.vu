@@ -1,0 +1,15 @@
+type Order:
+  customer, product, amount: Int
+fn total(rows: [Order], m: Int) -> Int:
+  var s = 0
+  for i in 0..m:
+    let a = i % 80
+    let b = i % 53
+    for row in rows:
+      if row.customer == a and row.product == b:
+        s += row.amount
+  return s
+fn main():
+  var rows: [Order] = []
+  for j in 0..arg(1, 120000): rows.push(Order(j % 80, j % 53, j % 34))
+  print("{total(rows, arg(2, 3000))}")

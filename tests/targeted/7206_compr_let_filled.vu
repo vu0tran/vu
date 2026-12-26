@@ -1,0 +1,16 @@
+# attack: let xs = [e for y in ys], the list filled by its own loop: with and without a type, a condition, nested, two loops, a Float list from Int literals, and one made from another
+# expect: output 2 8 9 5 3 4 16 1 7 6 20
+fn main():
+  let ys = [3, 1, 4, 1, 5, 9, 2, 6]
+  let k = arg(1, 2)
+  let xs = [y * k for y in ys]
+  let zs: [Int] = [x + 1 for x in xs if x > 4]
+  let nest = [[y + j for j in 0..3] for y in ys]
+  let two = [y * j for y in ys for j in 0..k]
+  let fs: [Float] = [1 for y in ys]
+  let more = [x + 1 for x in xs]
+  let first = more[0]
+  let ev = [i for i in 0..9 if i % 2 == 0]
+  var t = 0
+  for e in ev: t += e
+  print("{xs[3]} {xs.len} {zs[1]} {zs.len} {nest[1][2]} {two[5]} {two.len} {fs[7]} {first} {xs[0]} {t}")

@@ -1,0 +1,35 @@
+# Builds log lines, parses each back, and totals time and errors per service.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+type Stat:
+  n, ms, errors: Int
+
+fn main() throws:
+  var seed = 7
+  let levels = ["INFO", "INFO", "INFO", "WARN", "ERROR"]
+  var stats: {Str: Stat} = {}
+  for i in 0..200000:
+    let svc = "svc-" + word(rnd(&seed, 40))
+    let lv = rnd(&seed, 5)
+    let line = "{1700000000 + i} {levels[lv]} {svc} took {rnd(&seed, 900)}ms"
+    let p = line.split()
+    let ms = int(p[4][..p[4].len - 2])?
+    if p[2] not in stats: stats[p[2]] = Stat(0, 0, 0)
+    stats[p[2]].n += 1
+    stats[p[2]].ms += ms
+    if p[1] == "ERROR": stats[p[2]].errors += 1
+  var names: [Str] = []
+  for k, v in stats: names.push(k)
+  names.sort()
+  for k in names: print("{k} {stats[k].n} {stats[k].ms} {stats[k].errors}")

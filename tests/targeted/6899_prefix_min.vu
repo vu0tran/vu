@@ -1,0 +1,14 @@
+# attack: min with a literal bound, ties, and fewer rows than the limit
+# expect: output 0 1 1
+type Row:
+  value, position: Int
+fn first(n: Int):
+  var rows: [Row] = []
+  for i in 0..n: rows.push(Row((n-i)/2, i))
+  rows.sort(by: fn(a,b) => a.value < b.value)
+  for i in 0..min(3, rows.len):
+    if i == 2: print("{rows[0].value} {rows[1].value} {rows[i].value}")
+fn main():
+  first(0)
+  first(2)
+  first(100)

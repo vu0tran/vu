@@ -1,0 +1,24 @@
+# attack: two lists of bytes whose every element the loop reads once: looking at them and narrowing them would cost more than one reading gains, so they stay at 8 bytes an element and the loop's copy for that width runs
+# expect: output 204865176
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let d = v("48")
+  let h = v("3000")
+  let span = v("256")
+  var a: [Int] = []
+  var b: [Int] = []
+  var x = v("7")
+  for k in 0..d * h:
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x / 65536 % span - 128)
+    b.push(x / 256 % span - 128)
+  var out = [0] * h
+  for j in 0..h:
+    var sum = 0
+    for i in 0..d: sum += a[j * d + i] * b[j * d + i]
+    out[j] = sum
+  var total = 0
+  for j in 0..h: total = (total * 31 + abs(out[j])) % 1000000007
+  print("{total}")

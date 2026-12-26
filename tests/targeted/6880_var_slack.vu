@@ -1,0 +1,32 @@
+# attack: a var made from an interpolation and appended to later (room for twice its size): lengths around 64, 128 and 256, appends in a loop and in a branch, moved into a list, reassigned, a nested function's own var of the same name
+# expect: output 782255051 33 1636 1<1> q!?
+fn tag(i: Int) -> Str:
+  return "<{i}>"
+
+fn build(n: Int, w: Str) -> Str:
+  var s = "{w}:{n}"
+  if n % 2 == 0: s += "|even"
+  for k in 0..n % 5: s += "{w}{k}"
+  return s
+
+fn main():
+  var all: [Str] = []
+  var h = 0
+  for n in [1, 2, 30, 31, 60, 61, 62, 63, 64, 65, 120, 127, 128, 129, 250, 300]:
+    var w = ""
+    for k in 0..n: w += "x"
+    let s = build(n, w)
+    h = h * 31 % 1000000007 + s.len
+    var moved = "{w}{n}"
+    all.push(moved)
+    moved = "{n}"
+    moved += tag(n)
+    all.push(moved)
+  fn f(t: Str) -> Str:
+    var s = "{t}!"
+    s += "?"
+    return s
+  all.push(f("q"))
+  var tot = 0
+  for x in all: tot += x.len
+  print("{h} {all.len} {tot} {all[1]} {all[all.len - 1]}")

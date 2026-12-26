@@ -1,0 +1,7 @@
+fn main(os: Os) throws:
+  var a: [Int] = []
+  let text = os.read_stdin()?
+  for s in text.split(): a.push(int(s)?)
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003) % 1000000007
+  print("{a.len} {h} {text.len}")

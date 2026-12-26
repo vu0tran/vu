@@ -1,0 +1,17 @@
+# attack: closure2 as a loop: 1,500 optional classes in a row (a chain of splits that nests as deep as the pattern) compiled and searched on two par threads, under the DFA (sized for gcc ASan on the arm64 runners: there each closure2 call takes a fake-stack frame and build_dfa makes a number of calls that grows with the square of the depth, measured 3.7 s at 500, 14 s at 1,000, 55 s at 2,000, 136 s at 6,000)
+# expect: output 6 6
+import re
+
+fn main():
+  var tot = [0] * 2
+  par for k in 0..2:
+    var p = ""
+    for i in 0..3: p += "(?:[ab]?){{500}}"
+    p += "c{k}"
+    match re.compile(p):
+      ok(r):
+        var s = 0
+        for m in re.finditer(r, "xx c{k} y bac{k} z ab"): s += m.end - m.start
+        tot[k] = s
+      err(e): print(e)
+  print("{tot[0]} {tot[1]}")

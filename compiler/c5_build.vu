@@ -321,7 +321,7 @@ fn etext(g: G, n: Str) -> Str:
       else: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\"...\", 3);")
     if fs.len > 0: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\")\", 1);")
     cases.push("case {k}: " + join(parts, " ") + " break;")
-  return "static vu_str vu_etext_" + n + "(const T_" + n + " *v) {{ vu_str s = {{0}}; switch (v->tag) {{ " + join(cases, " ") + " default: break; }} return s; }}"
+  return "static vu_str vu_etext_" + n + "(const T_" + n + " *v) {{ vu_str s = {{0}}; switch (" + etag(g, n, "v") + ") {{ " + join(cases, " ") + " default: break; }} return s; }}"
 
 # ---- What gen_fn_node finds in a function's body before generating it (round 15C)
 # For each plain function in build's queue (not a generic instance, an extern or a copy), the facts
@@ -516,6 +516,11 @@ fn node_names_len(e: Node) -> Bool:
     if node_names_len(c): return true
   return false
 
+# The names e appends to with +=, into out (gen_fn_node's app_vars)
+fn app_scan(e: Node, var out: {Str: Bool}):
+  if e.k == "assign" and e.op == "+=" and e.kids.len == 2 and e.kids[0].k == "name": out[e.kids[0].name] = true
+  for k in e.kids: app_scan(k, &out)
+
 fn gen_fn_node(var g: G, node: Node, name: Str):
   # (the facts pre_scan found for this function, when build's queue generates it: -1 otherwise, and for
   # the copies and functions this one makes)
@@ -527,6 +532,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let s_fcur = g.fcur
   let s_fseq = g.fseq
   let s_rpn = g.rpn
+  var s_hdr: {Str: Str} = {}
+  swap(&s_hdr, &g.hdr_orig)
   # (a copy of a function, generated under its name, numbered after it: name__2; no name has a '__' and
   # digits)
   let ng = g.fgen.get(name, 0) + 1
@@ -548,20 +555,44 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   if g.lean:
     g.jview = {}
     g.elem_iv = {}
+    g.eb_kind = {}
     g.fn_lets = {}
     g.hc_names = {}
   elif pi >= 0 and not g.pre[pi].jz and not g.pre_check: g.jview = {}
   else: jview_scan(&g, node, params)
-  if g.vp_on and name in g.jlend: g.jview[g.jlend[name]] = true
+  # (a function holding a value whose strings may be views made by a function it calls (jv_scan): what
+  # jview turns off, a string moved instead of copied, stays off; the key is no from_json call's)
+  if not g.lean and g.kbase.get(name, name) in g.jv_callers: g.jview[JV_HOLDER] = true
   g.scopes = []
   g.live = {}
+  var am: {Str: Bool} = {}
+  app_scan(node.kids[1], &am)
+  var s_app = am
+  swap(&s_app, &g.app_vars)
   push_scope(&g, false)
   declare_consts(&g, node.kids[1])
+  # (before the element facts and the range proofs, which read it: len_node)
+  if not g.c_off:
+    if not g.len_field_known:
+      var lf = false
+      for sn, si in g.structs:
+        for f in si.fields:
+          if f.name == "len": lf = true
+      for en, ei in g.enums:
+        for v in ei.variants:
+          for f in v.fields:
+            if f.name == "len": lf = true
+      # (and generic types, whose uses may first be made while a later function is generated)
+      for tn2, tnode in g.gtype_nodes:
+        if node_names_len(tnode): lf = true
+      g.len_field = lf
+      g.len_field_known = true
   if not g.lean:
     if pi >= 0: pre_take(&g, pi, node, params)
     else:
       elem_facts(&g, node)
       g.hc_names = hc_names_of(node.kids[1])
+    eb_fn(&g, node)
   g.nl_fn_copies = 0
   g.loops = []
   g.par_on = false
@@ -638,20 +669,6 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       if b[0..eq] == pa.name: g.known[lookup(g, pa.name)] = b[eq + 1..b.len]
   # (vu check throws the C away: nn only picks how an index is checked)
   if not g.c_off:
-    if not g.len_field_known:
-      var lf = false
-      for sn, si in g.structs:
-        for f in si.fields:
-          if f.name == "len": lf = true
-      for en, ei in g.enums:
-        for v in ei.variants:
-          for f in v.fields:
-            if f.name == "len": lf = true
-      # (and generic types, whose uses may first be made while a later function is generated)
-      for tn2, tnode in g.gtype_nodes:
-        if node_names_len(tnode): lf = true
-      g.len_field = lf
-      g.len_field_known = true
     if pi >= 0 and g.pre[pi].nn_ok and g.pre[pi].lenf == g.len_field and not g.pre_check:
       var nn: {Str: Bool} = {}
       swap(&nn, &g.pre[pi].nn)
@@ -674,6 +691,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
+    if g.os_out != "":
+      # (the copy writing its result into the caller's slot, gen_os_copies)
+      let op = ct(g, g.os_out) + " *vu_out"
+      sig = "static " + ct(g, g.rett) + " fn_" + name + "__o(" + (op if plist == "void" else plist + ", " + op) + ")"
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
@@ -712,6 +733,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     # (every path returns, as the checker found; the C compiler may not see it, when a return is behind
     # a flag (an if-let with a condition: 2783, -Wreturn-type under gcc 13). Also lets it drop the end.)
     emit(&g, "__builtin_unreachable();")
+  if g.hdr_orig.len > 0:
+    var und: [Str] = []
+    for hn in g.hdr_orig: und.push("#undef " + hn)
+    for u in und: emit(&g, u)
   g.src_line = 0
   g.known = {}
   g.nn = {}
@@ -727,6 +752,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fcur = s_fcur
   g.fseq = s_fseq
   g.rpn = s_rpn
+  swap(&s_app, &g.app_vars)
+  swap(&s_hdr, &g.hdr_orig)
   # (vu check throws the C away, never reading a function's body: the lines aren't joined)
   if g.c_off:
     g.bodies.push("")
@@ -757,7 +784,17 @@ fn param_hdrs(var g: G, node: Node, params: [Param]):
     if v < 0 or g.vars[v].kind != "param" or not g.vars[v].ptr or g.vars[v].nlw != "" or g.vars[v].bits: continue
     if not indexes_name(node.kids[1], pa.name): continue
     let hn = "vp_" + pa.name
+    # (Not with gcc's AddressSanitizer: it gives a local whose address reaches even an inline accessor,
+    # vu_at_(&vp_xs, i), a frame of its own, and under detect_stack_use_after_return (Ubuntu's default)
+    # that frame is on the fake stack, at every level of a recursion: std/re's closure2 made 6439 run
+    # 245 s instead of 42 on Linux arm64. There the name means the parameter's own header; clang drops
+    # the copy's address once the accessor is inlined, and keeps it in registers.)
+    emit(&g, "#if defined(__SANITIZE_ADDRESS__)")
+    emit(&g, "#define " + hn + " (*" + g.vars[v].cname + ")")
+    emit(&g, "#else")
     emit(&g, ct(g, pa.ty) + " " + hn + " = *" + g.vars[v].cname + ";")
+    emit(&g, "#endif")
+    g.hdr_orig[hn] = g.vars[v].cname + ""
     g.vars[v].cname = hn
     g.vars[v].ptr = false
 
@@ -1347,6 +1384,56 @@ fn drop_flat(g: G, t: Str, var path: {Str: Bool}) -> Bool:
   path.remove(t)
   return ok
 
+# ---- Results into the caller's slot (os_slot in c4_stmt.vu)
+# The struct of a function's optional-struct result (a pointer to a box), when a copy of it can write the
+# result into a slot of the caller's instead (fn_f__o): not failing, not generic, not C, and the struct one
+# whose drop of a zeroed value does nothing (what a nil result leaves in the slot is dropped as it is):
+# only Strs, lists, optionals, structs and enums, with no cycle (drop_flat) and no map. "" when not.
+fn os_struct(g: G, name: Str) -> Str:
+  if not (name in g.fns) or name in g.extern_fns or name in g.gfn_nodes or name == "main": return ""
+  if g.fns[name].fails or g.fns[name].item < 0 or not (name in g.os_small): return ""
+  let rt = g.fns[name].ret
+  if tkind(g, rt) != "opt" or opt_inline(g, rt): return ""
+  let s = inner_of(rt)
+  if tkind(g, s) != "struct": return ""
+  var path: {Str: Bool} = {}
+  if not drop_flat(g, s, &path) or os_has_map(g, s, 0): return ""
+  return s
+
+fn os_has_map(g: G, t: Str, depth: Int) -> Bool:
+  if depth > 64: return true
+  let k = tkind(g, t)
+  if k == "map": return true
+  if k == "list" or k == "opt": return os_has_map(g, inner_of(t), depth + 1)
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if os_has_map(g, f.ty, depth + 1): return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if os_has_map(g, f.ty, depth + 1): return true
+  return false
+
+# (small functions only: the copy is a second copy of the function, which pays only where the box was a
+# real part of a call's cost)
+fn os_prepare(var g: G, items: [Node]):
+  for it in items:
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or tkind(g, g.fns[it.name].ret) != "opt": continue
+    let nc = node_count(it.kids[1], 0)
+    if nc <= OS_NODES: g.os_small[it.name] = true
+
+const OS_NODES = 200
+
+# fn_f__o: f with its returns writing the struct into *vu_out and returning vu_out (or NULL for nil)
+fn gen_os_copies(var g: G, items: [Node], var wi: Int):
+  while wi < g.os_want.len:
+    let name = g.os_want[wi] + ""
+    wi += 1
+    g.os_out = os_struct(g, name)
+    gen_fn(&g, items, name)
+    g.os_out = ""
+
 # Lent strings (see c4_stmt.vu): a function returning Str (not failing, not generic) with a return of
 # a string inside a parameter that isn't own (return p.name, return t.names[i] + "")
 fn vr_prepare(var g: G, items: [Node]):
@@ -1364,8 +1451,11 @@ fn vr_prepare(var g: G, items: [Node]):
         names.push(pa.name + "")
         paths.push("#")
       if vr_lend_paths(g, it.kids[1], ps, names, &paths):
+        # ("-": a parameter no lent return reads, pick(&rng, xs) lending from xs only: its argument isn't
+        # a root of the caller's view, which then needn't copy itself before every call that changes
+        # rng: bench/pipeline's gen_body checked its 5 lent picks before every later statement)
         for j in 0..paths.len:
-          if paths[j] == "#": paths[j] = "?"
+          if paths[j] == "#": paths[j] = "-"
         g.vr_path[it.name] = paths
   # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
   # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)
@@ -3023,15 +3113,19 @@ fn agg_const(var g: G, it: Node, cty: Str):
           elems.push(xc.code)
         swap(&ls, &g.lines)
     if et == "Str": g.literal_strings[name] = true
+    # (static in every build, a split build's parts too, each with its own copy, rather than state of part
+    # 0's (VU_G) that the other parts see through extern declarations: never written, so the C compiler
+    # folds its length and elements where it's read, as in one file. bench/pipeline's index_of(REGIONS,
+    # ...) and pick(&rng, CITIES): 0.09G instructions of the split build's 0.41G more than one file's)
+    # (const, so it's known never to change even where its address goes to a function the C compiler
+    # can't see: nothing writes a const's list, whose capacity 0 also keeps it from being freed)
     if elems.len == 0:
-      g.const_decls.push("VU_G " + tc + " VC_" + name + ";")
+      g.const_decls.push("static " + tc + " const VC_" + name + ";")
     else:
-      g.const_decls.push("VU_G " + ec + " const VCd_" + name + "[{elems.len}] VU_GI({{" + join(elems, ", ") + "}});")
-      # Keep one definition of the literal array, its immutable list
-      # header and its address across all parts of a split build.
-      g.const_decls.push("VU_G const " + tc + " VC_" + name + " VU_GI({{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}});")
-      g.const_decls.push("VU_G " + tc + " *const C_" + name + " VU_GI((" + tc + " *)&VC_" + name + ");")
-      return
+      g.const_decls.push("static " + ec + " const VCd_" + name + "[{elems.len}] = {{" + join(elems, ", ") + "}};")
+      g.const_decls.push("static " + tc + " const VC_" + name + " = {{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}};")
+    g.const_decls.push("static " + tc + " *const C_" + name + " = (" + tc + " *)&VC_" + name + ";")
+    return
   else:
     # (used: a const that only other consts' values name is written here and never read, and gcc
     # drops such a static along with the only pointer to what it holds, a leak to LeakSanitizer)
@@ -3131,8 +3225,8 @@ fn opt_def(g: G, t: Str) -> Str:
   return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
 
 # A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
-# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
-# always named in the C, so a wrong guess costs bytes, never correctness.)
+# an Int32 field, 1 for Bool, Byte and an enum's tag (2 past 256 variants). (Only the layout depends on
+# it: fields are always named in the C, so a wrong guess costs bytes, never correctness.)
 fn c_align(g: G, t: Str) -> Int:
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
@@ -3144,7 +3238,8 @@ fn c_align(g: G, t: Str) -> Int:
       else: a = max(a, c_align(g, f.ty))
     return a
   if k == "enum":
-    var a = 4
+    var a = etag_size(g, t)
+    if t in g.enum_niche: a = 8
     let nv = g.enums[t].variants.len
     for i in 0..nv:
       if boxed_key(t, i) in g.boxed: a = 8
@@ -3227,7 +3322,7 @@ fn rgn_fam(g: G, b: Str) -> Str:
       if cb.len == 0: continue
       if boxed_key(b, k) in g.boxed: cases.push("case {k}: if (p->u.b{k}) {{ " + join(cb, " ") + " }} break;")
       else: cases.push("case {k}: " + join(cb, " ") + " break;")
-    body.push("switch (p->tag) {{ " + join(cases, " ") + " default: break; }}")
+    body.push("switch (" + etag(g, b, "p") + ") {{ " + join(cases, " ") + " default: break; }}")
   var walk = ""
   var c = "#ifdef VU_RGN\ntypedef struct {{ " + join(flds, " ") + " bool skip; }} vu_rgnf_" + b + ";\n"
   if strs:
@@ -4046,9 +4141,9 @@ fn pbuild_ok(g: G) -> Bool:
 # vf_fns, rs_want, vl_want, vr_want, spawned, fn_queue, nc_keys, struct_order, lam_ids, kspecs, fgen,
 # lam_syms, thunks, eq_types, err_enums], and the program's counts of functions made from blocks
 # (ncold, npar, nvf, split_tabs: what a name made outside any function is numbered from, fname_seq),
-# then tf_want
+# then os_want, tf_want
 fn pb_lens(g: G) -> [Int]:
-  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.tf_want.len]
+  return [g.sigs.len, g.bodies.len, g.types.len, g.cp_types.len, g.jtypes.len, g.vf_fns.len, g.rs_want.len, g.vl_want.len, g.vr_want.len, g.spawned.len, g.fn_queue.len, g.nc_keys.len, g.struct_order.len, g.lam_ids.len, g.kspecs.len, g.fgen.len, g.lam_syms.len, g.thunks.len, g.eq_types.len, g.err_enums.len, g.ncold, g.npar, g.nvf, g.split_tabs, g.os_want.len, g.tf_want.len]
 
 # The queue's functions at qs, generated on a copy of g whose ids for nodes it makes start at synth.
 fn pb_part(g: G, pre: [PreFn], items: [Node], qs: [Int], synth: Int, nid: Int, nl: Int) -> PBRes:
@@ -4256,6 +4351,7 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for id, x in w.pm_pick: g.pm_pick[id] = x
     for id, x in w.bits_ok: g.bits_ok[id] = x
     for id, x in w.nl_ok: g.nl_ok[id] = x
+    for id, x in w.nl_run: g.nl_run[id] = x
     for id, x in w.nl_fixw: g.nl_fixw[id] = x
     for id, x in w.rgn_ok: g.rgn_ok[id] = x
     for id, x in w.par_elems: g.par_elems[id] = x
@@ -4276,6 +4372,8 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     for n, x in w.fj_fns: g.fj_fns[n] = x
     for n, x in w.boxed: g.boxed[n] = x
     for n, x in w.enum_size: g.enum_size[n] = x
+    for n, x in w.enum_align: g.enum_align[n] = x
+    for n, x in w.enum_niche: g.enum_niche[n] = x + ""
     for n, x in w.n32: g.n32[n] = x
     for n, x in w.rgn_used: g.rgn_used[n] = x
     for n, x in w.rl_used: g.rl_used[n] = x + ""
@@ -4357,7 +4455,7 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vf_fns[k] in g.vf_set):
       g.vf_set[w.vf_fns[k]] = true
       g.vf_fns.push(w.vf_fns[k] + "")
-  for k in a[24]..b[24]:
+  for k in a[25]..b[25]:
     if not (w.tf_want[k] in g.tf_done):
       g.tf_done[w.tf_want[k]] = true
       g.tf_want.push(w.tf_want[k] + "")
@@ -4373,6 +4471,10 @@ fn pb_take(var g: G, r: PBRes, j: Int, var nums: {Int: Int}, var sos: {Str: Bool
     if not (w.vr_want[k] in g.vr_done):
       g.vr_done[w.vr_want[k]] = true
       g.vr_want.push(w.vr_want[k] + "")
+  for k in a[24]..b[24]:
+    if not (w.os_want[k] in g.os_done):
+      g.os_done[w.os_want[k]] = true
+      g.os_want.push(w.os_want[k] + "")
   for k in a[9]..b[9]:
     if not has_str(g.spawned, w.spawned[k]): g.spawned.push(w.spawned[k] + "")
   for k in a[17]..b[17]:
@@ -4555,9 +4657,9 @@ fn build(var g: G, items: [Node]) -> [Str]:
     tf_prepare(&g, items)
     onecall_prepare(&g, items)
     vr_prepare(&g, items)
+    os_prepare(&g, items)
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
     vl_prepare(&g, items)
-    jlend_prepare(&g, items)
     vp_prepare(&g, items)
     wp_prepare(&g, items)
     if g.wp_dump != "":
@@ -4567,7 +4669,9 @@ fn build(var g: G, items: [Node]) -> [Str]:
         if k.startswith(g.wp_dump): eprint("WO " + k + " " + q)
     bp_prepare(&g, items)
     field_ranges(&g, items)
-  if not g.lean: pre_scan(&g, items)
+  if not g.lean:
+    pre_scan(&g, items)
+    jv_scan(&g, items)
   if not g.c_off: stack_rec_prepare(&g, items)
   var qi = 0
   g.oc_live = g.oc_mask.len > 0
@@ -4588,22 +4692,26 @@ fn build(var g: G, items: [Node]) -> [Str]:
   var ri = 0
   var wi = 0
   var li = 0
+  var oi = 0
   var ti = 0
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   gen_tried_copies(&g, items, &vi)
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
   gen_tf_copies(&g, items, &ti)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
   gen_vl_copies(&g, items, &li)
+  gen_os_copies(&g, items, &oi)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
   # (vu check: every error has been found; the rest only puts the C together. c_later: the program
@@ -4958,7 +5066,19 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
         else: parts.push("struct {{ " + field_decls(g, "", g.enums[n].variants[k].fields) + " }} v{k};")
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
-      out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in g.enum_niche:
+        # (the tag in variant D's capacity: niche_at in c2_types.vu)
+        out.push("struct T_" + n + " {{ " + u + "}};")
+        let d = niche_d(g, n)
+        let at = "__builtin_offsetof(T_" + n + ", " + niche_cap(g, n)[1..niche_cap(g, n).len] + ")"
+        for k in 0..nv:
+          if k == d or g.enums[n].variants[k].fields.len == 0: continue
+          var m = "u.v{k}"
+          if boxed_key(n, k) in g.boxed: m = "u.b{k}"
+          out.push("_Static_assert(__builtin_offsetof(T_" + n + ", " + m + ") + sizeof(((T_" + n + " *)0)->" + m + ") <= " + at + ", \"a variant overlaps the niche\");")
+        out.push("_Static_assert(sizeof(T_" + n + ") == sizeof(((T_" + n + " *)0)->u.v{d}), \"the niche's variant is the largest\");")
+        out.push("static inline int vu_etag_" + n + "(const T_" + n + " *p) {{ uint32_t x = 0xFFFFFFFEu - (uint32_t)((uint64_t)p->" + niche_cap(g, n)[1..niche_cap(g, n).len] + " >> 32); return x < {nv}u ? (int)x : {d}; }}")
+      else: out.push("struct T_" + n + " {{ " + etag_ty(g, n) + " tag; " + u + "}};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
   if not ifaces_out: iface_structs(g, &out)
@@ -5152,7 +5272,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       let body = join(parts, " ")
       if bx: cases.push("case {k}: if (p->u.b{k}) {{ " + body + " vu_release_{k}_" + n + "(p->u.b{k}); }} break;")
       else: cases.push("case {k}: " + body + " break;")
-    out.push("static void drop_E_" + n + "(T_" + n + " *p) {{ switch (p->tag) {{ " + join(cases, " ") + " default: break; }} }}")
+    out.push("static void drop_E_" + n + "(T_" + n + " *p) {{ switch (" + etag(g, n, "p") + ") {{ " + join(cases, " ") + " default: break; }} }}")
   for t in g.types:
     let m = mg(g, t)
     let tk = tkind(g, t)
@@ -5256,6 +5376,15 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   out.push("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}")
   out.push("#endif")
   ffi_reach(&g, out, nlam)
+  # (exported functions' helpers: before the functions, for a library's own C too, --glue)
+  var exporting = false
+  for it in items:
+    if it.op == "export": exporting = true
+  if exporting:
+    out.push("#ifndef VU_PART")
+    out.push("static vu_str vu_lib_in(const char *p, int64_t n) {{ if (!p) n = 0; else if (n < 0) n = (int64_t)strlen(p); vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}")
+    out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
+    out.push("#endif")
   # (a split build compiles what follows in parts: each function's definition starts with a marker)
   out.push("/* vu-parts */")
   # (each body moved, not copied: nothing reads them after this)
@@ -5283,9 +5412,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       wraps.push(pc[1] + "")
   g.exports = wraps.len > 0
   if wraps.len > 0:
+    # (a split build puts them in part 0, with the helpers above, as it does what calls the C glue)
+    out.push("/* vu-part */")
+    out.push("/* vu-extern */")
     out.push("#line 1 \"(exported functions)\"")
-    out.push("static vu_str vu_lib_in(const char *p, int64_t n) {{ if (!p) n = 0; else if (n < 0) n = (int64_t)strlen(p); vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}")
-    out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
     for w in wraps: out.push(w)
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
   twin_drops(&out)
@@ -6823,6 +6953,18 @@ fn unr_maxid(n: Node) -> Int:
 fn unr_walk(var u: Unr, var n: Node, inloop: Bool):
   if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn": return
   let lp = inloop or n.k == "range" or n.k == "each" or n.k == "while"
+  if n.k == "if" and n.op != "":
+    # (a loop with a parallel form beside it, or another special if: each of its blocks is one
+    # loop, read as kids[0] everywhere, so that loop stays one statement; only inside it)
+    for j in 0..n.kids.len:
+      if n.kids[j].k != "block":
+        unr_walk(&u, &n.kids[j], lp)
+        continue
+      for q in 0..n.kids[j].kids.len:
+        let sk = n.kids[j].kids[q].k
+        let slp = lp or sk == "range" or sk == "each" or sk == "while"
+        for r in 0..n.kids[j].kids[q].kids.len: unr_walk(&u, &n.kids[j].kids[q].kids[r], slp)
+    return
   if n.k != "block":
     for j in 0..n.kids.len: unr_walk(&u, &n.kids[j], lp)
     return
@@ -8358,7 +8500,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     for row, _ in g.lix_rows: targs.push(row + "")
     if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
     else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
-  if g.index_on: check_report = index_text(g, items)
+  if inc.mode == "session": check_report = "vu-checked {g.inc_restore.len}\n"
+  elif g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
   # vu check ends here (fin): the process stops before this function's tree and tables are freed one
   # by one as it returns, which was 2.4% of the compiler checking itself
@@ -11337,12 +11480,25 @@ fn sp_copyable(f: Str, lines: Int) -> Bool:
   if not f.startswith("VU_FN ") or f.find("/* vu-extern */", 0) >= 0: return false
   let nl = f.find("\n", 0)
   if nl < 0 or f[0..nl].find("noinline", 0) >= 0 or f[0..nl].find("VU_CLONE_NI", 0) >= 0: return false
-  if f.count("\n") > lines: return false
+  # (the held headers' #if/#define/#else/#endif/#undef (hdr_hold) don't count: they made functions of a
+  # held list parameter, bench/pipeline's index_of, too big to copy, so it stayed extern, a call)
+  if f.count("\n") - sp_directives(f) > lines: return false
   var s = f.find("static ", 0)
   while s >= 0:
     if not f[s + 7..f.len].startswith("const "): return false
     s = f.find("static ", s + 7)
   return true
+
+# The preprocessor lines of function text f other than #line
+fn sp_directives(f: Str) -> Int:
+  var n = 0
+  var i = f.find("#", 0)
+  while i >= 0:
+    var j = i - 1
+    while j >= 0 and f[j] == ' ': j -= 1
+    if (j < 0 or f[j] == '\n') and not f[i..f.len].startswith("#line "): n += 1
+    i = f.find("#", i + 1)
+  return n
 
 # The lines of function text f that aren't #line or VU_AT lines
 fn sp_code_lines(f: Str) -> Int:
@@ -11435,13 +11591,14 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
   for r in hscan.refs: href[r] = true
   # (each function's text scanned alone, on the par pool's threads: sp_scan)
   var scans: [SpScan] = []
-  for c in 0..nc: scans.push(SpScan([], [], false, false))
+  for c in 0..nc: scans.push(SpScan([], [], [], false, false))
   par for c in 0..nc:
     # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
     # as it was)
     scans[c] = sp_scan(texts[c], idx, proto[c] != "", copy_lines, ai_lines)
   var refs: [[Int]] = []
   var calls: [[Int]] = []
+  var bare: [[Int]] = []
   var small = [false] * nc
   var shared = [false] * nc
   var fit = [false] * nc
@@ -11452,12 +11609,20 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_li
     var cc: [Int] = []
     swap(&cc, &scans[c].calls)
     calls.push(cc)
+    var bb: [Int] = []
+    swap(&bb, &scans[c].bare)
+    bare.push(bb)
     small[c] = scans[c].small
     fit[c] = scans[c].fit
     shared[c] = href[c] or proto[c] == "" or not texts[c].startswith("VU_FN ")
+  # (named from another part, or from a small function, whose copies other parts have: a small function
+  # only ever called there needn't be, since those parts call their own copy of it, vu_cp_...; left
+  # extern, it was inlined less (no bonus for the last call of a static function, and calls of it seen
+  # from outside): bench/pipeline's index_of, called in only its own part, stayed a call there)
   for c in 0..nc:
     for r in refs[c]:
-      if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+      if r != c and (pid[r] != pid[c] or small[c]):
+        if not small[r] or fni[c] or r in bare[c]: shared[r] = true
   # A copy of at most ai_lines lines of code (#line and VU_AT lines not counted) is always inlined
   # where it's copied, when it calls no copy but leaf ones (copies that call no copy: no recursion,
   # which gcc refuses to inline). Left to clang, calls of small accessors in hot loops stayed calls
@@ -11627,12 +11792,14 @@ fn sp_nolines(t: Str) -> Str:
 type SpScan:
   refs: [Int]
   calls: [Int]
+  bare: [Int]   # (the refs it names other than by a call: a function value, an address)
   small: Bool
   fit: Bool
 
 fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) -> SpScan:
-  var out = SpScan([], [], false, false)
+  var out = SpScan([], [], [], false, false)
   var seen: {Int: Bool} = {}
+  var bared: {Int: Bool} = {}
   var i = sp_next(t, 0)
   while i < t.len:
     let j = sp_end(t, i)
@@ -11650,6 +11817,9 @@ fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) 
       if (j < t.len and t[j] == '(') or (i >= 16 and t[i - 16..i] == "(void (*)(void))"):
         out.calls.push(i)
         out.calls.push(k)
+      elif not (k in bared):
+        bared[k] = true
+        out.bare.push(k)
     i = sp_next(t, j)
   out.small = decl and sp_copyable(t, copy_lines)
   out.fit = out.small and ai_lines > 0 and sp_code_lines(t) <= ai_lines and t.count(sp_name(t) + "(") == 1 and t.find("jmp", 0) < 0
@@ -13620,6 +13790,61 @@ fn glue_text(fs: Fs, csrc: Str) -> Str:
     i = csrc.find("\n#include \"", e)
   return out
 
+# A library's own C (vu build --lib --glue FILE.c), compiled with it: included once, after every type and
+# declaration of the generated C, so it can use them all. It frees with the C library's free what the
+# program may hand it, so no buffer is carved out of another (VU_NO_CARVE, as for extern C). Its
+# functions that aren't static are the library's too, beside the exported ones.
+fn with_glue(csrc: Str, file: Str) -> Str:
+  let at = csrc.find("\n/* vu-parts */\n", 0)
+  return "#define VU_NO_CARVE 1\n" + csrc[0..at] + "\n#ifndef VU_PART\n/* vu-lib-glue */\n#pragma GCC visibility push(default)\nstruct vu_lib_glue_begin_;\n#include \"" + file + "\"\nstruct vu_lib_glue_end_;\n#pragma GCC visibility pop\n#endif" + csrc[at..csrc.len]
+
+# A library with C of its own (--glue): its C up to the functions as the C compiler's preprocessor
+# leaves it ("" when it fails: the build then reports the errors). It has every file the glue includes,
+# however it names it, so the build caches' keys hold its hash (lib_glue_key), and the glue in it
+# (lib_glue_part, between two declarations with_glue writes) names every function the glue calls.
+fn lib_glue_text(fs: Fs, os: Os, argl: [Str], cfile: Str, csrc: Str, split: Bool, work: Str) -> Str:
+  let f = work + "/glue.c"
+  let at = csrc.find("\n/* vu-parts */\n", 0)
+  let top = csrc[0..at + 1] if at >= 0 else csrc + ""
+  fs.write(f, ("#define VU_PART0 1\n" if split else "") + top) else 0
+  var a: [Str] = []
+  var k = 0
+  while k < argl.len:
+    let x = argl[k]
+    if x == "-o": k += 1
+    elif x != cfile and not x.startswith("-l") and not x.startswith("-L") and not x.startswith("-Wl,") and x != "-shared" and x != "-dynamiclib" and x != "-r": a.push(x + "")
+    k += 1
+  for x in ["-w", "-E", f]: a.push(x)
+  let text = os.output(a) else ""
+  fs.remove(f) else 0
+  # (its #line marks name the temporary folder)
+  return text.replace(work, "")
+
+fn lib_glue_key(text: Str) -> Str:
+  if text == "": return random_bytes(16).hex()
+  return sha256(text).hex()
+
+fn lib_glue_part(text: Str) -> Str:
+  let a = text.find("struct vu_lib_glue_begin_;", 0)
+  let b = text.find("struct vu_lib_glue_end_;", 0)
+  if a < 0 or b < a: return ""
+  return text[a..b]
+
+# The object file of a library (vu build --lib -o NAME.o) from its parts' objects: one relocatable
+# object, for another program's link, that shows only the exported functions (and the --glue file's
+# that aren't static): the rest is made local, so two Vu libraries go into one program. macOS's linker makes
+# hidden names local itself; elsewhere objcopy does.
+fn lib_object(fs: Fs, os: Os, cc: Str, objs: [Str], out: Str) -> Int:
+  var a = [cc + "", "-r", "-nostdlib"]
+  for o in objs: a.push(o + "")
+  a.push("-o")
+  a.push(out + "")
+  let rc = os.run(a) else 127
+  if rc != 0 or mac_host(fs): return rc
+  var oc = (os.output([cc + "", "-print-prog-name=objcopy"]) else "").strip()
+  if oc == "": oc = "objcopy"
+  return os.run([oc, "--localize-hidden", out + ""]) else 127
+
 # A split build (quick builds of big programs): the parts are compiled as separate C files, as many
 # at once as there are cores, and each part's object file is kept, under the hash of its C and the
 # options, in $XDG_CACHE_HOME/vu/parts (or ~/.cache/vu/parts), one folder per program and options.
@@ -13689,7 +13914,12 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       else: rest.push(f)
     if rest.len > 0: lists.push(rest)
   # (part 0's key holds the glue files it includes, which aren't in the C here)
-  let glue = glue_text(fs, head)
+  var glue = glue_text(fs, head)
+  var gcalls = glue + ""
+  if head.find("\n/* vu-lib-glue */\n", 0) >= 0:
+    let text = lib_glue_text(fs, os, argl, cfile, head, true, work)
+    glue += lib_glue_key(text)
+    gcalls += lib_glue_part(text)
   # (the parts arranged for inlining across them: split_link; VU_SPLIT_LINK=off for comparisons)
   var part0 = ""
   var tab = ""   # (the functions' line bases, sp_lines: a part of its own, the last)
@@ -13709,7 +13939,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if os.env("VU_SPLIT_AI_LINES") != "": al = int(os.env("VU_SPLIT_AI_LINES")) else al
     # (VU_SPLIT_REL=off: the line numbers as they are, each function's C changed by any edit above it)
     let rel = os.env("VU_SPLIT_REL") != "off"
-    let linked = split_link(head, glue, lists, fnis, cl, al, rel)
+    let linked = split_link(head, gcalls, lists, fnis, cl, al, rel)
     head = linked[0] + ""
     part0 = linked[1] + ""
     var nl = linked.len
@@ -13828,7 +14058,8 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if pch_job and job0: drive += "wait $p0 || r=1; "
     drive += "exit $r"
     rc = os.run(["sh", "-c", drive, pdir]) else 127
-  if rc == 0:
+  if rc == 0 and "-r" in lflags: rc = lib_object(fs, os, argl[0], objs, out)
+  elif rc == 0:
     var link = copy_strs(cflags)
     for o in objs: link.push(o)
     link.push("-o")
@@ -13985,6 +14216,18 @@ fn remove_dir(fs: Fs, d: Str):
 # The C compiler's run: one file, or the parts of a split build.
 fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
   if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  # (a library's object: compiled, then its hidden names made local)
+  if "-r" in argl:
+    let whole = work + "/whole.o"
+    var c1: [Str] = []
+    for a in argl:
+      if a == "-r" or a.startswith("-l") or a.startswith("-L"): continue
+      c1.push(whole if a == out else a + "")
+    c1.push("-c")
+    var rc = os.run(c1) else 127
+    if rc == 0: rc = lib_object(fs, os, argl[0], [whole], out)
+    fs.remove(whole) else 0
+    return rc
   # Only a cache miss pays for calibration. The normal CPU command stays
   # intact if the target compiler rejects anything in this program.
   if auto_gpu and gpu_wins(fs, os, work):
@@ -14152,6 +14395,11 @@ fn prune_run_cache(fs: Fs, rdir: Str):
 
 fn main(fs: Fs, os: Os):
   let argv = args()
+  if argv.len >= 3 and argv[1] == "check" and argv[2] == "--server":
+    if argv.len != 4 or argv[3].startswith("-"):
+      eprint("usage: vu check --server FILE.vu")
+      exit(2)
+    exit(check_server(fs, os, argv[0], argv[3]))
   if argv.len >= 2 and argv[1] == "lsp": exit(lsp_main(fs, os, argv[0]))
   if argv.len >= 2 and argv[1] == "test":
     if argv.len < 3:
@@ -14290,7 +14538,10 @@ fn main(fs: Fs, os: Os):
   var wasm = false
   var profile = false
   var lib = false
+  var cglue = ""   # (--glue: a library's own C)
+  var c_only = false
   var explain = false
+  var applied = false
   var checks = false
   var index = false
   var caps = false
@@ -14311,15 +14562,19 @@ fn main(fs: Fs, os: Os):
         prog_args.push(argv[i])
         i += 1
       break
-    if a == "-o" or a == "--emit-c":
+    if a == "-o" or a == "--emit-c" or (a == "--glue" and cmd == "build"):
       if i + 1 >= argv.len:
         eprint("vu: " + a + " needs a value")
         exit(2)
       if a == "-o": o = argv[i + 1]
+      elif a == "--glue": cglue = argv[i + 1]
       else: emit_c = argv[i + 1]
       i += 2
     elif a == "--lib" and cmd == "build":
       lib = true
+      i += 1
+    elif a == "--c-only" and cmd == "build":
+      c_only = true
       i += 1
     elif a == "--pgo" and cmd == "build":
       if i + 1 >= argv.len:
@@ -14342,8 +14597,16 @@ fn main(fs: Fs, os: Os):
     elif a == "--explain" and cmd == "build":
       explain = true
       i += 1
+    elif a == "--report" and cmd == "build":
+      applied = true
+      i += 1
     elif a == "--checks" and cmd == "check":
       checks = true
+      i += 1
+    elif a == "--session-worker" and cmd == "check":
+      json = true
+      index = true
+      inc.mode = "session"
       i += 1
     elif a == "--index" and cmd == "check":
       index = true
@@ -14394,6 +14657,27 @@ fn main(fs: Fs, os: Os):
   if pgo_runs.len > 0 and (debug or profile or san or san_pool or tsan or wasm or lib):
     eprint("vu: --pgo makes an optimized binary, so it can't be combined with --debug, --profile, --san, --san-pool, --tsan, --wasm or --lib")
     exit(2)
+  if cglue != "":
+    if not lib:
+      eprint("vu: --glue compiles a C file into a library (vu build --lib); a program names its C files in extern blocks")
+      exit(2)
+    if not fs.exists(cglue):
+      eprint("vu: --glue: there's no file " + cglue)
+      exit(2)
+    if not cglue.startswith("/"): cglue = (os.output(["pwd"]) else "").strip() + "/" + cglue
+    if cglue.find("\"", 0) >= 0 or cglue.find("\n", 0) >= 0 or not cglue.endswith(".c"):
+      eprint("vu: --glue takes a .c file, with no quote in its path")
+      exit(2)
+  if c_only:
+    if wasm or static or profile or pgo_runs.len > 0 or memo_runs.len > 0:
+      eprint("vu: --c-only writes the C and compiles nothing, so it can't be combined with --wasm, --static, --profile, --pgo or --memo-train")
+      exit(2)
+    # (its C: --emit-c's file, or -o's, or NAME.c; a library's header is next to it)
+    if emit_c == "": emit_c = o if o != "" else without_ext(path) + ".c"
+    if o == "": o = emit_c + ""
+    if not emit_c.endswith(".c"):
+      eprint("vu: --c-only writes C: name a .c file (-o NAME.c)")
+      exit(2)
   let memo_any = memo_runs.len > 0 or memo_use != "" or memo_force != "" or memo_instr
   if memo_any and (lib or wasm):
     eprint("vu: memoization (--memo-*) can't be combined with --lib or --wasm")
@@ -14459,7 +14743,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  inc.mode = report + ""
+  if inc.mode == "": inc.mode = report + ""
   # Give a repeatedly slow script the full optimizer on its next run.
   # Only successful cache hits count. Compilation, including a cold cache,
   # is outside the timing. The hint never authorizes reuse of a binary.
@@ -14506,6 +14790,15 @@ fn main(fs: Fs, os: Os):
   let t1 = os.clock()
   # (vu check has ended in compile_source, fin: every error comes from the front end, so stopping
   # there gives the full answer without gcc)
+  # --report: the optimizations applied, read off this build's C (c8_report.vu), then each loop's
+  # checks and notes as vu check --checks gives them (a run of its own: that report compiles the
+  # program again with its notes on, which a build doesn't keep)
+  if applied:
+    write(report_applied(fs, csrc, path, std_dir(os)))
+    let loops = os.output([argv[0] + "", "check", "--checks", path]) else ""
+    var head = "\nloops: the checks left on each pass, and what was done to each (vu check --checks)\n"
+    if debug: head = "\nloops, as an optimized build would have them (this one is --debug, which leaves most optimizations out)\n"
+    if loops != "": write(head + loops)
   if tsan: csrc = replace_all(csrc, "schedule(dynamic, ", "schedule(static, ")
   # --lib: a shared library of the export fn functions, and a C header declaring them
   var lib_head = ""
@@ -14522,6 +14815,7 @@ fn main(fs: Fs, os: Os):
     lib_head = csrc[hs + 17..csrc.find("\nvu-lib-header */", hs)]
     csrc = csrc.replace("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}", "static char *vu_lib_argv[] = {{(char *)\"lib\", NULL}};\n__attribute__((constructor)) static void vu_lib_init(void) {{ vu_argc = 1; vu_argv = vu_lib_argv; vu_files = vu_file_names; vu_seed_init();\n#ifdef VU_CONSTS\n    vu_consts_init();\n#endif\n    (void)vu_main; (void)vu_start; }}")
     mac = (os.output(["uname", "-s"]) else "").strip() == "Darwin"
+    if cglue != "": csrc = with_glue(csrc, cglue)
   let work = fs.temp_dir() else ""
   if work == "":
     eprint("vu: can't make a temporary folder for the C compiler's input")
@@ -14549,7 +14843,7 @@ fn main(fs: Fs, os: Os):
   # with CC=true, the scripts' way to write the C and compile nothing, where no part's object is made)
   var split = false
   let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and not (emit_c != "" and os.env("CC") == "true") and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
+  if not c_only and not wasm and not (emit_c != "" and os.env("CC") == "true") and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
     let pat = csrc.find("\n/* vu-parts */\n", 0)
     if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # (a split build writes its parts, not the whole C: vlint's is 70 MB, 0.14 s to write)
@@ -14761,6 +15055,13 @@ fn main(fs: Fs, os: Os):
     argl.push("-ffixed-x28")
     argl.push("-DVU_X28")
     argl.push("-DVU_X28_GLUE")
+  # a library's object, for another program's link (lib_object), rather than a shared library
+  let obj = lib and out.endswith(".o")
+  if lib:
+    argl.push("-fPIC")
+    argl.push("-fvisibility=hidden")
+    # (a variable with no value would stay a common symbol, which ld -r leaves visible)
+    if obj: argl.push("-fno-common")
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
@@ -14787,13 +15088,12 @@ fn main(fs: Fs, os: Os):
   # --static: no shared libraries needed where it runs (glibc's name lookup still wants its own at run time)
   if static: argl.push("-static")
   if lib:
-    if mac:
+    if obj: argl.push("-r")
+    elif mac:
       argl.push("-dynamiclib")
       # (found through the loading program's rpath, not the folder it was built in)
       argl.push("-Wl,-install_name,@rpath/" + out[find_last(out, "/") + 1..out.len])
     else: argl.push("-shared")
-    argl.push("-fPIC")
-    argl.push("-fvisibility=hidden")
     # (libwords.so: words.h)
     var hname = without_ext(out) + ".h"
     let hs0 = find_last(hname, "/") + 1
@@ -14831,6 +15131,9 @@ fn main(fs: Fs, os: Os):
           for x in ["-ffixed-x28", "-DVU_X28", "-DVU_X28_GLUE"]: a2.push(x)
         a2.push(a + "")
       argl = a2
+  if c_only:
+    clean_up(fs, work, temps)
+    exit(0)
   # VU_CACHE=dir keeps each binary under the SHA-256 of everything it's made from (the C, the C
   # compiler's command and version, and the extern blocks' C files it includes), so building the same
   # program the same way again is a copy.
@@ -14921,6 +15224,7 @@ fn main(fs: Fs, os: Os):
       if glue_deps.len > 0:
         for d in glue_deps: glue += d + "\n" + (fs.read(d) else "") + "\n"
       else: glue = glue_text(fs, csrc)
+    if cglue != "": glue += lib_glue_key(lib_glue_text(fs, os, argl, cfile, csrc, split, work))
     key = sha256(join(parts, "\n") + "\n" + ver + "\n" + cpu + csrc + glue).hex()
     let hit = cache + "/" + key
     # (a hit is a hard link to the cached file, and a new binary goes into the cache the same way: macOS
@@ -14950,6 +15254,9 @@ fn main(fs: Fs, os: Os):
     clean_up(fs, work, temps)
     if has_ext:
       eprint("vu: the C compiler rejected the program; errors in an extern C file are shown above")
+      exit(1)
+    if cglue != "":
+      eprint("vu: the C compiler rejected the library; errors in " + cglue + " are shown above")
       exit(1)
     if lib:
       eprint("vu: the C compiler rejected the library; if it named an exported function or one of its parameters (\"(exported functions)\" above), that name is already the C library's: rename it")

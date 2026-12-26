@@ -1,0 +1,6 @@
+# attack: distance by itself fits, but scaling by a positive literal must detect overflow
+# expect: panic integer overflow
+fn scaled(a: Int, b: Int) -> Int:
+  return abs(a - b) * 3
+fn main():
+  print("{scaled(3074457345618258603, 0)}")

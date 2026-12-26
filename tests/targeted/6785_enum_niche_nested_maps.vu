@@ -1,0 +1,31 @@
+# attack: niche enums inside structs inside lists inside a map: entries overwritten (the old lists and their enums freed), lists cleared and refilled, and the map copied field by field into another
+# expect: output 9 174995547
+type Name:
+  Named(s: Str)
+  Anon
+
+type Rec:
+  n: Name
+  k: Int
+
+fn wl(n: Name) -> Int:
+  match n:
+    Named(s): return s.len
+    Anon: return 50
+
+fn main():
+  var m: {Str: [Rec]} = {}
+  for i in 0..120:
+    let key = "g{i % 9}"
+    if not (key in m): m[key] = []
+    if i % 4 == 0: m[key].push(Rec(Anon, i))
+    else: m[key].push(Rec(Named("r{i}"), i))
+    if i % 25 == 24: m[key] = [Rec(Named("reset"), -i)]
+  var copy: {Str: Int} = {}
+  for k, rs in m:
+    var t = 0
+    for r in rs: t += wl(r.n) * 3 + r.k
+    copy[k] = t
+  var h = 0
+  for k, v in copy: h = (h * 17 + v + k.len) % 1000000007
+  print("{m.len} {h}")

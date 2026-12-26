@@ -1,0 +1,23 @@
+# attack: a loop inside that is compiled as chunks on the pool and writes the list whose range the loop around relies on: the loop around is compiled again without those proofs, and gives the same
+# expect: output 6026 168
+type P:
+  x, y: Int
+
+fn work(x: Int, i: Int, p: Int) -> Int:
+  var h = x % 1000003 + i
+  for k in 0..40: h = (h * 31 + p % 1000 + k) % 1000003
+  return h
+
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let p = v("5")
+  let q = v("7")
+  var ps: [P] = []
+  for i in 0..30000: ps.push(P(i % 7, i % 5))
+  var t = 0
+  for s in 0..3:
+    for i in 0..ps.len: ps[i] = P(work(ps[i].x, i, p) % 1000, ps[i].y)
+    for j in 0..16: t = ps[j].x * q + ps[j + 1].y * q + t % 1000
+  print("{t} {ps[17].x}")

@@ -1,0 +1,26 @@
+fn shift(var src: [Byte], var dst: [Byte], n: Int):
+  let count = min(src.len, n)
+  for j in 0..count:
+    let ch = src.pop()
+    dst.push(ch)
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  let lines = text.split("\n")
+  var left: [Byte] = []
+  var right: [Byte] = []
+  left.write(lines[0])
+  for i in 1..lines.len:
+    let line = lines[i]
+    if line.len == 0: continue
+    if line[0] == 'Q': print("{left.len} {left.len+right.len}")
+    elif line[0] == 'I': left.write(line[2..])
+    else:
+      let n = int(line[2..])?
+      if line[0] == 'B': left.truncate(max(0, left.len - n))
+      elif line[0] == 'L': shift(&left, &right, n)
+      else: shift(&right, &left, n)
+  let tail = right.len
+  shift(&right, &left, tail)
+  write(left)
+  print("")

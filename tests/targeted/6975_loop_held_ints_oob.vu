@@ -1,0 +1,18 @@
+# attack: an index out of range inside a loop that holds the headers of the [Int] lists and the list of lists it indexes: the same message, with the list's own length, after pushes to the inner lists
+# expect: panic index 34 out of bounds for a list of length 10
+fn main():
+  var xs: [Int] = []
+  for i in 0..10: xs.push(i * 3)
+  var seen: [Int] = []
+  for i in 0..10: seen.push(0)
+  var grid: [[Int]] = []
+  for i in 0..4: grid.push([i])
+  var t = 0
+  var k = 1
+  while k < 40:
+    seen[k % 10] = xs[k % 10] + grid[k % 4][0]
+    grid[k % 4].push(k)
+    t += seen[xs[k % 10] / 3]
+    k += xs[k % 10]
+    if k > 30: t += xs[k]
+  print("{t}")

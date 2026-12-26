@@ -1,0 +1,14 @@
+fn digest(a: [Int]) -> Int:
+  var h = 0
+  for x in a: h = (h * 31 + x % 1000003) % 1000000007
+  return h
+
+fn main(os: Os) throws:
+  var a: [Int] = []
+  var spare: [Int] = []
+  let text = os.read_stdin()?
+  for s in text.split(): a.push(int(s)?)
+  let part = a[0..a.len]
+  let h = digest(part)
+  spare.push(a.len)
+  print("{a.len} {h} {spare[0]} {text.len}")

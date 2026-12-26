@@ -1,0 +1,8 @@
+# fs.read of the path given (or /dev/stdin): the length and a hash of what it read
+fn main(fs: Fs) throws:
+  let av = args()
+  let path = av[1] if av.len > 1 else "/dev/stdin"
+  let text = fs.read(path)?
+  var h = 0
+  for i in 0..text.len: h = (h * 131 + int(text[i])) % 1000000007
+  print("{text.len} {h}")

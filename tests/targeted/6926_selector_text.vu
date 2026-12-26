@@ -1,0 +1,11 @@
+# attack: sort by a string field in a noncopyable row, keeping equal keys stable and strings valid
+# expect: output a2 a3 k1
+type Record:
+  name: Str
+  id: Int
+fn main():
+  var a = [Record("k", 1), Record("a", 2), Record("a", 3)]
+  a.sort(key: .name)
+  var text: [Str] = []
+  for r in a: text.push("{r.name}{r.id}")
+  print(" ".join(text))

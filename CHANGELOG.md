@@ -7,6 +7,1044 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## CI: what a run spent that wasn't tests
+
+A pull request that changed the compiler waited 38 minutes for CI when nothing went wrong (gate run
+51860325023) and 65 when something did (51877713912). Reading the parts' logs showed where it went;
+none of it removes a test.
+
+- **The store of built binaries had never been kept.** The workflows put it at `../vu-cache` from
+  the workspace, and the cache action refuses a path with `..` ("Invalid pattern ... Relative
+  pathing '.' and '..' is not allowed", a warning in every job's log, in the oldest run looked at,
+  Dec 14, as in the newest). The repository held 1,002 caches, none of them a store. So every run
+  built every binary and ran every test, where the design (binaries keyed by what they're made
+  from; a test whose binaries are the ones of a run that passed isn't run again) meant a change
+  that alters the C of a tenth of the tests to cost a tenth. The store is now `~/vu-cache`, read
+  by every run and written by main's and manual runs only: a pull request starts from what main
+  last built, and the repository's 10 GB of caches hold main's stores, not every push's.
+  `gate.sh` emptied its store when a checksum of `ls -l` of the system's libraries changed; that
+  listing has file times, so it now checks the packages' names and versions, and says when it
+  empties the store. **Not measured yet:** a run with a store. This pull request's runs had none
+  to read (main writes the first one when this is merged).
+- **Idle cores.** `gate.sh` gave a targeted or differential shard `cores / suites beside it`
+  workers, counting every suite. A shard beside three one-minute suites had one worker on four
+  cores: those shards took 1576-2030 s, the ones with the cores 636-929 s. Now only suites of
+  100 s or more (`gate_times.tsv`) share the cores.
+- **Parts planned by what they cost.** `gate_times.tsv` held each suite's seconds beside whatever
+  else was in its part, so the estimates changed with the plan: parts planned at 18 minutes took
+  9 to 38. `gate.sh` now records each suite's seconds and processor seconds
+  (`gate_units.tsv`, uploaded with the tests' times), `tools/shard_times.py RUN` writes
+  `gate_times.tsv`'s rows from a run, and `gate_plan.py` takes a part to last
+  max(its suites' loads added up, its largest floor) + the suites that run alone, a load being
+  processor seconds over the cores and a floor the least a suite takes on an idle runner. Shards
+  are half a part long.
+- **Tools without the network.** One part waited 27 minutes in `apt-get update` on a mirror that
+  had stopped answering. The gate's `.deb` files and Python wheels are kept per runner image and
+  installed from disk; when they must be downloaded, each step gives up after 4-5 minutes and is
+  tried again.
+- **Jobs GitHub never started.** A macOS job that found no runner failed a run whose tests had
+  all passed, and it waited 45 minutes for someone to run it again. `rerun.yml` runs such a
+  run's failed jobs again (a run that failed, not one a newer push cancelled; only while its
+  commit is its branch's newest; twice at most). A pull request asked for 6 macOS jobs where 5
+  run at once: macOS's one-minute mcp check now runs in core.
+- **Fewer rounds.** The 44-minute failed round was one test nobody had run locally, because
+  local tests were picked by name. `tools/changed_tests.py --run` picks them by effect: it
+  writes each targeted test's C with `origin/main`'s compiler and with this tree's (optimized and
+  quick, no C compiler run) and runs the tests whose C or error differs, with the ones the branch
+  adds. On the commit that failed it picks 276 of 2,677 tests, the failing one among them, in
+  67 s the first time and 35 s afterwards on this Mac, four at a time.
+- `GATE_PARTS`, a repository variable, sets how many parts the gate has.
+
+Measured, gate run 51897914555 (the worker rule and the new plan, with times still guessed, no
+store): the parts' jobs took 252 minutes together, against 369 and 392 in the two runs above, and
+the longest 23 minutes against 38 and 58. It finished 36 minutes after it was pushed, because
+every part first waited 1.5 to 13 minutes for a runner: the run of main's last merge held the
+account's 20 jobs. The next run (51901956362: measured
+times, no other run holding the runners) finished 24 minutes after its push, CI's other jobs at
+21.5. Its parts took 12 to 24 minutes where the plan said 13 to 15: processor seconds measured
+on a half-idle runner are fewer than the same work takes on a busy one, and a split shard beside
+a targeted shard took 23 minutes. The file now has that run's times (parts of about 14.5
+minutes). One test failed in it by this change's doing: `465_closure_recursion_overflow`, a
+sanitizer build that recurses until the stack ends, takes 10 s on a quiet runner and passed the
+targeted tests' 20-second limit beside four workers and three suites. The gate's parts now give
+a test's run 60 s (the limit is there to end a hang).
+
+**Later** (the first run with stores to read, a manual gate on main, run 51913622364, against
+the run that filled them, 51909198330): 199 job-minutes against 265. Seven parts used their
+store, three of them done in 71-132 s where they had taken 13-14 minutes; the other nine got
+nothing from it, for two reasons, both now out of CI's gate:
+
+- Six emptied the store they had just fetched: `gate.sh`'s checksum of the system's packages
+  differed between two runners of the same image (what differs isn't known; each part now prints
+  its packages', libraries' and CPU's marks). CI's gate now names the system by its runner image
+  (`GATE_SYSTEM`), which its stores are kept by already.
+- Three found nothing to reuse: a `-march=native` binary is kept under its CPU's name and flags
+  (rightly: such a binary can stop with "illegal instruction" elsewhere), and GitHub's runners
+  are of several CPUs. CI's gate now builds for `x86-64-v3` (`VU_MARCH`), which every hosted
+  x86-64 runner has, so a binary is the same whichever runner made it. The gate no longer tests
+  what a build for the runner's own CPU does beyond that level (the sanitizer builds already
+  left AVX-512 out).
+
+Not measured yet: a run where every part can use its store (main refills them when this is
+merged).
+
+`run_wasm.sh` is now the gate's longest piece that can't be cut: 17 minutes with a runner to
+itself. The gate can't finish sooner than that until it takes shards.
+
+The account's limit of 20 jobs at once is what remains: the gate's 16 parts and CI's 12 jobs
+don't fit, and a merge to main starts 36 more. A store that works shortens every one of those
+jobs, which is the only way under that limit; above it, `GATE_PARTS` makes the parts shorter.
+
+That run also failed once on something real: `tests/run_split.sh` saw
+`6793_carve_par_phases.vu` print a wrong third number from its split build (right from the whole
+build; the same compiler passed in main's gate an hour before). The test frees on the main
+thread what pool workers allocated. Not investigated here.
+
+## One spelling's code for four pairs of spellings
+
+`tools/cliffs.py` (below) found programs that lost an optimization when a line was written another
+way. Four of those pairs now compile to the same code. All of it is in the front end; no flag, no
+change to what a program computes or to its messages, with one exception named below.
+
+- **`x = x + e` is `x += e`** (and `x = x - e` is `x -= e`), for a variable `x` that `e` doesn't
+  name. The parser gives both one tree (`aug_form` in `c1_front.vu`), so everything that knows an
+  accumulator written `+=` (sums on threads, unordered sums, counters, the stdin decode's loop
+  shape) knows it written out. Where the statement isn't an Int or Float variable given a value
+  whose declared type is the same (a Str, a list, a struct with its own `+`, a Byte, a value whose
+  type is only known once computed, anything ill-typed), it is compiled as it was written
+  (`aug_same`, `aug_written` in `c4_stmt.vu`), so its result and message are the old ones.
+- **`1 + k` is `k + 1`**: a sum with an Int literal first is parsed with the literal second
+  (`bin_climb`), and compiled as written when the other operand isn't an Int (`1 + f` for a Float
+  `f` is still a Float, `1 + s` still the same error).
+- **`let xs = [e for y in ys]` is the push loop**: a `let` or `var` whose whole value is a list
+  comprehension, not naming the variable itself, is parsed as `var xs: [T] = []` and the loop
+  pushing to `xs` (`compr_named`), where it used to fill a hidden list and move it. With no type
+  written, the type is the one the old inference gave, found when the statement is reached. A
+  list declared with `let` is sealed when its loop is done: `xs.push(1)` after it is refused as
+  before. "Its loop" is every statement after the `let` that holds the comprehension's push (the
+  parser marks it, and copies keep the mark), since a loop in a loop's body can become several
+  statements. In a loop's body the comprehension's loop gets no parallel form when its count is
+  small, as a `for` written there gets none.
+- **A one-line `if` and its block form** already compiled to the same C. What differed was the
+  loop report, which counts two identical checks on one source line once; `tools/cliffs.py` now
+  calls a copy the same when its C differs only in source line numbers. I tried counting index
+  checks by expression in the compiler instead; it changed 2,021 loops' counts across the
+  repository (a small loop written out whole showed each of its copies) and was dropped.
+
+The exception: an `unordered for` whose sums are written `s = s + e` used to be refused ("an
+unordered loop needs a sum to split") and is now the unordered loop it describes; one whose
+written-out "sum" is a Str or a list gets the message `s += e` gets ("splits sums of Floats and
+Ints; 's' is Str").
+
+Measured with `tools/cliffs.py`, before and after, on the 25 programs of `bench/field` and
+`bench/general` and on 76 written by other models or older (`bench/llm`, `bench/workloads`). Each
+cell is copies in which nothing the tool reads changed (optimizations applied, checks on each
+pass), of all the copies the rewrite could make:
+
+| | `x += e` as `x = x + e` | `a[k + 1]` as `a[1 + k]` | push loop as comprehension | comprehension as push loop | one-line `if` as a block |
+|---|---|---|---|---|---|
+| 25, before | 9 of 18 | 3 of 10 | 1 of 13 | none to make | 22 of 24 |
+| 25, after | 18 of 18 | 10 of 10 | 13 of 13 | none to make | 24 of 24 |
+| 76, before | 42 of 61 | 11 of 18 | 5 of 9 | 0 of 2 | 39 of 44 |
+| 76, after | 61 of 61 | 18 of 18 | 9 of 9 | 0 of 2 | 44 of 44 |
+
+("Before" is round 7's compiler, not merged; "after" this branch's, with main at #239 merged in.)
+A stronger check on the same copies: the C written for each copy's own functions is the
+original's, character for character once `#line` lines are dropped and every number is masked
+(identifiers and line numbers shift), for 195 of 199: all 28 of `1 + k`, all 22 comprehensions,
+all 68 `if`s, 77 of 79 `x = x + e`. The two that differ are `total = total + ch.recv()?` in
+`bench/workloads`: the value's type isn't declared, so the statement is compiled as written. The
+other two are the comprehension-as-push-loop row, which is a difference in the other direction and
+is left: `let input = [int(s)? for s in text.split()]` (no type written) is now decoded from stdin
+while the input arrives, and the push loop under `var input: [Int] = []` is kept narrow instead,
+which excludes that. I first made the comprehension take the push loop's side (its type said
+before the block is analysed, where `int` is the built-in) and measured the two programs that
+have it, `bench/llm/idiomatic` dijkstra and topo, on a 1,000,000-edge input: 478.8M and 377.0M
+instructions, against 472.4M and 362.3M with the old compiler, so that was taken out. As it is
+now they retire 457-465M and 360-366M against the old compiler's 462-472M and 362M (two runs
+each; the runs differ by 2%), with the same output.
+
+Built and run with their work inputs, the 25 programs print the same output under the old and the
+new compiler, and all 65 copies of the four fixed kinds print their original's output. The copies
+that cost most before: classify's input loop as a comprehension retired 90.3% more instructions
+and now 3.6% more; dispatch's counters as `x = x + 1`, 57.7% more and now 0.8% fewer; transit's
+`a[1 + k]`, 35.6% more and now 0.1% more. Those are one run each on a loaded macOS ARM64 machine,
+and they are noisy: copies whose C is identical to the original's measured between 16.5% fewer and
+9.9% more instructions on the programs that decide about threads by timing (edgecache, motion).
+The identical C is the evidence; the instruction counts only show nothing large is left.
+
+In the 108 programs the compiler was never tuned on, decoding Ints from stdin while the input
+arrives went from none to 2 (`tools/hitrate.py`): dijkstra and topo above. Nothing else among the
+212 programs' optimizations changed.
+
+**A wrong result that was already on main, fixed here.** A loop of a known small count inside a
+`while`'s body (`for i in 0..2: names.push(...)`) has a parallel form beside it, and release builds
+then wrote it out pass by pass inside that form's block, which every reader takes to hold one
+loop: only the first pass ran. `r0x0,r1x0,r2x0` where a debug build printed all six names. The
+older compiler in my main checkout (`5672be8e1`) is right, round 7's and this branch's base are
+wrong, so it came in between; I didn't find which change. `unr_walk` in `c5_build.vu` now leaves
+the loop of such a form whole and writes out only loops inside it (test `7218`).
+
+Attack, four rounds, and CI. Round 1 ran the old compiler against the new on 203 small programs, valid
+and invalid (53 on the two sums, 66 on comprehension lets, 84 aimed at what the changes touch: a
+variable of the program named `int`, lists sealed after stdin decoding, loops that go to the pool,
+consts, operators the program defines, a `?` failing mid-comprehension). It found one bug, error
+order: a wrong `x = x + e` on a `let` reported the value's error before the target's (the choice
+now reads declared types and computes nothing); and the unordered-loop difference above, kept.
+Round 2 was the copies: it found the second bug. `total = total + ch.recv()?` was refused ("'?'
+must be applied to a whole value on its own"), because the statement was compiled as written but
+its `?` had been looked for in the `x += e` the parser made, where a `?` that is the whole value
+stays in place. I first took those two refused copies for rewrites that were wrong and wrote that
+down; they compiled with the old compiler. The `?`s are now found in the statement as written,
+with a test. Round 3 put 13 programs under ASan, UBSan and LeakSanitizer (strings appended to
+themselves and used after, structs and enums with their own `+` and `-`, a Byte sum, comprehensions
+of strings and structs, one failing partway) and the new tests' C under the gate's warning flags:
+clean, nothing found. Everything else that differed in the three rounds was my own test programs
+(`-> !Int` for a function that can fail, `=>` in match arms, `own` on an operator's parameter, a
+loop that never ended).
+
+Then CI failed, on a test my local run had not selected (`5823_take_loop_moves`, chosen by name
+patterns that missed it): `let names = [...]` in a `for`'s body was refused in release builds
+("'names' can't be modified"). The list was sealed after the one statement following the `let`,
+and in a loop's body the comprehension's loop had become two. Looking at that turned up the wrong
+result above, which the same program hit once it compiled. Both fixed. It also showed what was
+wrong with rounds 1 and 2: every old-against-new comparison had used `vu run`, a debug build, so
+nothing compared release builds. Round 4 reran all 203 programs with `vu run --release`: one more
+bug, a comprehension written over several lines sealed before its loop (my first repair of the
+seal went by source line); with the mark on the push instead, the only differences left are the
+unordered loops', as in debug builds. Tests `7218`-`7222`.
+
+23 targeted tests (`7200`-`7222`), expected values from Python models. On this Mac: the 583
+targeted tests that use one of the changed spellings or are about loops, comprehensions or
+writing loops out pass (chosen by what the files contain this time), and before the last three
+fixes the 657 whose names say comprehensions, sums, parallel loops, narrow lists, stdin, `?` or
+closures did; `run_tools.py` 74 of 74, `run_debug.py` 37 of 37, `run_cli.sh` 102 of 103 (`--static`, as
+before); `run_selfhost.sh` 272 of 273 edge cases, the one failure being Apple clang itself
+crashing on a 20,000-term sum, with the old compiler too. The full gate is CI's. No CI timing of
+`bench/field` was run for this: its 15 programs' C is unchanged by the four fixes (their sources
+use none of the four spellings that changed), which I checked by their optimizations being the
+same in `tools/hitrate.py`, not by comparing the C byte for byte.
+
+Not done: `x = 1 + x` stays as written (a Float `x` takes it, and `x += 1` doesn't); `s = s + a + b`
+is `(s + a) + b`, which overflows differently from `s += a + b`, so it stays too; a comprehension
+anywhere but a whole `let` value still fills a hidden list; a comprehension `let` with no type
+written isn't a candidate for a narrow list. The cliff finder's other two losing rewrites (a range
+loop as a `while`, a loop bound given a name) are untouched.
+
+## `vu build --report`, and where the optimizations apply
+
+No change to the code a build makes. One new flag and three tools that show which optimizations a
+program gets, and how far they reach beyond the programs they were tuned on.
+
+- **`vu build app.vu --report`** builds as usual and prints which optimizations the build applied,
+  line by line, what each one needs, and then each loop's remaining checks (as `vu check --checks`
+  lists them). The first part is read off the C the build has just written for the program's own
+  functions: that C names the source line of each of its lines, and each optimization leaves a
+  runtime name there that only it emits. The table of them is `compiler/c8_report.vu`: 50
+  optimizations (a new one needs a row). Those with no name of their own in the C (range checks
+  made once before a loop, room for pushes, a list of structs kept as a list per field) are in the
+  loops' notes instead. The standard library's files are left out. On vlint the flag adds 3 s to
+  the front end (3 s to 6 s): the loops part compiles the program a second time.
+- **`tools/hitrate.py`** writes the C of 212 programs of this repository (no C compiler run) and
+  counts, for each of 58 optimizations (`tools/hitrate_catalog.json`), the programs it is applied
+  in: 104 the compiler was tuned on (the 15 of `bench/field`, 81 demos written for single
+  optimizations, 8 examples) and 108 it was not (22 tools and servers, 62 programs other models
+  wrote from ten task descriptions, 14 older workloads, the 10 new ones of `bench/general`). With
+  this branch's compiler: 13 are applied in none of the 108 (two of them in no program at all), 11
+  in one or two, 14 in three to ten, 20 in more than ten. Decoding Ints from stdin while the input
+  arrives is applied in 9 of the 15 and in none of the 108, though 32 of the 62 written by other
+  models read all of stdin and parse Ints: they split it into lines, index a list of words, or use
+  a comprehension.
+- **`tools/cliffs.py`** rewrites a program in ten ways that keep its meaning (a push loop as a
+  comprehension, a range loop as a while loop, `x += e` as `x = x + e`, `a[k + 1]` as `a[1 + k]`,
+  a loop bound given a name, and others) and compares what the compiler does with each copy;
+  `--confirm` builds and runs the copies that lost something and compares output and instructions.
+  Measured with round 7's compiler (not merged yet) on the 25 programs of `bench/field` and
+  `bench/general`: of 138 rewrites with somewhere to apply, 90 changed nothing, 26 lost an
+  optimization, 17 left more checks in the loops, 5 gained something. The 43 that lost something
+  all printed the same output; 19 retired over 3% more instructions (classify's input loop as a
+  comprehension +90.3%, track's range loops as while loops +61.9%, dispatch's counters as
+  `x = x + 1` +57.7%, transit's `a[k + 1]` as `a[1 + k]` +35.6%), 4 over 3% fewer, 13 within 1%.
+  One run each on macOS ARM64, and a program that decides about threads by timing varies a few
+  percent between runs. **One of its findings was wrong**: a one-line `if` written as a block showed
+  one more check in two programs, but the C is the same line for line; the loop report counts two
+  identical checks on one source line once.
+- **`tools/report.py FILE.vu`** is the flag's report plus every single-place rewrite after which
+  the compiler would apply something it did not.
+
+Attack on the flag, three rounds. Round 1 found one bug: a runtime name inside a string of the
+program (`print("vu_ndot(")`) was reported as an optimization; the C's string literals and comments
+are now skipped, with a test. It also found the message for a build with nothing applied claiming
+that a debug build applies none (it applies two). Round 2 compared the flag's answer with a separate
+reading of the same C by `tools/report.py` on all 212 programs: the same set of optimizations for
+every program, after the script was taught the one name the compiler knew and it did not (a
+function's copy with deferred checks). Round 3 (a path with a space, a line cut inside multi-byte
+text, modules, `--emit-c`, a split build, `vu run --report` and `vu check --report` refused, a
+program with an error) found nothing. `tests/run_cli.sh` has six new checks, one of which fails if
+a runtime name in the table no longer exists in the compiler; it passes 102 of 103 on this Mac (the
+one failure is `--static`, which macOS cannot link, as before). The full gate was left to CI.
+
+Not checked: the table's 50 rows were written from the compiler's source and comments; the rows
+these runs leaned on were checked by hand, the rest only by the comparison above, which would not
+see a row whose names are wrong in both readings. `bench/general` has no runner or timings yet.
+
+## Lists read in runs, kept narrow under loops worth threads
+
+A big `[Int]` whose values fit was already kept at 1, 2 or 4 bytes an element, but not one read by a
+loop whose passes go to threads: its chunks take the list by value, at a width that must not change
+under them. Now such a list is kept narrow too when the loop reads it in runs (`a[p + i]` for `i` the
+counter of a range loop inside), and a sum of products over two such runs (`sum += w[p + i] * x[q + i]`)
+is one call of a kernel in the runtime that reads 16 elements a step at a byte each, or 8 at two.
+Rust reads the 8 bytes an `i64` is. Measured on bench/field's 15 development applications against the
+index round (`97b2b1530`); the report, the attack programs, the cost programs and the two model tests
+are in [docs/field-v1/narrow](docs/field-v1/narrow/README.md).
+
+- **One width a loop.** Before the nest, every such list it reads is brought to 1, 2 or 8 bytes, the
+  same for all, and the nest has a copy for each: three copies whatever the number of lists (four for
+  each list made 16 copies for two lists and a binary of 521 KB where 108 KB does).
+- **Looked at where the loop starts**, not as it is filled, and only when the nest reads some run on
+  more than one pass (weights read again for every row); one read in sums of products whatever its
+  size, any other from 2^20 elements. A list whose elements are read once stays at 8 bytes.
+- **The kernel** (`vu_ndot`) replaces the loop copy that has already shown its indexes in range and
+  its sums within an Int; when that can't be shown the loop runs as written, and stops where and how
+  it did.
+- On x86-64 the kernel is built on `pmaddwd`: 16 elements a step with AVX2, 8 without, at either
+  width. The portable loops the first build had there gained nothing with AVX2 (clang widened every
+  product to a 64-bit lane, 4 a step, which is what an 8-byte list gets).
+- **8 bytes times narrow** (`vu_vf_dotn`): a second layer's `sum += hidden[i] * a[q + i]`, an ordinary
+  list's elements times the narrow list's, reads 8 a step and keeps the bound that shows whether
+  its 32-bit products were enough, as the 8-byte kernel does. The first build read these one checked
+  product at a time, slower than before the round.
+- Such a list is filled as a plain list is, and takes the Ints `os.read_stdin()` decoded while the
+  input arrived; the first build pushed one word at a time after the last byte was in.
+- The 8-byte loop copy of a list that may be narrow now uses the vectorized sum of products a plain
+  list's loop does.
+
+Instructions on Linux ARM64 (clang 18, one thread, callgrind), every output the same as Rust's:
+classify 424.7M to 220.4M (-48.1%; Rust 419.7M; 282.4M with the first kernel alone, 224.5M with the
+8-bytes-times-narrow one); the other fourteen within 0.07%. Vu now runs fewer instructions than Rust
+on all fifteen.
+
+On CI (`bench-field.yml` against the round before, 15 trials a case, medians; `docs/field-v1/narrow/ci`):
+CPU time, geometric mean of the fifteen, -3.6% on macOS (Apple M1), -4.4% on Linux ARM64 (Neoverse N2),
+-3.0% on Linux x86-64 (Xeon 6975P-C); classify -33.3%, -44.1% and -19.8% (wall -24.8%, -43.7%, -18.6%);
+Vu's CPU time over Rust's 0.699, 0.731 and 0.744 (0.725, 0.764, 0.767 before). The other fourteen run
+the same instructions within 0.2%, and their times moved by runner noise in both directions. The first
+two runs showed three things the ARM64 instruction counts had not, each fixed before the last: no gain
+on x86-64 (classify +13.6% CPU with the portable loops; the `pmaddwd` kernel), the second layer's
+products made one at a time (`vu_vf_dotn`), and less CPU for the same wall time on macOS (CPU -25.0%,
+wall +1.1%, context switches 1,324 to 2,899: the list was filled after the whole input was in; it
+takes the Ints decoded as the input arrives now). Vu is not ahead of Rust on every processor the
+runners drew: dispatch takes 1.04 of Rust's CPU time on the Neoverse N2 (1.09 before; 0.91 on a
+Neoverse V3) and transit 1.05 on the Xeon (1.06 before; 0.57 on an EPYC 7763); this round touches
+neither.
+
+What it costs, measured on 19 programs made to find it (`docs/field-v1/narrow/attack/cost`): two lose,
+9.7% and 12.6% more instructions, both a list of a million bytes with one value of 2^40 at its end,
+each element read twice (the scan reads the whole list and can't narrow it); one runs 1.0% more
+(20,000 lists of 96 elements); sixteen gain up to 53.5% or stay within 0.2%. The first version
+looked at these lists as they were filled and lost up to 62% on the same programs. Code grows where
+the nest is copied: classify's text by 45% (58.0 KB to 84.0 KB on Linux ARM64); the other fourteen
+cases by at most 320 bytes.
+
+Attack: seven rounds of up to 64 programs on 208 inputs, each built by the baseline compiler and
+twice by this one (as it is, and looking at lists from 16 elements on) and run on four threads and
+on one: the same output, exit code and panic every time, in every round. The runtime's kernels
+(every form, the x86-64 ones under Rosetta), scan and narrowing each agree with a
+one-element-at-a-time model on millions of random cases under ASan and UBSan, and the model tests
+catch the 30 defects planted in them (a 31st changed nothing: the loop it cut short has a tail that
+does the same). Targeted tests 7028 to 7053, each with the line a Python model computes; clean under
+ASan, UBSan and LeakSanitizer, no C warnings on ARM64 or for x86-64, and eleven of them three times
+each under ThreadSanitizer. Four more programs in the stdin suite (6,638 runs against its model,
+plain and under the sanitizers, 0 failed). What the measuring found is in the report: no wrong
+output in any round, and three slowdowns that the ARM64 instruction counts didn't show and CI's
+runners did. My own test mistakes (lists too small to be looked at in the first two rounds, lists
+that got a fixed width from a literal modulus, twelve round-6 programs of which nine never reached
+the kernel they were for, a model that took `%` as Python does, a ThreadSanitizer run that stopped
+on a wrong suppressions path) are there too; they are not counted as findings.
+
+## `if x.f in m: ... m[x.f]` with an Int32 field was always false
+
+Found while building a browser in Vu. When the block after `if k in m` only indexes `m` with that same
+key, the test and the index share one lookup (`in_fusion`, `if_chain`). For a key that is an `Int32`
+struct field, that lookup was given the field's own address, which it read as an 8-byte Int: a key
+made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
+struct when the field was its last. AddressSanitizer reports it; plain builds were silent. The lookup now
+gets the value widened to an Int. `k in m` alone, `m[k]`, `m.get(k, d)` and sets were always right.
+Test: `tests/targeted/7110`.
+
+## Indexes read from a list
+
+A loop that indexes one list with values it reads from another (`dist[a[p]]`, `for w in adj[u]:
+seen[w]`) checked every one of those indexes on every pass, as Rust does. Now the values are tested
+once before the loop, and its fast copy indexes with them unchecked. Rust can't do this: its bounds
+check is in the indexing itself. Measured on bench/field's 15 development applications against main
+after the facts round (`8ab95ecbb`); the report, the attack programs and the cost programs are in
+[docs/field-v1/index](docs/field-v1/index/README.md).
+
+What is tested, before a range loop that is inside no other loop and has a loop inside it:
+
+- **Positions that are the same on every pass.** `a[2 + e * 3]` for `e` the counter of a loop inside
+  whose bounds the loop around leaves alone (`0..m`, `0..a[1]`): those elements only, so a list that
+  holds records of several kinds (an input read whole) is tested where the indexes are.
+- **Positions that step with the loop's own counter**: `src = a[end + 3 * k]` for `k` the counter.
+  Only beside other values: one value a pass costs two instructions a pass to check, which the C
+  compiler moves out of the loops inside anyway, and the test would cost the loop a third copy
+  (picker, `seen[goal]` for `goal = a[rev]`: 20% more C and a binary 42% larger for 0.002% fewer
+  instructions, so its loop is left as it was).
+- **A whole `[Int]`** that the loop reads only for indexes (`idx[e]` at any position, `for w in idx`).
+  A list it reads for anything else is not tested whole: transit's `eta[src]`, with `src` read from
+  the input list, had all of the input tested, which failed and took the loop's other tests with it
+  (166.27M instructions with it, 135.94M without).
+- **Every row of a `[[Int]]`**: `for w in adj[u]`, `adj[u][k]`.
+
+The values index a list the loop doesn't resize, or one its body makes as `[x] * m` (`eta[u]` with
+`var eta = [-1] * n` made on every pass: the limit is `n`), also as `xs[v + c]` with `c` a literal
+(the limit is the length less `c`). The list the values come from must be a local the body only
+reads: no store into it or an element, no `&`, no method, no `for var`. Names are followed through
+the body's own `let`s and loop counters, scope by scope (a counter's name may be used again by a
+later loop). When the test finds a value out of range, the loop runs as it did before: the copy with
+its other proofs, or the checked one, which stops at the same index with the same message.
+`vu check --checks` names the lists (`indexes read from a, users are tested once before it`).
+
+Instructions on Linux ARM64 (clang 18, callgrind, one thread, outputs the same as Rust's;
+`docs/field-v1/index/instructions_arm64.txt`):
+
+| case | main | now | | Rust |
+|---|---:|---:|---:|---:|
+| sheet | 555.9M | 433.9M | -21.9% | 456.9M |
+| transit | 166.3M | 135.9M | -18.2% | 157.7M |
+| buildplan | 288.1M | 253.0M | -12.2% | 304.5M |
+
+The other twelve are within 0.05%, and their C is the same but for the runtime's two new functions
+(46 lines); sheet's binary is 3.7% smaller, transit's 11.3% and buildplan's 14.8% larger (the third
+copy of the loop, for when the test fails). sheet was the one application where Vu ran more instructions than
+Rust (1.22 of Rust's); it is at 0.95.
+
+What the test costs when it never pays (`docs/field-v1/index/attack/cost`, the same measure): about
+2.5 instructions for each 8-byte element tested, less for a list kept narrow (one loop a width, which
+the C compiler vectorizes). A function called 20,000 times that builds a 1,000-element list and never
+reaches the index: +8.8%. One that builds 50 rows and reads two: +6.4%. A program that builds a list
+of 4,000,000 and then indexes with 120,000 of its elements: +19.5%, the worst found; the test is
+made once for each run of a loop that is inside no other, on a list the function itself holds, so
+it stays a fraction of what building the list cost.
+
+Attack: `attack/ixv_gen.py` writes 91 programs (positions and bounds of every shape, lists stored
+into, pushed to, swapped, passed with `&` or looped over with `for var` between passes, indexed lists
+grown, shrunk and replaced, lists made in the loop of a length that changes, names bound again in
+sibling scopes and by `if x = ...`, comprehensions and tuple lets) and 293 inputs with indexes at and
+past the lists' ends, below 0 and at the edges of an Int, in the first, a middle and the last
+record. Each program built by main's compiler and by this one must print and end the same on every
+input.
+
+- Round 1 (70 programs): 65 the same; the 5 others were my mistakes (they shadowed a local, which
+  Vu refuses). No finding.
+- Round 2 (80 programs, after names bound by forms whose scope the walk doesn't track were excluded):
+  80 the same.
+- Between rounds, from the instruction counts and not from the attack: transit's count hadn't moved
+  (the whole-list test above), and buildplan lost two thirds of its gain when the names a
+  parser-written parallel form lists as written were taken for names it binds (`finish` among them).
+  Both fixed; `tests/run_cli.sh` now checks, through `vu check --checks`, that the loops of the new
+  targeted tests get the test and that the one storing into its list doesn't.
+- Round 3 (91 programs, with the outer counter's positions and lists read for more than indexes): 91
+  the same.
+- Round 4 (the same 91): 91 the same; the test ran in 53.
+- Round 5 (the same 91, on the final compiler, after picker's rule): 91 the same; the test ran in 52
+  (one fewer: a program whose only values step with the outer counter).
+
+`vu_ixscan` itself against a model that reads one element at a time: 3,000,000 random cases (four
+widths, limits at each width's edges, strides, counts and first positions inside and outside the
+list, 2^70 for both) agree, under ASan and UBSan. Targeted tests 7015 to 7027, their expected lines
+computed by Python models of the same programs (`attack/targeted_models.py`).
+
+Time on CI (run 51645553433, 15 trials a case against main, medians; `docs/field-v1/index`): on
+Linux x86-64 sheet -9.0% CPU time and buildplan -7.2%; on Linux ARM64 buildplan -5.7% and sheet the
+same as before (44 ms, +1.4%), with a fifth fewer instructions; transit the same on both (-0.8%,
+-1.3%). The geometric mean over the 15 is -0.3% on ARM64 and -1.6% on x86-64, where the programs
+whose code didn't change move by up to 11%. Vu's CPU time over Rust's, geometric mean: 0.742 on
+ARM64 (0.744 before), 0.751 on x86-64 (0.763). So the change is worth less than its instruction
+counts say: the checks that went ran beside reads the loops wait on, and cost little there.
+
+Not done: lists that are parameters (the test would then be made on every call, on a list the
+function didn't build, so it needs a bound on what it may read), loops inside other loops, and
+`for i, x in xs`.
+
+## What a list holds
+
+The range proofs now know what range the elements of a list are in when the function made the list
+itself, and one wrong proof from before is fixed. Measured on bench/field's 15 development
+applications against main after the loops round (`46b53d329`); the report, the raw trials and the
+attack programs are in [docs/field-v1/facts](docs/field-v1/facts/README.md).
+
+- **Fixed: a struct field named `len` was taken for a length.** `q.len` with `q` a struct was given
+  a list length's range (0 to 2^56), so `q.len * k` or `q.len + k` in a loop could be generated
+  without its overflow check and wrap silently. Only `.len` of a list, a Str or a map is a length
+  now (`len_node`). On main, 9 of the 27 programs of `attack/len_field_gen.py` printed a wrapped
+  number where they should have stopped with `integer overflow`.
+- **`abs(e)`** is generated without its check for the lowest Int when `e`'s range shows it can't be
+  that value, and `if abs(x) < e:` narrows `x` to `-(e - 1)..e - 1`.
+- **A list made as `[k] * n` and used only inside one loop** (a loop inside no other; read by
+  index, stored into by index, pushed to) holds `k` and what the loop stores, so reads of its
+  elements have that range. No test is needed for it.
+- **Any other list the function makes** (`[]`, a literal, or `[k] * n` used outside the loop too; of
+  Ints, kept narrow or not, or of structs): when sums in a loop inside the function's loop would
+  lose their checks if the elements (or the structs' `Int` fields) were within a range, one pass
+  over the list before the loop tests that they are (`vu_ebox`, a loop the C compiler vectorizes;
+  `vu_ebox_nl` for a list kept at 1, 2 or 4 bytes an element, which reads nothing when that width's
+  own range is inside the one wanted). Stores in the loop are followed: `xs[i] = e`,
+  `balls[i].x = e`, `balls[i] = Ball(...)`, `balls.push(Ball(...))`, and a local struct built with
+  its constructor, changed field by field and stored (`var b = Ball(...)`, `b.x += b.vx`,
+  `b.x = min(w, max(0, b.x))`, `balls[i] = b`). A store the proofs don't follow (through `&`, a
+  method, `for var`, `swap`, `sort`) gives the list's range up.
+- **When the pass finds an element out of range**, the loop runs a third copy: what its proofs had
+  without any element's range, under their own tests. A list with one large value costs the loop
+  only the new proofs, not the hoisted index checks it already had.
+- `if e < lo: lo = e` (and `>`, `<=`, `>=`): the value kept is within what `lo` held.
+- A loop's size, for the choice of making a checked and an unchecked copy of it, no longer counts
+  the pool's version of the loops inside it twice (billiards' loop over the ticks: 811 nodes to
+  302, under the limit of 800).
+
+When a pass is made. Each rule is there because the pass cost more than it saved without it:
+
+- only for proofs in a loop inside the loop the pass stands before (edgecache: one unchecked sum a
+  request for a pass over the whole input, 47.8M to 50.0M instructions);
+- only for elements read in a loop inside: a value read in the loop's own passes is a plain value
+  to the loops inside, which test it themselves (transit's `for i in 0..a[1]`: 166.27M to 166.40M);
+- only for proofs the loop didn't already have;
+- not when every such proof is in a loop that was compiled as chunks for the pool, where they
+  don't reach: the loop around is compiled again without the pass (classify: 424.7M to 427.4M on
+  one thread with it). The same when the chunks write a list whose range the proofs rely on.
+
+Tried and dropped: marking the update of a running minimum (`if e < best: best = e`, in a loop,
+`best` from outside it) as rarely taken, so the C compiler keeps a branch where it computed both
+arms and selected. dispatch on ARM64 retired 6.9% fewer instructions with it (260.7M to 242.2M).
+Measured on CI against the same compiler without the hint, dispatch's CPU time against main: on
+Linux ARM64 -0.1% with it and +2.9% without, on Linux x86-64 -5.0% with it and -12.6% without (15
+trials each, the two sets apart on both). Three points for seven, so it is out.
+
+Instructions on Linux ARM64 (clang 18, callgrind, one thread, outputs the same as Rust's;
+`docs/field-v1/facts/instructions_arm64.txt`):
+
+| case | main | now | | Rust |
+|---|---:|---:|---:|---:|
+| billiards | 179.0M | 141.2M | -21.1% | 143.7M |
+| track | 592.5M | 477.4M | -19.4% | 763.2M |
+| arena | 64.8M | 60.6M | -6.6% | 105.8M |
+| motion | 191.2M | 187.1M | -2.1% | 261.6M |
+| sheet | 564.8M | 555.9M | -1.6% | 456.9M |
+
+The other ten are within 0.1%.
+
+CPU time on GitHub's hosted runners, 15 trials a case, against main and against Rust (run
+51606159566; all cases, wall time, peak memory and the raw trials are in the report):
+
+| case | ARM64 | x86-64 | Vu / Rust before, ARM64 | now | before, x86-64 | now |
+|---|---:|---:|---:|---:|---:|---:|
+| billiards | -10.1% | -7.1% | 1.07 | 0.96 | 1.05 | 0.98 |
+| track | -15.5% | -18.7% | 0.73 | 0.62 | 0.72 | 0.59 |
+| sheet | -2.6% | -5.8% | 1.00 | 0.97 | 0.90 | 0.84 |
+| dispatch | +2.7% | -11.9% | 1.06 | 1.08 | 1.02 | 0.90 |
+| **all 15, geometric mean** | **-2.8%** | **-2.8%** | 0.789 | **0.767** | 0.747 | **0.726** |
+
+Vu is ahead of Rust on every case on x86-64 and on macOS, and on 14 of 15 on Linux ARM64. The one
+behind is dispatch there, which this round made 2.7% slower on that machine while making it 12%
+faster on x86-64: with the checks gone clang selects where it branched. Instructions on ARM64:
+-3.5%; wall time -2.4% and -3.4%; peak memory +0.4% and +0.6%. On the x86-64 runner the short cases
+move by 10% between runs of the same code (arena: -12.0% in one run, +11.6% in the next).
+
+What it costs. The compiler generating C for its own source retires 5.3% more instructions (11.70G
+to 12.32G, M1 Max) and writes 1.0% more C (662,223 lines to 669,078); for vtsc, 4.2% more
+instructions (20.87G to 21.74G) and 0.4% more C. Its peak memory is no higher (633 MB to 625 MB,
+731 MB to 723 MB; on Linux ARM64, 637 MB and 638 MB for vtsc). A build with the element proofs switched off took 12.03G of an earlier 12.16G,
+so most of the cost is not theirs; it was not attributed further (compilers built from nearby
+sources differ by 1% on the front end alone). The C of the applications with a third copy of a
+large loop grew more: motion 13,687 lines to 17,626, dispatch 18,350 to 21,275, sheet 17,500 to
+20,287, arena 14,642 to 16,089, track 14,860 to 15,911, billiards 13,624 to 14,149.
+
+Not solved: dispatch on Linux ARM64 (above; the runner's own branch-miss counters for the two
+shapes of its loop are the next thing to read); sheet's weights come from its input, so
+`(cells[l] * w + cells[h] * (100 - w)) / 100` keeps three of its four checks (555.9M instructions
+against Rust's 456.9M); transit's
+`legs[u] + 1` grows by one a store, which no range bounds without counting the stores; a list of
+lists (`grid[c].push(i)`, then `balls[j]` for `j` from a row) keeps its index checks.
+
+Attack rounds (`docs/field-v1/facts/attack`; each program is built by this compiler and by main
+after the input round, and both must print and end the same on 60 inputs with values at the ranges'
+edges: 2^20, 2^31, 2^33, 2^56, 2^62, the lowest and highest Int):
+
+1. `len` fields and `abs`: 27 programs. Found the `len` bug above in main's compiler (9 programs
+   differ there, none here). Tests 6988 to 6996.
+2. Element ranges, 64 programs: lists made as `[k] * n` (written before the loop, passed with `&`,
+   assigned whole, pushed, popped, sorted, captured by a closure, in a `while`, in recursion),
+   lists passed over (growing and shrinking stores, structs with Float, Str, Bool and Int32 fields
+   between the Ints), struct locals (passed with `&`, reassigned, changed in an inner loop and under
+   `if`/`else`), loops inside compiled for the pool. Found nothing wrong in the proofs. Found two
+   costs, fixed above: the pass over edgecache's input, and classify's.
+3. 25 programs of stores the proofs must not follow (an element's method, `&ps[i]`, `swap`,
+   `copy_within`, `sort`, `pop`, another list's elements, `for var`). Found nothing.
+4. Rounds 2 and 3 removed checks in only 14 of their 89 programs: a loop with a constructor or a
+   push in it gets its copy for element proofs only when they are four or more, and several lists
+   were already covered by being kept narrow. Round 4 is two loops the proofs do apply to, each
+   with one more statement before or after the reads, from 34 and 29 kinds: 124 programs. All 213
+   programs: the same on every input. Found nothing.
+5. After lists kept narrow got their pass, and again after the third copy and the rules for when a
+   pass is made: all 213 again, the same on every input, 77 of them with fewer overflow checks (by
+   `vu check --checks`) than the reference compiler reports. Found nothing wrong; found transit's
+   wasted pass (above) in the instruction counts.
+6. Tests 6997 to 7014, eight of them panics that must stay panics, one a list at 4 bytes an
+   element read at that width, one a pass that fails with nothing overflowing (the third copy's
+   result). ASan and UBSan on six of the attack programs with their inputs, and the C of loops
+   compiled twice audited with the gate's warning flags: clean.
+
+## Loops over lists
+
+Four changes to what the compiler generates for loops, measured on bench/field's 15 development
+applications against main after the input round (`04b73c31d`); the report, the raw trials and the
+attack programs are in [docs/field-v1/compute](docs/field-v1/compute/README.md).
+
+- **A loop holds the header of an `[Int]`, a `[Bool]` or a list of lists it only indexes**, as it
+  did for lists of structs, Strs and Floats (`hdr_hold`): it works on a copy of the data pointer and
+  the length, which the C compiler no longer reads again after every store. A loop inside one that
+  holds a list uses that copy.
+- **A for-in loop reads its list's element address once.**
+- **A loop over a `let`'s short list of fixed values is its body once per value**
+  (`let steps = [-w, w, -1, 1]`, `for step in steps:`; at most 4 values, a body of at most 60
+  nodes, no `break`), under the loop's one choice between its checked and unchecked copy.
+- **Range proofs**: after `xs[x] = v`, `x` is a position (in `0..2^56`: a `let` to the end of its
+  block, a `var` until a statement that may assign it); `truncate` writes no element; the variable
+  of a loop over fixed values is one of them. A queue that only receives positions then holds
+  positions, and `k + step` for a cell taken from it is generated without an overflow check under
+  one test of the step's range before the outer loop.
+- `fs.read` of a pipe or socket gathers small pieces on macOS as `os.read_stdin()` does (2 MB in
+  512-byte pieces: 41.8M to 60.0M instructions before, 37.7M to 39.2M after).
+- A list that a loop holds and pushes to keeps its buffer's address in a slot after the loop: a
+  function that never returns frees nothing, and a later panic ended with the buffer reachable from
+  nowhere (LeakSanitizer, tests/targeted/628 under gcc on x86-64).
+
+Hosted runners, medians of 15 alternating trials, every output checked; Linux builds by clang 18,
+Rust 1.100.1 `-O`:
+
+- Linux ARM64: 3.0% fewer instructions by geometric mean, CPU time -2.0%, wall time -1.8%. Picker
+  -19.8% instructions and -18.0% CPU time, buildplan -8.5% and -2.2%, motion -5.6% and -2.8%. Vu's
+  CPU time over Rust's, geometric mean: 0.796 to 0.781.
+- Linux x86-64: instructions -1.7%, CPU time -2.5%, wall time -2.5%. Picker -18.3% and -9.2%,
+  buildplan -4.9% and -7.1%. Vu over Rust: 0.787 to 0.767.
+- macOS, the code before the range proofs (the final run's macOS job found no runner): wall time
+  -4.7%, CPU time -0.3%; picker -13.2% wall. Vu's wall time over Rust's: 0.779 to 0.742.
+- Peak RSS -0.7% and -0.1%. Six example programs outside the field (binarytrees, nbody,
+  spectralnorm, nsieve, fannkuch, mandelbrot): the same instructions within 0.5% on an M1 Max.
+- Picker was behind Rust on both Linux hosts (1.12 and 1.02 of its CPU time) and is ahead (0.92 and
+  0.93). Twelve of the 15 are ahead on both; behind are billiards (1.07 and 1.11), dispatch (1.06
+  on both) and, on the x86-64 host, sheet (1.04). The x86-64 runners are several machine types, and
+  the same code moved by up to 6% between runs there.
+
+Where Vu is still behind Rust it is the overflow checks, which Rust's `-O` builds don't make:
+billiards is 179.0M instructions against Rust's 143.7M, 174.3M for Rust built with
+`-C overflow-checks=on`, and 141.1M for Vu's C with the checks taken out by hand (an experiment,
+not a build). Its numbers come from the input, so no proof removes them.
+
+Attack rounds:
+
+1. Held headers: results against a Python model for `[Int]`, `[Bool]` and lists of lists, an index
+   out of range, lists grown in the loop (6974 to 6976). Found nothing.
+2. `tests/run_stdin_ints.py`: a list declared before `os.read_stdin()` and pushed by the loop after
+   it was named by the read through the loop's copy, declared later (the C did not compile). Fixed:
+   the read names the list itself.
+3. Hosted x86-64 runners: picker 13% slower with 2.5% fewer instructions, from a header copy at
+   every nested loop. Fixed: an inner loop uses the outer copy (6979).
+4. Fixed-value loops: values, an assignment to the loop variable (rejected with the baseline's
+   message), a panic's line (6980 to 6982). The first form made picker slower (each copy had its
+   own guard); fixed before it was committed.
+5. The queue proof: 26 variants of picker with one change each, the baseline compiler and this one
+   compared on output, panic and exit code. Two holes found while writing them, closed before the
+   commit: `xs[x] = f(&x)` (the store changes its own index) and a stored value that can fail (the
+   store may not happen). The variants then found nothing (6983 to 6987).
+6. The gate: the leak report above (628). Fixed.
+
+Not done: early conversion of narrow integer lists from standard input. Not kept: a larger peeling
+limit for gcc (no fewer instructions on picker, billiards or sheet, 0.7% to 4.2% more to compile).
+
+## Reading standard input through a pipe
+
+`let text = os.read_stdin()?` followed by `for w in text.split(): xs.push(int(w)?)` now converts
+the complete words between the reads, while the rest is still arriving; the loop's empty list takes
+that buffer and goes on from where it stopped. `scan.ints` is written in that shape. The list, the
+text and every error are unchanged. Only for a list of 8-byte elements: one the compiler keeps
+narrow takes nothing, and its C is as it was.
+
+On macOS, `os.read_stdin()` also no longer follows a pipe's writer piece by piece. After a small
+read from a pipe or socket it sleeps 10 to 100 microseconds before the next one, so several pieces
+are waiting; the pause adapts to keep a read between two pieces and 8 KB, and is given up when it
+gathers nothing (a slow writer) or comes back to a full pipe four times in a row (the writer
+waited: a machine whose sleeps run long).
+
+Measured stage by stage on bench/field's applications on macOS, the read was 7% to 39% of all
+instructions: Python's `subprocess` sends 512 bytes at a time there, and each piece woke the reader
+(2 MB in about 4,000 reads at about 10,900 instructions each; the same bytes from a file, about 32
+reads). On Linux it sends 4 KB at a time into a 64 KB pipe, and there was little to save.
+
+Across the 15 development applications fed through a pipe, 15 alternating trials, every output
+checked, against the compiler before this round:
+
+- an M1 Max under load from other work: 8.2% fewer instructions by geometric mean (edgecache 26%,
+  segments 14.5%, arena 13.4%, editor and inventory 13.3%, pack 13.1%, motion 7.2%, track 6.2%,
+  classify 5.4%, dispatch 5.0%; the other five within 0.6%); 11.0% in the first form when the
+  machine was calmer. Its wall times are not from a quiet machine;
+- a hosted macOS runner (3 virtual CPUs): wall time −8.4%, CPU time −3.7%, no application more
+  than 4.7% slower;
+- hosted Linux runners: wall time −1.0% (x86-64) and −3.0% (ARM64), CPU time −0.7% on both,
+  instructions −0.0% and −0.4%;
+- peak RSS unchanged everywhere; with input from a file nothing changes (+0.07% instructions).
+
+The first form passed the gate and looked better on the Mac than it was. Running the applications
+on hosted runners (the new `bench-field` workflow and `ci_repeat.py`) found three things, each
+fixed and measured again. With gcc on x86-64, handing the buffer over through the list's address
+kept the list in memory afterwards: transit ran 6.8% more instructions and buildplan took 6% to 8%
+more CPU time at the same instruction count; of five forms measured side by side, an 8-byte list
+now gets its fields by value, and no form was clean for a narrow list (transit +20% and +47% by
+value), so those take nothing. On Linux the pauses made the programs that only read 2% to 10%
+slower for 1% fewer instructions, so they are macOS's. And on the hosted macOS runner the pauses
+cut CPU time by 13.8% while inventory, pack, track and segments took 9% to 17% longer, which the
+full-pipe rule ends (those four: −6%, −3%, −14%, +0.2% afterwards).
+See [the report](docs/field-v1/input/README.md) for every table, the raw samples and the tools.
+
+Also dropped on the way: a branch-free 8-byte decode of short tokens (46 instructions and 23 cycles
+a token against 37–53 and 8–22: slower, measured outside the compiler); an early-decode buffer that
+started small (peak RSS +3% to +11%); handing the buffer over with inline assignments (other loops
+of `main` compiled differently: sheet +1.65% instructions); appending early-decoded words to a
+list with elements (past 64 MB of words the text was decoded twice, +52% instructions on a 43 MB
+input); and pauses of 50 to 200 µs (instructions −10% to −27% but wall +2%: the 16 KB pipe filled
+and the writer stalled).
+
+**Attack rounds.** `tests/run_stdin_ints.py` (in `run_cli.sh`) runs eight programs, as shipped and
+with both mechanisms starting at the first byte, against a Python model of the split, `int` and its
+errors: 4,422 runs around the 64 KB threshold, with words cut by a read, limits, overflow, bad
+words, a 200,000-digit word and seeded random texts, at once, in pieces and from a file, and how
+the pauses went for a slow writer, a pipe that fills during every pause, and off macOS. The model
+matched the baseline compiler on every output first. Rounds 1 and 2 of differential fuzzing found
+nothing in the compiler (97 mismatches were the harness interleaving buffered and unbuffered
+writes). Round 3 found the double decode above. Rounds 4 and 5, 10 programs against the baseline
+compiler's builds of the same sources with ASan and UBSan, 50,700 runs plus 2,388 hand-picked ones,
+and round 6 on the by-value hand-over, 5,500 plus 1,194: no mismatches. ThreadSanitizer on the task
+programs: no reports. On Linux (Ubuntu 24.04 ARM64, gcc 13): the same fixed point, and the
+regression suite passes as shipped, under ASan+UBSan+LeakSanitizer and with the pool sanitizer
+build. The gate on CI caught a compiler warning in the full-pipe rule (a struct initializer without
+its new field), fixed. One check of how the pauses went failed once in six runs at load average
+100; those checks now get three tries. Not run: the 9-run field protocol on a quiet machine. Not tested: a read error
+after the early decode has started, and the WebAssembly build.
+
+## Repeated searches, wide records, grouped rankings and checker sessions
+
+Repeated searches can now use an index for two Int fields together, including
+loops that stop at the first match. Some sequential loops with branches now
+read one or two contiguous fields of wide numeric rows. Both decisions are
+automatic. `data.top_sums(rows, 10, .paid, .store, .amount)` filters and
+accumulates in one pass and ranks the totals using a bounded heap.
+
+`vu check --server file.vu` accepts JSON lines for disk or unsaved edits.
+It keeps successful check state across requests and can reuse unchanged
+function bodies. The server and editor quick fixes offer a single edit for
+some errors involving `let`, `own` and `&` after rechecking the whole program.
+
+On an M1 Max, 30,000 two-field queries took 13.82 ms down from 356.63 ms
+with an extra 2.49 MB of peak RSS. A wide-row scan took 720 ms down from
+1,233 ms. A five-million-row ranking saved 11.17 MB and 2.79 ms. A body
+edit among 5,000 functions took 23.67 ms per request down from 33.05 ms.
+See [the comparison](bench/collection_paths/README.md) for smaller sizes,
+the parallel control, raw measurements and limits of these examples.
+
+The first layout experiment split every field and lost a parallel reduction.
+The cost model now accounts for that case. Collision, duplicate, mutable-key,
+short-circuit, tie, overflow and invalid edit tests passed. A later test found
+that indexing an inclusive range ending at the list length could hide the
+last bounds error on a miss. Inclusive ranges now keep the original scan.
+The follow-up tests covered that trap, both layouts, editor fixes and 54
+combinations of list length and ranking limit checked against a Python model.
+No further discrepancies were found.
+
+## Field selectors in calls
+
+`rows.sort(key: .score)` expands to `rows.sort(key: fn(r) => r.score)`.
+`data.sum_by(rows, .store, .amount)` uses two independent selectors. The
+shorthand also accepts nested fields, tuple positions and lengths. It works
+in user functions and generic functions through the existing closure checker.
+
+Counting these two calls in isolation with the repository's pinned
+`gpt-tokenizer` and `o200k_base`, the sort used 7 tokens instead of 11 and
+the sum used 11 instead of 19 with `fn(r) => r.store` and `fn(r) => r.amount`.
+These figures measure source text only.
+
+**Attack rounds.** The first example ran correctly under sanitizers, but
+formatting removed spaces after commas and colons before selectors. A
+missing type also exposed the internal parameter name. Both were fixed,
+and the editor index now hides the parameter. The next round covered
+nested fields, tied keys, two selectors in one call, generic tuple paths,
+invalid fields, missing context, attempts to move a borrowed list, mutable
+parameters, bad tuple indices and comparisons requiring two arguments.
+All 22 selected tests and 65 tool tests passed, including the new formatting
+and completion checks. GCC 14 accepted the generated C for the three new
+output cases. The compiler reached a fixed point at 478,023 lines of C.
+
+## Guarded integer dot products and decimal input
+
+Vu can use widening products on arm64 Clang when it proves contiguous reads safe.
+An uncertain overflow bound sends the computation back through the checked loop.
+The compiler also simplifies increasing index checks, guards paired comparisons
+and fills spare capacity in ordinary integer lists from whitespace-separated input.
+
+Nine of [rounds 16–30](docs/field-v1/thirty/README.md) were kept. The 15 development
+programs used 5.0% fewer instructions and 4.4% less time by geometric mean of
+five-trial medians. A longer alternating repeat measured reductions of 4.3% and
+2.4%. Memory was nearly unchanged. Extending bulk fill to variable-width lists
+slowed transit by 17.1% in the repeat. Removing the extension eliminated that slowdown.
+
+**Attack rounds.** The first 58 tests passed, including partial-sum overflow,
+out-of-bounds reads and short-circuit evaluation. Reviewing generated C prompted
+three more cases to exercise the intended fast paths. All 61 passed after the
+rollback, including malformed input, signed limits and a negative dot-product offset.
+
+## Checked distances, bounded prefixes, input and list transfers
+
+Vu combines compatible overflow checks in absolute differences and positive literal scales.
+A list subscript with a nonnegative literal offset can share one check with the addition.
+Stable field sorts can keep only an observed prefix. Fixed-index whitespace splits can
+stop early and keep their views on the stack. Input can fill spare capacity directly, and
+integer parsing can estimate space for a list from the first few KiB. A loop transferring
+plain items by pop and push can copy a suffix backwards after a length check.
+
+Ten of [fifteen experiments](docs/field-v1/fifteen/README.md) were kept. Compared with the
+previous candidate on the same 15 development programs, the five-trial field runner measured
+6.3% fewer instructions, 8.4% less elapsed time and 3.5% lower peak RSS. The unchanged Rust
+references moved by −0.6%, −1.5% and +0.2% respectively. These are geometric means of
+per-application median ratios. Timing varied between runs.
+
+**Attack rounds.** The first 13 cases passed, including overflow at each operation,
+stable ties, suffix reads and split views after source mutation. A second round passed
+43 cases including full-sort comparisons around the cutoff, shadowing of `min` and
+cleanup on early loop exits. The final round passed 50 cases including invalid words,
+short transfers and negative subscripts. GCC 14 accepted the generated C for tests
+6890 through 6912. An echo test preserved 13 binary inputs in default and sanitizer builds.
+
+## Checked integer loops and parsing in the field development suite
+
+An index formed in an immutable local can now share the loop's endpoint checks. The compiler
+substitutes the initializer only in the proof. The original loop remains available if a
+subscript or an intermediate operation could go out of range.
+
+A tried sum of products of Int list elements can use widening multiplication. An OR of the
+operand magnitudes bounds both inputs. The check after the loop uses the square of that
+bound and the trip count to cover every partial sum. If the bound is too large the loop
+restarts with checks. The line marker in automatic worker chunks now allows the same
+tried loops as the serial marker. A whitespace loop starting with `int(word)?` can also
+decode short decimals while finding the word, preserving the word and the regular parser's
+errors and handling of long tokens.
+
+On the [15 field development cases](docs/field-v1/README.md) the paired repeat retired
+7.2% fewer instructions overall on macOS arm64. Transit, classify and sheet fell 33.7%,
+29.6% and 20.3% respectively. Peak RSS rose 0.2% overall. Wall time fell 10.9% for Vu
+and 12.5% for the unchanged Rust references. The comparison uses geometric means of
+per-case median ratios over five trials per language. Machine load varied too much to
+infer an overall time gain.
+
+**Attack rounds.** The first 14 targeted programs passed. Generated C showed that the
+worker line marker blocked the tried copy, which prompted the marker change. The second
+round passed 51 programs, including automatic workers with a wide operand, retained
+word views, mutable indices, cancellation after overflow and a last-pass bounds failure.
+Both rounds used ASan and UBSan on macOS. GCC 14 accepted the generated C for new tests
+6880 through 6889 with the differential audit flags.
+## from_json's strings as views through a function that returns the value (pipeline -1.2G)
+
+from_json already decoded a string with no escapes as a view of its text (no copy, nothing to free)
+when the function calling it could prove the text outlives the value (jview_scan). A function that
+only decodes and returns, as bench/pipeline's `parse_line(line) -> JOrder?` does, never qualified:
+its result leaves by `return`. Now the proof crosses the call (jv_scan in c3b_calls.vu, before the
+build queue): a function whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str
+parameter x, where T is a struct, the function returns T or T?, and o leaves only by `return o`,
+makes views when every mention of its name in the program is a call that keeps its argument past the
+result: `let r = f(a)` (with ? or else, or neither) or `if r = f(a):`, r not var, in a function of the
+same module, where a is a borrowed Str parameter, a let made by a call, or a for loop's variable over
+a name, a name's split or lines, or a slice of one (the parallel forms of a loop read a chunk that
+way), and r and a pass jview_scan's rules in that function (nothing that may hold r's strings is
+stored, returned, moved, captured or sent). Which binding a names is resolved by scope, so a name
+declared in several blocks (bench/pipeline's `line`) is fine. Any other mention (a function value, a
+method call, another module's call, a call in a closure, a recursive `return f(...)`) keeps copies
+everywhere. A function holding such a result keeps jview's other rule too: its strings are never
+moved instead of copied (JV_HOLDER in g.jview).
+
+bench/pipeline at 1M orders, VU_THREADS=1, against the comb of #235, #236 and #228 (133379a24) built
+the same way (best of 3 on a busy machine, same checksum): 20.40G -> 19.21G instructions (-5.9%),
+peak memory the same (639 MB). Its 1M order lines each had five strings and every item's sku copied
+out of the text and freed again. bench/workloads, bench/mem, examples and the other programs using
+from_json in bench (rows, http servers, lib/json, next, rtscan, railway): the same C as before. Building
+the pipeline (C generation only): 0.738G -> 0.753G instructions; the compiler generating its own C:
+the same (8.35G, no function qualifies).
+
+Profiled first (stage cut-offs of a scratch copy, instructions each): generate 3.48G, parse and
+validate 9.0G (of which from_json and its frees 4.2G, the sku regex 0.73G, the address regex 0.82G),
+group 0.36G, rank 0.84G, stats 0.32G, text 2.72G, rules 3.66G. Setting views by hand in the emitted
+C gave the same 1.25G before the compiler did it.
+
+**Attack rounds.** Round 1, tests 6960-6962: views through the split loop, a list loop, a let made by
+a call and a borrowed parameter, fields copied out before the text is freed; a failing function read
+with ? and with else, a plain let of a non-optional result, a split loop whose body replaces the text
+after the call (still clean under ASan: the loop splits the text as it was), two calls on one text;
+and 6961: one function per escape (result pushed to an outer list, returned, kept in an outer var or a
+struct, captured by an own closure, sent to a task, the function used as a value, its text a var
+changed after the call, moved to an own parameter, a slice, a name held one way in one block and as
+a var in the next), each with a safe call beside it, so each escape alone must keep its function's
+copies (checked: without the escapes all twelve make views). Found: nothing wrong, but two misses,
+both fixed: calls in a loop's parallel forms (each over a slice of the iterable) weren't recognized,
+and a result or text name declared twice in the function turned it off. Round 2, test 6963: a var
+parameter, a map's keys, a call in a closure, a recursive function returning its own call on a local
+text (views there would dangle: it keeps copies), a text in the second parameter, a while loop whose
+text is a var: nothing. Round 3, test 6964: an interface function implemented for Str (called by the
+interface's name, through an interface value, and through a generic bound), whose implementation's
+name is never written at a call: it kept copies already, and implementations are now excluded by name
+so that never depends on how they're listed. With the check that every mention is a safe call turned off, 6961 and 6963
+fail under ASan (heap-use-after-free), so they do test it.
+## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
+
+A project embedding Vu in a macOS app (a browser's document library, 8,000 lines of CSS and layout
+code among others, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
+shared library nobody used (22 s), and then a C adapter that included the C compiled all of it again
+(21 s). Libraries were always one C file; now they're built in parts as programs are, and:
+
+- `--glue FILE.c` compiles the adapter as a piece of the library's part 0, where every type and
+  function of the generated C can be used, without the whole C going through the compiler with it.
+- `-o NAME.o` gives one object (the parts joined by `ld -r`, hidden names made local) for another
+  program's link.
+- `--c-only` writes the C and the header and runs no C compiler.
+
+That library, M-series Mac, 10 cores: 43 s -> 9.5 s from nothing, 1.8 s for the first edit of a
+function, 0.5 s for the next ones, 0.5 s with nothing changed, 5-7 s for an edit to the glue
+(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A parse, style and layout benchmark on it:
+3.82G -> 3.55G instructions (7% fewer), the same output; the browser's document, CSSOM, canvas and
+collection tests and its 1,973 HTML parsing cases pass with both. The object is bigger (each part has its
+own copies of small functions): linked with `-dead_strip`, 2.28 MB against 2.26 MB.
+
+Attack rounds:
+1. The first real build: the glue's own functions were hidden with everything else (made visible), and
+   the runtime's variables with no value stayed visible, as common symbols (`-fno-common`).
+2. An edit to a header the glue includes by `<...>`, through a macro, or with a comment in the directive
+   left the old object in the parts' cache and in VU_CACHE. The keys now hold the hash of the
+   preprocessed glue, not a scan of its text.
+3. A Vu function called only from a header two levels down, or by a name pasted together in a macro,
+   didn't compile in a split build. The functions the glue calls are now read from the same
+   preprocessed text.
+
+## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
+
+bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than
+the same program in one file (VU_SPLIT=off), even in one part (VU_SPLIT_LINES=10000000), so it wasn't
+the cuts between parts but what a part sees of the rest. Measured by compiling the one-file C with
+groups of its static functions and globals made extern (hidden), as a part sees them:
+
+- **Const lists** (`const REGIONS = ["NA", ...]`) were part 0's state (VU_G), which the other parts saw
+  as extern declarations, so every `index_of(REGIONS, s)` or `CITIES[i]` loaded the length and data
+  pointer and couldn't fold the elements: 0.09G in that experiment. A const list of literals is now
+  `static const` in every build and every part (each part its own copy of the few it reads), and its
+  header is const too, so the C compiler knows it never changes even where its address goes to a
+  function it can't see. That also helps one file: there the header wasn't const, so a call it
+  couldn't see might have changed it.
+- **vu_grow, vu_growh and vu_split_end_long** were VU_ONCE: compiled once in part 0, declarations
+  elsewhere, so the parts could neither inline vu_grow nor tell what the calls leave alone (made extern
+  in one file: +0.085G, +0.06G and +0.08G). They're static in each part that uses them now.
+- Also: the held headers' five preprocessor lines (`#if defined(__SANITIZE_ADDRESS__)` ...) no longer
+  get a `#line` each and don't count toward split_link's copy size (SPLIT_COPY_LINES, which counts
+  every line): they had pushed small functions of a held list parameter, such as the pipeline's
+  index_of, past it, so it stayed extern, a call. No measurable change on its own.
+
+bench/pipeline at 1M orders, VU_THREADS=1, against vu-agent-r3 883e71d42 built the same way (best of
+3, load average 8-30, same checksum): split 21.44G -> 20.95G, one file 21.02G -> 20.80G. The rest of
+the gap (0.15G) is functions that stay extern (par loop bodies, std/re's shared helpers: 0.06G in the
+same experiment) and the cuts. The compiler checking itself: 2.295G -> 2.276G instructions; building
+the pipeline from cold parts: the same CPU time. bench/workloads and bench/mem (one file): within
+0.4% (mem/recs varies 1.59-1.67G between runs).
+
+Tried and not kept: `s.split(",")` with a one-byte literal compiled as a separate vu_split_view1 with
+no separator checks, so it inlines everywhere: -0.03G split, +0.02G one file.
+
+**Attack rounds.** Tests 6915-6916 (run_split runs them optimized in parts of 40 lines): const lists of
+Str (empty, short, 37 bytes), Int with a negative, Float, Bool and an empty one, through borrowed
+parameters, `in`, a changed copy, a view, a closure and a par loop; lists of Int, Str, structs, Floats
+and lists grown in several functions, a reserve, splits on "::", ", " and "," with empty pieces. Every
+way of changing a const list is still refused by the checker (push, index assignment, sort, truncate,
+swap, `&`, a move into a var or an own parameter), so nothing writes the now read-only header. An
+unused const list leaves the C audit clean. Round 1: nothing.
+
+## Split builds: static functions called only through copies, pure map lookups (pipeline -0.18G)
+
+Two things a split build (programs over 12,000 lines of C, in parts) lost against one file:
+
+- A small function that a small function of its own part calls was kept extern, since that caller's
+  copies go to other parts. Those copies call their part's own copy of it (vu_cp_...), so it's extern
+  now only when something else needs it: a function value or an address naming it (sp_scan's `bare`),
+  a tried copy (VU_FNI) calling it, or a function that isn't small. An extern function inlines less
+  well (cost 255 against 240 for the same body, static): bench/pipeline's index_of stayed a call in
+  validate, its only part.
+- The out-of-line map lookups (vu_msmalln, vu_mfinds) and vu_siphash, compiled once in part 0
+  (VU_ONCE), were plain declarations in the other parts, so clang couldn't tell they only read memory
+  and kept both lookups of `if not (k in m): return ...` then `m[k]`: they're declared
+  `__attribute__((pure))` now. In one file clang worked that out itself.
+  Each was checked for writes, with everything it calls: vu_msmall (vu_small_key, vu_str_eq,
+  memcmp) and vu_mprobe (vu_str_eqn) only read the map and the key, with no counters, caches,
+  move-to-front or clean-up; vu_siphash reads vu_sip_k0/k1, which vu_seed_init sets once at startup
+  (not on first use), and its only static is a constant.
+
+bench/pipeline at 1M orders, VU_THREADS=1: 25.49G -> 25.31G instructions (a variant that stops after
+validate: 15.59G -> 15.30G, where VU_SPLIT=off gives 14.99G). The compiler checking itself: 2.330G ->
+2.327G. bench/strmap (dict, groups, join, wc) and bench/intent/distinct (one file): within 0.4%, both
+ways. (Against vu-agent-r2 cccaa2ea6, built the same way; best of 3, load average 8-20.)
+
+**Attack rounds.** Tests 6912-6914, which run_split now also runs optimized in parts of 40 lines
+(any test named `*_splitlink_*`): small functions called only in their part from small callers,
+ones also used as function values (still extern), recursive and memoized ones; lookups of the same
+key again after updates through a var parameter, removes and re-adds, in small and big Str maps;
+lookups between writes to the same map (insert, lookup, remove, lookup) in a part other than part 0.
+Round 1: nothing. run_split and run_targeted on the change: only the known 5450 timeout and ffi x28
+102/106/115 (as on main).
+
+## Checks that only give up are unlikely (pipeline parse and validate -0.31G)
+
+`if c: return nil` and `if c: fail "..."` now compile as `if (__builtin_expect(c, 0))`. clang's static
+branch odds count each such check at a function's start as an even chance, so after a few of them the
+rest of the function looked cold, and calls there got the cold call threshold for inlining (45, not
+250). bench/pipeline's parse_ts (six `return nil` checks, then `digits(ts, 0, 4)` and five more calls)
+left all six calls out of line; they're inlined now. bench/pipeline at 1M orders: 27.15G -> 26.86G
+instructions, stages 1-2 17.04G -> 16.73G; a loop of 1M parse_ts calls 182M -> 171M. bench/llm,
+workloads and mem: the C differs for llm calc, workloads log_size and mem rays only, all within
+0.2%. (Against vu-agent-r 5bfcdca2c, best of 3; checksums the same.)
+
+Also tried: the same hint for `x else return` / `else fail` (an optional or a failing call's
+fallback that leaves): no measurable change on the pipeline or the compiler checking itself. Not kept.
+
+**Attack rounds.** Tests 6907-6908: give-up checks taken on most calls, conditions with calls that
+print (once each, in order), and/or chains, checks in loops, nested blocks, generic functions, calls
+through a function value, a recursion giving up from deep inside, failures caught by else and by
+match. Round 1 and round 2: nothing.
+
+## Lent strings: only the parameters a lent return reads are roots (pipeline generate -1.1G)
+
+A lending function's view in its caller (`let region = pick(&rng, REGIONS)`, pick returning `xs[i]`)
+counted every non-scalar argument as a place the string might point into, so each later statement
+that changed `rng` (every `below(&rng, n)`) re-checked every lent view (78 such lines in
+bench/pipeline's gen_body, for 5 picks), and the pointers' addresses escaped, so clang kept them all.
+A parameter that no lent return reads (vr_lend_paths finds none: "-" in vr_path) is no longer a root:
+the views of pick's result depend only on `xs`, a constant list here, so nothing re-checks them.
+Functions that lend through another lending function's call (wrappers) keep every parameter.
+
+bench/pipeline at 1M orders, VU_THREADS=1: generate stage 6.68G -> 5.55G, total 26.98G -> 25.84G
+instructions, same checksum. A cut-down gen_body (two picks, 1M bodies) 163M -> 119M. bench/llm,
+workloads and mem: the C is the same for every program. (Measured against vu-agent-r 5bfcdca2c;
+instructions, best of 3.)
+
+**Attack rounds.** Targeted tests 6909-6911: views from pick(&rng, xs) with xs then changed every way
+(an element assigned, pushed past capacity, truncated and refilled, replaced, sorted, swapped, popped,
+changed by a callee given &xs, its holder replaced), in loops whose next pass changes it, before an
+early return, through a wrapper, two list parameters of which one is lent, a par loop picking from a
+shared list (TSan clean), and a var counter beside a lent Str, slice or field. Round 1: nothing
+(outputs from Python, ASan/UBSan clean); round 2: nothing.
+
 ## Fewer instructions in the order pipeline
 
 `bench/pipeline/run.sh 1000000 3` on an Apple M1 Max with the default
@@ -348,6 +1386,145 @@ single runs of the threaded ones).
   bench/workloads/life +2% from held headers in a function with a par loop: fixed.
 - Round 2 (more of the same under TSan: tasks and par loops with lent slices): nothing.
 
+## The pipeline benchmark: building strings (generate and text stages)
+
+The two stages that build text, measured on a scratch copy of `bench/pipeline/vu/pipeline.vu` that exits
+after a given stage (1M orders, instructions retired, best of 2, load average 20-60; the program itself
+unchanged): **generate 6.81G -> 5.48G, text 4.77G -> 2.74G** (Rust: 7.04G and 6.73G), the whole run
+**27.54G -> 24.05G**, against main with the first pipeline round (std/re, from_json). Checksums are the
+same at N=1000 and N=1M. Four changes, each a commit of its own:
+
+| change | generate | text | whole run |
+|---|---|---|---|
+| before (main + the first round) | 6.81G | 4.77G | 27.54G |
+| template functions append into the caller's string | 6.72G | 3.83G | 26.43G |
+| zero-padded Ints written in place | 6.10G | 3.15G | 25.17G |
+| interpolations measured, then written once | 5.63G | 3.17G | 24.61G |
+| Ints of 0 to 9999 written inline | 5.48G | 2.74G | 24.05G |
+
+(The first row of the change table after "before" was measured on main before the merge of the first
+round and then again after it: 6.71G/3.77G and 6.72G/3.83G.)
+
+**Where they went.** Cut-down copies of `gen_order` (returning early at each step) put a million orders
+at about 6.2 k instructions each: 2.1 k drawing the body (25 or so random numbers, picks, two lists), 1.0 k
+the timestamp, 0.7 k the address, 0.9 k the items, 1.1 k the JSON line. An invoice cost about 5 k:
+`money` (nine calls an invoice) made, copied and freed a string each time (1.2 k an invoice), `date`
+another, and every `{n:02}` went through a buffer, `memset` and `memcpy` (45 instructions more than
+`{n}`).
+
+**Template functions.** A function returning Str whose every return is a string literal (one at least
+interpolated) and whose body has no loop, closure, nested function or task (`money(c) ->
+"{c / 100}.{c % 100:02}"`, `date(d)`) gets a copy `fn_f__tf(vu_str *vu_out, ...)` whose returns append
+their pieces to the caller's string (`tf_prepare`, `gen_tf_copies`, `s_return` under `tf_on`). A call of
+it that is a piece of an interpolation, of `s += ...`, `s += f(x)` or `s += a + f(x) + ...` calls the
+copy (`tf_piece`: the call's own C made as usual, then renamed; any other form of the call, such as a
+constant call cached once, appends the string it returns and frees it). Invoices (micro copy, 740k):
+4.27G -> 3.28G.
+
+**Zero-padded Ints.** `vu_str_cat_intw` is inlined with the compiler's constant width: a value of at
+most W digits (W up to 8) zero-padded to W is W digits written from the end, two at a time from a table;
+anything else goes to the general writer. Three `{x:02}` a line, 10M lines: 2.58G -> 1.14G.
+
+**Interpolations measured first.** `let s = "..."` of text, Strs and Ints (at most a width), up to 64
+pieces: each value taken in order (a Str borrowed as before, an Int into a temporary), the lengths
+summed (`vu_ilen`, `vu_ilenw`), one allocation at that size (or the let's spare buffer), then every piece
+put with no check of room (`str_build_sized`). Before, the pieces went into a 128-byte stack buffer, each
+behind a check, then were copied out; a 270-byte JSON line spilled to the heap and grew there. That line,
+a million times: 0.62G -> 0.47G.
+
+**Small Ints inline.** `vu_str_cat_int`, `vu_ilen` and `vu_str_put_int` write 0 to 9999 inline (the length
+by three compares, two digit pairs), the rest through `vu_ndigits` and `vu_utoa` as before. Three
+`s += "{k}"` of one digit in a function: 314 -> 104 instructions a call.
+
+**Other programs** (base: main with the first round; best of 3; outputs compared): bench/llm (10),
+bench/workloads (14) and bench/mem (13) are within 1% except wl_lru -13.1%, wl_hof -4.5%, wl_csvroll
+-3.3%, wl_sortrecs -3.0%, llm_topo -1.2%, llm_roman -1.1%. wl_par_tasks and wl_tasks_skew moved +5% and
++4% with all threads, but their own runs vary by 30% (idle task threads spinning); with `VU_THREADS=1`
+they are +0.02% and +0.02%.
+
+**Attack rounds.** Tests 6860-6871. Round 1 (template functions: nested and recursive templates,
+`var` and `own` parameters, a local shadowing the function, a panic part way through the caller's
+string, calls from a par loop under ThreadSanitizer): nothing found. Round 2 (padded and aligned Str
+pieces inside templates, match and if-expression bodies, a const, the function passed as a value):
+nothing found. Round 3 (padded Ints at every width edge 1-9 and 12, negative and extreme values,
+spilling a stack buffer mid-number; measured interpolations: side effects in order through `var`
+parameters and a Str call that changes what a later Int reads, a string made from itself, spare-buffer
+reuse, the first of two failing pieces reporting, temporaries freed, 300-byte lines): nothing found.
+Round 4 (Ints at the 0-9999 edges, appended, measured and padded): nothing found. Expected values came
+from Python, and the outputs were also compared with the compiler before these changes.
+
+**Second round, after merging main (#223).** Measured with `VU_THREADS=1` (the parallel stages' counts
+moved by 2x under a load average of 40-70 with all threads), base = this branch at the merge:
+generate 5.30G -> 5.17G, the rank stage (4) 0.94G -> 0.87G, text 2.68G -> 2.67G, the whole run
+23.77G -> 23.53G. Checksums the same at N=1000 and N=1M.
+- *Sized runs everywhere.* `s += "..."`, a template function's returns and a new interpolation with
+  pieces of other kinds (a template call, a padded Str, a float) are now runs of measurable pieces (text,
+  Strs, Ints with at most a width): each run's values taken in order, one reserve for its total, then
+  every piece put with no check (`interp_stmts`, `append_run`, `sized_run`); any other piece is appended
+  on its own between runs, and a run holds at most 64 values. Micro (`s += "{nm}:{i},{i % 97};"` and
+  `s += row(i, nm)` of a template, 1M each): 355M -> 296M.
+- *Interpolations passed to a borrowed Str parameter* are built in a 128-byte buffer on the call's
+  stack (`call_args`, through `str_seed`), growing onto the heap only past it, dropped after the call as
+  before: no allocation for `feed(&d, "{x};")`. 10M such calls: 2.18G -> 1.14G.
+- Other programs (same 37, best of 3, outputs compared): wl_csvroll -9.0%, wl_wordfreq -4.5%; wl_lru
+  +1.1% and llm_brackets +1.2% on the first run, where lru's only change in C is its final print (run
+  once) and brackets' repeat runs come out -0.4%: layout, not code. The rest within 1%.
+- Attack rounds (tests 6872-6879). Round 5 (runs broken by padded Strs, template calls and floats, Ints
+  at the edges, more than 64 values, a panic after a temporary was taken, list-element and field targets,
+  template returns in a par loop under ThreadSanitizer): nothing found. Round 6 (stack-built arguments the
+  callee keeps in a list, a field or its result, 127-130 and 383 bytes, nested in each other, 200-deep
+  recursion, inside a let that takes a spare buffer, through a closure and a `var` method): nothing
+  found. Every expected value came from Python and matched the compiler before the round.
+- The run_split failure of 1348_parmap_nesting (40-line parts) didn't reproduce in 12 runs (6 with this
+  compiler, 6 with main's) nor in the full section with either; its three FFI x28 split failures (102,
+  106, 115) happen the same with main's compiler. run_ffi.py: 207 passed, 0 failed.
+
+**Third and fourth rounds: the generate stage** (base: vu-agent-g with main's #227; 1M orders,
+`VU_THREADS=1`, best of 3): generate **5.175G -> 4.951G**, the whole run 23.54G -> 23.33G; checksums the
+same at N=1000 and N=1M.
+- *Where an order's 5.2 k instructions went* (cut-down copies of gen_order returning at each step, and a
+  profile from the emitted C built with `clang -O3 -g` under macOS `sample`): the body 2.0 k, of which
+  1.4 k was lending's re-checks of the five picked strings (a line before every later statement, 78 in
+  gen_body: the same C without them, 1.69G -> 0.30G for 1M bodies; that fix is R's, in vr_*), the random
+  draws 0.3 k (13 instructions each: `%` and `*%` aren't worth more) and two small `[Int]` lists 0.3 k;
+  the timestamp 0.37 k; copies of region, status, payment and the skus 0.5 k; the address 0.50 k; the
+  items 0.67 k; the JSON line 0.78 k; the append to the output 0.23 k.
+- *Strings appended to start with room for twice their size.* A `var` made from an interpolation that
+  the function appends to later (`app_vars`, `str_slack_id`) reserves twice its size, up to 128 bytes
+  (past that the size classes leave room, and twice a 280-byte line made it slower); the first small
+  append (64 bytes at most) to an empty or literal string (`vu_str_room`) reserves twice what it needs.
+  Either way the next append's growth and its copy are skipped. An order's address 0.50 k -> 0.38 k,
+  its items 0.67 k -> 0.55 k; micro (1M calls): an address built in three appends 377M -> 285M, a list of
+  1-5 JSON items 562M -> 454M. Other programs (36 of the 37; best of 3): within 1% after repeats.
+- *No cliff at 256 bytes.* A 280-byte line had looked 430 instructions dearer than a 155-byte one, as if
+  the medium allocator were slow. It isn't: a string of L bytes built and freed, instructions each
+  (1M):
+
+  | L | 100 | 200 | 250 | 260 | 300 | 500 | 1000 |
+  |---|---|---|---|---|---|---|---|
+  | instructions | 83 | 101 | 113 | 113 | 119 | 161 | 251 |
+
+  The step is in the copy of each Str piece: up to 16 bytes inline, past that the C library's memcpy, the
+  same line with its eight pieces of 8, 16, 17, 24, 32 and 40 bytes taking 545, 544, 716, 792, 825 and 857
+  instructions. A copy of 17-64 bytes in 16-byte blocks, called only for the sized runs' Str pieces, made
+  those lines 9-21% cheaper but pieces of 16 bytes or less 1.6% dearer (inline, 9%), lines with pieces
+  over 64 bytes 4% dearer, generate -0.8% and the whole pipeline the same (23.325G -> 23.325G), and the
+  benchmarks the same: not kept.
+- Attack round 7 (tests 6880-6881: lengths around 64, 128 and 256, appends in a branch and a loop, a
+  moved var, a nested function, a literal start, a template appending into an empty string): nothing
+  found.
+- `tests/run_split.sh`: a FAIL line ends with both sides' first 200 bytes of stderr when they differ
+  (1348_parmap_nesting failed twice in the 40-line parts with the same stdout and exit code, and never
+  in 46 direct runs).
+
+**What didn't pay or wasn't done.** A bigger stack buffer for long interpolations was the first idea; the
+measured form makes it unneeded. A template call in `a + f(x)` outside an append still makes its string
+and copies it (bench/pipeline has no such expression, so it wasn't done). The text stage barely moved in
+round two: its remaining cost is mostly the FNV loop and the line pieces already measured. The FNV loops (0.93G of the
+text stage) and the random-number arithmetic of the body (about 0.6 k instructions an order) were left
+alone: per-byte loops belong to another round. Instruments' CPU Profiler gave unsymbolicated addresses
+here, so the breakdown above came from cut-down copies and instruction counts, not a profile.
+
 ## The pipeline benchmark, first round: regexes and small JSON objects
 
 `bench/pipeline/run.sh` at 1M orders went from **Vu 45.4G instructions to 27.85G** (Rust 26.85G, so from
@@ -459,6 +1636,71 @@ dropped in main and 1000000 deep in a task (an 8 MB stack). Taking the check out
 drop in the C makes the task's drop overflow the stack ("panic: stack overflow"), so the test sees a
 type wrongly called flat. Nothing found.
 
+**std/re: search and fullmatch go straight to their usual way.** `re.search` and `re.fullmatch` called
+search_from, a 700-node function that tests a dozen cases before it picks one; its prologue alone saved 12
+registers. Now they check the common cases first: fullmatch with the DFAs runs rev_start itself
+(then the Match, or with_groups), and search of a short text with groups calls bt_search itself, the
+same tests search_from makes in the same order. Anything else still goes through search_from. A micro
+program of 3M fullmatch calls (`[A-Z]{2}-[0-9]{5}`): 1.020G -> 0.880G; 1M address searches 3.05G ->
+3.02G; the pipeline 26.73G -> 26.60G. Attack: targeted 6947, 12 patterns (groups that are fixed, whole,
+nested, optional or alternatives; ^, $ and \b) on texts of 0 to 6000 bytes in 5 alphabets (one
+non-ASCII), every search and fullmatch span and group hashed against Python's re (re.ASCII, as the spec
+says); run_re and run_re_inner against Python. Breaking the new paths (bt_search anchored, rev_start's
+answer taken as found when it is past 0) fails 6947. Passing with_groups `full` false instead of true
+was not caught: it only matters for a match too long for the backtracker (the VM's fallback), which
+6947 doesn't reach.
+
+**Optional structs into the caller's slot.** `if m = f(...)` (or `while`), where f returns an optional
+struct, got a box from f's thread-local free list and gave it back after the block. Now the caller
+declares the struct zeroed in its frame and calls f's copy fn_f__o with its address: a return of a
+struct made there writes it into the slot (no box), a return of another such function's call passes
+the slot on, and anything else (a local, a parameter's copy) moves its box's contents into the slot and
+releases the box. The slot is the hidden variable that owns the result and is dropped as a struct after
+the block; m points into it as it pointed into the box, and a binding is never moved, so nothing else
+can own it. Only for structs whose zeroed value drops to nothing (Strs, lists, optionals, structs and
+enums with no cycle and no map: what a nil result leaves there is dropped as it is), functions that
+don't fail, aren't generic or C, and are at most 200 nodes (os_prepare: the copy is a second copy of
+the function; std/re's vm_search and search_from stay out). A box the copy returns anyway is moved in by
+the caller too. The pipeline 26.60G -> 26.49G (re.search, re.fullmatch and the JSON decoder's
+parse_line); the micro program's 3M fullmatch calls 0.880G -> 0.799G and 1M searches 3.02G -> 3.01G. Of the other 218 bench programs
+only the pipeline uses it (their C is the same but for file paths). Attack: targeted 6948 (every kind
+of return; if, if var changing it in place, while, with a condition, else, break, continue; nested
+and recursive; in a task and a par loop; Strs, lists, an optional struct and an enum inside; against
+Python), 6949 (copied out into a list, an outer variable and a return; a generic struct; a method-style
+call; a closure reading the binding; the same function in its own argument), memory/opt_struct_slot
+(80 rounds of 4000 calls on the main thread and in a par loop: resident memory must not grow). Taking
+out both moves of a returned box into the slot made memory/opt_struct_slot grow from 30 MB to 378 MB
+(the leak; this Mac's sanitizers have no LeakSanitizer); declaring the slot without zeroing it made 6948
+crash under ASan. Nothing found in the change itself.
+
+**6439 under gcc's AddressSanitizer: held list parameters off the fake stack.** On Linux arm64 CI
+(Ubuntu gcc, whose ASan has detect_stack_use_after_return on by default) 6439 took 245 s instead of
+main's 42 (limit 120), most of it in `__asan::FakeStack::Allocate` under std/re's closure2. std/re's
+closure2, st_add and build_dfa were the same as main's; the change was the compiler's held parameter
+headers (param_hdrs: a read-only list parameter's header copied into a local `vp_xs`). gcc's ASan gives
+such a local a frame of its own as soon as its address reaches anything, even an inline accessor
+(`vu_at_(&vp_prog, i)`) or a recursive call (`closure2(&vp_prog, ...)`), and with the check on that
+frame is on the fake stack, at every level of the recursion (gcc-14 -O2 -fsanitize=address -S: closure2
+and closure called `__asan_stack_malloc_1`, main's didn't). Now (1) a held parameter lent to a call
+passes the parameter's own pointer (the same header: nothing can change it while the function runs), in
+every build, and (2) under gcc's ASan (`__SANITIZE_ADDRESS__`) the name is a macro for the parameter's
+header instead of a copy (`#define vp_xs (*v_xs)`, undefined at the function's end); clang keeps the
+copy in registers once the accessor is inlined and is unchanged. With gcc-14 -S the std/re functions
+that allocate fake frames are main's again, but for new functions that don't recurse (bt_run, bt_work,
+with_groups, inner_literal, ascii_masks). This Mac's clang never showed the slowdown (--san 6439 with
+detect_stack_use_after_return=1: main 85.0G instructions, the branch before 84.4G), so the Linux time is
+not measured here. Attack: targeted 6950 (held lists lent on: recursion with the two lists swapped, a
+tree walk 50,000 deep, a reader beside a closure and a nested function, against Python); the C under
+gcc-14 -fsanitize=address with the gate's warning flags warns about nothing new (its 5 warnings are the
+runtime's, on main too). targeted 2483/0, run_re 3102/0, run_re_inner 3812/0.
+
+**std/re's closure2 as a loop.** It follows JMPs, SAVEs and first branches in place and keeps the second
+branches on a stack in Marks, so a chain of 9,000 splits no longer nests 9,000 calls (on a par thread's
+stack, or on ASan's fake stack). 6439 release 10.12G -> 9.98G instructions; --san with
+detect_stack_use_after_return=1 on this Mac 84.4G -> 84.8G (under gcc's ASan the loop's held header
+gives it one fake frame per call, not per level). Attack: targeted 6951 (9,000 optional classes in a row
+compiled and searched on par threads, against Python), run_re, run_re_inner.
+
 **Other programs.** bench/workloads, bench/llm (vu, v2_vu) and bench/mem: the C that all 47 programs
 compile to is the same before and after (byte for byte but for file paths), so none of their numbers can
 move. bench/re (best of 3, instructions): `(\w+)@(\w+)\.com` -28.7% (the backtracker); the other 19
@@ -490,6 +1732,107 @@ run_ffi.py (leak checks off) 207/0; run_re.sh 3102/0; run_re_inner.sh 3812/0; ru
 programs in the first section), 3 failed: 1183_autopar_stack_overflow (a timeout under load) and
 728_pbkdf2_yields (a timing check), both the same split and whole when run again, and three ffi x28 programs
 (102, 106, 115) that fail the same way with the compiler from before this change on this Mac.
+## Smaller enums: a one-byte tag, and the tag in a Str's or list's capacity (branch vu-agent-e)
+
+An enum was `struct { int32_t tag; union { ... } u; }`: 4 bytes for a payload-less enum (Rust: 1),
+and 32 for one variant holding a Str or a list next to small ones (Rust: 24, the tag in `String`'s
+capacity niche). Sizes from `sizeof` of the generated C (arm64), Rust's by its layout rules (niche
+filling; not compiled here):
+
+| enum | before | now | Rust |
+|---|---|---|---|
+| `Red / Green / Blue` | 4 | **1** | 1 |
+| its optional `Color?` (`{v, has}`) | 8 | **2** | 1 |
+| `On(b: Bool) / Off` | 8 | **2** | 1 |
+| `Two(a: Bool, b: Byte) / Zero` | 8 | **3** | 2 |
+| `Num(v: Int) / Plus / End` | 16 | 16 | 16 |
+| its optional `Tok?` | 24 | 24 | 16 |
+| `P2(x: Int, y: Int) / P0` | 24 | 24 | 24 |
+| `M1(x: Int, b: Bool) / M2` | 24 | 24 | 16 |
+| `Named(s: Str) / Anon` | 32 | **24** | 24 |
+| `Named(s: Str) / Id(n: Int) / Anon` | 32 | **24** | 24 |
+| `Items(xs: [Int]) / Empty` | 32 | **24** | 24 |
+| `JNull / JNum(Float) / JStr(Str) / JArr([Json])` | 32 | 32 | 32 |
+| `B1(4 Ints) / B0` (plain data, not boxed) | 40 | 40 | 40 |
+
+The best C layout is Rust's in every row; the three rows where Vu is still bigger are left (below).
+
+**Changed** (c2_types.vu plan_box, niche_at, etag/etag_is/elit; the eight places that read or
+wrote `tag` now go through them):
+
+- **The tag is one byte** (two past 256 variants), widened to the payloads' alignment so it leaves no
+  padding before them (`uint64_t` before 8-byte payloads: same size as before). A struct field of a
+  payload-less enum is laid out with the Bools and Bytes. The first version kept a byte before 8-byte
+  payloads: clang then wrote the seven padding bytes of every new value apart from its tag
+  (bench/mem/expr 1.213G -> 1.260G instructions, +3.9%); with the word, 1.199G (-1.2%).
+- **A niche**: when one variant holds a Str or a list (or a struct holding one, by value) and every
+  other variant's payload is at most 16 bytes, the enum has no tag field: the other variants store
+  `-(k + 2) << 32` in that Str's or list's capacity, which no real one takes (a Str's capacity is >= -1,
+  or a stack buffer's -(bytes + 1), a few KB; a list's >= 0). The test for a variant reads the
+  capacity's high half (one 32-bit load and a compare with a small constant). Writing the Str in place
+  (growing it in `match var`, moving it out: zeroed, an empty static Str) keeps it a valid capacity,
+  so it stays that variant; a zeroed value is that variant holding nothing, which its drop frees as
+  nothing. Each such enum gets `_Static_assert`s that no other variant reaches the capacity and that
+  the Str's variant is the largest.
+- Nothing documented changes: SPEC.md promises no enum layout, and enums don't cross the FFI.
+
+**Measured** (arm64, 10-core Mac under a load average of 17-30 from other sessions; best of 3 of
+`/usr/bin/time -l`; peak RSS, instructions retired, wall). Programs whose C didn't change aren't
+measured: of bench/mem, bench/workloads, bench/llm (all variants) and examples (97 programs), only
+four have different C (the rest are byte-identical apart from file paths, so identical binaries):
+
+| program | peak before -> now | instructions before -> now | wall |
+|---|---|---|---|
+| probe: 10M payload-less enums (`[Dir]`), 5 passes | 40.5 -> **12.0 MB** | 0.913G -> 0.887G (-2.8%) | 0.05 s both |
+| probe: 10M `Named(Str) / Anon` | 616 -> **463 MB** (-25%) | 1.413G -> 1.423G (+0.7%) | 0.09 -> 0.08 s |
+| probe: 10M tokens `Ident(Str) / Num(Int) / 4 plain` | 616 -> **463 MB** (-25%) | 1.688G -> 1.670G (-1.1%) | 0.09 -> 0.08 s |
+| bench/mem/expr 3000 14 (tag widened, no size change) | 1.7 MB both | 1.213G -> 1.199G (-1.2%) | 0.21 s both |
+| bench/workloads/calc (Tok, Expr: niches) | 14.0 -> 11.4 MB | 3.43G -> 3.64G (**+6.1%**) | 0.40 s both |
+| bench/workloads/calc, VU_THREADS=1 | 2.0 MB both | 3.337G -> 3.556G (+6.6%) | 0.44 -> 0.45 s |
+| bench/workloads/vm | 1.5 MB both | 1.562G both | 0.12 s both |
+| examples/json (23 MB file) | 228 MB both | 1.431G -> 1.424G | 0.10 s both |
+
+The compiler has no enums (its 123 types are structs): its C is the same as before (the self-build's
+C hit the cache of the old compiler's), `compiler/vuc check compiler/vuc.vu` 2.148G instructions
+both (VU_THREADS=1, both compilers built by build.sh), front end 516-558 ms both.
+
+**What didn't pay, and what costs:**
+
+- calc's +6% instructions is the niche's price on a parse-heavy program whose lists are small: the
+  tests compare a loaded 64-bit word against constants clang materializes (`mov` + `cmp`), 24-byte
+  elements are indexed with a `madd` instead of a shift, and the 32-byte copies were one `ldp`/`stp`
+  of q registers. Measured variants: the tag test as the decoded tag `== k` (3.613G, worse), the
+  capacity's high half (now, 3.638G), the whole union not zeroed before a variant's payload (no
+  change). Wall time is the same, memory 19% lower; on lists of millions the smaller elements win
+  (the probes: fewer instructions). Kept, as Rust makes the same trade.
+- Not done: the tag in the payload's tail padding (`M1(x: Int, b: Bool)`: 24, Rust 16) needs every
+  variant's struct flattened with the tag at one offset; and an optional of a plain enum using a spare
+  tag value instead of `has` (`Tok?`: 24, Rust 16) touches every `{v, has}` site of the optionals
+  (about 25). Neither was measured.
+
+**Attack rounds.** Round 1 (6760-6789, every result computed by a Python model and run through
+`tests/try.sh`: check, quick run, ASan/UBSan/LSan with the same output, C audited under gcc -Wall
+-Wextra): payload-less enums in lists, struct fields, optionals and maps; niche enums with static,
+owned, grown and sliced Strs, the Str variant not first, a list variant grown through `match var`, a
+niche inside a struct payload, an enum of a niche enum, generic `Maybe[T]` at Str, [Int], Int and
+Bool, a recursive tree with Str leaves (a 5,000-deep chain), `Name?` lists, maps of them, channels
+between tasks and a Shared list read by four tasks (6769) and par loops making and reading them
+(6770; both also under TSan, `CC=clang ./vu build --tsan`: exit 0, right output, no reports),
+to_json/from_json round trips, a match guard and an enum map key (refused, as before), moves through
+own parameters and swaps, typed errors (`throws E`) with each variant and their messages, a 300-variant
+enum (two-byte tag), structs of enums sorted by key and by a comparison, closures capturing them and
+an enum holding a closure, plain-data payloads (Bool, Byte, Float) and their optionals, or-pattern
+arms over the niche, an enum tree consumed by an own function, lists of Str lists as the niche, nested
+maps, one-variant enums, a boxed variant next to the niche, a million tokens: found nothing (my own
+test mistakes aside: `.bytes()`, `.reverse()` and guards don't exist). Round 2: the niche tests built
+split (VU_SPLIT=always), --debug and --malloc; a memo'd function on a plain enum (`--memo-force`)
+and a struct-of-arrays-shaped list of structs holding enums: found nothing.
+
+**Suites** (once, at the end): run_targeted 2384 passed, 0 failed; `CC=clang run_mt.sh` 147 passed;
+run_memory 15 passed; run_ffi (LSan off: it doesn't work on macOS arm64) 62 passed; run_split 2498
+passed, 1 failed: 5450_solo_overflow_flush timed out (rc 124) in its split build at a load average
+of ~28; it has no enums, and built split again afterwards it panics as expected in 0.16-0.28 s
+("split and whole the same: 1832 programs").
 ## Carved memory given back: slabs whose buffers are all free go to other sizes or to the system (the size-phases probe 1.33 GB -> 29 MB, Rust 132 MB)
 
 **The gap.** The memory survey's probe (lists of 128 sizes, each size's 20,000 built and dropped in
@@ -999,6 +2342,31 @@ First numbers (M1 Max, load average ~50, best of 2): **Vu 45.4G instructions, 5.
 Also: run_targeted.sh's build timeout goes from 60 s to 180 s. A sanitizer build of a program using std/re takes
 8–9 s here (12 runs each of 1053 and 6435, no outliers). It passed 60 s on busy CI machines twice (#213 and
 #224), where it was reported as a compiler hang.
+
+## Streaming JSON totals by service
+
+An ordinary `from_json` followed by an integer sum can now initialize the
+accumulator between the decode and loop. An empty string-to-integer map
+there can collect totals by a field in the same pass. The fast path
+accepts JSON whitespace and checks escaped strings in unused fields.
+It copies each distinct key into the map. Overflow or a spelling outside
+the fast path discards partial results before trying the ordinary decoder.
+
+On one M1 Max, [the batch HTTP benchmark](bench/rollup) went from 26,212
+to 35,861 verified responses per two seconds (+36.8%, six alternating
+pairs against 873bb2eb6). Each request had 1,000 events. The file benchmark
+also checks results against Python. Grouping 300,000 compact events and
+returning the top 20 took 11.05 ms, down from 18.66 ms. Streaming C++ with
+simdjson took 16.19 ms. See the benchmark for repeated measurements and limits.
+
+The first round found a compiler panic when registering the scalar temporary
+as a composite type. Only the map needs registration. The next round covered
+field order, skipped escapes, an empty key, a late syntax error after overflow,
+overflow on valid input, mismatched grouping keys and a second reader. It
+found no further issue. Generated C checks verify both activation and refusal.
+A further comparison of 3,000 generated documents, truncations and edits
+matched the ordinary decoder in default, sanitizer and pool sanitizer builds.
+GCC 14 reported no warnings on the generated comparison program.
 
 ## Carved buffers and the x28 register decided on the glue as compiled
 

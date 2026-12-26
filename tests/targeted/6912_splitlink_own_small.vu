@@ -1,0 +1,50 @@
+# attack: split_link's static functions: small functions called only in their own part (index_of over a const list, from a small caller whose copies other parts get), small functions also named as values (kept extern), recursive and memoized ones, a par loop's body, run whole and in parts of 20, 40 and 80 lines
+# expect: output 806141 63 42 6765 9 <bee><cat> 5
+const WORDS = ["ant", "bee", "cat", "dog", "eel", "fox"]
+
+fn index_of(xs: [Str], s: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == s: return i
+  return -1
+
+fn code(s: Str) -> Int:
+  return index_of(WORDS, s) + 1
+
+fn twice(x: Int) -> Int:
+  return x * 2
+
+fn add1(x: Int) -> Int:
+  return x + 1
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn fib(n: Int) -> Int:
+  if n < 2: return n
+  return fib(n - 1) + fib(n - 2)
+
+fn depth(n: Int) -> Int:
+  return 0 if n <= 1 else 1 + depth(n / 2)
+
+fn tag(s: Str) -> Str:
+  return "<" + s + ">"
+
+fn tags(xs: [Str]) -> Str:
+  var out = ""
+  for x in xs: out += tag(x)
+  return out
+
+fn score(s: Str) -> Int:
+  return code(s) * 10 + s.len
+
+fn main():
+  var total = 0
+  for w in ["dog", "cat", "yak", "fox", "ant", ""]:
+    total = total * 7 + score(w)
+  var fs = [twice, add1]
+  var acc = 1
+  for i in 0..10:
+    acc = apply(fs[i % 2], acc)
+  let g = twice
+  let part = WORDS[1..3]
+  print("{total} {acc} {g(21)} {fib(20)} {depth(1000)} {tags(part)} {code("eel")}")

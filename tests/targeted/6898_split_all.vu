@@ -1,0 +1,9 @@
+# attack: observing len and moving the list both require the entire split
+# expect: output 5 alpha omega
+fn fields(text: Str) -> [Str]:
+  let words = text.split()
+  if words[0] == "skip": return []
+  return words
+fn main():
+  let words = fields("alpha b c d omega")
+  print("{words.len} {words[0]} {words[4]}")

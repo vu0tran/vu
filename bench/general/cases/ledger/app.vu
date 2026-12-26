@@ -1,0 +1,39 @@
+# Transfers between named accounts, refusing overdrafts; prints the 10 richest.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+type Acct:
+  name: Str
+  bal: Int
+
+fn main():
+  var seed = 25
+  var bal: {Str: Int} = {}
+  for i in 0..50000: bal["acct-{i}"] = 1000
+  var refused = 0
+  var moved = 0
+  for t in 0..400000:
+    let a = "acct-{rnd(&seed, 50000)}"
+    let b = "acct-{rnd(&seed, 50000)}"
+    let amt = 1 + rnd(&seed, 800)
+    if a == b or bal[a] < amt:
+      refused += 1
+      continue
+    bal[a] -= amt
+    bal[b] += amt
+    moved += amt
+  var top: [Acct] = []
+  for k, v in bal: top.push(Acct(k, v))
+  top.sort(by: fn(x, y) => x.bal > y.bal or (x.bal == y.bal and x.name < y.name))
+  print("{refused} refused, {moved} moved")
+  for i in 0..10: print("{top[i].name} {top[i].bal}")

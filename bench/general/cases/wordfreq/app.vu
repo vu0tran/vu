@@ -1,0 +1,32 @@
+# Counts words in generated text and prints the 20 most common.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+type WC:
+  w: Str
+  n: Int
+
+fn main():
+  var seed = 42
+  var counts: {Str: Int} = {}
+  var bytes = 0
+  for i in 0..400000:
+    let r = rnd(&seed, 512)
+    let w = word(r * r / 512)
+    counts[w] = counts.get(w, 0) + 1
+    bytes += w.len
+  var top: [WC] = []
+  for k, v in counts: top.push(WC(k, v))
+  top.sort(by: fn(a, b) => a.n > b.n or (a.n == b.n and a.w < b.w))
+  print("{top.len} words, {bytes} bytes")
+  for i in 0..min(20, top.len): print("{top[i].w} {top[i].n}")

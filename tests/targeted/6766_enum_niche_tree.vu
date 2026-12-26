@@ -1,0 +1,28 @@
+# attack: a recursive enum through optionals whose leaf holds a Str (the tag in its capacity, the node's two links before it): a deep chain and a wide tree built, walked, rebuilt and dropped
+# expect: output 6143 5003
+type Tree:
+  Leaf(s: Str)
+  Node(l: Tree?, r: Tree?)
+
+fn build(d: Int, i: Int) -> Tree:
+  if d == 0: return Leaf("x{i}")
+  return Node(build(d - 1, i * 2), build(d - 1, i * 2 + 1))
+
+fn size(t: Tree) -> Int:
+  match t:
+    Leaf(s): return s.len
+    Node(l, r):
+      var n = 1
+      if a = l: n += size(a)
+      if b = r: n += size(b)
+      return n
+
+fn chain(n: Int) -> Tree:
+  var t = Leaf("end")
+  for i in 0..n: t = Node(t, nil)
+  return t
+
+fn main():
+  let t = build(10, 1)
+  let c = chain(5000)
+  print("{size(t)} {size(c)}")

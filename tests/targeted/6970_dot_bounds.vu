@@ -1,0 +1,8 @@
+# attack: a nonzero starting point leaves the last shifted index out of bounds
+# expect: panic index 32 out of bounds for a list of length 32
+fn dot(xs: [Int], ys: [Int], n: Int, base: Int) -> Int:
+  var s = 0
+  for i in 1..n: s += xs[i] * ys[base+i]
+  return s
+fn main():
+  print("{dot([1]*32,[2]*32,30,3)}")

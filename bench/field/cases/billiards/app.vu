@@ -1,0 +1,50 @@
+type Ball:
+  x, y, vx, vy: Int
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let width = a[1]
+  let stride = width / 32 + 3
+  var balls: [Ball] = []
+  for i in 0.. ((a.len - 2) / 4):
+    let p = 2 + 4 * i
+    balls.push(Ball(a[p], a[p + 1], a[p + 2], a[p + 3]))
+  var grid: [[Int]] = []
+  for i in 0..stride * stride: grid.push([])
+  var hits = 0
+  for tick in 0..a[0]:
+    for var bin in grid: bin.truncate(0)
+    for i in 0..balls.len:
+      var b = Ball(balls[i].x, balls[i].y, balls[i].vx, balls[i].vy)
+      b.x += b.vx
+      b.y += b.vy
+      if b.x < 8 or b.x > width - 8: b.vx = -b.vx
+      if b.y < 8 or b.y > width - 8: b.vy = -b.vy
+      b.x = min(width - 8, max(8, b.x))
+      b.y = min(width - 8, max(8, b.y))
+      grid[(1 + b.y / 32) * stride + 1 + b.x / 32].push(i)
+      balls[i] = b
+    for i in 0..balls.len:
+      let cell = (1 + balls[i].y / 32) * stride + 1 + balls[i].x / 32
+      for row in -1..2:
+        for col in -1..2:
+          for j in grid[cell + row * stride + col]:
+            if j <= i: continue
+            let dx = balls[i].x - balls[j].x
+            let dy = balls[i].y - balls[j].y
+            if abs(dx) >= 16 or abs(dy) >= 16: continue
+            if abs(dx) >= abs(dy):
+              if dx * (balls[i].vx - balls[j].vx) >= 0: continue
+              let v = balls[j].vx
+              balls[j].vx = balls[i].vx
+              balls[i].vx = v
+            else:
+              if dy * (balls[i].vy - balls[j].vy) >= 0: continue
+              let v = balls[j].vy
+              balls[j].vy = balls[i].vy
+              balls[i].vy = v
+            hits += 1
+  print("{hits}")
+  for b in balls: print("{b.x} {b.y} {b.vx} {b.vy}")

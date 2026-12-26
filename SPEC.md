@@ -69,8 +69,10 @@ so how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `F
 list of the other fields together (the layout C and Rust programs write by hand as "struct of
 arrays", or hot/cold splitting), so a loop over `ps[i].x` reads only the `x` values, one after
 another. It does when that's cheaper for the program's loops, counted in bytes read per element and
-streams of memory (a loop that reads every field stays fastest as one list; a loop full of branches
-doesn't gain), and when no use of a `[P]` looks at it as a list: a slice, a sort, `in`, `==`, JSON, a
+streams of memory. A loop with branches can still benefit when it scans just one or two
+fields of records at least 64 bytes wide. The cost estimate discounts this saving for
+branches and excludes it for a parallel reduction. Uses of a `[P]` as a whole can prevent
+splitting. A slice, a sort, `in`, `==`, JSON, a
 built-in function given one, a generic function with `P` in its type arguments, or a `par` loop
 indexing one keeps `P`'s lists as they are. Everything else a list value does works the same either
 way (being returned, moved, kept in a struct, a list, a map or an optional, captured), and so do the
@@ -87,7 +89,39 @@ is the same (values, lengths, checks, their messages and their order); only time
 When every value the list can be given is known to fit (`[0] * n` written only with constants, `x % k`,
 `min`/`max` with a constant and the like, and moved or `swap`ped only with lists that fit too: a Game of
 Life's two grids), it is kept at that width from the start, whatever its size.
+
+A list that a loop whose passes go to threads reads in runs, one element after the next (`a[p + i]`
+for `i` the counter of a `for i in 0..d` inside it), is looked at where that loop starts instead, not
+as it is filled, and only when the loops read some run on more than one pass (a layer's weights, read
+again for every row). The loop then has a copy for each of 1, 2 and 8 bytes, and all such lists it
+reads are brought to one of those widths before it. One read in sums of products
+(`sum += a[p + i] * b[q + i]`, or `-=`) is looked at whatever its size: at 1 or 2 bytes an element such
+a sum reads 16 or 8 elements a step where at 8 bytes it reads 2 (and 8 a step where one side is an
+ordinary 8-byte list, as a second layer's `sum += hidden[i] * a[q + i]`). Any other from 2^20 elements. A list
+whose elements the loops read once stays at 8 bytes: looking at it costs about as much as one reading
+gains.
+
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
+
+`vu build app.vu --report` builds and prints which optimizations the build applied, line by line:
+
+```
+app.vu: 3 of the 50 optimizations the report knows by name applied, by line
+app.vu:3: for i in 0..4: t += i * i
+    Loop copy with deferred checks
+    Small loops written out whole
+app.vu:4: print("{t} and {t + 1}")
+    Template built at its exact size
+
+what each one needs
+  Small loops written out whole: a literal-bound range loop of 2 to 16 passes with a small body, ...
+```
+
+and then each loop's remaining checks, as `vu check --checks` gives them. The first part is read off
+the C the build wrote, so it is what the binary does; it lists the optimizations that leave a name
+of their own in the C (50 of them), in the program's files and not in the standard library's. An
+optimization missing from a line where you expected it was not applied there: the last part says
+what each one needs.
 
 `vu build app.vu --explain` prints the application loop report on stderr while building.
 It describes checks, optimization choices and conditions for adaptive execution. Actual
@@ -523,6 +557,13 @@ fn main():
   itself (make it top-level to recurse). Closure parameters are read-only, except `own` ones and
   `var` ones; a closure with a `var` parameter must be `own fn` (`own fn(var db: pg.Db) =>
   ...`), since a borrowing one could be handed, with `&`, a variable it also borrows.
+- **Field selectors.** `rows.sort(key: .score)` means `rows.sort(key: fn(r) => r.score)`.
+  A selector can fill a whole positional or named argument when the call supplies the input
+  type of a one-parameter function. It can follow fields (`.customer.name`), read a tuple
+  position (`.0`) or take a length (`.tags.len`). Each selector takes its own argument,
+  so `data.sum_by(rows, .store, .amount)` groups by store and sums amounts. The usual
+  rules for reading and moving fields apply. For calculations, method calls or indexing,
+  write the closure explicitly, as in `fn(r) => r.price * r.quantity`.
 - **What a closure can see.** It reads the variables it names from where it's written, and
   can't change them. A plain closure **borrows** them: it can be called, bound with `let`, or
   passed to a function, but not stored, returned, sent or put in a `var`, so it can never
@@ -591,6 +632,10 @@ xs.largest(fn(a, b) => a > b)   # generic functions infer from the receiver
 if k not in seen: seen[k] = true
 if word not in ["if", "else"]: names.push(word)
 ```
+
+Two spellings of one sum compile to the same code: for an Int or Float variable, `x = x + e` and
+`x = x - e` are `x += e` and `x -= e` (when `e` doesn't name `x`), and for an Int `k`, `1 + k` is
+`k + 1`. Nothing about the result, the overflow check or the messages changes with the spelling.
 
 A program can define `+ - * / %` for its own structs and enums, and `-` alone (negation), with a
 function named by the operator. `v += w` is then `v = v + w`.
@@ -890,7 +935,12 @@ code 101. It never reads or writes memory it shouldn't. In hot loops the checks 
 whose range the loop shows (`xs[i + k]` with `i` the counter, `xs[0]`, `t[x & 255]`, the two
 ends of `while lo < hi`) are checked once before it starts, and so are sums that can only grow
 so much (`s += int(b)`, or `s += x` and `s += xs[i] * xs[j]` over a big `[Int]` kept at 1, 2 or 4 bytes an
-element); a loop that only computes numbers runs first with its checks recorded
+element), and sums over the elements of a list the function made itself: a list made as `[k] * n`
+and used in that loop alone holds what the loop stores into it, and any other is read once before the
+loop to see what range its elements (or its structs' `Int` fields) are in
+(`abs(xs[j] - px) + abs(ys[j] - py)`, `balls[i].x - balls[j].x`). Indexes that are themselves read from a list the loop
+only reads (`dist[a[2 + e * 3]]`, `for w in adj[u]: seen[w] += 1`) are tested once before the loop too, when it is inside no other
+and has a loop inside it: the elements at the positions read, a whole list of indexes, or every row of a `[[Int]]`; a loop that only computes numbers runs first with its checks recorded
 instead of stopping it (so the C compiler can vectorize it), then again checked if any failed. A nest
 of two or three range loops around one assignment to an element of a `[[Float]]`, `[[Int]]` or flat list
 (`c[i][j] += a[i][k] * b[k][j]`, `t[j][i] = a[i][j]`, `out[i * n + j] = ...`, or a sum kept in a variable
@@ -979,7 +1029,9 @@ fn main(fs: Fs) throws:
 ```
 
 On Linux and macOS, `fs.read` may request kernel read-ahead on an already-open
-regular file of at least 4 MiB. It opens paths in program order.
+regular file of at least 4 MiB. It opens paths in program order. On macOS, `fs.read` of a pipe or a
+socket (a named pipe, `/dev/stdin` when it is one) whose writer sends small pieces quickly sleeps a
+few microseconds (at most 100) between reads, as `os.read_stdin()` does.
 
 `fs.read` and `fs.write` can fail (missing file, no permission, a zero byte in the path), so
 they are handled like calls to a `throws` function: with `?`, `else` or `match`. So can
@@ -1005,6 +1057,15 @@ covers the rest of the outside world:
 - `os.output(["git", "rev-parse", "HEAD"])` runs a program the same way and returns what it wrote
   to standard output and standard error together, whatever its exit code.
 - `os.read_stdin()` reads all of standard input, to its end (it can fail, so `?` or `else`).
+  When the next statement is a loop that pushes its words as Ints,
+  `let text = os.read_stdin()?` then `for w in text.split(): xs.push(int(w)?)` (an empty
+  `var xs: [Int] = []` may come between them), the complete words may be converted between the
+  reads, while the rest is still arriving: a reader on a pipe spends much of its time waiting. The
+  list, the text and every error are the same as converting afterwards. (Not for a list the
+  compiler keeps in fewer than 8 bytes an element.)
+  On macOS, from a pipe whose writer sends small pieces quickly, it sleeps a few microseconds (at
+  most 100) between reads rather than be woken for each piece; the end of the input is seen that
+  much later.
   Reading it a line at a time with the `stdio` module needs no capability: standard input and
   output are the program's own streams.
 - `os.read_stdin(n)` reads up to n bytes of standard input as they arrive (`""` at its end); it
@@ -1475,6 +1536,23 @@ print(lib.count_words(b"the quick brown fox", -1))   # 4
   aren't C keywords or already the C library's (the C compiler names a clash). Exported functions
   are ordinary Vu functions too, and a library may have a `main` (it isn't run).
 
+```
+vu build --lib doc.vu -o doc.o                  # an object, to link into another program, and doc.h
+vu build --lib --glue adapter.c doc.vu -o doc.o # with C of its own compiled in
+vu build --lib --c-only doc.vu                  # doc.c and doc.h: nothing compiled
+```
+
+- With `-o NAME.o` the library is one object file. Only its exported functions (and its glue's) are
+  visible, so several Vu libraries can go into one program.
+- `--glue FILE.c` compiles a C file with the library, after everything the C declares, so it can use
+  what `export fn` can't express: hold a Vu struct (`T_Name`) for as long as it likes, call any function
+  of the main file (`fn_name`), drop values (`drop_S_Name`). Its functions that aren't static are the
+  library's too. Those names are the compiler's own and can change with it; a change shows as a C
+  compile error, not at run time.
+- A big library is built in parts like a big program: the first build uses every core, and a rebuild
+  compiles only the parts an edit changed. The C of `--c-only` or `--emit-c` is one file, which the C
+  compiler takes whole every time, so prefer `--glue` to including that C in a file of yours.
+
 ## Pure calls in loops
 
 ```
@@ -1794,6 +1872,11 @@ the type of `e` (of `k` and `v`); a `let` with a type, or a `return` from a func
 a list or map, gives it instead (`let fs: [Float] = [1 for x in xs]`). An element whose type can't be
 told (`nil`, `[]`) needs that annotation; one with no value (a call returning nothing) is an error.
 
+`let ys = [e for x in xs]` (or `var`, with a list type or none) is those two statements with `ys`
+itself the list its loop fills, so it compiles to what the loop written out by hand compiles to
+(given the same type: with none written, the list's type is found from `e`). A `ys` declared with
+`let` can't be changed once its loop is done.
+
 Since it runs before its statement, a comprehension can't be where the statement might not compute
 it: on the right of `and`/`or`, in an `if` expression's value, an `else` fallback, an `elif` or `while`
 condition, a constant or a default; and one that calls functions can't come after a call in the same
@@ -1817,7 +1900,8 @@ unordered for i in 0..xs.len:
 
 `unordered for i in a..b:` runs its passes as a `for` does (in order, or on threads when nothing
 could tell: below); only its sums change. A sum is a variable from outside the loop that the body
-changes only with `+=` or `-=` (Float or Int; any number of them, in branches or inner loops too).
+changes only with `+=` or `-=` (Float or Int; any number of them, in branches or inner loops too;
+`s = s + e` and `s = s - e` are those).
 The passes are cut into chunks of 4096 (the last one shorter), and in each chunk each sum is split
 into 8 partial sums: pass t of the chunk (counting from 0) adds into partial t mod 8, partial 0 of
 chunk 0 starting at the sum's value and every other partial at -0.0; after the chunk's last full block of 8 passes the partials are combined as
@@ -1935,10 +2019,22 @@ let rows = from_json(text, [Reading])?
 for row in rows: sum += row.value
 ```
 
-When nothing else reads the list, Vu can sum an Int field while decoding
-compact records of up to eight Int and Str fields in declaration order.
-It also recognizes a list of Int. Other spellings, escaped strings and
-overflow go through the ordinary decoder and loop, preserving errors.
+When nothing else reads the list, Vu can sum an Int field while decoding.
+The zero initializer can also go between the decode and the loop. A fresh
+map there can collect sums by a Str field in first-seen order.
+
+```
+let events = from_json(text, [Event])?
+var totals: {Str: Int} = {}
+for e in events:
+  totals[e.service] = totals.get(e.service, 0) + e.bytes
+```
+
+The streaming path handles records of up to eight Int and Str fields in
+declaration order, including JSON whitespace. A scalar sum can also read
+a list of Int. Escapes in unused string values are checked. Other shapes,
+escaped grouping keys and overflow fall back to the ordinary decoder and
+loop. The entire input is checked before any addition can report overflow.
 
 ```
 rows.sort(key: fn(r) => -r.score)
@@ -1972,6 +2068,13 @@ for user in users:
 
 For repeated scans like this one, Vu can index an Int field and visit every
 matching row in its original order. A mutable search key keeps the ordinary scan.
+Two Int fields can share a composite index, as in
+`if order.uid == user.id and order.year == year: total += order.cost`.
+Both search values must be immutable names or simple field reads. A loop ending
+the match with `break` or `return` still finds the first exact match. The index
+is built only after repeated scans and costs space proportional to the list.
+A miss in an inclusive range ending at `orders.len` still raises a bounds error.
+
 A loop such as `for word in words(text)` can stream a helper's result when its
 only statement returns `s.split()`, `s.split("::")`, `s.chars()` or `s.codes()`
 on a borrowed string parameter. The separator must be a nonempty literal when
@@ -2051,7 +2154,8 @@ much as running them on other threads saves.
 
 Only when it pays, as for a parallel map: the first chunk runs timed, and the others go to the pool if
 they would take more than 0.2 ms at its rate. A loop keeps what it gets on one thread instead when it
-reads a list kept narrow or as bits, when its nest is tiled or reordered, when it searches a list
+reads a list kept narrow (other than in runs, which it reads at the one width the list has when the
+loop starts) or as bits, when its nest is tiled or reordered, when it searches a list
 through an index, or when its lookups in an Int-key map are fetched ahead. `vu check --checks` says
 which loops run on threads. `VU_PARMAP=off` at build time turns these, and parallel maps, off.
 
@@ -2216,7 +2320,7 @@ let col = name.ljust(w)                 # padded to w characters; also s.rjust(w
 let ys = sorted(xs)                     # a sorted copy; sorted(xs, reverse: true)
 xs.sort()                               # in place; xs.sort(reverse: true)
 xs.sort(by: fn(a, b) => a.n > b.n)     # any element type: by says whether a goes first (stable)
-xs.sort(key: fn(p) => p.age)            # by what the function gives for each (Int, Float, Byte, Bool or Str)
+xs.sort(key: .age)                      # by what the function gives for each (Int, Float, Byte, Bool or Str)
 xs.swap(i, j)                           # exchange two elements in place
 xs.sift_up(i, by: f)                    # heap moves (std heap uses them): xs[i] up while f(it, parent);
 xs.sift_down(i, by: f)                  # down below the children f puts before it
@@ -2322,6 +2426,7 @@ vu check --checks file.vu   # also: the index and overflow checks each loop stil
                             # look in an index, and the pure calls a loop makes once (for the loop, or once
                             # a pass)
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
+vu check --server file.vu   # check a sequence of edits on standard input, one JSON object per line
 vu check --json --index --focus lib.vu --buffer lib.vu text.vu --state st main.vu
                             # (the language server's check) main.vu's program with lib.vu's text read from
                             # text.vu, lib.vu's variables indexed, and incremental: see vu lsp
@@ -2334,6 +2439,8 @@ vu run --release file.vu    # optimized build, then run (options go before the f
 #!/usr/bin/env -S vu run     # first line of a script: run it as ./script.vu
 vu build file.vu [-o out]   # optimized native binary
 vu build --lib file.vu      # a shared library of its export fn functions, and a C header
+                            #   (-o NAME.o: an object to link; --glue FILE.c: C of its own compiled in)
+vu build --c-only file.vu   # write the C (file.c; with --lib, file.h too) and compile nothing
   --profile  report where the CPU time went, at exit (also for run)
   --pgo ARGS profile-guided: build with counters, run with ARGS (repeatable; through sh, in this
              folder, output discarded), build again for what the runs did (gcc, or clang with llvm-profdata)
@@ -2360,7 +2467,7 @@ vu version                  # the release: vu 0.2.0
 vu new web NAME             # a folder NAME with a web app: main.vu, public/, Dockerfile, fly.toml, railway.json
 vu new app NAME             # a web app with accounts on PostgreSQL, pages rendered on the server, CSRF-checked forms
 vu new api NAME             # a JSON API on PostgreSQL with accounts and sessions: main.vu, Dockerfile, railway.json
-vu lsp                      # a language server for editors (diagnostics, formatting, hover, definition, completion)
+vu lsp                      # a language server for editors (diagnostics, quick fixes, formatting, hover, definition, completion)
 ```
 
 Plain `vu run` starts with a quick build. For a script containing a loop,
@@ -2417,6 +2524,19 @@ build. `VU_SYS_PCH=off` goes without.
   optimizer moves work between neighbouring lines, so shares by line are approximate. It's built
   with the release builds' `-O3`; the frames made vgolint's run 1.08x slower (single-threaded, user
   time) and a loop calling a two-push function 1.17x.
+- **`vu check --server file.vu`** reads one request per line until EOF. Send `{}` to read
+  the file again or `{"text":"fn main(): print(\"ok\")\n"}` to check an unsaved replacement.
+  Each response is one JSON object with `ok`, `skipped` (function bodies reused),
+  `message`, `file`, `line` (one-based, zero if unavailable) and `edits`. The server
+  runs an isolated worker per request and keeps private state from successful checks.
+  It can reuse unchanged ordinary function bodies when a body changes. Changes to
+  declarations can require a full check. An error leaves the session available.
+  For some ownership diagnostics the server suggests changing `let` to `var`, adding
+  `own` to a parameter or marking an argument with `&`. Each suggestion passes a
+  fresh check of the program before it is returned. Edits have an LSP `range`
+  (zero-based lines and UTF-16 character offsets, end exclusive) and `newText`.
+  The server never applies the edit to disk. Review the change in ownership before
+  accepting it. Editors can request the same fixes with `textDocument/codeAction`.
 - **`vu lsp`** speaks the Language Server Protocol on standard input and output: the compiler's
   error for each open file (re-checked on every change), and formatting with `vu fmt`. A file without
   `fn main` is checked in the program of an open main file that imports it (else alone, as `vu check`
@@ -2573,6 +2693,7 @@ let values = scan.ints(os)?
 
 `scan.ints` reads standard input to its end, splits it on runs of ASCII whitespace, and converts
 every field to an `Int`. Empty input gives an empty list; an invalid or out-of-range field fails.
+It is that read and loop (above, under `os.read_stdin()`), so the fields are converted as they arrive.
 Use `os.read_stdin` and `split` directly when the input has mixed fields or must be processed as it
 arrives.
 
@@ -2630,17 +2751,25 @@ radix-partitioned hash for many scattered ones; a heap or a sampled threshold fo
 
 ```
 import data
-let g = data.sum_by(rows, fn(r) => r.store, fn(r) => r.amount)  # g.keys ascending, g.vals[i] is g.keys[i]'s sum
-let c = data.count_by(rows, fn(r) => r.store)                   # the same with counts; g.get(7, 0), g.to_map()
-let n = data.count_distinct(rows, fn(r) => r.user)
-let top = data.top_k(rows, 10, fn(r) => r.score)                # row indices, largest first, ties in row order
-let low = data.bottom_k(rows, 10, fn(r) => r.score)
-let w = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)   # Str keys in byte order (count_by_str, get_str...)
+let g = data.sum_by(rows, .store, .amount)    # g.keys ascending, g.vals[i] is g.keys[i]'s sum
+let c = data.count_by(rows, .store)           # the same with counts; g.get(7, 0), g.to_map()
+let n = data.count_distinct(rows, .user)
+let top = data.top_k(rows, 10, .score)        # row indices, largest first, ties in row order
+let best = data.top_sums(rows, 10, .paid, .store, .amount)
+let low = data.bottom_k(rows, 10, .score)
+let w = data.sum_by_str(rows, .name, .n)      # Str keys in byte order (count_by_str, get_str...)
 ```
 
 Keys are Int (or Str with the `_str` forms); a sum that overflows stops the program; the key and
 value functions are called once per pass, so they should be cheap. `docs/intent-ops.md` has the
 design and the measurements against Rust.
+
+`top_sums(rows, k, keep, key, amount)` visits rows in order. It calls `keep` once
+per row and `key` then `amount` once each for a kept row. It sums by Int key
+in a map and selects up to `k` groups with a bounded heap. The returned
+`Ranking` holds parallel `keys` and `vals` lists in descending order of total,
+with smaller keys first on ties. Negative `k` panics. Zero still checks the
+sums for overflow and returns empty lists.
 
 **`log`**: lines on standard error with the time and a level; `log.json` writes one JSON
 object per line for machines.

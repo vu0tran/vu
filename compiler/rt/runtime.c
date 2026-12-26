@@ -1395,7 +1395,37 @@ static inline int64_t vu_ftoi(double f, int line) {
     if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0)) vu_fail(line, "%g does not fit in an Int", f);
     return (int64_t)f;
 }
+/* abs(a - b), with the same error location for both operations.
+   Their combined domain is exactly the differences of magnitude <= INT64_MAX.
+   Unsigned subtraction also covers the full distance from INT64_MIN to INT64_MAX. */
+static inline int64_t vu_scaled_dist(int64_t scale, int64_t a, int64_t b, int line) {
+    uint64_t diff = (uint64_t)a - (uint64_t)b;
+    uint64_t mag = a < b ? 0 - diff : diff;
+    /* The compiler supplies a strictly positive constant. */
+    if (__builtin_expect(mag > (uint64_t)(INT64_MAX / scale), 0)) VU_OVF(line);
+    return (int64_t)mag * scale;
+}
+static inline int64_t vu_idist(int64_t a, int64_t b, int line) {
+    return vu_scaled_dist(1, a, b, line);
+}
 static inline int64_t vu_iabs(int64_t a, int line) { return a < 0 ? vu_neg(a, line) : a; }
+/* Whether every one of n Ints is within lo..hi: the first off bytes into data, each stride bytes
+   after the one before (a list of Ints, or one field of a list of structs). The range proofs' element
+   boxes (eb_cands in c4_stmt.vu): one pass before a loop that then computes with the elements
+   unchecked. */
+static inline int vu_ebox(const void *data, size_t off, int64_t n, size_t stride, int64_t lo, int64_t hi) {
+    if (n <= 0) return 1;
+    const char *q = (const char *)data + off;
+    uint64_t span = (uint64_t)hi - (uint64_t)lo, bad = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t v;
+        memcpy(&v, q + (size_t)i * stride, sizeof v);
+        bad |= (uint64_t)(((uint64_t)v - (uint64_t)lo) > span);
+    }
+    return !bad;
+}
+/* abs() of a value the compiler proved isn't the lowest Int (rp_call) */
+static inline int64_t vu_iabs_nc(int64_t a) { return a < 0 ? -a : a; }
 static inline int64_t vu_imin(int64_t a, int64_t b) { return a < b ? a : b; }
 static inline int64_t vu_imax(int64_t a, int64_t b) { return a > b ? a : b; }
 static inline double vu_fmin(double a, double b) { return a < b ? a : b; }
@@ -1431,6 +1461,55 @@ static inline int64_t vu_vf_mul(int64_t a, int64_t b, uint64_t *f) {
         *f |= (((uint64_t)a + 0x80000000u) | ((uint64_t)b + 0x80000000u)) >> 32;
     }
     return (int64_t)((uint64_t)a * (uint64_t)b);
+}
+/* A tried sum of products. The OR bounds every operand magnitude, including
+   INT64_MIN. The caller rejects the trial if that bound exceeds INT32_MAX
+   or if |start| + count * bound^2 could overflow. This permits widening
+   multiplies even on targets without SIMD 64-bit integer multiplication. */
+static inline int64_t vu_vf_product(int64_t a, int64_t b, uint64_t *bound) {
+    *bound |= (a < 0 ? 0 - (uint64_t)a : (uint64_t)a)
+            | (b < 0 ? 0 - (uint64_t)b : (uint64_t)b);
+    return (int64_t)(int32_t)a * (int32_t)b;
+}
+/* Unit-stride dot product inside an already guarded trial. Accumulate
+   modulo 2^64. The same magnitude check as vu_vf_product decides whether
+   any intermediate could have overflowed and requires checked replay. */
+static inline uint64_t vu_vf_dot(const int64_t *a, const int64_t *b, int64_t n, uint64_t *bound) {
+    uint64_t sum = 0;
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint64_t U2 __attribute__((vector_size(16)));
+    typedef int64_t I2 __attribute__((vector_size(16)));
+    typedef int32_t I4 __attribute__((vector_size(16)));
+    U2 acc = {0,0}, bits = {0,0};
+    U2 acc2 = {0,0}, bits2 = {0,0};
+    for (; i <= n - 8; i += 8) {
+        for (int j = 0; j < 8; j += 4) {
+            U2 x, y, u, v;
+            memcpy(&x, a+i+j, 16); memcpy(&y, a+i+j+2, 16);
+            memcpy(&u, b+i+j, 16); memcpy(&v, b+i+j+2, 16);
+            U2 sx = -(x >> 63), sy = -(y >> 63), su = -(u >> 63), sv = -(v >> 63);
+            U2 mag = ((x ^ sx) - sx) | ((y ^ sy) - sy) | ((u ^ su) - su) | ((v ^ sv) - sv);
+            I4 p = __builtin_shufflevector((I4)x, (I4)y, 0,2,4,6);
+            I4 q = __builtin_shufflevector((I4)u, (I4)v, 0,2,4,6);
+            I2 pl = __builtin_convertvector(__builtin_shufflevector(p,p,0,1), I2);
+            I2 ph = __builtin_convertvector(__builtin_shufflevector(p,p,2,3), I2);
+            I2 ql = __builtin_convertvector(__builtin_shufflevector(q,q,0,1), I2);
+            I2 qh = __builtin_convertvector(__builtin_shufflevector(q,q,2,3), I2);
+            U2 product = (U2)(pl * ql) + (U2)(ph * qh);
+            if (j == 0) { bits |= mag; acc += product; }
+            else { bits2 |= mag; acc2 += product; }
+        }
+    }
+    bits |= bits2;
+    acc += acc2;
+    sum = acc[0] + acc[1];
+    *bound |= bits[0] | bits[1];
+    /* At most seven elements remain. */
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    return sum;
 }
 static inline int64_t vu_vf_neg(int64_t a, uint64_t *f) {
     *f |= (uint64_t)(a == INT64_MIN);
@@ -3374,7 +3453,12 @@ static inline void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
 }
 /* s += a + b + ... (append_fused): room for extra more bytes, with the common case (an owned buffer
    with room) inline; then each piece is put with no check of its own. */
-static inline void vu_str_room(vu_str *s, int64_t extra) { vu_str_reserve(s, extra); }
+static inline void vu_str_room(vu_str *s, int64_t extra) {
+    /* (the first allocation of a string being appended to, when small: room for twice what it will
+       hold, which its next append would grow to anyway, without that growth's copy) */
+    if (__builtin_expect(s->cap == 0, 0) && extra > 0 && extra <= 64 && s->len <= 64) extra = 2 * (s->len + extra) - s->len;
+    vu_str_reserve(s, extra);
+}
 static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
     vu_copy_small(s->data + s->len, p, n);
     s->len += n;
@@ -5142,16 +5226,16 @@ static bool vu_endswith(const vu_str *s, const vu_str *p) {
 /* Keep the one-byte split inline. For longer delimiters reuse the
    substring search, which switches filters on repeated false matches.
    (That part out of line: with it inline, clang stopped inlining the whole helper, and a CSV split
-   on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) */
-__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit);
-#ifndef VU_PART
-__attribute__((noinline)) VU_ONCE int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
+   on "," ran 15% more instructions, bench/workloads/csvroll 2.58G to 2.97G.) (Static in every part of
+   a split build, not VU_ONCE: made extern in one file, bench/pipeline, whose splits are on one byte,
+   ran 0.08G more instructions.) */
+__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit);
+__attribute__((noinline)) static int64_t vu_split_end_long(const vu_str *s, const vu_str *sep, const uint8_t *hit) {
     if (vu_mem_eq(hit, sep->data, (size_t)sep->len)) return hit - s->data;
     int64_t i = hit - s->data + 1;
     hit = vu_memmem(s->data + i, (size_t)(s->len - i), sep->data, (size_t)sep->len);
     return hit ? (int64_t)(hit - s->data) : s->len;
 }
-#endif
 static inline __attribute__((always_inline)) int64_t vu_split_end(const vu_str *s, const vu_str *sep, int64_t i) {
     if (sep->len > s->len - i) return s->len;
     const uint8_t *hit = vu_find_byte(s->data + i, sep->data[0], (size_t)(s->len - i - sep->len + 1));
@@ -5486,6 +5570,14 @@ static int64_t vu_split_count(const vu_str *s, const vu_str *sep, int line) {
     for (; i < s->len; i++) total += vu_is_ws(d[i - 1]) && !vu_is_ws(d[i]);
     return total;
 }
+/* Reserve for 80% of the word count estimated from the first 4 KiB.
+   Presizing rounds up to a power of two, and an underestimate is safe.
+   Avoid speculating on very large or tiny inputs. */
+static inline int64_t vu_word_hint(const vu_str *s, int line) {
+    if (s->len < 16384 || s->len > 16777216) return 0;
+    vu_str sample = {s->data, 4096, -1};
+    return vu_split_count(&sample, NULL, line) * s->len / 5120;
+}
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
 }
@@ -5800,7 +5892,8 @@ VU_SORT_FN(vu_sort_f64, double, VU_LT_F64, vu_key_f64, 8)
    elements take 1, 2, 4 or 8 bytes, the fewest that hold every value, chosen as it runs; a scan or a
    sort of a big list then reads 2 to 8 times less memory. Values never alias, so nothing else can
    see the buffer: its layout is the list's own business. The width is a local of its own (w: log2 of
-   the bytes; 4 is 8 bytes too, for a list that won't be looked at again), passed in and returned, so
+   the bytes; 4 is 8 bytes too, for a list that won't be looked at again, and 5 for one looked at only
+   where a loop that reads it in runs starts, vu_nl_look_now), passed in and returned, so
    it stays a plain value the C compiler can follow; the compiler makes a loop's copies by the widths
    of the lists it names (nl_versions). A list starts at 8 bytes and is looked at once, when it has
    VU_NL_MIN elements (after a loop that pushed it there, or as a push takes it there in a loop's
@@ -5827,6 +5920,303 @@ static inline __attribute__((always_inline)) int64_t vu_nat(const void *p, unsig
     case 2: return ((const int32_t *)p)[i];
     default: return ((const int64_t *)p)[i];
     }
+}
+/* The sum of a[i] * b[i] over n elements of two [Int]s kept at 1 or 2 bytes an element (vu_nl at
+   width wa, wb: 0 or 1), for a loop whose copy has shown that no partial sum leaves an Int (ndot_code
+   in the compiler). The elements are read at the size they are stored, 16 or 8 at a time; the same
+   loop over 8-byte elements goes 2 at a time, and most machines have no 64-bit multiply for it.
+   Bytes: a product is at most 2^14, kept in 16 bits and added into 32-bit lanes, two a step, so 2^14
+   steps stay within 2^29 a lane. Two bytes times two can pass 2^30: added into 64-bit lanes.
+   (classify of bench/field, 48 elements a call: 92 instructions a call with the plain loop, which
+   clang makes 32 at a time with an 8-wide loop after it, and about 45 with this)
+   Inlined where the C compiler chooses, the widths constants at each call: as one function for each
+   pair of widths, never inlined, classify ran 6% more instructions (304.9M for 287.6M), and a
+   program with 120 calls was no smaller (521 KB either way: its size was the loop's copies). */
+static inline int64_t vu_ndot(const void *pa, unsigned wa, const void *pb, unsigned wb, int64_t n) {
+    int64_t sum = 0, i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef int8_t B16 __attribute__((vector_size(16)));
+    typedef int8_t B8 __attribute__((vector_size(8)));
+    typedef int16_t H8 __attribute__((vector_size(16)));
+    typedef int32_t W4 __attribute__((vector_size(16)));
+    typedef int64_t D2 __attribute__((vector_size(16)));
+    if (wa == 0 && wb == 0) {
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (n - i >= 16) {
+            int64_t m = (n - i) & ~(int64_t)15;
+            if (m > 16 * 16384) m = 16 * 16384;
+            W4 acc = {0,0,0,0}, acc2 = {0,0,0,0};
+            for (int64_t e = i + m; i < e; i += 16) {
+                B16 x, y;
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                H8 pl = __builtin_convertvector(__builtin_shufflevector(x, x, 0,1,2,3,4,5,6,7), H8) * __builtin_convertvector(__builtin_shufflevector(y, y, 0,1,2,3,4,5,6,7), H8);
+                H8 ph = __builtin_convertvector(__builtin_shufflevector(x, x, 8,9,10,11,12,13,14,15), H8) * __builtin_convertvector(__builtin_shufflevector(y, y, 8,9,10,11,12,13,14,15), H8);
+                acc += __builtin_convertvector(__builtin_shufflevector(pl, pl, 0,1,2,3), W4);
+                acc2 += __builtin_convertvector(__builtin_shufflevector(pl, pl, 4,5,6,7), W4);
+                acc += __builtin_convertvector(__builtin_shufflevector(ph, ph, 0,1,2,3), W4);
+                acc2 += __builtin_convertvector(__builtin_shufflevector(ph, ph, 4,5,6,7), W4);
+            }
+            acc += acc2;
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3];
+        }
+    } else {
+        D2 acc = {0,0}, acc2 = {0,0};
+        for (; i + 8 <= n; i += 8) {
+            H8 x, y;
+            if (wa == 0) { B8 t; memcpy(&t, (const int8_t *)pa + i, 8); x = __builtin_convertvector(t, H8); }
+            else memcpy(&x, (const int16_t *)pa + i, 16);
+            if (wb == 0) { B8 t; memcpy(&t, (const int8_t *)pb + i, 8); y = __builtin_convertvector(t, H8); }
+            else memcpy(&y, (const int16_t *)pb + i, 16);
+            W4 pl = __builtin_convertvector(__builtin_shufflevector(x, x, 0,1,2,3), W4) * __builtin_convertvector(__builtin_shufflevector(y, y, 0,1,2,3), W4);
+            W4 ph = __builtin_convertvector(__builtin_shufflevector(x, x, 4,5,6,7), W4) * __builtin_convertvector(__builtin_shufflevector(y, y, 4,5,6,7), W4);
+            acc += __builtin_convertvector(__builtin_shufflevector(pl, pl, 0,1), D2);
+            acc2 += __builtin_convertvector(__builtin_shufflevector(pl, pl, 2,3), D2);
+            acc += __builtin_convertvector(__builtin_shufflevector(ph, ph, 0,1), D2);
+            acc2 += __builtin_convertvector(__builtin_shufflevector(ph, ph, 2,3), D2);
+        }
+        acc += acc2;
+        sum = acc[0] + acc[1];
+    }
+    /* (what's left, under 16 or 8 elements) */
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+#elif defined(__SSE2__) && (defined(__clang__) || __GNUC__ >= 9)
+    /* x86-64: pmaddwd multiplies 16-bit elements and adds each product to its neighbour's, 32 bits a
+       pair, 16 elements a step with AVX2 and 8 without. (Left to itself the C compiler multiplies in
+       64-bit lanes, 4 a step with AVX2: no faster than a list of 8-byte elements. The loops are
+       not unrolled: this is in every loop that calls it, and a step is 16 elements already.) */
+    typedef int8_t XB16 __attribute__((vector_size(16)));
+    typedef int16_t XH8 __attribute__((vector_size(16)));
+    typedef int16_t XH16 __attribute__((vector_size(32)));
+    typedef uint32_t XU4 __attribute__((vector_size(16)));
+    typedef uint64_t XQ2 __attribute__((vector_size(16)));
+#if !defined(__AVX2__)
+    typedef int32_t XW4 __attribute__((vector_size(16)));
+#else
+    typedef int32_t XW8 __attribute__((vector_size(32)));
+    typedef uint32_t XU8 __attribute__((vector_size(32)));
+    typedef uint64_t XQ4 __attribute__((vector_size(32)));
+#endif
+    if (wa == 0 && wb == 0) {
+        /* (bytes: a pair's sum is at most 2^15, so 2^13 steps stay within 32 bits in each lane) */
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (n - i >= 16) {
+            int64_t m = (n - i) & ~(int64_t)15;
+            if (m > 16 * 8192) m = 16 * 8192;
+#if defined(__AVX2__)
+            XW8 acc = {0,0,0,0,0,0,0,0};
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int64_t e = i + m; i < e; i += 16) {
+                XB16 x, y;
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                acc += (XW8)__builtin_ia32_pmaddwd256(__builtin_convertvector(x, XH16), __builtin_convertvector(y, XH16));
+            }
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+#else
+            XW4 acc = {0,0,0,0}, acc2 = {0,0,0,0};
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int64_t e = i + m; i < e; i += 16) {
+                XB16 x, y;
+                XH8 xs[2], ys[2];
+                memcpy(&x, a + i, 16); memcpy(&y, b + i, 16);
+                XH16 xw = __builtin_convertvector(x, XH16), yw = __builtin_convertvector(y, XH16);
+                memcpy(xs, &xw, 32); memcpy(ys, &yw, 32);
+                acc += (XW4)__builtin_ia32_pmaddwd128(xs[0], ys[0]);
+                acc2 += (XW4)__builtin_ia32_pmaddwd128(xs[1], ys[1]);
+            }
+            sum += (int64_t)acc[0] + acc[1] + acc[2] + acc[3] + acc2[0] + acc2[1] + acc2[2] + acc2[3];
+#endif
+        }
+    } else {
+        /* A pair's sum is from -2 * 32768 * 32767 to 2^31, the one sum that 32 signed bits don't hold
+           (four elements of -32768: pmaddwd gives it as the bits of -2^31, which nothing else gives).
+           With 0x7FFF0000 added it is from 0 to under 2^32 whatever the elements, so each is added as
+           an unsigned 32 bits, the even ones and the odd ones of a step in their own 64-bit lanes, and
+           what was added to them comes off the total. */
+        uint64_t u = 0, pairs = 0;
+#if defined(__AVX2__)
+        if (n - i >= 16) {
+            XQ4 ev = {0,0,0,0}, od = {0,0,0,0};
+            int64_t i0 = i;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (; n - i >= 16; i += 16) {
+                XH16 x, y;
+                if (wa == 0) { XB16 t; memcpy(&t, (const int8_t *)pa + i, 16); x = __builtin_convertvector(t, XH16); }
+                else memcpy(&x, (const int16_t *)pa + i, 32);
+                if (wb == 0) { XB16 t; memcpy(&t, (const int8_t *)pb + i, 16); y = __builtin_convertvector(t, XH16); }
+                else memcpy(&y, (const int16_t *)pb + i, 32);
+                XQ4 q = (XQ4)((XU8)__builtin_ia32_pmaddwd256(x, y) + 0x7FFF0000u);
+                ev += q & 0xFFFFFFFFu;
+                od += q >> 32;
+            }
+            ev += od;
+            u += ev[0] + ev[1] + ev[2] + ev[3];
+            pairs += (uint64_t)(i - i0) >> 1;
+        }
+#endif
+        if (n - i >= 8) {
+            XQ2 ev = {0,0}, od = {0,0};
+            int64_t i0 = i;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (; n - i >= 8; i += 8) {
+                XH8 x, y;
+                if (wa == 0) { XB16 t = {0}; memcpy(&t, (const int8_t *)pa + i, 8); XH16 w = __builtin_convertvector(t, XH16); memcpy(&x, &w, 16); }
+                else memcpy(&x, (const int16_t *)pa + i, 16);
+                if (wb == 0) { XB16 t = {0}; memcpy(&t, (const int8_t *)pb + i, 8); XH16 w = __builtin_convertvector(t, XH16); memcpy(&y, &w, 16); }
+                else memcpy(&y, (const int16_t *)pb + i, 16);
+                XQ2 q = (XQ2)((XU4)__builtin_ia32_pmaddwd128(x, y) + 0x7FFF0000u);
+                ev += q & 0xFFFFFFFFu;
+                od += q >> 32;
+            }
+            ev += od;
+            u += ev[0] + ev[1];
+            pairs += (uint64_t)(i - i0) >> 1;
+        }
+        sum = (int64_t)(u - pairs * UINT64_C(0x7FFF0000));
+    }
+    /* (what's left, under 16 or 8 elements) */
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+#else
+    if (wa == 0 && wb == 0) {
+        const int8_t *a = (const int8_t *)pa, *b = (const int8_t *)pb;
+        while (i < n) {
+            int64_t m = n - i < 32768 ? n - i : 32768;   /* 2^15 products of at most 2^14: within 32 bits */
+            int32_t s = 0;
+            for (int64_t e = i + m; i < e; i++) s += (int32_t)((int16_t)a[i] * (int16_t)b[i]);
+            sum += s;
+        }
+    } else {
+        for (; i < n; i++) sum += (int64_t)((int32_t)vu_nat(pa, wa, i) * (int32_t)vu_nat(pb, wb, i));
+    }
+#endif
+    return sum;
+}
+/* As vu_vf_dot (a tried sum of products, added modulo 2^64, with the OR that bounds every operand's
+   magnitude), for one list at 8 bytes an element and one kept at 1 or 2 (wb 0 or 1): the narrow
+   list's elements are read at the size they are stored. Its magnitudes go into the bound as the
+   most that size holds where they are read 8 at a time (a bound over theirs is one the caller's
+   test can use: it only has to be no less than any operand). */
+static inline uint64_t vu_vf_dotn(const int64_t *a, const void *pb, unsigned wb, int64_t n, uint64_t *bound) {
+    uint64_t sum = 0;
+    int64_t i = 0;
+#if defined(__aarch64__) && defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    typedef uint64_t U2 __attribute__((vector_size(16)));
+    typedef int64_t I2 __attribute__((vector_size(16)));
+    typedef int32_t I4 __attribute__((vector_size(16)));
+    typedef int16_t H8 __attribute__((vector_size(16)));
+    typedef int8_t B8 __attribute__((vector_size(8)));
+    if (n >= 8) {
+        U2 acc = {0,0}, bits = {0,0};
+        U2 acc2 = {0,0}, bits2 = {0,0};
+        for (; i <= n - 8; i += 8) {
+            H8 h;
+            if (wb == 0) { B8 t; memcpy(&t, (const int8_t *)pb + i, 8); h = __builtin_convertvector(t, H8); }
+            else memcpy(&h, (const int16_t *)pb + i, 16);
+            I4 q0 = __builtin_convertvector(__builtin_shufflevector(h, h, 0,1,2,3), I4);
+            I4 q1 = __builtin_convertvector(__builtin_shufflevector(h, h, 4,5,6,7), I4);
+            for (int j = 0; j < 8; j += 4) {
+                U2 x, y;
+                memcpy(&x, a+i+j, 16); memcpy(&y, a+i+j+2, 16);
+                U2 sx = -(x >> 63), sy = -(y >> 63);
+                U2 mag = ((x ^ sx) - sx) | ((y ^ sy) - sy);
+                I4 p = __builtin_shufflevector((I4)x, (I4)y, 0,2,4,6);
+                I4 q = j == 0 ? q0 : q1;
+                I2 pl = __builtin_convertvector(__builtin_shufflevector(p,p,0,1), I2);
+                I2 ph = __builtin_convertvector(__builtin_shufflevector(p,p,2,3), I2);
+                I2 ql = __builtin_convertvector(__builtin_shufflevector(q,q,0,1), I2);
+                I2 qh = __builtin_convertvector(__builtin_shufflevector(q,q,2,3), I2);
+                U2 product = (U2)(pl * ql) + (U2)(ph * qh);
+                if (j == 0) { bits |= mag; acc += product; }
+                else { bits2 |= mag; acc2 += product; }
+            }
+        }
+        bits |= bits2;
+        acc += acc2;
+        sum = acc[0] + acc[1];
+        *bound |= bits[0] | bits[1] | (wb == 0 ? 0x80u : 0x8000u);
+    }
+    /* At most seven elements remain. */
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], vu_nat(pb, wb, i), bound);
+#else
+    /* (a loop for each size, so the C compiler vectorizes it whether or not it makes this inline) */
+    if (wb == 0) {
+        const int8_t *b = (const int8_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    } else {
+        const int16_t *b = (const int16_t *)pb;
+        for (; i < n; i++) sum += (uint64_t)vu_vf_product(a[i], b[i], bound);
+    }
+#endif
+    return sum;
+}
+/* vu_ebox for an [Int] kept narrow, at width w (log2 of its bytes): below 8 bytes a width's own range
+   may already be inside lo..hi, and no element is read */
+static inline int vu_ebox_nl(const void *p, unsigned w, int64_t n, int64_t lo, int64_t hi) {
+    if (n <= 0) return 1;
+    if (w >= 3) return vu_ebox(p, 0, n, 8, lo, hi);
+    int64_t top = ((int64_t)1 << ((8 << w) - 1)) - 1;
+    if (lo <= -top - 1 && hi >= top) return 1;
+    uint64_t span = (uint64_t)hi - (uint64_t)lo, bad = 0;
+    for (int64_t i = 0; i < n; i++) bad |= (uint64_t)(((uint64_t)vu_nat(p, w, i) - (uint64_t)lo) > span);
+    return !bad;
+}
+/* Whether each of the count elements at first, first + stride, ... of an [Int] of len elements (at
+   width w, log2 of its bytes; 3 for a list not kept narrow) is an index into a list of limit
+   elements: 0 <= element < limit. Index values (ixv_plan in c4_stmt.vu): one pass before a loop
+   whose inner loops then index with those elements unchecked. No positions: true. A position outside
+   the list, a stride below 0 or a limit below 1: false (the loop's checked copy runs). */
+static inline int64_t vu_ixmin(int64_t a, int64_t b) { return a < b ? a : b; }
+/* (one loop a width, so the C compiler vectorizes the common case, a stride of 1: a 1-byte list is
+   tested 16 or 32 elements an instruction. A limit above the width's largest value lets every
+   element that isn't negative through.) */
+#define VU_IXLOOP(T, UT, TMAX) do { \
+        const T *d = (const T *)p + f; \
+        UT lm = limit > (int64_t)(TMAX) ? (UT)(TMAX) + 1 : (UT)limit, bad = 0; \
+        if (stride == 1) { for (int64_t i = 0; i < n; i++) bad |= (UT)((UT)d[i] >= lm); } \
+        else { for (int64_t i = 0; i < n; i++) bad |= (UT)((UT)d[i * stride] >= lm); } \
+        return !bad; \
+    } while (0)
+static inline int vu_ixscan(const void *p, unsigned w, int64_t len, __int128 first, int64_t stride, __int128 count, int64_t limit) {
+    if (count <= 0) return 1;
+    if (limit <= 0 || stride < 0 || first < 0 || first >= (__int128)len) return 0;
+    if (stride == 0) count = 1;
+    /* (positions a stride of 1 or more apart: more of them than elements can't all be inside) */
+    if (count > (__int128)len) return 0;
+    if (first + (__int128)stride * (count - 1) >= (__int128)len) return 0;
+    int64_t f = (int64_t)first, n = (int64_t)count;
+    switch (w) {
+    case 0: VU_IXLOOP(int8_t, uint8_t, INT8_MAX);
+    case 1: VU_IXLOOP(int16_t, uint16_t, INT16_MAX);
+    case 2: VU_IXLOOP(int32_t, uint32_t, INT32_MAX);
+    default: VU_IXLOOP(int64_t, uint64_t, INT64_MAX);
+    }
+}
+#undef VU_IXLOOP
+/* The same for every element of every row of a list of n lists of Ints: each row rsz bytes, its
+   elements' pointer doff bytes into it and its length loff. */
+static inline int vu_ixrows(const void *rows, int64_t n, size_t rsz, size_t doff, size_t loff, int64_t limit) {
+    uint64_t lim = limit > 0 ? (uint64_t)limit : 0, bad = 0;
+    for (int64_t r = 0; r < n; r++) {
+        const char *q = (const char *)rows + (size_t)r * rsz;
+        const int64_t *d;
+        int64_t len;
+        memcpy(&d, q + doff, sizeof d);
+        memcpy(&len, q + loff, sizeof len);
+        for (int64_t i = 0; i < len; i++) bad |= (uint64_t)((uint64_t)d[i] >= lim);
+    }
+    return !bad;
 }
 static inline __attribute__((always_inline)) void vu_nput(void *p, unsigned w, int64_t i, int64_t v) {
     switch (w) {
@@ -5894,15 +6284,25 @@ static inline __attribute__((always_inline)) unsigned vu_nset(vu_nl *l, unsigned
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nset_u(l, w, i, v);
 }
-/* The fewest bytes that hold all of n 8-byte values (3: 8): stops at the first block that needs 8. */
-static unsigned vu_nl_span(const int64_t *s, int64_t n) {
-    int64_t lo = 0, hi = 0;
+/* The fewest bytes that hold all of n 8-byte values (3: 8), or most if some value needs that or more. */
+static unsigned vu_nl_span(const int64_t *s, int64_t n, unsigned most) {
+    /* (x ^ (x >> 63) is x, or ~x for a negative one: under 2^7 for what a signed byte holds, under
+       2^15 and 2^31 for 2 and 4 bytes; the or of them all has the highest bit of the largest. A shift,
+       an xor and an or an element, which the C compiler does 2 or 4 at a time: a smallest and a
+       largest kept by comparing took 9 instructions an element, a quarter of what a program that
+       reads its list once spends on it) */
+    uint64_t acc = 0;
     for (int64_t i = 0; i < n; i += 1024) {
         int64_t e = n - i < 1024 ? n - i : 1024;
-        for (int64_t j = 0; j < e; j++) { lo = s[i + j] < lo ? s[i + j] : lo; hi = s[i + j] > hi ? s[i + j] : hi; }
-        if (vu_nl_need(lo) == 3 || vu_nl_need(hi) == 3) return 3;
+        uint64_t a = 0;
+        for (int64_t j = 0; j < e; j++) { int64_t x = s[i + j]; a |= (uint64_t)(x ^ (x >> 63)); }
+        acc |= a;
+        /* (most: the first width the caller has no use for, 3, or 2 for vu_nl_look12; the scan
+           ends at the first block of 1024 with a value that needs it, so a list of wide values
+           costs one block, and only one whose wide values come late is read to there) */
+        if (acc >> (most >= 3 ? 31 : 15)) return most;
     }
-    return vu_nl_need(lo) > vu_nl_need(hi) ? vu_nl_need(lo) : vu_nl_need(hi);
+    return acc >> 15 ? 2 : acc >> 7 ? 1 : 0;
 }
 /* A push that doesn't fit: the value, or the buffer. A list at 8 bytes growing to VU_NL_MIN elements
    is looked at here, once: if every value (and v) fits in fewer bytes, it goes on that narrow. */
@@ -5917,7 +6317,7 @@ __attribute__((noinline)) VU_ONCE unsigned vu_npush_slow(vu_nl *l, unsigned w, i
         int64_t c = l->cap ? l->cap * 2 : (b >= 2 ? 4 : (int64_t)16 >> b);
         if (w == 3 && c >= VU_NL_MIN) {
             const int64_t *s = (const int64_t *)l->p;
-            unsigned nw = vu_nl_span(s, l->len);
+            unsigned nw = vu_nl_span(s, l->len, 3);
             if (vu_nl_need(v) > nw) nw = vu_nl_need(v);
             if (nw < 3) {
                 void *d = vu_lalloc((size_t)c << nw);
@@ -6003,21 +6403,40 @@ static inline __attribute__((always_inline)) void vu_npush_w(vu_nl *l, int64_t v
    it takes never grows. */
 __attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l);
 #ifndef VU_PART
-__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
+/* (the narrowing itself, for a list whose values all fit width nw, under 3: found by one scan,
+   which vu_nl_look and vu_nl_look12 each do once) */
+static unsigned vu_nl_narrow(vu_nl *l, unsigned nw) {
     int64_t *s = (int64_t *)l->p;
-    unsigned nw = vu_nl_span(s, l->len);
-    if (nw >= 3) return 4;
-    /* (through memcpy: the same bytes are read as one type and written as another) */
+    /* (through memcpy: the same bytes are read as one type and written as another. 32 elements at
+       a time, all read before any is written: element i's new place, i << nw, is never past its
+       old one, i << 3, so a block's 32 << nw bytes end before the next block's elements start, and
+       the C compiler can narrow a block with vector instructions where one element at a time, in
+       place, it could not) */
     char *b = (char *)s;
-    int64_t v;
-    if (nw == 0) for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int8_t t = (int8_t)v; memcpy(b + i, &t, 1); }
-    else if (nw == 1) for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int16_t t = (int16_t)v; memcpy(b + 2 * i, &t, 2); }
-    else for (int64_t i = 0; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int32_t t = (int32_t)v; memcpy(b + 4 * i, &t, 4); }
+    int64_t v, i = 0, t[32];
+    if (nw == 0) {
+        int8_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int8_t)t[j]; memcpy(b + i, o, 32); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int8_t x = (int8_t)v; memcpy(b + i, &x, 1); }
+    } else if (nw == 1) {
+        int16_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int16_t)t[j]; memcpy(b + 2 * i, o, 64); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int16_t x = (int16_t)v; memcpy(b + 2 * i, &x, 2); }
+    } else {
+        int32_t o[32];
+        for (; i + 32 <= l->len; i += 32) { memcpy(t, b + 8 * i, 256); for (int j = 0; j < 32; j++) o[j] = (int32_t)t[j]; memcpy(b + 4 * i, o, 128); }
+        for (; i < l->len; i++) { memcpy(&v, b + 8 * i, 8); int32_t x = (int32_t)v; memcpy(b + 4 * i, &x, 4); }
+    }
     /* (the buffer kept whole, now room for more elements: memory never grows here, and the
        allocator sees the sizes a list of 8-byte elements would have; shrinking it in place measured
        a growing peak over repeated builds on macOS, its freed big blocks kept for reuse) */
     l->cap = (l->cap << 3) >> nw;
     return nw;
+}
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
+    unsigned nw = vu_nl_span((const int64_t *)l->p, l->len, 3);
+    if (nw >= 3) return 4;
+    return vu_nl_narrow(l, nw);
 }
 #endif
 /* VU_PRESIZE for an [Int] kept narrow, at its width w (VU_NL_OUT: the list's address isn't passed
@@ -6050,6 +6469,26 @@ static inline __attribute__((always_inline)) unsigned vu_nl_settle(vu_nl *l, uns
             return VU_NL_OUT(l, vu_nl_look(&vu_lc_));
     }
     return l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
+}
+/* A list that loops whose passes go to threads read in runs is looked at where such a loop starts,
+   not as it is filled (nl_versions in the compiler): it starts at width 5, which is 8 bytes an
+   element to everything here, and unlike 3 is not looked at by a push, a presize or vu_nl_settle;
+   so until that loop it is filled as a plain list is. There it is looked at once if it has at least
+   min elements: 1 before a loop that reads it in sums of products, which go 8 or 16 elements a step
+   over 1 or 2 bytes (vu_ndot) and 2 a step over 8, so a small list gains too; VU_NL_MIN otherwise.
+   Narrowed only to 1 or 2 bytes: at 4 the loop would widen it again (its copies are for 1, 2 and
+   8), so it stays at 8 and isn't looked at again (width 4). A list still under min stays as it is,
+   to be looked at when the loop next starts. (3: a list made by [v] * n, small.) */
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look12(vu_nl *l);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look12(vu_nl *l) {
+    unsigned nw = vu_nl_span((const int64_t *)l->p, l->len, 2);
+    if (nw >= 2) return 4;
+    return vu_nl_narrow(l, nw);
+}
+#endif
+static inline __attribute__((always_inline)) unsigned vu_nl_look_now(vu_nl *l, unsigned w, int64_t min) {
+    return (w == 5 || w == 3) && l->len >= min ? VU_NL_OUT(l, vu_nl_look12(&vu_lc_)) : w;
 }
 /* Repeated values have a known range without a sampling pass.
    Pack at 64K elements, retaining the ordinary widening path. */
@@ -6850,6 +7289,27 @@ static void vu_sort_cycles(void *base, int64_t n, size_t sz, int64_t *ix) {
             if (vu_i >= 0) memcpy(vu_a, vu_buf, (size_t)(vu_i + 1) * sizeof(T)); \
         } \
         free(vu_buf); \
+    } \
+} while (0)
+/* Keep a short stable prefix. Insert after equals, swapping the displaced
+   row into the suffix so that every owned value is still dropped once. */
+#define VU_SORT_BY_PREFIX(K, T, DATA, LEN, REV, CALL, F, DEREF) do { \
+    T *vu_items = (DATA); int64_t vu_count = (LEN); bool vu_back = (REV); \
+    int64_t vu_keep = vu_count < 16 * (K) ? vu_count : (K); \
+    VU_SORT_BY(T, vu_items, vu_keep, vu_back, CALL, F, DEREF); \
+    bool vu_rev = vu_back; \
+    for (int64_t vu_i = vu_keep; vu_i < vu_count; vu_i++) { \
+        T *vu_last = &vu_items[vu_keep - 1]; \
+        if (!VU_SBEFORE(CALL, F, DEREF, VU_SORT_DIRECT, &vu_items[vu_i], vu_last)) continue; \
+        int64_t vu_lo = 0, vu_hi = vu_keep - 1; \
+        while (vu_lo < vu_hi) { \
+            int64_t vu_mid = (vu_lo + vu_hi) / 2; \
+            if (VU_SBEFORE(CALL, F, DEREF, VU_SORT_DIRECT, &vu_items[vu_i], &vu_items[vu_mid])) vu_hi = vu_mid; \
+            else vu_lo = vu_mid + 1; \
+        } \
+        T vu_row = vu_items[vu_i]; vu_items[vu_i] = *vu_last; \
+        memmove(vu_items + vu_lo + 1, vu_items + vu_lo, (size_t)(vu_keep - 1 - vu_lo) * sizeof(T)); \
+        vu_items[vu_lo] = vu_row; \
     } \
 } while (0)
 #define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \
@@ -8868,7 +9328,7 @@ static void vu_seed_init(void) {
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
     v3 = VU_ROTL(v3, 16); v3 ^= v2; v0 += v3; v3 = VU_ROTL(v3, 21); v3 ^= v0; v2 += v1; v1 = VU_ROTL(v1, 17); \
     v1 ^= v2; v2 = VU_ROTL(v2, 32); } while (0)
-VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
+__attribute__((pure)) VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
 #ifndef VU_PART
 VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len) {
     static const uint8_t empty[1];
@@ -9001,7 +9461,7 @@ typedef struct {
     int width;
     uint32_t head[256], next[];
 } vu_edge;
-typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other; uint32_t *next; } vu_lix;
+typedef struct vu_lix { uint32_t *slot; uint64_t mask, base; int64_t work, lim; int sh; bool on; vu_edge *edge[2]; int64_t scans[2]; void *keys; size_t field; struct vu_lix *other, *pair; size_t field2; uint32_t *next; } vu_lix;
 static inline void vu_lix_clear(vu_lix *ix) {
     for (int i = 0; i < 2; i++) if (ix->edge[i]) {
         free(ix->edge[i]->wide);
@@ -9011,6 +9471,7 @@ static inline void vu_lix_clear(vu_lix *ix) {
 }
 static inline void vu_lix_drop(vu_lix *ix) {
     if (ix->other) { vu_lix_clear(ix->other); free(ix->other); }
+    if (ix->pair) { vu_lix_clear(ix->pair); free(ix->pair); }
     vu_lix_clear(ix);
 }
 /* A loop's heap of (key, position) pairs for a hand-written minimum search over a list it changes
@@ -9321,6 +9782,53 @@ static vu_lix *vu_join_field(vu_lix *ix, const void *rows, int64_t n, size_t str
     if (col->field != off || !col->slot || !vu_join_ready(col, col->keys, n)) return NULL;
     return col;
 }
+/* One composite projection per loop, independent of single-column
+   searches. Bucket keys are lossy. The first hit must be exact (break),
+   and subsequent candidates still execute the original two comparisons. */
+static inline int64_t vu_pair_key(int64_t x, int64_t y) {
+    uint64_t h = (uint64_t)x * UINT64_C(0x9e3779b97f4a7c15);
+    return (int64_t)((h ^ (h >> 32)) + (uint64_t)y);
+}
+static inline int64_t vu_pair_at(const void *row, size_t off) {
+    int64_t x;
+    memcpy(&x, (const unsigned char *)row + off, sizeof x);
+    return x;
+}
+static vu_lix *vu_pair_ready(vu_lix *ix, const void *rows, int64_t n,
+                             size_t stride, size_t off, size_t off2) {
+    if (!ix->on || !n || (uint64_t)n > SIZE_MAX / sizeof(int64_t)) return NULL;
+    if (!ix->pair) {
+        vu_lix *p = calloc(1, sizeof *p);
+        if (!p) return NULL;
+        vu_lix_i64_init(p, n);
+        p->field = off;
+        p->field2 = off2;
+        ix->pair = p;
+    }
+    vu_lix *p = ix->pair;
+    if (!p->on || p->field != off || p->field2 != off2) return NULL;
+    if (p->next) return p;
+    p->work += n;
+    if (p->work < p->lim) return NULL;
+    int64_t *keys = malloc((size_t)n * sizeof *keys);
+    if (!keys) { p->on = false; return NULL; }
+    p->keys = keys;
+    for (int64_t i = 0; i < n; ++i) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        keys[i] = vu_pair_key(vu_pair_at(r, off), vu_pair_at(r, off2));
+    }
+    return vu_join_ready(p, keys, n) ? p : NULL;
+}
+static int64_t vu_pair_find(vu_lix *p, const void *rows, int64_t n,
+                            size_t stride, int64_t x, int64_t y) {
+    int64_t i = vu_lix_i64(p, p->keys, n, vu_pair_key(x, y));
+    while (i >= 0) {
+        const unsigned char *r = (const unsigned char *)rows + stride*i;
+        if (vu_pair_at(r, p->field) == x && vu_pair_at(r, p->field2) == y) return i;
+        i = (int64_t)p->next[i] - 1;
+    }
+    return -1;
+}
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
    bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live
@@ -9477,6 +9985,159 @@ static void vu_slice_check(const vu_str *s, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > s->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
 }
+/* When int(word) consumes each whitespace-delimited word, decode its
+   digits during the scan. Keep a normal Str view too. Leave unusual
+   words to vu_parse_int, including 19 digits, signs alone and embedded
+   junk, to preserve the full range, leading zeros and diagnostics. */
+typedef struct { int64_t value; bool valid; } vu_word_int;
+static inline __attribute__((always_inline)) bool vu_word_next(const vu_str *s, int64_t *pos, vu_str *word, vu_word_int *num) {
+    uint8_t *d = s->data;
+    int64_t i = *pos, n = s->len;
+    if (i == n) return false;
+    int64_t start = i, digits = i;
+    bool neg = false;
+    /* After a single separator the next byte often starts the next
+       decimal. Consume that digit before checking for extra space or a sign. */
+    uint64_t v = (unsigned)d[i] - '0';
+    if (v <= 9) ++i;
+    else if (d[i] == '-') {
+        neg = true;
+        digits = ++i;
+        v = 0;
+    } else {
+        while (i < n && vu_is_ws(d[i])) ++i;
+        if (i == n) return false;
+        start = i;
+        neg = d[i] == '-';
+        if (neg || d[i] == '+') ++i;
+        digits = i;
+        v = 0;
+    }
+    /* Reuse the byte that stopped the decimal scan. The end of
+       input needs neither whitespace validation nor an extra advance. */
+    while (i < n) {
+        unsigned c = (unsigned)d[i] - '0';
+        if (c > 9) {
+            if (!vu_is_ws(d[i])) {
+                i = vu_ws_skip(d, i, n, false);
+                digits = i;
+            }
+            break;
+        }
+        v = v * 10 + c;
+        ++i;
+    }
+    uint64_t count = (uint64_t)(i - digits);
+    bool valid = count - 1 < 18;
+    *word = (vu_str){d + start, i - start, -1};
+    *pos = i + (i < n);
+    *num = (vu_word_int){(int64_t)(neg ? 0 - v : v), valid};
+    return true;
+}
+/* Fill spare capacity without reallocating. On an unusual token, resume the
+   regular checked loop at its start with the successful prefix intact. */
+static inline int64_t vu_fill_words_from(const vu_str *s, int64_t pos, int64_t *a, int64_t *len, int64_t cap) {
+    int64_t n = *len;
+    while (n < cap) {
+        vu_word_int num;
+        vu_str word;
+        int64_t next = pos;
+        if (!vu_word_next(s, &next, &word, &num) || !num.valid) break;
+        a[n++] = num.value;
+        pos = next;
+    }
+    *len = n;
+    return pos;
+}
+static inline int64_t vu_fill_words(const vu_str *s, int64_t *a, int64_t *len, int64_t cap) {
+    return vu_fill_words_from(s, 0, a, len, cap);
+}
+/* The words of a text still being read, decoded as they arrive (vu_os_read_stdin_ints): the Ints of
+   the complete words so far, and where the next word starts. A reader on a pipe spends most of its
+   time waiting for the writer; this work is done in that time instead of after the last byte. Only
+   what vu_fill_words would take is taken, so the loop that follows finds the same prefix it would
+   have filled itself and goes on from pos: an unusual word, a missing final separator and every
+   error are still its own. Nothing starts before VU_SINTS_MIN bytes are in (a short input costs
+   too little to matter), and the first buffer is one of the big ones that grow where they are
+   (VU_BG_MIN), so no smaller buffers are left behind. */
+typedef struct { int64_t *data; int64_t len, cap, pos, seen; bool off; } vu_sints;
+#ifndef VU_SINTS_MIN
+#define VU_SINTS_MIN 65536
+#endif
+#ifndef VU_SINTS_CAP0
+#define VU_SINTS_CAP0 131072
+#endif
+static inline void vu_sints_free(vu_sints *si) {
+    if (si->data) vu_lfree(si->data, (size_t)si->cap * sizeof(int64_t));
+    si->data = NULL;
+    si->len = si->cap = si->pos = 0;
+}
+/* (never inlined: the read loop it is called from is inlined into its one caller, often main, and
+   with this in it too the C compiler made different code of the rest of that function) */
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_sints_feed(vu_sints *si, const vu_str *s) {
+    /* (complete words only: up to the last whitespace among the bytes not looked at yet) */
+    int64_t e = s->len, lo = si->seen;
+    while (e > lo && !vu_is_ws(s->data[e - 1])) e--;
+    si->seen = s->len;
+    if (e <= lo) return;
+    vu_str view = {s->data, e, -1};
+    while (si->pos < e) {
+        if (si->len == si->cap) {
+            int64_t c = si->cap;
+            VU_PRESIZE(*si, c ? c : VU_SINTS_CAP0);
+            if (si->cap == c) { si->off = true; return; }
+        }
+        int64_t p = vu_fill_words_from(&view, si->pos, si->data, &si->len, si->cap);
+        if (p == si->pos && si->len < si->cap) {
+            /* (no word taken with room left: the rest is whitespace, or a word the loop must see) */
+            if (vu_ws_skip(view.data, p, e, true) < e) si->off = true;
+            return;
+        }
+        si->pos = p;
+    }
+}
+#endif
+/* (VU_CDEFS=VU_SINTS_STAT: what each loop was handed, on stderr, for the tests to see that it was) */
+#ifdef VU_SINTS_STAT
+#define VU_SINTS_NOTE(SI) fprintf(stderr, "sints: %lld words decoded during the read, to byte %lld\n", (long long)(SI).len, (long long)(SI).pos)
+#else
+#define VU_SINTS_NOTE(SI) ((void)0)
+#endif
+/* The loop's side: its list, empty and with no buffer, takes the buffer as it is, and the loop
+   reads on from pos (0 when nothing is handed over). The read is told not to decode for a list
+   that has a buffer already (sints_patch in the compiler), so any other list here gives the words
+   back and the loop decodes the text itself; so does one a region holds, whose buffers are the
+   region's. (Appending to a list with elements was tried: past VU_PRESIZE_MAX of words the list
+   couldn't take them and the text was decoded twice, 52% more instructions on a 43 MB input.)
+   A call the C compiler doesn't inline, with the list's fields passed and returned by value: the
+   list's address must not leave the loop's function, or the C compiler keeps the list in memory
+   for the rest of it (with gcc on x86-64, bench/field's buildplan took 6% to 8% more CPU time at
+   the same instruction count when this took the fields by address).
+   Only for a list of 8-byte elements. For an [Int] kept narrow (vu_nl) every form tried changed
+   how gcc compiled that list's other loops on x86-64 (bench/field's transit ran 7% to 47% more
+   instructions, sheet 7% fewer or 6% more with the machine), and clang ran sheet 1.7% more by
+   value: such a loop's C is left as it was, and its read decodes nothing. */
+typedef struct { int64_t *data; int64_t len, cap, pos; } vu_sints_got;
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) vu_sints_got vu_sints_take(vu_sints *si, int64_t *data, int64_t len, int64_t cap, bool ok) {
+    vu_sints_got g = {data, len, cap, 0};
+    if (!si->data) return g;
+    if (cap || len || !ok) { vu_sints_free(si); return g; }
+    VU_SINTS_NOTE(*si);
+    g.data = si->data; g.len = si->len; g.cap = si->cap; g.pos = si->pos;
+    si->data = NULL;
+    return g;
+}
+#endif
+#define VU_SINTS_TAKE(SI, L, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (L).data, (L).len, (L).cap, !(RL)); \
+    (L).data = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
+/* The same for an [Int] that loops read in runs (vu_nl at width 4 or 5, W: 8 bytes an element, and
+   no push looks at it), while it is at that width. */
+#define VU_SINTS_TAKE_NL(SI, L, W, RL, P) do { vu_sints_got g_ = vu_sints_take(&(SI), (int64_t *)(L).p, (L).len, (L).cap, !(RL) && (W) >= 4); \
+    (L).p = g_.data; (L).len = g_.len; (L).cap = g_.cap; (P) = g_.pos; } while (0)
 /* A view of the bytes (cap 0: not owned, never freed or stored); the parsers copy what they read. */
 static bool vu_parse_int_at(const vu_str *s, int64_t a, int64_t b, int64_t *out, vu_str *err, int line) {
     vu_slice_check(s, a, b, line);
@@ -9578,6 +10239,91 @@ static void vu_open_leave(bool held) {
 static inline bool vu_open_enter(void) { return false; }
 static inline void vu_open_leave(bool held) { (void)held; }
 #endif
+/* A pipe whose writer sends small pieces quickly wakes a blocked reader for every piece (Python's
+   subprocess sends 512 bytes at a time on macOS: a 2 MB input was 4,000 reads at about 11,000
+   instructions each, a quarter of everything bench/field's arena ran). After a read that brought
+   less than VU_RNAP_BIG, the reader pauses for a few microseconds before the next one, so several
+   pieces are there when it reads. The pause adapts to keep a read between twice a piece and
+   VU_RNAP_BIG bytes, half of the 16 KB a macOS pipe starts with, so the writer never finds the
+   pipe full because of it: halved (to VU_RNAP_MIN) after a read of VU_RNAP_BIG or more, doubled (to
+   VU_RNAP_MAX) after one that gathered less than two pieces, and given up for the rest of the
+   input after 8 of those in a row at VU_RNAP_MAX (a slow writer: the pauses gather nothing). Only
+   for a pipe or a socket, once VU_RNAP_FROM bytes are in (a few bytes piped to a small program
+   cost no pause); the end of the input is seen at most one pause later.
+   A pause that comes back to VU_RNAP_FULL bytes, a full pipe, made the writer wait: the pause drops
+   to VU_RNAP_MIN, and the fourth such in a row ends the pauses. That is a machine where a sleep
+   lasts much longer than asked (a hosted macOS runner, 3 virtual CPUs: without this rule the
+   pauses cut CPU time by 14% across bench/field and four of its programs took 9% to 17% longer).
+   Only on macOS (VU_RNAP_ON; the tests turn it on elsewhere). On Linux the same writer sends 4 KB
+   at a time into a 64 KB pipe and a sleep is longer than asked for: on Linux runners, x86-64 and
+   ARM64, the pauses saved about 1% of the instructions of the programs that only read, and those
+   took 2% to 10% longer (bench/field's inventory, pack and segments, in every run); without the
+   pauses the 15 applications took 2.8% and 3.6% less wall time than before, with them 1.8% and
+   1.7%.
+   fs.read of a pipe or a socket (/dev/stdin, a FIFO, a shell's <(...)) reads to the end the same way
+   and pauses the same way. A read of some bytes or of a line does not: its caller may answer what
+   has arrived. */
+#ifndef VU_RNAP_ON
+#ifdef __APPLE__
+#define VU_RNAP_ON 1
+#else
+#define VU_RNAP_ON 0
+#endif
+#endif
+#ifndef VU_RNAP_FROM
+#define VU_RNAP_FROM 4096
+#endif
+#define VU_RNAP_BIG 8192
+#define VU_RNAP_FULL 16384
+#ifndef VU_RNAP_MIN          /* (microseconds; the tests make them long, so every pause fills the pipe) */
+#define VU_RNAP_MIN 10
+#define VU_RNAP_FIRST 20
+#define VU_RNAP_MAX 100
+#endif
+typedef struct { int us, idle; int64_t piece, naps, reads; bool napped; int full; } vu_rnap;   /* us: -1 not looked at yet, 0 no pauses */
+__attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int fd, int64_t k, int64_t total);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_rnap_after(vu_rnap *n, int fd, int64_t k, int64_t total) {
+    n->reads++;
+    if (!n->us) return;
+    if (n->napped) {
+        n->napped = false;
+        if (k >= VU_RNAP_FULL) {
+            if (n->us > VU_RNAP_MIN) n->us = VU_RNAP_MIN;
+            else if (++n->full >= 3) { n->us = 0; return; }
+            n->idle = 0;
+        } else {
+            n->full = 0;
+            if (k >= VU_RNAP_BIG) { if (n->us > VU_RNAP_MIN) n->us /= 2; n->idle = 0; }
+            else if (k < 2 * n->piece) {
+                if (n->us < VU_RNAP_MAX) n->us = n->us * 2 < VU_RNAP_MAX ? n->us * 2 : VU_RNAP_MAX;
+                else if (++n->idle >= 8) { n->us = 0; return; }
+            } else n->idle = 0;
+        }
+    } else if (k < VU_RNAP_BIG) n->piece = k;
+    if (k >= VU_RNAP_BIG || total < VU_RNAP_FROM) return;
+#if defined(VU_WASI) || !VU_RNAP_ON
+    n->us = 0;
+#else
+    if (n->us < 0) {
+        struct stat st;
+        n->us = fstat(fd, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) ? VU_RNAP_FIRST : 0;
+        if (!n->us) return;
+    }
+    struct timespec ts = {0, n->us * 1000L};
+    nanosleep(&ts, NULL);
+    n->napped = true;
+    n->naps++;
+#endif
+}
+#endif
+/* (VU_CDEFS=VU_RNAP_STAT: the reads and pauses of each os.read_stdin(), and of each fs.read of a pipe,
+   on stderr, for the tests) */
+#ifdef VU_RNAP_STAT
+#define VU_RNAP_NOTE(N) fprintf(stderr, "rnap: %lld reads, %lld pauses, %s\n", (long long)(N).reads, (long long)(N).naps, (N).us > 0 ? "pausing" : (N).us ? "never looked" : (N).naps ? "gave up" : "off")
+#else
+#define VU_RNAP_NOTE(N) ((void)0)
+#endif
 VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out, vu_str *err);
 VU_ONCE bool vu_fs_read_now(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err);
 #ifndef VU_PART
@@ -9635,6 +10381,9 @@ VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out,
     }
     uint8_t buf[65536];
     int e = 0;
+    /* (a pipe or a socket: small pieces gathered as os.read_stdin() gathers them, vu_rnap_after) */
+    bool piped = pst && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
+    vu_rnap nap = {-1, 0, 0, 0, 0, false, 0};
     for (;;) {
         int64_t room = s.cap > 0 ? s.cap - s.len : 0;
         ssize_t n = room > 0 ? read(fd, s.data + s.len, (size_t)room) : read(fd, buf, sizeof buf);
@@ -9651,8 +10400,10 @@ VU_ONCE bool vu_fs_read_fd(int fd, char *p, const struct stat *pst, vu_str *out,
 #endif
         }
         else vu_str_cat_bytes(&s, buf, (int64_t)n);
+        if (piped) vu_rnap_after(&nap, fd, (int64_t)n, s.len);
     }
     (void)want;
+    if (piped) VU_RNAP_NOTE(nap);
     close(fd);
     if (e) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(e)); drop_Str(&s); free(p); return false; }
     free(p);
@@ -9956,19 +10707,30 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
    write have buffered is written out first: a program reading its input as it arrives (a server over
    stdio, as vu lsp is) has the other side waiting for its answer before it sends more (Round 23G). */
 /* os.read_stdin(): everything until the end of standard input. */
-static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
+static inline __attribute__((always_inline)) bool vu_os_read_stdin_all_do(vu_cap os, vu_str *out, vu_str *err, vu_sints *si) {
     (void)os;
     vu_str s = {0};
     uint8_t buf[65536];
+    vu_rnap nap = {-1, 0, 0, 0, 0, false, 0};
     for (;;) {
-        ssize_t k = read(0, buf, sizeof buf);
+        /* Fill spare capacity directly. Keep the buffered read at a
+           growth boundary so EOF never causes a speculative doubling. */
+        bool direct = s.cap - s.len >= (int64_t)sizeof buf && s.len <= INT64_MAX / 2 - (int64_t)sizeof buf;
+        ssize_t k = read(0, direct ? s.data + s.len : buf, sizeof buf);
         if (k < 0 && errno == EINTR) continue;
-        if (k < 0) { drop_Str(&s); *err = vu_errf("can't read standard input: %s", strerror(errno)); return false; }
+        if (k < 0) { drop_Str(&s); if (si) vu_sints_free(si); *err = vu_errf("can't read standard input: %s", strerror(errno)); return false; }
         if (k == 0) break;
-        vu_str_cat_bytes(&s, buf, k);
+        if (direct) s.len += k;
+        else vu_str_cat_bytes(&s, buf, k);
+        if (si && !si->off && s.len >= VU_SINTS_MIN) vu_sints_feed(si, &s);
+        vu_rnap_after(&nap, 0, (int64_t)k, s.len);
     }
+    VU_RNAP_NOTE(nap);
     *out = s;
     return true;
+}
+static bool vu_os_read_stdin_all_now(vu_cap os, vu_str *out, vu_str *err) {
+    return vu_os_read_stdin_all_do(os, out, err, NULL);
 }
 #ifdef VU_MT
 typedef struct { vu_cap os; vu_str *out; vu_str *err; bool r; } vu_os_read_stdin_all_job;
@@ -9979,6 +10741,15 @@ static bool vu_os_read_stdin_all(vu_cap os, vu_str *out, vu_str *err) {
     if (vu_blk_wanted()) { vu_os_read_stdin_all_job a = {os, out, err, 0}; vu_blk_run(vu_os_read_stdin_all_run, &a); return a.r; }
 #endif
     return vu_os_read_stdin_all_now(os, out, err);
+}
+/* os.read_stdin() for a text whose words the next loop pushes as Ints (sints_shape in the compiler):
+   si, when given, receives the words decoded while the input was arriving. On another thread (a
+   program with tasks), and for a list type a region holds, the text is read as usual. */
+__attribute__((unused)) static bool vu_os_read_stdin_ints(vu_sints *si, vu_cap os, vu_str *out, vu_str *err) {
+#ifdef VU_MT
+    if (vu_blk_wanted()) return vu_os_read_stdin_all(os, out, err);
+#endif
+    return vu_os_read_stdin_all_do(os, out, err, si);
 }
 static bool vu_os_read_stdin_now(vu_cap os, int64_t n, vu_str *out, vu_str *err) {
     (void)os;

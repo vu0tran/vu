@@ -12,6 +12,7 @@ static inline void *vu_lg_@@M@@(void *p, size_t ob, size_t nb, size_t used) { if
 /* (a deferred drop's buffer, VU_NEST: its size isn't known there, so in a region it stays until the drop) */
 static inline void vu_lff_@@M@@(void *p) { if (!vu_rl_@@M@@.on) free(p); }
 #define VU_PRESIZE_@@M@@(L, n) do { if (vu_rl_@@M@@.on) vu_reserve_@@M@@(&(L), (int64_t)(n), 0); else VU_PRESIZE(L, n); } while (0)
+#define VU_RLON_@@M@@ (vu_rl_@@M@@.on)
 #else
 #define vu_la_@@M@@ vu_lalloc
 #define vu_lai_@@M@@ vu_lalloc_in
@@ -20,7 +21,19 @@ static inline void vu_lff_@@M@@(void *p) { if (!vu_rl_@@M@@.on) free(p); }
 #define vu_lg_@@M@@ vu_lgrow
 #define vu_lff_@@M@@ free
 #define VU_PRESIZE_@@M@@ VU_PRESIZE
+#define VU_RLON_@@M@@ 0
 #endif
+/* An index plus a nonnegative literal can only overflow upward.
+   Its unsigned sum then has the high bit set. Recover the precise
+   overflow or bounds error on the failing path. */
+static inline @@E@@ *vu_at_add_@@M@@(@@L@@ *l, int64_t a, int64_t b, int add_line, int line) {
+    uint64_t i = (uint64_t)a + (uint64_t)b;
+    if (__builtin_expect(i >= (uint64_t)l->len, 0)) {
+        int64_t index = vu_add(a, b, add_line);
+        VU_OOB(index, l->len, line);
+    }
+    return &l->data[i];
+}
 static inline @@E@@ *vu_at_@@M@@(@@L@@ *l, int64_t i, int line) {
     /* one unsigned comparison: also catches i < 0, and measured faster than two signed ones (n-body 17%) */
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
@@ -65,17 +78,17 @@ static @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {
 /* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
    test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
    many short lists; fasta is 17% better with it out of line, but still 21% better than before the
-   push was inlined) */
-VU_ONCE void vu_grow_@@M@@(@@L@@ *l);
-#ifndef VU_PART
-VU_ONCE void vu_grow_@@M@@(@@L@@ *l) {
+   push was inlined. Static in every part of a split build too, not VU_ONCE: there the parts saw only
+   a declaration, so the C compiler could neither inline it nor tell what it leaves alone, as it can in
+   one file: made extern in one file, the two cost bench/pipeline 0.15G instructions) */
+static void vu_grow_@@M@@(@@L@@ *l);
+static void vu_grow_@@M@@(@@L@@ *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();
     int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(@@E@@));
     @@E@@ *d = (@@E@@ *)vu_lg_@@M@@(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));
     l->data = d;
     l->cap = c;
 }
-#endif
 /* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
    sizes come from the free lists, but in one allocation. */
 static inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {
@@ -123,9 +136,8 @@ static inline __attribute__((always_inline)) void vu_pushl_@@M@@(@@L@@ *l, @@E@@
    calc was 6% faster still, but a list left empty held a buffer: bench/lib/json +2% memory and
    +1.2% instructions, the bracket checkers +3-6%.) (Haiku's calc in bench/llm: 1M lines, a list of
    tokens each, -11% instructions on top of the one-byte strings.) */
-__attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h);
-#ifndef VU_PART
-__attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h) {
+__attribute__((noinline)) static void vu_growh_@@M@@(@@L@@ *l, int64_t *h);
+__attribute__((noinline)) static void vu_growh_@@M@@(@@L@@ *l, int64_t *h) {
     int64_t c = __atomic_load_n(h, __ATOMIC_RELAXED);
     if (c > l->cap && !l->data) {
 #if defined(VU_RGN) && defined(VU_RGNL_@@M@@)
@@ -139,7 +151,6 @@ __attribute__((noinline)) VU_ONCE void vu_growh_@@M@@(@@L@@ *l, int64_t *h) {
     vu_grow_@@M@@(l);
     vu_lh_note(h, l->cap, sizeof(@@E@@));
 }
-#endif
 static inline __attribute__((always_inline)) void vu_pushh_@@M@@(@@L@@ *l, @@E@@ v, int64_t *h) {
     if (l->len == l->cap) vu_growh_@@M@@(l, h);
     l->data[l->len++] = v;

@@ -1,0 +1,7 @@
+# attack: a comparator needs two parameters
+# expect: reject takes 1 parameter(s)
+type X:
+  n: Int
+fn main():
+  var a = [X(1), X(2)]
+  a.sort(by: .n)

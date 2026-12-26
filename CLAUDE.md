@@ -23,6 +23,10 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
    same output, and the C audited with the gate's warning flags).
 4. `tests/run_quick.sh PATTERN...` rebuilds the compiler and runs the targeted tests whose names
    match.
+   Before pushing a compiler change: `python3 tools/changed_tests.py --run` runs every targeted
+   test whose C or error the change altered (it compares what this compiler and `origin/main`'s
+   write for each test; a minute or two), so a test with an unrelated name isn't missed and CI
+   isn't the first to run it.
 5. Attack the feature: write targeted tests (see "Writing tests"), and keep doing rounds until
    one finds nothing. Report every round's findings honestly, and don't count your own test
    mistakes as findings. Audit new C in each round (`try.sh` does): the gate fails on any warning,
@@ -73,6 +77,7 @@ them. `--no-build` skips the rebuild (then build and commit the seed yourself).
 | `c5_build.vu` | `gen_fn`, `gen_consts`, `build`, `load_program`, module resolution (`res_*`), `main` |
 | `c6_pkg.vu` | packages: `vu.pkg`, `vu get`, `vu.lock`, capability grants; `native_flag` |
 | `c7_fmt.vu` | `vu fmt`, `vu test`, `vu lsp` |
+| `c8_report.vu` | `vu build --report`: the table of optimizations and the runtime names each leaves in the C (add a row with a new optimization) |
 | `rt/*.c`, `rt/help.txt` | the C runtime, templates, and the help text |
 
 ## Writing Vu (including the compiler's own source)

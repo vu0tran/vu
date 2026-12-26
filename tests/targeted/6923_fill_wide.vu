@@ -1,0 +1,11 @@
+# attack: an ordinary list with reserved capacity must resume at the first unparsed word
+# expect: output 20002 2 -9223372036854775808 -7
+fn transfer(own xs: [Int]) -> [Int]: return xs
+fn main() throws:
+  var text = ""
+  for i in 0..20000: text += "2 "
+  text += "-9223372036854775808 -7"
+  var a: [Int] = []
+  for word in text.split(): a.push(int(word)?)
+  let b = transfer(a)
+  print("{b.len} {b[0]} {b[20000]} {b[20001]}")

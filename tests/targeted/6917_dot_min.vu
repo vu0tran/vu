@@ -1,0 +1,10 @@
+# attack: signed minimum times minus one in a vector lane must overflow
+# expect: panic integer overflow
+fn dot(xs: [Int], ys: [Int], n: Int) -> Int:
+  var s = 0
+  for i in 0..n: s += xs[i] * ys[i]
+  return s
+fn main():
+  var a = [1]*17
+  a[7] = -9223372036854775807 - 1
+  print("{dot(a,[-1]*17,17)}")

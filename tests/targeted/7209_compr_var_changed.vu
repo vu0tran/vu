@@ -1,0 +1,11 @@
+# attack: var xs = [...] is changed after its loop: pushed to, sorted, and a list of small Ints given values that need 8 bytes
+# expect: output 1 100 9 9223372036854775807 -9223372036854775808 0
+fn main():
+  let ys = [3, 1, 4, 1, 5, 9, 2, 6]
+  var xs = [y * 3 % 7 for y in ys]
+  xs.push(100)
+  xs.sort()
+  var big = [0 for _ in 0..6]
+  big[2] = 9223372036854775807
+  big[4] = -9223372036854775807 - 1
+  print("{xs[0]} {xs[xs.len - 1]} {xs.len} {big[2]} {big[4]} {big[0] + big[1] + big[3] + big[5]}")

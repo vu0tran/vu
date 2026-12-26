@@ -1,0 +1,19 @@
+# attack: mutating the second query key must keep the scan, and an unsafe second query must remain short circuited
+# expect: output 396000
+type Record:
+  a, b: Int
+fn main():
+  var rows: [Record] = []
+  for i in 0..100: rows.push(Record(1, i))
+  var s = 0
+  for j in 0..80:
+    let a = 1
+    var b = 0
+    for r in rows:
+      if r.a == a and r.b == b:
+        s += r.b
+        b += 1
+    let miss = 0
+    for r in rows:
+      if r.a == miss and r.b == rows[999].b: s += 1
+  print("{s}")

@@ -1,0 +1,13 @@
+# attack: a small loop of a known count in a while's body, which has a parallel form beside it: written out pass by pass, only its first pass ran (the form's block holds one loop, read as its first statement)
+# expect: output r0x0,r0x1,r1x0,r1x1,r2x0,r2x1 12
+fn main():
+  var all: [Str] = []
+  var t = 0
+  var r = 0
+  while r < 3:
+    var names: [Str] = []
+    for i in 0..2: names.push("r{r}x{i}")
+    for nm in names: all.push(nm)
+    for j in 0..4: t += 1
+    r += 1
+  print("{",".join(all)} {t}")

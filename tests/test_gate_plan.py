@@ -53,9 +53,12 @@ esac
 """)
                 script.chmod(0o755)
 
+            times = base / 'times'
+            times.mkdir()
+
             def run(units, result='pass', workers=''):
                 log.write_text('')
-                env = dict(os.environ, GATE_JOBS='4', VU_CACHE='', GATE_SUITES=units,
+                env = dict(os.environ, GATE_JOBS='4', VU_CACHE='', GATE_SUITES=units, VU_SHARD_LOG=str(times),
                            VU_TARGETED_JOBS=workers, RESULT=result, GATE_NO_SKIPS='1')
                 p = subprocess.run(['bash', tests / 'gate.sh'], env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, int(result != 'pass'), p.stdout + p.stderr)
@@ -71,6 +74,15 @@ esac
                 run(units, 'skip')
             self.assertEqual(run('run_targeted.sh@1of5')[0], ['1/5 4'])
             self.assertEqual(run('run_targeted.sh@1of5', workers='3')[0], ['1/5 3'])
+            # a short suite beside a shard leaves it every worker; a long one shares them
+            (tests / 'gate_times.tsv').write_text('# suite\tload\tshards\tfixed\tfloor\nrun_split.sh\t50\t16\t0\t0\n')
+            self.assertIn('1/5 4', run('run_targeted.sh@1of5 run_split.sh')[0])
+            (tests / 'gate_times.tsv').write_text('run_split.sh\t500\t16\t0\t0\n')
+            self.assertIn('1/5 2', run('run_targeted.sh@1of5 run_split.sh')[0])
+            # each unit's seconds and processor seconds, for tools/shard_times.py
+            rows = [l.split('\t') for l in (times / 'gate_units.tsv').read_text().splitlines()]
+            self.assertTrue(all(len(r) == 6 and r[1].isdigit() and r[2].isdigit() and r[3] == 't' for r in rows), rows)
+            self.assertIn('run_targeted.sh@1of5', [r[0] for r in rows])
 
 
 if __name__ == '__main__':

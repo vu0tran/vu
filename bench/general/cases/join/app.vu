@@ -1,0 +1,45 @@
+# Joins orders to customers through a map and totals amounts per region.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+type Cust:
+  region: Str
+  tier: Int
+
+type Order:
+  cust: Str
+  amount: Int
+
+fn main():
+  var seed = 11
+  let regions = ["north", "south", "east", "west", "central"]
+  var custs: {Str: Cust} = {}
+  for i in 0..20000:
+    let r = rnd(&seed, 5)
+    custs["c{i}"] = Cust(regions[r], rnd(&seed, 3))
+  var orders: [Order] = []
+  for i in 0..300000: orders.push(Order("c{rnd(&seed, 22000)}", 1 + rnd(&seed, 500)))
+  var totals: {Str: Int} = {}
+  var missing = 0
+  for o in orders:
+    if o.cust not in custs:
+      missing += 1
+      continue
+    let c = custs[o.cust]
+    let key = "{c.region}/{c.tier}"
+    totals[key] = totals.get(key, 0) + o.amount
+  var keys: [Str] = []
+  for k, v in totals: keys.push(k)
+  keys.sort()
+  for k in keys: print("{k} {totals[k]}")
+  print("missing {missing}")

@@ -1,0 +1,6 @@
+# attack: a let comprehension's element can't be assigned afterwards
+# expect: reject 'xs' can't be modified; declare it with 'var' instead of 'let'
+fn main():
+  let xs = [i for i in 0..4]
+  xs[0] = 7
+  print("{xs.len}")

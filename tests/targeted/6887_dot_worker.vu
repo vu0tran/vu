@@ -1,0 +1,17 @@
+# attack: a subtracting product sum in automatic worker chunks with a wide operand, checked replay and independent results
+# expect: output -1473 -38654705476 47244639982 522 522
+fn rows(xs: [Int], n: Int) -> [Int]:
+  var ys = [0] * n
+  for i in 0..n:
+    var s = 100
+    for k in 0..40:
+      s -= xs[i+k] * xs[k]
+    ys[i] = s
+  return ys
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..512: xs.push(i % 23 - 11)
+  xs[50] = 4294967300
+  let out = rows(xs, 400)
+  print("{out[0]} {out[30]} {out[50]} {out[100]} {out[399]}")

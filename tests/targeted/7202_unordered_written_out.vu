@@ -1,0 +1,12 @@
+# attack: an unordered loop whose sums are written s = s + e and c = c - e: split as the += and -= they mean
+# expect: output 19950000 -39900
+fn main():
+  let n = arg(1, 100000)
+  var xs = [0] * n
+  for i in 0..n: xs[i] = i * 7919 % 1000 - 300
+  var s = 0
+  var c = 0
+  unordered for i in 0..n:
+    s = s + xs[i]
+    c = c - xs[i] % 3
+  print("{s} {c}")

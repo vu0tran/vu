@@ -1,0 +1,63 @@
+# attack: a for-in loop reads its list's element address once: element lists of a list of lists walked while another list is written (two bins, one bin twice), for var over bins and over a struct's list that is then pushed to, a literal, a function's result, a Str list, an empty list
+# expect: output 455 643409010 40000 403 r0r1r2r3r4 130 506 alpha 5 7
+type Rec:
+  name: Str
+  vals: [Int]
+
+fn squares(n: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 0..n: out.push(i * i)
+  return out
+
+fn main():
+  var grid: [[Int]] = []
+  for i in 0..8: grid.push([])
+  for i in 0..200: grid[(i * 7) % 8].push(i)
+  var hits: [Int] = []
+  for i in 0..200: hits.push(0)
+  # an element list walked while another list is written, nested over two bins and over one bin twice
+  var t = 0
+  for c in 0..grid.len:
+    for j in grid[c]:
+      for k in grid[(c + 3) % 8]:
+        if (j + k) % 11 == 0:
+          hits[j] += 1
+          hits[k] += hits[j]
+          t += 1
+      for k in grid[c]:
+        if k > j and (k - j) % 16 == 0: hits[k] += 2
+  var h = 0
+  for i, x in hits: h = (h * 5 + x + i) % 1000000007
+  # for var: elements changed in place, and a list inside a struct changed through its loop
+  for var bin in grid:
+    for var x in bin: x = x * 2 + 1
+  var g2 = 0
+  for bin in grid:
+    for x in bin: g2 += x
+  var recs: [Rec] = []
+  for i in 0..5: recs.push(Rec("r{i}", squares(i + 2)))
+  var names = ""
+  var rs = 0
+  for var r in recs:
+    let nl = r.name.len
+    for var v in r.vals: v += nl
+    r.vals.push(rs)
+    for v in r.vals: rs += v
+    names += r.name
+  # a literal, a function's result, a Str list, and an empty list
+  var lit = 0
+  for d in [-8, 8, -1, 1]:
+    hits[100 + d] = d
+    lit += hits[100 + d] * d
+  var sq = 0
+  for v in squares(12):
+    hits[v % 200] = v
+    sq += hits[v % 200]
+  var words = ["delta", "alpha", "charlie", "bravo"]
+  var first = ""
+  for wd in words:
+    hits[wd.len] = wd.len
+    if first == "" or wd < first: first = wd
+  var none: [Int] = []
+  for x in none: t += x
+  print("{t} {h} {g2} {rs} {names} {lit} {sq} {first} {hits[5]} {hits[7]}")

@@ -1,0 +1,26 @@
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  var a: [Int] = []
+  for s in text.split(): a.push(int(s)?)
+  let n = a[0]
+  let end = 2 + a[1] * 4
+  for q in 0.. ((a.len - end) / 3):
+    let p = end + 3 * q
+    let src = a[p]
+    let dst = a[p + 1]
+    var eta = [-1] * n
+    var legs = [-1] * n
+    eta[src] = a[p + 2]
+    legs[src] = 0
+    for i in 0..a[1]:
+      let j = 2 + 4 * i
+      let t = a[j]
+      if eta[dst] >= 0 and t >= eta[dst]: break
+      let u = a[j + 1]
+      if eta[u] < 0 or eta[u] > t: continue
+      let v = a[j + 2]
+      let arrival = a[j + 3]
+      if eta[v] < 0 or arrival < eta[v] or (arrival == eta[v] and legs[u] + 1 < legs[v]):
+        eta[v] = arrival
+        legs[v] = legs[u] + 1
+    print("{eta[dst]} {legs[dst]}")

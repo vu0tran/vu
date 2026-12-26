@@ -1,0 +1,27 @@
+# attack: two small lists whose values are shown to fit 1 and 2 bytes, kept at those widths from the start: the sum of their products by the kernel, one operand a byte and the other two
+# expect: output 946542552
+fn v(s: Str) -> Int:
+  return int(s) else 0
+
+fn main():
+  let d = v("40")
+  let h = v("5")
+  let r = v("4")
+  var w = [0] * (d * h)
+  var xs = [0] * (d * r)
+  var x = v("5")
+  for k in 0..d * h:
+    x = (x * 1103515245 + 12345) % 2147483648
+    w[k] = x / 65536 % 100
+  for k in 0..d * r:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs[k] = x / 65536 % 30000
+  var out = [0] * h
+  var total = 0
+  for row in 0..r:
+    for j in 0..h:
+      var sum = 0
+      for i in 0..d: sum += w[j * d + i] * xs[row * d + i]
+      out[j] = sum
+    for j in 0..h: total = (total * 31 + out[j]) % 1000000007
+  print("{total}")

@@ -1,0 +1,18 @@
+# attack: different read and write keys, nonzero start and observed decoded list must keep the ordinary loop
+# expect: output 10 5 21 3
+type Item:
+  k, x: Str
+  n: Int
+
+fn main() throws:
+  let text = to_json([Item("a", "x", 2), Item("b", "a", 3), Item("a", "b", 5)])
+  let rows = from_json(text, [Item])?
+  var m: {Str: Int} = {}
+  for r in rows: m[r.k] = m.get(r.x, 0) + r.n
+  let other = from_json(text, [Item])?
+  var sum = 11
+  for r in other: sum += r.n
+  let kept = from_json(text, [Item])?
+  var groups: {Str: Int} = {}
+  for r in kept: groups[r.k] = groups.get(r.k, 0) + r.n
+  print("{m.get("a", 0)} {m.get("b", 0)} {sum} {kept.len}")

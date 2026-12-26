@@ -1,0 +1,6 @@
+# attack: trailing arithmetic cannot silently change the selector body
+# expect: reject a field selector must be the whole argument
+type X:
+  n: Int
+fn pick(f: fn(X) -> Int): print("{f(X(23))}")
+fn main(): pick(.n + 1)

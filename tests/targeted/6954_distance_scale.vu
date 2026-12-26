@@ -1,0 +1,8 @@
+# attack: multiplication in either order up to the exact positive scale limit, with zero and negative factors
+# expect: output 9223372036854775806 9223372036854775806 0 -4
+fn show(a: Int, b: Int):
+  let x = 3 * abs(a - b)
+  let y = abs(b - a) * 3
+  print("{x} {y} {0 * abs(a - b)} {-2 * abs(a - (a+2))}")
+fn main():
+  show(-3074457345618258602, 0)
