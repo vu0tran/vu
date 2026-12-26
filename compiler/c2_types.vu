@@ -410,6 +410,8 @@ type G:
   jwords: {Str: Bool} = {}   # short comparison literals eligible for JSON interning
   fread: {Str: Bool} = {}
   jview: {Int: Bool} = {}   # the from_json calls of the function being generated whose strings may be views (jview_scan)
+  jv_fns: {Str: Bool} = {}   # functions returning from_json's value whose strings may be views of their text parameter (jv_scan)
+  jv_callers: {Str: Bool} = {}   # functions holding such a value (jv_scan): no moves of strings that may be views
   uses_tls: Bool = false
   # generics: templates by name; each instance (Pair__G3_Int3_Str) is an ordinary struct, enum or
   # function made from its template with the type parameters bound (see instantiate_type / _fn)

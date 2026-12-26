@@ -3322,6 +3322,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
 type Jz:
   taint: {Str: Str}   # names that may hold o's strings -> their type ("" when not known)
   ok, grew: Bool
+  ret: Str            # the name `return` may give back whole (jv_scan's functions), or ""
 
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}
@@ -3341,10 +3342,12 @@ fn jview_scan(var g: G, node: Node, params: [Param]):
     if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: continue
     let x = call.kids[1].kids[0].name
     if decls.get(x, 0) != 1: continue
-    var st = Jz({}, true, false)
+    var st = Jz({}, true, false, "")
     var src = ""   # how the text is held: a borrowed parameter, or a let made by a call
     for pa in params:
       if pa.name == x and not pa.is_own and not pa.is_var and pa.ty == "Str": src = "param"
+    # (o may be returned whole when every call of the function keeps the text past the result: jv_scan)
+    if src == "param" and node.name in g.jv_fns: st.ret = c.name + ""
     if src == "":
       if not jz_fresh_let(node.kids[1], x): continue
       st.taint[x] = "Str"   # (the text itself mustn't be moved or stored while o lives)
@@ -3537,6 +3540,7 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
     for i in 0..n.kids.len:
       jz(g, n.kids[i], safe or (i > 0 and k != "orelse"), &st)
     return
+  if k == "return" and st.ret != "" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == st.ret: return
   if k == "return" or k == "fail" or k == "list" or k == "map" or k == "pair":
     jz_kids(g, n, false, &st)
     return
@@ -3602,6 +3606,203 @@ fn jz_call(g: G, n: Node, var st: Jz):
     for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
     return
   if jz_mentions(n, st): st.ok = false
+
+# ---------------------------------------------------------------------------- from_json's views through a call
+# A function f whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str parameter x,
+# where T is a struct, f returns T or T?, and o leaves only by `return o` (jview_scan's rules otherwise),
+# makes views too when every call of f keeps its argument past the result: each mention of f's name is
+# the call in `let r = f(a)` (with ? or else, or neither) or `if r = f(a):` (r not var), in a function
+# of f's module, with a a name made as jview_scan's texts are (a borrowed Str parameter, a let made by a
+# call) or a for loop's variable (not var, over a name or a name's split or lines: what the loop reads
+# can't change while it runs, and r, declared in the loop, ends with each pass), and r (and a, but for
+# a parameter) pass jview_scan's rules in that function. Any other mention (a function value, a method
+# or another module's call, a closure, a task) keeps copies. bench/pipeline's parse_line: its order
+# lines' strings no longer copied, 20.39G -> 19.1G instructions.
+const JV_HOLDER = 4611686018427387903   # (g.jview's key in a function holding such a value: no node's id)
+
+fn jv_scan(var g: G, items: [Node]):
+  g.jv_fns = {}
+  g.jv_callers = {}
+  var cand: {Str: Int} = {}    # function -> the index of its text parameter
+  var short: {Str: Str} = {}   # a candidate's name without its module's prefix -> the candidate
+  var dup: {Str: Bool} = {}    # (short names two candidates have: neither is taken)
+  for ii in 0..items.len:
+    let it = items[ii]
+    # (an interface's implementation is called by the interface function's name: never a candidate)
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name == "main" or impl_mark(it.name) >= 0: continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or it.name in g.fn_inst or g.fns[it.name].item != ii: continue
+    if it.name in g.pre_of and not g.pre[g.pre_of[it.name]].jz: continue   # (no let reads from_json: pre_scan)
+    let xi = jv_callee(&g, it)
+    if xi < 0: continue
+    cand[it.name] = xi
+    let sn = it.name[module_prefix(it.name).len..it.name.len]
+    if sn in short: dup[sn] = true
+    short[sn] = it.name + ""
+  if cand.len == 0: return
+  var bad: {Str: Bool} = {}
+  var callers: {Str: [Str]} = {}
+  for ii in 0..items.len:
+    let it = items[ii]
+    var refs: {Str: Int} = {}
+    jv_refs(it, short, &refs)
+    if refs.len == 0: continue
+    var safe: {Str: Int} = {}
+    if it.k == "fn" and it.op != "extern" and it.kids.len >= 2 and it.name in g.fns and not (it.name in g.gfn_nodes) and not (it.name in g.fn_inst) and g.fns[it.name].item == ii:
+      jv_sites(&g, it, cand, &safe)
+    for sn, n in refs:
+      let f = short[sn]
+      if safe.get(f, 0) != n: bad[f] = true
+      elif not (f in callers): callers[f] = [it.name + ""]
+      else: callers[f].push(it.name + "")
+  for f, xi in cand:
+    let sn = f[module_prefix(f).len..f.len]
+    if f in bad or sn in dup: continue
+    g.jv_fns[f] = true
+    if f in callers:
+      for c in callers[f]: g.jv_callers[c] = true
+
+# The index of the parameter f's from_json reads when f is one jv_scan may take, else -1.
+fn jv_callee(var g: G, it: Node) -> Int:
+  var cands: [Node] = []
+  jz_lets(it.kids[1], &cands)
+  if cands.len != 1: return -1
+  let c = cands[0]
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: return -1
+  let call = c.kids[0].kids[0]
+  if not (call.k == "call" and call.kids.len == 3 and call.kids[0].k == "name" and call.kids[0].name == "from_json"): return -1
+  if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: return -1
+  let x = call.kids[1].kids[0].name
+  if decls.get(x, 0) != 1: return -1
+  var xi = -1
+  for i in 0..params.len:
+    let pa = params[i]
+    if pa.name == x and not pa.is_own and not pa.is_var and not pa.is_const and pa.ty == "Str": xi = i
+  if xi < 0 or not jv_returns(it.kids[1], c.name): return -1
+  let t = resolve(&g, call.kids[2].kids[0].ty, call.kids[2].kids[0].line)
+  let ret = g.fns[it.name].ret + ""
+  if tkind(g, t) != "struct" or (ret != t and ret != t + "?"): return -1
+  var st = Jz({}, true, false, c.name + "")
+  st.taint[c.name] = t
+  var rounds = 0
+  st.grew = true
+  while st.grew and st.ok and rounds < 20:
+    st.grew = false
+    rounds += 1
+    jz(g, it.kids[1], true, &st)
+  if st.ok and not st.grew: return xi
+  return -1
+
+# whether n has a `return name` (outside closures and nested functions)
+fn jv_returns(n: Node, name: Str) -> Bool:
+  if n.k == "lambda" or n.k == "fnstmt": return false
+  if n.k == "return" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == name: return true
+  for c in n.kids:
+    if jv_returns(c, name): return true
+  return false
+
+# how many times n names each of the short names (as a name, or a field or method: m.f, x.f())
+fn jv_refs(n: Node, short: {Str: Str}, var refs: {Str: Int}):
+  if (n.k == "name" or n.k == "field") and n.name in short: refs[n.name] = refs.get(n.name, 0) + 1
+  for c in n.kids: jv_refs(c, short, &refs)
+
+# The calls of jv_scan's candidates in function it that keep their argument past the result, counted
+# by candidate into safe.
+fn jv_sites(var g: G, it: Node, cand: {Str: Int}, var safe: {Str: Int}):
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  # (how each name is held where it's named: "held" for a let made by a call or a for loop's variable as
+  # jv_scan takes them, "param" for a borrowed Str parameter named nowhere else, "no" for anything else)
+  var env: {Str: Str} = {}
+  for pa in params:
+    if not pa.is_own and not pa.is_var and pa.ty == "Str" and decls.get(pa.name, 0) == 1: env[pa.name] = "param"
+    else: env[pa.name] = "no"
+  var sites: [Node] = []
+  var srcs: [Str] = []
+  jv_site_nodes(g, it.kids[1], module_prefix(it.name), cand, &env, &sites, &srcs)
+  for si in 0..sites.len:
+    let s = sites[si]
+    let src = srcs[si]
+    let wrapped = s.kids[0].k == "try" or s.kids[0].k == "orelse"
+    let call = copy_node(s.kids[0].kids[0]) if wrapped else copy_node(s.kids[0])
+    let f = module_prefix(it.name) + call.kids[0].name
+    let x = call.kids[cand[f] + 1].kids[0].name
+    let ret = g.fns[f].ret + ""
+    var t = ret + ""
+    if s.k == "if" or wrapped:
+      if tkind(g, ret) == "opt": t = inner_of(ret)
+      elif s.k == "if": continue
+    # (names are tainted wherever they're declared: another r or a in the function is only held to
+    # the same rules)
+    var st = Jz({}, true, false, "")
+    st.taint[s.name] = t
+    if src != "param": st.taint[x] = "Str"   # (the text mustn't be moved or stored while r lives)
+    var rounds = 0
+    st.grew = true
+    while st.grew and st.ok and rounds < 20:
+      st.grew = false
+      rounds += 1
+      jz(g, it.kids[1], true, &st)
+    if st.ok and not st.grew: safe[f] = safe.get(f, 0) + 1
+
+# The calls of jv_scan's candidates (pre: the module's prefix) as `let r = f(a)` (with ? or else, or
+# neither; r not var) or `if r = f(a):` (one binding, no conditions), outside closures and nested
+# functions, whose argument a (f's text) is a name held as jv_sites takes it (env: how the names in
+# scope are held, as jv_sites says), with how it's held.
+fn jv_site_nodes(g: G, n: Node, pre: Str, cand: {Str: Int}, var env: {Str: Str}, var out: [Node], var srcs: [Str]):
+  let k = n.k
+  if k == "lambda" or k == "fnstmt": return
+  var e = blank_node()
+  if k == "let" and not n.flag and n.kids.len == 1 and n.name != "":
+    let w = n.kids[0]
+    if w.k == "call": e = copy_node(w)
+    elif (w.k == "try" or w.k == "orelse") and w.kids.len > 0 and w.kids[0].k == "call": e = copy_node(w.kids[0])
+  if k == "if" and n.flag2 and not n.flag and n.op != "while" and n.name != "" and n.kids.len >= 2 and n.kids[0].k == "call": e = copy_node(n.kids[0])
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and pre + e.kids[0].name in cand:
+    let f = pre + e.kids[0].name
+    var plain = e.kids.len == g.fns[f].params.len + 1
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.k != "arg" or a.name != "" or a.op == "default" or a.kids.len != 1: plain = false
+    if plain and e.kids[cand[f] + 1].kids[0].k == "name":
+      let how = env.get(e.kids[cand[f] + 1].kids[0].name, "no")
+      if how != "no":
+        out.push(copy_node(n))
+        srcs.push(how + "")
+  if k == "block":
+    var inner = copy(env)
+    for c in n.kids:
+      jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+      if c.k == "let" and c.name != "":
+        inner[c.name] = "held" if not c.flag and c.kids.len == 1 and jz_made(c.kids[0]) else "no"
+    return
+  if (k == "each" or k == "range" or (k == "if" and n.flag2) or k == "arm" or k == "sarm") and n.kids.len > 0:
+    # (the names these bind, taken as bound in all their kids)
+    var inner = copy(env)
+    if n.name != "": inner[n.name] = "held" if k == "each" and jv_each_ok(n) else "no"
+    if n.name2 != "": inner[n.name2] = "no"
+    for nm in n.names: inner[nm] = "no"
+    for c in n.kids: jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+    return
+  for c in n.kids: jv_site_nodes(g, c, pre, cand, &env, &out, &srcs)
+
+# whether a for loop's variable holds its text as jv_scan takes it: not var, alone, over a name or a
+# name's split or lines, or a slice of one (as the parallel forms of a loop read their chunk: pm_loop)
+fn jv_each_ok(n: Node) -> Bool:
+  if n.flag or n.name2 != "": return false
+  return jv_iter_ok(n.kids[0])
+
+fn jv_iter_ok(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "slice" and e.kids.len >= 1: return jv_iter_ok(e.kids[0])
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name":
+    return e.kids[0].name == "split" or e.kids[0].name == "lines"
+  return false
 
 # ============================================================================ structural == and copy(x)
 # a == b on lists, maps, sets, optionals, structs, tuples and enums compares what they hold: lists
