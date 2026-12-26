@@ -5048,6 +5048,15 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   out.push("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}")
   out.push("#endif")
   ffi_reach(&g, out, nlam)
+  # (exported functions' helpers: before the functions, for a library's own C too, --glue)
+  var exporting = false
+  for it in items:
+    if it.op == "export": exporting = true
+  if exporting:
+    out.push("#ifndef VU_PART")
+    out.push("static vu_str vu_lib_in(const char *p, int64_t n) {{ if (!p) n = 0; else if (n < 0) n = (int64_t)strlen(p); vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}")
+    out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
+    out.push("#endif")
   # (a split build compiles what follows in parts: each function's definition starts with a marker)
   out.push("/* vu-parts */")
   # (each body moved, not copied: nothing reads them after this)
@@ -5075,9 +5084,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       wraps.push(pc[1] + "")
   g.exports = wraps.len > 0
   if wraps.len > 0:
+    # (a split build puts them in part 0, with the helpers above, as it does what calls the C glue)
+    out.push("/* vu-part */")
+    out.push("/* vu-extern */")
     out.push("#line 1 \"(exported functions)\"")
-    out.push("static vu_str vu_lib_in(const char *p, int64_t n) {{ if (!p) n = 0; else if (n < 0) n = (int64_t)strlen(p); vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}")
-    out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
     for w in wraps: out.push(w)
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
   twin_drops(&out)
@@ -13410,6 +13420,61 @@ fn glue_text(fs: Fs, csrc: Str) -> Str:
     i = csrc.find("\n#include \"", e)
   return out
 
+# A library's own C (vu build --lib --glue FILE.c), compiled with it: included once, after every type and
+# declaration of the generated C, so it can use them all. It frees with the C library's free what the
+# program may hand it, so no buffer is carved out of another (VU_NO_CARVE, as for extern C). Its
+# functions that aren't static are the library's too, beside the exported ones.
+fn with_glue(csrc: Str, file: Str) -> Str:
+  let at = csrc.find("\n/* vu-parts */\n", 0)
+  return "#define VU_NO_CARVE 1\n" + csrc[0..at] + "\n#ifndef VU_PART\n/* vu-lib-glue */\n#pragma GCC visibility push(default)\nstruct vu_lib_glue_begin_;\n#include \"" + file + "\"\nstruct vu_lib_glue_end_;\n#pragma GCC visibility pop\n#endif" + csrc[at..csrc.len]
+
+# A library with C of its own (--glue): its C up to the functions as the C compiler's preprocessor
+# leaves it ("" when it fails: the build then reports the errors). It has every file the glue includes,
+# however it names it, so the build caches' keys hold its hash (lib_glue_key), and the glue in it
+# (lib_glue_part, between two declarations with_glue writes) names every function the glue calls.
+fn lib_glue_text(fs: Fs, os: Os, argl: [Str], cfile: Str, csrc: Str, split: Bool, work: Str) -> Str:
+  let f = work + "/glue.c"
+  let at = csrc.find("\n/* vu-parts */\n", 0)
+  let top = csrc[0..at + 1] if at >= 0 else csrc + ""
+  fs.write(f, ("#define VU_PART0 1\n" if split else "") + top) else 0
+  var a: [Str] = []
+  var k = 0
+  while k < argl.len:
+    let x = argl[k]
+    if x == "-o": k += 1
+    elif x != cfile and not x.startswith("-l") and not x.startswith("-L") and not x.startswith("-Wl,") and x != "-shared" and x != "-dynamiclib" and x != "-r": a.push(x + "")
+    k += 1
+  for x in ["-w", "-E", f]: a.push(x)
+  let text = os.output(a) else ""
+  fs.remove(f) else 0
+  # (its #line marks name the temporary folder)
+  return text.replace(work, "")
+
+fn lib_glue_key(text: Str) -> Str:
+  if text == "": return random_bytes(16).hex()
+  return sha256(text).hex()
+
+fn lib_glue_part(text: Str) -> Str:
+  let a = text.find("struct vu_lib_glue_begin_;", 0)
+  let b = text.find("struct vu_lib_glue_end_;", 0)
+  if a < 0 or b < a: return ""
+  return text[a..b]
+
+# The object file of a library (vu build --lib -o NAME.o) from its parts' objects: one relocatable
+# object, for another program's link, that shows only the exported functions (and the --glue file's
+# that aren't static): the rest is made local, so two Vu libraries go into one program. macOS's linker makes
+# hidden names local itself; elsewhere objcopy does.
+fn lib_object(fs: Fs, os: Os, cc: Str, objs: [Str], out: Str) -> Int:
+  var a = [cc + "", "-r", "-nostdlib"]
+  for o in objs: a.push(o + "")
+  a.push("-o")
+  a.push(out + "")
+  let rc = os.run(a) else 127
+  if rc != 0 or mac_host(fs): return rc
+  var oc = (os.output([cc + "", "-print-prog-name=objcopy"]) else "").strip()
+  if oc == "": oc = "objcopy"
+  return os.run([oc, "--localize-hidden", out + ""]) else 127
+
 # A split build (quick builds of big programs): the parts are compiled as separate C files, as many
 # at once as there are cores, and each part's object file is kept, under the hash of its C and the
 # options, in $XDG_CACHE_HOME/vu/parts (or ~/.cache/vu/parts), one folder per program and options.
@@ -13479,7 +13544,12 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       else: rest.push(f)
     if rest.len > 0: lists.push(rest)
   # (part 0's key holds the glue files it includes, which aren't in the C here)
-  let glue = glue_text(fs, head)
+  var glue = glue_text(fs, head)
+  var gcalls = glue + ""
+  if head.find("\n/* vu-lib-glue */\n", 0) >= 0:
+    let text = lib_glue_text(fs, os, argl, cfile, head, true, work)
+    glue += lib_glue_key(text)
+    gcalls += lib_glue_part(text)
   # (the parts arranged for inlining across them: split_link; VU_SPLIT_LINK=off for comparisons)
   var part0 = ""
   var tab = ""   # (the functions' line bases, sp_lines: a part of its own, the last)
@@ -13499,7 +13569,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if os.env("VU_SPLIT_AI_LINES") != "": al = int(os.env("VU_SPLIT_AI_LINES")) else al
     # (VU_SPLIT_REL=off: the line numbers as they are, each function's C changed by any edit above it)
     let rel = os.env("VU_SPLIT_REL") != "off"
-    let linked = split_link(head, glue, lists, fnis, cl, al, rel)
+    let linked = split_link(head, gcalls, lists, fnis, cl, al, rel)
     head = linked[0] + ""
     part0 = linked[1] + ""
     var nl = linked.len
@@ -13618,7 +13688,8 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if pch_job and job0: drive += "wait $p0 || r=1; "
     drive += "exit $r"
     rc = os.run(["sh", "-c", drive, pdir]) else 127
-  if rc == 0:
+  if rc == 0 and "-r" in lflags: rc = lib_object(fs, os, argl[0], objs, out)
+  elif rc == 0:
     var link = copy_strs(cflags)
     for o in objs: link.push(o)
     link.push("-o")
@@ -13775,6 +13846,18 @@ fn remove_dir(fs: Fs, d: Str):
 # The C compiler's run: one file, or the parts of a split build.
 fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
   if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  # (a library's object: compiled, then its hidden names made local)
+  if "-r" in argl:
+    let whole = work + "/whole.o"
+    var c1: [Str] = []
+    for a in argl:
+      if a == "-r" or a.startswith("-l") or a.startswith("-L"): continue
+      c1.push(whole if a == out else a + "")
+    c1.push("-c")
+    var rc = os.run(c1) else 127
+    if rc == 0: rc = lib_object(fs, os, argl[0], [whole], out)
+    fs.remove(whole) else 0
+    return rc
   # Only a cache miss pays for calibration. The normal CPU command stays
   # intact if the target compiler rejects anything in this program.
   if auto_gpu and gpu_wins(fs, os, work):
@@ -14085,6 +14168,8 @@ fn main(fs: Fs, os: Os):
   var wasm = false
   var profile = false
   var lib = false
+  var cglue = ""   # (--glue: a library's own C)
+  var c_only = false
   var explain = false
   var applied = false
   var checks = false
@@ -14107,15 +14192,19 @@ fn main(fs: Fs, os: Os):
         prog_args.push(argv[i])
         i += 1
       break
-    if a == "-o" or a == "--emit-c":
+    if a == "-o" or a == "--emit-c" or (a == "--glue" and cmd == "build"):
       if i + 1 >= argv.len:
         eprint("vu: " + a + " needs a value")
         exit(2)
       if a == "-o": o = argv[i + 1]
+      elif a == "--glue": cglue = argv[i + 1]
       else: emit_c = argv[i + 1]
       i += 2
     elif a == "--lib" and cmd == "build":
       lib = true
+      i += 1
+    elif a == "--c-only" and cmd == "build":
+      c_only = true
       i += 1
     elif a == "--pgo" and cmd == "build":
       if i + 1 >= argv.len:
@@ -14198,6 +14287,27 @@ fn main(fs: Fs, os: Os):
   if pgo_runs.len > 0 and (debug or profile or san or san_pool or tsan or wasm or lib):
     eprint("vu: --pgo makes an optimized binary, so it can't be combined with --debug, --profile, --san, --san-pool, --tsan, --wasm or --lib")
     exit(2)
+  if cglue != "":
+    if not lib:
+      eprint("vu: --glue compiles a C file into a library (vu build --lib); a program names its C files in extern blocks")
+      exit(2)
+    if not fs.exists(cglue):
+      eprint("vu: --glue: there's no file " + cglue)
+      exit(2)
+    if not cglue.startswith("/"): cglue = (os.output(["pwd"]) else "").strip() + "/" + cglue
+    if cglue.find("\"", 0) >= 0 or cglue.find("\n", 0) >= 0 or not cglue.endswith(".c"):
+      eprint("vu: --glue takes a .c file, with no quote in its path")
+      exit(2)
+  if c_only:
+    if wasm or static or profile or pgo_runs.len > 0 or memo_runs.len > 0:
+      eprint("vu: --c-only writes the C and compiles nothing, so it can't be combined with --wasm, --static, --profile, --pgo or --memo-train")
+      exit(2)
+    # (its C: --emit-c's file, or -o's, or NAME.c; a library's header is next to it)
+    if emit_c == "": emit_c = o if o != "" else without_ext(path) + ".c"
+    if o == "": o = emit_c + ""
+    if not emit_c.endswith(".c"):
+      eprint("vu: --c-only writes C: name a .c file (-o NAME.c)")
+      exit(2)
   let memo_any = memo_runs.len > 0 or memo_use != "" or memo_force != "" or memo_instr
   if memo_any and (lib or wasm):
     eprint("vu: memoization (--memo-*) can't be combined with --lib or --wasm")
@@ -14335,6 +14445,7 @@ fn main(fs: Fs, os: Os):
     lib_head = csrc[hs + 17..csrc.find("\nvu-lib-header */", hs)]
     csrc = csrc.replace("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}", "static char *vu_lib_argv[] = {{(char *)\"lib\", NULL}};\n__attribute__((constructor)) static void vu_lib_init(void) {{ vu_argc = 1; vu_argv = vu_lib_argv; vu_files = vu_file_names; vu_seed_init();\n#ifdef VU_CONSTS\n    vu_consts_init();\n#endif\n    (void)vu_main; (void)vu_start; }}")
     mac = (os.output(["uname", "-s"]) else "").strip() == "Darwin"
+    if cglue != "": csrc = with_glue(csrc, cglue)
   let work = fs.temp_dir() else ""
   if work == "":
     eprint("vu: can't make a temporary folder for the C compiler's input")
@@ -14362,7 +14473,7 @@ fn main(fs: Fs, os: Os):
   # with CC=true, the scripts' way to write the C and compile nothing, where no part's object is made)
   var split = false
   let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and not (emit_c != "" and os.env("CC") == "true") and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
+  if not c_only and not wasm and not (emit_c != "" and os.env("CC") == "true") and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
     let pat = csrc.find("\n/* vu-parts */\n", 0)
     if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # (a split build writes its parts, not the whole C: vlint's is 70 MB, 0.14 s to write)
@@ -14574,6 +14685,13 @@ fn main(fs: Fs, os: Os):
     argl.push("-ffixed-x28")
     argl.push("-DVU_X28")
     argl.push("-DVU_X28_GLUE")
+  # a library's object, for another program's link (lib_object), rather than a shared library
+  let obj = lib and out.endswith(".o")
+  if lib:
+    argl.push("-fPIC")
+    argl.push("-fvisibility=hidden")
+    # (a variable with no value would stay a common symbol, which ld -r leaves visible)
+    if obj: argl.push("-fno-common")
   argl.push(cfile + "")
   argl.push("-o")
   argl.push(out + "")
@@ -14600,13 +14718,12 @@ fn main(fs: Fs, os: Os):
   # --static: no shared libraries needed where it runs (glibc's name lookup still wants its own at run time)
   if static: argl.push("-static")
   if lib:
-    if mac:
+    if obj: argl.push("-r")
+    elif mac:
       argl.push("-dynamiclib")
       # (found through the loading program's rpath, not the folder it was built in)
       argl.push("-Wl,-install_name,@rpath/" + out[find_last(out, "/") + 1..out.len])
     else: argl.push("-shared")
-    argl.push("-fPIC")
-    argl.push("-fvisibility=hidden")
     # (libwords.so: words.h)
     var hname = without_ext(out) + ".h"
     let hs0 = find_last(hname, "/") + 1
@@ -14644,6 +14761,9 @@ fn main(fs: Fs, os: Os):
           for x in ["-ffixed-x28", "-DVU_X28", "-DVU_X28_GLUE"]: a2.push(x)
         a2.push(a + "")
       argl = a2
+  if c_only:
+    clean_up(fs, work, temps)
+    exit(0)
   # VU_CACHE=dir keeps each binary under the SHA-256 of everything it's made from (the C, the C
   # compiler's command and version, and the extern blocks' C files it includes), so building the same
   # program the same way again is a copy.
@@ -14734,6 +14854,7 @@ fn main(fs: Fs, os: Os):
       if glue_deps.len > 0:
         for d in glue_deps: glue += d + "\n" + (fs.read(d) else "") + "\n"
       else: glue = glue_text(fs, csrc)
+    if cglue != "": glue += lib_glue_key(lib_glue_text(fs, os, argl, cfile, csrc, split, work))
     key = sha256(join(parts, "\n") + "\n" + ver + "\n" + cpu + csrc + glue).hex()
     let hit = cache + "/" + key
     # (a hit is a hard link to the cached file, and a new binary goes into the cache the same way: macOS
@@ -14763,6 +14884,9 @@ fn main(fs: Fs, os: Os):
     clean_up(fs, work, temps)
     if has_ext:
       eprint("vu: the C compiler rejected the program; errors in an extern C file are shown above")
+      exit(1)
+    if cglue != "":
+      eprint("vu: the C compiler rejected the library; errors in " + cglue + " are shown above")
       exit(1)
     if lib:
       eprint("vu: the C compiler rejected the library; if it named an exported function or one of its parameters (\"(exported functions)\" above), that name is already the C library's: rename it")

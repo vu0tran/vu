@@ -25,7 +25,7 @@ Usage:
       Quick builds use clang when it's there (and CC isn't set); a big program's quick build is
       compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed
       (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).
-  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS] [--report]
+  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib [--glue FILE.c]] [--c-only] [--pgo ARGS] [--memo-train ARGS] [--report]
       optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is
       kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same
       build again is a hard link to it (a copy on another volume; -o's file is replaced, not
@@ -46,6 +46,12 @@ Usage:
       cost clearly more than a lookup; the others' C is unchanged (--memo-use/--memo-save PROFILE)
       --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',
       and a C header (FILE.h) declaring them, for C, or Python through ctypes
+      (-o NAME.o: an object for another program's link instead; a big library is built in parts, as
+      big programs are, so a rebuild compiles only what changed)
+      --glue FILE.c (with --lib): C of the library's own, compiled with it, which can use every
+      function and type of the generated C; its functions that aren't static are the library's too
+      --c-only: write the C (NAME.c, or -o's or --emit-c's file; with --lib, the header too) and
+      compile nothing
   vu get [FILE.vu]
       fetch the packages in vu.pkg (and the ones they need) and write vu.lock
   vu search [WORDS...] / vu add NAME [VERSION]

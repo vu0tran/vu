@@ -1522,6 +1522,23 @@ print(lib.count_words(b"the quick brown fox", -1))   # 4
   aren't C keywords or already the C library's (the C compiler names a clash). Exported functions
   are ordinary Vu functions too, and a library may have a `main` (it isn't run).
 
+```
+vu build --lib doc.vu -o doc.o                  # an object, to link into another program, and doc.h
+vu build --lib --glue adapter.c doc.vu -o doc.o # with C of its own compiled in
+vu build --lib --c-only doc.vu                  # doc.c and doc.h: nothing compiled
+```
+
+- With `-o NAME.o` the library is one object file. Only its exported functions (and its glue's) are
+  visible, so several Vu libraries can go into one program.
+- `--glue FILE.c` compiles a C file with the library, after everything the C declares, so it can use
+  what `export fn` can't express: hold a Vu struct (`T_Name`) for as long as it likes, call any function
+  of the main file (`fn_name`), drop values (`drop_S_Name`). Its functions that aren't static are the
+  library's too. Those names are the compiler's own and can change with it; a change shows as a C
+  compile error, not at run time.
+- A big library is built in parts like a big program: the first build uses every core, and a rebuild
+  compiles only the parts an edit changed. The C of `--c-only` or `--emit-c` is one file, which the C
+  compiler takes whole every time, so prefer `--glue` to including that C in a file of yours.
+
 ## Pure calls in loops
 
 ```
@@ -2367,6 +2384,8 @@ vu run --release file.vu    # optimized build, then run (options go before the f
 #!/usr/bin/env -S vu run     # first line of a script: run it as ./script.vu
 vu build file.vu [-o out]   # optimized native binary
 vu build --lib file.vu      # a shared library of its export fn functions, and a C header
+                            #   (-o NAME.o: an object to link; --glue FILE.c: C of its own compiled in)
+vu build --c-only file.vu   # write the C (file.c; with --lib, file.h too) and compile nothing
   --profile  report where the CPU time went, at exit (also for run)
   --pgo ARGS profile-guided: build with counters, run with ARGS (repeatable; through sh, in this
              folder, output discarded), build again for what the runs did (gcc, or clang with llvm-profdata)
