@@ -69,11 +69,13 @@ jobs:
           # jobs at once on this plan, and a pull request asked for 10: with two in flight their macOS jobs
           # queued for half an hour, and GitHub dropped some it couldn't place ("not acquired by Runner").
           # A push to main still runs all of them on macOS.)
-          # (and the targeted tests there as 2 jobs, not 4: SHARD=I/2 below. A pull request then asks for
-          # 4 macOS jobs, under the 5 that run at once; with 6, one always waited, and one that found no
-          # runner at all failed a run whose tests had all passed.)
           if "macos-15" in oses and os.environ.get("EVENT") == "pull_request":
-              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services", "targeted3", "targeted4") if x in groups]
+              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
+          # (macOS's mcp group is one minute-long check: core runs it there. A pull request then asks for
+          # 5 macOS jobs, the number that run at once; with 6, one always waited, and one that found no
+          # runner at all failed a run whose tests had all passed.)
+          if "macos-15" in oses and "mcp" in groups and "core" in groups:
+              ex.append({"os": "macos-15", "group": "mcp"})
           if ex:
               m["exclude"] = ex
           print("m=" + json.dumps(m, separators=(",", ":")))
@@ -87,9 +89,12 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.m) }}
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && (vars.CI_RUNNER_LINUX_X64 || 'ubuntu-24.04') || matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
-    env:
-      VU_CACHE: ${{ github.workspace }}/../vu-cache
     steps:
+      # (under the home folder: the cache action refuses a path with "..", and the store was
+      # ../vu-cache from the workspace, so no run had ever kept or found one: "Invalid pattern ...
+      # Relative pathing '.' and '..' is not allowed", a warning in every job's log)
+      - name: The store of built binaries
+        run: echo "VU_CACHE=$HOME/vu-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
@@ -109,9 +114,11 @@ jobs:
       - name: The runner's image
         id: image
         run: echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      # (read by every run, written by main's and manual ones: a pull request starts from what main last
+      # built, and the repository's 10 GB of caches hold main's stores, not every push's)
+      - uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/../vu-cache
+          path: ~/vu-cache
           key: vu-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-${{ github.sha }}
           restore-keys: vu-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-
       # the compiler built from this seed by an earlier run on the same image (it depends only on the seed
@@ -152,8 +159,7 @@ jobs:
       - name: Targeted tests
         if: startsWith(matrix.group, 'targeted')
         run: |
-          n=4; [ "${{ matrix.os }}" = macos-15 ] && [ "${{ github.event_name }}" = pull_request ] && n=2
-          g="${{ matrix.group }}"; export SHARD="${g#targeted}/$n"   # targeted1 .. targeted4 (macOS on a pull request: 1 and 2)
+          g="${{ matrix.group }}"; export SHARD="${g#targeted}/4"   # targeted1 .. targeted4
           # (AddressSanitizer is slow on the ARM runners: two allocation-heavy tests take 40-50 s there
           # with it, 0.08 s without; measured in CI. They get more time there.)
           [ "${{ runner.arch }}" = ARM64 ] && export VU_TARGETED_TIMEOUT=120
@@ -219,7 +225,7 @@ jobs:
 
       # ---- mcp
       - name: MCP filesystem server against the reference
-        if: matrix.group == 'mcp'
+        if: always() && (matrix.group == 'mcp' || (matrix.group == 'core' && runner.os == 'macOS'))
         run: |
           tests/run_mcp.sh > mcp.log 2>&1 && ok=1 || ok=0
           tail -5 mcp.log
@@ -278,3 +284,10 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then find "$VU_CACHE" -type f ! -anewer "$RUNNER_TEMP/stamp" -delete
           elif [ "$(du -sk "$VU_CACHE" | cut -f1)" -gt 3000000 ]; then find "$VU_CACHE" -mindepth 1 -delete; fi
           echo "build store: $before before, $(du -sh "$VU_CACHE" | cut -f1) kept"
+      - name: Keep the store for the next runs
+        if: github.event_name != 'pull_request' && !cancelled()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/vu-cache
+          key: vu-${{ matrix.os }}-${{ steps.image.outputs.v }}-${{ matrix.group }}-${{ github.sha }}

@@ -68,12 +68,15 @@ jobs:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:
-      VU_CACHE: ${{ github.workspace }}/../vu-cache
       GATE_SUITES: ${{ matrix.suites }}
       GATE_NO_SKIPS: '1'
       # each test's seconds, for tests/shard_times (tools/shard_times.py RUN reads the artifacts)
       VU_SHARD_LOG: /tmp/vu-shard-log
     steps:
+      # (under the home folder: the cache action refuses a path with "..", and the store was
+      # ../vu-cache from the workspace, so no run had ever kept or found one)
+      - name: The store of built binaries
+        run: echo "VU_CACHE=$HOME/vu-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         if: matrix.suites != ''
       - uses: actions/setup-python@v5
@@ -124,10 +127,12 @@ jobs:
           ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
       # binaries from earlier runs, per part (gate.sh keeps only what the part used): a part's suites
       # change with the plan, so a part falls back on any part's store
-      - uses: actions/cache@v4
+      # (read by every run, written by main's and manual ones, after the part: a pull request starts
+      # from what main last built, and the repository's 10 GB of caches hold main's stores, not every push's)
+      - uses: actions/cache/restore@v4
         if: matrix.suites != ''
         with:
-          path: ${{ github.workspace }}/../vu-cache
+          path: ~/vu-cache
           key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
           restore-keys: |
             gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
@@ -169,6 +174,13 @@ jobs:
             fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error::$fails"; exit 1; }
           grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the store for the next runs
+        if: matrix.suites != '' && github.event_name != 'pull_request' && !cancelled()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/vu-cache
+          key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
       - name: The tests' times
         if: always() && matrix.suites != ''
         continue-on-error: true

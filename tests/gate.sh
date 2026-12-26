@@ -36,7 +36,9 @@ if [ -n "$VU_CACHE" ]; then
   mkdir -p "$VU_CACHE"
   # a binary also depends on the system's headers and libraries, which the cache key doesn't see: a
   # change to the installed packages empties the cache
-  sys=$( (cat /var/lib/dpkg/status 2>/dev/null; ls -l /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)
+  # (the packages and their versions, sorted, and the libraries' names: not `ls -l`, whose times change
+  # with every install of the same packages, as on a CI runner, which would empty the store each run)
+  sys=$( (dpkg-query -W -f='${Package} ${Version} ${Status}\n' 2>/dev/null | sort; ls -1 /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)
   if [ "$(cat "$VU_CACHE/system" 2>/dev/null)" != "$sys" ]; then
     # (said, so a gate that rebuilds everything every time shows why)
     [ -f "$VU_CACHE/system" ] && echo "cache: emptied (the system's packages aren't the ones it was filled with)"
