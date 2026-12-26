@@ -191,7 +191,7 @@ fn classify(var v: Vars, var x: Ins):
     for r in LAST_SAVED + 1..NREG: d.push(r)
   elif op == "ret":
     u.push(RAX)
-    u.push(RDX)
+    if x.a == "": u.push(RDX)
   elif op == "rep":
     u.push(RAX)
     u.push(RCX)
@@ -691,7 +691,8 @@ fn prune(var code: [Ins]):
     while i > blocks[k].start:
       i -= 1
       if code[i].dead: continue
-      if code[i].defs.len == 1 and code[i].op in ["mov", "movq", "movabs", "movzbq", "lea"] and (live >>> code[i].defs[0]) & 1 == 0:
+      # (nothing reads the flags of a xor that only makes 0)
+      if code[i].defs.len == 1 and (live >>> code[i].defs[0]) & 1 == 0 and (code[i].op in ["mov", "movq", "movabs", "movzbq", "lea"] or (code[i].op == "xor" and code[i].a == code[i].b)):
         code[i].dead = true
         continue
       for d in code[i].defs: live = live & ((1 << d) ^ -1)
@@ -824,7 +825,7 @@ fn live_before(var code: [Ins]) -> [Int]:
       r[i] = live[0]
   return r
 
-fn tables(var code: [Ins], name: Str, var data: Str) -> [Ins]:
+fn tables(var code: [Ins], name: Str, var data: Str, arm: Bool) -> [Ins]:
   var at: {Str: Int} = {}
   var tests = 0
   for i in 0..code.len:
@@ -878,7 +879,7 @@ fn tables(var code: [Ins], name: Str, var data: Str) -> [Ins]:
         used = used | live[p]
       if not ok: continue
       var r = -1
-      for c in [RAX, RCX, RDX]:
+      for c in ([RAX, RCX, RDX, RSI, RDI, 5, 6, 7, 8, 18, 19, 20, 21] if arm else [RAX, RCX, RDX, RSI, RDI, 5, 6, 7, 8]):
         if r < 0 and (used >>> c) & 1 == 0 and reg_id(of) != c: r = c
       if r < 0: continue
       let t = "{name}t{i}"
@@ -907,6 +908,7 @@ fn render(x: Ins) -> Str:
   if x.label != "": return x.label + ":\n"
   if x.op == "rep": return " rep stosq\n"
   if x.op == "jmpc": return " jmp {x.a}\n"
+  if x.op == "ret": return " ret\n"
   if x.op == "text": return x.a + ""
   if x.a == "": return " {x.op}\n"
   # a small constant: the 32-bit move clears the rest
@@ -937,10 +939,12 @@ fn classify_regs(var v: Vars, var x: Ins):
   x.uses = u
   x.defs = d
 
-fn run(text: Str, name: Str, arm: Bool) -> Result:
+# status: a caller may read rdx, whether the function failed or gave nil.
+fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var code: [Ins] = []
   for line in text.split("\n"):
-    let x = parse_line(line)
+    var x = parse_line(line)
+    if x.op == "ret" and not status: x.a = "$1"
     if not x.dead: code.push(x)
   var v = Vars()
   for i in 0..code.len:
@@ -1100,7 +1104,7 @@ fn run(text: Str, name: Str, arm: Bool) -> Result:
   retarget(&code)
   code = tidy(&code)
   var data = ""
-  code = tables(&code, name, &data)
+  code = tables(&code, name, &data, arm)
   var head = ""
   var tail: [Ins] = []
   for k in 0..saved.len:

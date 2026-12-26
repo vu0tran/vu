@@ -78,6 +78,7 @@ type B:
   dead: [Str] = []    # of those, the ones nothing reads after the statement being emitted
   moves: [Str] = []   # and that it names once: passing one gives it away, no copy needed
   copied: Bool = false  # the let about to be emitted needs a copy of its struct
+  grows: Bool = false   # the text it declares is appended to later on
   cell: Str = ""      # the slot holding the address in a map the assignment just emitted wrote to
   arm: Bool = false   # arm64.vu reads this next: the few places where the machines' calls differ
   peek: Bool = false  # the text slice about to be emitted is only compared
@@ -559,9 +560,11 @@ fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
       var p:[Str]=[]
       var at:[Int]=[]
       for i in 1..e.c.len:
-        let v=argval(g,&b,e.c[i].c[0])
-        p.push(v)
         at.push(i)
+        if own_cell(b,f.c[0].c[i-1],e.c[i].c[0]): p.push("&")
+        else:
+          let v=argval(g,&b,e.c[i].c[0])
+          p.push(v)
       var late:[Str]=[]
       var outer=enter(g,&b,f,p,e,at,&late)
       b.deep+=1
@@ -1410,6 +1413,12 @@ fn inlinable(g:Info,b:B,f:N)->Bool:
   if b.deep>=3 or f.o=="extern" or intrinsic(f.n) or f.n in g.keep or f.n.startswith("dxpush") or f.n=="dxrepeat": return false
   return weigh(f.c[1],f.n)<=g.limit
 
+# Whether a is &x for a local of a plain value, passed to the var parameter x0.
+fn own_cell(b:B,x0:N,a:N)->Bool:
+  if not x0.a or a.k!="ref" or a.c[0].k!="name" or not (x0.ty in ["Int","Float","Bool","Byte"]): return false
+  let j=lookup(b,a.c[0].n)
+  return j>=0 and not b.locals[j].ref and b.locals[j].slot.startswith("-")
+
 # Binds a callee's parameters and makes its scope the current one; gives back the caller's.
 fn enter(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int],var late:[Str])->[Local]:
   var inner: [Local]=[]
@@ -1421,6 +1430,10 @@ fn enter(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int],var late:[Str])->[Local]:
       if a.k=="name":
         # &p where p is the caller's own var parameter: the same cell, so what's known of it holds
         let j=lookup(b,a.n)
+        if p[i]=="&":
+          # &x of a plain value: the callee works on x itself, which can stay in a register
+          inner.push(Local(x.n+"",b.locals[j].slot+"",x.ty+"",false))
+          continue
         if j>=0 and b.locals[j].ref: s=b.locals[j].slot+""
       if s=="": late.push(path(g,b,a,true))
     # (a number stays one: a division by it needs no divider)
@@ -1577,9 +1590,14 @@ fn invoke1(g:Info,var b:B,e:N):
     forget(&b,sure)
     b.code+="{end}:\n"
     return
+  let whole=not method and not indirect and n in g.fun and inlinable(g,b,g.items[g.fun[n]])
   for i in 1..e.c.len:
     let a = e.c[i].c[0]
     if a.k=="typearg": continue
+    if whole and i<=g.items[g.fun[n]].c[0].c.len and own_cell(b,g.items[g.fun[n]].c[0].c[i-1],a):
+      p.push("&")
+      at.push(i)
+      continue
     var next=false
     if a.k=="name":
       for j in i+1..e.c.len:
@@ -1654,7 +1672,7 @@ fn invoke1(g:Info,var b:B,e:N):
           let v = argval(g,&b,param.c[0])
           p.push(v)
           at.push(-1)
-      if inlinable(g,b,f): expand(g,&b,f,p,e,at)
+      if whole: expand(g,&b,f,p,e,at)
       else: call(&b,"V"+n,p)
       let inl=b.inl
       drop_args(g,&b,e,p,at,g.fun[n])
@@ -1995,8 +2013,14 @@ fn stmt1(g:Info,var b:B,e:N):
           if from=="" or changes(e.c[j],from) or changes(e.c[j],x.n):
             b.copied=true
             break
+      if x.k=="let" and x.a and istext(x.c[0]):
+        for j in i+1..e.c.len:
+          if appended(e.c[j],x.n):
+            b.grows=true
+            break
       stmt(g,&b,x)
       b.copied=false
+      b.grows=false
       # (what main holds outside its loops lives until the process ends)
       if x.k!="let" or b.leak or (b.func=="main" and b.deep==0 and b.br==""): continue
       let t=typ(g,b,x.c[0])
@@ -2020,10 +2044,20 @@ fn stmt1(g:Info,var b:B,e:N):
     scope(&b,depth)
   elif k=="let":
     b.view=not e.a
-    expr(g,&b,e.c[0])
+    let grows=b.grows
+    b.grows=false
+    if grows:
+      let s=textbytes(e.c[0])
+      b.code+=" mov ${(s.len+31)/16*16},%edi\n call dxstrnew\n"
+      if s.len>0:
+        let p=save(&b)
+        cat(g,&b,p,e.c[0])
+        b.code+=" mov {p},%rax\n"
+    else: expr(g,&b,e.c[0])
     b.view=false
     let t = typ(g,b,e.c[0])
-    if e.a and t=="Str":
+    if grows: pass_text()
+    elif e.a and t=="Str":
       # (a text just made is this variable's already)
       if not fresh_text(g,b,e.c[0]): b.code += " mov %rax,%rdi\n call dxdup\n"
     elif t=="Str" or t=="Str?" or e.a or b.copied: keep_value(g,&b,e.c[0])
@@ -2118,6 +2152,15 @@ fn stmt1(g:Info,var b:B,e:N):
   elif k=="spawn": closure(g,&b,e)
   else: missed(&b,e,"stmt")
 
+fn pass_text(): return
+
+# Whether e has name += ... in it.
+fn appended(e:N,name:Str)->Bool:
+  if e.k=="assign" and e.o=="+=" and e.c[0].k=="name" and e.c[0].n==name: return true
+  for x in e.c:
+    if appended(x,name): return true
+  return false
+
 # x.f = [v] * n fills the list x.f already has
 fn in_place(e:N)->Bool:
   let rhs=e.c[1]
@@ -2145,6 +2188,24 @@ fn assign(g:Info,var b:B,e:N):
           let ins="mov" if e.o=="=" else "add" if e.o=="+=" else "sub"
           b.code+=" {ins} %rax,{slot}\n"
         return
+      # (a local changed where it is: taking its address would keep it in memory)
+      if slot.startswith("-") and e.o!="=" and not changes(rhs,lhs.n):
+        if t=="Str" and e.o=="+=":
+          let l=newlabel(&b)
+          let own=newlabel(&b)
+          b.code+=" mov {slot},%rax\n cmpq $0,16(%rax)\n jle {own}\n{l}:\n"
+          aside(&b,own," mov {slot},%rdi\n call dxmutable\n mov %rax,{slot}\n",l)
+          if uses(rhs,lhs.n):
+            let part=alloc(&b,3)
+            cat(g,&b,part,rhs)
+            call(&b,"dxcat",[slot,part])
+          else: cat(g,&b,slot,rhs)
+          return
+        if t=="Int" or t=="Float":
+          let y=argval(g,&b,rhs)
+          binary(&b,e,e.o[0..e.o.len-1],t,t,slot,y)
+          b.code+=" mov %rax,{slot}\n"
+          return
     if lhs.k=="field" and (e.o=="=" or (t=="Int" and e.o in ["+=","-="])):
       let owner=typ(g,b,lhs.c[0])
       let off=g.fields.get(owner+"."+lhs.n,-1)
@@ -2165,6 +2226,12 @@ fn assign(g:Info,var b:B,e:N):
         return
     if e.o=="=":
       let v = storeval(g,&b,rhs)
+      if lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("["):
+        element(g,&b,lhs)
+        b.code+=" mov {v},%rdx\n mov %rdx,(%rcx,%rax,8)\n"
+        b.stored=tmp(&b)
+        b.code+=" mov %rdx,{b.stored}\n"
+        return
       place(g,&b,lhs,true)
       if lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("{{"): b.cell=save(&b)
       b.code += " mov {v},%rcx\n mov %rcx,(%rax)\n"
@@ -2201,7 +2268,7 @@ fn params(var b:B,p:N):
     let slot = bind(&b,x.n,x.ty,x.a)
 
 fn body(b:B,label:Str)->Str:
-  let r=regalloc.run(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"+b.cold,".L"+label.replace(".",""),b.arm)
+  let r=regalloc.run(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"+b.cold,".L"+label.replace(".",""),b.arm,b.status)
   return ".text\n.balign 16\n{label}:\n push %rbp\n mov %rsp,%rbp\n sub ${r.frame},%rsp\n"+r.code+b.aux+".data\n"+b.data+r.data
 
 fn uses(e:N,name:Str)->Bool:
@@ -2601,11 +2668,28 @@ fn prelude(arm:Bool,mac:Bool):
   print(" cmpq $0,16(%rdi)")
   print(" jl 9f")
   print(" je 1f")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" jne 2f")
+  print(" mov (%rdi),%rax")
+  print(" cmp dxlow(%rip),%rax")
+  print(" jb 2f")
+  print(" cmp dxhigh(%rip),%rax")
+  print(" jae 2f")
+  print(" mov -8(%rax),%rcx")
+  print(" shr $1,%rcx")
+  print(" mov %fs:0,%rdx")
+  print(" lea dxsbins@tpoff(%rdx,%rcx),%rdx")
+  print(" mov (%rdx),%rcx")
+  print(" mov %rcx,(%rax)")
+  print(" mov %rax,(%rdx)")
+  print("1:")
+  print(" mov $24,%esi")
+  print(" jmp Vdxfree")
+  print("2:")
   print(" push %rdi")
   print(" mov (%rdi),%rdi")
   print(" call __wrap_free")
   print(" pop %rdi")
-  print("1:")
   print(" mov $24,%esi")
   print(" jmp Vdxfree")
   print("9:")
@@ -2992,7 +3076,34 @@ fn prelude(arm:Bool,mac:Bool):
   print("8:")
   print(" jmp vu_str_cat_int_any")
   # dxstrnew(bytes): an empty text that owns a buffer of that size (a multiple of 16)
+  # (both blocks most often come from the thread's free lists)
   print("dxstrnew:")
+  print(" cmp $1024,%rdi")
+  print(" ja 5f")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" jne 5f")
+  print(" mov %fs:dxbinp@tpoff,%rdx")
+  print(" test %rdx,%rdx")
+  print(" jz 5f")
+  print(" mov 24(%rdx),%rax")
+  print(" test %rax,%rax")
+  print(" jz 5f")
+  print(" mov %rdi,%rcx")
+  print(" shr $1,%rcx")
+  print(" mov %fs:0,%rsi")
+  print(" lea dxsbins@tpoff(%rsi,%rcx),%rcx")
+  print(" mov (%rcx),%rsi")
+  print(" test %rsi,%rsi")
+  print(" jz 5f")
+  print(" mov (%rsi),%r8")
+  print(" mov %r8,(%rcx)")
+  print(" mov (%rax),%r8")
+  print(" mov %r8,24(%rdx)")
+  print(" mov %rsi,(%rax)")
+  print(" movq $0,8(%rax)")
+  print(" mov %rdi,16(%rax)")
+  print(" ret")
+  print("5:")
   print(" push %rdi")
   print(" call __wrap_malloc")
   print(" push %rax")
