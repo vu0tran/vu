@@ -13,6 +13,10 @@ for f in compiler/rt/runtime.c compiler/rt/case.c compiler/rt/norm.c compiler/rt
   compiler/rt/float.c compiler/rt/tasks.c compiler/rt/ffi.c std/dir_glue.c std/stdio_glue.c; do
   parts="$parts -include $f"
 done
+# (A function that's always inlined has no code of its own unless something takes its address. These are
+# called by name from outside, however the runtime declares them.)
+echo 'void *const dxkeep[] = {(void *)vu_str_cat, (void *)vu_str_cmp};' >"$w/keep.h"
+parts="$parts -include $w/keep.h"
 # VU_RT_OPT: -Og builds about 1 s faster, -O2 about 2 s slower (see RESULTS.md)
 if [ "${VU_TARGET:-}" = macos ]; then
   # No objcopy and no --wrap there, so its assembly is edited: "used" keeps the static functions,
