@@ -82,10 +82,12 @@ fn dxinthash(key: Int) -> Int:
   let x = key *% -7046029254386353131
   return x ^ (x >>> 32)
 
-fn dxslot(slots,mask,h,i: Int):
-  var j = h & mask & -2
+# (cap entries, 2 * cap slots)
+fn dxslot(slots,cap,h,i: Int):
+  let mask = cap*2-1
+  var j = h*%2 & mask
   while dxload4(slots,j) != 0: j = (j+1) & mask
-  dxstore4(slots,j,((h >>> 32) & (mask ^ -1)) | (i+1))
+  dxstore4(slots,j,(((h >>> 32) | 2147483648) & (0-cap)) | i)
 
 fn dxentry(p,key0,strings,put: Int) -> Int:
   let found = dxfind(p,key0,strings)
@@ -107,13 +109,12 @@ fn dxentry(p,key0,strings,put: Int) -> Int:
       slots = dxnew(cap)
       a = dxnew(cap*4)
       if n > 0: dxcopy(a,dxload(p,0),n*4)
-      let mask = cap*2-1
       if strings != 0:
         for i in 0..n:
-          if cap >= 65536 and i+16 < n: dxfetch(slots+4*(dxrehash(a+32*(i+16)) & mask))
-          dxslot(slots,mask,dxrehash(a+32*i),i)
+          if cap >= 65536 and i+16 < n: dxfetch(slots+8*(dxrehash(a+32*(i+16)) & (cap-1)))
+          dxslot(slots,cap,dxrehash(a+32*i),i)
       else:
-        for i in 0..n: dxslot(slots,mask,dxinthash(dxload(a,i*4)),i)
+        for i in 0..n: dxslot(slots,cap,dxinthash(dxload(a,i*4)),i)
       dxfree(dxload(p,0),was*32)
       if old != 0: dxfree(old,was*8)
     dxstore(p,0,a)
@@ -129,7 +130,7 @@ fn dxentry(p,key0,strings,put: Int) -> Int:
   var h = 0
   if strings != 0: h = dxfill(e,key)
   else: h = dxinthash(key)
-  dxslot(slots,cap*2-1,h,n)
+  dxslot(slots,cap,h,n)
   return e+8
 
 fn dxsort(p,f: Int):

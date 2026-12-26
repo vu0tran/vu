@@ -408,7 +408,7 @@ fn arith(var l: L, op: Str, a: Str, b: Str, size: Int):
       return
   if a[0] == '$' and is_num(a[1..a.len]) and (op == "and" or op == "or" or op == "xor"):
     let v = num(a[1..a.len])
-    if mask(v) and (size == 8 or (v > 0 and v < 2147483648)): s = "#{v}"
+    if mask(v) and (size == 8 or (v > 0 and v < 4294967296)): s = "#{v}"
   if s == "": s = source(&l, a, size, "x14")
   let ins = "adds" if op == "add" else "subs" if op == "sub" else "ands" if op == "and" else "orr" if op == "or" else "eor"
   if size == 4 and to_reg:
@@ -805,6 +805,28 @@ fn polish(var out: [Str]):
       let rest = out[j][head.len..out[j].len] + ""
       if rest.startswith(two[0] + ",") or rest == two[0] + "\n": continue
       out[j] = " {op} {two[0]},{two[1]},{rest}"
+      out[i] = ""
+  for i in 0..out.len:
+    if out[i].len < 6 or out[i][0] != ' ': continue
+    # lsl A,B,#n; add A,A,C -> add A,C,B,lsl #n
+    if out[i].startswith(" lsl x") or out[i].startswith(" lsr x"):
+      let j = after(out, i)
+      if j >= out.len: continue
+      let part = from(out[i], 5).split(",")
+      if part[2][0] != '#': continue
+      let op = " add " if out[j].startswith(" add ") else " eor " if out[j].startswith(" eor ") else " orr " if out[j].startswith(" orr ") else ""
+      if op == "": continue
+      let two = from(out[j], 5).split(",")
+      if two.len != 3 or two[0] != part[0] or two[1] != part[0] or two[2] == part[0] or two[2][0] != 'x': continue
+      out[j] = "{op}{two[0]},{two[2]},{part[1]},{out[i][1..4]} {part[2]}\n"
+      out[i] = ""
+    # orr A,A,B; eor A,A,B -> bic A,A,B
+    elif out[i].startswith(" orr x"):
+      let j = after(out, i)
+      if j >= out.len or not out[j].startswith(" eor "): continue
+      let two = from(out[i], 5).split(",")
+      if two.len != 3 or two[0] != two[1] or two[2] == two[0] or two[2][0] != 'x' or from(out[j], 5) != from(out[i], 5): continue
+      out[j] = " bic {from(out[i], 5)}\n"
       out[i] = ""
   for i in 0..out.len:
     if out[i].len < 6 or out[i][0] != ' ': continue
