@@ -1,6 +1,7 @@
-# Direct Vu x86-64 backend
+# Direct Vu backend
 
-Experimental Linux x86-64 build of vknip. The compiler and application source
+Experimental build of vknip for x86-64 Linux, ARM64 Linux and ARM64 macOS (arm64.vu lowers the
+x86-64 text this backend writes: see [HANDOFF.md](HANDOFF.md)). The compiler and application source
 revision is vu0tran/vu at 9490781726d809729b27436195c01710c3909f66. Start with [HANDOFF.md](HANDOFF.md) for the active performance targets.
 The normal Vu driver is unchanged.
 

@@ -7,6 +7,16 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct backend on ARM64: Linux and macOS
+
+The experimental backend in `compiler/x64/direct` (stock vuc unchanged) also builds for ARM64 Linux and
+macOS: `arm64.vu` lowers its x86-64 text. On GitHub's Neoverse V3 and Apple M1 machines all 69 test
+programs, 8 fuzz batches and vknip's checks match stock vuc's. vknip on pdf-lib ran at 70.7% (V3) and
+76.7% (M1) of LLVM's speed, and builds cold in 2.1 s and about 7 s. More registers and a peephole pass
+came after those runs: tested under qemu, not yet timed. The first run on hardware found that a failed
+check took minutes to stop where core dumps go to a pipe (the 64 GB reservation was dumped as zeros;
+38 s in a reproduction on x86-64): it's left out of dumps now. The full gate was not run.
+
 ## The direct x86-64 backend: 80% of LLVM's speed, a 5 s build
 
 The experimental backend in `compiler/x64/direct` (vknip only, stock vuc unchanged) went from 51.5%

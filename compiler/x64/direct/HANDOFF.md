@@ -1,6 +1,44 @@
-# Handoff for the direct Vu x86-64 backend
+# Handoff for the direct Vu backend (x86-64, ARM64 Linux, ARM64 macOS)
 
-## State
+## Start here
+
+The main targets are now ARM64: Macs (Apple silicon) and Graviton. The backend works on both and is
+correct on every test, but is slower against LLVM than on x86-64. **The task: vknip on pdf-lib at 80%
+of LLVM or more on ARM64, then the median of the other programs.** Every change is tested, and
+benchmarked against LLVM side by side.
+
+Measured on real machines on 2026-12-26, run 52004338402 of the direct-arm workflow
+(before the last code commit, see below):
+
+| | Neoverse V3 (GitHub's ARM runner) | Apple M1 (GitHub's macos-15) |
+|---|---|---|
+| dev.py test, 8 fuzz batches, check.py | all match | all match |
+| vknip, pdf-lib, of LLVM | 70.7% | 76.7% |
+| vknip, 1,002 files, of LLVM | 94.8% | 118.2% (noisy) |
+| cold vknip build | 2.1 s | 6.7 to 7.5 s |
+| 33 other programs, median of LLVM | 45% | 35% |
+| memory, geometric mean, of LLVM's | 1.7x | 2.6x |
+
+**Not measured yet:** the commit "ARM64: six more registers, compare-and-branch, pairs, three-operand
+arithmetic". It passes all 69 programs and 8 fuzz batches under qemu-aarch64. Its speed is unknown, and
+it hasn't been confirmed on macOS. Measure it first. Its direct-arm run, if it finished, has the
+numbers in the summary, and a perf profile of vknip against LLVM in the Linux job's log.
+
+On an ARM64 Linux machine (Graviton), everything runs natively:
+
+    sudo dnf install gcc clang binutils python3 git perf   # or apt; dev.py wants a clang-19 command
+    sh compiler/x64/direct/front.sh
+    python3 compiler/x64/direct/dev.py test
+    PDF_LIB=/path/to/pdf-lib-1.17.1/package python3 compiler/x64/direct/dev.py vknip
+    python3 compiler/x64/direct/dev.py bench
+
+Not tried on Amazon Linux: its clang package may have another name (CLANG in dev.py), and its glibc
+and binutils differ from Ubuntu 24.04's. A t4g.nano has 512 MB, too little for LLVM's vknip build:
+use 8 GB or more, and a machine that isn't burstable for timings. macOS numbers still come from the
+workflow, .github/workflows/direct-arm.yml, which runs on each push to this branch that touches the
+backend. A new push cancels the run in progress.
+
+## State on x86-64
 
 Both targets are met: 87.2% of stock LLVM throughput on pdf-lib and 104.1% on the 1,002-file
 project (target 80%), with a cold vknip build of 5.1 s (target 7.5 s). [RESULTS.md](RESULTS.md) has
@@ -46,7 +84,8 @@ The loop is [dev.py](dev.py), which keeps everything that doesn't depend on the 
     stress.py NATIVE REFERENCE    the same
 
 Compare speeds only between runs taken side by side, as dev.py and paired.py do: a shared machine's
-speed moves by 20% within minutes. This backend writes x86-64: it needs an Intel or AMD machine.
+speed moves by 20% within minutes. `dev.py arm` tests the ARM64 output on an x86-64 machine under
+qemu-aarch64 (correctness only), and fuzz.py takes --arm64.
 
 ## Where to work
 
@@ -62,33 +101,34 @@ speed moves by 20% within minutes. This backend writes x86-64: it needs an Intel
 4. Optimization levels for the emitter itself. VU_RT_OPT covers only the C runtime.
 5. The language gaps in [README.md](README.md), Limits.
 
-## Next: ARM64
+## ARM64: how it works
 
-The main targets are Apple silicon and Graviton. Nothing of an ARM64 code generator exists yet. What
-was checked: runtime.sh's C cross-compiles with aarch64-linux-gnu-gcc, and qemu-aarch64 runs the
-results on an x86 machine (correctness only: its timings mean nothing).
+emit.vu and regalloc.vu still write their small subset of x86-64 text, and [arm64.vu](arm64.vu) lowers
+it instruction by instruction, the prelude too. Its header has the register map. The pieces:
 
-What carries over as it is: everything in emit.vu that rests on Vu's rules (path, kill, enter_loop,
-find_cell, expand, give_up, dropvalue), support.vu, and in regalloc.vu the liveness, the interference
-graph, the coloring and the jump tables. What is x86: the instruction text, the calls, the prelude
-(about 950 lines of assembly) and the peepholes.
+* `emit --arm64` or `--macos`: the few places where calls or system constants differ (b.arm, mac).
+* regalloc.run takes `arm`: six more registers, named r16 to r21 (x24 to x27, x6, x7).
+* arm64.vu: `entry` sets x28, the thread's variables, on each way in from C. `call` handles `sret:`
+  (a struct result's address goes in x8). `polish` is the peephole pass over the ARM64 text.
+* macOS (runtime.sh, build.sh, dev.py): no --wrap or objcopy there, so runtime.sh edits the C
+  runtime's assembly: static functions become visible, malloc's family is pointed at the prelude's.
 
-A plan, in steps that can each be tested with dev.py's cases under qemu:
+What to try next, most promising first. None of it is measured:
 
-1. Let regalloc.run take the target. The emitter's text uses about 45 operations on slots, so it can
-   serve as the intermediate form: lower each to ARM64 before allocation, with loads and stores split
-   out and three-operand forms made from mov + op.
-2. Registers: arguments in x0 to x7, x19 to x27 kept across calls, x28 the thread's state (the
-   allocator's bump pointer and free lists), which also avoids macOS's slow thread-local lookups. x18
-   is the system's on macOS. A returned status goes in x1.
-3. Calls into C differ in two ways that the emitter hides today: a struct result's address goes in x8
-   (sret), and a struct argument over 16 bytes is passed by address (vu_arg_str).
-4. Write the prelude for ARM64: allocator, region, dxhash, dxfind, dxequal, dxwide, the thunks.
-5. macOS after Linux: Mach-O names and relocations (@PAGE, @PAGEOFF), no --wrap (interpose malloc with
-   macros in runtime.sh instead), no MADV_POPULATE_WRITE, 16 KiB pages, signing by the linker.
+1. Profile vknip against LLVM on the machine (perf) before choosing.
+2. Copies: `mov x9,x19; cmp x9,x20` and the like are still everywhere (mov is over a quarter of
+   vknip's instructions). forward() in regalloc.vu only looks through rax and rcx.
+3. Slots further than 256 bytes under x29 take two instructions. Addressing them up from sp takes one.
+4. Floats in d registers across operations, not through x registers and slots (stc 6% and rays 12% of
+   LLVM on M1, 17% and 18% on V3).
+5. collection_paths/join is at 2 to 3% on both: some work LLVM removes or hoists, not looked into.
+6. The cold build on M1 is close to the 7.5 s limit. Which step takes the time isn't known.
 
 Things that cost time to find:
 
+* A failed check aborts. With core dumps going to a pipe, the kernel wrote out the whole 64 GB
+  reservation: 38 s to stop, which looked like a hang. dxinit leaves it out of dumps (MADV_DONTDUMP).
+* A C function that returns a struct gives its address back in rax on x86-64, but not on ARM64.
 * A locked add that crosses two cache lines stalls every core. dxnext is aligned for that reason.
 * Moving a register's last use later must update the liveness forward() works from.
 * `x.f = [v] * n` refills x.f's list in place, so the old value must not be freed (in_place).
