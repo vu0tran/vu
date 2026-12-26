@@ -47,6 +47,7 @@ type Local:
   # change goes to the list too, so only what changes it some other way must load them again
   # (reload). A push needn't wait then for the length the last one stored.
   len, data: Str = ""
+  lam: Int = -1       # a closure passed to a function expanded here: which of b.lams it is
 
 # Integer and pointer results use RAX. Optional and throwing operations also
 # return a status in RDX (zero on success). Float bits use the same slots
@@ -56,6 +57,11 @@ type Local:
 # shape is the path without its indexes (a[i].b is a[].b), inner the indexes' own paths.
 type Seen:
   key, slot, shape, inner: Str
+
+# A closure and the variables it was made among, those it uses.
+type Lam:
+  body: N
+  env: [Local]
 
 type B:
   code: Str = ""
@@ -91,6 +97,7 @@ type B:
   done: Str = ""      # what the call just emitted was made on, when it keeps nothing of it
   inl: Bool = false   # the call just emitted was expanded, and dropped what it changed itself
   cold: Str = ""      # what's seldom run: it goes behind the function's code
+  lams: [Lam] = []    # closures that are expanded where they're called
 
 fn newlabel(var b: B) -> Str:
   b.id += 1
@@ -177,6 +184,9 @@ fn typ(g: Info,b: B,e: N) -> Str:
   if e.t != "": return e.t + ""
   let k = e.k
   if k=="str" or k=="text": return "Str"
+  # (in a generic function the front end leaves these without a type)
+  if k=="int": return "Int"
+  if k=="bool": return "Bool"
   if k=="list": return "[?]"
   if k=="bin" or k=="slice" or k=="ref" or k=="try": return typ(g,b,e.c[0])
   if k=="name":
@@ -631,6 +641,10 @@ fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
       swap(&b.locals,&outer)
       for x in late: kill(&b,x,false)
       return
+  if e.k=="call" and e.c[0].k=="name" and lookup(b,e.c[0].n)>=0 and b.locals[lookup(b,e.c[0].n)].lam>=0:
+    melt_call(g,&b,e,l,yes)
+    b.sure=b.seen.len
+    return
   if e.k=="un" and e.o=="not":
     cond(g,&b,e.c[0],l,not yes)
     return
@@ -1698,6 +1712,62 @@ fn inlinable(g:Info,b:B,f:N)->Bool:
   if b.deep>=3 or f.o=="extern" or intrinsic(f.n) or f.n in g.keep or f.n.startswith("dxpush") or f.n=="dxrepeat": return false
   return weigh(f.c[1],f.n)<=g.limit
 
+# Whether the closure a, passed for the parameter x0 of f in the call e, can be expanded where f (itself
+# expanded) calls it: f does nothing else with it, and the call changes nothing it uses.
+fn melts(g:Info,b:B,f:N,x0:N,a:N,e:N)->Bool:
+  if a.k!="lambda" or x0.a or x0.b or b.deep>=2 or weigh(a.c[1],"")>60 or stops(a.c[1]): return false
+  let calls=heads(f.c[1],x0.n)
+  if calls==0 or calls>2 or calls!=count_uses(f.c[1],x0.n): return false
+  for i in 1..e.c.len:
+    let y=e.c[i].c[0]
+    if y.k=="ref" and uses(a,root(y.c[0])): return false
+  return true
+
+fn heads(e:N,name:Str)->Int:
+  if e.k=="lambda" or e.k=="spawn": return 0
+  var n=1 if e.k=="call" and e.c[0].k=="name" and e.c[0].n==name else 0
+  for x in e.c: n+=heads(x,name)
+  return n
+
+fn stops(e:N)->Bool:
+  if e.k=="try" or e.k=="orelse": return true
+  for x in e.c:
+    if stops(x): return true
+  return false
+
+fn lam_of(var b:B,a:N)->Int:
+  var env:[Local]=[]
+  for i in 0..b.locals.len:
+    if not uses(a,b.locals[i].name) or lookup(b,b.locals[i].name)!=i: continue
+    env.push(Local(b.locals[i].name+"",b.locals[i].slot+"",b.locals[i].ty+"",b.locals[i].ref,false,"",b.locals[i].len+"",b.locals[i].data+"",b.locals[i].lam))
+  b.lams.push(Lam(copy_path(a),env))
+  return b.lams.len-1
+
+# The body of the closure k with its parameters in the slots p. l: as a condition, a jump there (cond).
+fn melt(g:Info,var b:B,k:Int,p:[Str],l:Str,yes:Bool):
+  var outer:[Local]=[]
+  for i in 0..b.lams[k].env.len:
+    outer.push(Local(b.lams[k].env[i].name+"",b.lams[k].env[i].slot+"",b.lams[k].env[i].ty+"",b.lams[k].env[i].ref,false,"",b.lams[k].env[i].len+"",b.lams[k].env[i].data+"",b.lams[k].env[i].lam))
+  let body=copy_path(b.lams[k].body)
+  for i in 0..body.c[0].c.len: outer.push(Local(body.c[0].c[i].n+"",p[i]+"",body.c[0].c[i].ty+"",false))
+  swap(&outer,&b.locals)
+  var texts:[Str]=[]
+  var dead:[Str]=[]
+  var moves:[Str]=[]
+  swap(&b.texts,&texts)
+  swap(&b.dead,&dead)
+  swap(&b.moves,&moves)
+  let sure=b.seen.len
+  b.deep+=1
+  if l=="": expr(g,&b,body.c[1])
+  else: cond(g,&b,body.c[1],l,yes)
+  b.deep-=1
+  forget(&b,sure)
+  swap(&b.texts,&texts)
+  swap(&b.dead,&dead)
+  swap(&b.moves,&moves)
+  swap(&outer,&b.locals)
+
 # Whether a is &x for a local of a plain value, passed to the var parameter x0.
 fn own_cell(b:B,x0:N,a:N)->Bool:
   if not x0.a or a.k!="ref" or a.c[0].k!="name" or not (x0.ty in ["Int","Float","Bool","Byte"]): return false
@@ -1710,6 +1780,9 @@ fn enter(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int],var late:[Str])->[Local]:
   for i in 0..f.c[0].c.len:
     let x=f.c[0].c[i]
     var s=""
+    if p[i].startswith("~"):
+      inner.push(Local(x.n+"","$0",x.ty+"",false,false,"","","",int(p[i][1..]) else -1))
+      continue
     if x.a:
       let a=e.c[at[i]].c[0].c[0]
       if a.k=="name":
@@ -1851,6 +1924,15 @@ fn drop_args(g:Info,var b:B,e:N,p:[Str],at:[Int],f:Int):
     if f>=0 and i<g.items[f].c[0].c.len and g.items[f].c[0].c[i].b: continue
     drop_temp(g,&b,e.c[at[i]].c[0],p[i],true)
 
+fn melt_call(g:Info,var b:B,e:N,l:Str,yes:Bool):
+  var q:[Str]=[]
+  for i in 1..e.c.len:
+    # (a slot of its own: the body is another scope)
+    expr(g,&b,e.c[i].c[0])
+    let v=save(&b)
+    q.push(v)
+  melt(g,&b,b.locals[lookup(b,e.c[0].n)].lam,q,l,yes)
+
 fn invoke1(g:Info,var b:B,e:N):
   let peek=b.peek
   b.peek=false
@@ -1866,6 +1948,9 @@ fn invoke1(g:Info,var b:B,e:N):
     t = typ(g,b,h.c[0])
     let recv = argval(g,&b,h.c[0])
     p.push(recv)
+  elif not method and lookup(b,n)>=0 and b.locals[lookup(b,n)].lam>=0:
+    melt_call(g,&b,e,"",false)
+    return
   elif method or lookup(b,n)>=0:
     indirect = true
     dest = argval(g,&b,h)
@@ -1892,6 +1977,11 @@ fn invoke1(g:Info,var b:B,e:N):
     if a.k=="typearg": continue
     if whole and i<=g.items[g.fun[n]].c[0].c.len and own_cell(b,g.items[g.fun[n]].c[0].c[i-1],a):
       p.push("&")
+      at.push(i)
+      continue
+    if whole and i<=g.items[g.fun[n]].c[0].c.len and e.c[i].n=="" and melts(g,b,g.items[g.fun[n]],g.items[g.fun[n]].c[0].c[i-1],a,e):
+      let k=lam_of(&b,a)
+      p.push("~{k}")
       at.push(i)
       continue
     var next=false
