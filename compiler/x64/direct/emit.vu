@@ -793,6 +793,10 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str):
       else: missed(&b,e,"float")
       b.code += " movq %xmm0,%rax\n"
   else:
+    # (arm64.vu turns these into a multiplication)
+    if b.arm and (op=="/" or op=="%") and y.startswith("$") and val(y[1..y.len])>0:
+      b.code+=" mov {x},%rax\n {"divk" if op=="/" else "modk"} {y},%rax\n"
+      return
     if cc!="" and y.startswith("$"): b.code += " mov {x},%rax\n cmp {y},%rax\n"
     else: b.code += " mov {x},%rax\n mov {y},%rcx\n"
     if cc!="" and y.startswith("$"): b.code += ""
@@ -969,7 +973,7 @@ fn expr(g:Info,var b:B,e:N):
   if k=="int" or k=="char": b.code += " movabs ${e.num},%rax\n"
   elif k=="float":
     let l = newlabel(&b)
-    b.data += "{l}: .double {e.v}\n"
+    b.data += ".balign 8\n{l}: .double {e.v}\n"
     b.code += " mov {l}(%rip),%rax\n"
   elif k=="bool": b.code += " mov "+flag(e.a)+",%rax\n"
   elif k=="nil": b.code += " xor %eax,%eax\n mov $1,%edx\n"
@@ -1343,7 +1347,8 @@ fn enter(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int],var late:[Str])->[Local]:
         let j=lookup(b,a.n)
         if j>=0 and b.locals[j].ref: s=b.locals[j].slot+""
       if s=="": late.push(path(g,b,a,true))
-    elif p[i].startswith("-") and not changes(f.c[1],x.n): s=p[i]+""
+    # (a number stays one: a division by it needs no divider)
+    elif (p[i].startswith("-") or (p[i].startswith("$") and x.ty=="Int")) and not changes(f.c[1],x.n): s=p[i]+""
     if s=="":
       b.code+=" mov {p[i]},%rax\n"
       s=save(&b)

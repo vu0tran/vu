@@ -31,6 +31,9 @@ type L:
   mac: Bool = false
   tls: {Str: Int} = {}  # a thread variable's place in the block x28 points at
   size: Int = -1        # the block's size so far, while its section is read
+  next: Str = ""        # the line after the one being lowered
+  frame: Int = 0        # the bytes between sp and x29 in the function being lowered
+  pushed: Int = 0       # and what's pushed under them at this point
 
 fn put(var l: L, s: Str): l.out.push(" " + s + "\n")
 
@@ -165,6 +168,74 @@ fn memory(l: L, s: Str) -> Mem:
   if base == "%rbp" and off >= 16: off = 16 + (off - 16) * 2
   return Mem(front, "" if base == "%rip" else xreg(l, base), index, off, scale, tls)
 
+# Whether v can be written into an and, orr or eor: one run of ones, or of zeros.
+fn mask(v: Int) -> Bool:
+  let x = v if v >= 0 else v ^ -1
+  if x == 0: return false
+  let y = x | (x - 1)
+  return ((y +% 1) & y) == 0
+
+# x / k as a multiplication: the factor and the shift after it (Hacker's Delight, 10-1), k >= 3.
+fn below(a: Int, b: Int) -> Bool: return (a ^ (1 << 63)) < (b ^ (1 << 63))
+
+fn magic(k: Int, var after: Int) -> Int:
+  let most = 9223372036854775807
+  let t = (most % k + 1) % k
+  let anc = most - t
+  var p = 63
+  var q1 = 1
+  var r1 = t + 1
+  var q2 = most / k + (1 if t == 0 else 0)
+  var r2 = t + 0
+  var delta = k + 0
+  while true:
+    p += 1
+    q1 = q1 *% 2
+    r1 = r1 *% 2
+    if not below(r1, anc):
+      q1 = q1 +% 1
+      r1 = r1 -% anc
+    q2 = q2 *% 2
+    r2 = r2 * 2
+    if r2 >= k:
+      q2 = q2 +% 1
+      r2 = r2 - k
+    delta = k - r2
+    if not (q1 < delta or (q1 == delta and r1 == 0)): break
+  after = p - 64
+  return q2 +% 1
+
+# d = d / k or d % k for a constant k > 0
+fn divide(var l: L, d: Str, k: Int, rest: Bool):
+  l.flags = ""
+  if k == 1:
+    if rest: put(&l, "mov {d},#0")
+    return
+  if k & (k - 1) == 0:
+    if rest:
+      put(&l, "negs x13,{d}")
+      put(&l, "and x14,{d},#{k - 1}")
+      put(&l, "and x13,x13,#{k - 1}")
+      put(&l, "csneg {d},x14,x13,mi")
+      return
+    var s = 0
+    while (1 << s) < k: s += 1
+    put(&l, "asr x13,{d},#63")
+    put(&l, "add x13,{d},x13,lsr #{64 - s}")
+    put(&l, "asr {d},x13,#{s}")
+    return
+  var s = 0
+  let m = magic(k, &s)
+  constant(&l, "x13", m)
+  put(&l, "smulh x13,{d},x13")
+  if m < 0: put(&l, "add x13,x13,{d}")
+  if s > 0: put(&l, "asr x13,x13,#{s}")
+  if rest:
+    put(&l, "add x13,x13,x13,lsr #63")
+    constant(&l, "x14", k)
+    put(&l, "msub {d},x13,x14,{d}")
+  else: put(&l, "add {d},x13,x13,lsr #63")
+
 fn shift(scale: Int) -> Str:
   return "#3" if scale == 8 else "#2" if scale == 4 else "#1" if scale == 2 else "#0"
 
@@ -174,9 +245,15 @@ fn address(var l: L, s: Str, size: Int, t: Str) -> Str:
   # (%fs:0 holds the thread pointer itself: see load; and a name with a register, lea only)
   if m.tls: return "[x28,#{l.tls[m.sym]}]"
   if m.sym != "":
+    if m.base == "":
+      # (what's read this way is aligned to its size)
+      let s1 = mangle(l, m.sym)
+      put(&l, "adrp {t},{s1}{"@PAGE" if l.mac else ""}")
+      return "[{t},{s1}@PAGEOFF]" if l.mac else "[{t},:lo12:{s1}]"
     symbol(&l, t, m.sym)
-    if m.base != "": return "[{t},{m.base}]"
-    return "[{t}]"
+    return "[{t},{m.base}]"
+  # (a slot far under x29 is nearer to sp)
+  if m.base == "x29" and m.index == "" and m.off < -256 and l.framed and l.pushed == 0 and l.frame + m.off >= 0 and (l.frame + m.off) % size == 0 and l.frame + m.off < 4096 * size: return "[sp,#{l.frame + m.off}]"
   if m.index != "":
     if m.off == 0 and (m.scale == size or m.scale == 1):
       return "[{m.base},{m.index},lsl {shift(m.scale)}]" if m.scale > 1 else "[{m.base},{m.index}]"
@@ -192,7 +269,9 @@ fn address(var l: L, s: Str, size: Int, t: Str) -> Str:
 fn offset(var l: L, to: Str, from: Str, n: Int):
   let a = n if n >= 0 else -n
   let op = "add" if n >= 0 else "sub"
-  if a < 4096: put(&l, "{op} {to},{from},#{a}")
+  if a == 0:
+    if to != from: put(&l, "mov {to},{from}")
+  elif a < 4096: put(&l, "{op} {to},{from},#{a}")
   else:
     constant(&l, "x17", a)
     put(&l, "{op} {to},{from},x17")
@@ -327,6 +406,9 @@ fn arith(var l: L, op: Str, a: Str, b: Str, size: Int):
       if not to_reg: store(&l, "x15", b, size)
       l.flags = ""
       return
+  if a[0] == '$' and is_num(a[1..a.len]) and (op == "and" or op == "or" or op == "xor"):
+    let v = num(a[1..a.len])
+    if mask(v) and (size == 8 or (v > 0 and v < 2147483648)): s = "#{v}"
   if s == "": s = source(&l, a, size, "x14")
   let ins = "adds" if op == "add" else "subs" if op == "sub" else "ands" if op == "and" else "orr" if op == "or" else "eor"
   if size == 4 and to_reg:
@@ -434,6 +516,7 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       else:
         let m = memory(l, a)
         if m.sym != "": symbol(&l, d, m.sym)
+        elif m.index != "" and m.off == 0: put(&l, "add {d},{m.base},{m.index},lsl {shift(m.scale)}")
         elif m.index != "":
           put(&l, "add x16,{m.base},{m.index},lsl {shift(m.scale)}")
           offset(&l, d, "x16", m.off)
@@ -444,7 +527,10 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
         if op == "sub" and a.startswith("$") and l.framed:
           let v = num(a[1..a.len])
           if v >= 16: offset(&l, "sp", "sp", -v)
-        elif op == "add" and l.framed: offset(&l, "sp", "sp", num(a[1..a.len]))
+          l.frame += v / 16 * 16
+        elif op == "add" and l.framed:
+          offset(&l, "sp", "sp", num(a[1..a.len]))
+          l.pushed -= num(a[1..a.len])
         return
       let base = op[0..op.len - 1] + "" if op.endswith("q") else op + ""
       if base == "xor" and a == b:
@@ -460,6 +546,10 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
     "imul":
       let s = source(&l, a, 8, "x14")
       let d = xreg(l, b)
+      if not l.next.startswith(" jo "):
+        put(&l, "mul {d},{d},{s}")
+        l.flags = ""
+        return
       put(&l, "smulh x13,{d},{s}")
       put(&l, "mul {d},{d},{s}")
       put(&l, "cmp x13,{d},asr #63")
@@ -469,6 +559,8 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       put(&l, "umulh x13,x9,{s}")
       put(&l, "mul x9,x9,{s}")
       put(&l, "mov x2,x13")
+    "divk": divide(&l, xreg(l, b), num(a[1..a.len]), false)
+    "modk": divide(&l, xreg(l, b), num(a[1..a.len]), true)
     "cqto": return
     "idiv":
       let s = source(&l, a, 8, "x14")
@@ -510,11 +602,18 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
         put(&l, "stp x29,x30,[sp,#-16]!")
         put(&l, "mov x29,sp")
         l.framed = true
-      else: put(&l, "str {xreg(l, a)},[sp,#-16]!")
+        l.frame = 0
+        l.pushed = 0
+      else:
+        put(&l, "str {xreg(l, a)},[sp,#-16]!")
+        l.pushed += 16
     "pushq":
       let s = source(&l, a, 8, "x15")
       put(&l, "str {s},[sp,#-16]!")
-    "pop": put(&l, "ldr {xreg(l, a)},[sp],#16")
+      l.pushed += 16
+    "pop":
+      put(&l, "ldr {xreg(l, a)},[sp],#16")
+      l.pushed -= 16
     "leave":
       put(&l, "mov sp,x29")
       put(&l, "ldp x29,x30,[sp],#16")
@@ -660,6 +759,16 @@ fn plain(s: Str, var base: Str) -> Int:
 fn polish(var out: [Str]):
   for i in 0..out.len:
     if out[i].len < 6 or out[i][0] != ' ': continue
+    # (without the flags more of the processor's units can do it)
+    if out[i].startswith(" adds ") or out[i].startswith(" subs ") or out[i].startswith(" ands ") or out[i].startswith(" negs "):
+      if not flags_read(out, i): out[i] = "{out[i][0..4]}{out[i][5..out[i].len]}"
+    # a condition's 0 or 1 is all of the register already
+    elif out[i].startswith(" cset w"):
+      let j = after(out, i)
+      let r = out[i][6..out[i].find(",")] + ""
+      if j < out.len and out[j] == " and {r},{r},#255\n": out[j] = ""
+  for i in 0..out.len:
+    if out[i].len < 6 or out[i][0] != ' ': continue
     # mov A,B; op A,A,C -> op A,B,C
     if out[i].startswith(" mov x"):
       let j = after(out, i)
@@ -669,7 +778,7 @@ fn polish(var out: [Str]):
       let sp = out[j].find(" ", 1)
       if sp < 0: continue
       let op = out[j][1..sp] + ""
-      if not (op in ["adds","subs","ands","orr","eor","add","sub","lsl","lsr","asr","mul"]): continue
+      if not (op in ["adds","subs","ands","and","orr","eor","add","sub","lsl","lsr","asr","mul"]): continue
       let head = " {op} {two[0]},{two[0]},"
       if not out[j].startswith(head): continue
       let rest = out[j][head.len..out[j].len] + ""
@@ -686,9 +795,6 @@ fn polish(var out: [Str]):
       if two.len != 2 or (two[1] != "#0" and two[0] != two[1]) or flags_read(out, j): continue
       out[j] = " {"cbz" if out[j][3] == 'e' else "cbnz"} {two[0]},{from(out[j], 6)}\n"
       out[i] = ""
-    elif out[i].startswith(" adds ") or out[i].startswith(" subs "):
-      # (without the flags more of the processor's units can do it)
-      if not flags_read(out, i): out[i] = "{out[i][0..4]}{out[i][5..out[i].len]}"
   for i in 0..out.len:
     # two loads or stores side by side
     let load = out[i].startswith(" ldr x")
@@ -725,7 +831,10 @@ fn main(fs: Fs) throws:
   # (C calls Vmain and takes its result from x0)
   l.out.push(".text\ndxmain:\n")
   entry(&l, "Vmain")
-  for s in src.split("\n"): line(&l, s)
+  let lines = src.split("\n")
+  for i in 0..lines.len:
+    l.next = lines[i + 1] + "" if i + 1 < lines.len else ""
+    line(&l, lines[i])
   failures(&l)
   polish(&l.out)
   let text = "".join(l.out)
