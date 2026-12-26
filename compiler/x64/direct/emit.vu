@@ -80,6 +80,7 @@ type B:
   arm: Bool = false   # arm64.vu reads this next: the few places where the machines' calls differ
   peek: Bool = false  # the text slice about to be emitted is only compared
   view: Bool = false  # the slice about to be emitted may share its source's storage
+  done: Str = ""      # what the call just emitted was made on, when it keeps nothing of it
   inl: Bool = false   # the call just emitted was expanded, and dropped what it changed itself
   cold: Str = ""      # what's seldom run: it goes behind the function's code
 
@@ -708,7 +709,29 @@ fn newtext(g:Info,var b:B,e:N)->Str:
   b.code+=" mov ${n},%edi\n call dxstrnew\n"
   return save(&b)
 
+# p += s for up to 8 bytes, in place; p's buffer is most often big enough (newtext).
+fn cat_short(var b:B,p:Str,s:Str):
+  let slow=newlabel(&b)
+  let done=newlabel(&b)
+  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n lea {s.len}(%rcx),%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n mov %rdx,8(%rax)\n add (%rax),%rcx\n"
+  var i=0
+  while i<s.len:
+    let n=8 if i+8<=s.len else 4 if i+4<=s.len else 1
+    var v=0
+    for j in 0..n: v=v | (int(s[i+j]) << (j*8))
+    b.code+=" movabs ${v},%rdx\n mov {"%rdx" if n==8 else "%edx" if n==4 else "%dl"},{i}(%rcx)\n"
+    i+=n
+  b.code+="{done}:\n"
+  let l=literal(&b,s)
+  aside(&b,slow," mov {p},%rdi\n mov {l},%rsi\n call dxcat\n",done)
+
 fn cat(g:Info,var b:B,p:Str,e:N):
+  if istext(e) or e.k=="text":
+    let s=textbytes(e) if istext(e) else e.v+""
+    if s.len==0: return
+    if s.len<=6 or s.len==8:
+      cat_short(&b,p,s)
+      return
   if e.k=="str":
     for x in e.c: cat(g,&b,p,x)
     return
@@ -738,7 +761,7 @@ fn cat(g:Info,var b:B,p:Str,e:N):
       let z = literal(&b,"false")
       b.code += " mov {a},%rax\n mov {z},%rsi\n mov {x},%rcx\n test %rcx,%rcx\n cmovne %rax,%rsi\n mov {p},%rdi\n call dxcat\n"
     elif e.o=="x": call(&b,"vu_str_cat_hexw",[p,x,"${width}",flag(e.n=="0")])
-    else: call(&b,"vu_str_cat_int_any",[p,x])
+    else: call(&b,"dxcatint",[p,x])
   else:
     let x = argval(g,&b,e)
     call(&b,"dxcat",[p,x])
@@ -1161,6 +1184,10 @@ fn splitloop(var b:B,x:Str,y:Str,chars:Bool):
   b.code+=" mov {x},%rcx\n"
   give_up(&b,"%rcx")
   let out = alloc(&b,3)
+  # (its buffer is nobody's to change or free now, so the pieces can lie in it: a header with cap 0
+  # makes vu_split_next give views)
+  let src = x+"" if chars else alloc(&b,3)
+  if not chars: b.code+=" mov {x},%rcx\n mov (%rcx),%rdx\n mov %rdx,(%rax)\n mov 8(%rcx),%rdx\n mov %rdx,8(%rax)\n"
   let i = tmp(&b)
   let ip = address(&b,i)
   let l = newlabel(&b)
@@ -1168,10 +1195,12 @@ fn splitloop(var b:B,x:Str,y:Str,chars:Bool):
   b.code += " movq $0,{i}\n{l}:\n"
   let item = alloc(&b,3)
   if chars: call(&b,"vu_char_next",[x,ip,item])
-  else: call(&b,"vu_split_next",[x,y,ip,item,"$1"])
+  else: call(&b,"vu_split_next",[src,y,ip,item,"$1"])
   b.code += " test %al,%al\n jz {end}\n"
   call(&b,"Vdxpush",[out,item])
-  b.code += " jmp {l}\n{end}:\n mov {out},%rax\n"
+  b.code += " jmp {l}\n{end}:\n mov {item},%rdi\n mov $24,%esi\n call Vdxfree\n"
+  if not chars: b.code += " mov {src},%rdi\n mov $24,%esi\n call Vdxfree\n"
+  b.code += " mov {out},%rax\n"
 
 fn descriptor(g:Info,var b:B,t:Str)->Str:
   let l=newlabel(&b)
@@ -1455,10 +1484,16 @@ fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
 
 fn invoke(g:Info,var b:B,e:N):
   b.inl=false
+  b.done=""
   invoke1(g,&b,e)
   if b.inl:
     b.inl=false
     return
+  if b.done!="":
+    let done=b.done+""
+    b.done=""
+    if e.c[0].k=="field": drop_temp(g,&b,e.c[0].c[0],done,true)
+    else: drop_temp(g,&b,e.c[1].c[0],done,true)
   for i in 1..e.c.len:
     if e.c[i].c[0].k=="ref":
       let p=path(g,b,e.c[i].c[0].c[0],true)
@@ -1595,6 +1630,7 @@ fn invoke1(g:Info,var b:B,e:N):
   let y = p[1]+"" if p.len>1 else "$0"
   let z = p[2]+"" if p.len>2 else "$0"
   if method:
+    if t=="Str" and n in ["find","rfind","count","startswith","endswith","is_utf8","lower","upper","replace","strip","lstrip","rstrip"]: b.done=x+""
     if n=="push":
       let slow=newlabel(&b)
       let done=newlabel(&b)
@@ -1633,7 +1669,14 @@ fn invoke1(g:Info,var b:B,e:N):
     elif n=="read_le":
       b.code += " mov {x},%rcx\n mov {y},%rax\n add $8,%rax\n cmp 8(%rcx),%rax\n ja .Lbounds\n mov (%rcx),%rcx\n mov -8(%rcx,%rax),%rax\n"
     elif n=="replace": sret(&b,"vu_str_replace",p)
-    elif n=="strip" or n=="lstrip" or n=="rstrip": sret(&b,"vu_strip",[x,y,flag(n!="rstrip"),flag(n!="lstrip")])
+    elif n=="strip" or n=="lstrip" or n=="rstrip":
+      # (of a text that stays: a view, as a slice. A temporary's is a copy, and the temporary goes)
+      let copy=fresh_text(g,b,h.c[0])
+      if not copy:
+        b.code+=" mov {x},%rcx\n"
+        give_up(&b,"%rcx")
+      sret(&b,"vu_strip" if copy else "vu_strip_view",[x,y,flag(n!="rstrip"),flag(n!="lstrip")])
+      if not copy: b.code+=" movq $0,16(%rax)\n"
     elif n=="read_stdin" and p.len==1: throwing(&b,"vu_os_read_stdin_all_now",p,"Str")
     elif n=="upper": sret(&b,"vu_case",[x,"$1"])
     elif n=="lower": sret(&b,"vu_case",[x,"$0"])
@@ -1698,7 +1741,9 @@ fn invoke1(g:Info,var b:B,e:N):
   elif n=="chr": sret(&b,"vu_chr",[x,"$1"])
   elif n=="int" or n=="float" or n=="byte":
     let a = typ(g,b,e.c[1].c[0])
-    if a=="Str": throwing(&b,"vu_parse_"+n,p,"Int")
+    if a=="Str":
+      throwing(&b,"vu_parse_"+n,p,"Int")
+      b.done=x+""
     elif n=="float": b.code += " mov {x},%rax\n cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
     elif a=="Float": b.code += " movq {x},%xmm0\n cvttsd2siq %xmm0,%rax\n"
     elif n=="byte": b.code += " mov {x},%rax\n and $255,%eax\n"
@@ -2840,6 +2885,60 @@ fn prelude(arm:Bool,mac:Bool):
   print(" ret")
   print("8:")
   print(" jmp vu_str_cat")
+  # dxcatint(s, v): s += the digits of v, for 0 to 99,999,999 where s has room for 8 more bytes. Its two
+  # halves of four digits, then four of two, then eight of one are worked out side by side in one
+  # register, and the leading zeros shifted out.
+  print("dxcatint:")
+  print(" cmp $99999999,%rsi")
+  print(" ja 8f")
+  print(" mov 8(%rdi),%rdx")
+  print(" lea 8(%rdx),%rax")
+  print(" cmp 16(%rdi),%rax")
+  print(" jg 8f")
+  print(" mov %rsi,%rax")
+  print(" imul $109951163,%rax")
+  print(" shr $40,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10000,%rcx")
+  print(" sub %rcx,%rsi")
+  print(" shl $32,%rsi")
+  print(" or %rsi,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10486,%rcx")
+  print(" shr $20,%rcx")
+  print(" movabs $545460846719,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $100,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $16,%rax")
+  print(" add %rcx,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $103,%rcx")
+  print(" shr $10,%rcx")
+  print(" movabs $4222189076152335,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $10,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $8,%rax")
+  print(" add %rcx,%rax")
+  print(" movabs $72057594037927936,%r8")
+  print(" or %rax,%r8")
+  print(" bsf %r8,%rcx")
+  print(" and $56,%rcx")
+  print(" movabs $3472328296227680304,%r8")
+  print(" add %r8,%rax")
+  print(" shr %cl,%rax")
+  print(" mov (%rdi),%r8")
+  print(" mov %rax,(%r8,%rdx)")
+  print(" shr $3,%rcx")
+  print(" sub %rcx,%rdx")
+  print(" add $8,%rdx")
+  print(" mov %rdx,8(%rdi)")
+  print(" ret")
+  print("8:")
+  print(" jmp vu_str_cat_int_any")
   # dxstrnew(bytes): an empty text that owns a buffer of that size (a multiple of 16)
   print("dxstrnew:")
   print(" push %rdi")
