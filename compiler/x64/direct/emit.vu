@@ -724,6 +724,91 @@ fn place(g:Info,var b:B,e:N,put:Bool):
       else: b.code += " lea (%rcx,%rax,8),%rax\n"
   else: missed(&b,e,"place")
 
+# The pieces e joins, in order; false if one of them has a format or isn't a text or an Int.
+fn pieces(g:Info,b:B,e:N,var out:[N])->Bool:
+  if istext(e) or e.k=="text":
+    out.push(copy_path(e))
+    return true
+  if e.k=="str" or (e.k=="bin" and e.o=="+" and typ(g,b,e)=="Str"):
+    for x in e.c:
+      if not pieces(g,b,x,&out): return false
+    return true
+  if e.k=="part":
+    let t=typ(g,b,e.c[0])
+    if e.o!="" or e.n!="" or e.m!="" or e.prec>=0 or (t!="Str" and t!="Int"): return false
+    out.push(copy_path(e.c[0]))
+    return true
+  if typ(g,b,e)!="Str": return false
+  out.push(copy_path(e))
+  return true
+
+fn bytes_at(var b:B,s:Str,at:Int):
+  var i=0
+  while i<s.len:
+    let n=8 if i+8<=s.len else 4 if i+4<=s.len else 1
+    var v=0
+    for j in 0..n: v=v | (int(s[i+j]) << (j*8))
+    b.code+=" movabs ${v},%rdx\n mov {"%rdx" if n==8 else "%edx" if n==4 else "%dl"},{at+i}(%rcx)\n"
+    i+=n
+
+# p += e. The room for all of e's pieces is seen to once, they're written one after another through a
+# place kept in a register, and p's length is stored at the end. (Appended one at a time, each would
+# wait for the length the last one stored.) Room for a number is 8 bytes: a longer one goes the slow way.
+fn cat_all(g:Info,var b:B,p:Str,e:N):
+  var ps:[N]=[]
+  if not pieces(g,b,e,&ps) or ps.len<2 or ps.len>24 or impure(e):
+    cat(g,&b,p,e)
+    return
+  var slots:[Str]=[]
+  var kinds:[Int]=[]   # 0 a literal, 1 a text, 2 an Int
+  var room=0
+  for x in ps:
+    if istext(x) or x.k=="text":
+      let s=textbytes(x) if istext(x) else x.v+""
+      room+=s.len
+      slots.push(s)
+      kinds.push(0)
+    else:
+      let kind=1 if typ(g,b,x)=="Str" else 2
+      let v=argval(g,&b,x)
+      if kind==2: room+=8
+      slots.push(v)
+      kinds.push(kind)
+  let slow=newlabel(&b)
+  let done=newlabel(&b)
+  var late=""
+  b.code+=" mov ${room},%rdx\n"
+  for i in 0..ps.len:
+    if kinds[i]==1: b.code+=" mov {slots[i]},%rcx\n add 8(%rcx),%rdx\n"
+    elif kinds[i]==2: b.code+=" mov {slots[i]},%rcx\n cmp $99999999,%rcx\n ja {slow}\n"
+  let at=tmp(&b)
+  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n add %rcx,%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n add (%rax),%rcx\n mov %rcx,{at}\n"
+  var off=0
+  for i in 0..ps.len:
+    var x=slots[i]+""
+    if kinds[i]==0:
+      if x.len==0: continue
+      let l=literal(&b,x)
+      late+=" mov {p},%rdi\n mov {l},%rsi\n call dxcat\n"
+      if x.len<=16:
+        b.code+=" mov {at},%rcx\n"
+        bytes_at(&b,x,off)
+        off+=x.len
+        continue
+      x=l
+    elif kinds[i]==1: late+=" mov {p},%rdi\n mov {x},%rsi\n call dxcat\n"
+    else: late+=" mov {p},%rdi\n mov {x},%rsi\n call dxcatint\n"
+    b.code+=" mov {at},%rdi\n"
+    if off>0: b.code+=" add ${off},%rdi\n"
+    off=0
+    b.code+=" mov {x},%rsi\n call {"dxputint" if kinds[i]==2 else "dxput"}\n mov %rax,{at}\n"
+  b.code+=" mov {p},%rcx\n mov {at},%rax\n"
+  if off>0: b.code+=" add ${off},%rax\n"
+  b.code+=" sub (%rcx),%rax\n mov %rax,8(%rcx)\n{done}:\n"
+  aside(&b,slow,late,done)
+  for i in 0..ps.len:
+    if kinds[i]==1: drop_temp(g,&b,ps[i],slots[i],false)
+
 # About how many bytes the pieces of e come to: a text's own, 8 for anything else.
 fn estimate(g:Info,b:B,e:N)->Int:
   if istext(e): return textbytes(e).len
@@ -1092,7 +1177,7 @@ fn expr(g:Info,var b:B,e:N):
     b.code+=" mov %rax,%rdi\n call {"Vdxstrclone" if cut else "dxdup"}\n"
   elif k=="str" or (k=="bin" and e.o=="+" and typ(g,b,e)=="Str"):
     let p = newtext(g,&b,e)
-    cat(g,&b,p,e)
+    cat_all(g,&b,p,e)
     b.code += " mov {p},%rax\n"
   elif k=="bin" and e.t=="Int" and e.o in ["+","-","&","|","^","*"] and not impure(e.c[0]) and scalar(g,b,e.c[1])!="":
     let ins={"+":"add","-":"sub","&":"and","|":"or","^":"xor","*":"imul"}
@@ -2336,7 +2421,7 @@ fn assign(g:Info,var b:B,e:N):
             let part=alloc(&b,3)
             cat(g,&b,part,rhs)
             call(&b,"dxcat",[slot,part])
-          else: cat(g,&b,slot,rhs)
+          else: cat_all(g,&b,slot,rhs)
           return
         if t=="Int" or t=="Float":
           let y=argval(g,&b,rhs)
@@ -2389,7 +2474,7 @@ fn assign(g:Info,var b:B,e:N):
           let part=alloc(&b,3)
           cat(g,&b,part,rhs)
           call(&b,"dxcat",[x,part])
-        else: cat(g,&b,x,rhs)
+        else: cat_all(g,&b,x,rhs)
       else:
         let y = argval(g,&b,rhs)
         if t.startswith("["): call(&b,"Vdxappend",[x,y])
@@ -3212,6 +3297,100 @@ fn prelude(arm:Bool,mac:Bool):
   print(" ret")
   print("8:")
   print(" jmp vu_str_cat_int_any")
+  # dxput(at, t): the bytes of the text t at `at`, where there is room; gives the place after them
+  print("dxput:")
+  print(" mov 8(%rsi),%rdx")
+  print(" mov (%rsi),%r8")
+  print(" lea (%rdi,%rdx),%rax")
+  print(" cmp $8,%rdx")
+  print(" jb 2f")
+  print(" cmp $16,%rdx")
+  print(" ja 3f")
+  print(" mov (%r8),%r9")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rdi)")
+  print(" mov %r8,-8(%rax)")
+  print(" ret")
+  print("2:")
+  print(" cmp $4,%rdx")
+  print(" jb 4f")
+  print(" mov (%r8),%r9d")
+  print(" mov -4(%r8,%rdx),%r8d")
+  print(" mov %r9d,(%rdi)")
+  print(" mov %r8d,-4(%rax)")
+  print(" ret")
+  print("3:")
+  print(" cmp $32,%rdx")
+  print(" ja 5f")
+  print(" mov (%r8),%r9")
+  print(" mov 8(%r8),%r10")
+  print(" mov -16(%r8,%rdx),%r11")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rdi)")
+  print(" mov %r10,8(%rdi)")
+  print(" mov %r11,-16(%rax)")
+  print(" mov %r8,-8(%rax)")
+  print(" ret")
+  print("4:")
+  print(" test %rdx,%rdx")
+  print(" jz 9f")
+  print(" movzbl (%r8),%r9d")
+  print(" movzbl -1(%r8,%rdx),%r10d")
+  print(" shr $1,%rdx")
+  print(" movzbl (%r8,%rdx),%r8d")
+  print(" mov %r9b,(%rdi)")
+  print(" mov %r8b,(%rdi,%rdx)")
+  print(" mov %r10b,-1(%rax)")
+  print("9:")
+  print(" ret")
+  print("5:")
+  print(" push %rax")
+  print(" mov %r8,%rsi")
+  print(" call memcpy")
+  print(" pop %rax")
+  print(" ret")
+  # dxputint(at, v): the digits of v, 0 to 99,999,999, in the same way
+  print("dxputint:")
+  print(" mov %rsi,%rax")
+  print(" imul $109951163,%rax")
+  print(" shr $40,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10000,%rcx")
+  print(" sub %rcx,%rsi")
+  print(" shl $32,%rsi")
+  print(" or %rsi,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10486,%rcx")
+  print(" shr $20,%rcx")
+  print(" movabs $545460846719,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $100,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $16,%rax")
+  print(" add %rcx,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $103,%rcx")
+  print(" shr $10,%rcx")
+  print(" movabs $4222189076152335,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $10,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $8,%rax")
+  print(" add %rcx,%rax")
+  print(" movabs $72057594037927936,%r8")
+  print(" or %rax,%r8")
+  print(" bsf %r8,%rcx")
+  print(" and $56,%rcx")
+  print(" movabs $3472328296227680304,%r8")
+  print(" add %r8,%rax")
+  print(" shr %cl,%rax")
+  print(" mov %rax,(%rdi)")
+  print(" shr $3,%rcx")
+  print(" sub %rcx,%rdi")
+  print(" lea 8(%rdi),%rax")
+  print(" ret")
   # dxstrnew(bytes): an empty text that owns a buffer of that size (a multiple of 16)
   # (both blocks most often come from the thread's free lists)
   print("dxstrnew:")
