@@ -1,0 +1,38 @@
+# A job GitHub never gave a runner fails its run though no test failed ("The job was not acquired by
+# Runner of type hosted even after multiple attempts": macOS capacity, mostly). Such a run's failed jobs
+# are run again, once or twice, instead of waiting for someone to notice and press the button (a pull
+# request whose tests had all passed once waited 45 minutes that way).
+# Only a run that failed: one cancelled as a whole (a newer push took its place) also has jobs without
+# a runner. And only while its commit is still its branch's newest: running an older one again would
+# take the place of the newer commit's run (ci and gate each keep one run per branch).
+# (A workflow_run workflow runs as it is on the default branch, with no code from the pull request.)
+name: rerun
+on:
+  workflow_run:
+    workflows: [ci, gate]
+    types: [completed]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --paginate -q '.jobs[]')
+          # no runner and no step: it never started
+          lost=$(echo "$jobs" | jq -r 'select((.conclusion == "cancelled" or .conclusion == "failure") and (.runner_id // 0) == 0 and (.steps | length) == 0) | .name')
+          if [ -z "$lost" ]; then echo "every failed job ran: nothing to run again"; exit 0; fi
+          echo "never given a runner:"; echo "$lost"
+          now=$(gh api "repos/$HEAD_REPO/commits/$BRANCH" -q .sha 2>/dev/null || true)
+          if [ "$now" != "$SHA" ]; then echo "$BRANCH has moved on (${now:-unknown}): left alone"; exit 0; fi
+          gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"
+          echo "run $RUN: failed jobs started again (attempt $((ATTEMPT + 1)))" >> "$GITHUB_STEP_SUMMARY"

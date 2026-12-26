@@ -7,6 +7,80 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## CI: what a run spent that wasn't tests
+
+A pull request that changed the compiler waited 38 minutes for CI when nothing went wrong (gate run
+51860325023) and 65 when something did (51877713912). Reading the parts' logs showed where it went;
+none of it removes a test.
+
+- **The store of built binaries had never been kept.** The workflows put it at `../vu-cache` from
+  the workspace, and the cache action refuses a path with `..` ("Invalid pattern ... Relative
+  pathing '.' and '..' is not allowed", a warning in every job's log, in the oldest run looked at,
+  Dec 14, as in the newest). The repository held 1,002 caches, none of them a store. So every run
+  built every binary and ran every test, where the design (binaries keyed by what they're made
+  from; a test whose binaries are the ones of a run that passed isn't run again) meant a change
+  that alters the C of a tenth of the tests to cost a tenth. The store is now `~/vu-cache`, read
+  by every run and written by main's and manual runs only: a pull request starts from what main
+  last built, and the repository's 10 GB of caches hold main's stores, not every push's.
+  `gate.sh` emptied its store when a checksum of `ls -l` of the system's libraries changed; that
+  listing has file times, so it now checks the packages' names and versions, and says when it
+  empties the store. **Not measured yet:** a run with a store. This pull request's runs had none
+  to read (main writes the first one when this is merged).
+- **Idle cores.** `gate.sh` gave a targeted or differential shard `cores / suites beside it`
+  workers, counting every suite. A shard beside three one-minute suites had one worker on four
+  cores: those shards took 1576-2030 s, the ones with the cores 636-929 s. Now only suites of
+  100 s or more (`gate_times.tsv`) share the cores.
+- **Parts planned by what they cost.** `gate_times.tsv` held each suite's seconds beside whatever
+  else was in its part, so the estimates changed with the plan: parts planned at 18 minutes took
+  9 to 38. `gate.sh` now records each suite's seconds and processor seconds
+  (`gate_units.tsv`, uploaded with the tests' times), `tools/shard_times.py RUN` writes
+  `gate_times.tsv`'s rows from a run, and `gate_plan.py` takes a part to last
+  max(its suites' loads added up, its largest floor) + the suites that run alone, a load being
+  processor seconds over the cores and a floor the least a suite takes on an idle runner. Shards
+  are half a part long.
+- **Tools without the network.** One part waited 27 minutes in `apt-get update` on a mirror that
+  had stopped answering. The gate's `.deb` files and Python wheels are kept per runner image and
+  installed from disk; when they must be downloaded, each step gives up after 4-5 minutes and is
+  tried again.
+- **Jobs GitHub never started.** A macOS job that found no runner failed a run whose tests had
+  all passed, and it waited 45 minutes for someone to run it again. `rerun.yml` runs such a
+  run's failed jobs again (a run that failed, not one a newer push cancelled; only while its
+  commit is its branch's newest; twice at most). A pull request asked for 6 macOS jobs where 5
+  run at once: macOS's one-minute mcp check now runs in core.
+- **Fewer rounds.** The 44-minute failed round was one test nobody had run locally, because
+  local tests were picked by name. `tools/changed_tests.py --run` picks them by effect: it
+  writes each targeted test's C with `origin/main`'s compiler and with this tree's (optimized and
+  quick, no C compiler run) and runs the tests whose C or error differs, with the ones the branch
+  adds. On the commit that failed it picks 276 of 2,677 tests, the failing one among them, in
+  67 s the first time and 35 s afterwards on this Mac, four at a time.
+- `GATE_PARTS`, a repository variable, sets how many parts the gate has.
+
+Measured, gate run 51897914555 (the worker rule and the new plan, with times still guessed, no
+store): the parts' jobs took 252 minutes together, against 369 and 392 in the two runs above, and
+the longest 23 minutes against 38 and 58. It finished 36 minutes after it was pushed, because
+every part first waited 1.5 to 13 minutes for a runner: the run of main's last merge held the
+account's 20 jobs. The next run (51901956362: measured
+times, no other run holding the runners) finished 24 minutes after its push, CI's other jobs at
+21.5. Its parts took 12 to 24 minutes where the plan said 13 to 15: processor seconds measured
+on a half-idle runner are fewer than the same work takes on a busy one, and a split shard beside
+a targeted shard took 23 minutes. The file now has that run's times (parts of about 14.5
+minutes). One test failed in it by this change's doing: `465_closure_recursion_overflow`, a
+sanitizer build that recurses until the stack ends, takes 10 s on a quiet runner and passed the
+targeted tests' 20-second limit beside four workers and three suites. The gate's parts now give
+a test's run 60 s (the limit is there to end a hang).
+
+`run_wasm.sh` is now the gate's longest piece that can't be cut: 17 minutes with a runner to
+itself. The gate can't finish sooner than that until it takes shards.
+
+The account's limit of 20 jobs at once is what remains: the gate's 16 parts and CI's 12 jobs
+don't fit, and a merge to main starts 36 more. A store that works shortens every one of those
+jobs, which is the only way under that limit; above it, `GATE_PARTS` makes the parts shorter.
+
+That run also failed once on something real: `tests/run_split.sh` saw
+`6793_carve_par_phases.vu` print a wrong third number from its split build (right from the whole
+build; the same compiler passed in main's gate an hour before). The test frees on the main
+thread what pool workers allocated. Not investigated here.
+
 ## One spelling's code for four pairs of spellings
 
 `tools/cliffs.py` (below) found programs that lost an optimization when a line was written another

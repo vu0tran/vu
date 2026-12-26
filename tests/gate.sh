@@ -36,8 +36,12 @@ if [ -n "$VU_CACHE" ]; then
   mkdir -p "$VU_CACHE"
   # a binary also depends on the system's headers and libraries, which the cache key doesn't see: a
   # change to the installed packages empties the cache
-  sys=$( (cat /var/lib/dpkg/status 2>/dev/null; ls -l /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)
+  # (the packages and their versions, sorted, and the libraries' names: not `ls -l`, whose times change
+  # with every install of the same packages, as on a CI runner, which would empty the store each run)
+  sys=$( (dpkg-query -W -f='${Package} ${Version} ${Status}\n' 2>/dev/null | sort; ls -1 /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)
   if [ "$(cat "$VU_CACHE/system" 2>/dev/null)" != "$sys" ]; then
+    # (said, so a gate that rebuilds everything every time shows why)
+    [ -f "$VU_CACHE/system" ] && echo "cache: emptied (the system's packages aren't the ones it was filled with)"
     find "$VU_CACHE" -mindepth 1 -delete; echo "$sys" > "$VU_CACHE/system"
   fi
   if [ -z "$GATE_SUITES" ] || [ "${GATE_PREBUILD:-0}" = 1 ]; then
@@ -48,13 +52,18 @@ fi
 
 # suite NAME: runs it, keeping its output, exit status and time
 # (NAME@IofN: shard I of N, as SHARD=I/N)
+# (and the processor seconds it and everything it started took, for tests/gate_times.tsv: `times`
+# written to a file, since in a pipe or $(...) it would report a new shell's, all zero)
+cpu() { awk 'NR == 2 { n = 0; for (i = 1; i <= 2; i++) { split($i, a, "m"); n += a[1] * 60 + a[2] } printf "%d", n }' "$1"; }
 suite() {
-  local t=$SECONDS name=${1%@*} sh=""
+  local t=$SECONDS name=${1%@*} sh="" c0
   [ "$name" != "$1" ] && sh=${1#*@} && sh=${sh/of//}
+  times > "$out/$1.tm"; c0=$(cpu "$out/$1.tm")
   SHARD=$sh ./"$name" > "$out/$1.log" 2>&1
   echo $? > "$out/$1.rc"; echo $((SECONDS - t)) > "$out/$1.t"
+  times > "$out/$1.tm"; echo $(($(cpu "$out/$1.tm") - c0)) > "$out/$1.cpu"
 }
-export -f suite; export out
+export -f suite cpu; export out
 
 # side by side, longest first (times from gates on a 10-core M1 Max, tests/gate_times.tsv): run_split.sh
 # first (it runs its programs on every core, then checks that take minutes on one), then the shards of
@@ -85,14 +94,24 @@ if [ -n "$GATE_SUITES" ]; then
   unknown=$(for u in $GATE_SUITES; do case " ${together[*]} ${alone[*]} " in (*" $u "*) ;; (*) echo "$u" ;; esac; done)
   [ -z "$unknown" ] || { echo "GATE FAILED: GATE_SUITES names no suite of the gate: $unknown"; exit 1; }
 fi
-# Give build-heavy suites the spare cores of a lightly loaded part.
-# Honour explicit overrides and keep each at one worker in a full local gate.
+# The suites with a pool of workers (the targeted tests, the differential builds) share the cores with
+# the other long suites beside them. A short suite doesn't count (under 100 s of a runner in
+# tests/gate_times.tsv; one with no time there does): it's done when the pool has barely started.
+# Counting every suite left a shard beside three one-minute suites with one worker on four cores
+# for the 25 minutes it then took (CI's gate parts, Dec 25: 1576-2030 s against 636-929 s for the
+# shards that had the cores). Explicit settings win; a full local gate has more long suites than
+# cores and keeps one worker each.
+long=0
+for u in ${together[@]+"${together[@]}"}; do
+  load=$(awk -F'\t' -v s="${u%@*}" '$1 == s { print int($2) }' gate_times.tsv 2>/dev/null)
+  [ "${load:-100}" -ge 100 ] && long=$((long + 1))
+done
 workers=1
-if (( ${#together[@]} > 0 && jobs > ${#together[@]} )); then
-  workers=$((jobs / ${#together[@]}))
-fi
+if (( long == 0 )); then workers=$jobs; elif (( jobs > long )); then workers=$((jobs / long)); fi
 export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-$workers} VU_DIFF_JOBS=${VU_DIFF_JOBS:-$workers}
+t_together=$SECONDS
 [ ${#together[@]} -gt 0 ] && printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
+t_together=$((SECONDS - t_together))
 # a sharded suite's report: its shards' lines, the counts added up, the worst exit status, the longest time
 for s in "${shardable[@]}"; do
   units=(); for u in "${together[@]}"; do [ "${u%@*}" = "$s" ] && [ "$u" != "$s" ] && units+=("$u"); done
@@ -143,6 +162,16 @@ if [ -n "$VU_CACHE" ]; then
   sort -u "$VU_RECORD" > "$VU_CACHE/builds.list"
   find "$VU_CACHE" -maxdepth 1 -type f ! -name builds.list ! -name system ! -newer "$stamp" -delete
   echo "cache: $(find "$VU_CACHE" -maxdepth 1 -type f | wc -l) binaries, $(du -sh "$VU_CACHE" | cut -f1)"
+fi
+# each unit's seconds and processor seconds, with how it ran (t: beside the others, in T seconds on
+# N cores; a: alone), for tests/gate_times.tsv (tools/shard_times.py reads CI's copies)
+if [ -n "${VU_SHARD_LOG:-}" ] && [ -d "$VU_SHARD_LOG" ]; then
+  for u in ${together[@]+"${together[@]}"}; do
+    printf '%s\t%s\t%s\tt\t%s\t%s\n' "$u" "$(cat "$out/$u.t" 2>/dev/null || echo 0)" "$(cat "$out/$u.cpu" 2>/dev/null || echo 0)" "$t_together" "$jobs"
+  done >> "$VU_SHARD_LOG/gate_units.tsv"
+  for u in ${alone[@]+"${alone[@]}"}; do
+    printf '%s\t%s\t%s\ta\t0\t%s\n' "$u" "$(cat "$out/$u.t" 2>/dev/null || echo 0)" "$(cat "$out/$u.cpu" 2>/dev/null || echo 0)" "$jobs"
+  done >> "$VU_SHARD_LOG/gate_units.tsv"
 fi
 echo "total: $((SECONDS - start)) s"
 [ $fail -eq 0 ] && echo "GATE PASSED" || echo "GATE FAILED"

@@ -44,7 +44,9 @@ jobs:
       - id: plan
         run: |
           python3 tests/test_gate_plan.py
-          parts=${{ inputs.parts || '16' }}
+          # (GATE_PARTS, a repository variable: more, shorter parts once the account runs more than 20
+          # jobs at once; with 20, more parts only wait for the others' runners)
+          parts=${{ inputs.parts || vars.GATE_PARTS || '16' }}
           if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"
           elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
           else sel="--all"; fi
@@ -66,39 +68,75 @@ jobs:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:
-      VU_CACHE: ${{ github.workspace }}/../vu-cache
       GATE_SUITES: ${{ matrix.suites }}
       GATE_NO_SKIPS: '1'
+      # (a targeted test's run: 60 s, not the 20 of a quiet machine. A part's cores are all in use, and
+      # 465, which recurses until the stack ends under the sanitizers, 10 s alone, took over 20 beside
+      # four workers and three suites. The limit is there to end a hang, which 60 s still does.)
+      VU_TARGETED_TIMEOUT: '60'
       # each test's seconds, for tests/shard_times (tools/shard_times.py RUN reads the artifacts)
       VU_SHARD_LOG: /tmp/vu-shard-log
     steps:
+      # (under the home folder: the cache action refuses a path with "..", and the store was
+      # ../vu-cache from the workspace, so no run had ever kept or found one)
+      - name: The store of built binaries
+        run: echo "VU_CACHE=$HOME/vu-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         if: matrix.suites != ''
       - uses: actions/setup-python@v5
         if: matrix.suites != ''
         with:
           python-version: '3.13'
-      - name: Tools (all parts the same, so a suite's place in the plan never changes what it finds)
-        if: matrix.suites != ''
-        run: |
-          sudo sysctl vm.mmap_rnd_bits=28
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*   # (its mirror returned 403 and failed a part; nothing here comes from it)
-          sudo apt-get update -q >/dev/null
-          # PostgreSQL is on the image; ARM64 cross builds under qemu; Archer (libomp) for par loops under TSan
-          sudo apt-get install -y -q --no-install-recommends libsqlite3-dev qemu-user gcc-aarch64-linux-gnu \
-            libc6-dev-arm64-cross libomp-18-dev >/dev/null
-          python3 -m pip install -q django stripe boto3 "moto[server]" aiosmtpd websockets h2 hpack httpx wasmtime ziglang
-          ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
       - name: The runner's image
         if: matrix.suites != ''
         id: image
         run: echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
-      # binaries from earlier runs, per part (gate.sh keeps only what the part used): a part's suites
-      # change with the plan, so a part falls back on any part's store
+      # The tools' packages (.deb files and Python wheels) as an earlier run on this image downloaded
+      # them: a part then installs them without the network. (A part once waited 27 minutes in
+      # `apt-get update` on a mirror that had stopped answering, and the gate with it.)
       - uses: actions/cache@v4
         if: matrix.suites != ''
         with:
-          path: ${{ github.workspace }}/../vu-cache
+          path: ~/gate-tools
+          key: gate-tools-v1-${{ steps.image.outputs.v }}
+      - name: Tools (all parts the same, so a suite's place in the plan never changes what it finds)
+        if: matrix.suites != ''
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28
+          # PostgreSQL is on the image; ARM64 cross builds under qemu; Archer (libomp) for par loops under TSan
+          debs="libsqlite3-dev qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross libomp-18-dev"
+          pys='django stripe boto3 moto[server] aiosmtpd websockets h2 hpack httpx wasmtime ziglang'
+          # (every network step gives up after a few minutes and is tried again, instead of waiting for the job's limit)
+          apt() { sudo timeout 240 apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@" >/dev/null; }
+          fresh() {
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*   # (its mirror returned 403 and failed a part; nothing here comes from it)
+            apt update || apt update
+          }
+          mkdir -p ~/gate-tools/debs/partial ~/gate-tools/wheels   # (apt wants the partial folder there)
+          if ! ls ~/gate-tools/debs/*.deb >/dev/null 2>&1; then
+            fresh
+            apt install -y --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/gate-tools/debs" $debs \
+              || apt install -y --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/gate-tools/debs" $debs
+            sudo rm -rf ~/gate-tools/debs/partial ~/gate-tools/debs/lock; sudo chown -R "$(id -u)" ~/gate-tools
+          fi
+          # (the same step whether the files were just downloaded or kept: the packages' record is then the same,
+          # and gate.sh empties its store of binaries when that record changes)
+          sudo dpkg -i ~/gate-tools/debs/*.deb >/dev/null || { fresh; apt install -y --no-install-recommends $debs; }
+          if ! ls ~/gate-tools/wheels/* >/dev/null 2>&1; then
+            timeout 300 python3 -m pip download -q --retries 3 --timeout 30 -d ~/gate-tools/wheels $pys \
+              || timeout 300 python3 -m pip download -q --retries 3 --timeout 30 -d ~/gate-tools/wheels $pys || true
+          fi
+          python3 -m pip install -q --no-index --find-links ~/gate-tools/wheels $pys \
+            || timeout 600 python3 -m pip install -q --retries 3 --timeout 30 $pys
+          ls /usr/lib/llvm-18/lib/libarcher.so /usr/lib/postgresql/*/bin/initdb
+      # binaries from earlier runs, per part (gate.sh keeps only what the part used): a part's suites
+      # change with the plan, so a part falls back on any part's store
+      # (read by every run, written by main's and manual ones, after the part: a pull request starts
+      # from what main last built, and the repository's 10 GB of caches hold main's stores, not every push's)
+      - uses: actions/cache/restore@v4
+        if: matrix.suites != ''
+        with:
+          path: ~/vu-cache
           key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
           restore-keys: |
             gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
@@ -140,6 +178,13 @@ jobs:
             fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error::$fails"; exit 1; }
           grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the store for the next runs
+        if: matrix.suites != '' && github.event_name != 'pull_request' && !cancelled()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/vu-cache
+          key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
       - name: The tests' times
         if: always() && matrix.suites != ''
         continue-on-error: true
