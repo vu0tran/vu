@@ -349,7 +349,11 @@ fn dxdrop(d,p: Int):
       if dxload(e,0)==4:
         for i in 0..dxload(p,1): dxdropstr(dxload(a,i))
       else:
-        for i in 0..dxload(p,1): dxdrop(e,dxload(a,i))
+        # (backwards: the blocks are then given out again in the order they lie in memory)
+        var i=dxload(p,1)
+        while i>0:
+          i-=1
+          dxdrop(e,dxload(a,i))
     dxfree(a,cap*8)
     dxfree(p,24)
     return

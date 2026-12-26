@@ -803,6 +803,7 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
   let slow=newlabel(&b)
   let done=newlabel(&b)
   var late=""
+  if 1 in kinds: room+=16
   b.code+=" mov ${room},%rdx\n"
   for i in 0..ps.len:
     if kinds[i]==1: b.code+=" mov {slots[i]},%rcx\n add 8(%rcx),%rdx\n"
@@ -810,7 +811,10 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
   let at=tmp(&b)
   # (without a number the new length is known already: what's appended next needn't wait for the pieces)
   let exact=not (2 in kinds)
-  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n add %rcx,%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n add (%rax),%rcx\n mov %rcx,{at}\n{" mov %rdx,8(%rax)\n" if exact else ""}"
+  let spare=16 if 1 in kinds else 0
+  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n add %rcx,%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n add (%rax),%rcx\n mov %rcx,{at}\n"
+  if exact and spare>0: b.code+=" sub ${spare},%rdx\n"
+  if exact: b.code+=" mov %rdx,8(%rax)\n"
   var off=0
   for i in 0..ps.len:
     var x=slots[i]+""
@@ -859,8 +863,8 @@ fn estimate(g:Info,b:B,e:N)->Int:
 
 # An empty text to put e's pieces in, with a buffer that most often holds them all.
 fn newtext(g:Info,var b:B,e:N)->Str:
-  let n=(estimate(g,b,e)+15)/16*16
-  if n==0 or n>512: return alloc(&b,3)
+  let n=(estimate(g,b,e)+31)/16*16
+  if n==16 or n>512: return alloc(&b,3)
   b.code+=" mov ${n},%edi\n call dxstrnew\n"
   return save(&b)
 
@@ -3479,13 +3483,36 @@ fn prelude(arm:Bool,mac:Bool):
   print(" xor %r10,%rdx")
   print(" jmp 1b")
   # dxcat(s, t): s += t, up to 32 bytes where s has room for them
+  # (up to 16 bytes, most often: 16 are copied whatever the length, where both sides have them. Those
+  # past the end of t are garbage behind the end of s; the check keeps them on t's own page. An empty t may have no address)
   print("dxcat:")
   print("Vdxcat:")
   print(" mov 8(%rsi),%rdx")
-  print(" mov 8(%rdi),%rcx")
   print(" mov (%rsi),%r8")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov 16(%rdi),%r11")
+  print(" lea -1(%rdx),%r10")
+  print(" cmp $16,%r10")
+  print(" jae 1f")
+  print(" mov %r8,%r10")
+  print(" and $4095,%r10d")
+  print(" cmp $4080,%r10d")
+  print(" ja 1f")
+  print(" lea 16(%rcx),%r10")
+  print(" cmp %r11,%r10")
+  print(" jg 1f")
+  print(" mov (%rdi),%r9")
+  print(" add %rcx,%r9")
+  print(" add %rdx,%rcx")
+  print(" mov %rcx,8(%rdi)")
+  print(" mov (%r8),%r10")
+  print(" mov 8(%r8),%r11")
+  print(" mov %r10,(%r9)")
+  print(" mov %r11,8(%r9)")
+  print(" ret")
+  print("1:")
   print(" lea (%rcx,%rdx),%r9")
-  print(" cmp 16(%rdi),%r9")
+  print(" cmp %r11,%r9")
   print(" jg 8f")
   print(" cmp $32,%rdx")
   print(" ja 8f")
@@ -3587,11 +3614,26 @@ fn prelude(arm:Bool,mac:Bool):
   print(" ret")
   print("8:")
   print(" jmp vu_str_cat_int_any")
-  # dxput(at, t): the bytes of the text t at `at`, where there is room; gives the place after them
+  # dxput(at, t): the bytes of the text t at `at`, where there is room for 16 more than those; gives
+  # the place after them. Up to 16 bytes are copied as in dxcat.
   print("dxput:")
   print(" mov 8(%rsi),%rdx")
   print(" mov (%rsi),%r8")
   print(" lea (%rdi,%rdx),%rax")
+  print(" cmp $16,%rdx")
+  print(" ja 3f")
+  print(" test %rdx,%rdx")
+  print(" jz 9f")
+  print(" mov %r8,%r10")
+  print(" and $4095,%r10d")
+  print(" cmp $4080,%r10d")
+  print(" ja 1f")
+  print(" mov (%r8),%r10")
+  print(" mov 8(%r8),%r11")
+  print(" mov %r10,(%rdi)")
+  print(" mov %r11,8(%rdi)")
+  print(" ret")
+  print("1:")
   print(" cmp $8,%rdx")
   print(" jb 2f")
   print(" cmp $16,%rdx")
