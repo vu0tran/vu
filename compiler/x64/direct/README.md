@@ -1,0 +1,72 @@
+# Direct Vu x86-64 backend
+
+Experimental Linux x86-64 build of vknip. The compiler and application source
+revision is vu0tran/vu at 9490781726d809729b27436195c01710c3909f66. Start with [HANDOFF.md](HANDOFF.md) for the active performance targets.
+The normal Vu driver is unchanged.
+
+## Implementation
+
+* front.sh builds a private copy of the Vu checker with expression type
+  retention enabled. front.vu calls the stock checker with C output off and
+  writes a checked tree in preorder. The normal checker still contains logic
+  shared with the stock C generator.
+* emit.vu reads those trees. It builds function, field and enum tables and emits
+  GNU x86-64 assembly directly. It implements the calling convention, control
+  flow, closures, worker thunks, record layout, vector specialization, string
+  comparisons, byte classification, stack-slot reuse and register promotion.
+* support.vu implements ordered hash tables, lists, stable sorting and typed
+  JSON conversions. The direct emitter recognizes its word operations as
+  intrinsics. Their declarations in support.vu are for the checker.
+* build.sh compiles both Vu inputs from source on every invocation and runs
+  GNU as. In parallel, runtime.sh builds the existing handwritten runtime and
+  FFI sources with GCC and exports local symbols with GNU objcopy. GCC drives
+  the final system link. There is no generated application C, LLVM IR, bitcode,
+  C++ reader or LLVM fallback. The compiler bootstrap still uses stock vuc,
+  which normally relies on a C compiler.
+* The experiment
+  uses the System V ABI, GNU binutils, Linux TLS and non-PIE linking.
+
+## Reproduce
+
+Use a clean checkout of the revision above on Linux x86-64 with GCC, GNU
+binutils and Python 3. Run the first shell script below once to build the compiler tools. The script bootstraps
+compiler/vuc from the checkout if needed.
+
+```sh
+d=compiler/x64/direct
+sh "$d/front.sh"
+sh "$d/smoke.sh"
+sh "$d/build.sh" /tmp/vknip-native
+/tmp/vknip-native --version
+```
+
+For the LLVM comparison, use stock vuc with Clang 19 on PATH and provide
+the unpacked npm package pdf-lib 1.17.1 including its published sources,
+declarations and JavaScript. Omit the last option to run just the generated
+projects. Use disposable output paths.
+
+```sh
+d=compiler/x64/direct
+CC=clang-19 python3 "$d/measure.py" llvm -o /tmp/vknip-llvm
+python3 "$d/measure.py" native --runs 5 -o /tmp/vknip-native
+python3 "$d/check.py" /tmp/vknip-native /tmp/vknip-llvm
+python3 "$d/bench.py" /tmp/vknip-native /tmp/vknip-llvm --runs 21 --pdf-lib /path/to/pdf-lib
+```
+
+## Limits
+
+Use trusted inputs and disposable projects for testing. This is a prototype
+for this source tree. It is not a general-purpose replacement for vuc.
+The build driver lists vknip's three C dependencies explicitly. Support for
+external signatures, enum payloads, JSON descriptors, exceptions, defaults,
+numerical conversions and collection operations covers a subset of Vu.
+The emitter has its own pointer-based value representation. It does not yet
+fully enforce Vu's copy, lifetime, aliasing, overflow and bounds semantics.
+Some invalid operations abort. Unsupported programs may miscompile.
+
+The native allocator uses thread-local, process-lifetime arenas. Repeated
+work can accumulate memory, including temporary strings and containers.
+Avoid watch mode, very large workspaces and file-changing modes such as
+--fix. The tests cover reports, selected errors, cache interoperability
+and a separate language smoke test. They do not establish full compatibility.
+See RESULTS.md and measurements for timing details.

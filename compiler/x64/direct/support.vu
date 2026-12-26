@@ -1,0 +1,175 @@
+# Word operations are intrinsics in the native emitter.
+fn dxload(p,i: Int) -> Int: return 0
+fn dxstore(p,i,x: Int): return
+fn dxnew(n: Int) -> Int: return 0
+fn dxcopy(p,q,n: Int): return
+fn dxhash(x: Int) -> Int: return 0
+fn dxequal(x,y: Int) -> Bool: return false
+fn dxcat(x,y: Int): return
+fn dxcmp(f,x,y: Int) -> Bool: return false
+fn dxreserve(p,n: Int):
+  if n <= dxload(p,2): return
+  let cap = max(n,max(4,dxload(p,2)*2))
+  let a = dxnew(cap)
+  let size = max(dxload(p,1),dxload(p,2))
+  if size > 0: dxcopy(a,dxload(p,0),size)
+  dxstore(p,0,a)
+  dxstore(p,2,cap)
+
+fn dxpush(p,x: Int):
+  let n = dxload(p,1)
+  dxreserve(p,n+1)
+  dxstore(dxload(p,0),n,x)
+  dxstore(p,1,n+1)
+
+fn dxslice(p,i,j: Int) -> Int:
+  let q = dxnew(3)
+  dxstore(q,0,dxload(p,0)+8*i)
+  dxstore(q,1,j-i)
+  return q
+
+fn dxappend(p,q: Int):
+  let n = dxload(p,1)
+  let m = dxload(q,1)
+  dxreserve(p,n+m)
+  if m > 0: dxcopy(dxload(p,0)+8*n,dxload(q,0),m)
+  dxstore(p,1,n+m)
+
+fn dxjoin(sep,p: Int) -> Int:
+  let s = dxnew(3)
+  for i in 0..dxload(p,1):
+    if i > 0: dxcat(s,sep)
+    dxcat(s,dxload(dxload(p,0),i))
+  return s
+
+# Ordered hash map. Each entry holds key, value, hash and next index + 1.
+fn dxentry(p,key,strings,put: Int) -> Int:
+  let h = dxhash(key) if strings != 0 else key
+  var cap = dxload(p,2)
+  var slots = dxload(p,3)
+  var a = dxload(p,0)
+  if cap > 0:
+    var link = dxload(slots,h & (cap-1))
+    while link != 0:
+      let pos = a+(link-1)*32
+      if dxload(pos,2) == h and (strings == 0 or dxequal(dxload(pos,0),key)):
+        return pos+8
+      link = dxload(pos,3)
+  if put == 0: return 0
+  let n = dxload(p,1)
+  if n >= cap:
+    cap = max(4,cap*2)
+    slots = dxnew(cap)
+    a = dxnew(cap*4)
+    if n > 0: dxcopy(a,dxload(p,0),n*4)
+    for i in 0..n:
+      let j = dxload(a,i*4+2) & (cap-1)
+      dxstore(a,i*4+3,dxload(slots,j))
+      dxstore(slots,j,i+1)
+    dxstore(p,0,a)
+    dxstore(p,2,cap)
+    dxstore(p,3,slots)
+  let j = h & (cap-1)
+  dxstore(a,n*4,key)
+  dxstore(a,n*4+2,h)
+  dxstore(a,n*4+3,dxload(slots,j))
+  dxstore(slots,j,n+1)
+  dxstore(p,1,n+1)
+  return a+n*32+8
+
+fn dxsort(p,f: Int):
+  let a = dxload(p,0)
+  let n = dxload(p,1)
+  if n < 2: return
+  let buf = dxnew(n)
+  var span = 1
+  while span < n:
+    var lo = 0
+    while lo < n:
+      let mid = min(lo+span,n)
+      let hi = min(mid+span,n)
+      var i = lo
+      var j = mid
+      for k in lo..hi:
+        if j < hi and (i >= mid or dxcmp(f,dxload(a,j),dxload(a,i))):
+          dxstore(buf,k,dxload(a,j))
+          j += 1
+        else:
+          dxstore(buf,k,dxload(a,i))
+          i += 1
+      lo = hi
+    dxcopy(a,buf,n)
+    span *= 2
+
+fn main(): return
+
+fn dxhas(p,x,s: Int) -> Bool:
+  for i in 0..dxload(p,1):
+    let y = dxload(dxload(p,0),i)
+    if (dxequal(x,y) if s != 0 else x == y): return true
+  return false
+
+fn dxremove(p,x,s:Int) -> Bool:
+  let cell = dxentry(p,x,s,0)
+  if cell == 0: return false
+  let a = dxload(p,0)
+  let n = dxload(p,1)
+  dxstore(p,1,0)
+  dxstore(p,2,0)
+  for i in 0..n:
+    if a+32*i+8 != cell:
+      let dest = dxentry(p,dxload(a,4*i),s,1)
+      dxstore(dest,0,dxload(a,4*i+1))
+  return true
+
+fn dxflat(p:Int) -> Int:
+  let a = dxnew(3*dxload(p,1))
+  for i in 0..dxload(p,1):
+    dxcopy(a+24*i,dxload(dxload(p,0),i),3)
+  return a
+
+fn dxrepeat(p,n:Int)->Int:
+  let r=dxnew(3)
+  dxreserve(r,n*dxload(p,1))
+  for i in 0..n: dxappend(r,p)
+  return r
+
+# Convert a record tree to and from std/json.Value. A descriptor is a tag
+# followed by the element descriptor, or field count and (name,type) pairs.
+fn dxencode(desc,v:Int)->Int:
+  let tag=dxload(desc,0)
+  let node=dxnew(2)
+  dxstore(node,0,tag)
+  if tag==5:
+    let items=dxnew(3)
+    let elem=dxload(desc,1)
+    for i in 0..dxload(v,1):
+      dxpush(items,dxencode(elem,dxload(dxload(v,0),i)))
+    dxstore(node,1,items)
+  elif tag==6:
+    let fields=dxnew(4)
+    for i in 0..dxload(desc,1):
+      let key=dxload(desc,2+i*2)
+      let elem=dxload(desc,3+i*2)
+      dxstore(dxentry(fields,key,1,1),0,dxencode(elem,dxload(v,i)))
+    dxstore(node,1,fields)
+  else: dxstore(node,1,v)
+  return node
+
+fn dxdecode(desc,node:Int) -> Int throws:
+  let tag=dxload(desc,0)
+  if tag!=dxload(node,0): fail "wrong JSON type"
+  let v=dxload(node,1)
+  if tag==5:
+    let a=dxnew(3)
+    for i in 0..dxload(v,1):
+      dxpush(a,dxdecode(dxload(desc,1),dxload(dxload(v,0),i))?)
+    return a
+  if tag==6:
+    let r=dxnew(dxload(desc,1))
+    for i in 0..dxload(desc,1):
+      let field=dxentry(v,dxload(desc,2+i*2),1,0)
+      if field==0: fail "missing JSON field"
+      dxstore(r,i,dxdecode(dxload(desc,3+i*2),dxload(field,0))?)
+    return r
+  return v

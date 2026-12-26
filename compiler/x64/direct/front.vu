@@ -1,0 +1,28 @@
+# Output the checked tree in pre-order. Text fields are hex-encoded so any
+# byte string including newlines can be represented without quoting.
+fn tree_line(n: Node, types: {Int: Str}, var buf: Str):
+  let t = types.get(n.id, "")
+  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {n.op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(n.names).hex() + "\n"
+  for kid in n.kids: tree_line(kid, types, &buf)
+
+fn main(fs: Fs, os: Os) throws:
+  let av = args()
+  if av.len == 2 and av[1] == "--version":
+    print("Vu x64 experimental")
+    return
+  if av.len != 2: fail "usage: vux file.vu"
+  let path = av[1]
+  let raw = fs.read(path)?
+  let src = replace_all(raw, "\r\n", "\n")
+  let ctx = Ctx(path + "", split_lines(src), false)
+  var par_used = false
+  var links: [Str] = []
+  var ext = false
+  var rep = ""
+  var items: [Node] = []
+  var tables: [G] = []
+  let unused = compile_source(fs, ctx, src, &par_used, &links, &ext, std_dir(os), [], {}, false, &rep, false, "", false, "", true, false, false, false, true, true, false, false, os, false, false, false, 0.0, IncOpts({}, "", "", ""), &items, &tables)
+  for it in items:
+    var buf = ""
+    tree_line(it, tables[0].ety, &buf)
+    write(buf)
