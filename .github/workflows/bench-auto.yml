@@ -1,0 +1,48 @@
+# The programs the compiler was not tuned on (bench/automatic/survey.py), this commit's compiler against
+# others and Rust, on Linux x86-64 and ARM64: run times, instructions and where they go. Run by hand, or
+# by a push to a bench-auto-* branch, whose bench/automatic/survey.txt names what to compare:
+# lines of LABEL=COMMIT, then `trials N` and `only NAME...`. Compare within one run, not across runs.
+name: bench-auto
+on:
+  push:
+    branches: ["bench-auto-*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bench-auto-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  survey:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - name: Tools
+        run: sudo apt-get update -q >/dev/null 2>&1; sudo apt-get install -y -q valgrind clang libomp-dev 2>&1 | tail -1
+      - name: Compilers, from their seeds
+        run: |
+          cfg=bench/automatic/survey.txt; args=""
+          for l in $(grep '=' $cfg); do
+            git worktree add --detach "$RUNNER_TEMP/${l%%=*}" "${l#*=}" >/dev/null
+            (cd "$RUNNER_TEMP/${l%%=*}" && ./vu version)
+            args="$args ${l%%=*}=$RUNNER_TEMP/${l%%=*}"
+          done
+          echo "ARGS=$args" >> "$GITHUB_ENV"
+          echo "TRIALS=$(sed -n 's/^trials //p' $cfg)" >> "$GITHUB_ENV"
+          echo "SURVEY_ONLY=$(sed -n 's/^only //p' $cfg)" >> "$GITHUB_ENV"
+          nproc; lscpu | grep -m1 'Model name'; rustc --version; clang --version | head -1
+      - name: Measure
+        run: python3 bench/automatic/survey.py "$RUNNER_TEMP/survey" "${TRIALS:-9}" $ARGS | tee -a "$GITHUB_STEP_SUMMARY"; exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: survey-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/survey/survey.json
+            ${{ runner.temp }}/survey/*.txt
