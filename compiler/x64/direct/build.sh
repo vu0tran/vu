@@ -17,8 +17,15 @@ lib=$!
 # analyze_tc's temporaries (parser, syntax tree, walker state) live in a scratch region: only its
 # result and the clock samples leave it. kw is the caller's own map: the parser swaps it out and
 # back without adding to it.
-"${VU_X64_EMIT:-$d/emit}" "$w/support" "$w/program" \
+arm=
+case ${VU_TARGET:-$(uname -m)} in aarch64|arm64) arm=--arm64;; esac
+x=${VU_X64_CROSS:-}
+"${VU_X64_EMIT:-$d/emit}" "$w/support" "$w/program" $arm \
   extract__analyze_tc:kw=keep,t=ast__new_ast,tm=out >"$w/app.s"
-as --64 "$w/app.s" -o "$w/app.o"
+if [ -n "$arm" ]; then
+  "${VU_X64_ARM64:-$d/arm64}" "$w/app.s" >"$w/arm.s"
+  mv "$w/arm.s" "$w/app.s"
+fi
+"${x}as" "$w/app.s" -o "$w/app.o"
 wait "$lib"
-gcc -no-pie -Wl,--gc-sections $wrap "$w/app.o" "$libo" -lm -pthread -o "$out"
+"${x}gcc" -no-pie -Wl,--gc-sections $wrap "$w/app.o" "$libo" -lm -pthread -o "$out"

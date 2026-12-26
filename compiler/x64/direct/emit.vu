@@ -77,6 +77,7 @@ type B:
   moves: [Str] = []   # and that it names once: passing one gives it away, no copy needed
   copied: Bool = false  # the let about to be emitted needs a copy of its struct
   cell: Str = ""      # the slot holding the address in a map the assignment just emitted wrote to
+  arm: Bool = false   # arm64.vu reads this next: the few places where the machines' calls differ
   peek: Bool = false  # the text slice about to be emitted is only compared
   view: Bool = false  # the slice about to be emitted may share its source's storage
   inl: Bool = false   # the call just emitted was expanded, and dropped what it changed itself
@@ -117,13 +118,14 @@ fn reg(i: Int) -> Str:
 fn call(var b: B, dest: Str, p: [Str]):
   var i = p.len
   let extra = max(0, i - 6)
-  if extra % 2 == 1: b.code += " sub $8,%rsp\n"
+  if extra % 2 == 1 and not b.arm: b.code += " sub $8,%rsp\n"
   while i > 6:
     i -= 1
     b.code += " pushq " + p[i] + "\n"
   for j in 0..i: b.code += " mov " + p[j] + "," + reg(j) + "\n"
   b.code += " call " + dest + "\n"
-  if extra > 0: b.code += " add ${(extra + 1) / 2 * 16},%rsp\n"
+  # (a push takes 16 bytes on ARM64: arm64.vu)
+  if extra > 0: b.code += " add ${extra * 16 if b.arm else (extra + 1) / 2 * 16},%rsp\n"
 
 fn literal(var b: B, s: Str) -> Str:
   let old = b.lits.get(s, "")
@@ -1119,7 +1121,7 @@ fn sret(var b:B,name:Str,p:[Str]):
   let out = alloc(&b,3)
   var args1 = [out+""]
   for x in p: args1.push(x+"")
-  call(&b,name,args1)
+  call(&b,("sret:" if b.arm else "")+name,args1)
 
 fn splitloop(var b:B,x:Str,y:Str,chars:Bool):
   b.code+=" mov {x},%rcx\n"
@@ -1633,7 +1635,8 @@ fn invoke1(g:Info,var b:B,e:N):
     if p.len>0: drop_temp(g,&b,e.c[1].c[0],x,false)
   elif n=="args": call(&b,"dxargs",[])
   elif n=="arg":
-    if e.t=="Str":
+    if e.t=="Str" and b.arm: sret(&b,"vu_arg_str",[x,y])
+    elif e.t=="Str":
       # vu_arg_str takes its default by value
       let out=alloc(&b,3)
       b.code+=" sub $32,%rsp\n mov {y},%rax\n"
@@ -2074,6 +2077,7 @@ fn closure(g:Info,var b:B,e:N):
   var sub = B()
   sub.func=b.func+""
   sub.leak=b.leak
+  sub.arm=b.arm
   swap(&sub.lits,&b.lits)
   let out = alloc(&b,b.locals.len+1)
   b.code += " movq ${label},(%rax)\n"
@@ -2105,7 +2109,7 @@ fn closure(g:Info,var b:B,e:N):
 # Runtime thunks and the process-lifetime, per-thread bump allocator.
 # emit.vu writes GNU as syntax directly. The standard Vu runtime and the
 # program's handwritten FFI use the platform ABI.
-fn prelude():
+fn prelude(arm:Bool):
   print(".section .tbss,\"awT\",@nobits")
   print(".balign 8")
   print("dxptr: .quad 0")
@@ -2327,28 +2331,36 @@ fn prelude():
   print(" mov 8(%rdi),%rdx")
   print(" mov (%rdi),%rcx")
   print(" mov %rsi,%rax")
+  print(" movabs $-9187201950435737472,%r8")
   print("1:")
   print(" lea 16(%rax),%rsi")
   print(" cmp %rdx,%rsi")
   print(" ja 3f")
-  print(" movdqu (%rcx,%rax),%xmm0")
-  print(" pmovmskb %xmm0,%edi")
-  print(" test %edi,%edi")
+  print(" mov (%rcx,%rax),%rdi")
+  print(" mov 8(%rcx,%rax),%r9")
+  print(" or %rdi,%r9")
+  print(" test %r8,%r9")
   print(" jnz 2f")
   print(" mov %rsi,%rax")
   print(" jmp 1b")
   print("2:")
-  print(" bsf %edi,%edi")
+  print(" and %r8,%rdi")
+  print(" jz 4f")
+  print(" bsf %rdi,%rdi")
+  print(" shr $3,%rdi")
   print(" add %rdi,%rax")
   print(" ret")
+  print("4:")
+  print(" add $8,%rax")
   print("3:")
   print(" cmp %rdx,%rax")
-  print(" jae 4f")
-  print(" cmpb $0,(%rcx,%rax)")
-  print(" js 4f")
+  print(" jae 5f")
+  print(" movzbl (%rcx,%rax),%edi")
+  print(" cmp $128,%edi")
+  print(" jae 5f")
   print(" inc %rax")
   print(" jmp 3b")
-  print("4:")
+  print("5:")
   print(" ret")
   print("Vdxequal:")
   print(" mov 8(%rdi),%rdx")
@@ -2747,7 +2759,7 @@ fn prelude():
   print(" call dxalloc")
   print(" pop %rsi")
   print(" mov %rax,%rdi")
-  print(" jmp vu_str_copy")
+  print(" jmp "+("sret:" if arm else "")+"vu_str_copy")
   print("dxargs:")
   print(" push %rbx")
   print(" push %r12")
@@ -2766,7 +2778,7 @@ fn prelude():
   print(" call dxalloc")
   print(" mov %rax,%rdi")
   print(" mov (%r13,%r12,8),%rsi")
-  print(" call vu_str_from_c")
+  print(" call "+("sret:" if arm else "")+"vu_str_from_c")
   print(" mov %rax,%rsi")
   print(" mov %rbx,%rdi")
   print(" call Vdxpush")
@@ -3113,9 +3125,10 @@ fn region_runtime():
 # caller's, which the function leaves holding what it held, growing nothing in it). The result is deep-copied
 # out. The function must not keep anything else alive: it is named on the command line by someone
 # who has checked that.
-fn scoped(g: Info, f: N, spec: {Str: Str}):
+fn scoped(g: Info, f: N, spec: {Str: Str}, arm: Bool):
   if f.a or f.ret == "~void": panic("cannot scope {f.n}")
   var b = B()
+  b.arm = arm
   b.id = 900000000
   let params = f.c[0].c
   var slots: [Str] = []
@@ -3194,7 +3207,11 @@ fn loadtree(var g:Info,src:Str,support:Bool):
     g.items.push(e)
 
 fn main(fs:Fs) throws:
-  let av=args()
+  var av:[Str]=[]
+  var arm=false
+  for x in args():
+    if x=="--arm64": arm=true
+    else: av.push(x+"")
   if av.len==2 and av[1]=="--version":
     print("Vu x64 direct emitter (experimental)")
     return
@@ -3202,7 +3219,7 @@ fn main(fs:Fs) throws:
   var g=Info()
   loadtree(&g,fs.read(av[1])?,true)
   loadtree(&g,fs.read(av[2])?,false)
-  prelude()
+  prelude(arm)
   var scopes: {Str: {Str: Str}} = {}
   for i in 3..av.len:
     let parts = av[i].split(":")
@@ -3224,6 +3241,7 @@ fn main(fs:Fs) throws:
     var b=B()
     b.id=id
     b.func=f.n+""
+    b.arm=arm
     swap(&b.lits,&lits)
     b.leak=f.n in g.scratch
     b.status=fallible(f)
@@ -3241,7 +3259,7 @@ fn main(fs:Fs) throws:
     var suffix="_slow" if f.n=="dxpush" or f.n=="dxrepeat" else ""
     if f.n in scopes:
       suffix="_body"
-      scoped(g,f,scopes[f.n])
+      scoped(g,f,scopes[f.n],arm)
     write(body(b,"V"+f.n+suffix))
   var todo:[Str]=[]
   var made:{Str:Int}={}

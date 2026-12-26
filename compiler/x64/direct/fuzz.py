@@ -479,17 +479,23 @@ def repair(lines, tmp, prefix):
         else: lines[at] = pad + "acc = (acc * 7) & 65535"
     return None
 
+ARM = dev.ARM   # --arm64 sets it on another machine, where qemu runs the programs
+
 def native(tree, out, tmp, lib, support):
+    cross = dev.CROSS if ARM else ""
     with open(tmp / "app.s", "w") as f:
-        e = subprocess.run([os.environ.get("EMIT") or dev.emitter(True), support, tree],
+        e = subprocess.run([os.environ.get("EMIT") or dev.emitter(True), support, tree] + ["--arm64"] * ARM,
                            stdout=f, stderr=subprocess.PIPE, timeout=60)
     if e.returncode: return e.stderr.decode()
-    subprocess.run(["as", "--64", tmp / "app.s", "-o", tmp / "app.o"], check=True, timeout=60)
-    subprocess.run(["gcc", "-no-pie", "-Wl,--gc-sections", WRAP, tmp / "app.o", lib, "-lm", "-pthread",
+    if ARM:
+        with open(tmp / "arm.s", "w") as f: subprocess.run([dev.lowering(), tmp / "app.s"], stdout=f, check=True)
+        os.replace(tmp / "arm.s", tmp / "app.s")
+    subprocess.run([cross + "as", tmp / "app.s", "-o", tmp / "app.o"], check=True, timeout=60)
+    subprocess.run([cross + "gcc", "-no-pie", WRAP, tmp / "app.o", lib, "-lm", "-pthread",
                     "-o", out], check=True, timeout=60)
 
-def run(binary, arg):
-    try: r = subprocess.run([binary, str(arg)], capture_output=True, timeout=10)
+def run(binary, arg, emulate=False):
+    try: r = subprocess.run(["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"] * emulate + [binary, str(arg)], capture_output=True, timeout=10)
     except subprocess.TimeoutExpired: return "timeout", b"", b""
     return r.returncode, r.stdout, r.stderr
 
@@ -501,14 +507,17 @@ def main():
     ap.add_argument("--known", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--keep", default="/tmp/vu-fuzz")
+    ap.add_argument("--arm64", action="store_true")
     a = ap.parse_args()
+    global ARM
+    ARM = ARM or a.arm64
     keep = Path(a.keep)
     keep.mkdir(parents=True, exist_ok=True)
     total = bad = traps = 0
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         lib, support = tmp / "lib.o", tmp / "support"
-        lib = dev.runtime()
+        lib = dev.runtime(ARM)
         support.write_bytes(subprocess.run([D / "front", D / "support.vu"], env=ENV, check=True,
                                            capture_output=True).stdout)
         for batch in range(a.batches):
@@ -534,7 +543,7 @@ def main():
                                capture_output=True, timeout=300)
             if r.returncode: sys.exit("reference build failed: " + (r.stdout + r.stderr).decode()[:500])
             for c, src in cases.items():
-                x, y = run(tmp / "native", c), run(tmp / "ref", c)
+                x, y = run(tmp / "native", c, ARM and not dev.ARM), run(tmp / "ref", c)
                 total += 1
                 if y[0] == 101 and x[0] in (-6, 134, 101):
                     traps += 1

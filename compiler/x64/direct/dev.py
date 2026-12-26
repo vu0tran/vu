@@ -3,12 +3,14 @@
     dev.py test  [NAME...]   quick emitter; cases/ and the bench programs against stock vuc's output
     dev.py bench [NAME...]   optimized emitter; the bench programs' speed and memory against LLVM
     dev.py vknip             optimized emitter; builds vknip, check.py, paired.py on $PDF_LIB
+    dev.py arm   [NAME...]   test for ARM64 (arm64.vu): natively on an ARM64 machine, else under
+                             qemu-aarch64 with aarch64-linux-gnu-gcc
     dev.py accept            rewrites cases/*.out from stock vuc
 
 NAME is part of a program's path. Kept in ~/.cache/vu-x64: the C runtime's object, stock vuc's
 binaries (clang-19) with their output, each under a hash of what it was made from.
 measure.py doesn't use any of it: a cold build is timed with nothing kept."""
-import hashlib, json, os, statistics as S, subprocess, sys, tempfile, threading, time
+import hashlib, json, os, platform, statistics as S, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 D = Path(__file__).resolve().parent
@@ -45,12 +47,19 @@ def kept(name, make):
         os.replace(tmp, out)
     return out
 
-def runtime():
+ARM = platform.machine() in ("aarch64", "arm64")   # this machine
+CROSS = "" if ARM else "aarch64-linux-gnu-"
+
+def runtime(arm=ARM):
     opt = os.environ.get("VU_RT_OPT", "-O1")
     parts = [*sorted((ROOT / "compiler/rt").glob("*.c")), *sorted((ROOT / "std").glob("*.c")),
              ROOT / "knip/term_glue.c", D / "runtime.sh"]
-    return kept("lib-" + digest(opt, *parts) + ".o",
-                lambda out: subprocess.run(["sh", D / "runtime.sh", out], check=True))
+    return kept("lib-" + digest(opt, arm, *parts) + ".o", lambda out: subprocess.run(
+        ["sh", D / "runtime.sh", out], check=True, env=dict(ENV, VU_X64_CROSS=CROSS if arm else "")))
+
+def lowering():
+    return kept("arm64-" + digest(VUC, D / "arm64.vu"), lambda out: subprocess.run(
+        [VUC, "build", D / "arm64.vu", "-o", out], check=True, stdout=subprocess.DEVNULL))
 
 def emitter(fast):
     """fast: an unoptimized emitter, built in a second or two and about four times slower."""
@@ -68,19 +77,25 @@ def tree_of(src):   # (the checked tree depends on the source and what it import
     parts = [D / "front", *sorted(src.parent.glob("*.vu")), *sorted((ROOT / "std").glob("*.vu"))]
     return kept("tree-" + digest(str(src), *parts), lambda out: out.write_bytes(tree(src)))
 
-def build(emit, src, out):
+def build(emit, src, out, arm=ARM):
     """None, or why the backend refused the program."""
     with tempfile.TemporaryDirectory() as t:
         with open(t + "/a.s", "w") as f:
-            r = subprocess.run([emit, tree_of(D / "support.vu"), tree_of(src)], stdout=f, stderr=subprocess.PIPE)
+            r = subprocess.run([emit, tree_of(D / "support.vu"), tree_of(src)] + ["--arm64"] * arm,
+                               stdout=f, stderr=subprocess.PIPE)
         if r.returncode: return r.stderr.decode().split("\n")[0]
-        subprocess.run(["as", "--64", t + "/a.s", "-o", t + "/a.o"], check=True)
-        subprocess.run(["gcc", "-no-pie", WRAP, t + "/a.o", runtime(), "-lm", "-pthread", "-o", out], check=True)
+        cross = CROSS if arm else ""
+        if arm:
+            with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s"], stdout=f, check=True)
+            os.replace(t + "/b.s", t + "/a.s")
+        subprocess.run([cross + "as", t + "/a.s", "-o", t + "/a.o"], check=True)
+        subprocess.run([cross + "gcc", "-no-pie", WRAP, t + "/a.o", runtime(arm), "-lm", "-pthread", "-o", out], check=True)
 
-def launch(exe, core, cwd):
+def launch(exe, core, cwd, emulate=False):
     with tempfile.TemporaryFile() as o:
         t = time.perf_counter()
-        p = subprocess.Popen(["taskset", "-c", str(core), exe], stdout=o, stderr=subprocess.DEVNULL,
+        how = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"] if emulate else ["taskset", "-c", str(core)]
+        p = subprocess.Popen(how + [exe], stdout=o, stderr=subprocess.DEVNULL,
                              stdin=subprocess.DEVNULL, cwd=cwd)
         _, st, u = os.wait4(p.pid, 0)
         ms = (time.perf_counter() - t) * 1000
@@ -106,24 +121,26 @@ def programs(names):
         for f in files:
             if not names or any(n in f for n in names): yield group, f, ROOT / "bench" / (f + ".vu")
 
-def test(names):
+def test(names, arm=ARM):
     from concurrent.futures import ThreadPoolExecutor   # (not above: a child's peak memory starts at this process's)
-    emit, lib = emitter(True), runtime()
+    emit, lib = emitter(True), runtime(arm)
+    emulate = arm and not ARM
+    if arm: lowering()
     tmp = tempfile.TemporaryDirectory()
     def one(job):
         kind, name, src = job
         exe = Path(tmp.name) / name.replace("/", "_")
-        why = build(emit, src, exe)
+        why = build(emit, src, exe, arm)
         if kind == "case":
             want = src.with_suffix(".out").read_text()
             if why: got = "refused\n"
             else:
-                code, out, _, _ = launch(exe, CORES[-1], src.parent)
+                code, out, _, _ = launch(exe, CORES[-1], src.parent, emulate)
                 # (a failed check aborts here, and exits with 101 and a message in stock vuc)
                 got = "stops\n" if code in (-6, -8, 101) else "exit %d\n" % code + out.decode()
             return None if got == want else (name, want, got)
         if why: return name, "a build", why
-        code, out, _, _ = launch(exe, CORES[-1], src.parent)
+        code, out, _, _ = launch(exe, CORES[-1], src.parent, emulate)
         ref = reference(src)[1]
         return None if (code, digest(out.hex())) == (ref["code"], ref["out"]) else (name, ref, (code, out[:200]))
     jobs = [("case", p.stem, p) for p in sorted((D / "cases").glob("*.vu")) if not names or any(n in p.stem for n in names)]
@@ -173,10 +190,17 @@ def vknip():
     exe = STORE / "vknip-native"
     ref = kept("vknip-llvm-" + digest(VUC, *sorted((ROOT / "knip").glob("*.vu"))), lambda out: subprocess.run(
         [VUC, "build", ROOT / "knip/vknip.vu", "-o", out], check=True, env=dict(ENV, CC="clang-19")))
-    subprocess.run(["sh", D / "build.sh", exe], check=True, env=dict(ENV, VU_X64_LIB=str(runtime()), VU_X64_EMIT=str(emitter(False))))
+    kit = dict(VU_X64_LIB=str(runtime()), VU_X64_EMIT=str(emitter(False)))
+    if ARM: kit["VU_X64_ARM64"] = str(lowering())
+    subprocess.run(["sh", D / "build.sh", exe], check=True, env=dict(ENV, **kit))
     bad = subprocess.run([sys.executable, D / "check.py", exe, ref]).returncode
     if not bad and "PDF_LIB" in os.environ:
         bad = subprocess.run([sys.executable, D / "paired.py", os.environ["PDF_LIB"], ref, exe]).returncode
+    if not bad:
+        from bench import project
+        with tempfile.TemporaryDirectory() as t:   # (the larger generated project: 1,002 files)
+            project(Path(t), 1000)
+            bad = subprocess.run([sys.executable, D / "paired.py", t, ref, exe]).returncode
     return bad
 
 def accept():
@@ -191,5 +215,5 @@ def accept():
 if __name__ == "__main__":
     what, names = sys.argv[1] if len(sys.argv) > 1 else "test", sys.argv[2:]
     if what == "bench" and names[:1] == ["--save"]: sys.exit(bench([], names[1]))
-    if what not in ("test", "bench", "vknip", "accept"): sys.exit(__doc__)
-    sys.exit({"test": lambda: test(names), "bench": lambda: bench(names), "vknip": vknip, "accept": accept}[what]())
+    if what not in ("test", "bench", "vknip", "arm", "accept"): sys.exit(__doc__)
+    sys.exit({"test": lambda: test(names), "bench": lambda: bench(names), "vknip": vknip, "arm": lambda: test(names, True), "accept": accept}[what]())

@@ -12,3 +12,4 @@ cat c1_front.vu c2_types.vu "$w/expr" c3b_calls.vu c4*.vu "$w/driver" c6_pkg.vu 
 VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build "$w/front.vu" -o "$d/front"
 ./vuc build "$d/emit.vu" -o "$d/emit"
 "$d/emit" --version
+./vuc build "$d/arm64.vu" -o "$d/arm64"
