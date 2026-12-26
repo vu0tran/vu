@@ -70,6 +70,10 @@ jobs:
     env:
       GATE_SUITES: ${{ matrix.suites }}
       GATE_NO_SKIPS: '1'
+      # (a targeted test's run: 60 s, not the 20 of a quiet machine. A part's cores are all in use, and
+      # 465, which recurses until the stack ends under the sanitizers, 10 s alone, took over 20 beside
+      # four workers and three suites. The limit is there to end a hang, which 60 s still does.)
+      VU_TARGETED_TIMEOUT: '60'
       # each test's seconds, for tests/shard_times (tools/shard_times.py RUN reads the artifacts)
       VU_SHARD_LOG: /tmp/vu-shard-log
     steps:
