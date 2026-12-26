@@ -53,7 +53,9 @@ def base_compiler(ref):
 def signature(vuc, path, mode, work):
     """What the compiler makes of a test: its exit status, what it says, and the C."""
     c = os.path.join(work, hashlib.md5((vuc + path + mode).encode()).hexdigest())
-    r = subprocess.run([vuc, "build", path] + MODES[mode] + ["--emit-c", c + ".c", "-o", c + ".bin"],
+    # (named from its own folder: what the compiler says and writes then doesn't depend on where the
+    # repository is, and what the base compiler made of a file can be kept by the file's bytes alone)
+    r = subprocess.run([vuc, "build", os.path.basename(path)] + MODES[mode] + ["--emit-c", c + ".c", "-o", c + ".bin"],
                        env=dict(os.environ, CC="true", VU_CACHE=""), capture_output=True, cwd=os.path.dirname(path))
     h = hashlib.sha256(b"%d\n" % r.returncode + r.stdout + r.stderr)
     try:
