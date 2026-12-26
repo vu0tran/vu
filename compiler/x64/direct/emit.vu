@@ -2062,7 +2062,7 @@ fn params(var b:B,p:N):
     let slot = bind(&b,x.n,x.ty,x.a)
 
 fn body(b:B,label:Str)->Str:
-  let r=regalloc.run(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n",".L"+label.replace(".",""))
+  let r=regalloc.run(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n",".L"+label.replace(".",""),b.arm)
   return ".text\n.balign 16\n{label}:\n push %rbp\n mov %rsp,%rbp\n sub ${r.frame},%rsp\n"+r.code+b.aux+".data\n"+b.data+r.data
 
 fn uses(e:N,name:Str)->Bool:

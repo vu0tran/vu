@@ -45,6 +45,19 @@ jobs:
           set -o pipefail
           for i in 1 2 3; do s=$(python3 -c 'import time;print(time.time())'); sh $D/build.sh /tmp/v$i; python3 -c "import time;print('cold build %.2f s' % (time.time()-$s))"; done 2>&1 | tee /tmp/vknip.txt
           python3 $D/dev.py vknip 2>&1 | tee -a /tmp/vknip.txt
+      - name: Where vknip's time goes
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          sudo apt-get install -qy "linux-tools-$(uname -r)" >/dev/null
+          cd "$PDF_LIB"
+          export VKNIP_COMPAT=6.44 VU_REQUIRE_UPSTREAM=0
+          for b in ~/.cache/vu-x64/vknip-llvm-* ~/.cache/vu-x64/vknip-native; do
+            # shellcheck disable=SC2016
+            sudo -E perf record -q -F 4000 -o /tmp/p.data -- sh -c 'for i in $(seq 60); do "$0" --reporter json >/dev/null; done' "$b" 2>/dev/null || true
+            echo "== $b"
+            sudo perf report -i /tmp/p.data --stdio --no-children -s symbol 2>/dev/null | grep -v '^#' | grep . | head -45
+          done
       - name: Other programs against LLVM
         run: set -o pipefail; python3 $D/dev.py bench 2>&1 | tee /tmp/bench.txt
       - name: Summary

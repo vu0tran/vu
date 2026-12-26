@@ -7,7 +7,8 @@
 # address is taken (lea) stays in a stack slot of its own. Then copies through %rax and %rcx that
 # the allocation made redundant are removed.
 
-# Registers: 0..13 in this order; 14 up are slots. rbp and rsp are never allocated.
+# Registers: 0..19 in this order; 20 up are slots. rbp and rsp are never allocated. x86-64 has the
+# first 14. ARM64 (arm64.vu) has six more, called r16 to r21: four a call keeps, two it doesn't.
 const RAX = 0
 const RCX = 1
 const RDX = 2
@@ -16,7 +17,9 @@ const RDI = 4
 const R8 = 5
 const R10 = 7
 const FIRST_SAVED = 9
-const NREG = 14
+const X86 = 14
+const LAST_SAVED = 17
+const NREG = 20
 const BYDEG = 60
 
 type Ins:
@@ -33,7 +36,7 @@ type Vars:
   names: [Str] = []
 
 fn reg_name(r: Int) -> Str:
-  let names = ["%rax","%rcx","%rdx","%rsi","%rdi","%r8","%r9","%r10","%r11","%rbx","%r12","%r13","%r14","%r15"]
+  let names = ["%rax","%rcx","%rdx","%rsi","%rdi","%r8","%r9","%r10","%r11","%rbx","%r12","%r13","%r14","%r15","%r16","%r17","%r18","%r19","%r20","%r21"]
   return names[r] + ""
 
 fn reg_id(s: Str) -> Int:
@@ -52,6 +55,12 @@ fn reg_id(s: Str) -> Int:
     "%r13", "%r13d": return 11
     "%r14", "%r14d": return 12
     "%r15", "%r15d": return 13
+    "%r16": return 14
+    "%r17": return 15
+    "%r18": return 16
+    "%r19": return 17
+    "%r20": return 18
+    "%r21": return 19
     _: return -1
 
 fn is_slot(s: Str) -> Bool:
@@ -167,6 +176,7 @@ fn classify(var v: Vars, var x: Ins):
   elif op == "call":
     read_operand(&v, x.a if x.a.startswith("*") else "", &u)
     for r in 0..FIRST_SAVED: d.push(r)
+    for r in LAST_SAVED + 1..NREG: d.push(r)
   elif op == "ret":
     u.push(RAX)
     u.push(RDX)
@@ -696,7 +706,7 @@ fn render(x: Ins) -> Str:
   # a small constant: the 32-bit move clears the rest
   if (x.op == "mov" or x.op == "movq") and x.a.len < 11 and x.a[0] == '$' and x.a[1] >= '0' and x.a[1] <= '9' and x.b[0] == '%':
     let r = reg_id(x.b)
-    if r >= 0: return " mov {x.a},{["%eax","%ecx","%edx","%esi","%edi","%r8d","%r9d","%r10d","%r11d","%ebx","%r12d","%r13d","%r14d","%r15d"][r]}\n"
+    if r >= 0: return " mov {x.a},{["%eax","%ecx","%edx","%esi","%edi","%r8d","%r9d","%r10d","%r11d","%ebx","%r12d","%r13d","%r14d","%r15d"][r] if r < X86 else x.b}\n"
   if x.b == "": return " {x.op} {x.a}\n"
   return " {x.op} {x.a},{x.b}\n"
 
@@ -717,7 +727,7 @@ fn refresh(var code: [Ins]):
     code[i].defs = d
   call_uses(&code)
 
-fn run(text: Str, name: Str) -> Result:
+fn run(text: Str, name: Str, arm: Bool) -> Result:
   var code: [Ins] = []
   for line in text.split("\n"):
     let x = parse_line(line)
@@ -803,7 +813,8 @@ fn run(text: Str, name: Str) -> Result:
   else: order.sort(key: fn(i) => 0 - weight[i])
   var color: [Int] = [-1] * nv
   for r in 0..NREG: color[r] = r
-  let caller = [8, 7, 6, 5, 3, 4, 2, 1, 0]
+  let caller = [19, 18, 8, 7, 6, 5, 3, 4, 2, 1, 0] if arm else [8, 7, 6, 5, 3, 4, 2, 1, 0]
+  let last = LAST_SAVED + 1 if arm else X86
   var used: [Bool] = [false] * NREG
   var spilled: [Int] = []
   for x in order:
@@ -815,7 +826,7 @@ fn run(text: Str, name: Str) -> Result:
     var pick = -1
     for h in hint[x]:
       let c = color[h]
-      if c >= 0 and c < NREG and not busy[c] and (c < FIRST_SAVED or used[c] or crosses[x]):
+      if c >= 0 and c < NREG and not busy[c] and (c < FIRST_SAVED or c > LAST_SAVED or used[c] or crosses[x]):
         pick = c
         break
     if pick < 0:
@@ -824,7 +835,7 @@ fn run(text: Str, name: Str) -> Result:
           pick = r
           break
     if pick < 0:
-      for r in FIRST_SAVED..NREG:
+      for r in FIRST_SAVED..last:
         # (saving a register for one or two uses costs what it saves)
         if not busy[r] and (used[r] or weight[x] > 2):
           pick = r
@@ -835,7 +846,7 @@ fn run(text: Str, name: Str) -> Result:
       used[pick] = true
   # stack slots: the saved registers first, then slots shared by variables that don't interfere
   var saved: [Int] = []
-  for r in FIRST_SAVED..NREG:
+  for r in FIRST_SAVED..last:
     if used[r]: saved.push(r)
   var place: [Int] = [-1] * nv
   var nslots = 0

@@ -8,6 +8,8 @@
 #   rax                     x9         a result (a C function's x0 is moved there after the call)
 #   r10 r11                 x10 x11
 #   rbx r12 r13 r14 r15     x19 to x23 kept across calls, as C keeps them
+#   r16 to r19              x24 to x27 the same (names of this machine's own: regalloc.vu)
+#   r20 r21                 x6 x7
 #   rbp rsp                 x29 sp
 #   %fs                     x28        the thread's variables (the prelude's .tbss section)
 #
@@ -24,6 +26,8 @@ type L:
   framed: Bool = false  # inside a function with a frame, which has saved the return address
   regs: {Str: Str} = {} # an x86 register's name -> its number here, and w for a narrow one
   n: Int = 0
+  fails: Bool = false   # .Lf{nf}, the jump to .Lbounds, is wanted at the end of this stretch of code
+  nf: Int = 0
   mac: Bool = false
   tls: {Str: Int} = {}  # a thread variable's place in the block x28 points at
   size: Int = -1        # the block's size so far, while its section is read
@@ -32,10 +36,10 @@ fn put(var l: L, s: Str): l.out.push(" " + s + "\n")
 
 fn registers() -> {Str: Str}:
   var m: {Str: Str} = {}
-  let wide = ["rax","rcx","rdx","rsi","rdi","r8","r9","r10","r11","rbx","r12","r13","r14","r15","rbp"]
-  let d = ["eax","ecx","edx","esi","edi","r8d","r9d","r10d","r11d","ebx","r12d","r13d","r14d","r15d","ebp"]
-  let b = ["al","cl","dl","sil","dil","r8b","r9b","r10b","r11b","bl","r12b","r13b","r14b","r15b","bpl"]
-  let to = ["9","3","2","1","0","4","5","10","11","19","20","21","22","23","29"]
+  let wide = ["rax","rcx","rdx","rsi","rdi","r8","r9","r10","r11","rbx","r12","r13","r14","r15","rbp","r16","r17","r18","r19","r20","r21"]
+  let d = ["eax","ecx","edx","esi","edi","r8d","r9d","r10d","r11d","ebx","r12d","r13d","r14d","r15d","ebp","r16d","r17d","r18d","r19d","r20d","r21d"]
+  let b = ["al","cl","dl","sil","dil","r8b","r9b","r10b","r11b","bl","r12b","r13b","r14b","r15b","bpl","r16b","r17b","r18b","r19b","r20b","r21b"]
+  let to = ["9","3","2","1","0","4","5","10","11","19","20","21","22","23","29","24","25","26","27","6","7"]
   for i in 0..wide.len:
     m["%" + wide[i]] = "x" + to[i]
     m["%" + d[i]] = "w" + to[i]
@@ -394,11 +398,9 @@ fn move(var l: L, a: Str, b: Str, size: Int):
 
 fn jump(var l: L, c: Str, to: Str):
   if to == ".Lbounds":
-    # (out of a conditional branch's reach in a large program)
-    l.n += 1
-    put(&l, "b.{inverse(c)} .Lk{l.n}")
-    put(&l, "b .Lbounds")
-    l.out.push(".Lk{l.n}:\n")
+    # (out of a conditional branch's reach in a large program: by way of a jump behind the function)
+    l.fails = true
+    put(&l, "b.{c} .Lf{l.nf}")
   elif foreign(to) or to.startswith("__wrap_") or to.startswith("dx") or to.startswith("V"):
     l.n += 1
     put(&l, "b.{inverse(c)} .Lk{l.n}")
@@ -470,10 +472,8 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
     "cqto": return
     "idiv":
       let s = source(&l, a, 8, "x14")
-      l.n += 1
-      put(&l, "cbnz {s},.Lk{l.n}")
-      put(&l, "b .Lbounds")
-      l.out.push(".Lk{l.n}:\n")
+      l.fails = true
+      put(&l, "cbz {s},.Lf{l.nf}")
       put(&l, "sdiv x13,x9,{s}")
       put(&l, "msub x2,x13,{s},x9")
       put(&l, "mov x9,x13")
@@ -559,10 +559,18 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       elif op[0] == 'j': jump(&l, cc(l, op[1..op.len]), a)
       else: panic("arm64: {op} {a},{b}")
 
+# Where code can't run on: the jump to .Lbounds that branches so far go through.
+fn failures(var l: L):
+  if not l.fails: return
+  l.out.push(".Lf{l.nf}: b .Lbounds\n")
+  l.nf += 1
+  l.fails = false
+
 fn line(var l: L, s: Str):
   if s.len == 0: return
   if s[0] != ' ':
     # a label or a directive
+    if s[0] == '.' and not s.endswith(":") and s != ".balign 16": failures(&l)
     if s == ".text": l.framed = false
     if s.startswith("__wrap_") and s.endswith(":"):
       let name = s[7..s.len - 1] + ""
@@ -614,6 +622,97 @@ fn line(var l: L, s: Str):
       return
   lower(&l, op, rest, "")
 
+# ---- what lowering one instruction at a time leaves behind
+
+# The text between the instruction's name and its end: " cmp x1,#0\n" -> "x1,#0" at 5.
+fn from(s: Str, i: Int) -> Str: return s[i..s.len - 1] + ""
+
+# Does something read the flags set at i? They never live into a label, a call or a return.
+fn flags_read(out: [Str], i: Int) -> Bool:
+  var j = i + 1
+  while j < out.len:
+    let s = out[j]
+    if s == "":
+      j += 1
+      continue
+    if s[0] != ' ' or s.len < 5: return false
+    if s.startswith(" b.") or s.startswith(" cs"): return true
+    if s[1] == 'b' or s.startswith(" cmp ") or s.startswith(" cmn ") or s.startswith(" tst ") or s.startswith(" adds ") or s.startswith(" subs ") or s.startswith(" ands ") or s.startswith(" ret") or s.startswith(" cb") or s.startswith(" fcmp"): return false
+    j += 1
+  return false
+
+fn after(out: [Str], i: Int) -> Int:
+  var j = i + 1
+  while j < out.len and out[j] == "": j += 1
+  return j
+
+# "[x29,#-8]" -> its base and offset; the offset is -1 for any other form.
+fn plain(s: Str, var base: Str) -> Int:
+  if s.len < 4 or s[0] != '[' or s[s.len - 1] != ']': return -1
+  let c = s.find(",")
+  if c < 0:
+    base = s[1..s.len - 1] + ""
+    return 0
+  if s[c + 1] != '#' or not is_num(s[c + 2..s.len - 1]): return -1
+  base = s[1..c] + ""
+  return num(s[c + 2..s.len - 1])
+
+fn polish(var out: [Str]):
+  for i in 0..out.len:
+    if out[i].len < 6 or out[i][0] != ' ': continue
+    # mov A,B; op A,A,C -> op A,B,C
+    if out[i].startswith(" mov x"):
+      let j = after(out, i)
+      if j >= out.len or out[j].len < 6 or out[j][0] != ' ': continue
+      let two = from(out[i], 5).split(",")
+      if two.len != 2 or two[1][0] != 'x' or two[1] == "xzr": continue
+      let sp = out[j].find(" ", 1)
+      if sp < 0: continue
+      let op = out[j][1..sp] + ""
+      if not (op in ["adds","subs","ands","orr","eor","add","sub","lsl","lsr","asr","mul"]): continue
+      let head = " {op} {two[0]},{two[0]},"
+      if not out[j].startswith(head): continue
+      let rest = out[j][head.len..out[j].len] + ""
+      if rest.startswith(two[0] + ",") or rest == two[0] + "\n": continue
+      out[j] = " {op} {two[0]},{two[1]},{rest}"
+      out[i] = ""
+  for i in 0..out.len:
+    if out[i].len < 6 or out[i][0] != ' ': continue
+    # tst A,A or cmp A,#0; b.eq L -> cbz A,L
+    if out[i].startswith(" tst ") or (out[i].startswith(" cmp ") and out[i].endswith(",#0\n")):
+      let j = after(out, i)
+      if j >= out.len or not (out[j].startswith(" b.eq ") or out[j].startswith(" b.ne ")): continue
+      let two = from(out[i], 5).split(",")
+      if two.len != 2 or (two[1] != "#0" and two[0] != two[1]) or flags_read(out, j): continue
+      out[j] = " {"cbz" if out[j][3] == 'e' else "cbnz"} {two[0]},{from(out[j], 6)}\n"
+      out[i] = ""
+    elif out[i].startswith(" adds ") or out[i].startswith(" subs "):
+      # (without the flags more of the processor's units can do it)
+      if not flags_read(out, i): out[i] = "{out[i][0..4]}{out[i][5..out[i].len]}"
+  for i in 0..out.len:
+    # two loads or stores side by side
+    let load = out[i].startswith(" ldr x")
+    if not load and not out[i].startswith(" str x"): continue
+    let j = after(out, i)
+    if j >= out.len or not out[j].startswith(" ldr x" if load else " str x"): continue
+    let a = from(out[i], 5)
+    let b = from(out[j], 5)
+    let ca = a.find(",")
+    let cb = b.find(",")
+    let ra = a[0..ca] + ""
+    let rb = b[0..cb] + ""
+    var ba = ""
+    var bb = ""
+    let oa = plain(a[ca + 1..a.len], &ba)
+    let ob = plain(b[cb + 1..b.len], &bb)
+    if ba == "" or ba != bb or oa % 8 != 0 or ob % 8 != 0: continue
+    if load and (ra == rb or ra == ba): continue
+    let name = "ldp" if load else "stp"
+    if ob == oa + 8 and oa >= -512 and oa <= 504: out[j] = " {name} {ra},{rb},[{ba},#{oa}]\n"
+    elif oa == ob + 8 and ob >= -512 and ob <= 504: out[j] = " {name} {rb},{ra},[{ba},#{ob}]\n"
+    else: continue
+    out[i] = ""
+
 fn main(fs: Fs) throws:
   let av = args()
   if av.len != 2 and not (av.len == 3 and av[2] == "--macos"): fail "usage: arm64 input.s [--macos]"
@@ -627,5 +726,7 @@ fn main(fs: Fs) throws:
   l.out.push(".text\ndxmain:\n")
   entry(&l, "Vmain")
   for s in src.split("\n"): line(&l, s)
+  failures(&l)
+  polish(&l.out)
   let text = "".join(l.out)
   write(text.replace(".L", "L") if l.mac else text)
