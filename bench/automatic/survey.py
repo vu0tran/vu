@@ -2,7 +2,7 @@
 """survey.py OUT_DIR TRIALS LABEL=CHECKOUT... : the untuned programs, one Vu compiler against others and Rust.
 
 Every program is built by each checkout's ./vu (a plain `vu build`) and, where it has a Rust twin, by
-rustc -O. Outputs must be equal. Then TRIALS runs each, taking turns in a rotating order: wall and CPU
+rustc -O for this CPU, as Vu builds. Outputs must be equal. Then TRIALS runs each, taking turns in a rotating order: wall and CPU
 (user + system) medians, saved and printed before anything else. With SURVEY_CG=1 it times nothing: it takes that run's
 binaries and counts each program's instructions once under callgrind, and lists the functions that hold them
 (OUT_DIR/NAME.LABEL.txt), two at a time, only programs of at most SURVEY_CG_MS (250) CPU ms (a program is
@@ -51,7 +51,7 @@ built = {}
 def build(job):
     label, src = job
     exe = bins / f"{label}-{src.parent.name}-{src.stem}"
-    if label == "rust": cmd, cwd = ["rustc", "--edition=2021", "-O", src, "-o", exe], ROOT
+    if label == "rust": cmd, cwd = ["rustc", "--edition=2021", "-O", "-C", "target-cpu=native", src, "-o", exe], ROOT
     else: cmd, cwd = [f"{labels[label]}/vu", "build", src, "-o", exe], labels[label]
     r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=900)
     if r.returncode: print(f"BUILD FAILED {label} {src}: {r.stderr[-600:]}", file=sys.stderr); return job, None
