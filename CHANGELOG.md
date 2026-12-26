@@ -85,7 +85,8 @@ nothing from it, for two reasons, both now out of CI's gate:
   what a build for the runner's own CPU does beyond that level (the sanitizer builds already
   left AVX-512 out).
 
-RESULT_WARM
+Not measured yet: a run where every part can use its store (main refills them when this is
+merged).
 
 `run_wasm.sh` is now the gate's longest piece that can't be cut: 17 minutes with a runner to
 itself. The gate can't finish sooner than that until it takes shards.
