@@ -1,0 +1,39 @@
+# A list of plain structs that is kept as a list per field (c4b_soa.vu), beside lists of numbers made
+# in the same program: every expression keeps its type through the second pass.
+type P:
+  x, y, w: Int
+
+fn table(s: Str) -> [Int]:
+  var prim = [0] * 256
+  var tert = [0] * 256
+  var rank = 1
+  for i in 0..s.len:
+    let c = int(s[i])
+    prim[c] = rank
+    tert[c] = prim[c] * 2
+    rank += 1
+  var out: [Int] = []
+  for i in 0..256: out.push(prim[i] + tert[i])
+  return out
+
+fn far(ps: [P], n: Int) -> Int:
+  var best = 0
+  for k in 0..n:
+    for i in 0..ps.len:
+      let d = ps[i].x * k + ps[i].y
+      if d > best: best = d
+  return best
+
+fn main():
+  var ps: [P] = []
+  for i in 0..500: ps.push(P(i * 7 % 101, i * 13 % 97, i))
+  for i in 0..ps.len:
+    if ps[i].x % 3 == 0: ps[i].w += ps[i].x
+  var s = 0
+  for p in ps: s += p.w ^ p.y
+  let t = table("the quick brown fox")
+  var ts = 0
+  for i in 0..t.len: ts = ts * 3 % 1000003 + t[i]
+  print("{far(ps, 50)} {s} {ts} {t.len} {ps.len}")
+  let last = ps.pop()
+  print("{last.x} {last.y} {last.w} {ps.len}")
