@@ -755,6 +755,10 @@ fn flags_read(out: [Str], i: Int) -> Bool:
     if s == "":
       j += 1
       continue
+    # (but for the label behind a loop's test: regalloc.vu's tidy)
+    if s.startswith(".LD") and s.endswith("r:\n"):
+      j += 1
+      continue
     if s[0] != ' ' or s.len < 5: return false
     if s.startswith(" b.") or s.startswith(" cs"): return true
     if s[1] == 'b' or s.startswith(" cmp ") or s.startswith(" cmn ") or s.startswith(" tst ") or s.startswith(" adds ") or s.startswith(" subs ") or s.startswith(" ands ") or s.startswith(" ret") or s.startswith(" cb") or s.startswith(" fcmp"): return false

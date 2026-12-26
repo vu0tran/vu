@@ -773,6 +773,8 @@ fn tidy(var code: [Ins]) -> [Ins]:
     if out[i].op == "cmp":
       if last >= 0 and out[i].a == out[last].a and out[i].b == out[last].b: out[i].dead = true
       else: last = i
+    # (a label behind a loop's test, `behind` above: every jump to it follows the same comparison)
+    elif out[i].label != "" and out[i].label.endswith("r"): continue
     elif out[i].label != "" or not is_jump(out[i].op): last = -1
   return out
 

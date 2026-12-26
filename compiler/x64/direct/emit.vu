@@ -832,6 +832,10 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
       x=l
     elif kinds[i]==1: late+=" mov {p},%rdi\n mov {x},%rsi\n call dxcat\n"
     else: late+=" mov {p},%rdi\n mov {x},%rsi\n call dxcatint\n"
+    if kinds[i]==1 and b.br!="":
+      put_text(&b,at,x,off)
+      off=0
+      continue
     b.code+=" mov {at},%rdi\n"
     if off>0: b.code+=" add ${off},%rdi\n"
     off=0
@@ -844,6 +848,16 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
   aside(&b,slow,late,done)
   for i in 0..ps.len:
     if kinds[i]==1: drop_temp(g,&b,ps[i],slots[i],false)
+
+# dxput(at + off, x) and at moved past it, in place for a text of 1 to 16 bytes (in a loop).
+fn put_text(var b:B,at:Str,x:Str,off:Int):
+  let far=newlabel(&b)
+  let back=newlabel(&b)
+  b.code+=" mov {x},%rsi\n mov (%rsi),%rcx\n mov 8(%rsi),%rdx\n lea -1(%rdx),%rax\n cmp $16,%rax\n jae {far}\n mov %rcx,%rax\n and $4095,%rax\n cmp $4080,%rax\n ja {far}\n"
+  b.code+=" mov {at},%rdi\n mov (%rcx),%rax\n mov 8(%rcx),%rcx\n mov %rax,{off}(%rdi)\n mov %rcx,{off+8}(%rdi)\n add %rdi,%rdx\n"
+  if off>0: b.code+=" add ${off},%rdx\n"
+  b.code+=" mov %rdx,{at}\n{back}:\n"
+  aside(&b,far," mov {at},%rdi\n{" add ${off},%rdi\n" if off>0 else ""} mov {x},%rsi\n call dxput\n mov %rax,{at}\n",back)
 
 # Whether all e changes is numbers in locals: the texts it reads stay as they are.
 fn counts_only(g:Info,b:B,e:N)->Bool:
