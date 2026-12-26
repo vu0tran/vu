@@ -37,8 +37,10 @@ if [ -n "$VU_CACHE" ]; then
   # a binary also depends on the system's headers and libraries, which the cache key doesn't see: a
   # change to the installed packages empties the cache
   # (the packages and their versions, sorted, and the libraries' names: not `ls -l`, whose times change
-  # with every install of the same packages, as on a CI runner, which would empty the store each run)
-  sys=$( (dpkg-query -W -f='${Package} ${Version} ${Status}\n' 2>/dev/null | sort; ls -1 /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)
+  # with every install of the same packages. GATE_SYSTEM names the system instead: CI's gate gives its
+  # runner image, which its stores are kept by already. Computed there, the checksum differed between
+  # runners of one image in 6 parts of 16, and each of those emptied the store it had just fetched.)
+  sys=${GATE_SYSTEM:-$( (dpkg-query -W -f='${Package} ${Version} ${Status}\n' 2>/dev/null | sort; ls -1 /usr/lib/x86_64-linux-gnu 2>/dev/null) | sha256sum | cut -c1-16)}
   if [ "$(cat "$VU_CACHE/system" 2>/dev/null)" != "$sys" ]; then
     # (said, so a gate that rebuilds everything every time shows why)
     [ -f "$VU_CACHE/system" ] && echo "cache: emptied (the system's packages aren't the ones it was filled with)"
