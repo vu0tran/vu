@@ -349,10 +349,7 @@ fn dxdrop(d,p: Int):
       if dxload(e,0)==4:
         for i in 0..dxload(p,1): dxdropstr(dxload(a,i))
       else:
-        let n=dxload(p,1)
-        for i in 0..n:
-          if i+6<n: dxfetch(dxload(a,i+6))
-          dxdrop(e,dxload(a,i))
+        for i in 0..dxload(p,1): dxdrop(e,dxload(a,i))
     dxfree(a,cap*8)
     dxfree(p,24)
     return

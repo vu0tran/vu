@@ -43,6 +43,10 @@ type Local:
   ref: Bool
   mine: Bool = false  # its value was made for it
   drop: Str = ""      # the type this local owns and frees at the end of its scope
+  # A list a loop pushes to or pops from: slots that always hold its length and its storage. Every
+  # change goes to the list too, so only what changes it some other way must load them again
+  # (reload). A push needn't wait then for the length the last one stored.
+  len, data: Str = ""
 
 # Integer and pointer results use RAX. Optional and throwing operations also
 # return a status in RDX (zero on success). Float bits use the same slots
@@ -117,6 +121,16 @@ fn bind(var b: B, name: Str, ty: Str, ref: Bool) -> Str:
   let s = save(&b)
   b.locals.push(Local(name + "",s + "",ty + "",ref))
   return s
+
+# The local list e names if its length and storage are kept in slots, or -1.
+fn mirrored(b: B, e: N) -> Int:
+  if e.k != "name": return -1
+  let i = lookup(b, e.n)
+  return i if i >= 0 and b.locals[i].len != "" else -1
+
+fn reload(var b: B, i: Int):
+  if i < 0: return
+  b.code += " mov {b.locals[i].slot},%rcx\n mov 8(%rcx),%rdx\n mov %rdx,{b.locals[i].len}\n mov (%rcx),%rcx\n mov %rcx,{b.locals[i].data}\n"
 
 fn scope(var b: B, depth: Int):
   while b.locals.len > depth: b.locals.pop()
@@ -400,6 +414,15 @@ fn enter_loop(g:Info,var b:B,e:N):
 # The element e names: its index in %rax and the list's storage in %rcx, bounds checked.
 fn element(g:Info,var b:B,e:N):
   let key=path(g,b,e.c[0],false)
+  let m=mirrored(b,e.c[0])
+  if m>=0:
+    let len=hit2(b,key+".len",key+".row")
+    let data=hit2(b,key+".*",key+".rowdata")
+    expr(g,&b,e.c[1])
+    let at=path(g,b,e.c[1],false)
+    if e.o!="u" and (at=="" or not (key+"|"+at in b.safe)): b.code+=" cmp {b.locals[m].len if len=="" else len},%rax\n jae .Lbounds\n"
+    b.code+=" mov {b.locals[m].data if data=="" else data},%rcx\n"
+    return
   let ready=key!="" and hit2(b,key+".len",key+".row")!="" and hit2(b,key+".*",key+".rowdata")!="" and not impure(e.c[1])
   let p=argval(g,&b,e.c[0]) if not ready else ""
   expr(g,&b,e.c[1])
@@ -759,7 +782,7 @@ fn bytes_at(var b:B,s:Str,at:Int):
 # wait for the length the last one stored.) Room for a number is 8 bytes: a longer one goes the slow way.
 fn cat_all(g:Info,var b:B,p:Str,e:N):
   var ps:[N]=[]
-  if not pieces(g,b,e,&ps) or ps.len<2 or ps.len>24 or impure(e):
+  if not pieces(g,b,e,&ps) or ps.len<2 or ps.len>24 or (impure(e) and not counts_only(g,b,e)):
     cat(g,&b,p,e)
     return
   var slots:[Str]=[]
@@ -773,7 +796,7 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
       kinds.push(0)
     else:
       let kind=1 if typ(g,b,x)=="Str" else 2
-      let v=argval(g,&b,x)
+      let v=early(g,&b,x,e)
       if kind==2: room+=8
       slots.push(v)
       kinds.push(kind)
@@ -815,6 +838,14 @@ fn cat_all(g:Info,var b:B,p:Str,e:N):
   aside(&b,slow,late,done)
   for i in 0..ps.len:
     if kinds[i]==1: drop_temp(g,&b,ps[i],slots[i],false)
+
+# Whether all e changes is numbers in locals: the texts it reads stay as they are.
+fn counts_only(g:Info,b:B,e:N)->Bool:
+  if e.k=="ref": return e.c[0].k=="name" and typ(g,b,e.c[0])=="Int"
+  if e.k=="call" and (e.c[0].k=="field" and not reads_only(e.c[0].n)): return false
+  for x in e.c:
+    if not counts_only(g,b,x): return false
+  return true
 
 # About how many bytes the pieces of e come to: a text's own, 8 for anything else.
 fn estimate(g:Info,b:B,e:N)->Int:
@@ -1149,6 +1180,7 @@ fn expr(g:Info,var b:B,e:N):
     elif e.n in g.variants: b.code += " mov $.Lnull+{16*g.variants[e.n]},%rax\n"
     elif e.n in g.fun: b.code += " mov $Clos{e.n},%rax\n"
     else: missed(&b,e,"name")
+  elif k=="field" and e.n=="len" and mirrored(b,e.c[0])>=0: b.code+=" mov {b.locals[mirrored(b,e.c[0])].len},%rax\n"
   elif k=="field":
     let t=typ(g,b,e.c[0])
     let offset=g.fields.get(t+"."+e.n,-1)
@@ -1752,27 +1784,35 @@ fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
   call(&b,"Vdxreserve",[p,n])
   b.code+=" mov {p},%rdi\n mov {n},%rcx\n test %rcx,%rcx\n js .Lbounds\n mov %rcx,8(%rdi)\n mov (%rdi),%rdi\n mov {v},%rax\n rep stosq\n"
 
+# What a call may have changed through its & arguments.
+fn refs(g:Info,var b:B,e:N):
+  for i in 1..e.c.len:
+    if e.c[i].c[0].k=="ref":
+      let p=path(g,b,e.c[i].c[0].c[0],true)
+      kill(&b,p,false)
+      reload(&b,mirrored(b,e.c[i].c[0].c[0]))
+
 fn invoke(g:Info,var b:B,e:N):
   b.inl=false
   b.done=""
   invoke1(g,&b,e)
   if b.inl:
     b.inl=false
+    for i in 1..e.c.len:
+      if e.c[i].c[0].k=="ref": reload(&b,mirrored(b,e.c[i].c[0].c[0]))
     return
   if b.done!="":
     let done=b.done+""
     b.done=""
     if e.c[0].k=="field": drop_temp(g,&b,e.c[0].c[0],done,true)
     else: drop_temp(g,&b,e.c[1].c[0],done,true)
-  for i in 1..e.c.len:
-    if e.c[i].c[0].k=="ref":
-      let p=path(g,b,e.c[i].c[0].c[0],true)
-      kill(&b,p,false)
+  refs(g,&b,e)
   let h=e.c[0]
   if h.k=="field" and not h.t.startswith("<") and not reads_only(h.n):
     let p=path(g,b,h.c[0],true)
     # (a list grows or shrinks where it is; reserving a string gives its owner a new one)
     kill(&b,p,typ(g,b,h.c[0])!="Str")
+    if h.n!="push" and h.n!="pop": reload(&b,mirrored(b,h.c[0]))
 
 # After a call: the texts made for its borrowed parameters.
 fn drop_args(g:Info,var b:B,e:N,p:[Str],at:[Int],f:Int):
@@ -1799,6 +1839,7 @@ fn invoke1(g:Info,var b:B,e:N):
     dest = argval(g,&b,h)
   if method and n=="push" and flat_record(g,e.c[1].c[0]):
     push_record(g,&b,p[0],e.c[1].c[0])
+    reload(&b,mirrored(b,h.c[0]))
     return
   if not method and n=="int" and typ(g,b,e.c[1].c[0])=="Byte":
     expr(g,&b,e.c[1].c[0])
@@ -1912,7 +1953,22 @@ fn invoke1(g:Info,var b:B,e:N):
   let z = p[2]+"" if p.len>2 else "$0"
   if method:
     if t=="Str" and n in ["find","rfind","count","startswith","endswith","is_utf8","lower","upper","replace","strip","lstrip","rstrip"]: b.done=x+""
-    if n=="push":
+    let m=mirrored(b,h.c[0])
+    if n=="push" and m>=0:
+      let slow=newlabel(&b)
+      let done=newlabel(&b)
+      let len=b.locals[m].len+""
+      let data=b.locals[m].data+""
+      b.code+=" mov {x},%rax\n mov {len},%rcx\n cmp 16(%rax),%rcx\n jae {slow}\n mov {data},%rdx\n"
+      if y.startswith("$"): b.code+=" movq {y},(%rdx,%rcx,8)\n"
+      else: b.code+=" mov {y},%rsi\n mov %rsi,(%rdx,%rcx,8)\n"
+      b.code+=" addq $1,{len}\n mov {len},%rcx\n mov %rcx,8(%rax)\n{done}:\n"
+      aside(&b,slow," mov {x},%rdi\n mov {y},%rsi\n call Vdxpush_slow\n mov {x},%rcx\n mov 8(%rcx),%rdx\n mov %rdx,{len}\n mov (%rcx),%rcx\n mov %rcx,{data}\n",done)
+    elif n=="pop" and m>=0:
+      let len=b.locals[m].len+""
+      b.code+=" subq $1,{len}\n js .Lbounds\n mov {len},%rdx\n mov {x},%rcx\n mov %rdx,8(%rcx)\n mov {b.locals[m].data},%rcx\n mov (%rcx,%rdx,8),%rax\n"
+      if not t.startswith("[") or t[1..max(1,t.len-1)] in g.rec: b.code+=" movq $0,(%rcx,%rdx,8)\n"
+    elif n=="push":
       let slow=newlabel(&b)
       let done=newlabel(&b)
       b.code+=" mov {x},%rax\n mov 8(%rax),%rcx\n cmp 16(%rax),%rcx\n jae {slow}\n mov (%rax),%rdx\n"
@@ -2280,6 +2336,18 @@ fn stmt1(g:Info,var b:B,e:N):
             b.grows=true
             break
       stmt(g,&b,x)
+      if x.k=="let" and x.a and typ(g,b,x.c[0]).startswith("[") and typ(g,b,x.c[0]).endswith("]"):
+        var often=false
+        for j in i+1..e.c.len:
+          if resized(e.c[j],x.n,false): often=true
+          if held(e.c[j],x.n):
+            often=false
+            break
+        let at=b.locals.len-1
+        if often and b.locals[at].name==x.n and not b.locals[at].ref:
+          b.locals[at].len=tmp(&b)
+          b.locals[at].data=tmp(&b)
+          reload(&b,at)
       b.copied=false
       b.grows=false
       # (what main holds outside its loops lives until the process ends)
@@ -2403,6 +2471,7 @@ fn stmt1(g:Info,var b:B,e:N):
     if old!="": dropvalue(&b,t,old)
     let p=path(g,b,e.c[0],true)
     kill(&b,p,false)
+    reload(&b,mirrored(b,e.c[0]))
     if at!="":
       let name=cell(g,b,e.c[0].c[0],e.c[0].c[1])
       if name!="": b.seen.push(seen(name,at))
@@ -2415,6 +2484,22 @@ fn stmt1(g:Info,var b:B,e:N):
   else: missed(&b,e,"stmt")
 
 fn pass_text(): return
+
+# Whether e pushes to the list `name` or pops from it, in a loop.
+fn resized(e:N,name:Str,loop:Bool)->Bool:
+  if loop and e.k=="call" and e.c[0].k=="field" and (e.c[0].n=="push" or e.c[0].n=="pop") and e.c[0].c[0].k=="name" and e.c[0].c[0].n==name: return true
+  let inside=loop or e.k=="while" or e.k=="range" or e.k=="each"
+  for x in e.c:
+    if resized(x,name,inside): return true
+  return false
+
+# Whether a closure in e may change `name`.
+fn held(e:N,name:Str)->Bool:
+  if e.k=="lambda" or e.k=="spawn": return changes(e,name)
+  for x in e.c:
+    if held(x,name): return true
+  return false
+
 
 # Whether e has name += ... in it.
 fn appended(e:N,name:Str)->Bool:
@@ -2669,10 +2754,8 @@ fn prelude(arm:Bool,mac:Bool):
   print(" call dxgrow")
   print(" jmp 1b")
   print("3:")
-  # (the next one will be wanted soon, and is most often not in the cache)
   print(" mov (%rax),%rcx")
   print(" mov %rcx,(%rdx,%rdi)")
-  print(" prefetcht0 (%rcx)")
   print(" lea (%rax,%rdi),%rcx")
   print(" and $24,%rdi")
   print(" jz 32f")
@@ -3620,10 +3703,8 @@ fn prelude(arm:Bool,mac:Bool):
   print(" jz 5f")
   print(" mov (%rsi),%r8")
   print(" mov %r8,(%rcx)")
-  print(" prefetcht0 (%r8)")
   print(" mov (%rax),%r8")
   print(" mov %r8,24(%rdx)")
-  print(" prefetcht0 (%r8)")
   print(" mov %rsi,(%rax)")
   print(" movq $0,8(%rax)")
   print(" mov %rdi,16(%rax)")

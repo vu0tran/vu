@@ -1,0 +1,63 @@
+# Lists a loop pushes to and pops from, changed in every other way in between.
+type Pair:
+  a, b: Int
+
+fn bump(var n: Int) -> Int:
+  n += 1
+  return n * n
+
+fn add(var xs: [Int], n: Int):
+  for i in 0..n: xs.push(i)
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s = (s * 7 + x) % 1000003
+  return s
+
+fn made(n: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 0..n:
+    out.push(i * 3)
+    if i % 5 == 4:
+      var part = out[1..out.len - 1]
+      out = part
+    if i % 11 == 10: return out
+  return out
+
+fn main():
+  var xs: [Int] = []
+  var ys: [Int] = [5, 6]
+  for i in 0..60:
+    xs.push(i)
+    if i % 7 == 3: xs.push(xs.pop() + xs[xs.len - 1])
+    if i % 9 == 4: add(&xs, i / 9)
+    if i % 10 == 5: xs.sort()
+    if i % 13 == 6: swap(&xs, &ys)
+    if i % 17 == 8: xs.swap(0, xs.len - 1)
+    if i % 19 == 9: xs = [i, xs.len]
+    if i % 23 == 11: xs.truncate(xs.len / 2)
+    if i % 6 == 5: xs[xs.len - 1] = xs.len
+    if xs.len > 20: xs.reserve(100)
+    while xs.len > 30: ys.push(xs.pop())
+    if i % 5 == 0: print("{xs.len} {ys.len} {total(xs)} {total(ys)} {xs[0]} {xs[xs.len - 1]}")
+  print("{total(made(9))} {total(made(30))} {made(0).len}")
+  var ps: [Pair] = []
+  for i in 0..20:
+    ps.push(Pair(i, i * i))
+    if i % 4 == 3:
+      let p = ps.pop()
+      print("{p.a} {p.b} {ps.len} {ps[ps.len - 1].b}")
+  var words: [Str] = []
+  var rows: [[Int]] = []
+  for i in 0..12:
+    words.push("w{i}")
+    rows.push([i])
+    for k in 0..i % 4: rows[rows.len - 1].push(k)
+    if i % 3 == 2: words.push(words.pop() + words.pop())
+  print("{",".join(words)} {rows.len} {rows[11].len}")
+  for r in rows: write("{total(r)} ")
+  print("")
+  var n = 3
+  var s = ""
+  for i in 0..5: s += "{n}:{bump(&n)}:{n}:" + words[i] + "{bump(&n) - n};"
+  print(s)
