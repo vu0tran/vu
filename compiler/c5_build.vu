@@ -7164,6 +7164,100 @@ fn unr_inline(var g: G, var items: [Node]):
     else: c.kids.push(lit)
     items.push(c)
 
+# A search that goes on after it has its answer:
+#   var found = false
+#   for x in xs:
+#     if x == k: found = true
+# Once the if has been taken, the passes left can only assign the same constants again, so the loop
+# stops there (a break is added to the if). Only when nothing in the passes skipped could be seen: the
+# body is that if, after lets, its block assigns only literals to names that its test and the lets
+# don't read, and no test, let or assignment can fail or call anything (flag_safe). A rewrite of the
+# tree, so any backend that reads it gains the same.
+fn flag_inline(var g: G, var items: [Node]):
+  # (an operator of the program's own may be behind == or %: then only a literal's comparison is safe)
+  var own_ops = false
+  for it in items:
+    if it.k == "fn" and (it.name == "==" or it.name == "%"): own_ops = true
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: flag_walk(&g, &items[i].kids[1], own_ops, false)
+
+# (asis: n is a loop with a parallel form beside it, or that form's own loop, whose copies must stay
+# alike: only the loops inside it are looked at)
+fn flag_walk(var g: G, var n: Node, own_ops: Bool, asis: Bool):
+  if n.k == "spawn": return
+  if n.k == "if" and n.op != "":
+    for j in 0..n.kids.len:
+      if n.kids[j].k != "block": continue
+      for i in 0..n.kids[j].kids.len: flag_walk(&g, &n.kids[j].kids[i], own_ops, true)
+    return
+  if not asis and not n.is_par and (n.k == "each" or n.k == "range") and n.op == "" and n.kids.len >= 2 and flag_loop(n, own_ops):
+    let at = n.kids.len - 1
+    let last = n.kids[at].kids.len - 1
+    var stop = anode("break", n.kids[at].kids[last].line)
+    renumber(&g, &stop)
+    n.kids[at].kids[last].kids[1].kids.push(stop)
+    return
+  for j in 0..n.kids.len: flag_walk(&g, &n.kids[j], own_ops, false)
+
+fn flag_loop(n: Node, own_ops: Bool) -> Bool:
+  let b = n.kids[n.kids.len - 1]
+  if b.k != "block" or b.kids.len == 0 or n.flag or n.flag2: return false
+  # (for i in 0..s.len: s[i] is in range on every pass)
+  var seq = ""
+  if n.k == "range":
+    if n.kids.len != 3 or n.kids[0].k != "int" or n.kids[0].big or n.kids[0].ival < 0 or n.kids[1].k != "field" or n.kids[1].name != "len" or n.kids[1].op != "" or n.kids[1].kids[0].k != "name": return false
+    seq = n.kids[1].kids[0].name + ""
+  elif n.kids.len != 2 or n.name2 != "" or n.kids[0].k != "name": return false
+  let st = b.kids[b.kids.len - 1]
+  if st.k != "if" or st.op != "" or st.flag2 or st.kids.len != 2 or st.kids[1].k != "block" or st.kids[1].kids.len == 0: return false
+  if not flag_safe(st.kids[0], seq, n.name, own_ops, true): return false
+  for j in 0..b.kids.len - 1:
+    let l = b.kids[j]
+    if l.k != "let" or l.flag or l.ty != "" or l.kids.len != 1 or l.kids[0].k != "index" or not flag_safe(l.kids[0], seq, n.name, own_ops, true): return false
+  for a in st.kids[1].kids:
+    if a.k != "assign" or a.op != "=" or a.kids.len != 2 or a.kids[0].k != "name" or a.kids[0].name == n.name: return false
+    let v = a.kids[1]
+    if (v.k != "int" and v.k != "bool" and v.k != "char" and v.k != "float") or v.big: return false
+    if mentions_name(st.kids[0], a.kids[0].name) or a.kids[0].name == seq: return false
+    for j in 0..b.kids.len - 1:
+      if b.kids[j].name == a.kids[0].name or mentions_name(b.kids[j].kids[0], a.kids[0].name): return false
+  # (nor an index: one the body's lets make changes from pass to pass)
+  for j in 0..b.kids.len - 1:
+    if flag_indexes(b, b.kids[j].name): return false
+  return true
+
+# Whether an index in e names x
+fn flag_indexes(e: Node, x: Str) -> Bool:
+  if e.k == "index" and mentions_name(e, x): return true
+  for k in e.kids:
+    if flag_indexes(k, x): return true
+  return false
+
+# An expression that can't fail, call a function of the program's or change anything
+# (always: reached on every pass. An element of a list at an index the loop doesn't change is then read
+# on the first pass, which is never skipped, so it fails there or not at all)
+fn flag_safe(e: Node, seq: Str, ctr: Str, own_ops: Bool, always: Bool) -> Bool:
+  let k = e.k
+  if k == "name" or k == "int" or k == "bool" or k == "char" or k == "float": return true
+  if k == "str": return all_text(e)
+  if k == "field": return e.op == "" and e.kids.len == 1 and flag_path(e.kids[0])
+  if k == "index":
+    if e.kids.len != 2 or e.kids[0].k != "name": return false
+    if seq != "" and nl_is(e.kids[0], seq) and nl_is(e.kids[1], ctr): return true
+    return always and e.kids[0].name != ctr and (e.kids[1].k == "int" or (e.kids[1].k == "name" and e.kids[1].name != ctr))
+  if k == "un": return e.op == "not" and flag_safe(e.kids[0], seq, ctr, own_ops, always)
+  if k != "bin" or e.kids.len != 2 or e.ret != "": return false
+  let a = e.kids[0]
+  let b = e.kids[1]
+  if e.op == "%": return not own_ops and b.k == "int" and not b.big and b.ival > 0 and flag_safe(a, seq, ctr, own_ops, always)
+  if not is_cmp_op(e.op) and e.op != "and" and e.op != "or": return false
+  if own_ops and (e.op == "==" or e.op == "!=") and not flag_lit(a) and not flag_lit(b): return false
+  return flag_safe(a, seq, ctr, own_ops, always) and flag_safe(b, seq, ctr, own_ops, always and is_cmp_op(e.op))
+
+fn flag_lit(e: Node) -> Bool: return e.k == "int" or e.k == "bool" or e.k == "char" or e.k == "float" or e.k == "str"
+
+fn flag_path(e: Node) -> Bool: return e.k == "name" or (e.k == "field" and e.op == "" and e.kids.len == 1 and flag_path(e.kids[0]))
+
 fn unr_maxid(n: Node) -> Int:
   var m = n.id
   for k in n.kids: m = max(m, unr_maxid(k))
@@ -8613,6 +8707,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   stx_inline(&g, &items)
   stx_again(&g, &items)
   sps_inline(&g, &items)
+  if versions and not lean and not g.workload_off: flag_inline(&g, &items)
   if versions and not lean: unr_inline(&g, &items)
   spl_inline(&g, &items)
   vsl_inline(&g, &items)
@@ -8667,6 +8762,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       stx_inline(&g2, &items2)
       stx_again(&g2, &items2)
       sps_inline(&g2, &items2)
+      if versions and not g2.workload_off: flag_inline(&g2, &items2)
       if versions: unr_inline(&g2, &items2)
       spl_inline(&g2, &items2)
       vsl_inline(&g2, &items2)

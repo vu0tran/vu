@@ -4479,6 +4479,12 @@ static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
 static inline bool vu_byte_member(uint8_t x, const uint8_t *cols) {
     return ((unsigned)cols[x & 15] >> (x >> 4)) & 1;
 }
+/* (whether testing a block of 16 costs no more than testing its first few bytes one at a time) */
+#if defined(__SSSE3__)
+#define VU_B16_QUICK 1
+#else
+#define VU_B16_QUICK 0
+#endif
 static inline vu_b16 vu_b16_member(vu_b16 x, const uint8_t *cols) {
 #if defined(__SSSE3__) || (defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     const vu_b16 bits = {1, 2, 4, 8, 16, 32, 64, 128};

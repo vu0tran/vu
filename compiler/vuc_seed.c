@@ -4480,6 +4480,12 @@ static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
 static inline bool vu_byte_member(uint8_t x, const uint8_t *cols) {
     return ((unsigned)cols[x & 15] >> (x >> 4)) & 1;
 }
+/* (whether testing a block of 16 costs no more than testing its first few bytes one at a time) */
+#if defined(__SSSE3__)
+#define VU_B16_QUICK 1
+#else
+#define VU_B16_QUICK 0
+#endif
 static inline vu_b16 vu_b16_member(vu_b16 x, const uint8_t *cols) {
 #if defined(__SSSE3__) || (defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     const vu_b16 bits = {1, 2, 4, 8, 16, 32, 64, 128};
@@ -16939,6 +16945,7 @@ VU_FN T_DensePlan fn_dense_plan(T_G *restrict v_g, T_Node *restrict v_b, int64_t
 VU_FN vu_str fn_dense_group(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
 VU_FN VU_CLONE vu_str fn_bulk_schema(T_G *restrict v_g, vu_str *restrict v_el, vu_str *restrict v_selected, vu_str *restrict v_key);
 VU_FN bool fn_sink_fresh(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i, vu_str *restrict v_xs);
+VU_FN bool fn_list_fresh(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i, vu_str *restrict v_xs);
 VU_FN bool fn_sink_len(T_Node *restrict v_n, vu_str *restrict v_xs);
 VU_FN VU_CLONE int64_t fn_sink_prefix(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i, vu_str *restrict v_xs);
 VU_FN VU_CLONE T_RowSink fn_sink_sort(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i, vu_str *restrict v_xs, T_Node *restrict v_call);
@@ -16948,6 +16955,10 @@ VU_FN VU_CLONE T_RowSink fn_sink_group(T_G *restrict v_g, T_Node *restrict v_b, 
 VU_FN VU_CLONE T_RowSink fn_sink_range(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i, T_Node *restrict v_n);
 VU_FN bool fn_sink_scalar(T_G *restrict v_g, T_Node *restrict v_e, bool v_helpers);
 VU_FN VU_CLONE bool fn_sink_light(T_G *restrict v_g, T_Node *restrict v_lp);
+VU_FN VU_CLONE T_RowSink fn_count_sink(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
+VU_FN VU_CLONE T_Node fn_count_push(T_G *restrict v_g, T_Node *restrict v_body);
+VU_FN int64_t fn_list_uses(T_Node *restrict v_e, vu_str *restrict v_name);
+VU_FN bool fn_count_reads(T_Node *restrict v_e, vu_str *restrict v_xs);
 VU_FN T_RowSink fn_row_sink(T_G *restrict v_g, T_Node *restrict v_b, int64_t v_i);
 VU_FN void fn_gen_extern(T_G *restrict v_g, L_S_Node *restrict v_items, vu_str *restrict v_name);
 VU_FN vu_str fn_once_fn(vu_str *restrict v_sig, vu_str *restrict v_body);
@@ -17290,6 +17301,13 @@ VU_FN VU_CLONE void fn_stx_inline(T_G *restrict v_g, L_S_Node *restrict v_items)
 VU_FN VU_CLONE void fn_stx_block(T_G *restrict v_g, T_Node *restrict v_b);
 VU_FN bool fn_stx_ok(T_Node *restrict v_n);
 VU_FN VU_CLONE void fn_unr_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN VU_CLONE void fn_flag_inline(T_G *restrict v_g, L_S_Node *restrict v_items);
+VU_FN VU_CLONE void fn_flag_walk(T_G *restrict v_g, T_Node *restrict v_n, bool v_own_ops, bool v_asis);
+VU_FN VU_CLONE bool fn_flag_loop(T_Node *restrict v_n, bool v_own_ops);
+VU_FN bool fn_flag_indexes(T_Node *restrict v_e, vu_str *restrict v_x);
+VU_FN bool fn_flag_safe(T_Node *restrict v_e, vu_str *restrict v_seq, vu_str *restrict v_ctr, bool v_own_ops, bool v_always);
+VU_FN bool fn_flag_lit(T_Node *restrict v_e);
+VU_FN bool fn_flag_path(T_Node *restrict v_e);
 VU_FN int64_t fn_unr_maxid(T_Node *restrict v_n);
 VU_FN VU_CLONE void fn_unr_walk(T_Unr *restrict v_u, T_Node *restrict v_n, bool v_inloop);
 VU_FN int64_t fn_unr_lit(T_Node *restrict v_e);
@@ -58672,6 +58690,8 @@ VU_FN vu_str fn_strip(vu_str *restrict v_s) {
         #line 301 "vuc.vu"
                 static const uint8_t vu_bt[16] = {4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
         #line 301 "vuc.vu"
+                if (!VU_B16_QUICK) {
+        #line 301 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_s)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_a = vu_si + 0; break; } }
         #line 301 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_s)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_a = vu_si + 1; break; } }
@@ -58704,7 +58724,7 @@ VU_FN vu_str fn_strip(vu_str *restrict v_s) {
         #line 301 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_s)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_a = vu_si + 15; break; } }
         #line 301 "vuc.vu"
-                vu_si += 16;
+                vu_si += 16; }
         #line 301 "vuc.vu"
                 if (vu_si <= vu_lim)
         #line 301 "vuc.vu"
@@ -65148,6 +65168,8 @@ VU_FN L_S_Tok fn_lex_lines(T_Ctx *restrict v_ctx, L_Str *restrict v_lines, int64
                                 #line 994 "vuc.vu"
                                         static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 80, 112};
                                 #line 994 "vuc.vu"
+                                        if (!VU_B16_QUICK) {
+                                #line 994 "vuc.vu"
                                         { uint8_t vu_sc0 = (v_line).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_end = vu_si + 0; break; } }
                                 #line 994 "vuc.vu"
                                         { uint8_t vu_sc0 = (v_line).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_end = vu_si + 1; break; } }
@@ -65180,7 +65202,7 @@ VU_FN L_S_Tok fn_lex_lines(T_Ctx *restrict v_ctx, L_Str *restrict v_lines, int64
                                 #line 994 "vuc.vu"
                                         { uint8_t vu_sc0 = (v_line).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_end = vu_si + 15; break; } }
                                 #line 994 "vuc.vu"
-                                        vu_si += 16;
+                                        vu_si += 16; }
                                 #line 994 "vuc.vu"
                                         if (vu_si <= vu_lim)
                                 #line 994 "vuc.vu"
@@ -66179,6 +66201,8 @@ VU_FN bool fn_skel_fn_line(vu_str *restrict v_line) {
         #line 1124 "vuc.vu"
                 static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 80, 112};
         #line 1124 "vuc.vu"
+                if (!VU_B16_QUICK) {
+        #line 1124 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_line)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_i = vu_si + 0; break; } }
         #line 1124 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_line)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_i = vu_si + 1; break; } }
@@ -66211,7 +66235,7 @@ VU_FN bool fn_skel_fn_line(vu_str *restrict v_line) {
         #line 1124 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_line)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_i = vu_si + 15; break; } }
         #line 1124 "vuc.vu"
-                vu_si += 16;
+                vu_si += 16; }
         #line 1124 "vuc.vu"
                 if (vu_si <= vu_lim)
         #line 1124 "vuc.vu"
@@ -66440,6 +66464,8 @@ VU_FN bool fn_skip_scan(vu_str *restrict v_line, int64_t v_b0, int64_t *restrict
                 #line 1147 "vuc.vu"
                         static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 80, 112};
                 #line 1147 "vuc.vu"
+                        if (!VU_B16_QUICK) {
+                #line 1147 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_line)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_pos = vu_si + 0; break; } }
                 #line 1147 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_line)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_pos = vu_si + 1; break; } }
@@ -66472,7 +66498,7 @@ VU_FN bool fn_skip_scan(vu_str *restrict v_line, int64_t v_b0, int64_t *restrict
                 #line 1147 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_line)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_pos = vu_si + 15; break; } }
                 #line 1147 "vuc.vu"
-                        vu_si += 16;
+                        vu_si += 16; }
                 #line 1147 "vuc.vu"
                         if (vu_si <= vu_lim)
                 #line 1147 "vuc.vu"
@@ -69139,6 +69165,10 @@ VU_FN L_S_Node fn_parse_extern(T_Parser *restrict v_p) {
                     VU_AT(VU_L(1529));
                     #line 1529 "vuc.vu"
                     v_plain = false;
+                    #line 1529 "vuc.vu"
+                    VU_AT(VU_L(1529));
+                    #line 1529 "vuc.vu"
+                    break;
                 #line 1529 "vuc.vu"
                 }
                 #line 1529 "vuc.vu"
@@ -69205,6 +69235,10 @@ VU_FN L_S_Node fn_parse_extern(T_Parser *restrict v_p) {
                     VU_AT(VU_L(1529));
                     #line 1529 "vuc.vu"
                     v_plain = false;
+                    #line 1529 "vuc.vu"
+                    VU_AT(VU_L(1529));
+                    #line 1529 "vuc.vu"
+                    break;
                 #line 1529 "vuc.vu"
                 }
                 #line 1529 "vuc.vu"
@@ -101416,6 +101450,8 @@ VU_FN bool fn_find_word(vu_str *restrict v_t, vu_str *restrict v_w) {
                 #line 6998 "vuc.vu"
                         static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 84, 112};
                 #line 6998 "vuc.vu"
+                        if (!VU_B16_QUICK) {
+                #line 6998 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_t)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 0; break; } }
                 #line 6998 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_t)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 1; break; } }
@@ -101448,7 +101484,7 @@ VU_FN bool fn_find_word(vu_str *restrict v_t, vu_str *restrict v_w) {
                 #line 6998 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_t)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 15; break; } }
                 #line 6998 "vuc.vu"
-                        vu_si += 16;
+                        vu_si += 16; }
                 #line 6998 "vuc.vu"
                         if (vu_si <= vu_lim)
                 #line 6998 "vuc.vu"
@@ -110301,6 +110337,8 @@ VU_FN vu_str fn_sp_parse(vu_str *restrict v_pc, vu_str *restrict v_lv, int64_t v
                 #line 8047 "vuc.vu"
                         static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 80, 112};
                 #line 8047 "vuc.vu"
+                        if (!VU_B16_QUICK) {
+                #line 8047 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_inner)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_i = vu_si + 0; break; } }
                 #line 8047 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_inner)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_i = vu_si + 1; break; } }
@@ -110333,7 +110371,7 @@ VU_FN vu_str fn_sp_parse(vu_str *restrict v_pc, vu_str *restrict v_lv, int64_t v
                 #line 8047 "vuc.vu"
                         { uint8_t vu_sc0 = ((*v_inner)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_i = vu_si + 15; break; } }
                 #line 8047 "vuc.vu"
-                        vu_si += 16;
+                        vu_si += 16; }
                 #line 8047 "vuc.vu"
                         if (vu_si <= vu_lim)
                 #line 8047 "vuc.vu"
@@ -113950,6 +113988,8 @@ VU_FN void fn_ety_put(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict 
             #line 8523 "vuc.vu"
                     static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 80, 112};
             #line 8523 "vuc.vu"
+                    if (!VU_B16_QUICK) {
+            #line 8523 "vuc.vu"
                     { uint8_t vu_sc0 = ((*v_t)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 0; break; } }
             #line 8523 "vuc.vu"
                     { uint8_t vu_sc0 = ((*v_t)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 1; break; } }
@@ -113982,7 +114022,7 @@ VU_FN void fn_ety_put(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict 
             #line 8523 "vuc.vu"
                     { uint8_t vu_sc0 = ((*v_t)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 15; break; } }
             #line 8523 "vuc.vu"
-                    vu_si += 16;
+                    vu_si += 16; }
             #line 8523 "vuc.vu"
                     if (vu_si <= vu_lim)
             #line 8523 "vuc.vu"
@@ -155831,6 +155871,8 @@ VU_FN bool fn_mv_hits(vu_str *restrict v_vc, vu_str *restrict v_pc) {
             #line 13621 "vuc.vu"
                     static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 80, 112};
             #line 13621 "vuc.vu"
+                    if (!VU_B16_QUICK) {
+            #line 13621 "vuc.vu"
                     { uint8_t vu_sc0 = ((*v_vc)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_e = vu_si + 0; break; } }
             #line 13621 "vuc.vu"
                     { uint8_t vu_sc0 = ((*v_vc)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_e = vu_si + 1; break; } }
@@ -155863,7 +155905,7 @@ VU_FN bool fn_mv_hits(vu_str *restrict v_vc, vu_str *restrict v_pc) {
             #line 13621 "vuc.vu"
                     { uint8_t vu_sc0 = ((*v_vc)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_e = vu_si + 15; break; } }
             #line 13621 "vuc.vu"
-                    vu_si += 16;
+                    vu_si += 16; }
             #line 13621 "vuc.vu"
                     if (vu_si <= vu_lim)
             #line 13621 "vuc.vu"
@@ -163905,6 +163947,8 @@ VU_FN vu_str fn_fn_sym(vu_str *restrict v_c) {
         #line 14562 "vuc.vu"
                 static const uint8_t vu_bt[16] = {168, 248, 248, 248, 248, 248, 248, 248, 248, 248, 240, 80, 80, 80, 80, 112};
         #line 14562 "vuc.vu"
+                if (!VU_B16_QUICK) {
+        #line 14562 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_c)).data[vu_si + 0 + 0]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 0; break; } }
         #line 14562 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_c)).data[vu_si + 0 + 1]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 1; break; } }
@@ -163937,7 +163981,7 @@ VU_FN vu_str fn_fn_sym(vu_str *restrict v_c) {
         #line 14562 "vuc.vu"
                 { uint8_t vu_sc0 = ((*v_c)).data[vu_si + 0 + 15]; if (!(vu_byte_member(vu_sc0, vu_bt))) { v_j = vu_si + 15; break; } }
         #line 14562 "vuc.vu"
-                vu_si += 16;
+                vu_si += 16; }
         #line 14562 "vuc.vu"
                 if (vu_si <= vu_lim)
         #line 14562 "vuc.vu"
@@ -180215,4 +180259,4 @@ VU_FN VU_CLONE void fn_jz(T_G *restrict v_g, T_Node *restrict v_n, bool v_safe, 
     #line 16558 "vuc.vu"
     drop_Str(&_t1);
 }
-#include "vuc_seed_tail.h" /* 1308400004 */
+#include "vuc_seed_tail.h" /* 702978707 */

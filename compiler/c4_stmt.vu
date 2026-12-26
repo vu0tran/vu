@@ -1618,6 +1618,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     var sink = RowSink()
     if bulk and i + 1 < b.kids.len and (st.k == "range" or (st.k == "if" and st.op == "parmap")):
       sink = row_sink(&g, b, i)
+    if sink.push_id == 0 and bulk and not g.workload_off and i + 1 < b.kids.len and (st.k == "range" or st.k == "each" or (st.k == "if" and st.op == "parmap")): sink = count_sink(&g, b, i)
     var decode = 0
     var json_init = ""
     swap(&json_init, &json_pending)

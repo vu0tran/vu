@@ -1,0 +1,9 @@
+# attack: a flag search whose test fails on a later pass: the list read behind an 'and' isn't skipped
+# expect: panic index 1 out of bounds for a list of length 1
+fn at(xs: [Int], ks: [Int], j: Int) -> Bool:
+  var hit = false
+  for x in xs:
+    if x == 3 or (x > 4 and x == ks[j]): hit = true
+  return hit
+fn main():
+  print("{at([3, 1, 9], [3], 1)}")

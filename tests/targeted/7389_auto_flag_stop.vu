@@ -1,0 +1,62 @@
+# attack: searches that set a flag and go on: over lists, maps, bytes and records, both answers, a last match kept, a test that reads the flag, an own ==
+# expect: output true false true false true 3 true 72 72 1 true true false false 200
+type P:
+  a, b: Int
+  n: Str
+type M:
+  c: Int
+fn ==(a: M, b: M) -> Bool:
+  if a.c > 90: print("seen {a.c}")
+  return a.c == b.c
+fn has(xs: [Int], k: Int) -> Bool:
+  var found = false
+  for x in xs:
+    if x == k: found = true
+  return found
+fn digits(s: Str) -> Bool:
+  var ok = true
+  for i in 0..s.len:
+    let c = s[i]
+    if c < '0' or c > '9': ok = false
+  return ok
+fn neg(ps: [P]) -> Int:
+  var bad = 0
+  var why = 1
+  for p in ps:
+    if p.a < 0 or p.n == "z":
+      bad = 7
+      why = 2
+  return bad * 10 + why
+fn late(xs: [Int]) -> Int:
+  var at = -1
+  for i in 0..xs.len:
+    if xs[i] == 5: at = i
+  return at
+fn flips(xs: [Int]) -> Bool:
+  var on = false
+  for x in xs:
+    if x == 5 and not on: on = true
+  return on
+fn at(xs: [Int], ks: [Int], j: Int) -> Bool:
+  var hit = false
+  for x in xs:
+    if x == ks[j]: hit = true
+  return hit
+fn main():
+  var out: [Str] = []
+  let xs = [3, 5, 9, 5, 0 - 2]
+  out.push("{has(xs, 5)} {has(xs, 6)} {digits("123")} {digits("12a")} {digits("")} {late(xs)} {flips(xs)}")
+  out.push("{neg([P(1, 2, "a"), P(-1, 0, "b")])} {neg([P(1, 2, "z")])} {neg([])}")
+  let m: {Int: Int} = {1: 2, 3: 4}
+  var seen = false
+  for x in m:
+    if x == 3: seen = true
+  out.push("{seen} {at(xs, [1, 9], 1)} {at(xs, [1, 9], 0)} {at([], [1], 7)}")
+  var same = 0
+  for k in 0..200:
+    var hit = false
+    for x in xs:
+      if x == xs[k % 5]: hit = true
+    if hit: same += 1
+  out.push("{same}")
+  print(" ".join(out))

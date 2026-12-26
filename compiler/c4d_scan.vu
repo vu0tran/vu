@@ -539,6 +539,8 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   if p.prefix:
     # A table lookup on one byte is cheap. Unroll the first block to
     # avoid two shuffles and a mask reduction for short identifiers.
+    # (x86-64 reads a block's result in one instruction, so there the first 16 are a block too: a
+    # tokenizer over 10 MB of C, 206 ms unrolled, 174 ms so, 197 ms with the comparisons one by one)
     let src = "(" + p.seqs[p.lseq[0]] + ").data[vu_si + " + scan_roff(p, 0)
     out.push("        static const uint8_t vu_bt[16] = {{" + p.cols + "}};")
     one = "vu_byte_member(vu_sc0, vu_bt)"
@@ -546,9 +548,10 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
     if p.mask.startswith("(~"):
       one = "(!" + one + ")"
       mask = sm_not(mask)
+    out.push("        if (!VU_B16_QUICK) {{")
     for k in 0..16:
       out.push("        {{ uint8_t vu_sc0 = " + src + " + {k}]; if (!(" + one + ")) {{ " + ctr + " = vu_si + {k}; break; }} }}")
-    out.push("        vu_si += 16;")
+    out.push("        vu_si += 16; }}")
     out.push("        if (vu_si <= vu_lim)")
   else:
     for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + "];")
@@ -1335,14 +1338,19 @@ type RowSink:
   put: Str = ""
 
 fn sink_fresh(g: G, b: Node, i: Int, xs: Str) -> Bool:
+  if not list_fresh(g, b, i, xs): return false
+  let el = inner_of(g.vars[lookup(g, xs)].ty)
+  if not (el in g.structs) or not is_copy(g, el) or g.structs[el].fields.len > 16: return false
+  for f in g.structs[el].fields:
+    if f.ty != "Int" and f.ty != "Byte" and f.ty != "Bool" and f.ty != "Float": return false
+  return true
+
+# Whether xs is an empty list made in this block, unused before statement i
+fn list_fresh(g: G, b: Node, i: Int, xs: Str) -> Bool:
   let v = lookup(g, xs)
   if v < 0: return false
   let x = g.vars[v]
   if x.kind != "local" or x.ptr or not x.mutable or x.state != "no" or x.frozen.len > 0 or tkind(g, x.ty) != "list": return false
-  let el = inner_of(x.ty)
-  if not (el in g.structs) or not is_copy(g, el) or g.structs[el].fields.len > 16: return false
-  for f in g.structs[el].fields:
-    if f.ty != "Int" and f.ty != "Byte" and f.ty != "Bool" and f.ty != "Float": return false
   for j in 0..i:
     let s = b.kids[i - 1 - j]
     if s.k == "let" and s.name == xs and s.line == x.line:
@@ -1531,6 +1539,58 @@ fn sink_light(g: G, lp: Node) -> Bool:
     if body.kids[j].k != "let" or not sink_scalar(g, body.kids[j], true): return false
   let last = body.kids[n - 1]
   return prefix_receiver(last, "push") != "" and last.kids[0].kids.len == 2 and sink_scalar(g, last.kids[0].kids[1], true)
+
+# A loop that only fills a list of plain values whose elements nothing reads, as in
+#   let odd = [x for x in xs if x % 2 == 1]
+#   print("{odd.len}")
+# The pushes count (the header's own length, with no buffer). The value pushed and the tests around it
+# are still computed, with their checks. Only for a light body, which one thread counts faster than the
+# pool makes the list; a loop that calls something keeps its passes on threads.
+fn count_sink(var g: G, b: Node, i: Int) -> RowSink:
+  let lp = pm_loop_of(b.kids[i])
+  if (lp.k != "range" and lp.k != "each") or lp.is_par or lp.op != "" or i + 1 >= b.kids.len: return RowSink()
+  if node_count(lp, 0) > 80 or ef_bad(lp) or has_kind(lp, "try") or has_kind(lp, "return") or has_kind(lp, "fail"): return RowSink()
+  let call = count_push(g, lp.kids[lp.kids.len - 1])
+  if call.k == "": return RowSink()
+  let xs = call.kids[0].kids[0].name + ""
+  if call.id <= 0 or call.id in g.row_push or call.kids.len != 2 or call.kids[1].flag or not sink_scalar(g, call.kids[1], false): return RowSink()
+  if not list_fresh(g, b, i, xs) or g.vars[lookup(g, xs)].bits or not is_copy(g, inner_of(g.vars[lookup(g, xs)].ty)): return RowSink()
+  if list_uses(lp, xs) != 1: return RowSink()
+  for j in i + 1..b.kids.len:
+    if not count_reads(b.kids[j], xs): return RowSink()
+  g.row_push[call.id] = "(void)vu_row; (@LIST@).len++;"
+  opt_note(&g, lp.line, "count a list's elements without storing them")
+  return RowSink(push_id: call.id)
+
+# The push a loop's body ends in, under lets and ifs that call nothing
+fn count_push(g: G, body: Node) -> Node:
+  if body.k != "block" or body.kids.len == 0: return blank_node()
+  let last = body.kids.len - 1
+  for j in 0..last:
+    if body.kids[j].k != "let" or not sink_scalar(g, body.kids[j], false): return blank_node()
+  let st = body.kids[last]
+  if st.k == "if":
+    if st.op != "" or st.flag2 or st.kids.len != 2 or not sink_scalar(g, st.kids[0], false): return blank_node()
+    return count_push(g, st.kids[1])
+  if prefix_receiver(st, "push") == "": return blank_node()
+  return copy_node(st.kids[0])
+
+fn list_uses(e: Node, name: Str) -> Int:
+  var n = 1 if (e.k == "name" and e.name == name) else 0
+  if (e.k == "let" or e.k == "param" or e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): n += 2
+  for k in e.kids: n += list_uses(k, name)
+  return n
+
+# Whether e reads nothing of the list xs but its length
+fn count_reads(e: Node, xs: Str) -> Bool:
+  if rank_length(e, xs): return true
+  if e.k == "name": return e.name != xs
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn" or e.k == "ref" or e.k == "select" or e.is_par: return not mentions_name(e, xs)
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == xs or e.name2 == xs): return false
+  if e.k == "assign" and mentions(e.kids[0], xs): return false
+  for k in e.kids:
+    if not count_reads(k, xs): return false
+  return true
 
 fn row_sink(var g: G, b: Node, i: Int) -> RowSink:
   let n = b.kids[i]
