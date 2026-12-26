@@ -47,8 +47,9 @@ type Local:
 # until a numeric operation or a platform call needs an XMM register.
 # A value already loaded: `slot` holds what the path `key` reads. Paths start at a local's slot, so
 # shadowed names never meet. "" is an entry something has changed since.
+# shape is the path without its indexes (a[i].b is a[].b), inner the indexes' own paths.
 type Seen:
-  key, slot: Str
+  key, slot, shape, inner: Str
 
 type B:
   code: Str = ""
@@ -255,33 +256,54 @@ fn hit(b:B,key:Str)->Str:
     if b.seen[i].key==key: return b.seen[i].slot+""
   return ""
 
+fn hit2(b:B,one:Str,other:Str)->Str:
+  let x=hit(b,one)
+  return x if x!="" else hit(b,other)
+
 # Remembers that %rax holds the value of a path.
 fn note(var b:B,key:Str):
   if key=="": return
   let s=save(&b)
-  b.seen.push(Seen(key+"",s))
+  b.seen.push(seen(key+"",s))
+
+fn shape_of(key:Str,var inner:Str)->Str:
+  if key.find("[")<0 and key.find("{{")<0: return key+""
+  var out=""
+  var depth=0
+  for c in key.chars():
+    if c=="]" or c=="}}": depth-=1
+    if depth==0: out+=c
+    else: inner+=c
+    if c=="[" or c=="{{": depth+=1
+  return out
+
+fn seen(key:Str,slot:Str)->Seen:
+  var inner=""
+  let shape=shape_of(key,&inner)
+  return Seen(key+"",slot+"",shape,inner)
 
 fn forget(var b:B,n:Int):
   while b.seen.len>n: b.seen.pop()
 
-# Drops the entries a change to path p can reach. inside: only what p holds changed, not p itself.
+# Drops the entries a change to path p can reach: p itself and what it holds, with any index standing
+# for any other, and paths whose index p decides. a[i][j] = v leaves what's known of a[i]'s length
+# and storage. inside: only what p holds changed, not p itself.
 fn kill(var b:B,p:Str,inside:Bool):
   if p=="": return
+  var unused=""
+  let shape=shape_of(p,&unused)
   let open=p.find("[")
-  var close=-1
-  if open>=0:
-    # any index of the same list may be the same element; other fields of it are untouched
-    close=p.rfind("]")
-  let head=p[0..open+1]+"" if open>=0 else p+""
-  let tail=p[close..p.len]+"" if open>=0 else ""
+  let head=p[0..open]+"" if open>=0 else p+""
   for i in 0..b.seen.len:
-    let k=b.seen[i].key+""
-    let at=k.find(head)
-    if at<0: continue
-    if open>=0:
-      if k.find(tail,at)<0: continue
-    elif inside and k.find(p+".")<0 and k.find(p+"[")<0 and k.find(p+"{{")<0: continue
-    b.seen[i].key=""
+    if b.seen[i].key=="": continue
+    var gone=b.seen[i].inner!="" and b.seen[i].inner.find(head)>=0
+    if not gone and b.seen[i].shape.startswith(shape):
+      let n=b.seen[i].shape.len
+      if n==shape.len: gone=not inside
+      else:
+        let c=b.seen[i].shape[shape.len]
+        gone=c=='.' or c=='[' or c=='{'
+    if gone: b.seen[i].key=""
 
 fn reads_only(n:Str)->Bool:
   return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","write","send","recv","close"]
@@ -296,27 +318,92 @@ fn kill_all(g:Info,var b:B,e:N):
     kill(&b,p,false)
   for x in e.c: kill_all(g,&b,x)
 
+# What a loop reads through on every pass: the lists and texts it indexes or measures.
+fn bases(g:Info,b:B,e:N,var out:[N],var keys:[Str]):
+  if e.k=="lambda" or e.k=="spawn": return
+  for x in e.c: bases(g,b,x,&out,&keys)
+  if e.k!="index" and (e.k!="field" or e.n!="len"): return
+  let t=typ(g,b,e.c[0])
+  if t!="Str" and not (t.startswith("[") and t.endswith("]")): return
+  let key=path(g,b,e.c[0],false)
+  if key=="" or key in keys or keys.len>=12: return
+  let base=e.c[0].k
+  if base=="index":
+    # a row: only of a list that's measured too, at an index that's a variable or a number
+    let i=e.c[0].c[1]
+    if i.k!="name" and i.k!="int": return
+    if not typ(g,b,e.c[0].c[0]).startswith("["): return
+    let outer=path(g,b,e.c[0].c[0],false)
+    if not (outer in keys): return
+  elif (base!="name" and base!="field") or key.find("[")>=0: return   # (a[i].b: its check can't come early)
+  keys.push(key)
+  out.push(copy_path(e.c[0]))
+
+fn copy_path(e:N)->N:
+  var kids:[N]=[]
+  for x in e.c: kids.push(copy_path(x))
+  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids)
+
+# In front of a loop: drops what its body may change, and loads the lengths and storage of the lists
+# it leaves alone. A row whose index is out of bounds gives an empty list here: the loop's own access
+# to it then fails as it would have, if it's ever made.
+fn enter_loop(g:Info,var b:B,e:N):
+  var lists:[N]=[]
+  var keys:[Str]=[]
+  bases(g,b,e,&lists,&keys)
+  let mark=b.seen.len
+  for k in keys:
+    b.seen.push(seen(k+".len","?"))
+    b.seen.push(seen(k+".*","?"))
+  kill_all(g,&b,e)
+  var stays:[Bool]=[]
+  for i in 0..keys.len: stays.push(b.seen[mark+2*i].key!="" and b.seen[mark+2*i+1].key!="")
+  forget(&b,mark)
+  for i in 0..keys.len:
+    if not stays[i]: continue
+    let k=keys[i]+""
+    if hit(b,k+".len")!="" and hit(b,k+".*")!="": continue
+    let row=lists[i].k=="index"
+    let len=tmp(&b)
+    let data=tmp(&b)
+    if row:
+      let outer=path(g,b,lists[i].c[0],false)
+      let n=hit(b,outer+".len")
+      let d=hit(b,outer+".*")
+      if n=="" or d=="": continue
+      let l=newlabel(&b)
+      let at=argval(g,&b,lists[i].c[1])
+      b.code+=" mov {at},%rax\n mov $.Lnotext,%rdx\n cmp {n},%rax\n jae {l}\n mov {d},%rcx\n mov (%rcx,%rax,8),%rdx\n{l}:\n"
+    else:
+      let p=argval(g,&b,lists[i])
+      b.code+=" mov {p},%rdx\n"
+    b.code+=" mov 8(%rdx),%rcx\n mov %rcx,{len}\n mov (%rdx),%rcx\n mov %rcx,{data}\n"
+    # (a row's under names only element() asks for: list[i].len must fail out of bounds)
+    b.seen.push(seen(k+(".row" if row else ".len"),len))
+    b.seen.push(seen(k+(".rowdata" if row else ".*"),data))
+
 # The element e names: its index in %rax and the list's storage in %rcx, bounds checked.
 fn element(g:Info,var b:B,e:N):
   let key=path(g,b,e.c[0],false)
-  let p=argval(g,&b,e.c[0])
+  let ready=key!="" and hit2(b,key+".len",key+".row")!="" and hit2(b,key+".*",key+".rowdata")!="" and not impure(e.c[1])
+  let p=argval(g,&b,e.c[0]) if not ready else ""
   expr(g,&b,e.c[1])
   if key=="":
     b.code+=" mov {p},%rcx\n cmp 8(%rcx),%rax\n jae .Lbounds\n mov (%rcx),%rcx\n"
     return
   let at=path(g,b,e.c[1],false)
   if at=="" or not (key+"|"+at in b.safe):
-    var len=hit(b,key+".len")
+    var len=hit2(b,key+".len",key+".row")
     if len=="":
       len=tmp(&b)
       b.code+=" mov {p},%rcx\n mov 8(%rcx),%rdx\n mov %rdx,{len}\n"
-      b.seen.push(Seen(key+".len",len+""))
+      b.seen.push(seen(key+".len",len+""))
     b.code+=" cmp {len},%rax\n jae .Lbounds\n"
-  let data=hit(b,key+".*")
+  let data=hit2(b,key+".*",key+".rowdata")
   if data=="":
     let d=tmp(&b)
     b.code+=" mov {p},%rcx\n mov (%rcx),%rcx\n mov %rcx,{d}\n"
-    b.seen.push(Seen(key+".*",d+""))
+    b.seen.push(seen(key+".*",d+""))
   else: b.code+=" mov {data},%rcx\n"
 
 fn alloc(var b:B,n:Int) -> Str:
@@ -1601,7 +1688,7 @@ fn loopstmt(g:Info,var b:B,e:N):
   b.br = end+""
   b.cont = step+""
   if e.k=="while":
-    kill_all(g,&b,e)
+    enter_loop(g,&b,e)
     b.code += "{begin}:\n"
     cond(g,&b,e.c[0],end,false)
     sure=b.sure
@@ -1612,7 +1699,7 @@ fn loopstmt(g:Info,var b:B,e:N):
     let i=save(&b)
     expr(g,&b,e.c[1])
     let hi=save(&b)
-    kill_all(g,&b,e.c[2])
+    enter_loop(g,&b,e.c[2])
     sure=b.seen.len
     # for i in 0..xs.len where the body leaves xs alone: xs[i] is in bounds
     if e.c[0].k=="int" and e.c[0].num>=0 and e.c[1].k=="field" and e.c[1].n=="len":
@@ -1638,7 +1725,7 @@ fn loopstmt(g:Info,var b:B,e:N):
     if p=="": p = argval(g,&b,e.c[0])
     b.view=false
     let t = typ(g,b,e.c[0])
-    kill_all(g,&b,e.c[1])
+    enter_loop(g,&b,e.c[1])
     sure=b.seen.len
     if not b.leak and fresh(g,e.c[0]) and p.startswith("-") and owning(g,t) and t.find("?")<0:
       b.locals.push(Local("",p+"",t+"",false))
@@ -1882,12 +1969,12 @@ fn stmt1(g:Info,var b:B,e:N):
     kill(&b,p,false)
     if at!="":
       let name=cell(g,b,e.c[0].c[0],e.c[0].c[1])
-      if name!="": b.seen.push(Seen(name,at))
+      if name!="": b.seen.push(seen(name,at))
     # what was stored is what the place holds now
     if stored!="":
       let now=path(g,b,e.c[0],false)
       # (xs[xs[0]] = v may change which place its own path names)
-      if now!="" and now.count("[")<=1: b.seen.push(Seen(now,stored))
+      if now!="" and now.count("[")<=1: b.seen.push(seen(now,stored))
   elif k=="spawn": closure(g,&b,e)
   else: missed(&b,e,"stmt")
 

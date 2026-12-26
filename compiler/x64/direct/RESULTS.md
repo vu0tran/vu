@@ -53,16 +53,17 @@ it. All give stock vuc's output ([programs.txt](measurements/programs.txt)).
 
 | Programs | Median throughput | Geometric mean |
 |---|---:|---:|
-| everyday | 51% | 49% |
-| workloads | 51% | 44% |
-| text and maps | 53% | 42% |
-| memory layout | 40% | 25% |
-| numeric | 31% | 24% |
-| All 33 | 51% | 37% |
+| everyday | 50% | 49% |
+| workloads | 57% | 46% |
+| text and maps | 48% | 43% |
+| memory layout | 43% | 26% |
+| numeric | 32% | 27% |
+| All 33 | 48% | 38% |
 
 Peak memory is 1.7 times LLVM's (geometric mean). When this was first measured the median was 45% and
 memory 2.8 times. Since then strings and structs are freed by their last holder, and a map lookup is
-reused for the same key. Building one program takes about 0.06 s against 1.2 s, once the C runtime's
+reused for the same key. Lengths and storage of lists a loop leaves alone are loaded before it, which
+took tiling/addt from about 40% to 65%. Building one program takes about 0.06 s against 1.2 s, once the C runtime's
 object exists (about 3 s, the same for every program).
 
 Integer overflow isn't checked here and is in the stock build, so the figures flatter this backend a

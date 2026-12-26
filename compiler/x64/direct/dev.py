@@ -8,7 +8,7 @@
 NAME is part of a program's path. Kept in ~/.cache/vu-x64: the C runtime's object, stock vuc's
 binaries (clang-19) with their output, each under a hash of what it was made from.
 measure.py doesn't use any of it: a cold build is timed with nothing kept."""
-import hashlib, json, os, statistics as S, subprocess, sys, tempfile, time
+import hashlib, json, os, statistics as S, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 D = Path(__file__).resolve().parent
@@ -40,7 +40,7 @@ def kept(name, make):
     out = STORE / name
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(out.name + ".tmp%d" % os.getpid())
+        tmp = out.with_name(out.name + ".tmp%d-%d" % (os.getpid(), threading.get_ident()))
         make(tmp)
         os.replace(tmp, out)
     return out
