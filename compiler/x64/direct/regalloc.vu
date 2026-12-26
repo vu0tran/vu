@@ -30,6 +30,7 @@ type Ins:
   uses: [Int] = []
   defs: [Int] = []
   dead: Bool = false
+  args: Int = 0         # a call: the argument registers it reads, one bit each
 
 type Vars:
   ids: {Str: Int} = {}  # slot text -> variable
@@ -204,12 +205,14 @@ fn call_uses(var code: [Ins]):
       for r in 0..NREG: set[r] = false
       continue
     if code[i].op == "call":
-      if code[i].a == "Vdxpush_slow":
-        code[i].uses.push(RDI)
-        code[i].uses.push(RSI)
+      var mask = 0
+      if code[i].a == "Vdxpush_slow": mask = (1 << RDI) | (1 << RSI)
       else:
         for r in args:
-          if set[r]: code[i].uses.push(r)
+          if set[r]: mask = mask | (1 << r)
+      code[i].args = mask
+      for r in args:
+        if (mask >>> r) & 1 == 1: code[i].uses.push(r)
       for r in 0..NREG: set[r] = false
     else:
       for r in code[i].defs:
@@ -493,6 +496,139 @@ fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
             again = true
             continue
 
+fn full_reg(s: Str) -> Int:
+  if s.len < 3 or s[0] != '%': return -1
+  let r = reg_id(s)
+  return r if r >= 0 and s == reg_name(r) else -1
+
+# s with each register of its address read from the one it was copied from.
+fn readdress(s: Str, same: [Int]) -> Str:
+  var regs: [Int] = []
+  address_regs(s, &regs)
+  var out = s + ""
+  for r in regs:
+    if same[r] >= 0: out = rename(out, reg_name(r), reg_name(same[r]))
+  return out
+
+fn rename(s: Str, r: Str, to: Str) -> Str:
+  return s.replace("{r})", "{to})").replace("{r},", "{to},")
+
+# Copies inside a block. While a register holds what another one does, or what a stack slot does, it
+# is read from there: the copy most often has no reader left then (prune), and a slot isn't loaded
+# twice. fixed: the slots whose address is known elsewhere.
+fn propagate(var code: [Ins], fixed: {Str: Bool}):
+  var same: [Int] = [-1] * NREG
+  var holds: [Str] = []
+  for r in 0..NREG: holds.push("")
+  var copies = 0
+  var held = 0
+  var v = Vars()
+  for i in 0..code.len:
+    if code[i].dead: continue
+    if code[i].label != "":
+      if copies > 0:
+        for r in 0..NREG: same[r] = -1
+      if held > 0:
+        for r in 0..NREG: holds[r] = ""
+      copies = 0
+      held = 0
+      continue
+    let op = code[i].op + ""
+    if is_jump(op) or op == "ret" or op == "leave": continue
+    if op != "call" and op != "rep" and copies + held > 0:
+      var changed = false
+      let a = code[i].a + ""
+      let b = code[i].b + ""
+      let ra = full_reg(a)
+      if ra >= 0:
+        if same[ra] >= 0 and (a != b or op == "test") and op != "idiv" and op != "pop" and op != "inc" and op != "dec" and op != "neg" and not op.startswith("set"):
+          code[i].a = reg_name(same[ra])
+          changed = true
+      elif is_slot(a):
+        if held > 0 and b != "" and op != "lea" and b != a:
+          for r in 0..NREG:
+            if holds[r] == a:
+              code[i].a = reg_name(r)
+              changed = true
+              break
+      elif copies > 0 and a.find("(") >= 0 and a[0] != '*':
+        code[i].a = readdress(a, same)
+        changed = true
+      let reads = op.startswith("cmp") or op == "test"
+      let rb = full_reg(b)
+      if rb >= 0:
+        if reads and same[rb] >= 0:
+          code[i].b = reg_name(same[rb])
+          changed = true
+      elif is_slot(b):
+        if held > 0 and reads:
+          for r in 0..NREG:
+            if holds[r] == b:
+              code[i].b = reg_name(r)
+              changed = true
+              break
+      elif copies > 0 and b.find("(") >= 0:
+        code[i].b = readdress(b, same)
+        changed = true
+      if changed: classify_regs(&v, &code[i])
+    let move = op == "mov" or op == "movq"
+    let ra = full_reg(code[i].a)
+    let rb = full_reg(code[i].b)
+    if move and ra >= 0 and ra == rb:
+      code[i].dead = true
+      continue
+    if move and ra >= 0 and held > 0 and is_slot(code[i].b) and holds[ra] == code[i].b:
+      code[i].dead = true
+      continue
+    for d in code[i].defs:
+      if same[d] >= 0:
+        same[d] = -1
+        copies -= 1
+      if holds[d] != "":
+        holds[d] = ""
+        held -= 1
+      if copies > 0:
+        for r in 0..NREG:
+          if same[r] == d:
+            same[r] = -1
+            copies -= 1
+    if held > 0:
+      let slot = code[i].b + "" if code[i].b != "" else code[i].a + ""
+      if is_slot(slot) and not op.startswith("cmp") and op != "test" and op != "push" and op != "pushq":
+        for r in 0..NREG:
+          if holds[r] == slot:
+            holds[r] = ""
+            held -= 1
+    if not move: continue
+    if ra >= 0 and rb >= 0:
+      same[rb] = ra
+      copies += 1
+      if holds[ra] != "":
+        holds[rb] = holds[ra] + ""
+        held += 1
+    elif ra >= 0 and is_slot(code[i].b) and not (code[i].b in fixed):
+      if holds[ra] == "": held += 1
+      holds[ra] = code[i].b + ""
+    elif rb >= 0 and is_slot(code[i].a) and not (code[i].a in fixed):
+      holds[rb] = code[i].a + ""
+      held += 1
+
+# Moves into registers nothing reads go.
+fn prune(var code: [Ins]):
+  let blocks = blocks_of(code)
+  let out = liveness(code, blocks, 1)
+  for k in 0..blocks.len:
+    var live = out[k]
+    var i = blocks[k].end
+    while i > blocks[k].start:
+      i -= 1
+      if code[i].dead: continue
+      if code[i].defs.len == 1 and code[i].op in ["mov", "movq", "movabs", "movzbq", "lea"] and (live >>> code[i].defs[0]) & 1 == 0:
+        code[i].dead = true
+        continue
+      for d in code[i].defs: live = live & ((1 << d) ^ -1)
+      for u in code[i].uses: live = live | (1 << u)
+
 # Unreachable code, jumps to jumps and jumps to the next line go; a loop's first test is repeated at
 # its end, so a pass takes one jump.
 fn tidy(var code: [Ins]) -> [Ins]:
@@ -551,7 +687,7 @@ fn tidy(var code: [Ins]) -> [Ins]:
       while k < code.len and (code[k].dead or (code[k].label != "" and code[k].label != code[j].a)): k += 1
       if k >= code.len or code[k].label != code[j].a: out.push(Ins("jmp", code[j].a + "", "", "", [], [], false))
       continue
-    out.push(Ins(code[i].op + "", code[i].a + "", code[i].b + "", code[i].label + "", [], [], false))
+    out.push(Ins(code[i].op + "", code[i].a + "", code[i].b + "", code[i].label + "", [], [], false, code[i].args))
     if i in behind: out.push(Ins("", "", "", behind[i] + "", [], [], false))
   return out
 
@@ -607,6 +743,7 @@ fn live_before(var code: [Ins]) -> [Int]:
   refresh(&code)
   let blocks = blocks_of(code)
   let out = liveness(code, blocks, 1)
+  # (calls name their arguments themselves: the moves into them may be gone)
   var r: [Int] = [0] * (code.len + 1)
   for k in 0..blocks.len:
     var live: [Int] = [out[k]]
@@ -715,17 +852,21 @@ fn refresh(var code: [Ins]):
   var v = Vars()
   for i in 0..code.len:
     if code[i].dead or code[i].label != "": continue
-    classify(&v, &code[i])
-    # (spill slots are memory to the peephole, not variables)
-    var u: [Int] = []
-    var d: [Int] = []
-    for r in code[i].uses:
-      if r < NREG: u.push(r)
-    for r in code[i].defs:
-      if r < NREG: d.push(r)
-    code[i].uses = u
-    code[i].defs = d
-  call_uses(&code)
+    classify_regs(&v, &code[i])
+
+fn classify_regs(var v: Vars, var x: Ins):
+  classify(&v, &x)
+  # (spill slots are memory to the peephole, not variables)
+  var u: [Int] = []
+  var d: [Int] = []
+  for r in x.uses:
+    if r < NREG: u.push(r)
+  for r in x.defs:
+    if r < NREG: d.push(r)
+  for r in 0..FIRST_SAVED:
+    if (x.args >>> r) & 1 == 1: u.push(r)
+  x.uses = u
+  x.defs = d
 
 fn run(text: Str, name: Str, arm: Bool) -> Result:
   var code: [Ins] = []
@@ -878,7 +1019,13 @@ fn run(text: Str, name: Str, arm: Bool) -> Result:
     if is_slot(code[i].b): code[i].b = text_of[v.ids[code[i].b] - NREG] + ""
     if code[i].op == "movabs" and code[i].a.len < 11:
       code[i].op = "movq" if code[i].b[0] != '%' else "mov"
+  var fixed: {Str: Bool} = {}
+  for slot in taken: fixed[text_of[v.ids[slot] - NREG]] = true
   refresh(&code)
+  peephole(&code, 1)
+  refresh(&code)
+  propagate(&code, fixed)
+  prune(&code)
   peephole(&code, 1)
   code = tidy(&code)
   var data = ""
