@@ -1072,6 +1072,9 @@ fn expr(g:Info,var b:B,e:N):
     let v=scalar(g,b,e.c[0])
     expr(g,&b,e.c[1])
     b.code+=" {ins[e.o]} {v},%rax\n"
+  elif k=="bin" and b.arm and e.t=="Int" and (e.o=="/" or e.o=="%") and known(g,b,e.c[1])>2147483647 and known(g,b,e.c[1])<4611686018427387904:
+    expr(g,&b,e.c[0])
+    b.code+=" {"divk" if e.o=="/" else "modk"} ${known(g,b,e.c[1])},%rax\n"
   elif k=="bin" and (e.o=="and" or e.o=="or"):
     boolean(g,&b,e)
   elif k=="bin" and e.o=="in" and typ(g,b,e.c[1]).startswith("{{"):
@@ -1145,12 +1148,12 @@ fn expr(g:Info,var b:B,e:N):
     else: expr(g,&b,e.c[1])
     forget(&b,sure)
     b.code += "{l}:\n"
+  elif k=="ifx" and chosen(g,&b,e): return
   elif k=="ifx":
     let l = newlabel(&b)
     let end = newlabel(&b)
-    expr(g,&b,e.c[0])
-    b.code += " test %rax,%rax\n jz {l}\n"
-    let sure=b.seen.len
+    cond(g,&b,e.c[0],l,false)
+    let sure=b.sure
     expr(g,&b,e.c[1])
     forget(&b,sure)
     b.code += " jmp {end}\n{l}:\n"
@@ -1160,6 +1163,29 @@ fn expr(g:Info,var b:B,e:N):
   elif k=="lambda": closure(g,&b,e)
   else: missed(&b,e,"expr")
 
+
+# a if x < y else b of values that are there already: no branch to guess wrong.
+fn chosen(g:Info,var b:B,e:N)->Bool:
+  let c=e.c[0]
+  if c.k!="bin" or not (c.o in ["==","!=","<",">","<=",">="]): return false
+  let t=typ(g,b,c.c[0])
+  if not (t in ["Int","Byte","Bool"]) or impure(c): return false
+  for i in 1..3:
+    if not (typ(g,b,e.c[i]) in ["Int","Byte","Bool"]) or scalar(g,b,e.c[i])=="": return false
+  let x=argval(g,&b,c.c[0])
+  let y=argval(g,&b,c.c[1])
+  # (looked up again: what the comparison loaded may be theirs)
+  let yes=scalar(g,b,e.c[1])
+  let no=scalar(g,b,e.c[2])
+  let cc={"==":"e","!=":"ne","<":"l",">":"g","<=":"le",">=":"ge"}
+  b.code+=" mov {x},%rax\n cmp {y},%rax\n mov {no},%rax\n mov {yes},%rcx\n cmov{cc[c.o]} %rcx,%rax\n"
+  return true
+
+# The value of an Int literal or const, or 0.
+fn known(g:Info,b:B,e:N)->Int:
+  if e.k=="int": return e.num
+  if e.k=="name" and lookup(b,e.n)<0 and e.n in g.con: return known(g,b,g.items[g.con[e.n]].c[0])
+  return 0
 
 fn throwing(var b:B,name:Str,args0:[Str],t:Str):
   let out = alloc(&b,3)
@@ -1989,7 +2015,9 @@ fn stmt1(g:Info,var b:B,e:N):
     expr(g,&b,e.c[0])
     b.view=false
     let t = typ(g,b,e.c[0])
-    if e.a and t=="Str": b.code += " mov %rax,%rdi\n call dxdup\n"
+    if e.a and t=="Str":
+      # (a text just made is this variable's already)
+      if not fresh_text(g,b,e.c[0]): b.code += " mov %rax,%rdi\n call dxdup\n"
     elif t=="Str" or t=="Str?" or e.a or b.copied: keep_value(g,&b,e.c[0])
     let s = bind(&b,e.n,t,false)
     if not is_place(b,e.c[0]):
@@ -2291,10 +2319,26 @@ fn prelude(arm:Bool,mac:Bool):
   print("3:")
   print(" mov (%rax),%rcx")
   print(" mov %rcx,(%rdx,%rdi)")
+  print(" lea (%rax,%rdi),%rcx")
+  print(" and $24,%rdi")
+  print(" jz 32f")
   print("31:")
+  print(" sub $8,%rcx")
+  print(" movq $0,(%rcx)")
   print(" sub $8,%rdi")
-  print(" movq $0,(%rax,%rdi)")
   print(" jnz 31b")
+  print("32:")
+  print(" cmp %rax,%rcx")
+  print(" je 34f")
+  print("33:")
+  print(" sub $32,%rcx")
+  print(" movq $0,(%rcx)")
+  print(" movq $0,8(%rcx)")
+  print(" movq $0,16(%rcx)")
+  print(" movq $0,24(%rcx)")
+  print(" cmp %rax,%rcx")
+  print(" jne 33b")
+  print("34:")
   print(" ret")
   print("4:")
   print(" cmp $262144,%rdi")
@@ -2988,14 +3032,19 @@ fn prelude(arm:Bool,mac:Bool):
   print(" jg dxmutable")
   print(" movq $-1,16(%rdi)")
   print(" ret")
+  # (with room to grow: it's about to be appended to)
   print("dxmutable:")
   print(" push %rdi")
-  print(" mov $3,%edi")
-  print(" mov $8,%esi")
-  print(" call dxalloc")
+  print(" mov 8(%rdi),%rdi")
+  print(" add $31,%rdi")
+  print(" and $-16,%rdi")
+  print(" call dxstrnew")
   print(" pop %rsi")
+  print(" push %rax")
   print(" mov %rax,%rdi")
-  print(" jmp "+("sret:" if arm else "")+"vu_str_copy")
+  print(" call dxcat")
+  print(" pop %rax")
+  print(" ret")
   print("dxargs:")
   print(" push %rbx")
   print(" push %r12")

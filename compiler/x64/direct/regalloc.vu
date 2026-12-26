@@ -40,6 +40,15 @@ fn reg_name(r: Int) -> Str:
   let names = ["%rax","%rcx","%rdx","%rsi","%rdi","%r8","%r9","%r10","%r11","%rbx","%r12","%r13","%r14","%r15","%r16","%r17","%r18","%r19","%r20","%r21","%r22","%r23"]
   return names[r] + ""
 
+# The names of a register's low 32 and 8 bits.
+fn name32(r: Int) -> Str:
+  let names = ["%eax","%ecx","%edx","%esi","%edi","%r8d","%r9d","%r10d","%r11d","%ebx","%r12d","%r13d","%r14d","%r15d","%r16d","%r17d","%r18d","%r19d","%r20d","%r21d","%r22d","%r23d"]
+  return names[r] + ""
+
+fn name8(r: Int) -> Str:
+  let names = ["%al","%cl","%dl","%sil","%dil","%r8b","%r9b","%r10b","%r11b","%bl","%r12b","%r13b","%r14b","%r15b","%r16b","%r17b","%r18b","%r19b","%r20b","%r21b","%r22b","%r23b"]
+  return names[r] + ""
+
 fn reg_id(s: Str) -> Int:
   match s:
     "%rax", "%eax", "%ax", "%al": return 0
@@ -52,18 +61,18 @@ fn reg_id(s: Str) -> Int:
     "%r10", "%r10d", "%r10b": return 7
     "%r11", "%r11d", "%r11b": return 8
     "%rbx", "%ebx", "%bl": return 9
-    "%r12", "%r12d": return 10
-    "%r13", "%r13d": return 11
-    "%r14", "%r14d": return 12
-    "%r15", "%r15d": return 13
-    "%r16": return 14
-    "%r17": return 15
-    "%r18": return 16
-    "%r19": return 17
-    "%r20": return 18
-    "%r21": return 19
-    "%r22": return 20
-    "%r23": return 21
+    "%r12", "%r12d", "%r12b": return 10
+    "%r13", "%r13d", "%r13b": return 11
+    "%r14", "%r14d", "%r14b": return 12
+    "%r15", "%r15d", "%r15b": return 13
+    "%r16", "%r16d", "%r16b": return 14
+    "%r17", "%r17d", "%r17b": return 15
+    "%r18", "%r18d", "%r18b": return 16
+    "%r19", "%r19d", "%r19b": return 17
+    "%r20", "%r20d", "%r20b": return 18
+    "%r21", "%r21d", "%r21b": return 19
+    "%r22", "%r22d", "%r22b": return 20
+    "%r23", "%r23d", "%r23b": return 21
     _: return -1
 
 fn is_slot(s: Str) -> Bool:
@@ -616,6 +625,62 @@ fn propagate(var code: [Ins], fixed: {Str: Bool}):
       holds[rb] = code[i].a + ""
       held += 1
 
+fn renamed(s: Str, r: Int, to: Int) -> Str:
+  if s.len < 3: return s + ""
+  if s[0] == '%':
+    if reg_id(s) != r: return s + ""
+    return reg_name(to) if s == reg_name(r) else name32(to) if s == name32(r) else name8(to)
+  if s[0] == '$' or is_slot(s): return s + ""
+  return rename(s, reg_name(r), reg_name(to))
+
+# What's worked out in one register and then moved to another is worked out there: mov R,D goes, and
+# R is D back to where its value starts, if nothing on the way uses D or leaves the block.
+fn retarget(var code: [Ins]):
+  let blocks = blocks_of(code)
+  let out = liveness(code, blocks, 1)
+  var v = Vars()
+  for k in 0..blocks.len:
+    let start = blocks[k].start
+    let end = blocks[k].end
+    var after: [Int] = [0] * (end - start)
+    var live = out[k]
+    var i = end
+    while i > start:
+      i -= 1
+      after[i - start] = live
+      if code[i].dead: continue
+      for d in code[i].defs: live = live & ((1 << d) ^ -1)
+      for u in code[i].uses: live = live | (1 << u)
+    for j in start..end:
+      if code[j].dead or (code[j].op != "mov" and code[j].op != "movq"): continue
+      let r = full_reg(code[j].a)
+      let to = full_reg(code[j].b)
+      if r < 0 or to < 0 or r == to or (after[j - start] >>> r) & 1 == 1: continue
+      var from = -1
+      var q = j
+      while q > start and j - q < 24:
+        q -= 1
+        if code[q].dead: continue
+        let op = code[q].op + ""
+        if code[q].label != "" or op == "call" or op == "rep" or op == "idiv" or op == "cqto" or op == "ret" or op == "leave" or op.startswith("push") or op.startswith("pop"): break
+        if is_jump(op):
+          if code[q].a != ".Lbounds": break
+          continue
+        if to in code[q].uses or to in code[q].defs: break
+        if r == RCX and (op == "shl" or op == "shr" or op == "sar") and code[q].a[0] == '%': break
+        if r in code[q].defs and not (r in code[q].uses):
+          from = q
+          break
+      if from < 0: continue
+      for q1 in from..j:
+        if code[q1].dead: continue
+        if r in code[q1].uses or r in code[q1].defs:
+          code[q1].a = renamed(code[q1].a, r, to)
+          code[q1].b = renamed(code[q1].b, r, to)
+          classify_regs(&v, &code[q1])
+        after[q1 - start] = (after[q1 - start] & ((1 << r) ^ -1)) | (1 << to)
+      code[j].dead = true
+
 # Moves into registers nothing reads go.
 fn prune(var code: [Ins]):
   let blocks = blocks_of(code)
@@ -1031,6 +1096,8 @@ fn run(text: Str, name: Str, arm: Bool) -> Result:
   propagate(&code, fixed)
   prune(&code)
   peephole(&code, 1)
+  refresh(&code)
+  retarget(&code)
   code = tidy(&code)
   var data = ""
   code = tables(&code, name, &data)
