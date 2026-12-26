@@ -200,6 +200,50 @@ fn dxsplit1(out,s,c: Int):
   dxpiece(out,from,end-from)
 
 fn dxmemchr(p,c,n: Int) -> Int: return 0
+fn dxload1(p,i: Int) -> Int: return 0
+
+# The text s without the bytes table marks at its left (sides & 1) and right (& 2), in the header out.
+fn dxstrip(s,sides,table,out: Int) -> Int:
+  let p = dxload(s,0)
+  var a = 0
+  var b = dxload(s,1)
+  if sides & 1 != 0:
+    while a < b and dxload1(table,dxload1(p,a)) != 0: a += 1
+  if sides & 2 != 0:
+    while b > a and dxload1(table,dxload1(p,b-1)) != 0: b -= 1
+  dxstore(out,0,p+a)
+  dxstore(out,1,b-a)
+  return out
+
+# The words of the text s, as views, pushed to out. A word's end is looked for 8 bytes at a time: in t
+# a byte's top bit is set where the byte is a space or one of 9 to 13.
+fn dxsplitws(out,s: Int):
+  var i = dxload(s,0)
+  let end = i + dxload(s,1)
+  let low = 9187201950435737471
+  while i < end:
+    let c = dxload1(i,0)
+    if c == 32 or (c >= 9 and c <= 13):
+      i += 1
+      continue
+    let from = i
+    i += 1
+    var more = true
+    while more and i + 8 <= end:
+      let w = dxload(i,0)
+      let x = w ^ 2314885530818453536
+      let y = w & low
+      let t = (((x & low) +% low) | x | low) ^ -1
+      let u = (y +% 8608480567731124087) & ((y +% 8246779703540740722) ^ -1) & (w ^ -1) & -9187201950435737472
+      if t | u != 0:
+        i += dxctz(t | u) >>> 3
+        more = false
+      else: i += 8
+    while more and i < end:
+      let d = dxload1(i,0)
+      if d == 32 or (d >= 9 and d <= 13): more = false
+      else: i += 1
+    dxpiece(out,from,i-from)
 
 # s.find(byte c, from): 8 bytes at a time as in dxsplit1, for the first 128
 fn dxfindbyte(s,c,from: Int) -> Int:

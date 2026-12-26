@@ -268,7 +268,7 @@ fn find_cell(g:Info,var b:B,m:N,k:N):
     b.code+=" mov {old},%rax\n"
     return
   let p=argval(g,&b,m)
-  let cut=k.k=="slice"
+  let cut=cuts(g,b,k)
   b.peek=cut
   let x=argval(g,&b,k)
   if typ(g,b,m).startswith("{{Str:"): call(&b,"Vdxfind",[p,x,"$1"])
@@ -513,6 +513,14 @@ fn bytecond(g:Info,var b:B,e:N,l:Str,yes:Bool)->Bool:
   if key=="": return false
   var vals:[Int]=[]
   if not bytetest(e,e.o,key,&vals): return false
+  let table=bytetable(&b,vals)
+  expr(g,&b,a.c[0])
+  let j="ne" if yes==(e.o=="or") else "e"
+  b.code+=" cmpb $0,{table}(%rax)\n j{j} {l}\n"
+  return true
+
+# 256 bytes in the program's data: 1 at each of vals
+fn bytetable(var b:B,vals:[Int])->Str:
   var bytes=""
   for i in 0..256:
     if i%64==0: bytes+=".byte "
@@ -524,10 +532,7 @@ fn bytecond(g:Info,var b:B,e:N,l:Str,yes:Bool)->Bool:
     table=newlabel(&b)
     b.lits["\0"+bytes]=table+""
     b.data+=".balign 16\n{table}:\n"+bytes
-  expr(g,&b,a.c[0])
-  let j="ne" if yes==(e.o=="or") else "e"
-  b.code+=" cmpb $0,{table}(%rax)\n j{j} {l}\n"
-  return true
+  return table
 
 fn istext(e:N)->Bool:
   return e.k=="str" and (e.c.len==0 or (e.c.len==1 and e.c[0].k=="text"))
@@ -938,7 +943,7 @@ fn cat(g:Info,var b:B,p:Str,e:N):
     elif e.o=="x": call(&b,"vu_str_cat_hexw",[p,x,"${width}",flag(e.n=="0")])
     else: call(&b,"dxcatint",[p,x])
   else:
-    let cut=e.k=="slice"
+    let cut=cuts(g,b,e)
     b.peek=cut
     let x = argval(g,&b,e)
     call(&b,"dxcat",[p,x])
@@ -1164,7 +1169,7 @@ fn expr(g:Info,var b:B,e:N):
   let k = e.k
   if k!="slice":
     b.view=false
-    b.peek=false
+    if not b.peek or not cuts(g,b,e): b.peek=false
   if k=="name" and e.t.startswith("["):
     let c=constlist(g,&b,e)
     if c!="":
@@ -1494,24 +1499,22 @@ fn splitloop(var b:B,x:Str,y:Str,chars:Bool,only:Int):
     return
   # (its buffer is nobody's to change or free now, so the pieces can lie in it)
   let words = not chars and y=="$0"
+  if words:
+    call(&b,"Vdxsplitws",[out,x])
+    b.code+=" mov {out},%rax\n"
+    return
   let i = tmp(&b)
   let ip = address(&b,i)
-  # vu_wsit: how far the blocks of 16 bytes are, a word's start, and whitespace just before (the state
-  # vu_ws_next's masks are kept in has 4 bits a byte with NEON, 1 with SSE2)
-  let at = alloc(&b,5) if words else ""
-  if words: b.code+=" movq $-1,16(%rax)\n movabs ${"-1152921504606846976" if b.arm else "32768"},%rcx\n mov %rcx,32(%rax)\n"
   let l = newlabel(&b)
   let end = newlabel(&b)
   b.code += " movq $0,{i}\n{l}:\n"
   let item = alloc(&b,3)
   if chars: call(&b,"vu_char_next",[x,ip,item])
-  elif words: call(&b,"vu_ws_next",[at,x,item])
   else: call(&b,"vu_split_view",[x,y,ip,item,"$1"])
   b.code += " test %al,%al\n jz {end}\n"
   if not chars: b.code += " mov {item},%rcx\n movq $0,16(%rcx)\n"
   call(&b,"Vdxpush",[out,item])
   b.code += " jmp {l}\n{end}:\n mov {item},%rdi\n mov $24,%esi\n call Vdxfree\n"
-  if words: b.code += " mov {at},%rdi\n mov $40,%esi\n call Vdxfree\n"
   b.code += " mov {out},%rax\n"
 
 fn descriptor(g:Info,var b:B,t:Str)->Str:
@@ -1537,7 +1540,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords","dxmemchr"]
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1"]
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -1601,6 +1604,13 @@ fn fresh_text(g:Info,b:B,e:N)->Bool:
   let h=e.c[0]
   if h.k=="field": return h.n in ["strip","lstrip","rstrip","lower","upper","replace","join"]
   return h.n in g.fun and not fallible(g.items[g.fun[h.n]])
+
+# A slice or a strip of a text that stays: what uses it at once can do with a header the thread keeps
+# (b.peek).
+fn cuts(g:Info,b:B,e:N)->Bool:
+  if e.k=="slice": return typ(g,b,e.c[0])=="Str"
+  if e.k!="call" or e.c[0].k!="field" or not (e.c[0].n in ["strip","lstrip","rstrip"]) or e.c[0].t.startswith("<"): return false
+  return typ(g,b,e.c[0].c[0])=="Str" and not fresh_text(g,b,e.c[0].c[0]) and (e.c.len==1 or istext(e.c[1].c[0]))
 
 # Frees a text made only to be passed, once what it was passed to is done. keep: %rax and %rdx hold
 # a result.
@@ -1842,6 +1852,8 @@ fn drop_args(g:Info,var b:B,e:N,p:[Str],at:[Int],f:Int):
     drop_temp(g,&b,e.c[at[i]].c[0],p[i],true)
 
 fn invoke1(g:Info,var b:B,e:N):
+  let peek=b.peek
+  b.peek=false
   let h = e.c[0]
   let n = h.n
   let method = h.k=="field"
@@ -1895,6 +1907,8 @@ fn invoke1(g:Info,var b:B,e:N):
       let ps=g.items[g.fun[n]].c[0]
       if g.items[g.fun[n]].o!="extern" and i<=ps.c.len and ps.c[i-1].b: kept=true
     var v=""
+    let cut=not method and not indirect and (n=="int" or n=="float") and cuts(g,b,a)
+    b.peek=cut
     if kept: v=storeval(g,&b,a)
     else: v=argval(g,&b,a)
     if next and not v.startswith("$"):
@@ -1912,6 +1926,9 @@ fn invoke1(g:Info,var b:B,e:N):
     b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n"
     if n=="dxload": b.code+=" mov (%rcx,%rdx,8),%rax\n"
     else: b.code+=" mov {p[2]},%rax\n mov %rax,(%rcx,%rdx,8)\n"
+    return
+  if n=="dxload1":
+    b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n movzbq (%rcx,%rdx),%rax\n"
     return
   if n=="dxctz":
     b.code+=" mov {p[0]},%rcx\n bsf %rcx,%rax\n"
@@ -2034,6 +2051,24 @@ fn invoke1(g:Info,var b:B,e:N):
     elif n=="strip" or n=="lstrip" or n=="rstrip":
       # (of a text that stays: a view, as a slice. A temporary's is a copy, and the temporary goes)
       let copy=fresh_text(g,b,h.c[0])
+      if not copy and (p.len==1 or istext(e.c[1].c[0])):
+        var set:[Int]=[]
+        let of=textbytes(e.c[1].c[0]) if p.len>1 else " \t\n\r"
+        for i in 0..of.len: set.push(int(of[i]))
+        if p.len==1:
+          set.push(11)
+          set.push(12)
+        let table=bytetable(&b,set)
+        var out=""
+        if peek:
+          b.code+=" call Vdxheader,0\n"
+          out=save(&b)
+        else:
+          b.code+=" mov {x},%rcx\n"
+          give_up(&b,"%rcx")
+          out=alloc(&b,3)
+        call(&b,"Vdxstrip",[x,"${(1 if n!="rstrip" else 0)+(2 if n!="lstrip" else 0)}","$"+table,out])
+        return
       if not copy:
         b.code+=" mov {x},%rcx\n"
         give_up(&b,"%rcx")
@@ -2104,8 +2139,19 @@ fn invoke1(g:Info,var b:B,e:N):
   elif n=="int" or n=="float" or n=="byte":
     let a = typ(g,b,e.c[1].c[0])
     if a=="Str":
-      throwing(&b,"vu_parse_"+n,p,"Int")
-      b.done=x+""
+      # (what isn't a plain number of up to 18 bytes is the runtime's)
+      let far=newlabel(&b)
+      let back=newlabel(&b)
+      if n!="byte":
+        call(&b,"Vdx"+n,p)
+        b.code+=" test %rdx,%rdx\n jnz {far}\n{back}:\n"
+        var cold=""
+        swap(&cold,&b.code)
+        throwing(&b,"vu_parse_"+n,p,"Int")
+        swap(&cold,&b.code)
+        aside(&b,far,cold,back)
+      else: throwing(&b,"vu_parse_"+n,p,"Int")
+      if not cuts(g,b,e.c[1].c[0]): b.done=x+""
     elif n=="float": b.code += " mov {x},%rax\n cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
     elif a=="Float": b.code += " movq {x},%xmm0\n cvttsd2siq %xmm0,%rax\n"
     elif n=="byte": b.code += " mov {x},%rax\n and $255,%eax\n"
@@ -2726,6 +2772,7 @@ fn prelude(arm:Bool,mac:Bool):
   print(".data")
   print(".balign 8")
   print("dxmix: .quad -7046029254386353131")
+  print("dxpow10: .double 1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,1e13,1e14,1e15")
   print(".text")
   # dxalloc(count, size): zeroed storage. Sizes up to 1024 bytes and powers of two up to 256 KiB
   # come from the thread's free lists first, then from its bump chunk; larger ones from calloc.
@@ -3096,6 +3143,130 @@ fn prelude(arm:Bool,mac:Bool):
   print(" add 48(%rax),%rax")
   print(" mov %rsi,(%rax)")
   print(" mov %rdx,8(%rax)")
+  print(" ret")
+  # one of dxpeek's headers
+  print("Vdxheader:")
+  print(" mov %fs:0,%rcx")
+  print(" lea dxpeeks@tpoff(%rcx),%rax")
+  print(" xorq $24,48(%rax)")
+  print(" add 48(%rax),%rax")
+  print(" ret")
+  # dxint(s) and dxfloat(s): the number a text of up to 18 (16) bytes is, and 0 in %rdx: only an
+  # optional -, digits, and for a float a point between digits. Up to 15 digits and a power of ten up
+  # to 10**15 are exact, so one division rounds right. 1 in %rdx: something else.
+  print("Vdxint:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rsi")
+  print(" lea -1(%rcx),%rdx")
+  print(" cmp $18,%rdx")
+  print(" jae 9f")
+  print(" movzbl (%rsi),%edx")
+  print(" xor %eax,%eax")
+  print(" add %rsi,%rcx")
+  print(" cmp $45,%edx")
+  print(" je 5f")
+  print("1:")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 9f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" cmp %rcx,%rsi")
+  print(" je 3f")
+  print(" movzbl (%rsi),%edx")
+  print(" jmp 1b")
+  print("3:")
+  print(" xor %edx,%edx")
+  print(" ret")
+  print("5:")
+  print(" inc %rsi")
+  print(" cmp %rcx,%rsi")
+  print(" je 9f")
+  print("6:")
+  print(" movzbl (%rsi),%edx")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 9f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" cmp %rcx,%rsi")
+  print(" jne 6b")
+  print(" neg %rax")
+  print(" xor %edx,%edx")
+  print(" ret")
+  print("9:")
+  print(" mov $1,%edx")
+  print(" ret")
+  print("Vdxfloat:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rsi")
+  print(" lea -1(%rcx),%rdx")
+  print(" cmp $16,%rdx")
+  print(" jae 9f")
+  print(" xor %eax,%eax")
+  print(" add %rsi,%rcx")
+  print(" mov %rsi,%r8")
+  print(" movzbl (%rsi),%edx")
+  print(" cmp $45,%edx")
+  print(" jne 1f")
+  print(" inc %rsi")
+  print(" inc %r8")
+  print("1:")
+  print(" cmp %rcx,%rsi")
+  print(" je 4f")
+  print(" movzbl (%rsi),%edx")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 2f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" jmp 1b")
+  print("2:")
+  print(" cmp $-2,%rdx")
+  print(" jne 9f")
+  print(" cmp %r8,%rsi")
+  print(" je 9f")
+  print(" inc %rsi")
+  print(" mov %rsi,%r8")
+  print(" cmp %rcx,%rsi")
+  print(" je 9f")
+  print("3:")
+  print(" movzbl (%rsi),%edx")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 9f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" cmp %rcx,%rsi")
+  print(" jne 3b")
+  print(" mov %rcx,%rsi")
+  print(" sub %r8,%rsi")
+  print(" mov $dxpow10,%edx")
+  print(" mov (%rdx,%rsi,8),%rdx")
+  print(" cvtsi2sdq %rax,%xmm0")
+  print(" movq %rdx,%xmm1")
+  print(" divsd %xmm1,%xmm0")
+  print(" jmp 5f")
+  print("4:")
+  print(" cmp %r8,%rsi")
+  print(" je 9f")
+  print(" cvtsi2sdq %rax,%xmm0")
+  print("5:")
+  print(" movq %xmm0,%rax")
+  print(" mov (%rdi),%rsi")
+  print(" movzbl (%rsi),%edx")
+  print(" cmp $45,%edx")
+  print(" jne 6f")
+  print(" btc $63,%rax")
+  print("6:")
+  print(" xor %edx,%edx")
+  print(" ret")
+  print("9:")
+  print(" mov $1,%edx")
   print(" ret")
   # dxview(s, a, b): s[a..b] as a view
   print("Vdxview:")
