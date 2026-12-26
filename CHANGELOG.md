@@ -78,8 +78,8 @@ compiler: error order (a wrong `x = x + e` on a `let` reported the value's error
 target's; the choice now reads declared types and computes nothing), and the unordered-loop
 difference above, kept. Everything else that differed was my own test programs: `-> !Int` for a
 function that can fail, `=>` in match arms, a loop that never ended. Round 2 (the 197 copies' C,
-and the 25 programs run under both compilers) found nothing. 17 targeted tests (`7100`-`7116`),
-expected values from Python models. The 517 targeted tests about comprehensions, sums, parallel
+and the 25 programs run under both compilers) found nothing. 18 targeted tests (`7200`-`7217`),
+expected values from Python models. The 518 targeted tests about comprehensions, sums, parallel
 loops, narrow lists and stdin pass on this Mac; the full gate is CI's.
 
 Not done: `x = 1 + x` stays as written (a Float `x` takes it, and `x += 1` doesn't); `s = s + a + b`
@@ -218,6 +218,16 @@ runners did. My own test mistakes (lists too small to be looked at in the first 
 that got a fixed width from a literal modulus, twelve round-6 programs of which nine never reached
 the kernel they were for, a model that took `%` as Python does, a ThreadSanitizer run that stopped
 on a wrong suppressions path) are there too; they are not counted as findings.
+
+## `if x.f in m: ... m[x.f]` with an Int32 field was always false
+
+Found while building a browser in Vu. When the block after `if k in m` only indexes `m` with that same
+key, the test and the index share one lookup (`in_fusion`, `if_chain`). For a key that is an `Int32`
+struct field, that lookup was given the field's own address, which it read as an 8-byte Int: a key
+made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
+struct when the field was its last. AddressSanitizer reports it; plain builds were silent. The lookup now
+gets the value widened to an Int. `k in m` alone, `m[k]`, `m.get(k, d)` and sets were always right.
+Test: `tests/targeted/7110`.
 
 ## Indexes read from a list
 
