@@ -67,42 +67,55 @@ fn dxjoin(sep,p: Int) -> Int:
     dxcat(s,dxload(dxload(p,0),i))
   return s
 
-# Ordered hash map. Each entry holds key, value, hash and next index + 1. dxfind (emit.vu) looks a
-# key up. put: 1 copies a new Str key into one block with its header (a lookup then reads one place),
-# 2 takes it as it is.
+# Ordered hash map: its layout is described at dxfind (emit.vu), which looks a key up. put: 1 copies a
+# new Str key into one block with its header, 2 takes it as it is. dxfill stores a key's words in
+# its entry and gives the hash, dxrehash reads them back; dxload4 and dxstore4 are 32 bits wide.
 fn dxfind(p,key,strings: Int) -> Int: return 0
+fn dxfill(e,key: Int) -> Int: return 0
+fn dxrehash(e: Int) -> Int: return 0
+fn dxload4(p,i: Int) -> Int: return 0
+fn dxstore4(p,i,x: Int): return
+fn dxinthash(key: Int) -> Int:
+  let x = key *% -7046029254386353131
+  return x ^ (x >>> 32)
+
+fn dxslot(slots,mask,h,i: Int):
+  var j = h & mask
+  while dxload4(slots,j) != 0: j = (j+1) & mask
+  dxstore4(slots,j,((h >>> 32) & (mask ^ -1)) | (i+1))
+
 fn dxentry(p,key0,strings,put: Int) -> Int:
   let found = dxfind(p,key0,strings)
   if found != 0 or put == 0: return found
   var key = key0
   if strings != 0 and put == 1: key = dxstrclone(key0)
-  let h = dxhash(key) if strings != 0 else (key *% -7046029254386353131) >>> 32
   var cap = dxload(p,2)
   var slots = dxload(p,3)
   var a = dxload(p,0)
   let n = dxload(p,1)
   if n >= cap:
     cap = max(4,cap*4 if cap < 64 else cap*2)
-    slots = dxnew(cap*2)
+    slots = dxnew(cap)
     a = dxnew(cap*4)
     if n > 0: dxcopy(a,dxload(p,0),n*4)
-    for i in 0..n:
-      let j = dxload(a,i*4+2) & (cap*2-1)
-      dxstore(a,i*4+3,dxload(slots,j))
-      dxstore(slots,j,i+1)
+    if strings != 0:
+      for i in 0..n: dxslot(slots,cap*2-1,dxrehash(a+32*i),i)
+    else:
+      for i in 0..n: dxslot(slots,cap*2-1,dxinthash(dxload(a,i*4)),i)
     let was = dxload(p,2)
     dxfree(dxload(p,0),was*32)
-    dxfree(dxload(p,3),was*16)
+    dxfree(dxload(p,3),was*8)
     dxstore(p,0,a)
     dxstore(p,2,cap)
     dxstore(p,3,slots)
-  let j = h & (cap*2-1)
-  dxstore(a,n*4,key)
-  dxstore(a,n*4+2,h)
-  dxstore(a,n*4+3,dxload(slots,j))
-  dxstore(slots,j,n+1)
+  let e = a+n*32
+  dxstore(e,0,key)
+  var h = 0
+  if strings != 0: h = dxfill(e,key)
+  else: h = dxinthash(key)
+  dxslot(slots,cap*2-1,h,n)
   dxstore(p,1,n+1)
-  return a+n*32+8
+  return e+8
 
 fn dxsort(p,f: Int):
   let a = dxload(p,0)
@@ -151,7 +164,7 @@ fn dxremove(p,x,s:Int) -> Bool:
       let dest = dxentry(p,dxload(a,4*i),s,2)
       dxstore(dest,0,dxload(a,4*i+1))
   dxfree(a,cap*32)
-  dxfree(slots,cap*16)
+  dxfree(slots,cap*8)
   return true
 
 fn dxflat(p:Int) -> Int:
@@ -264,5 +277,5 @@ fn dxdrop(d,p: Int):
     # (a key's block is its own, unless a text shares it: see dxentry)
     for i in 0..dxload(p,1): dxdropkey(dxload(a,i*4))
   dxfree(a,cap*32)
-  dxfree(dxload(p,3),cap*16)
+  dxfree(dxload(p,3),cap*8)
   dxfree(p,32)
