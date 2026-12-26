@@ -2052,6 +2052,31 @@ Also: run_targeted.sh's build timeout goes from 60 s to 180 s. A sanitizer build
 8–9 s here (12 runs each of 1053 and 6435, no outliers). It passed 60 s on busy CI machines twice (#213 and
 #224), where it was reported as a compiler hang.
 
+## Streaming JSON totals by service
+
+An ordinary `from_json` followed by an integer sum can now initialize the
+accumulator between the decode and loop. An empty string-to-integer map
+there can collect totals by a field in the same pass. The fast path
+accepts JSON whitespace and checks escaped strings in unused fields.
+It copies each distinct key into the map. Overflow or a spelling outside
+the fast path discards partial results before trying the ordinary decoder.
+
+On one M1 Max, [the batch HTTP benchmark](bench/rollup) went from 26,212
+to 35,861 verified responses per two seconds (+36.8%, six alternating
+pairs against 873bb2eb6). Each request had 1,000 events. The file benchmark
+also checks results against Python. Grouping 300,000 compact events and
+returning the top 20 took 11.05 ms, down from 18.66 ms. Streaming C++ with
+simdjson took 16.19 ms. See the benchmark for repeated measurements and limits.
+
+The first round found a compiler panic when registering the scalar temporary
+as a composite type. Only the map needs registration. The next round covered
+field order, skipped escapes, an empty key, a late syntax error after overflow,
+overflow on valid input, mismatched grouping keys and a second reader. It
+found no further issue. Generated C checks verify both activation and refusal.
+A further comparison of 3,000 generated documents, truncations and edits
+matched the ordinary decoder in default, sanitizer and pool sanitizer builds.
+GCC 14 reported no warnings on the generated comparison program.
+
 ## Carved buffers and the x28 register decided on the glue as compiled
 
 Where the time went in the four large Vu programs (macOS `sample` on bigger copies of their workloads,

@@ -1288,6 +1288,7 @@ fn fills(e: Node, name: Str) -> Bool:
   return false
 
 fn stmts(var g: G, b: Node) -> Bool:
+  var json_pending = ""
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
   # variable can be moved rather than copied)
@@ -1524,7 +1525,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     let dc_done = not g.lean and not g.par_on and not g.spec and dc_plan(&g, b, i)
     let bulk = not dc_done and not g.bulk_off and not g.par_on and not st.is_par
     var decode = 0
-    if bulk and st.k == "let": decode = bulk_decode(&g, b, i)
+    var json_init = ""
+    swap(&json_init, &json_pending)
+    if bulk and st.k == "let": decode = bulk_decode(&g, b, i, &json_pending)
     # (x = x + e compiled as written, aug_same: its ?s are found as that statement's are, where a ?
     # that is the whole of e is inside the sum, not the statement's own)
     if not dc_done and st.k == "assign" and st.ret == "=" and st.kids.len == 2 and not aug_same(&g, st):
@@ -1598,6 +1601,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       si_at = -1
     if guard != "": close(&g)
     if decode != 0: g.bulk_json.remove(decode)
+    if json_init != "": emit(&g, var_lv(g, lookup(g, st.name)) + " = " + json_init + ";")
     if i == edge_end: emit(&g, edge_drop)
     if i == promote:
       let vc = var_lv(g, lookup(g, b.kids[i - 1].name))

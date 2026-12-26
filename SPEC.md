@@ -1992,10 +1992,22 @@ let rows = from_json(text, [Reading])?
 for row in rows: sum += row.value
 ```
 
-When nothing else reads the list, Vu can sum an Int field while decoding
-compact records of up to eight Int and Str fields in declaration order.
-It also recognizes a list of Int. Other spellings, escaped strings and
-overflow go through the ordinary decoder and loop, preserving errors.
+When nothing else reads the list, Vu can sum an Int field while decoding.
+The zero initializer can also go between the decode and the loop. A fresh
+map there can collect sums by a Str field in first-seen order.
+
+```
+let events = from_json(text, [Event])?
+var totals: {Str: Int} = {}
+for e in events:
+  totals[e.service] = totals.get(e.service, 0) + e.bytes
+```
+
+The streaming path handles records of up to eight Int and Str fields in
+declaration order, including JSON whitespace. A scalar sum can also read
+a list of Int. Escapes in unused string values are checked. Other shapes,
+escaped grouping keys and overflow fall back to the ordinary decoder and
+loop. The entire input is checked before any addition can report overflow.
 
 ```
 rows.sort(key: fn(r) => -r.score)

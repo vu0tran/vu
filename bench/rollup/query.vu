@@ -1,0 +1,36 @@
+type Event:
+  service, path: Str
+  bytes: Int
+
+type Summary:
+  name: Str
+  total: Int
+
+fn query(fs: Fs, file: Str, group: Bool) -> [Summary] throws:
+  let text = fs.read(file)?
+  if not group:
+    let events = from_json(text, [Event])?
+    var total = 0
+    for e in events: total += e.bytes
+    return [Summary("all", total)]
+  let events = from_json(text, [Event])?
+  var sums: {Str: Int} = {}
+  for e in events:
+    sums[e.service] = sums.get(e.service, 0) + e.bytes
+  var results: [Summary] = []
+  for name, total in sums: results.push(Summary(name, total))
+  results.sort(key: fn(r) => -r.total)
+  var k = 20
+  if results.len < k: k = results.len
+  var top: [Summary] = []
+  for i in 0..k: top.push(Summary(results[i].name, results[i].total))
+  return top
+
+fn main(os: Os, fs: Fs) throws:
+  let file = arg(1, "")
+  let group = arg(2, "") == "group"
+  for i in 0..arg(3, 1):
+    let t = os.clock()
+    let result = query(fs, file, group)?
+    print("{os.clock() - t:.9}")
+    for r in result: print("{r.total} {r.name}")
