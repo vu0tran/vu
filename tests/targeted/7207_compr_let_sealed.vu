@@ -1,0 +1,7 @@
+# attack: a list declared with let and filled by a comprehension can't be changed afterwards, though its own loop pushed to it
+# expect: reject 'xs' can't be modified; declare it with 'var' instead of 'let'
+fn main():
+  let ys = [3, 1, 4]
+  let xs = [y * 2 for y in ys]
+  xs.push(7)
+  print("{xs.len}")

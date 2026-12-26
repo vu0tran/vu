@@ -1,0 +1,219 @@
+# ---- vu build --report: the optimizations applied to a program, by line
+
+# The compiler has no one place where it decides an optimization: each is a test where the C for a
+# statement is written. What every one of them leaves behind is in the C: a runtime name that only
+# it emits. So the report reads the C just written for the program's own functions, which says on
+# each line which source line it is for (#line), and looks each runtime name up in this table.
+#
+# A row: the optimization's name | the runtime names only it emits (NAME* for every name that starts
+# so) | what it needs. A row named - lists names that start like an optimization's and aren't one.
+# The longest pattern that fits a name decides. An optimization with no runtime name of its own
+# (range checks made once before a loop, room for pushes made before a loop, a list of structs kept
+# as a list per field) is not here: vu check --checks notes those on their loops.
+# When an optimization is added, add its row: tools/hitrate.py reads the same names.
+fn report_rows() -> [Str]:
+  var t: [Str] = []
+  t.push("Ints decoded from stdin while it arrives|VU_SINTS_* vu_sints vu_sints_* vu_os_read_stdin_ints|let text = os.read_stdin()? followed at once by for w in text.split(): xs.push(int(w)?): the words are decoded into the list as the input arrives, and the decoded text is let go when that loop is its only reader")
+  t.push("Int list filled from a split in bulk|vu_fill_words vu_fill_words_from|a loop over s.split() whose whole body pushes int(w) to a local [Int] decodes valid words straight into the list's free room")
+  t.push("Int parsed during the split scan|vu_word_next vu_word_int vu_word_hint|a loop over s.split() that calls int(w) on each word decodes the digits during the whitespace scan, and sizes the list from the first 4 KiB")
+  t.push("Whole loops as one bulk operation|VU_BULK_JSON VU_BULK_GROUP VU_BULK_EDGES VU_BULK_ROWS vu_bulk_*|from_json then a sum of one field; a group-by into a fresh map inside an outer loop; an adjacency list from edge columns; a dot product per row; a byte table lookup")
+  t.push("Dense bins for a group-by over Int keys|VU_DENSE_MARK VU_BULK_DENSE vu_bulk_bins|a loop right after an empty map is made that sums into it or marks keys read from an Int column tries small local bins first")
+  t.push("Chases run several at a time|VU_CHASE_*|a loop whose passes each call a pure function following a chain of dependent reads runs several calls at once with prefetches")
+  t.push("Tree laid out in search order|VU_RL_*|a range loop passing a tree in a local to a recursive function: a big tree is copied into search order before the loop")
+  t.push("Results kept between vu run launches|VU_RUN_VALUES VU_RUN_CACHE vu_run_*|an expensive memoized one-Int-argument function called from main with literals saves results to a file")
+  t.push("Recursion forked onto threads|vu_fj_*|two recursive calls in a row of a pure function on separate parts of a tree: the second is offered to another thread")
+  t.push("Small loops written out whole|VU_UNROLL_LEN VU_UNROLL_LENB VU_UNROLL16|a literal-bound range loop of 2 to 16 passes with a small body, or loops in a copy of a function made for one list length")
+  t.push("Loop copy with deferred checks|vu_vf_*|a range loop that only computes numbers gets a copy whose checks set a flag, so C can vectorize it; the checked loop is replayed if the flag is set")
+  t.push("Dot product of two narrow lists|vu_ndot|x += xs[p + i] * ys[q + i] over lists kept at 1 or 2 bytes an element becomes one call")
+  t.push("[Int] kept narrow|vu_nl vu_nl_* VU_NL* VU_NPRESIZE vu_nat* vu_nget* vu_npush* vu_nset* vu_nrep* vu_npop* vu_nsort* vu_nreserve*|a local [Int] the rest of its block only indexes, measures, pushes to, pops, sorts or passes on is stored at 1, 2, 4 or 8 bytes an element")
+  t.push("abs(a - b) as one checked distance|vu_idist vu_scaled_dist|abs of a direct subtraction, and its product with a positive constant")
+  t.push("abs() without its overflow check|vu_iabs_nc|abs(x) when the range proof shows x is not the lowest Int")
+  t.push("Element ranges tested once before a loop|vu_ebox vu_ebox_nl|one pass before a loop tests that every Int of a list lies in a range, so the loop computes with them unchecked")
+  t.push("Index values tested once before a loop|vu_ixmin vu_ixrows vu_ixscan|one pass tests that the values read from an index list are valid indexes into another list")
+  t.push("Heap for a repeated minimum search|vu_ixh vu_ixh_*|a loop that repeatedly scans an [Int] by hand for its least element gets a heap")
+  t.push("Hash index for repeated list searches|vu_lix vu_lix_*|a loop that searches a list it does not change gets an index of the list once the scanning has cost enough")
+  t.push("Index of a long fixed text|vu_tix vu_tix_* vu_str_find_ix|s.find(sub) or sub in s where s is text fixed at compile time, 1024 bytes or more")
+  t.push("Gathers fetched ahead|VU_GPF*|a loop reading a list at an index read from another list prefetches for later passes")
+  t.push("Restrict-qualified loop copies (gcc)|VU_RPF|a loop copy reaching lists only through elements and length is wrapped so C knows the lists do not overlap")
+  t.push("Map lookups and inserts fetched ahead|VU_PF_AHEAD VU_IPF_AHEAD VU_SPF_AHEAD vu_pf_* vu_mpf*|a loop that looks up or inserts keys it can compute ahead prefetches the table slots")
+  t.push("Temporary tree built in a region|VU_RGN* vu_rgn* VU_RWALK VU_RWALK_DEPTH vu_rwalk*|a tree that is only lent, as in check(make(d)), is built in chunks given back at once")
+  t.push("Boxed result built in place|VU_SLOT_EARLY VU_SLOT_LATE|a function whose struct or enum result is boxed at the call gets a copy that fills the node directly")
+  t.push("[Bool] kept as bits|VU_BITS VU_BITS_GET VU_BITS_SET vu_bits vu_bits_*|a [Bool] made as [true] * n or [false] * n and used only as xs[i], xs[i] = b and xs.len")
+  t.push("Sort that keeps only the needed prefix|VU_SORT_BY_PREFIX|a sort(by:) of which only a bounded prefix is observed")
+  t.push("Semi-join filter|VU_SJ_HAS VU_SJ_HASH vu_msjf*|a loop whose whole body is if row.key in m, with m a big unchanged Int-key map")
+  t.push("Automatic memoization|vu_am_*|pure functions the compiler picks get a result cache that turns itself off at a low hit rate")
+  t.push("Sums and searches put on threads|vu_red_*|an ordinary loop computing Int sums, counts, mins or maxes is cut into chunks run on threads when that pays")
+  t.push("Loops run on threads automatically|vu_par_run_auto* vu_par_run_try* vu_par_run_pipe* vu_par_solo vu_split_bend|loops not written as par for (element loops writing at their counter, pipelines, maps) run on the pool when timing says it pays")
+  t.push("Distinct count without the map|vu_count_distinct|a loop that only inserts Int keys into a map or set used afterwards only for .len")
+  t.push("Rank table for a byte count in fixed text|vu_count_rank vu_rank vu_rank_build|K[a..b].count(c) with K fixed text of 1024 bytes or more")
+  t.push("Indexed nested-loop join|vu_join_field vu_join_ready|a hand-written inner loop visiting every element of an unchanged list matching a key uses the list's index")
+  t.push("Length of a join without building it|vu_join_len|sep.join(xs) of which only the length is used")
+  t.push("Lookup by a concatenated key, no allocation|vu_lookup_concat|a lookup whose key is a concatenation of two variables builds it in scratch space")
+  t.push("Case-mapped comparison with a literal|vu_case_eq_lit|s.lower() == \"literal\" compares mapped bytes without making the string")
+  t.push("Strings lent instead of copied|vu_str_lend vu_str_lend_get|a function result that is a string inside its parameter, or m.get(k, d), is handed back as a view when only read")
+  t.push("Template built at its exact size|vu_str_put vu_str_put_int vu_str_put_intw vu_ilen vu_ilenw|a template of text, Strs and Ints is built in one allocation")
+  t.push("String built on the stack first|vu_str_unstack|a new string of several pieces is built in a stack buffer and copied out once")
+  t.push("Strip of a temporary in its own buffer|vu_strip_take|strip of a temporary string allocates nothing")
+  t.push("One field of a split without the list|vu_split_at vu_split_at_view|s.split(sep)[i] finds just that piece")
+  t.push("Number of split pieces without the list|vu_split_count|s.split(...).len counts the pieces")
+  t.push("Split pieces packed as positions|vu_span_pack vu_span_hi|in code the compiler makes for lists of split pieces, a piece is a start and a length in one Int")
+  t.push("Byte scans skipped 16 at a time|vu_scan_* vu_b16_*|a loop whose passes, while a test on the bytes holds, only add 1 to its counter")
+  t.push("Characters walked without a list|vu_char_view vu_code_next|for c in s.chars() and for x in s.codes() take each as a view")
+  t.push("Split list held as views|vu_own_strs vu_split_view|let parts = s.split(...) and loops over a split hold the pieces as views of s")
+  t.push("Element-copy loop as one memmove|vu_move_small|for i in a..b: out.push(src[i]) with plain-number elements")
+  t.push("Search loop as a vector scan|vu_first_i64 vu_first_f64 vu_first_u8|a hand-written loop finding the first match in a list of 64 elements or more")
+  t.push("Map counter update with one lookup|vu_mslot_* vu_mslot1_* vu_mslot2_* vu_mslotc_* vu_mslotp_* vu_mslotx_* vu_mslotxp_*|m[k] = m.get(k, d) + x finds the value's place once")
+  t.push("-|vu_mslot_bits_*|")
+  return t
+
+fn rp_word(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
+# Whether s has the bytes of t at i.
+fn rp_at(s: Str, i: Int, t: Str) -> Bool:
+  if i < 0 or i + t.len > s.len: return false
+  for k in 0..t.len:
+    if s[i + k] != t[k]: return false
+  return true
+
+# The report's text for the C of a program (csrc) whose main file is path. Files under stdd, the
+# standard library, are left out.
+fn report_applied(fs: Fs, csrc: Str, path: Str, stdd: Str) -> Str:
+  let rows = report_rows()
+  var names: [Str] = []
+  var whats: [Str] = []
+  var exact: {Str: Int} = {}
+  var pre: [Str] = []
+  var pre_id: [Int] = []
+  for r in rows:
+    let f = r.split("|")
+    var id = -1
+    if f[0] != "-":
+      id = names.len
+      names.push(f[0] + "")
+      whats.push(f[2] + "")
+    for p in f[1].split():
+      if p.endswith("*"):
+        pre.push(p[0..p.len - 1])
+        pre_id.push(id)
+      else: exact[p + ""] = id
+  var seen: {Str: Int} = {}
+  var files: [Str] = []
+  var file_of: {Str: Int} = {}
+  var keys: [Int] = []
+  var hits: {Int: [Int]} = {}
+  var cur = -1
+  var in_comment = false
+  let n = csrc.len
+  # (the program's functions come last, after the runtime and the code written out for its types)
+  var i = csrc.find("/* vu-parts */", 0)
+  if i < 0: i = n
+  while i < n:
+    var e = csrc.find("\n", i)
+    if e < 0: e = n
+    var j = i
+    while j < e and (csrc[j] == ' ' or csrc[j] == '\t'): j += 1
+    if rp_at(csrc, j, "#line "):
+      var k = j + 6
+      var num = 0
+      while k < e and csrc[k] >= '0' and csrc[k] <= '9':
+        num = num * 10 + int(csrc[k]) - 48
+        k += 1
+      let q1 = csrc.find("\"", k)
+      var q2 = -1
+      if q1 >= 0 and q1 < e: q2 = csrc.find("\"", q1 + 1)
+      cur = -1
+      if q2 > q1 and q2 < e and num > 0 and num < 100000000:
+        let fname = csrc[q1 + 1..q2]
+        if not (stdd != "" and fname.startswith(stdd)):
+          if not (fname in file_of):
+            file_of[fname + ""] = files.len
+            files.push(fname + "")
+          cur = file_of[fname] * 100000000 + num
+    else:
+      # (names inside the C's string literals and comments are the program's text, not the compiler's)
+      var k = j
+      while k < e:
+        let b = csrc[k]
+        if in_comment:
+          if b == '*' and k + 1 < e and csrc[k + 1] == '/':
+            in_comment = false
+            k += 1
+          k += 1
+          continue
+        if b == '"' or b == '\'':
+          k += 1
+          while k < e and csrc[k] != b:
+            if csrc[k] == '\\': k += 1
+            k += 1
+          k += 1
+          continue
+        if b == '/' and k + 1 < e and csrc[k + 1] == '*':
+          in_comment = true
+          k += 2
+          continue
+        let start = k + 3 < e and ((b == 'v' and csrc[k + 1] == 'u' and csrc[k + 2] == '_') or (b == 'V' and csrc[k + 1] == 'U' and csrc[k + 2] == '_'))
+        if not start or (k > 0 and rp_word(csrc[k - 1])):
+          k += 1
+          continue
+        var m = k + 3
+        while m < e and rp_word(csrc[m]): m += 1
+        let id = csrc[k..m]
+        k = m
+        if cur < 0: continue
+        var hit = -1
+        if id in seen: hit = seen[id]
+        else:
+          if id in exact: hit = exact[id]
+          else:
+            var best = 0
+            for q in 0..pre.len:
+              if pre[q].len > best and id.startswith(pre[q]):
+                best = pre[q].len
+                hit = pre_id[q]
+          seen[id + ""] = hit
+        if hit < 0: continue
+        if not (cur in hits):
+          hits[cur] = []
+          keys.push(cur)
+        var have = false
+        for h in hits[cur]:
+          if h == hit: have = true
+        if not have: hits[cur].push(hit)
+    i = e + 1
+  var used = [false] * names.len
+  var body = ""
+  # (the main file first, then the modules in the order their code comes)
+  var order: [Int] = []
+  for fi in 0..files.len:
+    if files[fi] == path: order.push(fi)
+  for fi in 0..files.len:
+    if files[fi] != path: order.push(fi)
+  for fi in order:
+    let text = fs.read(files[fi]) else ""
+    let lines = split_lines(text)
+    var ks: [Int] = []
+    for k in keys:
+      if k / 100000000 == fi: ks.push(k)
+    for k in sorted(ks):
+      let ln = k % 100000000
+      var code = ""
+      if ln >= 1 and ln <= lines.len: code = lines[ln - 1].strip()
+      if code.len > 76:
+        var cut = 76
+        while cut > 0 and (int(code[cut]) & 0xC0) == 0x80: cut -= 1
+        code = code[0..cut] + " ..."
+      body += files[fi] + ":{ln}: " + code + "\n"
+      var ns: [Str] = []
+      for h in hits[k]:
+        ns.push(names[h] + "")
+        used[h] = true
+      for nm in sorted(ns): body += "    " + nm + "\n"
+  var count = 0
+  for u in used:
+    if u: count += 1
+  if count == 0: return path + ": none of the {names.len} optimizations the report knows by name is applied\n"
+  var out = path + ": {count} of the {names.len} optimizations the report knows by name applied, by line\n" + body + "\nwhat each one needs\n"
+  for h in 0..names.len:
+    if used[h]: out += "  " + names[h] + ": " + whats[h] + "\n"
+  return out

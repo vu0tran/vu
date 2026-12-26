@@ -1,0 +1,8 @@
+# attack: a[1 + k] past the end in a loop: the index is checked as a[k + 1] is
+# expect: panic index 7 out of bounds for a list of length 7
+fn main():
+  let a = [10, 20, 30, 40, 50, 60, 70]
+  var s = 0
+  for k in 0..arg(1, 7):
+    s += a[1 + k]
+  print("{s}")

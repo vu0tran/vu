@@ -1,0 +1,709 @@
+[
+ {
+  "name": "Ints decoded from stdin while it arrives",
+  "marks": [
+   "VU_SINTS_\\w+",
+   "vu_sints(_\\w+)?",
+   "vu_os_read_stdin_ints"
+  ],
+  "kind": "optimization",
+  "what": "let text = os.read_stdin()? followed at once by for w in text.split(): xs.push(int(w)?): the words are decoded into the list as the input arrives, and the decoded text is let go when that loop is its only reader (c4_stmt.vu: sints_shape, sints_patch)"
+ },
+ {
+  "name": "Int list filled from a split in bulk",
+  "marks": [
+   "vu_fill_words(_from)?"
+  ],
+  "kind": "optimization",
+  "what": "a loop over s.split() whose whole body pushes int(w) to a local [Int] decodes valid words straight into the list's free room (c4_stmt.vu: each_split)"
+ },
+ {
+  "name": "Int parsed during the split scan",
+  "marks": [
+   "vu_word_next",
+   "vu_word_int",
+   "vu_word_hint"
+  ],
+  "kind": "optimization",
+  "what": "a loop over s.split() that calls int(w) on each word decodes the digits during the whitespace scan, and sizes the list from the first 4 KiB (c4_stmt.vu: each_split)"
+ },
+ {
+  "name": "Whole loops as one bulk operation",
+  "marks": [
+   "VU_BULK_(JSON|GROUP|EDGES|ROWS)",
+   "vu_bulk_(?!bins)\\w+"
+  ],
+  "kind": "optimization",
+  "what": "from_json then a sum of one field; a group-by into a fresh map inside an outer loop; an adjacency list from edge columns; a dot product per row; a byte table lookup (c4d_scan.vu)",
+  "notes": [
+   "stream JSON",
+   "batch independent row products",
+   "build final read-only adjacency",
+   "reuse verified string map indices",
+   "shuffle byte table lookups"
+  ]
+ },
+ {
+  "name": "Dense bins for a group-by over Int keys",
+  "marks": [
+   "VU_DENSE_MARK",
+   "VU_BULK_DENSE",
+   "vu_bulk_bins"
+  ],
+  "kind": "optimization",
+  "what": "a loop right after an empty map is made that sums into it or marks keys read from an Int column tries small local bins first (c4d_scan.vu: dense_group)"
+ },
+ {
+  "name": "Chases run several at a time",
+  "marks": [
+   "VU_CHASE_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "a loop whose passes each call a pure function following a chain of dependent reads runs several calls at once with prefetches (c4_stmt.vu: chase_loop)",
+  "notes": [
+   "F\\(\\) calls run N at"
+  ]
+ },
+ {
+  "name": "Tree laid out in search order",
+  "marks": [
+   "VU_RL_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "a range loop passing a tree in a local to a recursive function: a big tree is copied into search order before the loop (c4_stmt.vu: tree_layout)",
+  "notes": [
+   "tree X laid out"
+  ]
+ },
+ {
+  "name": "Results kept between vu run launches",
+  "marks": [
+   "VU_RUN_VALUES",
+   "VU_RUN_CACHE",
+   "vu_run_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "an expensive memoized one-Int-argument function called from main with literals saves results to a file (c5_build.vu: memo_pass)"
+ },
+ {
+  "name": "Recursion forked onto threads",
+  "marks": [
+   "vu_fj_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "two recursive calls in a row of a pure function on separate parts of a tree: the second is offered to another thread (c5_build.vu: fj_find)"
+ },
+ {
+  "name": "Small loops written out whole",
+  "marks": [
+   "VU_UNROLL_LENB?",
+   "VU_UNROLL16"
+  ],
+  "kind": "optimization",
+  "what": "a literal-bound range loop of 2 to 16 passes with a small body, or loops in a copy of a function made for one list length (c4_stmt.vu: cpu_range)",
+  "notes": [
+   "X loop over N fixed values"
+  ]
+ },
+ {
+  "name": "Loop copy with deferred checks",
+  "marks": [
+   "vu_vf_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "a range loop that only computes numbers gets a copy whose checks set a flag, so C can vectorize it; the checked loop is replayed if the flag is set (c3_expr.vu, c4_stmt.vu)",
+  "notes": [
+   "runs first with its checks deferred",
+   "X sum of products of elements"
+  ]
+ },
+ {
+  "name": "Dot product of two narrow lists",
+  "marks": [
+   "vu_ndot"
+  ],
+  "kind": "optimization",
+  "what": "x += xs[p + i] * ys[q + i] over lists kept at 1 or 2 bytes an element becomes one call (c4_stmt.vu: ndot_code)"
+ },
+ {
+  "name": "[Int] kept narrow",
+  "marks": [
+   "vu_nl(_\\w+)?",
+   "vu_n(at|get|push|set|rep|pop|sort|reserve)(f|k|_u|fu|kf|f_u|k_u|f_)?",
+   "VU_NL\\w*",
+   "VU_NPRESIZE"
+  ],
+  "kind": "optimization",
+  "what": "a local [Int] the rest of its block only indexes, measures, pushes to, pops, sorts or passes on is stored at 1, 2, 4 or 8 bytes an element (c4_stmt.vu: nl_let)",
+  "notes": [
+   "X is kept narrow",
+   "X list kept narrow passed"
+  ]
+ },
+ {
+  "name": "abs(a - b) as one checked distance",
+  "marks": [
+   "vu_idist",
+   "vu_scaled_dist"
+  ],
+  "kind": "optimization",
+  "what": "abs of a direct subtraction, and its product with a positive constant (c3b_calls.vu: builtin abs)"
+ },
+ {
+  "name": "abs() without its overflow check",
+  "marks": [
+   "vu_iabs_nc"
+  ],
+  "kind": "optimization",
+  "what": "abs(x) when the range proof shows x is not the lowest Int (c3b_calls.vu)"
+ },
+ {
+  "name": "Element ranges tested once before a loop",
+  "marks": [
+   "vu_ebox(_nl)?"
+  ],
+  "kind": "optimization",
+  "what": "one pass before a loop tests that every Int of a list lies in a range, so the loop computes with them unchecked (c4_stmt.vu: eb_cands)"
+ },
+ {
+  "name": "Index values tested once before a loop",
+  "marks": [
+   "vu_ixmin",
+   "vu_ixrows",
+   "vu_ixscan"
+  ],
+  "kind": "optimization",
+  "what": "one pass tests that the values read from an index list are valid indexes into another list (c4_stmt.vu: ixv_plan)",
+  "notes": [
+   "indexes read from"
+  ]
+ },
+ {
+  "name": "Heap for a repeated minimum search",
+  "marks": [
+   "vu_ixh(_\\w+)?"
+  ],
+  "kind": "optimization",
+  "what": "a loop that repeatedly scans an [Int] by hand for its least element gets a heap (c4_stmt.vu: ixh_loop)"
+ },
+ {
+  "name": "Hash index for repeated list searches",
+  "marks": [
+   "vu_lix(_\\w+)?"
+  ],
+  "kind": "optimization",
+  "what": "a loop that searches a list it does not change gets an index of the list once the scanning has cost enough (c4_stmt.vu: lix_loop)",
+  "notes": [
+   "searches of",
+   "X search of",
+   "calls of X"
+  ]
+ },
+ {
+  "name": "Index of a long fixed text",
+  "marks": [
+   "vu_tix(_\\w+)?",
+   "vu_str_find_ix"
+  ],
+  "kind": "optimization",
+  "what": "s.find(sub) or sub in s where s is text fixed at compile time, 1024 bytes or more (c3b_calls.vu: find_ix_code)"
+ },
+ {
+  "name": "Gathers fetched ahead",
+  "marks": [
+   "VU_GPF\\w*"
+  ],
+  "kind": "optimization",
+  "what": "a loop reading a list at an index read from another list prefetches for later passes (c4_stmt.vu: gpf_plan)"
+ },
+ {
+  "name": "Restrict-qualified loop copies (gcc)",
+  "marks": [
+   "VU_RPF"
+  ],
+  "kind": "optimization",
+  "what": "a loop copy reaching lists only through elements and length is wrapped so C knows the lists do not overlap (c4_stmt.vu: rst_wrap)"
+ },
+ {
+  "name": "Map lookups and inserts fetched ahead",
+  "marks": [
+   "VU_PF_AHEAD",
+   "VU_IPF_AHEAD",
+   "VU_SPF_AHEAD",
+   "vu_pf_\\w+",
+   "vu_mpf\\w*"
+  ],
+  "kind": "optimization",
+  "what": "a loop that looks up or inserts keys it can compute ahead prefetches the table slots (c4_stmt.vu: each_prefetch, ins_prefetch)",
+  "notes": [
+   "lookups in",
+   "inserts into",
+   "reads of"
+  ]
+ },
+ {
+  "name": "Temporary tree built in a region",
+  "marks": [
+   "VU_RGN\\w*",
+   "vu_rgn\\w*",
+   "VU_RWALK(_DEPTH)?",
+   "vu_rwalk\\w*"
+  ],
+  "kind": "optimization",
+  "what": "a tree that is only lent, as in check(make(d)), is built in chunks given back at once (c3b_calls.vu: rgn_box)"
+ },
+ {
+  "name": "Boxed result built in place",
+  "marks": [
+   "VU_SLOT_EARLY",
+   "VU_SLOT_LATE"
+  ],
+  "kind": "optimization",
+  "what": "a function whose struct or enum result is boxed at the call gets a copy that fills the node directly (c5_build.vu: box_variants)"
+ },
+ {
+  "name": "[Bool] kept as bits",
+  "marks": [
+   "VU_BITS(_GET|_SET)?",
+   "vu_bits(_\\w+)?"
+  ],
+  "kind": "optimization",
+  "what": "a [Bool] made as [true] * n or [false] * n and used only as xs[i], xs[i] = b and xs.len (c4_stmt.vu: bits_ok)"
+ },
+ {
+  "name": "Sort that keeps only the needed prefix",
+  "marks": [
+   "VU_SORT_BY_PREFIX"
+  ],
+  "kind": "optimization",
+  "what": "a sort(by:) of which only a bounded prefix is observed (c3b_calls.vu: sort_by)"
+ },
+ {
+  "name": "Semi-join filter",
+  "marks": [
+   "VU_SJ_HAS(H)?",
+   "vu_msjf\\w*"
+  ],
+  "kind": "optimization",
+  "what": "a loop whose whole body is if row.key in m, with m a big unchanged Int-key map (c4_stmt.vu: sj_copy)"
+ },
+ {
+  "name": "Automatic memoization",
+  "marks": [
+   "vu_am_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "pure functions the compiler picks get a result cache that turns itself off at a low hit rate (c5_build.vu: memo_pass)"
+ },
+ {
+  "name": "Sums and searches put on threads",
+  "marks": [
+   "vu_red_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "an ordinary loop computing Int sums, counts, mins or maxes is cut into chunks run on threads when that pays (c1_front.vu: parred_wrap)"
+ },
+ {
+  "name": "Loops run on threads automatically",
+  "marks": [
+   "vu_par_run_(auto|try|pipe)\\w*",
+   "vu_par_solo",
+   "vu_split_bend"
+  ],
+  "kind": "optimization",
+  "what": "loops not written as par for (element loops writing at their counter, pipelines, maps) run on the pool when timing says it pays (c4_stmt.vu: cpu_range)",
+  "notes": [
+   "its chunks run on threads",
+   "X pipeline",
+   "writes elements at its counter"
+  ]
+ },
+ {
+  "name": "Distinct count without the map",
+  "marks": [
+   "vu_count_distinct"
+  ],
+  "kind": "optimization",
+  "what": "a loop that only inserts Int keys into a map or set used afterwards only for .len (c4_stmt.vu: dc_plan)",
+  "notes": [
+   "X set used only for its size"
+  ]
+ },
+ {
+  "name": "Rank table for a byte count in fixed text",
+  "marks": [
+   "vu_count_rank",
+   "vu_rank(_build)?"
+  ],
+  "kind": "optimization",
+  "what": "K[a..b].count(c) with K fixed text of 1024 bytes or more (c3b_calls.vu: count_rank)"
+ },
+ {
+  "name": "Indexed nested-loop join",
+  "marks": [
+   "vu_join_field",
+   "vu_join_ready"
+  ],
+  "kind": "optimization",
+  "what": "a hand-written inner loop visiting every element of an unchanged list matching a key uses the list's index (c4_stmt.vu: lix_range)"
+ },
+ {
+  "name": "Length of a join without building it",
+  "marks": [
+   "vu_join_len"
+  ],
+  "kind": "optimization",
+  "what": "sep.join(xs) of which only the length is used (c3b_calls.vu)"
+ },
+ {
+  "name": "Lookup by a concatenated key, no allocation",
+  "marks": [
+   "vu_lookup_concat"
+  ],
+  "kind": "optimization",
+  "what": "a lookup whose key is a concatenation of two variables builds it in scratch space (c3_expr.vu: lookup_key)",
+  "notes": [
+   "compound key borrows"
+  ]
+ },
+ {
+  "name": "Case-mapped comparison with a literal",
+  "marks": [
+   "vu_case_eq_lit"
+  ],
+  "kind": "optimization",
+  "what": "s.lower() == \"literal\" compares mapped bytes without making the string (c3_expr.vu: str_op)"
+ },
+ {
+  "name": "Strings lent instead of copied",
+  "marks": [
+   "vu_str_lend(_get)?"
+  ],
+  "kind": "optimization",
+  "what": "a function result that is a string inside its parameter, or m.get(k, d), is handed back as a view when only read (c4_stmt.vu: vr_lend)"
+ },
+ {
+  "name": "Template built at its exact size",
+  "marks": [
+   "vu_str_put(_int|_intw)?",
+   "vu_ilenw?"
+  ],
+  "kind": "optimization",
+  "what": "a template of text, Strs and Ints is built in one allocation (c3_expr.vu: sized_run)"
+ },
+ {
+  "name": "String built on the stack first",
+  "marks": [
+   "vu_str_unstack"
+  ],
+  "kind": "optimization",
+  "what": "a new string of several pieces is built in a stack buffer and copied out once (c3_expr.vu: str_build_to)"
+ },
+ {
+  "name": "Strip of a temporary in its own buffer",
+  "marks": [
+   "vu_strip_take"
+  ],
+  "kind": "optimization",
+  "what": "strip of a temporary string allocates nothing (c3b_calls.vu)"
+ },
+ {
+  "name": "One field of a split without the list",
+  "marks": [
+   "vu_split_at(_view)?"
+  ],
+  "kind": "optimization",
+  "what": "s.split(sep)[i] finds just that piece (c3b_calls.vu: split_at_code)"
+ },
+ {
+  "name": "Number of split pieces without the list",
+  "marks": [
+   "vu_split_count"
+  ],
+  "kind": "optimization",
+  "what": "s.split(...).len counts the pieces (c3b_calls.vu)"
+ },
+ {
+  "name": "Split pieces packed as positions",
+  "marks": [
+   "vu_span_pack",
+   "vu_span_hi"
+  ],
+  "kind": "optimization",
+  "what": "in code the compiler makes for lists of split pieces, a piece is a start and a length in one Int (c5_build.vu: spl_inline)"
+ },
+ {
+  "name": "Byte scans skipped 16 at a time",
+  "marks": [
+   "vu_scan_\\w+",
+   "vu_b16_\\w+"
+  ],
+  "kind": "optimization",
+  "what": "a loop whose passes, while a test on the bytes holds, only add 1 to its counter (c4d_scan.vu: scan_lim)",
+  "notes": [
+   "passes that"
+  ]
+ },
+ {
+  "name": "Characters walked without a list",
+  "marks": [
+   "vu_char_view",
+   "vu_code_next"
+  ],
+  "kind": "optimization",
+  "what": "for c in s.chars() and for x in s.codes() take each as a view (c4_stmt.vu: each_split)"
+ },
+ {
+  "name": "Split list held as views",
+  "marks": [
+   "vu_own_strs",
+   "vu_split_view"
+  ],
+  "kind": "optimization",
+  "what": "let parts = s.split(...) and loops over a split hold the pieces as views of s (c3b_calls.vu: split_code)"
+ },
+ {
+  "name": "Element-copy loop as one memmove",
+  "marks": [
+   "vu_move_small"
+  ],
+  "kind": "optimization",
+  "what": "for i in a..b: out.push(src[i]) with plain-number elements (c4_stmt.vu: copy_fused)"
+ },
+ {
+  "name": "Search loop as a vector scan",
+  "marks": [
+   "vu_first_(i64|f64|u8)"
+  ],
+  "kind": "optimization",
+  "what": "a hand-written loop finding the first match in a list of 64 elements or more (c4_stmt.vu: first_scan)"
+ },
+ {
+  "name": "Map counter update with one lookup",
+  "marks": [
+   "vu_mslot(1|2|c|p|x|xp)?_(?!bits_)\\w+"
+  ],
+  "kind": "optimization",
+  "what": "m[k] = m.get(k, d) + x finds the value's place once (c4_stmt.vu: map_insert)"
+ },
+ {
+  "name": "Range checks made once before the loop",
+  "marks": [],
+  "kind": "optimization",
+  "what": "indexes and sums the range proof can bound are tested once before the loop, or not at all (c4_stmt.vu: the range proof)",
+  "notes": [
+   "indexes or sums it can show",
+   "indexes it can show"
+  ]
+ },
+ {
+  "name": "Room for pushes made before the loop",
+  "marks": [],
+  "kind": "optimization",
+  "what": "a loop that pushes a known number of elements reserves once (c4_stmt.vu)",
+  "notes": [
+   "room for"
+  ]
+ },
+ {
+  "name": "Pure call computed once before the loop",
+  "marks": [],
+  "kind": "optimization",
+  "what": "a call of a pure function whose arguments the loop does not change (c4_stmt.vu)",
+  "notes": [
+   "F\\(X?\\) is pure"
+  ]
+ },
+ {
+  "name": "Loop nests reordered or tiled",
+  "marks": [],
+  "kind": "optimization",
+  "what": "nested loops run in another order, or in tiles (c4c_tile.vu)",
+  "notes": [
+   "with the loops? inside it"
+  ]
+ },
+ {
+  "name": "List of structs kept as a list per field",
+  "marks": [],
+  "kind": "optimization",
+  "what": "a [Struct] list stored as one list per field (c4b_soa.vu)",
+  "notes": [
+   "struct lists: X list per field",
+   "struct lists: a list per field"
+  ]
+ },
+ {
+  "name": "Literal list or consts scanned in place",
+  "marks": [],
+  "kind": "optimization",
+  "what": "x in [...] of consts, or a loop over a list literal, makes no list (c3_expr.vu)",
+  "notes": [
+   "X in \\[",
+   "the list literal"
+  ]
+ },
+ {
+  "name": "Map copied as it is",
+  "marks": [],
+  "kind": "optimization",
+  "what": "a copy of a map copies entries, hashes and index as they are (c4_stmt.vu)",
+  "notes": [
+   "X copy of the map"
+  ]
+ },
+ {
+  "name": "Append-only Int list summed incrementally",
+  "marks": [],
+  "kind": "optimization",
+  "what": "an [Int] only appended to: sum only the new elements (c4_stmt.vu)",
+  "notes": [
+   "append-only Int list"
+  ]
+ },
+ {
+  "name": "Fixed-tree combination for unordered loops",
+  "marks": [
+   "vu_ap_tree_[fi]"
+  ],
+  "kind": "feature",
+  "what": "the program wrote unordered for"
+ },
+ {
+  "name": "Node allocation and map-slot locals",
+  "marks": [
+   "vu_slot(_\\w*)?"
+  ],
+  "kind": "feature",
+  "what": "the ordinary allocator of one node"
+ },
+ {
+  "name": "Interface and closure payload size",
+  "marks": [
+   "VU_DYNSZ"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "Linkage and thread-local markers",
+  "marks": [
+   "VU_FNI",
+   "VU_TL"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "Shared values",
+  "marks": [
+   "VU_SHUP",
+   "VU_SHUNIQ"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "sift_up and sift_down",
+  "marks": [
+   "VU_SIFT_(UP|DOWN|UPTO)"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "sort(by:)",
+  "marks": [
+   "VU_SORT_BY"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "SharedMap",
+  "marks": [
+   "vu_smap(_\\w*)?",
+   "vu_sm_\\w+"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "Memo",
+  "marks": [
+   "vu_memo(_\\w*)?"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "par for",
+  "marks": [
+   "vu_par_run"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "String building and formatting",
+  "marks": [
+   "vu_str_cat(_\\w+)?",
+   "vu_str_catf",
+   "vu_str_reserve_n"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "take_str and chars",
+  "marks": [
+   "vu_take_str",
+   "vu_char_next"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "x in xs",
+  "marks": [
+   "vu_has_(i64|f64|u8)"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "Map index slot encoding",
+  "marks": [
+   "vu_mslot_bits_\\w+"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "Locals in macros",
+  "marks": [
+   "vu_[a-z]"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": ">>> and NaN printing",
+  "marks": [
+   "vu_shru",
+   "vu_nan_plain"
+  ],
+  "kind": "feature",
+  "what": ""
+ },
+ {
+  "name": "Byte-list writes and raw output",
+  "marks": [
+   "vu_write",
+   "vu_write_bytes",
+   "vu_write_int"
+  ],
+  "kind": "feature",
+  "what": ""
+ }
+]

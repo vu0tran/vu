@@ -1,0 +1,6 @@
+# attack: a comprehension let whose values' type can't be told: the comprehension's own message
+# expect: reject can't tell the type of this comprehension's elements; give it one: let xs: [T] = [...]
+fn main():
+  let ys = [3, 1, 4]
+  let xs = [nil for y in ys]
+  print("{xs.len}")

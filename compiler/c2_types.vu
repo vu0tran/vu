@@ -383,6 +383,7 @@ type G:
   synth: Int = 0  # ids for nodes the compiler makes itself (min(a, b, c)): negative, so never a parser id
   own_str: Bool = false # some function has an 'own' Str parameter: blocks then track each name's last use
   prefix: Str = "" # the module prefix of the function being generated (geo__ for geo__area)
+  compr_ty: {Int: Str} = {}   # let NAME = [e for x in xs] with no type written: its let's id -> the loop's values' type (stmts, s_let)
   hoisted: {Int: Str} = {} # ? node id -> the hidden variable holding its value (see hoist_tries)
   probing: Int = 0         # inside probe_type: a comprehension not yet run gives its type (comprs)
   ntry: Int = 0

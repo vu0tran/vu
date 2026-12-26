@@ -1,0 +1,31 @@
+# attack: x = x + e and x = x - e written out, beside the += and -= they mean: Int and Float sums in a loop, a literal first, a Str, a struct with its own +, a Byte
+# expect: output 1498500 1498500 124875 124875 97003 97003 6 ab 3 250
+type V:
+  a: Int
+fn +(p: V, q: V) -> V:
+  return V(p.a + q.a)
+fn main():
+  let n = arg(1, 1000)
+  var s = 0
+  var t = 0
+  var f = 0.0
+  var g = 0.0
+  var d = 100000
+  var c = 100000
+  for i in 0..n:
+    s = s + i * 3
+    t += i * 3
+    f = f + float(i) * 0.25
+    g += float(i) * 0.25
+    d = d - i % 7
+    c -= i % 7
+  var y = 5
+  y = 1 + y
+  var w = "a"
+  w = w + "b"
+  var v = V(1)
+  v = v + V(2)
+  var b: Byte = 200
+  let e: Byte = 50
+  b = b + e
+  print("{s} {t} {int(f)} {int(g)} {d} {c} {y} {w} {v.a} {b}")

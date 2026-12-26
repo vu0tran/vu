@@ -7,6 +7,194 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## One spelling's code for four pairs of spellings
+
+`tools/cliffs.py` (below) found programs that lost an optimization when a line was written another
+way. Four of those pairs now compile to the same code. All of it is in the front end; no flag, no
+change to what a program computes or to its messages, with one exception named below.
+
+- **`x = x + e` is `x += e`** (and `x = x - e` is `x -= e`), for a variable `x` that `e` doesn't
+  name. The parser gives both one tree (`aug_form` in `c1_front.vu`), so everything that knows an
+  accumulator written `+=` (sums on threads, unordered sums, counters, the stdin decode's loop
+  shape) knows it written out. Where the statement isn't an Int or Float variable given a value
+  whose declared type is the same (a Str, a list, a struct with its own `+`, a Byte, a value whose
+  type is only known once computed, anything ill-typed), it is compiled as it was written
+  (`aug_same`, `aug_written` in `c4_stmt.vu`), so its result and message are the old ones.
+- **`1 + k` is `k + 1`**: a sum with an Int literal first is parsed with the literal second
+  (`bin_climb`), and compiled as written when the other operand isn't an Int (`1 + f` for a Float
+  `f` is still a Float, `1 + s` still the same error).
+- **`let xs = [e for y in ys]` is the push loop**: a `let` or `var` whose whole value is a list
+  comprehension, not naming the variable itself, is parsed as `var xs: [T] = []` and the loop
+  pushing to `xs` (`compr_named`), where it used to fill a hidden list and move it. With no type
+  written, the type is the one the old inference gave, found when the statement is reached. A
+  list declared with `let` is sealed when its loop is done: `xs.push(1)` after it is refused as
+  before. "Its loop" is every statement after the `let` that holds the comprehension's push (the
+  parser marks it, and copies keep the mark), since a loop in a loop's body can become several
+  statements. In a loop's body the comprehension's loop gets no parallel form when its count is
+  small, as a `for` written there gets none.
+- **A one-line `if` and its block form** already compiled to the same C. What differed was the
+  loop report, which counts two identical checks on one source line once; `tools/cliffs.py` now
+  calls a copy the same when its C differs only in source line numbers. I tried counting index
+  checks by expression in the compiler instead; it changed 2,021 loops' counts across the
+  repository (a small loop written out whole showed each of its copies) and was dropped.
+
+The exception: an `unordered for` whose sums are written `s = s + e` used to be refused ("an
+unordered loop needs a sum to split") and is now the unordered loop it describes; one whose
+written-out "sum" is a Str or a list gets the message `s += e` gets ("splits sums of Floats and
+Ints; 's' is Str").
+
+Measured with `tools/cliffs.py`, before and after, on the 25 programs of `bench/field` and
+`bench/general` and on 76 written by other models or older (`bench/llm`, `bench/workloads`). Each
+cell is copies in which nothing the tool reads changed (optimizations applied, checks on each
+pass), of all the copies the rewrite could make:
+
+| | `x += e` as `x = x + e` | `a[k + 1]` as `a[1 + k]` | push loop as comprehension | comprehension as push loop | one-line `if` as a block |
+|---|---|---|---|---|---|
+| 25, before | 9 of 18 | 3 of 10 | 1 of 13 | none to make | 22 of 24 |
+| 25, after | 18 of 18 | 10 of 10 | 13 of 13 | none to make | 24 of 24 |
+| 76, before | 42 of 61 | 11 of 18 | 5 of 9 | 0 of 2 | 39 of 44 |
+| 76, after | 61 of 61 | 18 of 18 | 9 of 9 | 0 of 2 | 44 of 44 |
+
+("Before" is round 7's compiler, not merged; "after" this branch's, with main at #239 merged in.)
+A stronger check on the same copies: the C written for each copy's own functions is the
+original's, character for character once `#line` lines are dropped and every number is masked
+(identifiers and line numbers shift), for 195 of 199: all 28 of `1 + k`, all 22 comprehensions,
+all 68 `if`s, 77 of 79 `x = x + e`. The two that differ are `total = total + ch.recv()?` in
+`bench/workloads`: the value's type isn't declared, so the statement is compiled as written. The
+other two are the comprehension-as-push-loop row, which is a difference in the other direction and
+is left: `let input = [int(s)? for s in text.split()]` (no type written) is now decoded from stdin
+while the input arrives, and the push loop under `var input: [Int] = []` is kept narrow instead,
+which excludes that. I first made the comprehension take the push loop's side (its type said
+before the block is analysed, where `int` is the built-in) and measured the two programs that
+have it, `bench/llm/idiomatic` dijkstra and topo, on a 1,000,000-edge input: 478.8M and 377.0M
+instructions, against 472.4M and 362.3M with the old compiler, so that was taken out. As it is
+now they retire 457-465M and 360-366M against the old compiler's 462-472M and 362M (two runs
+each; the runs differ by 2%), with the same output.
+
+Built and run with their work inputs, the 25 programs print the same output under the old and the
+new compiler, and all 65 copies of the four fixed kinds print their original's output. The copies
+that cost most before: classify's input loop as a comprehension retired 90.3% more instructions
+and now 3.6% more; dispatch's counters as `x = x + 1`, 57.7% more and now 0.8% fewer; transit's
+`a[1 + k]`, 35.6% more and now 0.1% more. Those are one run each on a loaded macOS ARM64 machine,
+and they are noisy: copies whose C is identical to the original's measured between 16.5% fewer and
+9.9% more instructions on the programs that decide about threads by timing (edgecache, motion).
+The identical C is the evidence; the instruction counts only show nothing large is left.
+
+In the 108 programs the compiler was never tuned on, decoding Ints from stdin while the input
+arrives went from none to 2 (`tools/hitrate.py`): dijkstra and topo above. Nothing else among the
+212 programs' optimizations changed.
+
+**A wrong result that was already on main, fixed here.** A loop of a known small count inside a
+`while`'s body (`for i in 0..2: names.push(...)`) has a parallel form beside it, and release builds
+then wrote it out pass by pass inside that form's block, which every reader takes to hold one
+loop: only the first pass ran. `r0x0,r1x0,r2x0` where a debug build printed all six names. The
+older compiler in my main checkout (`5672be8e1`) is right, round 7's and this branch's base are
+wrong, so it came in between; I didn't find which change. `unr_walk` in `c5_build.vu` now leaves
+the loop of such a form whole and writes out only loops inside it (test `7218`).
+
+Attack, four rounds, and CI. Round 1 ran the old compiler against the new on 203 small programs, valid
+and invalid (53 on the two sums, 66 on comprehension lets, 84 aimed at what the changes touch: a
+variable of the program named `int`, lists sealed after stdin decoding, loops that go to the pool,
+consts, operators the program defines, a `?` failing mid-comprehension). It found one bug, error
+order: a wrong `x = x + e` on a `let` reported the value's error before the target's (the choice
+now reads declared types and computes nothing); and the unordered-loop difference above, kept.
+Round 2 was the copies: it found the second bug. `total = total + ch.recv()?` was refused ("'?'
+must be applied to a whole value on its own"), because the statement was compiled as written but
+its `?` had been looked for in the `x += e` the parser made, where a `?` that is the whole value
+stays in place. I first took those two refused copies for rewrites that were wrong and wrote that
+down; they compiled with the old compiler. The `?`s are now found in the statement as written,
+with a test. Round 3 put 13 programs under ASan, UBSan and LeakSanitizer (strings appended to
+themselves and used after, structs and enums with their own `+` and `-`, a Byte sum, comprehensions
+of strings and structs, one failing partway) and the new tests' C under the gate's warning flags:
+clean, nothing found. Everything else that differed in the three rounds was my own test programs
+(`-> !Int` for a function that can fail, `=>` in match arms, `own` on an operator's parameter, a
+loop that never ended).
+
+Then CI failed, on a test my local run had not selected (`5823_take_loop_moves`, chosen by name
+patterns that missed it): `let names = [...]` in a `for`'s body was refused in release builds
+("'names' can't be modified"). The list was sealed after the one statement following the `let`,
+and in a loop's body the comprehension's loop had become two. Looking at that turned up the wrong
+result above, which the same program hit once it compiled. Both fixed. It also showed what was
+wrong with rounds 1 and 2: every old-against-new comparison had used `vu run`, a debug build, so
+nothing compared release builds. Round 4 reran all 203 programs with `vu run --release`: one more
+bug, a comprehension written over several lines sealed before its loop (my first repair of the
+seal went by source line); with the mark on the push instead, the only differences left are the
+unordered loops', as in debug builds. Tests `7218`-`7222`.
+
+23 targeted tests (`7200`-`7222`), expected values from Python models. On this Mac: the 583
+targeted tests that use one of the changed spellings or are about loops, comprehensions or
+writing loops out pass (chosen by what the files contain this time), and before the last three
+fixes the 657 whose names say comprehensions, sums, parallel loops, narrow lists, stdin, `?` or
+closures did; `run_tools.py` 74 of 74, `run_debug.py` 37 of 37, `run_cli.sh` 102 of 103 (`--static`, as
+before); `run_selfhost.sh` 272 of 273 edge cases, the one failure being Apple clang itself
+crashing on a 20,000-term sum, with the old compiler too. The full gate is CI's. No CI timing of
+`bench/field` was run for this: its 15 programs' C is unchanged by the four fixes (their sources
+use none of the four spellings that changed), which I checked by their optimizations being the
+same in `tools/hitrate.py`, not by comparing the C byte for byte.
+
+Not done: `x = 1 + x` stays as written (a Float `x` takes it, and `x += 1` doesn't); `s = s + a + b`
+is `(s + a) + b`, which overflows differently from `s += a + b`, so it stays too; a comprehension
+anywhere but a whole `let` value still fills a hidden list; a comprehension `let` with no type
+written isn't a candidate for a narrow list. The cliff finder's other two losing rewrites (a range
+loop as a `while`, a loop bound given a name) are untouched.
+
+## `vu build --report`, and where the optimizations apply
+
+No change to the code a build makes. One new flag and three tools that show which optimizations a
+program gets, and how far they reach beyond the programs they were tuned on.
+
+- **`vu build app.vu --report`** builds as usual and prints which optimizations the build applied,
+  line by line, what each one needs, and then each loop's remaining checks (as `vu check --checks`
+  lists them). The first part is read off the C the build has just written for the program's own
+  functions: that C names the source line of each of its lines, and each optimization leaves a
+  runtime name there that only it emits. The table of them is `compiler/c8_report.vu`: 50
+  optimizations (a new one needs a row). Those with no name of their own in the C (range checks
+  made once before a loop, room for pushes, a list of structs kept as a list per field) are in the
+  loops' notes instead. The standard library's files are left out. On vlint the flag adds 3 s to
+  the front end (3 s to 6 s): the loops part compiles the program a second time.
+- **`tools/hitrate.py`** writes the C of 212 programs of this repository (no C compiler run) and
+  counts, for each of 58 optimizations (`tools/hitrate_catalog.json`), the programs it is applied
+  in: 104 the compiler was tuned on (the 15 of `bench/field`, 81 demos written for single
+  optimizations, 8 examples) and 108 it was not (22 tools and servers, 62 programs other models
+  wrote from ten task descriptions, 14 older workloads, the 10 new ones of `bench/general`). With
+  this branch's compiler: 13 are applied in none of the 108 (two of them in no program at all), 11
+  in one or two, 14 in three to ten, 20 in more than ten. Decoding Ints from stdin while the input
+  arrives is applied in 9 of the 15 and in none of the 108, though 32 of the 62 written by other
+  models read all of stdin and parse Ints: they split it into lines, index a list of words, or use
+  a comprehension.
+- **`tools/cliffs.py`** rewrites a program in ten ways that keep its meaning (a push loop as a
+  comprehension, a range loop as a while loop, `x += e` as `x = x + e`, `a[k + 1]` as `a[1 + k]`,
+  a loop bound given a name, and others) and compares what the compiler does with each copy;
+  `--confirm` builds and runs the copies that lost something and compares output and instructions.
+  Measured with round 7's compiler (not merged yet) on the 25 programs of `bench/field` and
+  `bench/general`: of 138 rewrites with somewhere to apply, 90 changed nothing, 26 lost an
+  optimization, 17 left more checks in the loops, 5 gained something. The 43 that lost something
+  all printed the same output; 19 retired over 3% more instructions (classify's input loop as a
+  comprehension +90.3%, track's range loops as while loops +61.9%, dispatch's counters as
+  `x = x + 1` +57.7%, transit's `a[k + 1]` as `a[1 + k]` +35.6%), 4 over 3% fewer, 13 within 1%.
+  One run each on macOS ARM64, and a program that decides about threads by timing varies a few
+  percent between runs. **One of its findings was wrong**: a one-line `if` written as a block showed
+  one more check in two programs, but the C is the same line for line; the loop report counts two
+  identical checks on one source line once.
+- **`tools/report.py FILE.vu`** is the flag's report plus every single-place rewrite after which
+  the compiler would apply something it did not.
+
+Attack on the flag, three rounds. Round 1 found one bug: a runtime name inside a string of the
+program (`print("vu_ndot(")`) was reported as an optimization; the C's string literals and comments
+are now skipped, with a test. It also found the message for a build with nothing applied claiming
+that a debug build applies none (it applies two). Round 2 compared the flag's answer with a separate
+reading of the same C by `tools/report.py` on all 212 programs: the same set of optimizations for
+every program, after the script was taught the one name the compiler knew and it did not (a
+function's copy with deferred checks). Round 3 (a path with a space, a line cut inside multi-byte
+text, modules, `--emit-c`, a split build, `vu run --report` and `vu check --report` refused, a
+program with an error) found nothing. `tests/run_cli.sh` has six new checks, one of which fails if
+a runtime name in the table no longer exists in the compiler; it passes 102 of 103 on this Mac (the
+one failure is `--static`, which macOS cannot link, as before). The full gate was left to CI.
+
+Not checked: the table's 50 rows were written from the compiler's source and comments; the rows
+these runs leaned on were checked by hand, the rest only by the comparison above, which would not
+see a row whose names are wrong in both readings. `bench/general` has no runner or timings yet.
+
 ## Lists read in runs, kept narrow under loops worth threads
 
 A big `[Int]` whose values fit was already kept at 1, 2 or 4 bytes an element, but not one read by a

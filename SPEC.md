@@ -103,6 +103,26 @@ gains.
 
 `vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
 
+`vu build app.vu --report` builds and prints which optimizations the build applied, line by line:
+
+```
+app.vu: 3 of the 50 optimizations the report knows by name applied, by line
+app.vu:3: for i in 0..4: t += i * i
+    Loop copy with deferred checks
+    Small loops written out whole
+app.vu:4: print("{t} and {t + 1}")
+    Template built at its exact size
+
+what each one needs
+  Small loops written out whole: a literal-bound range loop of 2 to 16 passes with a small body, ...
+```
+
+and then each loop's remaining checks, as `vu check --checks` gives them. The first part is read off
+the C the build wrote, so it is what the binary does; it lists the optimizations that leave a name
+of their own in the C (50 of them), in the program's files and not in the standard library's. An
+optimization missing from a line where you expected it was not applied there: the last part says
+what each one needs.
+
 `vu build app.vu --explain` prints the application loop report on stderr while building.
 It describes checks, optimization choices and conditions for adaptive execution. Actual
 scheduling depends on runtime measurements.
@@ -607,6 +627,10 @@ xs.largest(fn(a, b) => a > b)   # generic functions infer from the receiver
 if k not in seen: seen[k] = true
 if word not in ["if", "else"]: names.push(word)
 ```
+
+Two spellings of one sum compile to the same code: for an Int or Float variable, `x = x + e` and
+`x = x - e` are `x += e` and `x -= e` (when `e` doesn't name `x`), and for an Int `k`, `1 + k` is
+`k + 1`. Nothing about the result, the overflow check or the messages changes with the spelling.
 
 A program can define `+ - * / %` for its own structs and enums, and `-` alone (negation), with a
 function named by the operator. `v += w` is then `v = v + w`.
@@ -1804,6 +1828,11 @@ the type of `e` (of `k` and `v`); a `let` with a type, or a `return` from a func
 a list or map, gives it instead (`let fs: [Float] = [1 for x in xs]`). An element whose type can't be
 told (`nil`, `[]`) needs that annotation; one with no value (a call returning nothing) is an error.
 
+`let ys = [e for x in xs]` (or `var`, with a list type or none) is those two statements with `ys`
+itself the list its loop fills, so it compiles to what the loop written out by hand compiles to
+(given the same type: with none written, the list's type is found from `e`). A `ys` declared with
+`let` can't be changed once its loop is done.
+
 Since it runs before its statement, a comprehension can't be where the statement might not compute
 it: on the right of `and`/`or`, in an `if` expression's value, an `else` fallback, an `elif` or `while`
 condition, a constant or a default; and one that calls functions can't come after a call in the same
@@ -1827,7 +1856,8 @@ unordered for i in 0..xs.len:
 
 `unordered for i in a..b:` runs its passes as a `for` does (in order, or on threads when nothing
 could tell: below); only its sums change. A sum is a variable from outside the loop that the body
-changes only with `+=` or `-=` (Float or Int; any number of them, in branches or inner loops too).
+changes only with `+=` or `-=` (Float or Int; any number of them, in branches or inner loops too;
+`s = s + e` and `s = s - e` are those).
 The passes are cut into chunks of 4096 (the last one shorter), and in each chunk each sum is split
 into 8 partial sums: pass t of the chunk (counting from 0) adds into partial t mod 8, partial 0 of
 chunk 0 starting at the sum's value and every other partial at -0.0; after the chunk's last full block of 8 passes the partials are combined as

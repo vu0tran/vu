@@ -1,0 +1,47 @@
+# Builds arithmetic expressions as text and evaluates each, byte by byte.
+fn rnd(var s: Int, n: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return (s / 65536) % n
+
+fn word(k: Int) -> Str:
+  let syl = ["ka", "to", "mi", "ra", "ne", "su", "lo", "vi"]
+  var w = ""
+  var x = k
+  for i in 0..3:
+    w += syl[x % 8]
+    x = x / 8
+  return w
+
+fn eval(e: Str) -> Int:
+  var total = 0
+  var term = 1
+  var num = 0
+  var sign = 1
+  for i in 0..e.len:
+    let c = e[i]
+    if c >= '0' and c <= '9':
+      num = num * 10 + int(c) - 48
+    elif c == '*':
+      term = term * num % 1000003
+      num = 0
+    else:
+      total += sign * (term * num % 1000003)
+      term = 1
+      num = 0
+      sign = 1 if c == '+' else -1
+  return total + sign * (term * num % 1000003)
+
+fn main():
+  var seed = 3
+  let ops = ["+", "-", "*"]
+  var sum = 0
+  var bytes = 0
+  for i in 0..150000:
+    var e = "{1 + rnd(&seed, 999)}"
+    let terms = 2 + rnd(&seed, 6)
+    for k in 0..terms:
+      let op = rnd(&seed, 3)
+      e += ops[op] + "{1 + rnd(&seed, 999)}"
+    sum = (sum + eval(e)) % 1000000007
+    bytes += e.len
+  print("{sum} {bytes}")

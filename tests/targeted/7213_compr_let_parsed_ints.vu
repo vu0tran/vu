@@ -1,0 +1,11 @@
+# attack: let xs = [int(w)? for w in text.split()] with no type: an [Int] read as the push loop's is, with a value over 32 bits
+# expect: output 5 4000000005 4000000000 -30
+fn main() throws:
+  let text = "10 20 -30 4000000000 5"
+  let xs = [int(w)? for w in text.split()]
+  var s = 0
+  var lo = xs[0]
+  for x in xs:
+    s += x
+    if x < lo: lo = x
+  print("{xs.len} {s} {xs[3]} {lo}")

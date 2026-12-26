@@ -1,0 +1,7 @@
+# attack: a comprehension let that names a variable already there, and reads it: the message every let gives, with the first one's line
+# expect: reject 'y' is already defined on line 4; use a different name
+fn main():
+  let y = [1, 2, 3]
+  if arg(1, 1) > 0:
+    let y = [y + 1 for y in y]
+    print("{y[2]}")

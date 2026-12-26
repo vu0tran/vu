@@ -1,0 +1,9 @@
+# attack: x = x + 1 written out overflows: the same panic as x += 1, at its line
+# expect: panic integer overflow
+fn main():
+  var x = 9223372036854775807 - arg(1, 0)
+  var n = 0
+  for i in 0..3:
+    n = n + i
+  x = x + 1
+  print("{x} {n}")
