@@ -2489,9 +2489,21 @@ fn params(var b:B,p:N):
     else: b.code += " mov {16+8*(i-6)}(%rbp),%rax\n"
     let slot = bind(&b,x.n,x.ty,x.a)
 
+# A function that's written but has no registers yet. That takes most of the time and needs nothing of
+# the other functions, so it's done on every core (main).
+type Job:
+  code, label, aux, data: Str
+  arm, status: Bool
+
+fn job(b:B,label:Str)->Job:
+  return Job(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"+b.cold,label+"",b.aux+"",b.data+"",b.arm,b.status)
+
+fn finish(j:Job)->Str:
+  let r=regalloc.run(j.code,".L"+j.label.replace(".",""),j.arm,j.status)
+  return ".text\n.balign 16\n{j.label}:\n push %rbp\n mov %rsp,%rbp\n sub ${r.frame},%rsp\n"+r.code+j.aux+".data\n"+j.data+r.data
+
 fn body(b:B,label:Str)->Str:
-  let r=regalloc.run(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"+b.cold,".L"+label.replace(".",""),b.arm,b.status)
-  return ".text\n.balign 16\n{label}:\n push %rbp\n mov %rsp,%rbp\n sub ${r.frame},%rsp\n"+r.code+b.aux+".data\n"+b.data+r.data
+  return finish(job(b,label))
 
 fn uses(e:N,name:Str)->Bool:
   if e.k=="name" and e.n==name: return true
@@ -4051,6 +4063,7 @@ fn main(fs:Fs) throws:
   var lits:{Str:Str}={}
   var id=0
   var errors=0
+  var jobs:[Job]=[]
   for f in g.items:
     if f.k!="fn" or f.o=="extern": continue
     if intrinsic(f.n): continue
@@ -4076,7 +4089,12 @@ fn main(fs:Fs) throws:
     if f.n in scopes:
       suffix="_body"
       scoped(g,f,scopes[f.n],arm)
-    write(body(b,"V"+f.n+suffix))
+    let j=job(b,"V"+f.n+suffix)
+    jobs.push(j)
+  var texts:[Str]=[]
+  for i in 0..jobs.len: texts.push("")
+  par for i in 0..jobs.len: texts[i]=finish(jobs[i])
+  for t in texts: write(t)
   var todo:[Str]=[]
   var made:{Str:Int}={}
   for key,v in drops: todo.push(key+"")
