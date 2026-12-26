@@ -1,0 +1,26 @@
+# Exercises the native ABI independently of vknip.
+type Row:
+  id: Int
+  text: Str
+
+fn id8(a,b,c,d,e,f,g,h:Int)->Int:
+  return a+b+c+d+e+f+g+h
+
+fn lookup_label(m:{Str: Int},name:Str)->Int throws:
+  if name in m: return m[name]
+  fail "missing"
+
+fn main():
+  var a:[Row]=[]
+  var idx:{Str:Int}={}
+  for i in 0..9:
+    let key="id-{i}"
+    idx[key]=i
+    a.push(Row(i,key))
+  let scale=2
+  a.sort(by: fn(x:Row,y:Row) => x.id*scale > y.id*scale)
+  let row=a[0]
+  let found=lookup_label(idx,row.text) else -1
+  let missing=lookup_label(idx,"none") else -1
+  let sum=id8(1,2,3,4,5,6,7,8)
+  print("{row.text} {found} {missing} {sum}")

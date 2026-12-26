@@ -1,0 +1,35 @@
+type R:
+  n: Int
+  xs: [Int]
+  s: Str
+fn bump(var x: Int) -> Int:
+  x += 1
+  var i = 0
+  while i < 50:
+    i += 1
+    if i > 100: x += 1
+  return x
+fn bumpr(var r: R) -> Int:
+  r.n += 10
+  return r.n
+fn add2(a: Int, var b: Int) -> Int:
+  b += 1
+  return a
+fn main():
+  var x = 5
+  let a = x - bump(&x)
+  print("a {a}")
+  let b = bump(&x) - x
+  print("b {b}")
+  var r = R(1, [], "")
+  print("n {r.n}")
+  let c = r.n - bumpr(&r)
+  print("c {c}")
+  let d = bumpr(&r) - r.n
+  print("d {d}")
+  if bumpr(&r) == r.n: print("eq")
+  else: print("ne")
+  r.n += bumpr(&r)
+  print("n {r.n}")
+  x += bump(&x)
+  print("x {x}")

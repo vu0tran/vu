@@ -38,6 +38,18 @@ with TemporaryDirectory() as tmp:
         raise RuntimeError("clean project mismatch")
     print("clean project matched, exit 0")
 
+# A control character in a name is written \\u0001 in the report.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    project(root, 1)
+    (root/"src/c\x01d.ts").write_text("export const a = 1;\n")
+    env["HOME"] = tmp
+    reports = [subprocess.run([b,"--reporter","json"],cwd=root,env=env,capture_output=True,timeout=20).stdout
+               for b in binaries]
+    if reports[0]!=reports[1] or b"c\\u0001d" not in reports[0]:
+        raise RuntimeError("control character mismatch")
+    print("control characters matched")
+
 # Use the same source files and timestamps. Check cold and warm reads in
 # both directions and compare the actual serialized cache.
 with TemporaryDirectory() as tmp:

@@ -7,6 +7,24 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct x86-64 backend: 80% of LLVM's speed, a 5 s build
+
+The experimental backend in `compiler/x64/direct` (vknip only, stock vuc unchanged) went from 51.5%
+to 87.2% of the LLVM build's throughput on pdf-lib and from 64.9% to 104.1% on 1,002 generated files,
+with a cold build of 5.1 s against 128.9 s. Peak memory on pdf-lib fell from 77 to 23 MiB (LLVM: 18).
+It got a register allocator, inlining, jump tables, a scratch region per analyzed file, and two
+things that rest on Vu's rules: loaded paths are kept until something the language permits changes
+them, and what a local owns is freed at the end of its scope.
+
+An attack round (a differential fuzzer and 279 vknip comparisons) found strings and plain structs
+shared where Vu copies them, operands read at the wrong time around `&` calls, `s += t + s`, and
+constructs that compiled wrongly without a message. The first three are fixed and the last stop the
+build. The next round found nothing in 869 programs. The full gate wasn't run: nothing it tests
+changed. 
+On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. They found two more
+bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
+that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
+
 ## CI: what a run spent that wasn't tests
 
 A pull request that changed the compiler waited 38 minutes for CI when nothing went wrong (gate run

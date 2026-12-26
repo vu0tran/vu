@@ -1,32 +1,11 @@
 # Handoff for the direct Vu x86-64 backend
 
-## Task for the next agent
+## State
 
-Continue on `codex/vu-x64-direct-vknip` in `vu0tran/vu`. Fix temporary memory
-retention and reach **at least 80% of stock LLVM throughput on each larger
-workload**, with a median **cold vknip build below 7.5 seconds**. Keep the
-backend in Vu and the application build free of generated C or LLVM IR.
-Keep vknip behavior and benchmark inputs unchanged. Reproduce the baseline
-first, then report raw samples, peak RSS, output equality and any regressions.
-
-## What you are inheriting
-
-The direct backend runs vknip. The memory work and 80% goal are **unfinished**.
-The last session inspected lifetimes but did not implement a reclamation pass.
-The benchmark base is `9490781726d809729b27436195c01710c3909f66`.
-This branch adds the prototype under `compiler/x64/direct`. It does not change
-stock vuc. Build the tools locally. No prebuilt executables are tracked.
-
-| Workload | Native median | LLVM median | Throughput | 80% time budget on the measured VM | Peak RSS native / LLVM |
-|---|---:|---:|---:|---:|---:|
-| 1,002 generated files | 79.806 ms | 41.674 ms | 52.2% | 52.09 ms | 29.1 / 17.0 MiB |
-| pdf-lib 1.17.1 | 261.017 ms | 114.984 ms | 44.1% | 143.73 ms | 82.8 / 19.2 MiB |
-
-Compute throughput as LLVM median wall time divided by native median wall
-time. Recompute the budgets on your host. The 3-file case tests startup only.
-Cold builds were 3.724 s native (five runs) and 123.355 s stock (one run).
-[RESULTS.md](RESULTS.md) records the earlier 70% target. The new target is
-80%. See [raw measurements](measurements/) for the baseline.
+Both targets are met: 87.2% of stock LLVM throughput on pdf-lib and 104.1% on the 1,002-file
+project (target 80%), with a cold vknip build of 5.1 s (target 7.5 s). [RESULTS.md](RESULTS.md) has
+the numbers, what each step gave, and what was tried and dropped. The backend is in Vu and the
+application build has no generated C or LLVM IR. Stock vuc is unchanged.
 
 ## Reproduce from the repository root
 
@@ -49,40 +28,47 @@ python3 "$d/bench.py" "$work/native" "$work/llvm" --runs 21 --pdf-lib "${PDF_LIB
 cat "$work/cold.jsonl" "$work/runtime.jsonl"
 ```
 
-After editing emit.vu, rebuild only the emitter from the repo root with
-`compiler/vuc run -o "$PWD/$d/emit" "$d/emit.vu" --version`.
+After editing emit.vu or regalloc.vu, rebuild the emitter from the repo root with
+`compiler/vuc build "$d/emit.vu" -o "$d/emit"` (`vuc run -o` is quicker to build, but its emitter
+takes about four times as long).
 Changes to support.vu are compiled on each build. Changes to front.vu or
 the checker require rerunning front.sh. The cold metric includes every
 application-specific step, including handwritten runtime and FFI compilation,
 assembly and linking. Only compiler bootstrap is excluded. Do not prebuild
 the libraries or serve cached results. The OS page cache stays warm.
 
+The loop is [dev.py](dev.py), which keeps everything that doesn't depend on the backend:
+
+    dev.py test                   every edit, about 25 s: cases/ and the bench programs' output
+    dev.py bench [NAME...]        speed and memory against LLVM
+    PDF_LIB=... dev.py vknip      vknip: check.py and paired.py. It must stay above 80%
+    fuzz.py --seed N --known      a batch of edits; a new seed each time
+    stress.py NATIVE REFERENCE    the same
+
+Compare speeds only between runs taken side by side, as dev.py and paired.py do: a shared machine's
+speed moves by 20% within minutes. This backend writes x86-64: it needs an Intel or AMD machine.
+
 ## Where to work
 
-1. Inspect [emit.vu](emit.vu) in prelude, alloc, push_record, repeat_into,
-   closure and invoke. dxalloc bumps a TLS pointer in 1 MiB mappings. Requests
-   above 256 KiB use calloc. Neither path frees previous allocations. Some
-   strings also use the separate stock runtime allocator. Measure allocation
-   bytes and retained bytes by site on both workloads before choosing a fix.
-2. [support.vu](support.vu) contains dxreserve and dxentry. Growth copies
-   older storage and leaves it allocated. Slices can point inside previous
-   buffers, and truncated record vectors reuse cells beyond logical length.
-   Check ownership before freeing or reusing storage.
-3. A candidate boundary is extract.analyze_tc in knip/extract.vu. Trace
-   spec_worker and worker in knip/vknip.vu and parse_file_v in knip/parse.vu.
-   AST and keyword state persist across files. Results, nested strings, lists
-   and closures can escape through channels. A blind thread-local reset risks
-   dangling references across tasks. Separate scratch from escaping data,
-   account for recursive analysis and release oversized allocations too.
-   This is a hypothesis to test, not a proven fix.
-4. Profile after reclamation. Earlier samples highlighted scanning, identifier
-   checks and AST traversal. The current body pass promotes a few frequently
-   accessed slots. Inspect spills and pointer chasing before further tuning.
-5. Exercise malformed input, nested lists, slices across growth, worker
-   handoff, cache interoperability and repeated scans. Compare exit codes,
-   stdout and stderr exactly. The two benchmark reports intentionally exit 1
-   for findings. Add a memory stress test showing temporary usage stabilizes
-   across files, separate from growth in retained results.
+1. Memory per file on very large projects (stress.py --memory). A text stored in two places is marked
+   shared (give_up) and then never freed. More moves on a last use (given) would leave fewer of them.
+2. Parser speed. Lists of structs hold pointers to separately allocated structs. Storing structs of
+   plain values inline would save a load and an allocation each, and needs changes in push_record,
+   element, dxclone, dxdrop, dxsort and slices together.
+3. Programs other than vknip: a median of 51% of LLVM (dev.py bench). Next, in the order they seem
+   worth it: load the lengths and storage of lists a loop doesn't change before the loop, with a
+   list's rows too (life, addt, stc, grid); keep Floats in xmm registers (rays, stc, addt); store
+   structs of plain values and bytes inline in lists (sum, recs, csvroll); fewer cache misses in map
+   lookups (sessions, dict: Vdxfind's first touch of the entry and of the key).
+4. Optimization levels for the emitter itself. VU_RT_OPT covers only the C runtime.
+5. The language gaps in [README.md](README.md), Limits.
+
+Things that cost time to find:
+
+* A locked add that crosses two cache lines stalls every core. dxnext is aligned for that reason.
+* Moving a register's last use later must update the liveness forward() works from.
+* `x.f = [v] * n` refills x.f's list in place, so the old value must not be freed (in_place).
+* An operand that is a variable's own slot is read when it is used, not when it is evaluated (early).
 
 Use disposable projects. Avoid --fix on real workspaces. This is a subset
 compiler with known gaps in ownership and checked arithmetic. See

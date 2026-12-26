@@ -1,0 +1,22 @@
+type P:
+  a, b: Int
+fn take(var h: [P]) -> P:
+  let top = h[0]
+  let last = h.pop()
+  if h.len > 0: h[0] = last
+  return top
+fn main():
+  var h = [P(1, 2), P(3, 4), P(5, 6)]
+  let x = take(&h)
+  let y = h[0]
+  h[0].a = 99
+  var names: [Str] = []
+  var cur = ""
+  for i in 0..4:
+    cur += "{i}"
+    names.push(cur)
+    let v = cur[0..1] + ""
+    names.push(v)
+  let z = take(&h)
+  let all = ",".join(names)
+  print("{x.a} {y.a} {h[0].a} {z.a} {all} {cur}")

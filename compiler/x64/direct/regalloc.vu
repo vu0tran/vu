@@ -1,0 +1,887 @@
+# Register allocation over one function's assembly.
+#
+# The emitter keeps every local and temporary in a stack slot -N(%rbp) and uses the registers only
+# within one operation. This pass parses that text, computes liveness of the slots and of the
+# physical registers over the control flow graph, builds the interference graph and colors it: the
+# slots used most (weighted by loop depth) get registers, the rest share stack slots. A slot whose
+# address is taken (lea) stays in a stack slot of its own. Then copies through %rax and %rcx that
+# the allocation made redundant are removed.
+
+# Registers: 0..13 in this order; 14 up are slots. rbp and rsp are never allocated.
+const RAX = 0
+const RCX = 1
+const RDX = 2
+const RSI = 3
+const RDI = 4
+const R8 = 5
+const R10 = 7
+const FIRST_SAVED = 9
+const NREG = 14
+const BYDEG = 60
+
+type Ins:
+  op: Str
+  a: Str
+  b: Str
+  label: Str = ""       # a label line
+  uses: [Int] = []
+  defs: [Int] = []
+  dead: Bool = false
+
+type Vars:
+  ids: {Str: Int} = {}  # slot text -> variable
+  names: [Str] = []
+
+fn reg_name(r: Int) -> Str:
+  let names = ["%rax","%rcx","%rdx","%rsi","%rdi","%r8","%r9","%r10","%r11","%rbx","%r12","%r13","%r14","%r15"]
+  return names[r] + ""
+
+fn reg_id(s: Str) -> Int:
+  match s:
+    "%rax", "%eax", "%ax", "%al": return 0
+    "%rcx", "%ecx", "%cx", "%cl": return 1
+    "%rdx", "%edx", "%dx", "%dl": return 2
+    "%rsi", "%esi", "%si", "%sil": return 3
+    "%rdi", "%edi", "%di", "%dil": return 4
+    "%r8", "%r8d", "%r8b": return 5
+    "%r9", "%r9d", "%r9b": return 6
+    "%r10", "%r10d", "%r10b": return 7
+    "%r11", "%r11d", "%r11b": return 8
+    "%rbx", "%ebx", "%bl": return 9
+    "%r12", "%r12d": return 10
+    "%r13", "%r13d": return 11
+    "%r14", "%r14d": return 12
+    "%r15", "%r15d": return 13
+    _: return -1
+
+fn is_slot(s: Str) -> Bool:
+  return s.len > 7 and s[0] == '-' and s.endswith("(%rbp)")
+
+fn is_mem(s: Str) -> Bool:
+  return s.len > 0 and s[0] != '%' and s[0] != '$'
+
+fn var_of(var v: Vars, s: Str) -> Int:
+  if s in v.ids: return v.ids[s]
+  let id = NREG + v.names.len
+  v.ids[s] = id
+  v.names.push(s + "")
+  return id
+
+fn parse_line(line: Str) -> Ins:
+  if line.len == 0: return Ins("", "", "", "", [], [], true)
+  if line[line.len - 1] == ':' and line[0] != ' ': return Ins("", "", "", line[0..line.len - 1] + "", [], [], false)
+  let text = line.strip()
+  let sp = text.find(" ")
+  if sp < 0: return Ins(text + "", "", "")
+  let op = text[0..sp] + ""
+  let rest = text[sp + 1..text.len]
+  if op == "rep": return Ins("rep", "", "")
+  var depth = 0
+  for i in 0..rest.len:
+    let c = rest[i]
+    if c == '(': depth += 1
+    elif c == ')': depth -= 1
+    elif c == ',' and depth == 0: return Ins(op + "", rest[0..i] + "", rest[i + 1..rest.len] + "")
+  return Ins(op + "", rest + "", "")
+
+# The registers named inside a memory operand (its address).
+fn address_regs(s: Str, var out: [Int]):
+  var i = s.find("(")
+  if i < 0: return
+  while i < s.len:
+    if s[i] == '%':
+      var j = i + 1
+      while j < s.len and s[j] != ',' and s[j] != ')': j += 1
+      let r = reg_id(s[i..j])
+      if r >= 0: out.push(r)
+      i = j
+    else: i += 1
+
+fn read_operand(var v: Vars, s: Str, var uses: [Int]):
+  if s.len == 0 or s[0] == '$': return
+  if s[0] == '*':
+    let inner = s[1..s.len]
+    if inner[0] == '(': address_regs(inner, &uses)
+    else: read_operand(&v, inner, &uses)
+    return
+  if is_slot(s):
+    uses.push(var_of(&v, s))
+    return
+  if s[0] == '%':
+    let r = reg_id(s)
+    if r >= 0: uses.push(r)
+    return
+  address_regs(s, &uses)
+
+# partial: the write keeps some of the old bits.
+fn write_operand(var v: Vars, s: Str, partial: Bool, var uses: [Int], var defs: [Int]):
+  if is_slot(s):
+    defs.push(var_of(&v, s))
+    return
+  if s.len > 0 and s[0] == '%':
+    let r = reg_id(s)
+    if r >= 0:
+      defs.push(r)
+      if partial: uses.push(r)
+    return
+  address_regs(s, &uses)
+
+fn classify(var v: Vars, var x: Ins):
+  let op = x.op + ""
+  var u: [Int] = []
+  var d: [Int] = []
+  if op.startswith("mov") or op == "lea" or op.startswith("cvt"):
+    read_operand(&v, x.a, &u)
+    let low = x.b.len > 0 and x.b[0] == '%' and (x.b.endswith("l") or x.b.endswith("b")) and x.b.len == 3
+    write_operand(&v, x.b, low and op != "movzbq", &u, &d)
+    if op == "lea" and is_slot(x.a): u = []
+  elif op.startswith("cmov"):
+    read_operand(&v, x.a, &u)
+    read_operand(&v, x.b, &u)
+    write_operand(&v, x.b, false, &u, &d)
+  elif op.startswith("cmp") or op.startswith("test") or op.startswith("ucomis"):
+    read_operand(&v, x.a, &u)
+    read_operand(&v, x.b, &u)
+  elif op in ["add","sub","imul","and","or","xor","shl","sar","shr","addq","subq","btc","btr","addsd","subsd","mulsd","divsd","sqrtsd"]:
+    read_operand(&v, x.a, &u)
+    read_operand(&v, x.b, &u)
+    write_operand(&v, x.b, false, &u, &d)
+    # xor r,r reads nothing
+    if op == "xor" and x.a == x.b and x.a[0] == '%': u = []
+  elif op in ["inc","dec","incq","decq","neg"]:
+    read_operand(&v, x.a, &u)
+    write_operand(&v, x.a, false, &u, &d)
+  elif op.startswith("set"):
+    write_operand(&v, x.a, true, &u, &d)
+  elif op == "cqto":
+    u.push(RAX)
+    d.push(RDX)
+  elif op == "idiv":
+    read_operand(&v, x.a, &u)
+    u.push(RAX)
+    u.push(RDX)
+    d.push(RAX)
+    d.push(RDX)
+  elif op == "push" or op == "pushq": read_operand(&v, x.a, &u)
+  elif op == "pop" or op == "popq": write_operand(&v, x.a, false, &u, &d)
+  elif op == "call":
+    read_operand(&v, x.a if x.a.startswith("*") else "", &u)
+    for r in 0..FIRST_SAVED: d.push(r)
+  elif op == "ret":
+    u.push(RAX)
+    u.push(RDX)
+  elif op == "rep":
+    u.push(RAX)
+    u.push(RCX)
+    u.push(RDI)
+    d.push(RCX)
+    d.push(RDI)
+  elif op == "leave" or op == "jmp" or op.startswith("j"): pass_()
+  elif op != "": panic("regalloc: unknown instruction {op}")
+  x.uses = u
+  x.defs = d
+
+fn pass_(): return
+
+# The argument registers each call reads: those written since the call or label before it. A call
+# that follows a label (the slow path of push) takes its arguments from before the branch there.
+fn call_uses(var code: [Ins]):
+  var set: [Bool] = [false] * NREG
+  let args = [RDI, RSI, RDX, RCX, R8, R8 + 1]
+  for i in 0..code.len:
+    if code[i].dead: continue
+    if code[i].label != "":
+      for r in 0..NREG: set[r] = false
+      continue
+    if code[i].op == "call":
+      if code[i].a == "Vdxpush_slow":
+        code[i].uses.push(RDI)
+        code[i].uses.push(RSI)
+      else:
+        for r in args:
+          if set[r]: code[i].uses.push(r)
+      for r in 0..NREG: set[r] = false
+    else:
+      for r in code[i].defs:
+        if r < NREG: set[r] = true
+
+type Block:
+  start: Int
+  end: Int
+  succ: [Int] = []
+
+fn is_jump(op: Str) -> Bool:
+  return op.len >= 2 and op[0] == 'j'
+
+fn blocks_of(code: [Ins]) -> [Block]:
+  var out: [Block] = []
+  var at: {Str: Int} = {}
+  var start = 0
+  for i in 0..code.len:
+    if code[i].label != "":
+      if i > start:
+        out.push(Block(start, i))
+        start = i
+      at[code[i].label] = out.len
+    elif is_jump(code[i].op) or code[i].op == "ret":
+      out.push(Block(start, i + 1))
+      start = i + 1
+  if start < code.len: out.push(Block(start, code.len))
+  for k in 0..out.len:
+    let last = out[k].end - 1
+    let op = code[last].op + ""
+    if is_jump(op):
+      let target = at.get(code[last].a, -1)
+      if target >= 0: out[k].succ.push(target)
+    if op != "jmp" and op != "ret" and k + 1 < out.len: out[k].succ.push(k + 1)
+  return out
+
+fn has(set: [Int], i: Int) -> Bool:
+  return (set[i >>> 6] >>> (i & 63)) & 1 == 1
+
+fn add(var set: [Int], i: Int):
+  set[i >>> 6] = set[i >>> 6] | (1 << (i & 63))
+
+fn drop(var set: [Int], i: Int):
+  if has(set, i): set[i >>> 6] = set[i >>> 6] ^ (1 << (i & 63))
+
+# The variables live at the end of each block.
+fn liveness(code: [Ins], blocks: [Block], words: Int) -> [Int]:
+  var gen: [Int] = [0] * (blocks.len * words)
+  var kill: [Int] = [0] * (blocks.len * words)
+  for k in 0..blocks.len:
+    let base = k * words
+    var i = blocks[k].end
+    while i > blocks[k].start:
+      i -= 1
+      if code[i].dead: continue
+      for d in code[i].defs:
+        let w = base + (d >>> 6)
+        let bit = 1 << (d & 63)
+        kill[w] = kill[w] | bit
+        if gen[w] & bit != 0: gen[w] = gen[w] ^ bit
+      for u in code[i].uses:
+        let w = base + (u >>> 6)
+        gen[w] = gen[w] | (1 << (u & 63))
+  var live_in: [Int] = [0] * (blocks.len * words)
+  var out: [Int] = [0] * (blocks.len * words)
+  var changed = true
+  while changed:
+    changed = false
+    var k = blocks.len
+    while k > 0:
+      k -= 1
+      for w in 0..words:
+        var o = 0
+        for s in blocks[k].succ: o = o | live_in[s * words + w]
+        out[k * words + w] = o
+        let n = gen[k * words + w] | (o & (kill[k * words + w] ^ -1))
+        if n != live_in[k * words + w]:
+          live_in[k * words + w] = n
+          changed = true
+  return out
+
+fn members(set: [Int], var out: [Int]):
+  out.truncate(0)
+  for w in 0..set.len:
+    var bits = set[w]
+    var i = w * 64
+    while bits != 0:
+      if bits & 255 == 0:
+        bits = bits >>> 8
+        i += 8
+        continue
+      if bits & 1 == 1: out.push(i)
+      bits = bits >>> 1
+      i += 1
+
+type Graph:
+  adj: [[Int]] = []
+  seen: [Int] = []
+  words: Int = 0
+
+fn link(var g: Graph, a: Int, b: Int):
+  if a == b: return
+  let bit = a * g.words * 64 + b
+  if has(g.seen, bit): return
+  add(&g.seen, bit)
+  add(&g.seen, b * g.words * 64 + a)
+  g.adj[a].push(b)
+  g.adj[b].push(a)
+
+fn is_copy(x: Ins) -> Bool:
+  return (x.op == "mov" or x.op == "movq") and (is_slot(x.a) or reg_id(x.a) >= 0) and (is_slot(x.b) or reg_id(x.b) >= 0)
+
+# The loop depth of each instruction, from the backward jumps.
+fn depths(code: [Ins]) -> [Int]:
+  var at: {Str: Int} = {}
+  var mark: [Int] = [0] * (code.len + 1)
+  for i in 0..code.len:
+    if code[i].label != "": at[code[i].label] = i
+    elif is_jump(code[i].op):
+      let t = at.get(code[i].a, -1)
+      if t >= 0:
+        mark[t] += 1
+        mark[i + 1] -= 1
+  var d = 0
+  var out: [Int] = []
+  for i in 0..code.len:
+    d += mark[i]
+    out.push(d)
+  return out
+
+type Result:
+  code: Str
+  data: Str
+  frame: Int
+
+# Registers whose value may still be read after instruction i, walking a block backwards.
+fn peephole(var code: [Ins], words: Int):
+  let blocks = blocks_of(code)
+  let out = liveness(code, blocks, words)
+  for k in 0..blocks.len:
+    var live: [Int] = []
+    for w in 0..words: live.push(out[k * words + w])
+    # after[i]: the live registers after instruction i
+    var after: [Int] = [0] * (blocks[k].end - blocks[k].start)
+    var i = blocks[k].end
+    while i > blocks[k].start:
+      i -= 1
+      after[i - blocks[k].start] = live[0]
+      if code[i].dead: continue
+      for d in code[i].defs: drop(&live, d)
+      for u in code[i].uses: add(&live, u)
+    forward(&code, blocks[k].start, blocks[k].end, &after)
+
+fn next_live(code: [Ins], i: Int, end: Int) -> Int:
+  var j = i + 1
+  while j < end and code[j].dead: j += 1
+  return j
+
+fn live_after(after: [Int], at: Int, r: Int) -> Bool:
+  return (after[at] >>> r) & 1 == 1
+
+# Replaces "(%rax" in a memory operand by "(S".
+fn rebase(s: Str, r: Str, to: Str) -> Str:
+  return s.replace("({r})", "({to})").replace("({r},", "({to},")
+
+fn names_reg(s: Str, r: Int) -> Bool:
+  if reg_id(s) == r: return true
+  var regs: [Int] = []
+  address_regs(s, &regs)
+  return r in regs
+
+fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
+  var again = true
+  while again:
+    again = false
+    for i in start..end:
+      if code[i].dead or code[i].label != "": continue
+      # add $k,R; mov X,(R) or mov (R),X with R dead after -> a displacement
+      if code[i].op == "add" and code[i].a.len > 1 and code[i].a[0] == '$' and code[i].b[0] == '%':
+        let j = next_live(code, i, end)
+        if j < end and (code[j].op == "mov" or code[j].op == "movq"):
+          let r = reg_id(code[i].b)
+          let mem = "({code[i].b})"
+          let k = code[i].a[1..code[i].a.len] + ""
+          if code[j].b == mem and reg_id(code[j].a) != r and not live_after(after, j - start, r):
+            code[j].b = k + mem
+            code[i].dead = true
+            again = true
+          elif code[j].a == mem and (reg_id(code[j].b) == r or not live_after(after, j - start, r)):
+            code[j].a = k + mem
+            code[i].dead = true
+            again = true
+        continue
+      if code[i].op != "mov" and code[i].op != "movq": continue
+      let src = code[i].a + ""
+      let dst = code[i].b + ""
+      if src == dst and src[0] == '%' and src.len >= 3 and src[1] == 'r':
+        code[i].dead = true
+        again = true
+        continue
+      # mov R,M; mov M,S -> mov R,M; mov R,S
+      if src[0] == '%' and dst[0] != '%' and reg_id(src) >= 0:
+        let j = next_live(code, i, end)
+        if j < end and (code[j].op == "mov" or code[j].op == "movq") and code[j].a == dst and reg_id(code[j].b) >= 0:
+          if code[j].b == src: code[j].dead = true
+          else: code[j].a = src + ""
+          # (src now lives on to there: what follows relies on it)
+          for q in i..j: after[q - start] = after[q - start] | (1 << reg_id(src))
+          again = true
+        continue
+      let t = reg_id(dst)
+      if t != RAX and t != RCX: continue
+      if not (dst == "%rax" or dst == "%rcx"): continue
+      let j = next_live(code, i, end)
+      if j >= end or code[j].label != "": continue
+      let op = code[j].op + ""
+      let dies = not live_after(after, j - start, t)
+      let from_reg = src[0] == '%'
+      let from_imm = src[0] == '$'
+      # mov S,%rax; mov %rax,D -> mov S,D
+      if (op == "mov" or op == "movq") and code[j].a == dst and dies and not names_reg(code[j].b, t):
+        if from_reg or code[j].b[0] == '%' or from_imm:
+          code[j].a = src + ""
+          code[j].op = "movq"
+          code[i].dead = true
+          again = true
+          continue
+      # the copy is only used as an address: use the source register
+      if from_reg:
+        let s = src + ""
+        let p = "({dst}"
+        if (code[j].a.find(p) >= 0 or code[j].b.find(p) >= 0) and reg_id(code[j].a) != t and reg_id(code[j].b) != t and op != "call" and op != "rep":
+          if dies or reg_id(code[j].b) == t:
+            code[j].a = rebase(code[j].a, dst, s)
+            code[j].b = rebase(code[j].b, dst, s)
+            code[i].dead = true
+            again = true
+            continue
+        # mov S,%rax; mov 8(%rax),%rax
+        if (op == "mov" or op == "movzbq") and code[j].b == dst and code[j].a.find(p) >= 0:
+          code[j].a = rebase(code[j].a, dst, s)
+          code[i].dead = true
+          again = true
+          continue
+      # mov S,%rax; cmp T,%rax -> cmp T,S
+      if op == "cmp" and code[j].b == dst and dies and from_reg and not names_reg(code[j].a, t):
+        code[j].b = src + ""
+        code[i].dead = true
+        again = true
+        continue
+      if op == "test" and code[j].a == dst and code[j].b == dst and dies and from_reg:
+        code[j].a = src + ""
+        code[j].b = src + ""
+        code[i].dead = true
+        again = true
+        continue
+      # mov S,%rax; cmp %rax,D -> cmp S,D
+      if op == "cmp" and code[j].a == dst and dies and not names_reg(code[j].b, t) and (from_reg or from_imm) and code[j].b[0] != '$':
+        if not from_imm:
+          code[j].a = src + ""
+          code[i].dead = true
+          again = true
+          continue
+      # mov S,%rax; op %rax,D -> op S,D
+      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor") and code[j].a == dst and dies and not names_reg(code[j].b, t):
+        if from_reg or code[j].b[0] == '%':
+          code[j].a = src + ""
+          code[i].dead = true
+          again = true
+          continue
+      # mov S,%rax; add T,%rax; mov %rax,D -> mov S,D; add T,D
+      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor" or op == "imul") and code[j].b == dst:
+        let k = next_live(code, j, end)
+        if k < end and (code[k].op == "mov" or code[k].op == "movq") and code[k].a == dst and not live_after(after, k - start, t):
+          let d = code[k].b + ""
+          let dr = reg_id(d)
+          if dr >= 0 and dr != t and not names_reg(code[j].a, dr) and not names_reg(code[j].a, t):
+            code[i].b = d + ""
+            code[j].b = d + ""
+            code[k].dead = true
+            again = true
+            continue
+
+# Unreachable code, jumps to jumps and jumps to the next line go; a loop's first test is repeated at
+# its end, so a pass takes one jump.
+fn tidy(var code: [Ins]) -> [Ins]:
+  var out: [Ins] = []
+  var target: {Str: Str} = {}
+  for i in 0..code.len:
+    if code[i].label == "": continue
+    var j = i + 1
+    while j < code.len and (code[j].dead or code[j].label != ""): j += 1
+    if j < code.len and code[j].op == "jmp": target[code[i].label] = code[j].a + ""
+  for i in 0..code.len:
+    if code[i].dead or not is_jump(code[i].op): continue
+    var hops = 0
+    while hops < 8 and code[i].a in target:
+      code[i].a = target[code[i].a] + ""
+      hops += 1
+  var dead = false
+  for i in 0..code.len:
+    if code[i].dead: continue
+    if code[i].label != "": dead = false
+    elif dead:
+      code[i].dead = true
+      continue
+    elif code[i].op == "jmp":
+      var j = i + 1
+      while j < code.len and (code[j].dead or (code[j].label != "" and code[j].label != code[i].a)): j += 1
+      if j < code.len and code[j].label == code[i].a:
+        code[i].dead = true
+        continue
+      dead = true
+    elif code[i].op == "ret": dead = true
+  # loop heads: the test at after[j] gets a label behind it, the jump back at i a copy of i's head
+  var at: {Str: Int} = {}
+  var behind: {Int: Str} = {}
+  var head: {Int: Int} = {}
+  for i in 0..code.len:
+    if code[i].dead: continue
+    if code[i].label != "": at[code[i].label] = i
+    elif code[i].op == "jmp" and code[i].a in at:
+      var j = at[code[i].a] + 1
+      var n = 0
+      while j < i and n < 10 and (code[j].dead or (code[j].label == "" and (not is_jump(code[j].op) or code[j].a == ".Lbounds") and code[j].op != "call" and code[j].op != "ret" and code[j].op != "rep" and code[j].op != "leave")):
+        if not code[j].dead: n += 1
+        j += 1
+      if j < i and n < 10 and code[j].label == "" and is_jump(code[j].op) and code[j].op != "jmp" and inverse(code[j].op) != "":
+        head[i] = j
+        if not (j in behind): behind[j] = code[at[code[i].a]].label + "r"
+  for i in 0..code.len:
+    if code[i].dead: continue
+    if i in head:
+      let j = head[i]
+      for k in at[code[i].a] + 1..j:
+        if not code[k].dead: out.push(Ins(code[k].op + "", code[k].a + "", code[k].b + "", "", [], [], false))
+      out.push(Ins(inverse(code[j].op) + "", behind[j] + "", "", "", [], [], false))
+      var k = i + 1
+      while k < code.len and (code[k].dead or (code[k].label != "" and code[k].label != code[j].a)): k += 1
+      if k >= code.len or code[k].label != code[j].a: out.push(Ins("jmp", code[j].a + "", "", "", [], [], false))
+      continue
+    out.push(Ins(code[i].op + "", code[i].a + "", code[i].b + "", code[i].label + "", [], [], false))
+    if i in behind: out.push(Ins("", "", "", behind[i] + "", [], [], false))
+  return out
+
+# ---- jump tables: a run of tests of one unchanged value against constants
+
+fn small_const(s: Str) -> Bool:
+  if s.len < 2 or s.len > 5 or s[0] != '$': return false
+  for i in 1..s.len:
+    if s[i] < '0' or s[i] > '9': return false
+  return true
+
+fn const_of(s: Str) -> Int:
+  return int(s[1..s.len]) else 0
+
+fn holds(op: Str, v: Int, k: Int) -> Int:
+  var r = false
+  if op == "je" or op == "jz": r = v == k
+  elif op == "jne" or op == "jnz": r = v != k
+  elif op == "jl": r = v < k
+  elif op == "jge": r = v >= k
+  elif op == "jg": r = v > k
+  elif op == "jle": r = v <= k
+  else: return -1
+  return 1 if r else 0
+
+fn is_test(x: Ins, of: Str) -> Bool:
+  return (x.op == "cmp" or x.op == "cmpq") and x.b == of and small_const(x.a)
+
+# Where value v ends up from the test at p: the first instruction that isn't part of the run.
+fn decide(code: [Ins], at: {Str: Int}, p0: Int, of: Str, v: Int) -> Int:
+  var p = p0
+  var k = -1
+  for step in 0..2000:
+    if p >= code.len: return -1
+    if code[p].dead or code[p].label != "": p += 1
+    elif is_test(code[p], of):
+      k = const_of(code[p].a)
+      p += 1
+    elif code[p].op == "jmp":
+      if not (code[p].a in at): return -1
+      p = at[code[p].a]
+    elif is_jump(code[p].op) and k >= 0:
+      let r = holds(code[p].op, v, k)
+      if r < 0 or not (code[p].a in at): return -1
+      if r == 1: p = at[code[p].a]
+      else: p += 1
+    elif is_jump(code[p].op) or code[p].op.startswith("set") or code[p].op.startswith("cmov"): return -1
+    else: return p
+  return -1
+
+# The live registers in front of each instruction.
+fn live_before(var code: [Ins]) -> [Int]:
+  refresh(&code)
+  let blocks = blocks_of(code)
+  let out = liveness(code, blocks, 1)
+  var r: [Int] = [0] * (code.len + 1)
+  for k in 0..blocks.len:
+    var live: [Int] = [out[k]]
+    var i = blocks[k].end
+    while i > blocks[k].start:
+      i -= 1
+      if not code[i].dead:
+        for d in code[i].defs: drop(&live, d)
+        for u in code[i].uses: add(&live, u)
+      r[i] = live[0]
+  return r
+
+fn tables(var code: [Ins], name: Str, var data: Str) -> [Ins]:
+  var at: {Str: Int} = {}
+  var tests = 0
+  for i in 0..code.len:
+    if code[i].label != "": at[code[i].label] = i
+    elif code[i].op == "cmp" or code[i].op == "cmpq": tests += 1
+  var front: {Int: Str} = {}   # code to go in front of a test
+  var marks: {Int: Str} = {}   # labels to go in front of an instruction
+  var seen: {Int: Bool} = {}
+  if tests >= 6:
+    var live: [Int] = []
+    for i in 0..code.len:
+      if code[i].dead or code[i].label != "" or i in seen: continue
+      if not ((code[i].op == "cmp" or code[i].op == "cmpq") and small_const(code[i].a)): continue
+      let of = code[i].b + ""
+      if of.len == 0 or not (is_slot(of) or reg_id(of) >= 0): continue
+      # the tests a value can meet from here
+      var todo: [Int] = [i]
+      var been: {Int: Bool} = {}
+      var n = 0
+      var lo = 1000000
+      var hi = -1
+      while todo.len > 0 and n < 300:
+        var p = todo.pop()
+        while p < code.len and not (p in been):
+          been[p] = true
+          if code[p].dead or code[p].label != "": p += 1
+          elif is_test(code[p], of):
+            let k = const_of(code[p].a)
+            lo = min(lo, k)
+            hi = max(hi, k)
+            n += 1
+            seen[p] = true
+            p += 1
+          elif code[p].op == "jmp": p = at.get(code[p].a, code.len)
+          elif is_jump(code[p].op):
+            if code[p].a in at: todo.push(at[code[p].a])
+            p += 1
+          else: break
+      if n < 6 or hi - lo > 400: continue
+      if live.len == 0: live = live_before(&code)
+      # every value's place, and how many tests it took on average
+      var places: [Int] = []
+      var ok = true
+      var used = live[i]
+      for v in lo..hi + 1:
+        let p = decide(code, at, i, of, v)
+        if p < 0:
+          ok = false
+          break
+        places.push(p)
+        used = used | live[p]
+      if not ok: continue
+      var r = -1
+      for c in [RAX, RCX, RDX]:
+        if r < 0 and (used >>> c) & 1 == 0 and reg_id(of) != c: r = c
+      if r < 0: continue
+      let t = "{name}t{i}"
+      var words = ""
+      for p in places:
+        if not (p in marks): marks[p] = "{name}p{p}"
+        words += ("," if words != "" else "") + marks[p]
+      data += ".balign 8\n{t}: .quad {words}\n"
+      let x = reg_name(r)
+      front[i] = " mov {of},{x}\n sub ${lo},{x}\n cmp ${hi - lo},{x}\n ja {t}no\n jmp *{t}(,{x},8)\n{t}no:\n"
+  var out: [Ins] = []
+  for i in 0..code.len:
+    if code[i].dead: continue
+    if i in marks: out.push(Ins("", "", "", marks[i] + "", [], [], false))
+    if i in front: out.push(Ins("text", front[i] + "", "", "", [], [], false))
+    out.push(Ins(code[i].op + "", code[i].a + "", code[i].b + "", code[i].label + "", [], [], false))
+  return out
+
+fn inverse(op: Str) -> Str:
+  let ops = ["je","jne","jz","jnz","jl","jge","jg","jle","ja","jbe","jae","jb","js","jns"]
+  for i in 0..ops.len:
+    if ops[i] == op: return ops[i ^ 1] + ""
+  return ""
+
+fn render(x: Ins) -> Str:
+  if x.label != "": return x.label + ":\n"
+  if x.op == "rep": return " rep stosq\n"
+  if x.op == "text": return x.a + ""
+  if x.a == "": return " {x.op}\n"
+  # a small constant: the 32-bit move clears the rest
+  if (x.op == "mov" or x.op == "movq") and x.a.len < 11 and x.a[0] == '$' and x.a[1] >= '0' and x.a[1] <= '9' and x.b[0] == '%':
+    let r = reg_id(x.b)
+    if r >= 0: return " mov {x.a},{["%eax","%ecx","%edx","%esi","%edi","%r8d","%r9d","%r10d","%r11d","%ebx","%r12d","%r13d","%r14d","%r15d"][r]}\n"
+  if x.b == "": return " {x.op} {x.a}\n"
+  return " {x.op} {x.a},{x.b}\n"
+
+# The registers an instruction's uses and defs name, after the slots were rewritten.
+fn refresh(var code: [Ins]):
+  var v = Vars()
+  for i in 0..code.len:
+    if code[i].dead or code[i].label != "": continue
+    classify(&v, &code[i])
+    # (spill slots are memory to the peephole, not variables)
+    var u: [Int] = []
+    var d: [Int] = []
+    for r in code[i].uses:
+      if r < NREG: u.push(r)
+    for r in code[i].defs:
+      if r < NREG: d.push(r)
+    code[i].uses = u
+    code[i].defs = d
+  call_uses(&code)
+
+fn run(text: Str, name: Str) -> Result:
+  var code: [Ins] = []
+  for line in text.split("\n"):
+    let x = parse_line(line)
+    if not x.dead: code.push(x)
+  var v = Vars()
+  for i in 0..code.len:
+    if code[i].label == "": classify(&v, &code[i])
+  call_uses(&code)
+  var taken: {Str: Bool} = {}
+  for x in code:
+    if x.op == "lea" and is_slot(x.a): taken[x.a] = true
+  let nv = NREG + v.names.len
+  let words = (nv + 63) / 64
+  let blocks = blocks_of(code)
+  var live_out = liveness(code, blocks, words)
+  # drop stores into slots nobody reads
+  var removed = true
+  while removed:
+    removed = false
+    for k in 0..blocks.len:
+      var live: [Int] = []
+      for w in 0..words: live.push(live_out[k * words + w])
+      var i = blocks[k].end
+      while i > blocks[k].start:
+        i -= 1
+        if code[i].dead: continue
+        if (code[i].op == "mov" or code[i].op == "movq") and is_slot(code[i].b) and not (code[i].b in taken) and not has(live, v.ids[code[i].b]):
+          code[i].dead = true
+          removed = true
+          continue
+        # a plain load into a register nobody reads
+        if code[i].defs.len == 1 and (code[i].op in ["mov", "movq", "movabs", "movzbq", "lea"]) and code[i].defs[0] < NREG and not has(live, code[i].defs[0]):
+          code[i].dead = true
+          removed = true
+          continue
+        for d in code[i].defs: drop(&live, d)
+        for u in code[i].uses: add(&live, u)
+    if removed: live_out = liveness(code, blocks, words)
+  var g = Graph()
+  g.words = words
+  g.seen = [0] * (nv * words)
+  for i in 0..nv: g.adj.push([])
+  var hint: [[Int]] = []
+  for i in 0..nv: hint.push([])
+  var weight: [Int] = [0] * nv
+  var crosses: [Bool] = [false] * nv
+  let depth = depths(code)
+  let bydeg = BYDEG
+  var now: [Int] = []
+  for k in 0..blocks.len:
+    var live: [Int] = []
+    for w in 0..words: live.push(live_out[k * words + w])
+    var i = blocks[k].end
+    while i > blocks[k].start:
+      i -= 1
+      if code[i].dead: continue
+      let copy = is_copy(code[i])
+      var from = -1
+      if copy:
+        from = code[i].uses[0]
+        let to = code[i].defs[0]
+        hint[from].push(to)
+        hint[to].push(from)
+      if code[i].defs.len > 0:
+        members(live, &now)
+        for d in code[i].defs:
+          for l in now:
+            if not (copy and l == from): link(&g, d, l)
+          for e in code[i].defs: link(&g, d, e)
+      var w = 1
+      for n in 0..min(depth[i], 4): w *= 10
+      for d in code[i].defs: weight[d] += w
+      for u in code[i].uses: weight[u] += w
+      for d in code[i].defs: drop(&live, d)
+      if code[i].op == "call":
+        members(live, &now)
+        for l in now: crosses[l] = true
+      for u in code[i].uses: add(&live, u)
+  # color: heaviest first
+  var order: [Int] = []
+  for i in NREG..nv: order.push(i)
+  if bydeg > 0: order.sort(key: fn(i) => 0 - weight[i] * 1000 / (g.adj[i].len + bydeg))
+  else: order.sort(key: fn(i) => 0 - weight[i])
+  var color: [Int] = [-1] * nv
+  for r in 0..NREG: color[r] = r
+  let caller = [8, 7, 6, 5, 3, 4, 2, 1, 0]
+  var used: [Bool] = [false] * NREG
+  var spilled: [Int] = []
+  for x in order:
+    if v.names[x - NREG] in taken: continue
+    var busy: [Bool] = [false] * NREG
+    for n in g.adj[x]:
+      let c = color[n]
+      if c >= 0 and c < NREG: busy[c] = true
+    var pick = -1
+    for h in hint[x]:
+      let c = color[h]
+      if c >= 0 and c < NREG and not busy[c] and (c < FIRST_SAVED or used[c] or crosses[x]):
+        pick = c
+        break
+    if pick < 0:
+      for r in caller:
+        if not busy[r]:
+          pick = r
+          break
+    if pick < 0:
+      for r in FIRST_SAVED..NREG:
+        # (saving a register for one or two uses costs what it saves)
+        if not busy[r] and (used[r] or weight[x] > 2):
+          pick = r
+          break
+    if pick < 0: spilled.push(x)
+    else:
+      color[x] = pick
+      used[pick] = true
+  # stack slots: the saved registers first, then slots shared by variables that don't interfere
+  var saved: [Int] = []
+  for r in FIRST_SAVED..NREG:
+    if used[r]: saved.push(r)
+  var place: [Int] = [-1] * nv
+  var nslots = 0
+  for i in NREG..nv:
+    if v.names[i - NREG] in taken:
+      place[i] = nslots
+      nslots += 1
+  let shared = nslots
+  var mark: [Int] = []
+  for x in spilled:
+    mark.truncate(0)
+    for n in g.adj[x]:
+      if n >= NREG and place[n] >= shared: mark.push(place[n])
+    mark.sort()
+    var s = shared
+    for m in mark:
+      if m == s: s += 1
+      elif m > s: break
+    place[x] = s
+    nslots = max(nslots, s + 1)
+  var text_of: [Str] = []
+  for i in NREG..nv:
+    if color[i] >= 0: text_of.push(reg_name(color[i]))
+    else: text_of.push("-{8 * (saved.len + max(place[i], 0) + 1)}(%rbp)")
+  for i in 0..code.len:
+    if code[i].dead or code[i].label != "": continue
+    if is_slot(code[i].a): code[i].a = text_of[v.ids[code[i].a] - NREG] + ""
+    elif code[i].a.startswith("*-"): code[i].a = "*" + text_of[v.ids[code[i].a[1..code[i].a.len]] - NREG]
+    if is_slot(code[i].b): code[i].b = text_of[v.ids[code[i].b] - NREG] + ""
+    if code[i].op == "movabs" and code[i].a.len < 11:
+      code[i].op = "movq" if code[i].b[0] != '%' else "mov"
+  refresh(&code)
+  peephole(&code, 1)
+  code = tidy(&code)
+  var data = ""
+  code = tables(&code, name, &data)
+  var head = ""
+  var tail: [Ins] = []
+  for k in 0..saved.len:
+    head += " mov {reg_name(saved[k])},-{8 * (k + 1)}(%rbp)\n"
+    tail.push(Ins("mov", "-{8 * (k + 1)}(%rbp)", reg_name(saved[k])))
+  var restore = ""
+  for x in tail: restore += render(x)
+  var lines: [Str] = []
+  for x in code:
+    if x.dead: continue
+    if x.op == "leave": lines.push(restore + "")
+    lines.push(render(x))
+  return Result(head + "".join(lines), data, (8 * (saved.len + nslots) + 15) / 16 * 16)

@@ -1,67 +1,127 @@
-# vknip 6.44.1 on Linux x86-64
+# vknip on Linux x86-64: direct backend against stock vuc with Clang 19
 
-The direct build passed the 7.5 second cold target in every trial. It missed
-70% of LLVM runtime throughput on both larger projects.
+Targets: 80% of LLVM throughput on both larger projects, cold build under 7.5 s. Both are met.
+Everything here was measured on one 2-core cloud VM (Intel Xeon 2.1 GHz, clang-19, GCC 13.3). Its
+speed drifts: LLVM's own pdf-lib median ranged from 55 to 74 ms over the session, so only figures
+from the same run compare. Raw samples are in [measurements](measurements/).
 
-## Cold application builds
+## Result
 
-| Build | Wall time | Binary bytes |
-|---|---:|---:|
-| Native x86-64, median of five | 3.724 s | 2,683,112 |
-| Stock vuc with Clang 19.1.7, one independent cold build | 123.355 s | 12,345,176 |
+These are from the build before strings were freed by their last holder. The current one gave 82.9%
+on pdf-lib with paired.py, within the noise of the 84.0% and 85.8% of an earlier side-by-side run, and
+a cold build of 3.3 s (median of five).
 
-The ratio for this run was 33.1×. Native times ranged from 3.627 to 4.391 s.
-All five builds produced the same executable hash. A second reference built
-during tool bootstrap had the same hash. Its time is excluded because it
-competed for CPU with the bootstrap.
-
-A cold build starts with installed compiler tools, fresh compiler caches and
-no previous project object files. It includes parsing and checking, tree
-serialization, code generation, GNU assembly, compilation of the existing
-runtime and handwritten C dependencies, and linking. The independent C library
-build runs concurrently with the Vu compilation. The native driver compiles
-no Vu application functions through C or LLVM. Neither compiler bootstrap nor
-flushing the OS page cache is part of the benchmark. Stock vuc used its normal
-optimized build with CC set to a Clang 19.1.7 wrapper from ziglang 0.14.1
-targeting x86_64-linux-gnu. The VM reported AMD EPYC 9V74 with 9 available
-CPUs. Shared host load varied. The one LLVM sample makes the speedup estimate
-less precise than the observed native range.
-
-## Full scans
-
-| Project | Native | LLVM | LLVM time / native time | Native time needed for 70% |
+| Project (bench.py, 21 runs) | Native | LLVM | Throughput | First version, same VM |
 |---|---:|---:|---:|---:|
-| Generated, 3 files | 12.241 ms | 12.942 ms | 105.7% | 18.49 ms |
-| Generated, 1,002 files | 79.806 ms | 41.674 ms | 52.2% | 59.53 ms |
-| pdf-lib 1.17.1 | 261.017 ms | 114.984 ms | 44.1% | 164.26 ms |
+| Generated, 3 files | 4.83 ms | 5.83 ms | 120.6% (startup only) | 93.6% |
+| Generated, 1,002 files | 21.01 ms | 21.87 ms | 104.1% | 64.9% |
+| pdf-lib 1.17.1 | 72.23 ms | 62.97 ms | 87.2% | 51.5% |
 
-Each cell is a median of 21 runs after one warmup per executable. The harness
-alternates execution order, starts a fresh process and captures JSON output
-with no --cache or upstream delegation. It compares exit status, stdout and
-stderr byte for byte. Each scan reported findings and exited 1 as expected.
-The tiny input is dominated by startup and is too noisy to infer a speed win.
-The reports were 885, 308,361 and 255,528 bytes. measurements/runtime.jsonl
-contains all timings, report hashes and three additional RSS probes.
+paired.py (60 interleaved runs, neighbours compared) gave 88.5% for pdf-lib. The build just before it,
+which differs only in number formatting and a few built-ins, gave 84.7% with bench.py and 85.1% and
+90.6% with paired.py: read the pdf-lib figure as 85 to 90%.
 
-Peak resident memory (median of three separate probes) on the 1,002-file
-workload was 29.1 MiB native and 17.0 MiB LLVM. On pdf-lib it was 82.8 MiB
-and 19.2 MiB. Linux wait4 high-water marks include launcher overhead, so
-small-process numbers have a floor.
+| Cold build | Time |
+|---|---:|
+| Native, median of five (4.91 to 6.24 s; 4.26 s in an earlier five) | 5.12 s |
+| Stock vuc with Clang 19, one run | 128.9 s |
 
-## Correctness and performance work
+| Peak memory (single wait4 probe) | First version | Now | LLVM |
+|---|---:|---:|---:|
+| 1,002 files | 27.6 MiB | 18.3 MiB | 18.1 MiB |
+| pdf-lib | 77.3 MiB | 22.6 to 23.1 MiB | 18.4 MiB |
 
-Nine checks passed, including help, version, invalid flags, production and
-filtered JSON, compact and Markdown reports, a clean exit-0 project and
-cache reads in both directions. The separate smoke program covers record
-sorting with a captured variable, maps, exceptions and stack arguments.
+bench.py's own peak_kib has a floor of about 20 MiB here (its launcher), which hides the first row.
 
-The largest remaining problem is on the parser-heavy workload. A development
-sampling profile identified scanning, identifier boundaries and AST traversal
-as hot paths. This emitter still represents records by pointers, retains
-temporary allocations until process exit and spills many expressions to
-memory. The next useful experiments are lifetime-based reclamation, compact
-unboxed storage of scalar records, and register allocation over live ranges.
-To meet the throughput target on the measured inputs, native time needs to
-fall by approximately 25% on the larger generated project and 37% on pdf-lib.
-This build is experimental and the differential suite only covers the
-reported cases.
+## Build time against speed
+
+The Vu part of the build doesn't change; VU_RT_OPT sets how hard GCC works on the handwritten C
+runtime. paired.py, one session:
+
+| VU_RT_OPT | Cold build | pdf-lib | 1,002 files |
+|---|---:|---:|---:|
+| -Og | 2.5 s | 85.5% | 97.9% |
+| -O1 (default) | 3.8 s | 90.3% | 102.5% |
+| -O2 | 5.9 s (slowest 7.2 s) | 87.4% | 100.2% |
+
+-O1 and -O2 are the same within the noise (about 1.5 points each).
+
+## Programs it wasn't tuned for
+
+`dev.py bench` runs 33 programs from bench/ on one core, with the LLVM build of each run in turn with
+it. All give stock vuc's output ([programs.txt](measurements/programs.txt)).
+
+| Programs | Median throughput | Geometric mean |
+|---|---:|---:|
+| everyday | 51% | 49% |
+| workloads | 51% | 44% |
+| text and maps | 53% | 42% |
+| memory layout | 40% | 25% |
+| numeric | 31% | 24% |
+| All 33 | 51% | 37% |
+
+Peak memory is 1.7 times LLVM's (geometric mean). When this was first measured the median was 45% and
+memory 2.8 times. Since then strings and structs are freed by their last holder, and a map lookup is
+reused for the same key. Building one program takes about 0.06 s against 1.2 s, once the C runtime's
+object exists (about 3 s, the same for every program).
+
+Integer overflow isn't checked here and is in the stock build, so the figures flatter this backend a
+little. round4/narrow_lists/hist is left out: the stock build of it segfaults on this VM. Of the 290
+programs under bench/, 197 compiled when last counted.
+
+Why vknip does so much better: its hot code is calls, branches, maps and strings. These programs
+lean on what this backend doesn't do: vector code, numbers held in floating-point registers, structs
+and bytes stored inline in lists, and the stock compiler's own rewrites
+(collection_paths/join is turned into an indexed join there).
+
+## What each step gave
+
+Quick 15 to 41 run comparisons as the work went on, percent of LLVM. Steps under about 3 points are
+within the noise and are listed for what they do, not as proven gains.
+
+| Step | 1,002 files | pdf-lib | pdf-lib peak |
+|---|---:|---:|---:|
+| First version | 66 | 52 | 77 MiB |
+| Scratch region around analyze_tc | 64 | 55 | 45 MiB |
+| Register allocator (regalloc.vu) | 76 | 62 | 45 MiB |
+| Inlining, faster maps, keyword table reused | 80 | 66 | 47 MiB |
+| Path caching | 78 | 66 to 68 | 47 MiB |
+| Free lists, own malloc | 89 | 68 | 42 MiB |
+| Frees at the end of an owner's scope | 89 | 71 | 30 MiB |
+| Branches instead of Bools, constants, loop ends | 93 | 78 | 30 MiB |
+| C runtime at -O1 | 95 to 98 | 77 | 30 MiB |
+| String hash, constant lists as data, shared tables | 91 to 94 | 80 to 81 | 29 MiB |
+| Map lookups in assembly, stored values remembered | 97 | 78 to 80 | 29 MiB |
+| Correct string and struct copies | 97 | 80 | 26 MiB |
+| 2 MiB chunks as large pages | 100 | 81.6 | 26 MiB |
+| Jump tables, function alignment | 101 | 82 to 83 | 26 MiB |
+| File texts freed after analysis | 100 | 88 (one run) | 23 MiB |
+
+Tried and dropped: inlining limits of 80 and 200 (binary up to 2.5 times the size, no faster), and
+turning the scratch region into a large page (no gain, 3 MiB more).
+
+## Correctness
+
+* check.py: all ten checks match, including cache files read across backends.
+* stress.py: 279 comparisons of exit code, stdout and stderr on malformed, truncated, empty, very
+  long, non-ASCII and deeply nested sources. 278 match. In the other (`1+1+...` 30,000 terms) the
+  reference stops with a stack overflow and native finishes.
+* fuzz.py --known: random programs compared with vuc. The final emitter had 0 differences in 618
+  programs with freed memory overwritten (MALLOC_PERTURB_) and 0 in 251 more.
+* A build that overwrote the scratch region after each file passed check.py and both projects. That
+  was right after the region was added, not on the final build.
+* An earlier round of these tests found strings and plain structs shared where Vu copies them,
+  operands read at the wrong time around & calls, and `s += t + s`. Those are fixed. Constructs
+  found to compile wrongly now stop the build (README, Limits).
+* The bench/ programs found two more: a Float sum whose left side came from a map's get was added as
+  an Int, and widths, zero fill and precision in "{x:04x}" or "{x:.2}" were ignored. The second
+  reached vknip: a control character in a file name was written \u1 instead of \u0001 in JSON.
+  Both are fixed, and check.py has that case.
+
+## What is left
+
+* Memory still grows faster than the reference's on very large projects: 14.1 against 8.8 KiB per
+  4.5 KB file from 1,000 to 4,000 files (63 against 44 MiB at 4,000). stress.py --memory reports it.
+  Strings are the main thing never freed.
+* On pdf-lib the parser is the largest remaining gap. Lists of structs hold pointers here, and values
+  in the reference.

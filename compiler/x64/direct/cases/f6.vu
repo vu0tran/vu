@@ -1,0 +1,10 @@
+type S:
+  n: Int
+fn bump(var s: S) -> Int:
+  s.n += 10
+  return s.n
+fn main():
+  var s = S(1)
+  print("{s.n}")
+  if bump(&s) == s.n: print("eq")
+  else: print("ne")

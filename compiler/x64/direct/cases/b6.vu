@@ -1,0 +1,21 @@
+type P:
+  a: Int
+  t: Str
+fn k(n: Int) -> Str:
+  match n:
+    1, 2: return "low"
+    3: return "three"
+    _: return "many"
+fn w(s: Str) -> Int:
+  match s:
+    "a", "bb": return 1
+    "c": return 2
+    _: return 3
+fn f(a: Int, b: Int = 7, c: Str = "z") -> Str: return "{a} {b} {c}"
+fn main():
+  print(k(2) + k(3) + k(9))
+  print("{w("a")}{w("bb")}{w("c")}{w("")}")
+  let p = P(t: "x", a: 4)
+  print("{p.a} {p.t}")
+  print(f(c: "q", a: 1))
+  print(f(1, c: "y"))

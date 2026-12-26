@@ -1,0 +1,12 @@
+type S:
+  buf: Str
+  n: Int
+fn add(var s: S, t: Str):
+  s.buf += t
+fn main():
+  var s = S("", 0)
+  var xs: [S] = []
+  for i in 0..5:
+    add(&s, "k{i}")
+    xs.push(S(s.buf, i))
+  for x in xs: print("{x.buf} {x.n}")

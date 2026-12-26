@@ -12,8 +12,19 @@ The normal Vu driver is unchanged.
   shared with the stock C generator.
 * emit.vu reads those trees. It builds function, field and enum tables and emits
   GNU x86-64 assembly directly. It implements the calling convention, control
-  flow, closures, worker thunks, record layout, vector specialization, string
-  comparisons, byte classification, stack-slot reuse and register promotion.
+  flow, closures, worker thunks, record layout, inlining of small functions,
+  the allocator, string comparisons and hashing.
+* emit.vu relies on Vu's rules instead of alias analysis. A loaded path such as
+  a.b[i].c is kept until this function assigns to it, passes it with & or calls
+  a method that changes it (path, kill). A list, map or struct held by a local
+  nothing takes from is freed when its scope ends (escapes, dropvalue).
+* regalloc.vu parses each function's assembly, computes liveness, colors the
+  stack slots into registers, removes redundant moves and unreachable code, and
+  turns runs of tests against constants into jump tables.
+* A function named on emit's command line runs in a scratch region: everything
+  it allocates goes when it returns, but for its result, which is copied out.
+  build.sh does this for extract.analyze_tc and says why it is safe. The region
+  also takes the C runtime's allocations (--wrap=malloc).
 * support.vu implements ordered hash tables, lists, stable sorting and typed
   JSON conversions. The direct emitter recognizes its word operations as
   intrinsics. Their declarations in support.vu are for the checker.
@@ -51,6 +62,10 @@ CC=clang-19 python3 "$d/measure.py" llvm -o /tmp/vknip-llvm
 python3 "$d/measure.py" native --runs 5 -o /tmp/vknip-native
 python3 "$d/check.py" /tmp/vknip-native /tmp/vknip-llvm
 python3 "$d/bench.py" /tmp/vknip-native /tmp/vknip-llvm --runs 21 --pdf-lib /path/to/pdf-lib
+python3 "$d/paired.py" /path/to/pdf-lib /tmp/vknip-llvm /tmp/vknip-native
+python3 "$d/stress.py" /tmp/vknip-native /tmp/vknip-llvm
+python3 "$d/stress.py" /tmp/vknip-native /tmp/vknip-llvm --memory 200,1000,4000
+python3 "$d/fuzz.py" --seed 1 --batches 12 --cases 25 --known
 ```
 
 ## Limits
@@ -64,9 +79,12 @@ The emitter has its own pointer-based value representation. It does not yet
 fully enforce Vu's copy, lifetime, aliasing, overflow and bounds semantics.
 Some invalid operations abort. Unsupported programs may miscompile.
 
-The native allocator uses thread-local, process-lifetime arenas. Repeated
-work can accumulate memory, including temporary strings and containers.
-Avoid watch mode, very large workspaces and file-changing modes such as
---fix. The tests cover reports, selected errors, cache interoperability
-and a separate language smoke test. They do not establish full compatibility.
+Integer overflow wraps. Failed bounds checks abort without vuc's message.
+These stop the build instead of compiling wrongly: named arguments out of
+order, match on literals, sort(key:), == on lists, maps and structs, min and max
+of Floats, and stored optional numbers.
+
+A text stored in more than one place is never freed, so watch mode and very
+large workspaces still accumulate memory. Avoid
+file-changing modes such as --fix, which are untested.
 See RESULTS.md and measurements for timing details.

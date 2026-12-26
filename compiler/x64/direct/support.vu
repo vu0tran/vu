@@ -7,12 +7,18 @@ fn dxhash(x: Int) -> Int: return 0
 fn dxequal(x,y: Int) -> Bool: return false
 fn dxcat(x,y: Int): return
 fn dxcmp(f,x,y: Int) -> Bool: return false
+fn dxstrclone(s: Int) -> Int: return 0
+fn dxfree(p,bytes: Int): return
+fn dxfail(): return
+fn dxdropkey(s: Int): return
+fn dxdropstr(s: Int): return
 fn dxreserve(p,n: Int):
   if n <= dxload(p,2): return
   let cap = max(n,max(4,dxload(p,2)*2))
   let a = dxnew(cap)
   let size = max(dxload(p,1),dxload(p,2))
   if size > 0: dxcopy(a,dxload(p,0),size)
+  dxfree(dxload(p,0),dxload(p,2)*8)
   dxstore(p,0,a)
   dxstore(p,2,cap)
 
@@ -23,9 +29,28 @@ fn dxpush(p,x: Int):
   dxstore(p,1,n+1)
 
 fn dxslice(p,i,j: Int) -> Int:
+  if i < 0 or j < i or j > dxload(p,1): dxfail()
   let q = dxnew(3)
   dxstore(q,0,dxload(p,0)+8*i)
   dxstore(q,1,j-i)
+  return q
+
+# (a slice's cap is 0: it doesn't own its storage)
+fn dxown(q: Int) -> Int:
+  let n = dxload(q,1)
+  let d = dxnew(n)
+  if n > 0: dxcopy(d,dxload(q,0),n)
+  dxstore(q,0,d)
+  dxstore(q,2,n)
+  return q
+
+# (structs of n plain values, copied out of the list a slice shared them with)
+fn dxownrec(q,n: Int) -> Int:
+  let d = dxload(q,0)
+  for i in 0..dxload(q,1):
+    let r = dxnew(n)
+    dxcopy(r,dxload(d,i),n)
+    dxstore(d,i,r)
   return q
 
 fn dxappend(p,q: Int):
@@ -42,34 +67,36 @@ fn dxjoin(sep,p: Int) -> Int:
     dxcat(s,dxload(dxload(p,0),i))
   return s
 
-# Ordered hash map. Each entry holds key, value, hash and next index + 1.
-fn dxentry(p,key,strings,put: Int) -> Int:
-  let h = dxhash(key) if strings != 0 else key
+# Ordered hash map. Each entry holds key, value, hash and next index + 1. dxfind (emit.vu) looks a
+# key up. put: 1 copies a new Str key into one block with its header (a lookup then reads one place),
+# 2 takes it as it is.
+fn dxfind(p,key,strings: Int) -> Int: return 0
+fn dxentry(p,key0,strings,put: Int) -> Int:
+  let found = dxfind(p,key0,strings)
+  if found != 0 or put == 0: return found
+  var key = key0
+  if strings != 0 and put == 1: key = dxstrclone(key0)
+  let h = dxhash(key) if strings != 0 else (key *% -7046029254386353131) >>> 32
   var cap = dxload(p,2)
   var slots = dxload(p,3)
   var a = dxload(p,0)
-  if cap > 0:
-    var link = dxload(slots,h & (cap-1))
-    while link != 0:
-      let pos = a+(link-1)*32
-      if dxload(pos,2) == h and (strings == 0 or dxequal(dxload(pos,0),key)):
-        return pos+8
-      link = dxload(pos,3)
-  if put == 0: return 0
   let n = dxload(p,1)
   if n >= cap:
-    cap = max(4,cap*2)
-    slots = dxnew(cap)
+    cap = max(4,cap*4 if cap < 64 else cap*2)
+    slots = dxnew(cap*2)
     a = dxnew(cap*4)
     if n > 0: dxcopy(a,dxload(p,0),n*4)
     for i in 0..n:
-      let j = dxload(a,i*4+2) & (cap-1)
+      let j = dxload(a,i*4+2) & (cap*2-1)
       dxstore(a,i*4+3,dxload(slots,j))
       dxstore(slots,j,i+1)
+    let was = dxload(p,2)
+    dxfree(dxload(p,0),was*32)
+    dxfree(dxload(p,3),was*16)
     dxstore(p,0,a)
     dxstore(p,2,cap)
     dxstore(p,3,slots)
-  let j = h & (cap-1)
+  let j = h & (cap*2-1)
   dxstore(a,n*4,key)
   dxstore(a,n*4+2,h)
   dxstore(a,n*4+3,dxload(slots,j))
@@ -100,6 +127,7 @@ fn dxsort(p,f: Int):
       lo = hi
     dxcopy(a,buf,n)
     span *= 2
+  dxfree(buf,n*8)
 
 fn main(): return
 
@@ -114,12 +142,16 @@ fn dxremove(p,x,s:Int) -> Bool:
   if cell == 0: return false
   let a = dxload(p,0)
   let n = dxload(p,1)
+  let cap = dxload(p,2)
+  let slots = dxload(p,3)
   dxstore(p,1,0)
   dxstore(p,2,0)
   for i in 0..n:
     if a+32*i+8 != cell:
-      let dest = dxentry(p,dxload(a,4*i),s,1)
+      let dest = dxentry(p,dxload(a,4*i),s,2)
       dxstore(dest,0,dxload(a,4*i+1))
+  dxfree(a,cap*32)
+  dxfree(slots,cap*16)
   return true
 
 fn dxflat(p:Int) -> Int:
@@ -173,3 +205,64 @@ fn dxdecode(desc,node:Int) -> Int throws:
       dxstore(r,i,dxdecode(dxload(desc,3+i*2),dxload(field,0))?)
     return r
   return v
+
+# A deep copy following the same descriptors as dxencode: scalars, strings, lists and records.
+fn dxclone(desc,v:Int)->Int:
+  let tag=dxload(desc,0)
+  if tag==4: return dxstrclone(v)
+  if tag==5:
+    let a=dxnew(3)
+    let n=dxload(v,1)
+    if n>0:
+      let d=dxnew(n)
+      let elem=dxload(desc,1)
+      let from=dxload(v,0)
+      if dxload(elem,0)<4: dxcopy(d,from,n)
+      else:
+        for i in 0..n: dxstore(d,i,dxclone(elem,dxload(from,i)))
+      dxstore(a,0,d)
+      dxstore(a,1,n)
+      dxstore(a,2,n)
+    return a
+  if tag==6:
+    let n=dxload(desc,1)
+    let r=dxnew(max(1,n))
+    for i in 0..n:
+      let f=dxload(desc,3+i*2)
+      let x=dxload(v,i)
+      if dxload(f,0)<4: dxstore(r,i,x)
+      else: dxstore(r,i,dxclone(f,x))
+    return r
+  return v
+
+# Frees what a value of an owning type holds, following its table (emit.vu's droptable).
+fn dxdrop(d,p: Int):
+  if d==0 or p==0: return
+  let tag=dxload(d,0)
+  if tag==4:
+    dxdropstr(p)
+    return
+  if tag==3:
+    let n=dxload(d,1)
+    for i in 0..n:
+      let f=dxload(d,2+i)
+      if f!=0: dxdrop(f,dxload(p,i))
+    dxfree(p,n*8)
+    return
+  let e=dxload(d,1)
+  let a=dxload(p,0)
+  let cap=dxload(p,2)
+  if tag==1:
+    if e!=0:
+      for i in 0..dxload(p,1): dxdrop(e,dxload(a,i))
+    dxfree(a,cap*8)
+    dxfree(p,24)
+    return
+  if e!=0:
+    for i in 0..dxload(p,1): dxdrop(e,dxload(a,i*4+1))
+  if tag==5:
+    # (a key's block is its own, unless a text shares it: see dxentry)
+    for i in 0..dxload(p,1): dxdropkey(dxload(a,i*4))
+  dxfree(a,cap*32)
+  dxfree(dxload(p,3),cap*16)
+  dxfree(p,32)

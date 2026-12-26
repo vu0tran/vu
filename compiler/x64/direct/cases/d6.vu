@@ -1,0 +1,11 @@
+fn pre(s: Str) -> Str:
+  return s[0..3]
+fn idt(s: Str) -> Str:
+  return s
+fn main():
+  var s = "a{1}bcde"
+  let a = pre(s)
+  let b = idt(s)
+  s += "0123456789012345678901234567890123456789"
+  let junk = "zz{2}yyyyy" + s
+  print("{a} {b} {junk.len}")
