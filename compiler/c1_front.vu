@@ -4287,7 +4287,8 @@ fn compr_named(p: Parser, name: Str, ty: Str) -> Bool:
 fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
   var c = new_node(&p, "compr", line)
   c.name = "$c{c.id}"
-  if p.compr_take and not is_map: c.name = p.compr_as + ""   # (let NAME = this: compr_named)
+  let named = p.compr_take and not is_map
+  if named: c.name = p.compr_as + ""   # (let NAME = this: compr_named)
   p.compr_take = false
   # ({x for x in xs}: a set, is_map with no value)
   let is_set = is_map and v.k == ""
@@ -4360,6 +4361,8 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
     arg.kids.push(e)
     call.kids.push(arg)
     st.kids.push(call)
+    # (let NAME = this: the push that fills NAME, a mark its copies keep: stmts' fills)
+    if named: st.ret = "cpush"
   var i = heads.len - 1
   while i >= 0:
     var b = new_node(&p, "block", heads[i].line)
@@ -4376,7 +4379,9 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   elif is_map: lt.kids.push(new_node(&p, "map", line))
   else: lt.kids.push(new_node(&p, "list", line))
   c.kids.push(lt)
-  if p.plain or p.dead: c.kids.push(st)
+  # (let NAME = this, in a loop's body: its loop is a statement there, and as a for written there
+  # it has no parallel form when its count is small, small_nested)
+  if p.plain or p.dead or (named and p.loops > 0 and small_nested(st)): c.kids.push(st)
   else:
     let pw = parmap_wrap(&p, st)
     c.kids.push(par_wrap(&p, pw))

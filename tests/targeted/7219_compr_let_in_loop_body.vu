@@ -1,0 +1,23 @@
+# attack: let NAME = [comprehension] in a for's, a while's and an if's body, small counts and a large one, typed and not: every pass of its loop runs, and the list is only sealed once all of them have
+# expect: output r0x0,r0x1,r1x0,r1x1,r2x0,r2x1,w00,w01,w02,w10,w11,w12 105
+fn main():
+  var all: [Str] = []
+  for r in 0..3:
+    let names = ["r{r}x{i}" for i in 0..2]
+    for nm in names: all.push(nm)
+  var q = 0
+  while q < 2:
+    let ws = ["w{q}{i}" for i in 0..3]
+    for w in ws: all.push(w)
+    q += 1
+  var t = 0
+  let n = arg(1, 3)
+  for k in 0..n:
+    let ns = [k + i for i in 0..2]
+    t += ns[1]
+    if k >= 1:
+      let ms: [Int] = [k * i for i in 0..4]
+      t += ms[3]
+    let big = [k + i for i in 0..n * 10]
+    t += big[n * 10 - 1]
+  print("{",".join(all)} {t}")

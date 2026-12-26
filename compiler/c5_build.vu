@@ -6610,6 +6610,18 @@ fn unr_maxid(n: Node) -> Int:
 fn unr_walk(var u: Unr, var n: Node, inloop: Bool):
   if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn": return
   let lp = inloop or n.k == "range" or n.k == "each" or n.k == "while"
+  if n.k == "if" and n.op != "":
+    # (a loop with a parallel form beside it, or another special if: each of its blocks is one
+    # loop, read as kids[0] everywhere, so that loop stays one statement; only inside it)
+    for j in 0..n.kids.len:
+      if n.kids[j].k != "block":
+        unr_walk(&u, &n.kids[j], lp)
+        continue
+      for q in 0..n.kids[j].kids.len:
+        let sk = n.kids[j].kids[q].k
+        let slp = lp or sk == "range" or sk == "each" or sk == "while"
+        for r in 0..n.kids[j].kids[q].kids.len: unr_walk(&u, &n.kids[j].kids[q].kids[r], slp)
+    return
   if n.k != "block":
     for j in 0..n.kids.len: unr_walk(&u, &n.kids[j], lp)
     return

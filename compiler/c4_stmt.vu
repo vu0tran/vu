@@ -1278,6 +1278,15 @@ fn has_lambda(e: Node) -> Bool:
     if has_lambda(k): return true
   return false
 
+# Whether e holds the push that fills name, the list of let name = [comprehension] (parse_compr's
+# mark, kept by every copy of that push).
+fn fills(e: Node, name: Str) -> Bool:
+  if e.k == "exprstmt" and e.ret == "cpush" and e.kids.len == 1 and e.kids[0].k == "call" and e.kids[0].kids[0].kids.len > 0:
+    return e.kids[0].kids[0].kids[0].k == "name" and e.kids[0].kids[0].kids[0].name == name
+  for k in e.kids:
+    if fills(k, name): return true
+  return false
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -1412,8 +1421,15 @@ fn stmts(var g: G, b: Node) -> Bool:
   var si_from = 0
   var si_name = ""
   var si_pre = false
+  # (let NAME = [e for x in xs], NAME to be the let it was written as once its loop is done)
+  var seal = ""
+  var seal_at = -1
   for i in 0..b.kids.len:
     let st = b.kids[i]
+    if seal != "" and i > seal_at:
+      let sv = lookup(g, seal)
+      if sv >= 0: g.vars[sv].mutable = false
+      seal = ""
     if div:
       # a last return (or fail, break, continue) that can't be reached, as after a `while true:` that
       # returns from inside, is a harmless habit: it's left out
@@ -1562,10 +1578,13 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
-    if i > 0 and b.kids[i - 1].k == "let" and b.kids[i - 1].ret == "compr-let":
-      # (let NAME = [e for x in xs]: its loop is done, and NAME is the let it was written as)
-      let sv = lookup(g, b.kids[i - 1].name)
-      if sv >= 0: g.vars[sv].mutable = false
+    if st.k == "let" and st.ret == "compr-let":
+      # (its loop: the statements after it that hold its push, one, or the several a loop in a
+      # loop's body is written out as; NAME is sealed after the last)
+      seal = st.name + ""
+      seal_at = i + 1
+      for j in i + 1..b.kids.len:
+        if fills(b.kids[j], seal): seal_at = j
     if si_let:
       g.si_call = 0
       g.si_name = ""

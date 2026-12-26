@@ -4287,7 +4287,8 @@ fn compr_named(p: Parser, name: Str, ty: Str) -> Bool:
 fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
   var c = new_node(&p, "compr", line)
   c.name = "$c{c.id}"
-  if p.compr_take and not is_map: c.name = p.compr_as + ""   # (let NAME = this: compr_named)
+  let named = p.compr_take and not is_map
+  if named: c.name = p.compr_as + ""   # (let NAME = this: compr_named)
   p.compr_take = false
   # ({x for x in xs}: a set, is_map with no value)
   let is_set = is_map and v.k == ""
@@ -4360,6 +4361,8 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
     arg.kids.push(e)
     call.kids.push(arg)
     st.kids.push(call)
+    # (let NAME = this: the push that fills NAME, a mark its copies keep: stmts' fills)
+    if named: st.ret = "cpush"
   var i = heads.len - 1
   while i >= 0:
     var b = new_node(&p, "block", heads[i].line)
@@ -4376,7 +4379,9 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   elif is_map: lt.kids.push(new_node(&p, "map", line))
   else: lt.kids.push(new_node(&p, "list", line))
   c.kids.push(lt)
-  if p.plain or p.dead: c.kids.push(st)
+  # (let NAME = this, in a loop's body: its loop is a statement there, and as a for written there
+  # it has no parallel form when its count is small, small_nested)
+  if p.plain or p.dead or (named and p.loops > 0 and small_nested(st)): c.kids.push(st)
   else:
     let pw = parmap_wrap(&p, st)
     c.kids.push(par_wrap(&p, pw))
@@ -18534,6 +18539,15 @@ fn has_lambda(e: Node) -> Bool:
     if has_lambda(k): return true
   return false
 
+# Whether e holds the push that fills name, the list of let name = [comprehension] (parse_compr's
+# mark, kept by every copy of that push).
+fn fills(e: Node, name: Str) -> Bool:
+  if e.k == "exprstmt" and e.ret == "cpush" and e.kids.len == 1 and e.kids[0].k == "call" and e.kids[0].kids[0].kids.len > 0:
+    return e.kids[0].kids[0].kids[0].k == "name" and e.kids[0].kids[0].kids[0].name == name
+  for k in e.kids:
+    if fills(k, name): return true
+  return false
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -18668,8 +18682,15 @@ fn stmts(var g: G, b: Node) -> Bool:
   var si_from = 0
   var si_name = ""
   var si_pre = false
+  # (let NAME = [e for x in xs], NAME to be the let it was written as once its loop is done)
+  var seal = ""
+  var seal_at = -1
   for i in 0..b.kids.len:
     let st = b.kids[i]
+    if seal != "" and i > seal_at:
+      let sv = lookup(g, seal)
+      if sv >= 0: g.vars[sv].mutable = false
+      seal = ""
     if div:
       # a last return (or fail, break, continue) that can't be reached, as after a `while true:` that
       # returns from inside, is a harmless habit: it's left out
@@ -18818,10 +18839,13 @@ fn stmts(var g: G, b: Node) -> Bool:
       div = stmt(&g, st)
       swap(&cse, &g.cse)
     else: div = stmt(&g, st)
-    if i > 0 and b.kids[i - 1].k == "let" and b.kids[i - 1].ret == "compr-let":
-      # (let NAME = [e for x in xs]: its loop is done, and NAME is the let it was written as)
-      let sv = lookup(g, b.kids[i - 1].name)
-      if sv >= 0: g.vars[sv].mutable = false
+    if st.k == "let" and st.ret == "compr-let":
+      # (its loop: the statements after it that hold its push, one, or the several a loop in a
+      # loop's body is written out as; NAME is sealed after the last)
+      seal = st.name + ""
+      seal_at = i + 1
+      for j in i + 1..b.kids.len:
+        if fills(b.kids[j], seal): seal_at = j
     if si_let:
       g.si_call = 0
       g.si_name = ""
@@ -43748,6 +43772,18 @@ fn unr_maxid(n: Node) -> Int:
 fn unr_walk(var u: Unr, var n: Node, inloop: Bool):
   if n.k == "lambda" or n.k == "fnstmt" or n.k == "spawn": return
   let lp = inloop or n.k == "range" or n.k == "each" or n.k == "while"
+  if n.k == "if" and n.op != "":
+    # (a loop with a parallel form beside it, or another special if: each of its blocks is one
+    # loop, read as kids[0] everywhere, so that loop stays one statement; only inside it)
+    for j in 0..n.kids.len:
+      if n.kids[j].k != "block":
+        unr_walk(&u, &n.kids[j], lp)
+        continue
+      for q in 0..n.kids[j].kids.len:
+        let sk = n.kids[j].kids[q].k
+        let slp = lp or sk == "range" or sk == "each" or sk == "while"
+        for r in 0..n.kids[j].kids[q].kids.len: unr_walk(&u, &n.kids[j].kids[q].kids[r], slp)
+    return
   if n.k != "block":
     for j in 0..n.kids.len: unr_walk(&u, &n.kids[j], lp)
     return

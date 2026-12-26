@@ -28,7 +28,10 @@ change to what a program computes or to its messages, with one exception named b
   pushing to `xs` (`compr_named`), where it used to fill a hidden list and move it. With no type
   written, the type is the one the old inference gave, found when the statement is reached. A
   list declared with `let` is sealed when its loop is done: `xs.push(1)` after it is refused as
-  before.
+  before. "Its loop" is every statement after the `let` that holds the comprehension's push (the
+  parser marks it, and copies keep the mark), since a loop in a loop's body can become several
+  statements. In a loop's body the comprehension's loop gets no parallel form when its count is
+  small, as a `for` written there gets none.
 - **A one-line `if` and its block form** already compiled to the same C. What differed was the
   loop report, which counts two identical checks on one source line once; `tools/cliffs.py` now
   calls a copy the same when its C differs only in source line numbers. I tried counting index
@@ -81,7 +84,15 @@ In the 108 programs the compiler was never tuned on, decoding Ints from stdin wh
 arrives went from none to 2 (`tools/hitrate.py`): dijkstra and topo above. Nothing else among the
 212 programs' optimizations changed.
 
-Attack, three rounds. Round 1 ran the old compiler against the new on 203 small programs, valid
+**A wrong result that was already on main, fixed here.** A loop of a known small count inside a
+`while`'s body (`for i in 0..2: names.push(...)`) has a parallel form beside it, and release builds
+then wrote it out pass by pass inside that form's block, which every reader takes to hold one
+loop: only the first pass ran. `r0x0,r1x0,r2x0` where a debug build printed all six names. The
+older compiler in my main checkout (`5672be8e1`) is right, round 7's and this branch's base are
+wrong, so it came in between; I didn't find which change. `unr_walk` in `c5_build.vu` now leaves
+the loop of such a form whole and writes out only loops inside it (test `7218`).
+
+Attack, four rounds, and CI. Round 1 ran the old compiler against the new on 203 small programs, valid
 and invalid (53 on the two sums, 66 on comprehension lets, 84 aimed at what the changes touch: a
 variable of the program named `int`, lists sealed after stdin decoding, loops that go to the pool,
 consts, operators the program defines, a `?` failing mid-comprehension). It found one bug, error
@@ -99,9 +110,22 @@ clean, nothing found. Everything else that differed in the three rounds was my o
 (`-> !Int` for a function that can fail, `=>` in match arms, `own` on an operator's parameter, a
 loop that never ended).
 
-18 targeted tests (`7200`-`7217`), expected values from Python models. On this Mac: the 657
-targeted tests about comprehensions, sums, parallel loops, narrow lists, stdin, `?` and closures
-pass; `run_tools.py` 74 of 74, `run_debug.py` 37 of 37, `run_cli.sh` 102 of 103 (`--static`, as
+Then CI failed, on a test my local run had not selected (`5823_take_loop_moves`, chosen by name
+patterns that missed it): `let names = [...]` in a `for`'s body was refused in release builds
+("'names' can't be modified"). The list was sealed after the one statement following the `let`,
+and in a loop's body the comprehension's loop had become two. Looking at that turned up the wrong
+result above, which the same program hit once it compiled. Both fixed. It also showed what was
+wrong with rounds 1 and 2: every old-against-new comparison had used `vu run`, a debug build, so
+nothing compared release builds. Round 4 reran all 203 programs with `vu run --release`: one more
+bug, a comprehension written over several lines sealed before its loop (my first repair of the
+seal went by source line); with the mark on the push instead, the only differences left are the
+unordered loops', as in debug builds. Tests `7218`-`7222`.
+
+23 targeted tests (`7200`-`7222`), expected values from Python models. On this Mac: the 583
+targeted tests that use one of the changed spellings or are about loops, comprehensions or
+writing loops out pass (chosen by what the files contain this time), and before the last three
+fixes the 657 whose names say comprehensions, sums, parallel loops, narrow lists, stdin, `?` or
+closures did; `run_tools.py` 74 of 74, `run_debug.py` 37 of 37, `run_cli.sh` 102 of 103 (`--static`, as
 before); `run_selfhost.sh` 272 of 273 edge cases, the one failure being Apple clang itself
 crashing on a 20,000-term sum, with the old compiler too. The full gate is CI's. No CI timing of
 `bench/field` was run for this: its 15 programs' C is unchanged by the four fixes (their sources
