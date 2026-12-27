@@ -47,6 +47,7 @@ type Local:
   # change goes to the list too, so only what changes it some other way must load them again
   # (reload). A push needn't wait then for the length the last one stored.
   len, data: Str = ""
+  parts: [Str] = []   # a struct of plain values that has no block of its own: a slot for each field
   lam: Int = -1       # a closure passed to a function expanded here: which of b.lams it is
 
 # Integer and pointer results use RAX. Optional and throwing operations also
@@ -98,6 +99,7 @@ type B:
   inl: Bool = false   # the call just emitted was expanded, and dropped what it changed itself
   cold: Str = ""      # what's seldom run: it goes behind the function's code
   lams: [Lam] = []    # closures that are expanded where they're called
+  parts: [[Str]] = [] # structs passed to a function expanded here, a slot for each field
   bare: Bool = false  # the code goes to the assembler as it is, not through regalloc.vu (scoped)
 
 fn newlabel(var b: B) -> Str:
@@ -493,11 +495,105 @@ fn scalar(g:Info,b:B,e:N) -> Str:
   if e.k=="name":
     let i=lookup(b,e.n)
     if i>=0:
+      if b.locals[i].parts.len>0: return ""
       if not b.locals[i].ref: return b.locals[i].slot+""
       return hit(b,b.locals[i].slot)
     elif e.n in g.con: return scalar(g,b,g.items[g.con[e.n]].c[0])
+  if e.k=="field":
+    let s=part_slot(g,b,e)
+    if s!="": return s
   if e.k=="field" or e.k=="index": return hit(b,path(g,b,e,false))
   return ""
+
+# x.f for a struct x kept as its fields: f's slot, or "".
+fn part_slot(g:Info,b:B,e:N)->Str:
+  if e.c[0].k!="name": return ""
+  let i=lookup(b,e.c[0].n)
+  if i<0 or b.locals[i].parts.len==0: return ""
+  let at=g.fields.get(b.locals[i].ty+"."+e.n,-1)
+  return b.locals[i].parts[at]+"" if at>=0 else ""
+
+# Whether e makes a struct of plain values that needs no block: a constructor, or a function expanded here
+# that only returns one.
+fn loose(g:Info,b:B,e:N)->Bool:
+  if e.k=="name":
+    let i=lookup(b,e.n)
+    return i>=0 and b.locals[i].parts.len>0
+  if e.k!="call" or e.c[0].k!="name" or lookup(b,e.c[0].n)>=0: return false
+  let n=e.c[0].n
+  if n in g.rec:
+    if not numbers(g,n) or e.c.len-1!=g.items[g.rec[n]].c.len or e.c.len<2: return false
+    for i in 1..e.c.len:
+      if e.c[i].n!="" and e.c[i].n!=g.items[g.rec[n]].c[i-1].n: return false
+      if e.c[i].c[0].k=="typearg": return false
+    return true
+  if not (n in g.fun): return false
+  let f=g.items[g.fun[n]]
+  if f.o=="extern" or not numbers(g,f.ret) or e.c.len-1!=f.c[0].c.len or not only_return(f) or not inlinable(g,b,f) or b.deep>=2: return false
+  for i in 1..e.c.len:
+    if e.c[i].n!="" or e.c[i].c[0].k=="ref" or e.c[i].c[0].k=="typearg" or e.c[i].c[0].k=="lambda" or f.c[0].c[i-1].b: return false
+  let r=f.c[1].c[0].c[0]
+  return r.k=="call" and r.c[0].k=="name" and r.c[0].n in g.rec and loose(g,b,r)
+
+# Whether e does nothing with the struct `name` but read its fields, itself or in functions expanded here.
+fn apart(g:Info,b:B,e:N,name:Str,deep:Int)->Bool:
+  if e.k=="name": return e.n!=name
+  if e.k=="lambda" or e.k=="spawn": return not uses(e,name)
+  if e.k=="field" and e.c[0].k=="name" and e.c[0].n==name: return true
+  if (e.k=="assign" or e.k=="ref") and root(e.c[0])==name: return false
+  if e.k=="call" and e.c[0].k=="name" and e.c[0].n in g.fun and lookup(b,e.c[0].n)<0:
+    let f=g.items[g.fun[e.c[0].n]]
+    let into=deep<2 and f.o!="extern" and inlinable(g,b,f) and e.c.len-1==f.c[0].c.len
+    for i in 1..e.c.len:
+      let a=e.c[i].c[0]
+      if a.k=="name" and a.n==name:
+        if not into or e.c[i].n!="" or f.c[0].c[i-1].a or f.c[0].c[i-1].b or not apart(g,b,f.c[1],f.c[0].c[i-1].n,deep+1): return false
+      elif not apart(g,b,a,name,deep): return false
+    return true
+  for x in e.c:
+    if not apart(g,b,x,name,deep): return false
+  return true
+
+# The fields of the struct e makes (loose), each in a slot that nothing changes.
+fn parts_of(g:Info,var b:B,e:N)->[Str]:
+  var out:[Str]=[]
+  if e.k=="name":
+    for x in b.locals[lookup(b,e.n)].parts: out.push(x+"")
+    return out
+  if e.c[0].n in g.rec:
+    for i in 1..e.c.len:
+      expr(g,&b,e.c[i].c[0])
+      let v=save(&b)
+      out.push(v)
+    return out
+  let f=copy_path(g.items[g.fun[e.c[0].n]])
+  var p:[Str]=[]
+  var at:[Int]=[]
+  for i in 1..e.c.len:
+    let v=struct_arg(g,&b,f,i-1,e.c[i].c[0])
+    if v!="": p.push(v)
+    else:
+      expr(g,&b,e.c[i].c[0])
+      let s=save(&b)
+      p.push(s)
+    at.push(i)
+  var late:[Str]=[]
+  var outer=enter(g,&b,f,p,e,at,&late)
+  let sure=b.seen.len
+  b.deep+=1
+  let r=parts_of(g,&b,f.c[1].c[0].c[0])
+  b.deep-=1
+  forget(&b,sure)
+  swap(&b.locals,&outer)
+  return r
+
+# The argument a of a function expanded here, kept as its fields where the function only reads those: the
+# number of its slots in b.parts, as ^N, or "".
+fn struct_arg(g:Info,var b:B,f:N,i:Int,a:N)->Str:
+  if i>=f.c[0].c.len or f.c[0].c[i].a or f.c[0].c[i].b or not loose(g,b,a) or not apart(g,b,f.c[1],f.c[0].c[i].n,b.deep+1): return ""
+  let r=parts_of(g,&b,a)
+  b.parts.push(r)
+  return "^{b.parts.len-1}"
 
 # Combine repeated comparisons of one byte into a single table lookup.
 fn simple_path(e:N)->Str:
@@ -687,6 +783,15 @@ fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
   if e.k=="bin" and e.o=="in" and typ(g,b,e.c[1]).startswith("{{"):
     find_cell(g,&b,e.c[1],e.c[0])
     b.code+=" test %rax,%rax\n {"jnz" if yes else "jz"} {l}\n"
+    b.sure=b.seen.len
+    return
+  if e.k=="bin" and e.o in ["<",">","<=",">="] and typ(g,b,e.c[0])=="Float" and typ(g,b,e.c[1])=="Float":
+    # (a comparison with NaN is false: it sets every flag, so the test is always for above)
+    let x=early(g,&b,e.c[0],e.c[1])
+    let y=argval(g,&b,e.c[1])
+    let less=e.o[0]=='<'
+    let j=("a" if yes else "be") if e.o.len==1 else ("ae" if yes else "b")
+    b.code+=" movq {y if less else x},%xmm0\n movq {x if less else y},%xmm1\n ucomisd %xmm1,%xmm0\n j{j} {l}\n"
     b.sure=b.seen.len
     return
   if e.k=="bin" and e.o in ["==","!=","<",">","<=",">="]:
@@ -1063,6 +1168,13 @@ fn plain(g:Info,t:Str)->Bool:
     if f.ty=="Str" or f.ty=="Str?" or f.ty.startswith("[") or f.ty.startswith("{{") or (f.ty in g.rec and not plain(g,f.ty)): return false
   return true
 
+# A struct of numbers and Bools only: no field is a block of its own.
+fn numbers(g:Info,t:Str)->Bool:
+  if not (t in g.rec) or g.items[g.rec[t]].c.len==0: return false
+  for f in g.items[g.rec[t]].c:
+    if not (f.ty in ["Int","Float","Bool","Byte"]): return false
+  return true
+
 fn is_place(b:B,e:N)->Bool:
   if e.k=="name": return lookup(b,e.n)>=0
   if e.k=="ifx": return is_place(b,e.c[1]) or is_place(b,e.c[2])
@@ -1216,7 +1328,12 @@ fn expr(g:Info,var b:B,e:N):
   elif k=="nil": b.code += " xor %eax,%eax\n mov $1,%edx\n"
   elif k=="name":
     let i = lookup(b,e.n)
-    if i>=0:
+    if i>=0 and b.locals[i].parts.len>0:
+      let of=strs(b.locals[i].parts)
+      let q=alloc(&b,of.len)
+      for j in 0..of.len: b.code+=" mov {of[j]},%rax\n mov {q},%rcx\n mov %rax,{8*j}(%rcx)\n"
+      b.code+=" mov {q},%rax\n"
+    elif i>=0:
       let x = Local("",b.locals[i].slot + "","",b.locals[i].ref)
       let old=hit(b,x.slot) if x.ref else ""
       if old!="": b.code += " mov {old},%rax\n"
@@ -1765,11 +1882,16 @@ fn stops(e:N)->Bool:
     if stops(x): return true
   return false
 
+fn strs(xs:[Str])->[Str]:
+  var out:[Str]=[]
+  for x in xs: out.push(x+"")
+  return out
+
 fn lam_of(var b:B,a:N)->Int:
   var env:[Local]=[]
   for i in 0..b.locals.len:
     if not uses(a,b.locals[i].name) or lookup(b,b.locals[i].name)!=i: continue
-    env.push(Local(b.locals[i].name+"",b.locals[i].slot+"",b.locals[i].ty+"",b.locals[i].ref,false,"",b.locals[i].len+"",b.locals[i].data+"",b.locals[i].lam))
+    env.push(Local(b.locals[i].name+"",b.locals[i].slot+"",b.locals[i].ty+"",b.locals[i].ref,false,"",b.locals[i].len+"",b.locals[i].data+"",strs(b.locals[i].parts),b.locals[i].lam))
   b.lams.push(Lam(copy_path(a),env))
   return b.lams.len-1
 
@@ -1777,7 +1899,7 @@ fn lam_of(var b:B,a:N)->Int:
 fn melt(g:Info,var b:B,k:Int,p:[Str],l:Str,yes:Bool):
   var outer:[Local]=[]
   for i in 0..b.lams[k].env.len:
-    outer.push(Local(b.lams[k].env[i].name+"",b.lams[k].env[i].slot+"",b.lams[k].env[i].ty+"",b.lams[k].env[i].ref,false,"",b.lams[k].env[i].len+"",b.lams[k].env[i].data+"",b.lams[k].env[i].lam))
+    outer.push(Local(b.lams[k].env[i].name+"",b.lams[k].env[i].slot+"",b.lams[k].env[i].ty+"",b.lams[k].env[i].ref,false,"",b.lams[k].env[i].len+"",b.lams[k].env[i].data+"",strs(b.lams[k].env[i].parts),b.lams[k].env[i].lam))
   let body=copy_path(b.lams[k].body)
   for i in 0..body.c[0].c.len: outer.push(Local(body.c[0].c[i].n+"",p[i]+"",body.c[0].c[i].ty+"",false))
   swap(&outer,&b.locals)
@@ -1810,8 +1932,14 @@ fn enter(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int],var late:[Str])->[Local]:
   for i in 0..f.c[0].c.len:
     let x=f.c[0].c[i]
     var s=""
+    if p[i].startswith("^"):
+      var own:[Str]=[]
+      let k=val(p[i][1..p[i].len])
+      for y in b.parts[k]: own.push(y+"")
+      inner.push(Local(x.n+"","?",x.ty+"",false,false,"","","",own))
+      continue
     if p[i].startswith("~"):
-      inner.push(Local(x.n+"","$0",x.ty+"",false,false,"","","",int(p[i][1..]) else -1))
+      inner.push(Local(x.n+"","$0",x.ty+"",false,false,"","","",[],int(p[i][1..]) else -1))
       continue
     if x.a:
       let a=e.c[at[i]].c[0].c[0]
@@ -2009,6 +2137,12 @@ fn invoke1(g:Info,var b:B,e:N):
       p.push("&")
       at.push(i)
       continue
+    if whole and e.c[i].n=="":
+      let v=struct_arg(g,&b,g.items[g.fun[n]],i-1,a)
+      if v!="":
+        p.push(v)
+        at.push(i)
+        continue
     if whole and i<=g.items[g.fun[n]].c[0].c.len and e.c[i].n=="" and melts(g,b,g.items[g.fun[n]],g.items[g.fun[n]].c[0].c[i-1],a,e):
       let k=lam_of(&b,a)
       p.push("~{k}")
@@ -2509,6 +2643,15 @@ fn stmt1(g:Info,var b:B,e:N):
           let t=typ(g,b,x.c[0])
           b.code+=" mov {c},%rax\n"
           let s=bind(&b,x.n,t,false)
+          continue
+      if x.k=="let" and not x.a and x.c[0].k=="call" and loose(g,b,x.c[0]):
+        var whole=false
+        for j in i+1..e.c.len:
+          if not apart(g,b,e.c[j],x.n,b.deep): whole=true
+        if not whole:
+          let t=typ(g,b,x.c[0])
+          var of=parts_of(g,&b,x.c[0])
+          b.locals.push(Local(x.n+"","?",t+"",false,false,"","","",of))
           continue
       # let of a struct of plain values is a copy: made when what it's read from changes later on
       if x.k=="let" and is_place(b,x.c[0]) and plain(g,typ(g,b,x.c[0])):

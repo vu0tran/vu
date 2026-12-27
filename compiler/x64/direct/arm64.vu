@@ -319,9 +319,9 @@ fn cc(l: L, c: Str) -> Str:
     "ge": return "ge"
     "g": return "gt"
     "le": return "le"
-    "b": return "lo"
-    "be": return "ls"
-    # (after a comparison of floats, one with NaN is neither above nor below)
+    "b": return "lt" if l.flags == "fp" else "lo"
+    "be": return "le" if l.flags == "fp" else "ls"
+    # (after a comparison of floats, one with NaN isn't above, and counts as below)
     "a": return "gt" if l.flags == "fp" else "hi"
     "ae": return "ge" if l.flags == "fp" else "hs"
     "s": return "mi"
