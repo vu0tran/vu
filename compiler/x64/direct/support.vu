@@ -368,6 +368,76 @@ fn dxhas(p,x,s: Int) -> Bool:
     elif (x == y and (x & 9223372036854775807) <= 9218868437227405312) or ((x | y) & 9223372036854775807) == 0: return true
   return false
 
+# The first place of x in list p, or p's length. s: 0 for Ints, 1 for texts, 2 for Floats.
+fn dxseek(p,x,s: Int) -> Int:
+  let n = dxload(p,1)
+  let a = dxload(p,0)
+  if s == 0:
+    for i in 0..n:
+      if dxload(a,i) == x: return i
+    return n
+  if s == 1:
+    for i in 0..n:
+      if dxequal(x,dxload(a,i)): return i
+    return n
+  let k = dxnumkey(x)
+  if k == -1: return n
+  for i in 0..n:
+    if dxnumkey(dxload(a,i)) == k: return i
+  return n
+
+# A Float's bits as a key: both zeros are one, and a NaN, equal to nothing, is -1 (a NaN's bits too)
+fn dxnumkey(x: Int) -> Int:
+  if x & 9223372036854775807 == 0: return 0
+  if x & 9223372036854775807 > 9218868437227405312: return -1
+  return x
+
+# An index of list p {map from a value to 1 + its first place, for each place the next one with the same
+# value or p's length, that length}. w: the words an element takes in p (0: a pointer to a struct, or the
+# value itself when at < 0), at: the field looked at.
+fn dxindex(p,w,at,s: Int) -> Int:
+  let n = dxload(p,1)
+  let a = dxload(p,0)
+  let m = dxnew(6)
+  let next = dxnew(n)
+  let r = dxnew(3)
+  dxstore(r,0,m)
+  dxstore(r,1,next)
+  dxstore(r,2,n)
+  var i = n-1
+  while i >= 0:
+    var x = 0
+    if w > 0: x = dxload(a,i*w+at)
+    elif at >= 0: x = dxload(dxload(a,i),at)
+    else: x = dxload(a,i)
+    if s == 2: x = dxnumkey(x)
+    if s == 2 and x == -1: dxstore(next,i,n)
+    else:
+      let cell = dxentry(m,x,1 if s == 1 else 0,2)
+      let had = dxload(cell,0)
+      dxstore(next,i,had-1 if had != 0 else n)
+      dxstore(cell,0,i+1)
+    i -= 1
+  return r
+
+fn dxwhere(r,x0,s: Int) -> Int:
+  var x = x0
+  if s == 2:
+    x = dxnumkey(x)
+    if x == -1: return dxload(r,2)
+  let cell = dxfind(dxload(r,0),x,1 if s == 1 else 0)
+  if cell == 0: return dxload(r,2)
+  return dxload(cell,0)-1
+
+fn dxunindex(r: Int):
+  let m = dxload(r,0)
+  let cap = dxload(m,2)
+  if cap != 0: dxfree(dxload(m,0),cap*32)
+  if dxload(m,3) != 0: dxfree(dxload(m,3),cap*8)
+  dxfree(m,48)
+  dxfree(dxload(r,1),dxload(r,2)*8)
+  dxfree(r,24)
+
 fn dxremove(p,x,s:Int) -> Bool:
   let cell = dxfind(p,x,s)
   if cell == 0: return false

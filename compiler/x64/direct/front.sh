@@ -14,12 +14,12 @@ awk '/^    swap\(&ety, &g.ety\)$/ && !n++ {print; print "    for key, v in ety: 
        n2 = split("c_off lean nl_on scan_on fj_on pf_on par_omp ce_on cse_on", same, " ")
        for (i = 1; i <= n2; i++) print "      g2." same[i] " = g." same[i]
        next}
-     /^      swap\(&g, &g2\)$/ {print; print "      swap(&items, &items2)"; next} {print}' "$w/driver.0" >"$w/driver"
+     /^      swap\(&g, &g2\)$/ {print; print "      swap(&items, &items2)"; print "      g.split = true"; next} {print}' "$w/driver.0" >"$w/driver"
 awk '/^fn ety_put\(/{print;print "  g.ety[e.id] = t + \"\"";skip=1;next} /^fn place\(/{skip=0} !skip{print}' c3_expr.vu >"$w/expr"
 # What a loop's own test proves of its index (lt_facts), kept by node for front.vu. Its proofs of ranges
 # (rprove) aren't used: nearly all need a test before the loop, and the ones that don't took out none of
 # the 385 overflow checks in dev.py's 33 programs.
-awk '/^type G:$/{print; print "  fits: {Int: Int} = {}"; n++; next} {print} END{if(n!=1) exit 1}' c2_types.vu >"$w/types"
+awk '/^type G:$/{print; print "  fits: {Int: Int} = {}"; print "  split: Bool = false"; n++; next} {print} END{if(n!=1) exit 1}' c2_types.vu >"$w/types"
 awk '/^  var sig = ""$/{print "  let lt = lt_facts(g, node.kids[1], params)"; print "  for id, x in lt: g.fits[id] = x"; print; a++; next}
      /^    for id, x in w.plain_idx: g.plain_idx\[id\] = x \+ ""$/{print; print "    for id, x in w.fits: g.fits[id] = x"; b++; next}
      {print} END{if(a!=1||b!=1) exit 1}' "$w/driver" >"$w/driver.2"

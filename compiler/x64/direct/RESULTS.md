@@ -1,5 +1,33 @@
 # Results
 
+## An index for lists searched again and again, 2026-12-27
+
+front.vu runs the LLVM path's own analysis (lix_cands, lix_scan and lix_index_match in c4_stmt.vu) on the
+checked tree and marks the loops that search a list they don't change. The emitter counts what those searches
+look at, and past 24 times the list's length (6 for texts, as in the C runtime) puts the values' places in a
+hash index (dxindex in support.vu). Not done: searches for a text's start or end, and for two fields at once.
+
+x86-64, of LLVM's speed, from sweep.py (the first four with later changes on both sides; most LLVM times are
+10 to 50 ms, so give or take a few points):
+
+| Program | Before | After |
+|---|---:|---:|
+| round4/index_search, 4 programs | 0.1% | 34 to 60% |
+| auto/record_lookup | 1.6% | 46% |
+| auto/two_fields | 2.0% | 75% |
+| next/join | 4.1% | 55% |
+
+cold/join and automatic/pipeline/join went from 0.14 and 0.10 s to 0.01 s or less. For them a searched list of
+structs is kept whole, where front.vu would have made it a list per field; finding that out checks such a
+program twice, and a cold vknip build takes 3.6 s in place of 2.9.
+
+In the same sweep 164 other benchmarks build (142 before; most of the new ones read standard input in parts):
+median 56% of LLVM, geometric mean 41%. The 142 alone are at a median of 48%, 47% before. intent/distinct and
+intent/groupsum fell from 34% to 5% because LLVM's builds got 5 to 10 times faster there with #252.
+
+fuzz_search.py writes random programs that search every way the checker knows, and some it mustn't: 420 gave
+stock's output. With the index broken on purpose (a match dropped, a place off by one) it noticed both.
+
 ## Does it hold for other programs? 2026-12-27
 
 `sweep.py` runs programs nobody tuned the backend for. The same kind of machine (c8g.xlarge, Graviton4) and

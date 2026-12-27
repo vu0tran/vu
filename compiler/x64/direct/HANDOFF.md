@@ -8,8 +8,7 @@ Run `python3 sweep.py tests` after a change to the emitter (3 minutes on 2 cores
 program is wrong there now, and a new one is a bug. `sh compile.sh FILE.vu -o OUT` builds any program.
 
 Next, by what they'd give: (1) the optimizations the LLVM path decides while it writes C, moved to a step
-both backends share: the index for repeated searches first (bench/round4/index_search and the joins run at
-under 2% of LLVM). Not the range proofs: tried, see RESULTS.md; (2) the most frequent refusals `sweep.py` lists.
+both backends share, as the index for repeated searches was (`searches` in front.vu). Not the range proofs: tried, see RESULTS.md; (2) the most frequent refusals `sweep.py` lists.
 
 The main targets are ARM64: Graviton and Macs (Apple silicon). vknip on pdf-lib is over its target, 80%
 of LLVM or more, on every machine measured, and the median of 33 other programs is 91% on Graviton4.

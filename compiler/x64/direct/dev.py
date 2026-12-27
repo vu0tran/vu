@@ -73,6 +73,8 @@ def emitter(fast):
 
 def tree(src):
     r = subprocess.run([D / "front", src], env=ENV, capture_output=True)
+    # (a list per field, front.vu's choice, can't be made of a list declared in a loop: as written then)
+    if r.returncode: r = subprocess.run([D / "front", src], env=dict(ENV, VU_X64_SOA="0"), capture_output=True)
     if r.returncode: raise RuntimeError(r.stderr.decode()[:300])
     return r.stdout
 
