@@ -163,7 +163,7 @@ fn classify(var v: Vars, var x: Ins):
   elif op.startswith("cmp") or op.startswith("test") or op.startswith("ucomis"):
     read_operand(&v, x.a, &u)
     read_operand(&v, x.b, &u)
-  elif op in ["add","sub","imul","and","or","xor","shl","sar","shr","addq","subq","btc","btr","addsd","subsd","mulsd","divsd","sqrtsd","divk","modk","divr","modr"]:
+  elif op in ["add","sub","imul","addo","subo","imulo","addqo","subqo","and","or","xor","shl","sar","shr","addq","subq","btc","btr","addsd","subsd","mulsd","divsd","sqrtsd","negsd","abssd","divk","modk","divr","modr"]:
     read_operand(&v, x.a, &u)
     read_operand(&v, x.b, &u)
     write_operand(&v, x.b, false, &u, &d)
@@ -445,6 +445,16 @@ fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
           again = true
         continue
       let t = reg_id(dst)
+      # mov %xmm8,R; mov R,D with R dead after -> mov %xmm8,D (the same for a load that goes on to one)
+      if full_reg(dst) >= 0 and src[0] != '$':
+        let j = next_live(code, i, end)
+        if j < end and (code[j].op == "mov" or code[j].op == "movq") and code[j].a == dst and not live_after(after, j - start, t) and not names_reg(code[j].b, t) and (src.startswith("%xmm") or code[j].b.startswith("%xmm")):
+          code[j].a = src + ""
+          code[j].op = "movq"
+          code[i].dead = true
+          again = true
+          continue
+      if src.startswith("%xmm"): continue
       if t != RAX and t != RCX: continue
       if not (dst == "%rax" or dst == "%rcx"): continue
       let j = next_live(code, i, end)
@@ -498,14 +508,14 @@ fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
           again = true
           continue
       # mov S,%rax; op %rax,D -> op S,D
-      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor") and code[j].a == dst and dies and not names_reg(code[j].b, t):
+      if (op == "add" or op == "sub" or op == "addo" or op == "subo" or op == "and" or op == "or" or op == "xor") and code[j].a == dst and dies and not names_reg(code[j].b, t):
         if from_reg or code[j].b[0] == '%':
           code[j].a = src + ""
           code[i].dead = true
           again = true
           continue
       # mov S,%rax; add T,%rax; mov %rax,D -> mov S,D; add T,D
-      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor" or op == "imul" or op == "divk" or op == "modk" or op == "divr" or op == "modr") and code[j].b == dst:
+      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor" or op == "imul" or op == "addo" or op == "subo" or op == "imulo" or op == "divk" or op == "modk" or op == "divr" or op == "modr") and code[j].b == dst:
         let k = next_live(code, j, end)
         if k < end and (code[k].op == "mov" or code[k].op == "movq") and code[k].a == dst and not live_after(after, k - start, t):
           let d = code[k].b + ""
@@ -958,6 +968,8 @@ fn render(x: Ins) -> Str:
     let r = reg_id(x.b)
     if r >= 0: return " mov {x.a},{["%eax","%ecx","%edx","%esi","%edi","%r8d","%r9d","%r10d","%r11d","%ebx","%r12d","%r13d","%r14d","%r15d"][r] if r < X86 else x.b}\n"
   if x.b == "": return " {x.op} {x.a}\n"
+  # (what doesn't fit in an Int stops the program)
+  if x.op == "addo" or x.op == "subo" or x.op == "imulo" or x.op == "addqo" or x.op == "subqo": return " {x.op[0..x.op.len - 1]} {x.a},{x.b}\n jo .Lbounds\n"
   return " {x.op} {x.a},{x.b}\n"
 
 # The registers an instruction's uses and defs name, after the slots were rewritten.
@@ -982,6 +994,34 @@ fn classify_regs(var v: Vars, var x: Ins):
   x.defs = d
 
 # status: a caller may read rdx, whether the function failed or gave nil.
+# ARM64: the slots that hold a number an xmm register works with: most of what they're moved to or from is
+# one, and nothing but moves touches them. They get registers of that kind (colors from FLOATS on: d8 to
+# d15, which a call keeps, and d2 to d7 and d16 to d31).
+const FLOATS = 100
+
+fn floats_of(code: [Ins], v: Vars, depth: [Int], taken: {Str: Bool}) -> [Bool]:
+  let nv = NREG + v.names.len
+  var good: [Int] = [0] * nv
+  var bad: [Bool] = [false] * nv
+  for i in 0..code.len:
+    if code[i].dead or code[i].label != "": continue
+    let mv = code[i].op == "mov" or code[i].op == "movq"
+    var w = 1
+    for n in 0..min(depth[i], 4): w *= 10
+    for side in 0..2:
+      let s = code[i].a + "" if side == 0 else code[i].b + ""
+      let o = code[i].b + "" if side == 0 else code[i].a + ""
+      if s.startswith("*-"): bad[v.ids[s[1..s.len]]] = true
+      if not is_slot(s): continue
+      let x = v.ids[s]
+      if not mv or s in taken: bad[x] = true
+      elif o.startswith("%xmm"): good[x] += w * 3
+      elif full_reg(o) >= 0: good[x] -= w * 2
+      else: bad[x] = true
+  var out: [Bool] = []
+  for i in 0..nv: out.push(good[i] > 0 and not bad[i])
+  return out
+
 fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var code: [Ins] = []
   for line in text.split("\n"):
@@ -1031,6 +1071,7 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var weight: [Int] = [0] * nv
   var crosses: [Bool] = [false] * nv
   let depth = depths(code)
+  let flo = floats_of(code, v, depth, taken) if arm else [false] * nv
   let bydeg = BYDEG
   var now: [Int] = []
   for k in 0..blocks.len:
@@ -1072,9 +1113,31 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   let caller = [21, 20, 19, 18, 8, 7, 6, 5, 3, 4, 2, 1, 0] if arm else [8, 7, 6, 5, 3, 4, 2, 1, 0]
   let last = LAST_SAVED + 1 if arm else X86
   var used: [Bool] = [false] * NREG
+  var fused: [Bool] = [false] * 32
   var spilled: [Int] = []
   for x in order:
     if v.names[x - NREG] in taken: continue
+    if flo[x]:
+      var full: [Bool] = [false] * 32
+      for n in g.adj[x]:
+        if color[n] >= FLOATS: full[color[n] - FLOATS] = true
+      var pick = -1
+      for h in hint[x]:
+        let c = color[h] - FLOATS
+        if c >= 0 and not full[c] and (not crosses[x] or (c >= 8 and c < 16)):
+          pick = c
+          break
+      if pick < 0 and not crosses[x]:
+        for r in 16..38:
+          if pick < 0 and not full[r % 32 + (2 if r >= 32 else 0)]: pick = r % 32 + (2 if r >= 32 else 0)
+      if pick < 0:
+        for r in 8..16:
+          if pick < 0 and not full[r] and (fused[r] or weight[x] > 2): pick = r
+      if pick < 0: spilled.push(x)
+      else:
+        color[x] = FLOATS + pick
+        fused[pick] = true
+      continue
     var busy: [Bool] = [false] * NREG
     for n in g.adj[x]:
       let c = color[n]
@@ -1104,6 +1167,8 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var saved: [Int] = []
   for r in FIRST_SAVED..last:
     if used[r]: saved.push(r)
+  for r in 8..16:
+    if fused[r]: saved.push(FLOATS + r)
   var place: [Int] = [-1] * nv
   var nslots = 0
   for i in NREG..nv:
@@ -1125,7 +1190,8 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
     nslots = max(nslots, s + 1)
   var text_of: [Str] = []
   for i in NREG..nv:
-    if color[i] >= 0: text_of.push(reg_name(color[i]))
+    if color[i] >= FLOATS: text_of.push("%xmm{color[i] - FLOATS}")
+    elif color[i] >= 0: text_of.push(reg_name(color[i]))
     else: text_of.push("-{8 * (saved.len + max(place[i], 0) + 1)}(%rbp)")
   for i in 0..code.len:
     if code[i].dead or code[i].label != "": continue
@@ -1150,8 +1216,9 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var head = ""
   var tail: [Ins] = []
   for k in 0..saved.len:
-    head += " mov {reg_name(saved[k])},-{8 * (k + 1)}(%rbp)\n"
-    tail.push(Ins("mov", "-{8 * (k + 1)}(%rbp)", reg_name(saved[k])))
+    let r = "%xmm{saved[k] - FLOATS}" if saved[k] >= FLOATS else reg_name(saved[k])
+    head += " mov {r},-{8 * (k + 1)}(%rbp)\n"
+    tail.push(Ins("mov", "-{8 * (k + 1)}(%rbp)", r))
   var restore = ""
   for x in tail: restore += render(x)
   var lines: [Str] = []
