@@ -1,0 +1,112 @@
+# attack: maps with Int, Byte and Bool keys and big struct values: growth, dense and hashed layouts, removal, putting back, order, compare, copies, tasks
+# expect: output 17 484 2005532 1974 216627379 397880 14 12760040 668295911 225395294 788715771 696680266 14 -313179804 908563627 1698475736 76368686 1714234509 14 -1039784820 89244433 1558574500 534053940 1517357846 146385239 691714424 7 210 3 3 1048 18 2 20 1633011664
+type Big:
+  id: Int
+  a, b, c, d, e, f, g, h: Int
+  i, j, k, l, m, n, o, p: Int
+  q, r, s, t, u, v, w, x: Int
+  a2, b2, c2, d2, e2, f2, g2, h2: Int
+  name: Str
+  xs: [Int]
+
+type Flat:
+  id: Int
+  a, b, c, d, e, f, g, h: Int
+  i, j, k, l, m, n, o, p: Int
+  q, r, s, t, u, v, w, x: Int
+  a2, b2, c2, d2, e2, f2, g2, h2: Int
+
+type Tree:
+  big: Big
+  kids: {Int: Tree}
+
+fn big(k: Int) -> Big:
+  return Big(k, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, k * 2, 0, 0, 0, 0, 0, 0, 0, 0, "n{k}", [k, k + 1])
+
+fn flat(k: Int) -> Flat:
+  return Flat(k, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, k * 3, 0, 0, 0, 0, 0, 0, 0, 0)
+
+fn sum(m: {Int: Big}) -> Int:
+  var t = 7
+  for k, v in m: t = (t * 31 + k * 5 + v.id + v.x + v.xs[1] + v.name.len) % 1000000007
+  return t
+
+fn sumf(m: {Int: Flat}) -> Int:
+  var t = 7
+  for k, v in m: t = (t * 31 + k * 5 + v.id + v.x) % 1000000007
+  return t
+
+fn churn(seed: Int, spread: Int, n: Int) -> (Int, Int):
+  var m: {Int: Big} = {}
+  var f: {Int: Flat} = {}
+  var s = seed
+  var got = 0
+  for step in 0..n:
+    s = (s * 1103515245 + 12345) % 2147483648
+    let k = (s / 65536) % spread - spread / 3
+    let op = (s / 7) % 10
+    if op < 5:
+      m[k] = big(step)
+      f[k] = flat(step)
+    elif op < 8:
+      if m.remove(k): got += 1
+      if f.remove(k): got += 2
+    elif k in m:
+      m[k].name += "!"
+      m[k].xs.push(step)
+      f[k].x += step
+      got += m[k].x + f[k].x
+    if step % 97 == 0: got = (got + sum(m) + sumf(f) + m.len * 3 + f.len) % 1000000007
+  for _, var v in m: v.x += 1
+  return (got, sum(m) + sumf(f))
+
+fn grow(var t: Tree, d: Int):
+  if d == 0: return
+  for i in 0..3:
+    t.kids[i * 7] = Tree(big(d * 10 + i), {})
+    grow(&t.kids[i * 7], d - 1)
+
+fn weigh(t: Tree) -> Int:
+  var s = t.big.x
+  for k, v in t.kids: s += weigh(v) * (k + 1) % 1009
+  return s
+
+fn send(own m: {Int: Big}, own out: Chan[Int]):
+  m[-5] = big(1)
+  m.remove(3)
+  out.send(sum(m))
+
+fn main():
+  var r = ""
+  for sp in [4, 30, 300, 5000]:
+    for n in [10, 200, 1500]:
+      let (a, b) = churn(sp + n, sp, n)
+      r += "{a} {b} "
+  var up: {Int: Big} = {}
+  for i in 0..40: up[i] = big(i)
+  let u0 = sum(up)
+  up[100000] = big(5)
+  up[-3] = big(6)
+  let u1 = sum(up)
+  var fm: {Int: Flat} = {}
+  for i in 0..9: fm[i * 11] = flat(i)
+  fm[1] = fm[77]
+  fm[22] = fm[33]
+  let moved = fm.get(1, flat(0))
+  let miss = fm.get(999, flat(70))
+  fm[5] = fm.get(5, flat(3))
+  var t = Tree(big(1), {})
+  grow(&t, 4)
+  var bt: {Byte: Big} = {'a': big(1), 'z': big(2)}
+  bt['a'] = big(9)
+  var bo: {Bool: Flat} = {true: flat(1)}
+  bo[false] = flat(4)
+  bo[true] = flat(8)
+  let ch: Chan[Int] = chan(4)
+  for q in 0..4:
+    var m: {Int: Big} = {}
+    for i in 0..20 + q: m[i * 3] = big(i)
+    spawn send(m, ch)
+  var ts = 0
+  for _ in 0..4: ts += ch.recv() else 0
+  print(r + "{u0} {u1} {moved.id} {miss.x} {fm[22].id} {fm[5].id} {weigh(t)} {bt['a'].x} {bt.len} {bo[true].id + bo[false].x} {ts}")

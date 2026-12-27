@@ -1,0 +1,113 @@
+# attack: an optional Shared value in fields, lists, maps, enums and results: set, replaced, copied, set to nil
+# expect: output 1 r1 -;1 r4 -;1 -;1 r5 ox7 théllo;1 r50 ox70 théllo/1 r5 ox7 théllo;1 ox7/1 r5 ox7 théllo;21 -1;-1,7,4,10,-1,3,-1,3,4,10,-1,7,-1,gone-nil;5694 10 11 39 2 99 98 4 0 one3 two4 no two10 one-1 12
+type Rare:
+  props: {Str: Int}
+  names: [Str]
+  n: Int
+
+type Style:
+  id: Int
+  rare: Shared[Rare]?
+  other: Shared[Rare]?
+  text: Shared[Str]?
+
+type Value:
+  Nothing
+  One(r: Shared[Rare]?)
+  Two(a: Int, r: Shared[Rare]?)
+
+fn rare(n: Int) -> Rare: return Rare({"a{n}": n, "b": n * 2}, ["x{n}", "yy"], n)
+
+fn made(n: Int) -> Shared[Rare]?:
+  if n % 3 == 0: return nil
+  return share(rare(n))
+
+fn total(r: Shared[Rare]?) -> Int:
+  if x = r: return x.value.n + x.value.names.len
+  return -1
+
+fn set(var s: Style, r: Shared[Rare]?):
+  if x = r: s.rare = x.share()
+  else: s.rare = nil
+
+fn take(own r: Shared[Rare]?) -> Int:
+  if x = r: return x.value.n
+  return 0
+
+fn show(s: Style) -> Str:
+  var out = "{s.id}"
+  if r = s.rare: out += " r{r.value.n}"
+  if s.other == nil: out += " -"
+  if o = s.other: out += " o{o.value.names[0]}"
+  if t = s.text: out += " t" + t.value
+  return out
+
+fn main():
+  var log = ""
+  var s = Style(1, share(rare(1)), nil, nil)
+  log += show(s) + ";"
+  set(&s, made(4))
+  log += show(s) + ";"
+  set(&s, made(3))
+  log += show(s) + ";"
+  s.rare = made(5)
+  s.other = made(7)
+  s.text = share("héllo")
+  log += show(s) + ";"
+  let c = copy(s)
+  s.rare = made(11)
+  if var r = s.rare:
+    r.unique.n = 50
+    r.unique.names.push("z")
+  if var o = s.other: o = share(rare(70))
+  log += show(s) + "/" + show(c) + ";"
+  s = copy(c)
+  s.rare = nil
+  s.text = nil
+  log += show(s) + "/" + show(c) + ";"
+
+  var list: [Shared[Rare]?] = []
+  for i in 0..7: list.push(made(i))
+  list[3] = made(8)
+  list[4] = nil
+  var sum = 0
+  for r in list: sum += total(r)
+  log += "{sum} {total(nil)};"
+  let again = copy(list)
+  list.swap(0, 6)
+  let gone = list.pop()
+  list.swap(1, 5)
+  for r in list: log += "{total(r)},"
+  for r in again: log += "{total(r)},"
+  if g = gone: log += "gone{g.value.n}"
+  else: log += "gone-nil"
+
+  var m: {Str: Shared[Rare]?} = {}
+  var im: {Int: Shared[Rare]?} = {}
+  for i in 0..40:
+    m["k{i % 11}"] = made(i)
+    im[i * 7919 % 23] = made(i + 1)
+  sum = 0
+  for k, v in m: sum += total(v) + k.len
+  for k, v in im: sum += total(v) * (k + 1)
+  let mc = copy(m)
+  m.remove("k3")
+  log += ";{sum} {m.len} {mc.len}"
+  if "k4" in m: log += " {total(m["k4"])}"
+
+  var plain: [Shared[Rare]] = [share(rare(1)), share(rare(2))]
+  let last = plain.pop()
+  log += " {last.value.n}"
+  let e = (plain.pop() if plain.len > 5 else nil) else share(rare(99))
+  let f = (made(3) else share(rare(98)))
+  log += " {e.value.n} {f.value.n} {take(made(4))} {take(nil)}"
+  let vs = [One(made(1)), Two(5, nil), Nothing, Two(6, made(2)), One(nil)]
+  let vc = copy(vs)
+  for v in vc:
+    match v:
+      One(r): log += " one{total(r)}"
+      Two(a, r): log += " two{a + total(r)}"
+      Nothing: log += " no"
+  let q = made(10) if sum > 0 else nil
+  log += " {total(q)}"
+  print(log)

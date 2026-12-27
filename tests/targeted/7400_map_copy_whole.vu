@@ -1,0 +1,176 @@
+# attack: copy() of maps of every kind (Str and Int keys, plain, counted and big values, removed keys, far keys): the copy and the original each changed afterwards, against a model
+# expect: output ok 400
+type Wide:
+  a: Int
+  text: Str
+  pad: [Int]
+  b: Int
+  c: Int
+  d: Int
+  e: Int
+  f: Int
+  g: Int
+  h: Int
+  i: Int
+  j: Int
+  k: Int
+  l: Int
+  m: Int
+  n: Int
+  o: Int
+  p: Int
+  q0: Int
+  q1: Int
+  q2: Int
+  q3: Int
+  q4: Int
+  q5: Int
+  q6: Int
+  q7: Int
+  q8: Int
+  q9: Int
+  q10: Int
+  q11: Int
+  q12: Int
+  q13: Int
+  q14: Int
+  q15: Int
+  q16: Int
+  q17: Int
+  q18: Int
+  q19: Int
+
+fn wide(x: Int) -> Wide: return Wide(x, "w{x}", [x], x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+
+type State:
+  a: {Str: Str}
+  b: {Str: [Int]}
+  c: {Int: Str}
+  d: {Int: Wide}
+  e: {Int: Int}
+  f: Set[Int]
+  g: {Str: Int}
+  h: {Int: Shared[Str]}
+  ks: [Int]
+  vs: [Int]
+
+fn next(var s: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return s / 7
+
+fn name(k: Int) -> Str:
+  if k % 5 == 0: return "a long name, past what fits in place, for key {k}"
+  return "k{k}"
+
+fn put(var s: State, k: Int, v: Int):
+  s.a[name(k)] = "text {v}"
+  s.b[name(k)] = [v, k]
+  s.c[k] = "t{v}"
+  s.d[k] = wide(v)
+  s.e[k] = v
+  s.f.add(k)
+  s.g[name(k)] = v
+  s.h[k] = share("h{v}")
+  for i in 0..s.ks.len:
+    if s.ks[i] == k:
+      s.vs[i] = v
+      return
+  s.ks.push(k)
+  s.vs.push(v)
+
+fn del(var s: State, k: Int):
+  s.a.remove(name(k))
+  s.b.remove(name(k))
+  s.c.remove(k)
+  s.d.remove(k)
+  s.e.remove(k)
+  s.f.remove(k)
+  s.g.remove(name(k))
+  s.h.remove(k)
+  var ks: [Int] = []
+  var vs: [Int] = []
+  for i in 0..s.ks.len:
+    if s.ks[i] != k:
+      ks.push(s.ks[i])
+      vs.push(s.vs[i])
+  s.ks = ks
+  s.vs = vs
+
+fn check(s: State, what: Str):
+  let n = s.ks.len
+  if s.a.len != n or s.b.len != n or s.c.len != n or s.d.len != n or s.e.len != n or s.f.len != n or s.g.len != n or s.h.len != n: panic("len " + what)
+  var i = 0
+  for k, v in s.a:
+    if k != name(s.ks[i]) or v != "text {s.vs[i]}": panic("a " + what)
+    i += 1
+  i = 0
+  for k, v in s.b:
+    if k != name(s.ks[i]) or v[0] != s.vs[i] or v[1] != s.ks[i]: panic("b " + what)
+    i += 1
+  i = 0
+  for k, v in s.c:
+    if k != s.ks[i] or v != "t{s.vs[i]}": panic("c " + what)
+    i += 1
+  i = 0
+  for k, v in s.d:
+    if k != s.ks[i] or v.text != "w{s.vs[i]}" or v.q19 != s.vs[i]: panic("d " + what)
+    i += 1
+  i = 0
+  for k, v in s.e:
+    if k != s.ks[i] or v != s.vs[i]: panic("e " + what)
+    i += 1
+  i = 0
+  for k in s.f:
+    if k != s.ks[i]: panic("f " + what)
+    i += 1
+  i = 0
+  for k, v in s.g:
+    if k != name(s.ks[i]) or v != s.vs[i]: panic("g " + what)
+    i += 1
+  i = 0
+  for k, v in s.h:
+    if k != s.ks[i] or v.value != "h{s.vs[i]}": panic("h " + what)
+    i += 1
+  for j in 0..n:
+    let k = s.ks[j]
+    if s.a.get(name(k), "") != "text {s.vs[j]}" or s.g.get(name(k), -1) != s.vs[j] or s.e.get(k, -1) != s.vs[j] or not (k in s.f) or not (k in s.d) or not (k in s.h) or not (name(k) in s.b): panic("lookup " + what)
+
+fn step(var s: State, var r: Int, mode: Int, at: Int):
+  let x = next(&r)
+  let near = x / 100 % 90
+  var k = near
+  if mode == 1: k = near if x % 9 != 0 else -near * 50000017
+  if mode == 2: k = x * 104729
+  if mode == 3: k = at
+  if mode == 4: k = 60 - near if x % 3 != 0 else near * 11
+  if x % 10 < 6: put(&s, k, at)
+  elif s.ks.len > 0:
+    let gone = s.ks[x / 10 % s.ks.len]
+    del(&s, gone)
+
+fn main():
+  var done = 0
+  for seed in 0..20:
+    var r = seed * 7717 + 5
+    var s = State({}, {}, {}, {}, {}, {}, {}, {}, [], [])
+    let mode = seed % 5
+    let grow = next(&r) % 120
+    for at in 0..grow: put(&s, at * (1 if mode != 2 else 900001), at)
+    if seed % 7 == 0:
+      while s.ks.len > 5:
+        let j = next(&r) % s.ks.len
+        let gone = s.ks[j]
+        del(&s, gone)
+    for round in 0..4:
+      for at in 0..next(&r) % 80: step(&s, &r, mode, at + round * 100)
+      var c = copy(s)
+      check(c, "copy {seed} {round}")
+      for at in 0..next(&r) % 60: step(&c, &r, mode, at + 1000)
+      check(s, "original {seed} {round}")
+      check(c, "changed copy {seed} {round}")
+      for at in 0..next(&r) % 40: step(&s, &r, mode, at + 2000)
+      check(c, "copy after {seed} {round}")
+      check(s, "original after {seed} {round}")
+      done += 5
+      if next(&r) % 2 == 0: s = c
+  print("ok {done}")

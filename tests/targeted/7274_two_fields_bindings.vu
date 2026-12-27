@@ -1,0 +1,73 @@
+# attack: different fields of a struct bound by for var, if var and match var, of a par loop's local, and of fields of fields
+# expect: output [1, 11, 2] bb' [1, 11, 12, 13, 24, 4, 16] [1, 4] [1, 41] 4005 ww' dDd'd'D'dDd'd' D DdDd'd'D'dDd'd'D|[1, 11] o'o|[1, 11] ee' kk'
+type In:
+  xs: [Int]
+  s: Str
+type Pair:
+  a: In
+  b: In
+type Deep:
+  p: Pair
+  q: Pair
+type Opt:
+  V(p: Pair)
+  N
+fn j(xs: [Int]) -> Str:
+  var o = "["
+  for k in 0..xs.len: o += (", " if k > 0 else "") + "{xs[k]}"
+  return o + "]"
+fn mv(var x: In, y: In):
+  x.xs.push(y.xs.len * 10 + x.xs.len)
+  x.s += y.s
+fn mv2(var x: In, var y: In, z: In):
+  mv(&x, z)
+  mv(&y, x)
+fn named(var x: In, y: In, k: Int = 3):
+  x.xs.push(k + y.xs.len)
+fn late(y: In, var x: In):
+  x.xs.push(y.xs.len + 1)
+fn i(s: Str) -> In:
+  return In([1], s + "")
+fn pr(s: Str) -> Pair:
+  return Pair(i(s), i(s + "'"))
+fn work(own p: Pair) -> Pair:
+  mv(&p.a, p.b)
+  return p
+fn main():
+  var xs = [pr("a"), pr("b")]
+  for var x in xs:
+    mv(&x.a, x.b)
+    late(x.b, &x.a)
+  var o: Pair? = pr("o")
+  if var v = o: mv(&v.b, v.a)
+  var e = V(pr("e"))
+  match var e:
+    V(p): mv(&p.a, p.b)
+    N: print("n")
+  var d = Deep(pr("d"), pr("D"))
+  mv(&d.p.a, d.q.a)
+  mv(&d.p.a, d.p.b)
+  mv2(&d.p.a, &d.q.b, d.p.b)
+  d.p.a.mv(d.q.b)
+  named(&d.p.a, y: d.q.a)
+  named(y: d.q.a, x: &d.p.b)
+  var out = [0] * 40
+  par for k in 0..40:
+    var t = pr("t{k}")
+    for _ in 0..k: mv(&t.a, t.b)
+    out[k] = t.a.xs.len + t.a.s.len
+  var tot = 0
+  for z in out: tot += z
+  let w = work(pr("w"))
+  let old = d.p.a.s + ""
+  mv(&d.p.a, d.q.a)
+  let own1 = d.q.a.s + ""
+  mv(&d.q.a, d.p.a)
+  var m: {Str: Pair} = {"k": pr("k")}
+  for _, var v in m: mv(&v.a, v.b)
+  var res = ("{j(xs[0].a.xs)} {xs[1].a.s} {j(d.p.a.xs)} {j(d.p.b.xs)} {j(d.q.b.xs)} {tot} {w.a.s} {old} {own1} {d.q.a.s}")
+  if v = o: res += "|" + ("{j(v.b.xs)} {v.b.s}")
+  match e:
+    V(p): res += "|" + ("{j(p.a.xs)} {p.a.s} {m["k"].a.s}")
+    N: print("n")
+  print(res)

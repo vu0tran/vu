@@ -1,0 +1,31 @@
+# Values of more than 256 bytes are kept outside an {Int: V} map's table (rt/map_ic.c, "Values kept
+# outside"), each in a block of its own: the block goes with its key. 2 million inserts and removals
+# with 500 keys at a time, and 200 maps of 1,000 made and dropped, must not grow the process by 60 MB
+# (the table's own order list takes about 25; the blocks, leaked, would be over 500).
+from memrss import rss_kb
+type Big:
+  id: Int
+  a, b, c, d, e, f, g, h: Int
+  i, j, k, l, m, n, o, p: Int
+  q, r, s, t, u, v, w, x: Int
+  a2, b2, c2, d2, e2, f2, g2, h2: Int
+fn big(k: Int) -> Big:
+  return Big(k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k)
+fn churn(var m: {Int: Big}, n: Int):
+  for i in 0..n:
+    m[i * 7919 % 1000003] = big(i)
+    if i >= 500: m.remove((i - 500) * 7919 % 1000003)
+fn main(fs: Fs, os: Os):
+  var m: {Int: Big} = {}
+  churn(&m, 20000)
+  m = {}
+  var t = 0
+  let first = rss_kb(fs, os)
+  churn(&m, 2000000)
+  for r in 0..200:
+    var d: {Int: Big} = {}
+    for i in 0..1000: d[i * 3 % 1000 + r] = big(i)
+    t += d.len + d[r + 7].h2
+  let grew = rss_kb(fs, os) - first
+  if m.len == 500 and grew < 60000: print("ok")
+  else: print("grew {grew} KB, {m.len} keys, {t}")
