@@ -54,7 +54,7 @@ class QuickTests(unittest.TestCase):
         self.assertEqual(quick.within(["a", "b"], cost, 0, {"b"})[0], ["b"])
 
     def test_every_unit_once(self):
-        suites = SUITES - quick.LATER | {"run_split.sh"}
+        suites = SUITES - quick.LATER | {"run_differential.sh"}
         bins = quick.parts_of(suites, quick.BUDGET)
         self.assertLessEqual(len(bins), quick.PARTS)
         got = collections.defaultdict(list)
@@ -63,7 +63,7 @@ class QuickTests(unittest.TestCase):
                 name, _, shard = u.partition("@")
                 got[name].append(shard or "1of1")
         self.assertEqual(set(got), suites)
-        self.assertEqual(got.pop("run_split.sh"), ["2of16"])
+        self.assertEqual(got.pop("run_differential.sh"), ["1of40"])
         for name, shards in got.items():
             self.assertCountEqual(shards, [f"{i + 1}of{len(shards)}" for i in range(len(shards))], name)
 

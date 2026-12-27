@@ -30,8 +30,10 @@ root = os.path.dirname(here)
 LATER = {"run_split.sh", "run_differential.sh", "run_mt.sh", "run_wasm.sh", "run_memo.sh", "run_arm64.sh",
          "run_macos.sh", "run_tool_speed.sh", "run_cold.sh", "run_speedup.sh"}
 # (what runs of those when a change edits their own files: a shard, or the whole)
-TOUCHED = {"run_split.sh": "@2of16", "run_differential.sh": "@1of40", "run_mt.sh": "@2of8", "run_wasm.sh": "@2of9"}
-NEVER = {"run_arm64.sh"}   # (the ARM64 jobs run its programs on ARM64)
+TOUCHED = {"run_differential.sh": "@1of40", "run_mt.sh": "@2of8", "run_wasm.sh": "@2of9"}
+# (nor these, whatever changed: the ARM64 jobs run the first's programs on ARM64, and the second's long checks don't
+# get shorter in a shard)
+NEVER = {"run_arm64.sh", "run_split.sh"}
 
 # The suites that only build and run programs of the repository: they run when the C of one of them changed.
 # A suite that isn't here (it writes its own programs, or tries the compiler) runs for any change to the compiler.
@@ -78,7 +80,7 @@ PROGRAMS = {
 
 PARTS = 13          # x86-64 runners at most: with the other jobs, what the account's 20 leave beside main's runs
 PART = 150          # seconds of suites a part should take
-BUDGET = 420        # seconds of a runner for the targeted tests on x86-64
+BUDGET = 500        # seconds of a runner for the targeted tests on x86-64
 OTHER = {"ubuntu-24.04-arm": (2, 130), "macos-15": (1, 110)}   # jobs, and each one's seconds of targeted tests
 SMOKE = 150         # targeted tests when the change isn't the compiler's but can't be placed
 TWICE = 2           # programs that run each shared piece of changed C
@@ -160,7 +162,7 @@ def costs(names):
             n, s = line.rstrip("\n").split("\t")[:2]
             t[n.removeprefix("targeted/")] = float(s)
     load = gate_plan.times()["run_targeted.sh"][0]
-    unit = 0.55 * load / max(sum(t.values()), 1)
+    unit = 0.9 * load / max(sum(t.values()), 1)
     mid = sorted(t.values())[len(t) // 2] if t else 1.0
     return {n: t.get(n, mid) * unit for n in names}
 
@@ -312,7 +314,8 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
             # (an empty matrix is an error in Actions: the jobs look at any and other_any first)
             f.write(f"any={'true' if bins else 'false'}\nmatrix={dump(matrix)}\ntargeted={' '.join(chosen)}\n"
-                    f"other_any={'true' if other else 'false'}\nother={dump({'include': other})}\n"
+                    f"other_any={'true' if other else 'false'}\nother={dump({'include': [o for o in other if o['os'] != 'macos-15']})}\n"
+                    f"macos={dump({'include': [o for o in other if o['os'] == 'macos-15']})}\n"
                     f"scope={'light' if bins else 'part'}\n")
 
 

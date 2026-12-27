@@ -10,7 +10,7 @@ top="$d/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 [ -n "$SUITE_QUICK" ] || "$top/vu" build "$top/mcp/fetch/main.vu" -o "$work/plain" || exit 1
-"$top/vu" build --san "$top/mcp/fetch/main.vu" -o "$work/san" || exit 1
+"$top/vu" build --san "$top/mcp/fetch/main.vu" -o "$work/san" & san=$!
 py="${MCP_FETCH_PY:-$d/.mcp_ref_py/bin/python}"
 if [ ! -x "$py" ] || ! "$py" -c 'import mcp_server_fetch' 2>/dev/null; then
   python3 -m venv "$d/.mcp_ref_py" >/dev/null 2>&1 && "$d/.mcp_ref_py/bin/pip" install -q "mcp-server-fetch==2026.10.28" "mcp==2.3.0" >/dev/null 2>&1
@@ -20,9 +20,11 @@ if [ -x "$py" ] && "$py" -c 'import mcp_server_fetch' 2>/dev/null; then
   # the parts check pure functions: they run side by side, VU_FETCH_JOBS at a time (default one per
   # core). The four whole-server runs come after, one at a time: they time out requests, and under a
   # loaded machine the reference server's own timeout fired (CI, 4 cores) while Vu's answered.
+  pids=$san
   for part in url robots guard tok charset; do
-    "$top/vu" build --san "$work/src/${part}_driver.vu" -o "$work/$part" || exit 1
+    "$top/vu" build --san "$work/src/${part}_driver.vu" -o "$work/$part" & pids="$pids $!"
   done
+  for p in $pids; do wait "$p" || exit 1; done
   jobs=${VU_FETCH_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
   mkdir "$work/cmd" "$work/out"
   # one small script per run, named for it; xargs gets the names
@@ -47,6 +49,7 @@ if [ -x "$py" ] && "$py" -c 'import mcp_server_fetch' 2>/dev/null; then
   done
   [ $bad = 0 ] || exit 1
 else
+  wait "$san" || exit 1
   echo "run_mcp_fetch: no reference server (python3 -m venv and pip needed): smoke test only"
   out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch","arguments":{"url":"x"}}}' | "$work/plain")
   case "$out" in *'relative URL without a base'*) echo "1 passed, 0 failed" ;; *) echo "FAIL: $out"; exit 1 ;; esac

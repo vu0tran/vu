@@ -229,8 +229,9 @@ minutes though planned at 14.
 
 **What this gives up**: `run_memo.sh`, and for a runtime change `run_mt.sh` and `run_wasm.sh`, now run only after the
 merge, as do release and pool builds, and most of the tests when most C changes. The whole gate on main takes longer.
-**Not measured**: a whole run of the final version. In the first one that got runners, four x86-64 parts took 103 to
-196 s of suites, two took 307 and 326 s (since replanned), and the ARM64 jobs' targeted tests 54 and 72 s.
+**Measured** (gate run 52148767857, before the last replanning): planning 19 s, 14 of 16 jobs passed in 1 to 6 minutes. The other
+two were a shard of `run_split.sh`, now left to main always, and macOS, which got no runner in 11 minutes and which the
+verdict no longer waits for. **Not measured**: a pull request that changes the C the compiler writes.
 `r22_13_chain_20000.vu` runs only in the whole gate: the unoptimized compiler runs out of stack on it.
 
 ## CI: a pull request runs less, the scheduled gate everything

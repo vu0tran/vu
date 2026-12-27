@@ -169,6 +169,7 @@ jobs:
       targeted: ${{ steps.plan.outputs.targeted }}
       other_any: ${{ steps.plan.outputs.other_any }}
       other: ${{ steps.plan.outputs.other }}
+      macos: ${{ steps.plan.outputs.macos }}
       scope: ${{ steps.plan.outputs.scope }}
     steps:
       - uses: actions/checkout@v5
@@ -251,6 +252,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.quick.outputs.other) }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
+    timeout-minutes: 15
+    env:
+      SHARD: ${{ matrix.shard }}
+      SUITE_QUICK: '--san'
+      VU_TARGETED_ONLY: ${{ matrix.targeted }}
+      VU_TARGETED_POOL: '0'
+      VU_TARGETED_TIMEOUT: '120'
+      VU_COMPILE_SLACK: '5'
+      VU_CACHE: ''
+    steps:
+      - uses: actions/checkout@v5
+      - name: What the tests use
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils libomp openssl@3
+            echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          else sudo sysctl vm.mmap_rnd_bits=28; fi
+      - run: sh tests/quick_compiler.sh && ./vu version
+      - run: bash tests/quick_other.sh
+
+  # (a job of its own that the verdict doesn't wait for: GitHub took over 10 minutes to find a macOS runner with
+  # none of the account's in use. A failure still shows on the pull request)
+  macos:
+    needs: quick
+    if: needs.quick.outputs.other_any == 'true'
+    name: ${{ matrix.os }} ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.quick.outputs.macos) }}
     runs-on: ${{ matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
     timeout-minutes: 15
     env:
