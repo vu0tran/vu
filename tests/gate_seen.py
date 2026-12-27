@@ -15,7 +15,7 @@ and a later gate on TREE is done at once if there is a gate-passed-TREE, or a ga
 gate-passed-BASE (the other suites passed on BASE, and the change can't affect them); it then leaves a
 gate-passed-TREE itself, so the next one finds it in one step.
 
-  gate-light-TREE          what a pull request runs passed on TREE (gate_plan.py --light); some suites the
+  gate-light-TREE          what a pull request runs passed on TREE (quick.py); some suites the
                            change can affect are left to the whole gate on main
 
 With --light (a pull request's gate) that is enough to run nothing more, and so is a

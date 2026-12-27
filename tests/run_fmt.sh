@@ -8,6 +8,9 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 cp -r examples std tests compiler "$work/"
 pass=0; fail=0
 files=$(cd "$work" && find . -name '*.vu' | sort)
+# (a pull request: every 12th file, and the compiler's; tests/quick.py)
+some() { if [ -n "$SUITE_QUICK" ]; then awk 'NR % 12 == 0 || /compiler\//'; else cat; fi; }
+files=$(echo "$files" | some)
 (cd "$work" && $VU fmt $files >/dev/null)
 for f in $files; do
   cp "$work/$f" "$work/once.vu"
@@ -16,7 +19,7 @@ for f in $files; do
 done
 # the same C: programs that compile (their imports formatted too, in the same folders)
 progs="compiler/vuc.vu $(ls examples/*.vu tests/valid/*.vu) $(grep -l '^# expect: output' tests/targeted/*.vu)"
-for p in $progs; do
+for p in $(printf '%s\n' $progs | some); do
   # (only the C is compared: CC=true writes it and skips compiling it)
   ( cd "$(dirname "$p")" && CC=true $VU build "$(basename "$p")" --debug --emit-c "$work/a.c" -o "$work/a" ) >/dev/null 2>&1 || continue
   ( cd "$work/$(dirname "$p")" && CC=true $VU build "$(basename "$p")" --debug --emit-c "$work/b.c" -o "$work/b" ) >/dev/null 2>"$work/err"

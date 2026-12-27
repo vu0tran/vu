@@ -32,56 +32,6 @@ class GateTests(unittest.TestCase):
                     n = len(shards)
                     self.assertCountEqual(shards, [f'{i+1}of{n}' for i in range(n)], name)
 
-    def scope(self, *files, extra=()):
-        """(scope, the suites, ci.yml's groups, whether macOS runs them all) for a change to these files."""
-        with tempfile.TemporaryDirectory() as root:
-            repo = Path(root) / 'r'
-            (repo / 'tests').mkdir(parents=True)
-            for f in HERE.iterdir():
-                if f.is_file() and (f.name.startswith('run_') or f.name in ('gate.sh', 'gate_plan.py', 'gate_times.tsv')):
-                    (repo / 'tests' / f.name).write_bytes(f.read_bytes())
-            git = lambda *a: subprocess.run(['git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', *a], check=True, capture_output=True)
-            git('init', '-q'); git('add', '-A'); git('commit', '-qm', 'a')
-            for f in files:
-                (repo / f).parent.mkdir(parents=True, exist_ok=True)
-                with open(repo / f, 'a') as out:
-                    out.write('\n')
-            git('add', '-A'); git('commit', '-qm', 'b')
-            cmd = [sys.executable, repo / 'tests/gate_plan.py', '--base', 'HEAD^1', '--skip', 'run_arm64.sh', *extra]
-            ask = lambda *a: subprocess.check_output(cmd + list(a), text=True)
-            suites = {u.partition('@')[0] for row in json.loads(ask('--json'))['include'] for u in row['suites'].split()}
-            pick = lambda *a: subprocess.check_output([sys.executable, HERE / 'ci_select.py', *a, '--files', *files], text=True).strip()
-            return ask('--scope').strip(), suites, pick(), pick('--mac')
-
-    def test_a_pull_request_runs_less(self):
-        later = {'run_split.sh', 'run_differential.sh', 'run_mt.sh', 'run_wasm.sh'}
-        light = ('--light',)
-        # the direct backend: nothing here
-        for extra in ((), light):
-            self.assertEqual(self.scope('compiler/x64/direct/emit.vu', 'CHANGELOG.md', extra=extra)[:3], ('part', set(), '[]'))
-        # the compiler's source, with its seed and a test
-        change = ('compiler/c4_stmt.vu', 'compiler/vuc_seed.c', 'tests/targeted/9_x.vu')
-        scope, some, groups, mac = self.scope(*change, extra=light)
-        whole = self.scope(*change)
-        self.assertEqual((scope, groups, mac), ('light', 'all', 'no'))
-        self.assertEqual(whole[0], 'all')
-        self.assertEqual(whole[1] - some, later)
-        # with the backend too: as without it
-        self.assertEqual(self.scope('compiler/x64/direct/emit.vu', *change, extra=light)[1], some)
-        # the runtime keeps the threads' and WebAssembly's, and macOS
-        scope, some, _, mac = self.scope('compiler/rt/tasks.c', extra=light)
-        self.assertEqual((scope, whole[1] - some, mac), ('light', {'run_split.sh', 'run_differential.sh'}, 'yes'))
-        # a suite whose script changed runs
-        self.assertIn('run_mt.sh', self.scope('compiler/c4_stmt.vu', 'tests/run_mt.sh', extra=light)[1])
-        # what can't be placed runs everything, whatever came with it
-        for f in ('.github/workflows/gate.yml', 'tests/gate.sh', 'vu', 'std/dir_glue.c', 'tools/x.py', 'compiler/build.sh', 'new/file'):
-            self.assertEqual(self.scope('compiler/c4_stmt.vu', f, extra=light)[:2], ('all', whole[1]), f)
-        # part of the targeted tests, or none
-        scope, some, *_ = self.scope(*change, extra=light + ('--targeted', '0.1'))
-        self.assertEqual((scope, 'run_targeted.sh' in some), ('light', True))
-        scope, some, *_ = self.scope(*change, extra=light + ('--targeted', '0'))
-        self.assertEqual((scope, 'run_targeted.sh' in some), ('light', False))
-
     def test_only_some_targeted_tests(self):
         with tempfile.TemporaryDirectory() as root:
             t = Path(root)
