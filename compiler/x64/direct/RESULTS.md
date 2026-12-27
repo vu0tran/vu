@@ -31,6 +31,9 @@ values are seen to fit (`span_of` in emit.vu):
 | cold vknip build | about 3.0 s | 2.9 s |
 
 They cost most in life (92 to 75%), mem/grid (132 to 102%), scan/skipws (93 to 80%) and scan/tokens (98 to 90%).
+A second run, at 2d6b6301, gave a median of 88% (72% geometric mean) and 86.9% and 112.0% on vknip; its test
+sweep on Graviton4 gave the same 1,565 right, 580 refused and 1 wrong as on x86-64.
+
 LLVM's builds always had the checks, so the figures with them are the fair ones; every older figure in this
 file flatters this backend.
 
