@@ -31,8 +31,8 @@ error of their own: not looked into. `bench/apps/NOTES.md` has the table and wha
 
 ## The direct backend: nested functions, Memo, SharedMap, channels' handles
 
-Another 169 of the 209 programs it refused of the repository's tests, by `sweep.py`'s way of comparing: functions
-declared inside functions, `if v = f() and more`, `if var` on a number that may be nil, Memo, SharedMap, a channel's
+Of the repository's tests (`sweep.py tests`, on an M-series Mac, both ways to an object file compared) 2,257 of 2,296
+are right, 39 refused and none wrong; 209 were refused before. New: functions declared inside functions, `if v = f() and more`, `if var` on a number that may be nil, Memo, SharedMap, a channel's
 share() and closed(), `if` and `timeout` arms of select, comprehensions in closures, sets written where they're
 searched, generic functions as values, arms for several variants, os.signals(), fs.list().
 
