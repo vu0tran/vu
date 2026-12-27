@@ -1,0 +1,47 @@
+# attack: optional Shared values sent to tasks and copied by them, on several threads
+# expect: output 80000 200 40000 4
+type Cfg:
+  limits: [Int]
+  parent: Shared[Cfg]?
+
+type Job:
+  id: Int
+  cfg: Shared[Cfg]?
+
+fn depth(c: Shared[Cfg]?) -> Int:
+  if x = c: return x.value.limits.len + depth(x.value.parent)
+  return 0
+
+fn worker(own jobs: Chan[Job], own out: Chan[Job]):
+  while true:
+    let j = jobs.recv() else break
+    var n = 0
+    for i in 0..50:
+      let c = copy(j.cfg)
+      n += depth(c)
+      var mine = Job(i, copy(c))
+      mine.cfg = nil
+      if x = c: mine.cfg = x.share()
+      n += depth(mine.cfg)
+    out.send(Job(n, copy(j.cfg?.value?.parent)))
+
+fn main():
+  let base = share(Cfg([1, 2, 3], nil))
+  let top: Shared[Cfg]? = share(Cfg([4], base.share()))
+  let jobs: Chan[Job] = chan(4)
+  let out: Chan[Job] = chan(400)
+  for w in 0..4: spawn worker(jobs.share(), out.share())
+  for i in 0..300: jobs.send(Job(i, copy(top) if i % 3 != 0 else nil))
+  jobs.close()
+  var total = 0
+  var with = 0
+  for i in 0..300:
+    let r = out.recv() else break
+    total += r.id
+    if r.cfg != nil: with += 1
+  var list: [Shared[Cfg]?] = []
+  for i in 0..20000: list.push(copy(top) if i % 2 == 0 else nil)
+  var deep = 0
+  let each_one = [depth(x) for x in list]
+  for d in each_one: deep += d
+  print("{total} {with} {deep} {depth(top)}")

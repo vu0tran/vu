@@ -1,0 +1,34 @@
+# attack: a kept scan (c4e_keep.vu) whose body changes elements before and after the one it is at, runs the same scan again with another test value, and leaves with break; and a best element among ties: the first
+# expect: output 294077046
+type W:
+  xs: [Int] = []
+  n: Int = 0
+
+fn walk(var w: W, k: Int, depth: Int) -> Int:
+  var h = 0
+  for i in 0..w.xs.len:
+    if w.xs[i] == k:
+      h = (h * 31 + i) % 1000003
+      w.xs[i] = k + 1
+      w.xs[(i + 300) % w.xs.len] = k
+      w.xs[(i + 4000) % w.xs.len] = 1
+      if depth > 0: h += walk(&w, k + 1, depth - 1)
+      w.n += 1
+      if w.n % 50 == 0: break
+  return h
+
+fn first_best(w: W) -> Int:
+  var m = -1
+  var at = 0
+  for i in 0..w.xs.len:
+    if w.xs[i] > m:
+      m = w.xs[i]
+      at = i
+  return at
+
+fn main():
+  var w = W()
+  for i in 0..4500: w.xs.push(i * 37 % 1000)
+  var h = 0
+  for r in 0..60: h = (h * 1009 + walk(&w, r * 17 % 1000, 1) + first_best(w)) % 1000000007
+  print("{h}")

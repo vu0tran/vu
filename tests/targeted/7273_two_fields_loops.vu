@@ -1,0 +1,65 @@
+# attack: different fields of one struct in one call, in loops that read lists of structs, maps and strings held outside the call
+# expect: output 68625 49 171744 48 17 a b ca,b,c,
+type Pt:
+  x, y, z, m: Float
+  id: Int
+type Sim:
+  ps: [Pt]
+  qs: [Pt]
+  grid: [Int]
+  keys: [Str]
+  idx: {Str: Int}
+  sum: Float
+type World:
+  a: Sim
+  b: Sim
+  text: Str
+  toks: [Str]
+
+fn mk(n: Int) -> Sim:
+  var s = Sim([], [], [], [], {}, 0.0)
+  for i in 0..n:
+    s.ps.push(Pt(float(i), 1.0, 2.0, 0.5, i))
+    s.qs.push(Pt(float(i * 2), 3.0, 1.0, 0.25, i))
+    s.grid.push(i % 7)
+    s.keys.push("k{i % 13}")
+  return s
+fn step(var ps: [Pt], qs: [Pt], g: [Int]):
+  for i in 0..ps.len:
+    ps[i].x += qs[i].x * qs[i].m
+    ps[i].y += qs[g[i]].y
+fn count(var idx: {Str: Int}, keys: [Str]):
+  for k in keys: idx[k] = idx.get(k, 0) + 1
+fn cross(var g: [Int], h: [Int]):
+  for i in 0..g.len: g[i] += h[g.len - 1 - i] * 2
+fn total(ps: [Pt]) -> Float:
+  var t = 0.0
+  for p in ps: t += p.x + p.y * p.m
+  return t
+fn into(var out: Float, ps: [Pt]):
+  out += total(ps)
+fn sp(var toks: [Str], text: Str):
+  for w in text.split(" "): toks.push(w)
+fn app(var text: Str, toks: [Str]):
+  for t in toks: text += t + ","
+fn mapit(var out: [Int], xs: [Int], f: fn(Int) -> Int):
+  for x in xs: out.push(f(x))
+fn both(var w: World, n: Int):
+  for i in 0..n:
+    step(&w.a.ps, w.a.qs, w.b.grid)
+    cross(&w.a.grid, w.b.grid)
+    count(&w.a.idx, w.b.keys)
+    into(&w.a.sum, w.a.ps)
+    w.b.grid[i] += i
+    if i % 3 == 0: w.b.keys.push("z" + w.a.keys[i])
+fn main():
+  var w = World(mk(50), mk(50), "a b c", [])
+  for i in 0..50: w.b.grid[i] = i % 5
+  both(&w, 12)
+  sp(&w.toks, w.text)
+  app(&w.text, w.toks)
+  let k = 3
+  mapit(&w.a.grid, w.b.grid, fn(x) => x * k)
+  var g = 0
+  for x in w.a.grid: g = (g * 31 + x) % 1000003
+  print("{w.a.sum} {w.a.ps[7].x} {g} {w.a.idx["k3"]} {w.a.idx.len} {w.text}")

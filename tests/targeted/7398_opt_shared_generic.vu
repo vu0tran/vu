@@ -1,0 +1,77 @@
+# attack: optional Shared values through generics, interfaces, closures, channels and par loops; a deep chain whose links sit in lists and maps
+# expect: output 299999 5 -1 1 3 6 5 10 8 77 -1 2
+type Big:
+  n: Int
+  subs: [Link]
+  named: {Str: Link}
+
+type Link:
+  to: Shared[Big]?
+  w: Int
+
+interface Has:
+  fn get(self: Self) -> Int
+
+type Holder:
+  h: Shared[Big]?
+
+impl Has for Holder:
+  fn get(self: Holder) -> Int:
+    if x = self.h: return x.value.n
+    return -1
+
+fn orelse[T](x: T?, d: Int, f: fn(T) -> Int) -> Int:
+  if v = x: return f(v)
+  return d
+
+fn count_set[T](xs: [T?]) -> Int:
+  var n = 0
+  for x in xs:
+    if x != nil: n += 1
+  return n
+
+fn nest(n: Int) -> Shared[Big]?:
+  var at: Shared[Big]? = nil
+  for i in 0..n:
+    var b = Big(i, [], {})
+    if i % 2 == 0: b.subs.push(Link(at, i))
+    else: b.named["k"] = Link(at, i)
+    at = share(b)
+  return at
+
+fn main():
+  let deep = nest(300000)
+  var out = "{(deep?.value?.n else -1)}"
+  let hs: [Has] = [Holder(share(Big(5, [], {}))), Holder(nil)]
+  for h in hs: out += " {get(h)}"
+  out += " {orelse(deep, 3, fn(b: Shared[Big]) => b.value.subs.len + b.value.named.len)}"
+  let none: Shared[Big]? = nil
+  out += " {orelse(none, 3, fn(b: Shared[Big]) => 1)}"
+  let ch: Chan[Shared[Big]?] = chan(10)
+  for i in 0..6: ch.send(nest(i))
+  ch.close()
+  var got: [Shared[Big]?] = []
+  while true:
+    let v = ch.recv() else break
+    got.push(v)
+  out += " {got.len} {count_set(got)}"
+  var tot = 0
+  var parts: [Int] = [0 for i in 0..got.len]
+  par for i in 0..got.len:
+    if b = got[i]: parts[i] = b.value.n
+  for x in parts: tot += x
+  out += " {tot}"
+  let held = nest(9)
+  let fs = [own fn(d: Int) => (held?.value?.n else d)]
+  out += " {fs[0](4)}"
+  var w = Holder(nest(3))
+  if var x = w.h: x = share(Big(77, [], {}))
+  out += " {get(w)}"
+  w.h = nil
+  if var x = w.h: x = share(Big(78, [], {}))
+  out += " {get(w)}"
+  for i in 0..got.len:
+    if i % 2 == 0: got[i] = nil
+  got.truncate(4)
+  out += " {count_set(got)}"
+  print(out)

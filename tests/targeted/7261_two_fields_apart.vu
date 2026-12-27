@@ -1,0 +1,52 @@
+# attack: different fields of one struct in one call: & beside a read, two &s, a method, nested fields, a function value, an own copy
+# expect: output 3 6 cab|12 5 2|ab7 ab|k1k2 2|9 4
+type Shelf:
+  rows: [Int]
+  tags: [Str]
+  label: Str
+
+type Ledger:
+  items: [Int]
+  names: {Str: Int}
+  title: Str
+
+type Shop:
+  shelf: Shelf
+  ledger: Ledger
+  spare: Shelf
+  count: Int
+
+fn stock(var s: Shelf, l: Ledger, extra: Int):
+  for x in l.items: s.rows.push(x * 2 + extra)
+  s.label = l.title + s.label
+
+fn trade(var a: Shelf, var b: Ledger):
+  b.items.push(a.rows.len)
+  a.rows.push(b.items.len * 4)
+
+fn tag(var s: Shelf, own t: Str, l: Ledger):
+  s.tags.push(t + "7")
+  s.tags.push(l.title + "")
+
+fn keys(var tags: [Str], names: {Str: Int}):
+  for k, _ in names: tags.push(k + "")
+
+fn fill(var p: Shop):
+  stock(&p.shelf, p.ledger, p.count)
+  p.spare.stock(p.ledger, 1)
+  trade(&p.shelf, &p.ledger)
+
+fn main():
+  var p = Shop(Shelf([], [], "b"), Ledger([1, 2], {"k1": 1, "k2": 2}, "ca"), Shelf([], [], ""), 0)
+  fill(&p)
+  let one = "{p.shelf.rows.len} {p.ledger.items.len * 2} {p.shelf.label}"
+  let f: fn(var Shelf, var Ledger) = trade
+  f(&p.shelf, &p.ledger)
+  let two = "{p.shelf.rows[2]} {p.spare.rows[1]} {p.ledger.items[2]}"
+  p.ledger.title = "ab"
+  tag(&p.shelf, p.ledger.title, p.ledger)
+  let three = p.shelf.tags[0] + " " + p.shelf.tags[1]
+  keys(&p.spare.tags, p.ledger.names)
+  let four = p.spare.tags[0] + p.spare.tags[1] + " {p.spare.tags.len}"
+  trade(&p.spare, &p.ledger)
+  print(one + "|" + two + "|" + three + "|" + four + "|{p.shelf.rows.len + p.ledger.items.len} {p.shelf.rows.len}")
