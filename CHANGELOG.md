@@ -39,6 +39,7 @@ check: with `VU_X64_OBJECT=both` each program is built both ways and every secti
   object file. Lowering it to ARM64 text and assembling that took 54 s.
 - The checked tree that front.vu hands to emit.vu holds only what a node has: 62 MB instead of 122 for the same
   program, and the same assembly comes out of it.
+- `VU_X64_OBJECT=both sweep.py tests`: 2,139 programs built both ways, no section that differs and none wrong.
 
 ## The direct backend takes most of the language
 
