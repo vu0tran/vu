@@ -2,37 +2,43 @@
 
 ## Start here
 
-**2026-12-27:** the figures below were measured without overflow checks, on programs the backend was tuned
-for. With the checks the 33 programs' median is 86%, and 142 others are at 47% (RESULTS.md, first section).
-Run `python3 sweep.py tests` after a change to the emitter (3 minutes on 2 cores; it takes several GB): one
-program is wrong there now, and a new one is a bug. `sh compile.sh FILE.vu -o OUT` builds any program.
+The backend compiles any Vu program (`sh compile.sh FILE.vu -o OUT`) or says what in it it can't do. The main
+targets are ARM64: Graviton and Macs. Limits: vknip on pdf-lib at 80% of LLVM's speed or more, and its cold
+build under 7.5 s. Both hold everywhere measured; **the Mac's cold build only just**.
 
-Next, by what they'd give: (1) the optimizations the LLVM path decides while it writes C, moved to a step
-both backends share, as the index for repeated searches was (`searches` in front.vu). Not the range proofs: tried, see RESULTS.md; (2) the most frequent refusals `sweep.py` lists.
+Measured on 2026-12-27 at 5217e3e3 (Graviton4, a c8g.xlarge with nothing else running) and 80e12a2f (GitHub's
+M1 runner). The two differ only in how a Mac loads large constants. All with overflow and range checks on,
+which earlier figures were without: compare nothing with a figure from before that day.
 
-The main targets are ARM64: Graviton and Macs (Apple silicon). vknip on pdf-lib is over its target, 80%
-of LLVM or more, on every machine measured, and the median of 33 other programs is 91% on Graviton4.
-**What's left: the Mac's cold build**, which was over its 7.5 s limit when last measured, and the
-programs far behind (below).
+| | Graviton4 | Apple M1 |
+|---|---|---|
+| dev.py test, vknip's check.py | all match | all match |
+| vknip, pdf-lib, of LLVM | 88.4% | 90.4% |
+| vknip, 1,002 files, of LLVM | 112.8% | 164.2% |
+| cold vknip build | 2.9 s | 7.1 s (4.1 s of it Apple's assembler) |
+| 33 programs of dev.py, median of LLVM | 85% (86 and 88% in two runs before) | 71% |
+| the same, geometric mean | 72% | 54% |
+| 164 other benchmarks (sweep.py bench), median | 55% | not run |
+| the same, geometric mean | 40% | not run |
 
-Measured on 2026-12-26. Graviton4 is a c8g.xlarge with nothing else running, at commit e2983393. The other
-two are GitHub's runners and older: Neoverse V3 at e65cfe78, before the round that took the median from
-69% to 91%, and the M1 at 2bdb5d47, before the one before that (no Mac runner was free since).
+**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: 1,649 right, 599 refused, 1
+wrong (326_net_par: os.sleep() in a par loop isn't stopped) of 2,249. A second wrong one is a new bug. It takes
+several GB: JOBS=2 on a small machine. design/hof2 runs out of memory (closures are never freed).
 
-| | Graviton4 (Neoverse V2) | Neoverse V3 | Apple M1, older commit |
-|---|---|---|---|
-| dev.py test, fuzz.py, check.py | all match | all match | all match |
-| vknip, pdf-lib, of LLVM | 88.6% (was 83.1%) | 84.3% (was 80.3%) | 84.9% |
-| vknip, 1,002 files, of LLVM | 113.2% (was 100.9%) | 105.4% (was 93.5%) | 103.6% |
-| cold vknip build | about 3.0 s (RESULTS.md) | 3.0 s | **8.4 to 8.8 s** |
-| 33 other programs, median of LLVM | 91% (was 46%) | 73% (was 43%) | 32% |
-| memory, geometric mean, of LLVM's | 1.5x | 1.6x | 2.6x |
+**What to do next**, by what it would give:
 
-Merged with main at c2a92d4f, against that LLVM path, at d93c8ecd: 87.0%, 113.8% and a median of 71%.
-
-**Not known:** anything about a Mac since 2bdb5d47: tests, speed, or whether allocating registers on every
-core brings its cold build back under 7.5 s. On a Mac: `sh front.sh`, `python3 dev.py test`, then
-`VU_X64_TIME=1 sh build.sh /tmp/vknip`, which says when each step was done.
+1. Optimizations the LLVM path decides while it writes C. Moved to the checked tree, both backends have them, as
+   with the index for repeated searches (`searches` in front.vu runs c4_stmt.vu's own analysis on the finished
+   tree and marks loops; emit.vu acts on the marks). The next ones, with the programs that show them:
+   a pure call repeated in a loop (round4/pure_hoist), split pieces counted or picked without a list
+   (auto/split_count, cold/split_tag), bytes skipped 16 at a time (scan/findbyte, rtscan/strs), a set used only
+   for its size (intent/distinct), searches for a text's start or end (auto/path_lookup).
+   Not the range proofs: tried, they took out no check (RESULTS.md).
+2. What's refused most: from_json and to_json without std/json imported, trees of unordered loops, sort(key:),
+   spans__pack, copy. `sweep.py tests` lists them.
+3. Searches by two fields at once: collection_paths/join is at 2%. The analysis finds them (column2 in LixM,
+   c4_stmt.vu), `searches` leaves them out, and dxindex has keys of one field only.
+4. The Mac: assembling is over half of its cold build.
 
 On an ARM64 Linux machine (Graviton), everything runs natively:
 
@@ -129,12 +135,19 @@ What to try next. The figures are Graviton4's, of LLVM:
 4. Texts: their headers are blocks of their own, LLVM's lie in the list. deps 76% (a cache miss more for
    each name), logstats 57%, strings 55%, calc 68% (small texts made and freed in a loop).
 5. Vector loops: sum 33%, hof 49%. This backend has none.
-6. collection_paths/join is at 2%: stock vuc builds an index for the inner loop. That decision is made
-   while C is written; made on the checked tree, both backends would have it. The same goes for the
-   rule wraps() in emit.vu ((i + 1) % n in for i in 0..n), which took grid from 63% to 123%.
+6. The rule wraps() in emit.vu ((i + 1) % n in for i in 0..n) took grid from 63% to 123%: the LLVM path
+   may want it too.
 
 Things that cost time to find:
 
+* front.vu runs the checker without the passes that copy loops for C, so facts found there (lt_facts, lix_*) have
+  to be asked for: front.sh patches a private copy of the checker with awk, and stops if a line it looks for
+  has gone.
+* The checker leaves markers on the tree (op "droplast" on a loop, say). One that's ignored gives a wrong
+  program, not an error: refuse what isn't known.
+* A Mac's assembler puts the numbers of `ldr x,=N` behind the whole file, too far away in vknip. `clang -target
+  arm64-apple-macos13 -c` on the output of `arm64 --macos` finds that on any machine.
+* A plain Int literal can have the type Float (`let x: Float = 1`).
 * A failed check aborts. With core dumps going to a pipe, the kernel wrote out the whole 64 GB
   reservation: 38 s to stop, which looked like a hang. dxinit leaves it out of dumps (MADV_DONTDUMP).
 * A C function that returns a struct gives its address back in rax on x86-64, but not on ARM64.
