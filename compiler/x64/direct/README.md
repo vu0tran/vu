@@ -80,7 +80,7 @@ for this source tree. It is not a general-purpose replacement for vuc.
 build.sh lists vknip's three C dependencies explicitly; compile.sh takes a program's own from its extern
 blocks. The emitter has its own pointer-based value representation.
 
-`python3 sweep.py tests` runs the repository's own tests (tests/targeted and tests/modules) through it: on 2026-12-27, of 2,296 programs, 2,257 were right, 39
+`python3 sweep.py tests` runs the repository's own tests (tests/targeted and tests/modules) through it: on 2026-12-27, of 2,296 programs, 2,269 were right, 27
 were refused and none was compiled wrongly (ARM64 macOS; x86-64 not run since this grew).
 A refusal names what it can't do and stops the build. That sweep is only as good as the tests: a program can
 still be compiled wrongly.
@@ -88,7 +88,7 @@ still be compiled wrongly.
 Integer overflow, shifts past 63, a Byte or Int32 that doesn't fit, a Float too large for an Int, missing
 keys and indexes stop the program, as in vuc's builds, but the message doesn't say which it was or where.
 Among what's refused: Shared's unique() (handles aren't counted here), TLS, a connection where nothing would close it
-(in a list, a map, a channel, an enum, a closure or a generic type), `if` with several bindings, and unordered loops' packed spans. C that gets a Str it
+(in a list, a map, a channel, an enum, a closure or a generic type; std's http needs both), `if` with several bindings, and unordered loops' packed spans. C that gets a Str it
 keeps (`own Str`), a list it changes other than numbers' and bytes', or more than eight Floats is refused too.
 A handle of C's (a type in an extern block) isn't freed when its variable ends, so what its drop function does
 doesn't happen. par loops run on one thread.

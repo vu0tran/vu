@@ -52,7 +52,8 @@ Net without TLS: listen, accept, connect, recv, send, resolve, peer, port, `net.
 or a listener, also one in a field of a struct, closes where its owner ends: at a block's end, a return, a failure,
 an assignment. The checker says where one moves (its own move_place), so the two can't disagree on it. Where the
 backend can't be sure that exactly one place closes it, it refuses: in lists, maps, channels, enums, closures and
-generic functions. fs.rename() is new too.
+generic functions. So std's http is refused still: it knows TLS, and its client keeps connections in a list.
+fs.rename() is new too. `sweep.py tests` on an M-series Mac: of 2,296 programs 2,269 right, 27 refused, none wrong.
 
 - **A silent wrong answer, mended**: `[Like()] * 3`, of a plain struct, held the same struct three times: a change to
   one was seen in all, and overwriting one freed what the others still used. fuzz.py makes such lists now.
