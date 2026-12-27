@@ -239,6 +239,14 @@ out2=$($VU check --checks targeted/1392_nl_kept_as_list.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'is kept narrow: 1, 2, 4 or 8 bytes an element')" -eq 12 ] && echo "$out" | grep -q '(e is kept narrow' && ! echo "$out2" | grep -q 'kept narrow'
 check "check --checks: notes the loops that read [Int]s kept narrow (none for lists used as lists)" $? "rc=$rc out=[$out] out2=[$out2]"
 
+# a list walked by a loop worth threads isn't kept narrow, which would keep the loop on one thread
+# (1776: 15 times the CPU time, as its calls' shared cache serves only threads): each such loop of 1776
+# and 7056 has its chunks go to the pool, and only b, which a cheap sum walks, is kept narrow
+out=$($VU check --checks targeted/1776_narrow_vs_threads.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/7056_narrow_fixed_vs_threads.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'its chunks go to the pool')" -eq 1 ] && ! echo "$out" | grep -q 'kept narrow' && [ "$(echo "$out2" | grep -c 'its chunks go to the pool')" -eq 4 ] && [ "$(echo "$out2" | grep 'kept narrow' | sed 's/^ *(//; s/ is kept.*//')" = b ]
+check "check --checks: a list walked by loops worth threads isn't kept narrow" $? "rc=$rc out=[$out] out2=[$out2]"
+
 # --checks says which loops skip the passes that only step their counter 16 at a time (c4d_scan.vu):
 # the four scans in 1610 (a while, a for, one of three bytes, a skip in a set), not their references
 # (whose tests call a function), and none of 1621's loops, which all call one

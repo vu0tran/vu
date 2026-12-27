@@ -79,7 +79,7 @@ On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. The
 bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
 that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
 
-## Compiler fix: colliding node ids
+## Compiler fixes: colliding node ids, narrow lists against threads
 
 - **Two checkers gave the same ids.** The struct-of-arrays rewrite checks and generates the program a
   second time, and what it generates from keeps nodes, and ids, of the first time: a generic function
@@ -93,6 +93,16 @@ that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
   20 lines.
 - The rewrite's own nodes had ranges (-2^40 and -2^41 down) that the parallel build's parts also use.
   Now one count goes on through both checkers and the rewrite, always down.
+- **A list walked by a loop worth threads is not kept narrow** (`for v in xs: t += cost(v)`). Since
+  the fixed widths (`7bb655fd1`, merged in #209) an `[Int]` whose values are proven to fit fewer bytes
+  was, whatever the loop did. The parallel form takes pieces of the list, which only an ordinary one
+  has, so the loop stayed on one thread, and lost the cache of `cost`'s results that threads share:
+  `tests/targeted/1776` took 4.16 s of CPU time and 9,711M instructions, now 0.27 s and 682M. Its
+  output was right all along, so the check is in `run_cli.sh` (`--checks` names the form picked).
+- The widths' gains stay: a walk whose own passes are cheap keeps its list narrow
+  (`bench/round4/narrow_lists/sum.vu` 1,191M instructions before and after; a first version, which
+  asked whether anything in the outer loop was work, made it 5,935M). Of 301 programs in `bench` and
+  `examples`, none has different C; of 2,673 tests and tools, 20 do.
 
 ## CI: what a run spent that wasn't tests
 
