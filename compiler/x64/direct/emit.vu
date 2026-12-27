@@ -918,7 +918,7 @@ fn bytes_at(var b:B,s:Str,at:Int):
 # wait for the length the last one stored.) Room for a number is 8 bytes: a longer one goes the slow way.
 fn cat_all(g:Info,var b:B,p:Str,e:N):
   var ps:[N]=[]
-  if not pieces(g,b,e,&ps) or ps.len<2 or ps.len>24 or (impure(e) and not counts_only(g,b,e)):
+  if not pieces(g,b,e,&ps) or (ps.len<2 and (b.br=="" or istext(ps[0]) or typ(g,b,ps[0])!="Str" or cuts(g,b,ps[0]))) or ps.len>24 or (impure(e) and not counts_only(g,b,e)):
     cat(g,&b,p,e)
     return
   var slots:[Str]=[]
