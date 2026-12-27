@@ -25,7 +25,7 @@ Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples wer
   | 5,000,000 (Intel: 4,000,000) | 163 -> 131 | 252 -> 160 |
 
   When half the keys aren't there: 13.6% and 27% faster at the biggest size, 4.7% slower at 5,000 keys on
-  Graviton4 and the same on Intel. vtsc on that input, one thread: 2.3% less CPU.
+  Graviton4 and the same on Intel. vtsc on that input, one thread: 2.4% less CPU.
 - **Blocks of 4 MB and more ask Linux for huge pages** (`VU_HUGE`: lists, maps' tables, long strings, sort and
   join buffers). Filling one takes far fewer page faults, and reading it at random misses less in the
   processor's table of pages. With the fetch above, wall ms, medians, and page faults:
