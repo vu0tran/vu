@@ -55,6 +55,13 @@ type S:
   one: In
   op: Op
 
+fn ix(k: Int) -> Int:
+  let z = k & 1
+  return z
+fn up(k: Int) -> Int:
+  var z = k & 255
+  z += 1
+  return z
 fn mkev(k: Int) -> Ev:
   if k & 3 == 0: return Zero if k & 4 == 0 else At(Row(k, 1), k)
   return Num(k) if k & 3 == 1 else Pair(k, k + 1)
@@ -154,6 +161,8 @@ class Gen:
         k = self.r.random()
         if full and k < .7: return self.r.choice(full)
         if self.idx and k < .75: return self.r.choice(self.idx)
+        c = [n for n, t, w in self.vars if t == "Int"]
+        if c and k < .82: return f"ix({self.r.choice(c)})"
         if k < .97: return str(self.r.choice([0, 0, 1]))
         if k < .98: return "2"
         c = [n for n, t, w in self.vars if t == "Int"]
@@ -267,8 +276,8 @@ class Gen:
     def look(self, pad, o, t, change):
         x, out = self.new("x"), []
         read = {"In?": f"{x}.k + {x}.ys.len + {x}.rs[1].n", "Row?": f"{x}.id - {x}.n", "Int?": x, "[Int]?": f"{x}[0] + {x}.len", "Str?": f"{x}.len"}[t]
-        write = {"In?": [f"{x}.k += 1", f"{x}.ys = [7] * 3", f"{x}.rs[0].n = 6", f"{x}.rs = [Row(2, 3)] * 2"], "Row?": [f"{x}.n += 1", f"{x} = Row(8, 9)"],
-                 "Int?": [f"{x} += 1"], "[Int]?": [f"{x}[1] += 2", f"{x}.push(3)", f"{x} = [6] * 2"], "Str?": [f'{x} += "q"']}[t]
+        write = {"In?": [f"{x}.k += 1", f"{x}.k = up({x}.k)", f"{x}.ys = [7] * 3", f"{x}.rs[0].n = 6", f"{x}.rs = [Row(2, 3)] * 2"], "Row?": [f"{x}.n += 1", f"{x} = Row(8, 9)"],
+                 "Int?": [f"{x} += 1", f"{x} = up({x})", f"{x} += up({x})", f"{x} = {self.int(1)}"], "[Int]?": [f"{x}[1] += 2", f"{x}.push(3)", f"{x} = [6] * 2"], "Str?": [f'{x} += "q"']}[t]
         out.append(f"{pad}if {'var ' if change else ''}{x} = {o}:")
         if change: out.append(f"{pad}  {self.r.choice(write)}")
         return out + [f"{pad}  {self.mix(read)}"]

@@ -28,6 +28,9 @@ Three more, about what a statement computes: the default in `m.get(k, d)` was on
 missing, so what it printed or where it stops was lost; `f().get(k, d)` called `f` twice; and so did
 `xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
 
+And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
+was expanded, so a later change of the element changed `d`.
+
 ## CI: a merge asks for the whole gate itself
 
 The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule

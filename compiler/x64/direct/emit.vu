@@ -2524,8 +2524,18 @@ fn expand(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int]):
   swap(&b.texts,&texts)
   swap(&b.dead,&dead)
   swap(&b.moves,&moves)
+  # (and what the statement of the caller this stands in was told)
+  let copied=b.copied
+  b.copied=false
+  let grows=b.grows
+  b.grows=false
+  var tuples:[Str]=[]
+  swap(&b.tuples,&tuples)
   begin_texts(g,&b,f)
   stmt(g,&b,f.c[1])
+  b.copied=copied
+  b.grows=grows
+  swap(&b.tuples,&tuples)
   swap(&b.texts,&texts)
   swap(&b.dead,&dead)
   swap(&b.moves,&moves)
