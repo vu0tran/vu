@@ -7,6 +7,25 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Extern calls in a loop moved out of its function
+
+`vu build` gave C that didn't compile ("use of undeclared identifier 'vu_inpar'") for a function with a loop like
+
+```
+for t in tabs:
+  if web(t.url):
+    let site = window_name(ffi, t.url)
+    names[t.id] = site + ""
+    if site not in shown: shown.push(site)
+```
+
+The compiler moves such a loop's general version, which seldom runs, into a function of its own. A function that
+calls C asks once, at its start, whether it runs inside a par loop, and the function made for the loop didn't
+ask. Now it does, and where no par loop can reach it the question is left out, as elsewhere.
+
+Tests: `tests/ffi/116_loop_moved_out`, which the compiler before this can't build, and `117_moved_loop_in_par`: the
+same function called from a par loop still stops the program with the message. One round; nothing else found.
+
 ## Comprehensions over a list whose scans are kept
 
 `let ids = [r.id for r in s.rows if r.id > n]`, with no type written, was refused by `vu build` ("can't tell the
@@ -154,15 +173,18 @@ geometric mean 82% (83 and 78%). vknip: 87.9% on pdf-lib, 106% on 1,002 files, c
 than twice what LLVM's builds do.
 
 - Slower: mem/recs, 88% to 47%. It frees its memory now (210 to 79 MB, LLVM's build 60), and that costs time.
-- Found on the way, all older than this: an error that left main was silent (exit code and all), a literal like
-  4503599627370497.5 was rounded wrongly by GNU's assembler, the scientific format wrote NaN's sign, and `line.split(",")` had the
+- Found on the way, both older than this: an error that left main was silent (exit code and all), and `line.split(",")` had the
   type of the program's own `split` when it had one.
 - One mistake got past the tests, the sweep and the fuzzers: vknip crashed on pdf-lib, and the timing showed it as 8 times faster
   than LLVM's. A region's freed blocks went to the lists of the whole program. paired.py now compares the reports before it times
   anything.
-- Checks: 178 of 178 tests, on x86-64 and as ARM64 under qemu (177 of them on Graviton4); `sweep.py tests`, of 2,321 programs 2,104
-  right, 217 refused, none wrong; about 300 random programs of the new `fuzz_loops.py` and the older fuzzers, none different.
-- Not run: a Mac, the full gate.
+- Merged with the Mac object files written without an assembler, no program would have been built on a Mac: macho.vu didn't know
+  the instructions that take two numbers at a time. It does now, and `macho_check.py` compares it with clang's assembler where
+  there is no Mac: 416 programs of cases/ and bench/ give the same object files (32 more aren't compiled).
+- Checks: 181 of 181 tests, on x86-64 and as ARM64 under qemu (177 on Graviton4, before that merge); `sweep.py tests`, of 2,321
+  programs 2,104 right, 217 refused, none wrong; about 300 random programs of the new `fuzz_loops.py` and the older fuzzers, none
+  different.
+- Not run: vknip and the benchmarks on a Mac, the full gate.
 
 ## The direct backend: six more optimizations the LLVM path has
 
@@ -176,6 +198,7 @@ no list, a set asked only for its size is counted, and a loop that looks for one
 - Attack rounds: 580 random programs against stock vuc, none different. The first byte-skipping version was up to
   15 times slower on short fields; timing every length found it, and it was redone.
 - Not run: a Mac, the full gate. Details: `compiler/x64/direct/RESULTS.md`.
+
 ## from_json passes over fields a type doesn't have
 
 A service seldom uses every field its clients send. In the order benchmark's items two of six (`name`, `tags`) aren't
@@ -210,6 +233,13 @@ them) and enums of plain data are copied when they are stored. In seven places t
 The first four were silent: programs built with this backend before should be built again. Two were found by a large program, two by hand, three by `fuzz.py`, which now makes optional fields, values
 swapped out of them, both arms of a conditional, one struct stored in several places, repeated lists and enums:
 31 of its first 895 programs differed from vuc, none of the 1,351 after the mends.
+
+Three more, about what a statement computes: the default in `m.get(k, d)` was only computed when the key is
+missing, so what it printed or where it stops was lost; `f().get(k, d)` called `f` twice; and so did
+`xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
+
+And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
+was expanded, so a later change of the element changed `d`.
 
 ## CI: a merge asks for the whole gate itself
 
@@ -333,6 +363,18 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## The direct backend on a Mac: object files without the assembler
+
+Most of the time a large program took on a Mac went into the system's assembler. `arm64 --object` encodes the
+instructions itself and writes the Mach-O file (compiler/x64/direct/macho.vu). The text way stays, and is the
+check: with `VU_X64_OBJECT=both` each program is built both ways and every section compared.
+
+- A program of 59.6 MB of x86-64 assembly, on an M-series Mac: 1.0 s of processor time from that text to the
+  object file. Lowering it to ARM64 text and assembling that took 54 s.
+- The checked tree that front.vu hands to emit.vu holds only what a node has: 62 MB instead of 122 for the same
+  program, and the same assembly comes out of it.
+- `VU_X64_OBJECT=both sweep.py tests`: 2,139 programs built both ways, no section that differs and none wrong.
 
 ## copy() of a map with Int keys and Shared values
 

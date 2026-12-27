@@ -7,7 +7,7 @@ targets are ARM64: Graviton and Macs. Limits: vknip on pdf-lib at 80% of LLVM's 
 build under 7.5 s. Both hold everywhere measured; **the Mac's cold build only just**.
 
 Measured on 2026-12-27 at 81fcc88c on Graviton4 (a c8g.xlarge with nothing else running), and at 80e12a2f on GitHub's M1
-runner: the Mac hasn't been run since. All with overflow and range checks on.
+runner: the Mac hasn't been timed since. All with overflow and range checks on.
 
 | | Graviton4 | Apple M1 (older) |
 |---|---|---|
@@ -155,6 +155,12 @@ it instruction by instruction, the prelude too. Its header has the register map.
   (a struct result's address goes in x8). `polish` is the peephole pass over the ARM64 text.
 * macOS (runtime.sh, build.sh, dev.py): no --wrap or objcopy there, so runtime.sh edits the C
   runtime's assembly: static functions become visible, malloc's family is pointed at the prelude's.
+* A Mac's object file is written without the assembler: `arm64 IN.s --macos --object OUT.o`
+  ([macho.vu](macho.vu)) encodes the lines arm64.vu has made and writes the Mach-O file. What it doesn't know
+  it names and stops. Without --object: the text, as before, to read or to give to `cc -c`.
+* dev.py's VU_X64_OBJECT: `own` (the default on a Mac), `text`, or `both`: both ways, and every section of the
+  object files and of the linked programs compared, byte for byte. sweep.py counts a difference as wrong. Run it
+  that way after a change to macho.vu or a new instruction in emit.vu. Without a Mac: `python3 macho_check.py` (needs clang).
 
 What to try next. The figures are Graviton4's, of LLVM:
 
@@ -167,6 +173,10 @@ What to try next. The figures are Graviton4's, of LLVM:
 5. Vector loops: sum 33%, hof 49%. This backend has none.
 6. The rule wraps() in emit.vu ((i + 1) % n in for i in 0..n) took grid from 63% to 123%: the LLVM path
    may want it too.
+
+The checked tree (front.vu writes it, emit.vu's parse reads it) has a line for a node: how many children, its
+kind, line and number, then a letter and a value for each field that isn't empty (tree_line in front.vu lists
+them). `front` and `emit` must be of one version.
 
 Things that cost time to find:
 

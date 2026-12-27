@@ -20,6 +20,8 @@
 # multiple of that. "call sret:f" is a call of a C function that returns a struct in memory: its
 # address is the first argument on x86-64 and x8 here.
 
+import macho
+
 type L:
   since: Int = 0  # where in out the function's first check since the last failures() is
   out: [Str] = []
@@ -1123,11 +1125,15 @@ fn main(fs: Fs) throws:
   for i in 1..av.len: words.push(av[i] + "")
   var parts = 0
   var to = ""
-  if words.len >= 4 and words[words.len - 3] == "--parts":
+  var made = ""
+  if words.len == 4 and words[1] == "--macos" and words[2] == "--object":
+    made = words.pop()
+    words.pop()
+  elif words.len >= 4 and words[words.len - 3] == "--parts":
     to = words.pop()
     parts = int(words.pop()) else 0
     words.pop()
-  if words.len != 1 and not (words.len == 2 and words[1] == "--macos") or (to != "" and parts < 1): fail "usage: arm64 input.s [--macos] [--parts N OUT]"
+  if words.len != 1 and not (words.len == 2 and words[1] == "--macos") or (to != "" and parts < 1): fail "usage: arm64 input.s [--macos] [--parts N OUT | --object OUT.o]"
   let src = fs.read(words[0])?
   var l = L()
   l.regs = registers()
@@ -1154,6 +1160,9 @@ fn main(fs: Fs) throws:
   # (where loops jump back to)
   for i in 0..l.out.len:
     if l.out[i].startswith(".LD") and (l.out[i].endswith("rb:\n") or (l.out[i].endswith("r:\n") and not l.out[after(l.out, i)].startswith(" b.hs "))): l.out[i] = ".p2align 5\n" + l.out[i]
+  if made != "":
+    fs.write(made, macho.object(l.out))?
+    return
   if to != "":
     write_parts(fs, l, to, parts)?
     return
