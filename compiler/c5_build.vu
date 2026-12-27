@@ -8778,6 +8778,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     for it in items:
       if it.k == "fn": kp_look(it, &knames, &kids)
     g.kp_on = knames.len > 0
+    g.kp_nokey = os.env("VU_KEEP_KEYS") == "off"
     g.kp_names = knames
     g.kp_ids = kids
   g.par_omp = par_omp

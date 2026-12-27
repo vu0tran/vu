@@ -25,16 +25,25 @@
 # A sum's blocks are used only when no order of its additions can overflow; Float sums aren't kept, as
 # their order counts.
 #
+# A search by key (for e in w.items: if e.name == name: ...), where the key is another each time, keeps
+# something else: for each block, bits that the hashes of its elements' keys set (rt/kept.c), so a
+# search skips the blocks that can't hold its key. The key is a variable of Int or Str, or a field of a
+# struct in one, that the loop doesn't change. Only the comparison decides what is skipped, so what
+# else the test says (and ...) may be anything: it isn't evaluated for an element whose key differs in
+# the loop as written either. What stands before the comparison must be such that skipping it can't be
+# seen, as for the other tests. The loop may count too: for i, e in w.items.
+#
 # When it pays is found out as the program runs (vu_kp_begin in rt/kept.c, which only a program with
 # a kept scan has in its C): nothing is allocated
 # until scans of a list have read about four times its length, and a scan that finds more than a
 # quarter of its blocks marked is turned off, for longer each time.
 
 const KP_SITES = 16
+const KP_KEYED = 256       # the shortest list searched by key through its blocks (the others: kp_least)
 
 type KpScan:
   ok: Bool
-  kind: Str = ""       # skip, sum, max, min
+  kind: Str = ""       # skip, sum, max, min, key
   each: Bool = false
   iv: Str = ""         # the loop's variable
   recv: [Node] = []    # the struct whose field it is (one node)
@@ -46,6 +55,9 @@ type KpScan:
   acc: Str = ""
   keys: [Str] = []
   kids_: [Node] = []   # the names' nodes, for their types
+  ix: Str = ""         # (a search by key) the counter's name, in for i, e in ...
+  elem: [Node] = []    # the element's key
+  want: [Node] = []    # the one searched for
 
 type KpMut:
   how: Str             # at, push, all
@@ -67,6 +79,7 @@ type Kp:
   ety: {Int: Str} = {}           # what the struct-of-arrays rewrite, made after this one, knows of nodes
   nid: Int = 0
   nv: Int = 0
+  nokey: Bool = false            # (VU_KEEP_KEYS=off: searches by key as written)
   edit: Bool = false             # rewriting (else only looking for what rules a field out)
   made: Int = 0
 
@@ -130,6 +143,10 @@ fn kp_sets(e: Node, name: Str) -> Bool:
   for c in e.kids:
     if kp_sets(c, name): return true
   return false
+
+# (or changes in any other way that shows in it: a call of a method on it, a function value that has it)
+fn kp_alters(body: Node, name: Str) -> Bool:
+  return kp_sets(body, name) or kp_sets_deep(body, name)
 
 fn kp_and(e: Node, var out: [Node]):
   if e.k == "bin" and e.op == "and" and e.kids.len == 2:
@@ -237,7 +254,7 @@ fn kp_match(n: Node) -> KpScan:
         let tc = copy_node(t.cond[0])
         ok = kp_shape(&t, tc)
       for ky in t.keys:
-        if kp_sets(st.kids[1], ky): ok = false
+        if kp_alters(st.kids[1], ky): ok = false
       if ok and root_name_node(s.recv[0]) != m:
         t.val.push(copy_node(c.kids[1 - side]))
         return t
@@ -247,8 +264,93 @@ fn kp_match(n: Node) -> KpScan:
   if not kp_shape(&s, test): return no
   if not kp_any_read(s, test): return no
   for ky in s.keys:
-    if kp_sets(st.kids[1], ky): return no
+    if kp_alters(st.kids[1], ky): return no
   s.cond.push(test)
+  return s
+
+# The search by key loop n is, by its shape: if E == K [and others]: anything, E of the element, K not
+fn kp_match_key(n: Node) -> KpScan:
+  let no = KpScan(false)
+  if n.is_par or n.flag or n.flag2 or n.op != "" or n.name == "" or n.name == "_": return no
+  var s = KpScan(true)
+  s.kind = "key"
+  s.iv = n.name + ""
+  var lst = blank_node()
+  var body = blank_node()
+  if n.k == "each" and n.kids.len == 2:
+    s.each = true
+    if n.name2 != "":
+      # (for i, e in xs: the counter comes first)
+      if n.name2 == "_" or n.name2 == n.name: return no
+      s.ix = n.name + ""
+      s.iv = n.name2 + ""
+    lst = copy_node(n.kids[0])
+    body = copy_node(n.kids[1])
+  elif n.k == "range" and n.kids.len == 3 and n.name2 == "":
+    if not lix_simple(n.kids[0]) or names_node(n.kids[0], s.iv) or names_node(n.kids[1], s.iv): return no
+    if n.kids[1].k != "field" or n.kids[1].name != "len" or n.kids[1].op != "" or n.kids[1].kids.len != 1: return no
+    lst = copy_node(n.kids[1].kids[0])
+    if n.kids[0].k != "int" and n.kids[0].k != "name": return no
+    s.lo.push(copy_node(n.kids[0]))
+    body = copy_node(n.kids[2])
+  else: return no
+  if lst.k != "field" or lst.op != "" or lst.kids.len != 1 or not kp_path(lst.kids[0]): return no
+  s.fld = lst.name + ""
+  s.recv.push(copy_node(lst.kids[0]))
+  let root = root_name_node(s.recv[0])
+  if body.k != "block" or body.kids.len != 1 or root == s.iv or root == s.ix: return no
+  if kp_has(body, ["lambda", "spawn", "fnstmt", "select", "compr"]): return no
+  let st = copy_node(body.kids[0])
+  if not kp_bare_if(st): return no
+  if s.ix != "" and kp_sets(body, s.ix): return no
+  if s.each and kp_sets(body, s.iv): return no
+  var terms: [Node] = []
+  kp_and(st.kids[0], &terms)
+  for c in terms:
+    if c.k == "bin" and c.op == "==" and c.kids.len == 2:
+      for side in 0..2:
+        if not kp_keyish(s, c.kids[side]) or not kp_wantish(s, c.kids[1 - side]): continue
+        let kr = root_name_node(c.kids[1 - side])
+        if kp_alters(body, kr): return no
+        s.elem.push(copy_node(c.kids[side]))
+        s.want.push(copy_node(c.kids[1 - side]))
+        s.cond.push(copy_node(c))
+        s.kids_.push(kp_root(c.kids[1 - side]))
+        return s
+    # (what comes before it: evaluated for every element by the loop as written, so nothing may show it)
+    var t = kp_empty(s)
+    if not kp_shape(&t, c): return no
+    if s.ix != "" and names_node(c, s.ix): return no
+  return no
+
+# (the element's own key: the element, or a field of it)
+fn kp_keyish(s: KpScan, e: Node) -> Bool:
+  return kp_reads(s, e) and not (e.k == "field" and e.name == "len")
+
+# (the key searched for: a variable or a field of one, not the loop's)
+fn kp_wantish(s: KpScan, e: Node) -> Bool:
+  if not kp_path(e) or kp_reads(s, e): return false
+  let r = root_name_node(e)
+  return r != s.iv and r != s.ix and not (e.k == "field" and e.name == "len")
+
+fn kp_root(e: Node) -> Node:
+  if e.k == "field": return kp_root(e.kids[0])
+  return copy_node(e)
+
+# The fields a path goes through, outermost last
+fn kp_way(e: Node) -> [Str]:
+  if e.k != "field": return []
+  var r = kp_way(e.kids[0])
+  r.push(e.name + "")
+  return r
+
+# What loop n is kept as. A search by key comes before a test that is kept for one value of its
+# variables at a time, but only for keys that can tell elements apart (Int and Str)
+fn kp_pick(g: G, k: Kp, n: Node) -> KpScan:
+  let s = kp_match(n)
+  if k.nokey or (s.ok and s.kind != "skip"): return s
+  let t = kp_match_key(n)
+  if t.ok and kp_typed(g, k, t) != "": return t
   return s
 
 fn kp_any_read(s: KpScan, e: Node) -> Bool:
@@ -285,6 +387,11 @@ fn kp_look(e: Node, var names: {Str: Bool}, var ids: {Int: Bool}):
         names[s.fld] = true
         for x in s.kids_: ids[x.id] = true
         for x in s.recv: ids[x.id] = true
+      let t = kp_match_key(n)
+      if t.ok:
+        names[t.fld] = true
+        for x in t.kids_: ids[x.id] = true
+        for x in t.recv: ids[x.id] = true
   for c in e.kids: kp_look(c, &names, &ids)
 
 # ---- types
@@ -334,6 +441,12 @@ fn kp_typed(g: G, k: Kp, s: KpScan) -> Str:
   let st = k.ty.get(s.recv[0].id, "")
   if not (st in k.flds) or not (s.fld in k.flds[st]): return ""
   let et = k.flds[st][s.fld] + ""
+  if s.kind == "key":
+    let a = kp_leaf_ty(g, et, kp_leaf(s, s.elem[0]))
+    let rt = k.ty.get(s.kids_[0].id, "")
+    if (a != "Int" and a != "Str") or rt == "" or rt == "!": return ""
+    let b = kp_leaf_ty(g, rt, kp_way(s.want[0]))
+    return st if a == b else ""
   if s.cond.len > 0 and kp_term(g, s, s.cond[0], et, k.ty) != "Bool": return ""
   if s.val.len > 0 and kp_term(g, s, s.val[0], et, k.ty) != "Int": return ""
   return st
@@ -576,6 +689,8 @@ fn kp_scans(k: Kp, e: Node) -> Bool:
     if w.k == "each" or w.k == "range":
       let s = kp_match(w)
       if s.ok and s.fld in k.names: return true
+      let t = kp_match_key(w)
+      if t.ok and t.fld in k.names and not k.nokey: return true
   for c in e.kids:
     if kp_scans(k, c): return true
   return false
@@ -672,7 +787,7 @@ fn kp_head_calls(k: Kp, e: Node, root: Str) -> Int:
 
 # Loop n as a kept scan, in place of st (n itself, or the wrapper around it)
 fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
-  let s = kp_match(n)
+  let s = kp_pick(g, k, n)
   if not s.ok: return false
   let sn = kp_typed(g, k, s)
   if sn == "": return false
@@ -727,7 +842,8 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     tr.flag = true
     tr.v = "true"
     r.kids.push(tr)
-  if s.val.len > 0: r.kids.push(kp_new(&k, s.val[0], s.iv, [copy_node(el)]))
+  if s.kind == "key": r.kids.push(kp_new(&k, s.elem[0], s.iv, [copy_node(el)]))
+  elif s.val.len > 0: r.kids.push(kp_new(&k, s.val[0], s.iv, [copy_node(el)]))
   else: r.kids.push(kp_node(&k, "int", line))
   # (the loop as written, over $a..$b; a break leaves the blocks' loop too)
   # (marked before its nodes get new ids: the types are known by the old ones)
@@ -748,7 +864,9 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     rg.kids.push(kp_nm(&k, bv, line))
     let eb = copy_node(lp.kids[last])
     let at = kp_elem(&k, recv, s.fld, et, ci, line)
-    rg.kids.push(kp_new(&k, eb, s.iv, [at]))
+    let nb = kp_new(&k, eb, s.iv, [at])
+    if s.ix != "": rg.kids.push(kp_new(&k, nb, s.ix, [ci]))
+    else: rg.kids.push(nb)
     lp = rg
   elif s.each:
     var sl = kp_node(&k, "slice", line)
@@ -756,13 +874,25 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     sl.kids.push(kp_nm(&k, av, line))
     sl.kids.push(kp_nm(&k, bv, line))
     lp.kids[0] = sl
+    if s.ix != "":
+      # (the counter counts from the slice's start)
+      k.nv += 1
+      let cv = "$kpc{k.nv}"
+      lp.name = cv + ""
+      var ad = kp_node(&k, "bin", line)
+      ad.op = "+"
+      ad.kids.push(kp_nm(&k, av, line))
+      ad.kids.push(kp_nm(&k, cv, line))
+      let eb = copy_node(lp.kids[last])
+      lp.kids[last] = kp_new(&k, eb, s.ix, [ad])
   else:
     lp.kids[0] = kp_nm(&k, av, line)
     lp.kids[1] = kp_nm(&k, bv, line)
   var lb = kp_node(&k, "block", line)
   lb.kids.push(lp)
   r.kids.push(lb)
-  if s.acc != "": r.kids.push(kp_nm(&k, s.acc, line))
+  if s.kind == "key": r.kids.push(kp_new(&k, s.want[0], "", []))
+  elif s.acc != "": r.kids.push(kp_nm(&k, s.acc, line))
   else: r.kids.push(kp_node(&k, "int", line))
   var ll = kp_node(&k, "field", line)
   ll.name = "len"
@@ -851,6 +981,7 @@ fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var e
   var k = Kp()
   k.nid = low
   k.ty = ty
+  k.nokey = g.kp_nokey
   for it in items:
     if it.k == "fn": k.fns[it.name] = true
   for n, _ in g.fns: k.fns[n] = true
@@ -923,7 +1054,7 @@ fn kp_wants(g: G, var k: Kp, e: Node):
   if kp_loopish(e):
     let n = kp_written(e)
     if n.k == "each" or n.k == "range":
-      let s = kp_match(n)
+      let s = kp_pick(g, k, n)
       if s.ok:
         let sn = kp_typed(g, k, s)
         if sn != "": k.want[sn + "." + s.fld] = true
@@ -973,6 +1104,12 @@ fn kp_c(var g: G, e: Node, bad: Str) -> Str:
   let t = probe_type(&g, e)
   return "(" + value(&g, e, t).code + ")"
 
+# The hash of key e (an Int or a Str) in C
+fn kp_hash(var g: G, e: Node) -> Str:
+  if probe_type(&g, e) == "Int": return "vu_kp_hi(" + value(&g, e, "Int").code + ")"
+  let b = bw_begin(&g, e, "")
+  return "(uint64_t)" + bw_end(&g, e, b, "(int64_t)vu_kp_hs(&(" + b.code + "))", "Int").code
+
 fn kp_local(var g: G, name: Str, line: Int) -> Str:
   let c = tmp(&g)
   let v = new_var(&g, name, "Int", c, "local", true, false, line)
@@ -995,7 +1132,11 @@ fn s_kpscan(var g: G, n: Node) -> Bool:
       let t = g.vars[v].ty
       if t != "Int" and t != "Bool" and t != "Byte": fine = false
       else: keys.push("(int64_t)(" + value(&g, n.kids[i], t).code + ")")
-  if n.op != "skip":
+  let keyed = n.op == "key"
+  if keyed:
+    let kt = probe_type(&g, n.kids[6])
+    if kt != "Int" and kt != "Str": fine = false
+  elif n.op != "skip":
     let v = lookup(g, n.kids[6].name)
     if v < 0 or g.vars[v].ty != "Int" or not g.vars[v].mutable: fine = false
   if not fine:
@@ -1018,27 +1159,44 @@ fn s_kpscan(var g: G, n: Node) -> Bool:
   let ep = tmp(&g)
   let lc = value(&g, n.kids[2], "Int")
   emit(&g, "int64_t " + lo + " = " + lc.code + ", " + hi + " = " + len_ + "; uint32_t " + ep + " = 0;")
-  emit(&g, "bool " + on + " = " + lo + " >= 0 && " + hi + " - " + lo + " >= {g.kp_least} && vu_kp_begin(&" + w + ", " + site + ", {ns}, " + ("0" if n.op == "skip" else "1") + ", " + hi + ", " + hi + " - " + lo + ", " + join(keys, ", ") + ", &" + ep + ");")
+  let least = min(g.kp_least, KP_KEYED) if keyed else g.kp_least
+  var vals = "1"
+  if n.op == "skip": vals = "0"
+  if keyed: vals = "2"
+  emit(&g, "bool " + on + " = " + lo + " >= 0 && " + hi + " - " + lo + " >= {least} && vu_kp_begin(&" + w + ", " + site + ", {ns}, " + vals + ", " + hi + ", " + hi + " - " + lo + ", " + join(keys, ", ") + ", &" + ep + ");")
   let before = snapshot(g)
-  if n.op == "skip":
+  if n.op == "skip" or keyed:
     open(&g, "if (" + on + ") {{")
     let i = tmp(&g)
+    let kh = tmp(&g)
+    if keyed:
+      let hc = kp_hash(&g, n.kids[6])
+      emit(&g, "const uint64_t " + kh + " = " + hc + ";")
     open(&g, "for (int64_t " + i + " = " + lo + "; " + i + " < " + hi + " && !" + stop + "; ) {{")
     emit(&g, a + " = " + i + "; " + b + " = (" + i + " | 63) + 1; if (" + b + " > " + hi + ") " + b + " = " + hi + ";")
     open(&g, "if (!(" + i + " & 63) && " + i + " + 64 <= " + hi + ") {{")
     let bl = tmp(&g)
-    emit(&g, "int64_t " + bl + " = vu_kp_next(" + w + ", " + site + ", " + ep + ", " + i + " >> 6, " + hi + " >> 6);")
+    if keyed: emit(&g, "int64_t " + bl + " = vu_kp_seek(" + w + ", " + site + ", " + ep + ", " + kh + ", " + i + " >> 6, " + hi + " >> 6);")
+    else: emit(&g, "int64_t " + bl + " = vu_kp_next(" + w + ", " + site + ", " + ep + ", " + i + " >> 6, " + hi + " >> 6);")
     emit(&g, i + " = " + bl + " << 6; if (" + bl + " == " + hi + " >> 6) continue;")
     emit(&g, a + " = " + i + "; " + b + " = " + i + " + 64;")
     open(&g, "if (" + b + " <= " + len_ + " && vu_kp_dirty(" + w + ", " + site + ", " + ep + ", " + bl + ")) {{")
     let any = tmp(&g)
     let bad = tmp(&g)
     emit(&g, "bool " + any + " = false, " + bad + " = false;")
+    if keyed: emit(&g, "vu_kp_unkey(" + w + ", " + site + ", " + bl + ");")
     open(&g, "for (" + j + " = " + a + "; " + j + " < " + b + "; " + j + "++) {{")
-    let cc = kp_c(&g, n.kids[3], bad)
-    emit(&g, any + " |= " + cc + ";")
+    if keyed:
+      let eh = tmp(&g)
+      let hc = kp_hash(&g, n.kids[4])
+      emit(&g, "uint64_t " + eh + " = " + hc + "; vu_kp_key(" + w + ", " + site + ", " + bl + ", " + eh + ");")
+      emit(&g, any + " |= " + eh + " == " + kh + ";")
+    else:
+      let cc = kp_c(&g, n.kids[3], bad)
+      emit(&g, any + " |= " + cc + ";")
     close(&g)
-    emit(&g, "vu_kp_set(" + w + ", " + site + ", " + bl + ", " + any + " || " + bad + ");")
+    if keyed: emit(&g, "vu_kp_keyed(" + w + ", " + site + ", " + bl + ");")
+    else: emit(&g, "vu_kp_set(" + w + ", " + site + ", " + bl + ", " + any + " || " + bad + ");")
     emit(&g, "if (!" + any + " && !" + bad + ") {{ " + i + " += 64; continue; }}")
     close(&g)
     close(&g)

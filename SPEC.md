@@ -2399,8 +2399,23 @@ The loop is `for x in s.items` or `for i in a..s.items.len` with one statement, 
 TEST and VALUE read the element and its plain fields, the counter, literals, and at most three Int,
 Bool or Byte variables; a variable with another value than the last time starts over. Not kept: a loop
 over a list in a local variable, a parameter that is a list, a Float sum, a test that calls a function
-or compares with a Str variable, a struct used in JSON or given to C code, a field a generic function
+(but see the next paragraph), a struct used in JSON or given to C code, a field a generic function
 names.
+
+**Searches by key.** A search whose key is another each time skips the blocks that can't hold the key:
+
+```
+fn find(b: Book, name: Str) -> Int:
+  for i, r in b.rows:
+    if r.name == name: return i
+  return -1
+```
+
+It is a loop as above, or with a counter (`for i, r in ...`), whose test compares an Int or Str of the
+element with a variable, or a field of a struct in one, by `==`. After an `and` the test may say
+anything, a call too. The answer is the loop's own: the first match is still the first. Lists of 256
+elements or more, 2 to 4 bytes an element and at least 8 KB; `VU_KEEP_KEYS=off` turns only these off. For a key you
+look up all the time a map is still faster: this is for the loop that is there anyway.
 
 It turns itself on where a list of 2,048 elements or more is scanned repeatedly, and off, for longer
 each time, where more than a quarter of the blocks changed. It takes an eighth of a byte an element for

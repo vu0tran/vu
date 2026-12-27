@@ -7,6 +7,19 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Searches of a struct's list by a key that changes skip what can't match
+
+`for i, r in b.rows: if r.name == name: return i` read every element each time: kept scans (below) take a
+test only while its variables keep their values, and no Str variables. Now each block of 64 elements keeps
+bits its elements' keys set, and a search goes only over the blocks that may hold its key (SPEC.md,
+"Searches by key"; docs/incremental.md says how, and why not a hash table). The first match stays the
+first, a body runs for the same elements in the same order, and stores are noticed by the marks there are.
+
+Also in kept scans: a loop whose body changes a variable of its test by a method call (`k.bump()`) isn't
+kept now, as with `bump(&k)` before.
+
+@@CHECKS@@
+
 ## Loops over maps with close Int keys
 
 The round below made these loops a little slower. Two changes:

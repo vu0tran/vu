@@ -1,0 +1,59 @@
+# Searches of a list in a struct by a key that is another each time, while part of the list changes.
+#   find WHAT N CHANGED ROUNDS
+# WHAT: name (Str keys, the index or -1), id (Int keys), miss (names nobody has), group (few keys, many matches)
+# CHANGED: elements given another name between two searches
+# Prints a checksum of every answer, and on stderr the nanoseconds a search takes.
+type Row:
+  id: Int
+  group: Int
+  name: Str
+  seen: Int = 0
+  note: Str = ""
+
+type Table:
+  rows: [Row] = []
+
+fn by_name(t: Table, name: Str) -> Int:
+  for i, r in t.rows:
+    if r.name == name: return i
+  return -1
+
+fn by_id(t: Table, id: Int) -> Int:
+  for i in 0..t.rows.len:
+    if t.rows[i].id == id: return t.rows[i].group
+  return -1
+
+fn members(t: Table, group: Int) -> Int:
+  var s = 0
+  for r in t.rows:
+    if r.group == group: s = (s * 31 + r.id) % 1000003
+  return s
+
+fn main(os: Os):
+  let args = os.args()
+  let what = args[1]
+  let n = int(args[2]) else 10000
+  let changed = int(args[3]) else 0
+  let rounds = int(args[4]) else 1000
+  var t = Table()
+  for i in 0..n: t.rows.push(Row(i * 7919 % 1000003, i % 8, "customer {i * 7919 % 1000003}"))
+  var h = 0
+  var j = 1
+  var ns = 0.0
+  for step in 0..rounds:
+    j = (j * 48271 + 11) % 2147483647
+    let k = j % n
+    let name = t.rows[k].name + ("?" if what == "miss" else "")
+    let id = t.rows[k].id
+    let from = os.clock()
+    var got = 0
+    if what == "id": got = by_id(t, id)
+    elif what == "group": got = members(t, k % 8)
+    else: got = by_name(t, name)
+    ns += (os.clock() - from) * 1000000000.0
+    h = (h * 31 + got + 2) % 1000000007
+    for c in 0..changed:
+      let at = (k + c * 7907) % n
+      t.rows[at].name = "customer {step * 16 + c + 1000003}"
+  print("{h}")
+  eprint("{int(ns / float(rounds))} ns a search")

@@ -8,11 +8,18 @@
    Blocks from nb on were never computed, or lie past a point the list was pushed to from.
    A scan that finds more than a quarter of its blocks marked gives its table back and stays off while
    scans read 64 times the length, twice that the next time, and so on: a list that changes all over
-   costs one more pass in 64, then in 128. */
+   costs one more pass in 64, then in 128.
+   A search by key (if e.name == name) keeps 1024 bits a block (rows): three of them, picked by the
+   key's hash, are set for each element, so a block without all three of a searched key's can't hold it.
+   The bits of 64 blocks with one number share a word: a search reads three words for 4096 elements. That
+   is 2 bytes an element. A bit too many costs a look at a block, never a wrong answer: a block that
+   isn't skipped is gone over as written. Whoever picks keys that collide gets the loop as written. */
 typedef struct {
     uint64_t *mark, *some, *upok;
     int64_t *val, *up;
     int64_t nb, cap, rest, seen, redo, key[3];
+    uint64_t *rows;           /* a search by key: VU_KP_ROWS words for each 64 blocks */
+    int64_t found;            /* and the blocks the last search looked at */
     uint64_t most;            /* no value kept is larger, sign aside */
     uint32_t epoch, good;
     uint8_t on, built, strikes;
@@ -20,13 +27,14 @@ typedef struct {
 /* live: some scan has blocks to mark. Not once every block is to be computed again anyway, so the stores
    of a list that changes all over test one word */
 typedef struct { int64_t stores, len, n, live; vu_kp_site s[]; } vu_kp;
+#define VU_KP_ROWS 1024
 #define VU_KP(w) ((vu_kp *)(uintptr_t)((w) & ~(int64_t)1))
 static inline int64_t vu_kp_add(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_add_overflow(a, b, &r); return r; }
 static inline int64_t vu_kp_sub(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_sub_overflow(a, b, &r); return r; }
 static inline int64_t vu_kp_mul(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_mul_overflow(a, b, &r); return r; }
 static void vu_kp_off(vu_kp_site *s) {
-    free(s->mark); free(s->val);
-    s->mark = s->some = s->upok = NULL; s->val = s->up = NULL;
+    free(s->mark); free(s->val); free(s->rows);
+    s->mark = s->some = s->upok = s->rows = NULL; s->val = s->up = NULL;
     s->nb = s->cap = 0; s->on = 0; s->built = 0; s->epoch++;
 }
 static __attribute__((noinline)) void vu_kp_drop(int64_t w) {
@@ -77,19 +85,23 @@ static bool vu_kp_mine(void) {
     return !o && __atomic_compare_exchange_n(&vu_kp_owner, &o, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 #endif
-static void vu_kp_room(vu_kp_site *s, int64_t nb, bool vals) {
+/* (vals: 0 a test, 1 a sum or a best value, 2 a search by key) */
+static void vu_kp_room(vu_kp_site *s, int64_t nb, int vals) {
     int64_t c = s->cap ? s->cap : 64;
     while (c < nb) c *= 2;
     int64_t w = (c >> 6) + 1, u = (c >> 12) + 1, ow = (s->cap >> 6) + 1, ou = (s->cap >> 12) + 1;
     uint64_t *m = (uint64_t *)calloc((size_t)(2 * w + u), 8);
-    int64_t *v = vals ? (int64_t *)calloc((size_t)(c + w), 8) : NULL;
-    if (!m || (vals && !v)) vu_oom();
+    int64_t *v = vals == 1 ? (int64_t *)calloc((size_t)(c + w), 8) : NULL;
+    uint64_t *r = vals == 2 ? (uint64_t *)calloc((size_t)(c >> 6), VU_KP_ROWS * 8) : NULL;
+    if (!m || (vals == 1 && !v) || (vals == 2 && !r)) vu_oom();
     if (s->cap) {
         memcpy(m, s->mark, (size_t)ow * 8); memcpy(m + w, s->some, (size_t)ow * 8); memcpy(m + 2 * w, s->upok, (size_t)ou * 8);
-        if (vals) { memcpy(v, s->val, (size_t)s->cap * 8); memcpy(v + c, s->up, (size_t)ow * 8); }
-        free(s->mark); free(s->val);
+        if (vals == 1) { memcpy(v, s->val, (size_t)s->cap * 8); memcpy(v + c, s->up, (size_t)ow * 8); }
+        if (vals == 2) memcpy(r, s->rows, (size_t)(s->cap >> 6) * VU_KP_ROWS * 8);
+        free(s->mark); free(s->val); free(s->rows);
     }
-    s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = vals ? v + c : NULL; s->cap = c;
+    s->rows = r;
+    s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = v ? v + c : NULL; s->cap = c;
 }
 /* Whether this is inside a loop on several threads. Its body gets the structs around it as copies of
    their words, dropped by no one: a table made there would be lost with the copy. (One made before is
@@ -127,7 +139,8 @@ static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int s
         if ((s->rest -= span) > 0) return false;
         s->on = 1;
     } else if (s->built) {
-        if (s->redo * 4 > s->seen) {
+        /* (a key most blocks have, such as one of five states, isn't worth looking up either) */
+        if (s->redo * 4 > s->seen || s->found * 2 > s->seen + 1) {
             s->rest = span > INT64_MAX >> 24 ? INT64_MAX : span * ((int64_t)64 << (s->strikes < 16 ? s->strikes : 16));
             s->strikes++; s->good = 0;
             vu_kp_off(s);
@@ -145,9 +158,9 @@ static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int s
         if (!(b & 63) && b + 64 <= nb) { s->mark[b >> 6] = ~(uint64_t)0; b += 64; }
         else { s->mark[b >> 6] |= (uint64_t)1 << (b & 63); b++; }
     }
-    if (vals && s->nb < nb) for (int64_t b = s->nb >> 6; b <= (nb - 1) >> 6; b++) s->upok[b >> 6] &= ~((uint64_t)1 << (b & 63));
+    if (vals == 1 && s->nb < nb) for (int64_t b = s->nb >> 6; b <= (nb - 1) >> 6; b++) s->upok[b >> 6] &= ~((uint64_t)1 << (b & 63));
     if (s->nb < nb) s->nb = nb;
-    s->seen = span >> 6; s->redo = 0; k->live = 1;
+    s->seen = span >> 6; s->redo = 0; s->found = 0; k->live = 1;
     *epoch = s->epoch;
     return true;
 }
@@ -180,6 +193,60 @@ static inline void vu_kp_set(int64_t w, int site, int64_t b, bool some) {
     s->mark[b >> 6] &= ~m;
     if (some) s->some[b >> 6] |= m; else s->some[b >> 6] &= ~m;
     s->redo++;
+}
+/* The hash of a key: any will do, as it only says where not to look */
+static inline uint64_t vu_kp_mix(uint64_t x) { x *= 0x9E3779B97F4A7C15ULL; x ^= x >> 32; x *= 0xD6E8FEB86659FD93ULL; return x ^ x >> 32; }
+static inline uint64_t vu_kp_hi(int64_t v) { return vu_kp_mix((uint64_t)v + 1); }
+static inline uint64_t vu_kp_hs(const vu_str *s) {
+    const uint8_t *p = s->data;
+    int64_t n = s->len;
+    uint64_t h = (uint64_t)n, x;
+    for (; n >= 8; p += 8, n -= 8) { memcpy(&x, p, 8); h = vu_kp_mix(h ^ x); }
+    if (n > 0) {
+        x = 0;
+        for (int64_t i = 0; i < n; i++) x |= (uint64_t)p[i] << (8 * i);
+        h = vu_kp_mix(h ^ x);
+    }
+    return vu_kp_mix(h);
+}
+#define VU_KP_ROW1(h) ((h) & (VU_KP_ROWS - 1))
+#define VU_KP_ROW2(h) ((h) >> 10 & (VU_KP_ROWS - 1))
+#define VU_KP_ROW3(h) ((h) >> 20 & (VU_KP_ROWS - 1))
+/* The first block from b on that may hold a key of hash h, or was stored into, or end */
+static int64_t vu_kp_seek(int64_t w, int site, uint32_t epoch, uint64_t h, int64_t b, int64_t end) {
+    vu_kp_site *s = vu_kp_now(w, site, epoch);
+    if (!s) return b;
+    while (b < end) {
+        if (b >= s->nb) return b;
+        const uint64_t *r = s->rows + (b >> 6) * VU_KP_ROWS;
+        uint64_t mk = s->mark[b >> 6], x = (mk | (r[VU_KP_ROW1(h)] & r[VU_KP_ROW2(h)] & r[VU_KP_ROW3(h)])) >> (b & 63);
+        if (x) {
+            b += __builtin_ctzll(x);
+            if (b >= end) return end;
+            if (!(mk >> (b & 63) & 1)) s->found++;
+            return b;
+        }
+        b = (b | 63) + 1;
+    }
+    return end;
+}
+/* Block b's keys anew: none, then each element's, then done */
+static __attribute__((noinline)) void vu_kp_unkey(int64_t w, int site, int64_t b) {
+    uint64_t *r = VU_KP(w)->s[site].rows + (b >> 6) * VU_KP_ROWS, m = ~((uint64_t)1 << (b & 63));
+    for (int i = 0; i < VU_KP_ROWS; i++) r[i] &= m;
+}
+static inline void vu_kp_key(int64_t w, int site, int64_t b, uint64_t h) {
+    uint64_t *r = VU_KP(w)->s[site].rows + (b >> 6) * VU_KP_ROWS, m = (uint64_t)1 << (b & 63);
+    r[VU_KP_ROW1(h)] |= m; r[VU_KP_ROW2(h)] |= m; r[VU_KP_ROW3(h)] |= m;
+}
+static inline void vu_kp_keyed(int64_t w, int site, int64_t b) {
+    vu_kp_site *s = &VU_KP(w)->s[site];
+    uint64_t m = (uint64_t)1 << (b & 63);
+    s->mark[b >> 6] &= ~m;
+    /* (some: made before. A search that ends at what it finds leaves the blocks after it to later ones:
+       their first time is no sign of a list that changes) */
+    if (s->some[b >> 6] & m) s->redo++;
+    s->some[b >> 6] |= m;
 }
 /* The first marked block from b on, or end */
 static int64_t vu_kp_stale(int64_t w, int site, int64_t b, int64_t end) {
