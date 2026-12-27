@@ -345,13 +345,20 @@ fn kp_way(e: Node) -> [Str]:
   return r
 
 # What loop n is kept as. A search by key comes before a test that is kept for one value of its
-# variables at a time, but only for keys that can tell elements apart (Int and Str)
+# variables at a time, but only for keys that can tell elements apart (Int and Str). A sum or a best
+# value of a key's elements is kept for that key, and what it falls back on, when the key is another
+# each time and that has turned itself off, is a search by key (kp_scan)
 fn kp_pick(g: G, k: Kp, n: Node) -> KpScan:
   let s = kp_match(n)
-  if k.nokey or (s.ok and s.kind != "skip"): return s
+  if s.ok and s.kind != "skip" and kp_typed(g, k, s) != "": return s
+  let t = kp_by_key(g, k, n)
+  return t if t.ok else s
+
+fn kp_by_key(g: G, k: Kp, n: Node) -> KpScan:
+  if k.nokey: return KpScan(false)
   let t = kp_match_key(n)
-  if t.ok and kp_typed(g, k, t) != "": return t
-  return s
+  if t.ok and kp_typed(g, k, t) == "": return KpScan(false)
+  return t
 
 fn kp_any_read(s: KpScan, e: Node) -> Bool:
   if kp_reads(s, e): return true
@@ -787,7 +794,9 @@ fn kp_head_calls(k: Kp, e: Node, root: Str) -> Int:
 
 # Loop n as a kept scan, in place of st (n itself, or the wrapper around it)
 fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
-  let s = kp_pick(g, k, n)
+  return kp_scan_as(g, &k, kp_pick(g, k, n), n, st, &out)
+
+fn kp_scan_as(g: G, var k: Kp, s: KpScan, n: Node, st: Node, var out: [Node]) -> Bool:
   if not s.ok: return false
   let sn = kp_typed(g, k, s)
   if sn == "": return false
@@ -801,6 +810,10 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
   if s.each and ms.len > 0: return false
   k.sites[key] = site + 1
   k.made += 1
+  var under: [Node] = []
+  if s.kind != "key" and ms.len == 0:
+    let t = kp_by_key(g, k, n)
+    let nested = kp_scan_as(g, &k, t, n, st, &under)
   if not k.edit:
     var whole = copy_node(n)
     kp_inner(g, &k, &whole)
@@ -824,6 +837,7 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     var lp = copy_node(n)
     kp_inner(g, &k, &lp)
     fb.kids.push(lp)
+  elif under.len > 0: fb.kids = under
   r.kids.push(fb)
   let recv = kp_new(&k, s.recv[0], "", [])
   let et = k.flds[sn][s.fld] + ""

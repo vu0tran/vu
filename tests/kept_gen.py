@@ -109,8 +109,12 @@ def program(seed):
         var = form == 'i' and r.random() < .4
         q = f'Q{ty}'
         o.append(f'fn find{i}({"var " if var else ""}w: W, key: {ty}, q: {q}, k: Int, lo: Int) -> Int:')
-        kind = r.choice(['first', 'first', 'all', 'break'])
+        kind = r.choice(['first', 'first', 'all', 'break', 'sum'])
         if kind == 'first': o += [f'  {head}', f'    if {same}: return {what}', '  return -1']
+        elif kind == 'sum':
+            var = False
+            o[-1] = o[-1].replace('(var w', '(w')
+            o += ['  var s = 3', f'  {head}', f'    if {same}: s += {e}.hp', '  return s']
         else:
             o += ['  var h = 7', f'  {head}', f'    if {same}:', f'      h = (h * 31 + {what} + 50) % 1000003']
             if var: o.append('      ' + r.choice(['w.items[i].hp += 1', 'w.items[i].on = false', 'w.items[(i + 90) % w.items.len].hp = k', 'w.lim += 1'] if plain else ['w.items[i].name = "n3"', 'w.items[(i + 90) % w.items.len].name += "y"', 'w.items[i].hp += 1', 'w.items[i].pos.x = 4']))

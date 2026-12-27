@@ -1,6 +1,7 @@
 # Searches of a list in a struct by a key that is another each time, while part of the list changes.
 #   find WHAT N CHANGED ROUNDS
-# WHAT: name (Str keys, the index or -1), id (Int keys), miss (names nobody has), group (few keys, many matches)
+# WHAT: name (Str keys, the index or -1), id (Int keys), miss (names nobody has), group (few keys, many matches),
+#   sum (of a key's elements)
 # CHANGED: elements given another name between two searches
 # Prints a checksum of every answer, and on stderr the nanoseconds a search takes.
 type Row:
@@ -29,12 +30,18 @@ fn members(t: Table, group: Int) -> Int:
     if r.group == group: s = (s * 31 + r.id) % 1000003
   return s
 
+# (few or no elements of a key: a sum over one order's lines, say)
+fn owed(t: Table, id: Int) -> Int:
+  var s = 0
+  for r in t.rows:
+    if r.id == id: s += r.group + 1
+  return s
+
 fn main(os: Os):
-  let args = os.args()
-  let what = args[1]
-  let n = int(args[2]) else 10000
-  let changed = int(args[3]) else 0
-  let rounds = int(args[4]) else 1000
+  let what = args()[1]
+  let n = int(args()[2]) else 10000
+  let changed = int(args()[3]) else 0
+  let rounds = int(args()[4]) else 1000
   var t = Table()
   for i in 0..n: t.rows.push(Row(i * 7919 % 1000003, i % 8, "customer {i * 7919 % 1000003}"))
   var h = 0
@@ -48,6 +55,7 @@ fn main(os: Os):
     let from = os.clock()
     var got = 0
     if what == "id": got = by_id(t, id)
+    elif what == "sum": got = owed(t, id)
     elif what == "group": got = members(t, k % 8)
     else: got = by_name(t, name)
     ns += (os.clock() - from) * 1000000000.0

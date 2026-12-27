@@ -14,6 +14,8 @@ test only while its variables keep their values, and no Str variables. Now each 
 bits its elements' keys set, and a search goes only over the blocks that may hold its key (SPEC.md,
 "Searches by key"; docs/incremental.md says how, and why not a hash table). The first match stays the
 first, a body runs for the same elements in the same order, and stores are noticed by the marks there are.
+A sum or best value of one key's elements, kept for that key only, falls back on such a search when the
+key is another each time.
 
 Also in kept scans: a loop whose body changes a variable of its test by a method call (`k.bump()`) isn't
 kept now, as with `bump(&k)` before.
