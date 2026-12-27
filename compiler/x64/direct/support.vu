@@ -1764,3 +1764,6 @@ fn dxless4(p,n,s0,c,no: Int) -> Int:
   for j in i..n:
     if dxload4s(p,j) < c: k += 1
   return dxplus(s0,n-k if no == 1 else k)
+
+fn dxfree4(p,c: Int):
+  if c > 0: dxfree(p,(c+1)/2*8)

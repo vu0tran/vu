@@ -8860,6 +8860,7 @@ fn held_in(x:Float)->Int: return FAR if x>9.0e18 else -FAR if x < -9.0e18 else i
 # lists: what the elements of a list can be.
 fn reach_of(e:N,lets:{Str:N},turns:{Str:Reach},lists:{Str:Reach},deep:Int)->Reach:
   if deep>8: return wide_reach()
+  if e.t=="Bool" or e.k=="bool": return Reach(0,1)
   if e.k=="int": return Reach(e.num,e.num)
   if e.k=="name":
     if e.n in turns:
@@ -9009,7 +9010,10 @@ fn inside_of(at,n:N,sure:Bool)->N:
 # In main: var xs: [Int] = [] (or [0] * n) whose numbers all fit in 32 bits, and that's only pushed to, read and set
 # here: 4 bytes each, and its length and storage in variables. (narrow_lists in c4d_narrow.vu)
 fn slim(var f:N,var id:Int):
-  if f.n!="main" or f.k!="fn" or f.c.len!=2 or f.c[1].k!="block": return
+  if f.k!="fn" or f.o!="" or f.ns!="" or f.a or f.c.len!=2 or f.c[1].k!="block": return
+  # (elsewhere than in main it's freed at every way out)
+  let whole=f.n=="main"
+  if not whole and (fallible(f) or not (f.ret in ["","~void","Int","Bool","Float","Byte"])): return
   var lets:{Str:N}={}
   var turns:{Str:Reach}={}
   var twice:{Str:Bool}={}
@@ -9025,7 +9029,7 @@ fn slim(var f:N,var id:Int):
     if x.k!="let" or not x.a or x.o!="" or (x.n in twice and count_lets(f.c[1],x.n)>1): continue
     let v=copy_path(x.c[0])
     let t=x.ty+"" if x.ty!="" else v.t+""
-    if t!="[Int]": continue
+    if t!="[Int]" and t!="[Bool]": continue
     var into:[N]=[]
     if v.k=="bin" and v.o=="*" and v.c[0].k=="list" and v.c[0].c.len==1: into.push(copy_path(v.c[0].c[0]))
     elif v.k!="list" or v.c.len!=0: continue
@@ -9084,11 +9088,41 @@ fn slim(var f:N,var id:Int):
       slimmed(&x,name,d,n,c,"dxload4" if r.lo>=0 else "dxload4s",turns,&id)
       out.push(x)
     f.c[1].c=out
+    if not whole:
+      let free=node("exprstmt","","","",f,[support_call("dxfree4",[copy_path(d),c],"~void",f)])
+      let gives=f.ret+""
+      freed_first(&f.c[1],free,d.n,gives,&id)
+      if not ends(f.c[1]): f.c[1].c.push(copy_path(free))
 
 fn count_lets(e:N,name:Str)->Int:
   var n=1 if e.k in ["let","range","each","param","if","chain"] and e.n==name else 0
   for x in e.c: n+=count_lets(x,name)
   return n
+
+# Every return after the list was made frees it first.
+fn freed_first(var e:N,free:N,name,ret:Str,var id:Int):
+  if e.k=="return":
+    if e.c.len==0:
+      let all=node("block","","","",e,[copy_path(free),copy_path(e)])
+      e=all
+      return
+    id+=1
+    let v=node("name","$sr{id}","",ret,e,[])
+    var l=node("let",v.n,"","",e,[copy_path(e.c[0])])
+    l.ty=ret+""
+    let all=node("block","","","",e,[l,copy_path(free),node("return","","","",e,[v])])
+    e=all
+    return
+  if e.k=="lambda" or e.k=="spawn": return
+  var there=e.k!="block" or not block_makes(e,name)
+  for i in 0..e.c.len:
+    if there: freed_first(&e.c[i],free,name,ret,&id)
+    if e.k=="block" and e.c[i].k=="let" and e.c[i].n==name: there=true
+
+fn block_makes(e:N,name:Str)->Bool:
+  for x in e.c:
+    if x.k=="let" and x.n==name: return true
+  return false
 
 # ---- loops along several lists of Floats
 
