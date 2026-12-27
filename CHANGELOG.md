@@ -23,11 +23,11 @@ place before it makes the key. **`m.get(i, next(&i))` and `s + grow(&s)` give an
 Not changed: `x in y` and the pairs of a map literal compute their right side first. vuc fixes that order itself, so it
 is the same with every C compiler, and SPEC.md says nothing about it.
 
-Cost: of 335 programs, 21 get other C (the bounds of views of split pieces, held in variables), and the compiler, which
+Cost: of 336 programs, 21 get other C (most of them the bounds of views of split pieces, held in variables), and the compiler, which
 is one of them, runs at most 0.4% more instructions on its own source.
 
 Checked: 344 forms with an argument that changes another or prints, each against the same call with its arguments in
-variables first, with sanitizers too; 27 of them are refused at compile time. 10 differ from that reference and are right:
+variables first, 142 of them with sanitizers too; 27 more are refused at compile time. 10 differ from that reference and are right:
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
