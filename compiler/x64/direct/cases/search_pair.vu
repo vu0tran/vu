@@ -1,0 +1,52 @@
+# Searches by two fields at once: every match, the first one, values on either side, pairs that aren't there,
+# numbers whose combined key wraps, and a loop that changes what it looks for.
+type Order:
+  customer, product, amount: Int
+type Key:
+  c, p: Int
+type Row:
+  name: Str
+  x, y: Int
+fn total(rows: [Order], m: Int) -> Int:
+  var s = 0
+  for i in 0..m:
+    let a = i % 80
+    let b = i % 53
+    for row in rows:
+      if row.customer == a and row.product == b: s += row.amount
+  return s
+fn first(rows: [Order], keys: [Key]) -> Int:
+  var s = 0
+  for k in keys:
+    for j in 0..rows.len:
+      if k.p == rows[j].product and rows[j].customer == k.c:
+        s = (s * 7 + j) % 1000003
+        break
+  return s
+fn names(rows: [Row], m: Int) -> Int:
+  var s = 0
+  for i in 0..m:
+    let a = (i % 90 - 45) * 102481911520608620
+    let b = 0 - i % 90
+    for r in rows:
+      if r.x == a and b == r.y: s = (s * 3 + r.name.len + r.y) % 1000003
+  return s
+fn moving(rows: [Order], m: Int) -> Int:
+  var s = 0
+  for i in 0..m:
+    var a = i % 80
+    let b = i % 53
+    for row in rows:
+      if row.customer == a and row.product == b:
+        s += row.amount
+        a = (a + 53) % 80
+  return s
+fn main():
+  var rows: [Order] = []
+  for j in 0..5000: rows.push(Order(j % 80, j % 53, j % 34))
+  var keys: [Key] = []
+  for i in 0..900: keys.push(Key(i % 85, i * 7 % 55))
+  var more: [Row] = []
+  for i in 0..400: more.push(Row("n{i}", (i % 90 - 45) * 102481911520608620, 0 - i % 90))
+  let few = rows[0..40]
+  print("{total(rows, 2000)} {total(few, 2000)} {total([], 9)} {first(rows, keys)} {names(more, 700)} {moving(rows, 1500)}")

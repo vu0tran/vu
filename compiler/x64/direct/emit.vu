@@ -2980,6 +2980,9 @@ fn index_for(var b:B,list,col:Str)->Int:
       return i
   return -1
 
+# A variable, or a field of one.
+fn steady(x:N)->Bool: return x.k=="name" or x.k=="field" and x.c.len==1 and x.c[0].k=="name"
+
 fn key_kind(t:Str)->Int: return 0 if t=="Int" else 1 if t=="Str" else 2 if t=="Float" else -1
 
 # After a search that looked at %rax elements: the index, when searches have cost enough to pay for it.
@@ -3022,7 +3025,12 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
   let part=e.look.split("|")[1].split(" ")
   if part.len<4: return h
   let body=e.c[e.c.len-1]
-  let x=copy_path(body.c[val(part[0])].c[0].c[val(part[1])])
+  let pair=part.len==6
+  let test=copy_path(body.c[val(part[0])].c[0])
+  let side=val(part[1])
+  var x=copy_path(test)
+  if pair: x=copy_path(test.c[0].c[side])
+  else: x=copy_path(test.c[side])
   let t=typ(g,b,xs)
   if not t.startswith("["): return h
   var kt=t[1..t.len-1]+""
@@ -3034,7 +3042,20 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
   h.kind=key_kind(kt)
   if h.kind<0 or typ(g,b,x)!=kt: return h
   if part[2]=="1" and (changes(body,root(x)) or replaced(body,e.n)): return h
-  h.k=index_for(&b,list,part[3])
+  var also:[N]=[]
+  if pair:
+    # (both values are read before the first test: only names and their fields, which can't fail)
+    let y=copy_path(test.c[1].c[val(part[4])])
+    if not steady(x) or not steady(y) or kt!="Int" or typ(g,b,y)!="Int" or changes(body,root(x)) or changes(body,root(y)): return h
+    if root(x)==e.n or root(y)==e.n: return h
+    let row=t[1..t.len-1]+""
+    if not (row+"."+part[5] in g.fields): return h
+    let to=g.fields[row+"."+part[5]]
+    if g.items[g.rec[row]].c[to].ty!="Int" or to>32000: return h
+    h.at+=to*65536
+    h.kind=3
+    also.push(copy_path(y))
+  h.k=index_for(&b,list,part[3]+("&"+part[5] if pair else ""))
   if h.k<0: return h
   let plain=newlabel(&b)
   let at=b.index[h.k].at+""
@@ -3043,7 +3064,11 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
     b.code+=" movq $0,{h.next}\n"
   b.code+=" cmpq $0,{at}\n je {plain}\n cmpq $0,{n}\n je {plain}\n"
   let known=b.seen.len
-  let key=argval(g,&b,x)
+  var key=argval(g,&b,x)
+  if pair:
+    let more=argval(g,&b,also[0])
+    b.code+=" mov {key},%rax\n movabs $6364136223846793005,%rcx\n imul %rcx,%rax\n mov {more},%rcx\n add %rcx,%rax\n"
+    key=save(&b)
   call(&b,"Vdxwhere",[at,key,"$"+strint(h.kind)])
   b.code+=" mov %rax,{i}\n"
   if h.next!="": b.code+=" mov {at},%rcx\n mov 8(%rcx),%rax\n mov %rax,{h.next}\n"

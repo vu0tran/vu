@@ -26,7 +26,7 @@ def program(r):
     body = []
     for _ in range(r.randint(1, 5)):
         i = r.randrange(3); l, k = f"l{i}", f"key{i}(k)"
-        s = r.randrange(11)
+        s = r.randrange(14)
         if s == 0: body += [f"if {k} in {l}: {mix(3)}"]
         elif s == 1: body += [mix(f"at{i}({l}, {k}) + 5")]
         elif s == 2: body += [f"if not has{i}({l}, {k}): {mix(11)}"]
@@ -37,6 +37,13 @@ def program(r):
         elif s == 7: body += ["for w in rows:", "  if w.a == k and w.b > 3:", f"    {mix('w.b')}", "    break"]
         elif s == 8: body += [f"if k % 50 == 7: {l}.push({k})", f"if {k} in {l}: {mix(17)}"]
         elif s == 9: body += [f"if k == stop and {k} in {l}: return h"]
+        elif s > 10:   # (two fields at once)
+            v = f"y{len(body)}"
+            xs, f, g = r.choice([("rows", "a", "b"), ("rows", "b", "a"), ("qs", "u", "v"), ("qs", "v", "u")])
+            one, two = [f"{x} == {y}" if r.random() < 0.6 else f"{y} == {x}" for x, y in ((f"w.{f}", "k"), (f"w.{g}", v))]
+            body += [f"let {v} = {r.choice(['z % 23', 'z % 19', 'k', 'z', '0 - k'])}"]
+            body += r.choice([[f"for w in {xs}:"], [f"for j in 0..{xs}.len:", f"  let w = {xs}[j]"]])
+            body += [f"  if {one} and {two}:", f"    {mix(f'w.{f} + 2')}"] + r.choice([[], [], ["    break"]])
         else: body += ["for w in rows:", "  if w.b == k: continue", f"  {mix('w.a')}", "  if h % 5 == 0: break"]
     if r.random() < 0.3: out += ["  var z = 0", f"  while z < {q}:", f"    let k = (z * 13) % {span + 3}", "    z += 1"]
     else: out += [f"  for z in 0..{q}:", f"    let k = (z * 13) % {span + 3}"]

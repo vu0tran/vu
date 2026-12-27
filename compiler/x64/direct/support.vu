@@ -394,7 +394,8 @@ fn dxnumkey(x: Int) -> Int:
 
 # An index of list p {map from a value to 1 + its first place, for each place the next one with the same
 # value or p's length, that length}. w: the words an element takes in p (0: a pointer to a struct, or the
-# value itself when at < 0), at: the field looked at.
+# value itself when at < 0), at: the field looked at. s 3: two Int fields at once, at + 65536 * the other,
+# under one number made of both (dxpair in emit.vu): two pairs can share it, so the search's own test stays.
 fn dxindex(p,w,at,s: Int) -> Int:
   let n = dxload(p,1)
   let a = dxload(p,0)
@@ -407,7 +408,10 @@ fn dxindex(p,w,at,s: Int) -> Int:
   var i = n-1
   while i >= 0:
     var x = 0
-    if w > 0: x = dxload(a,i*w+at)
+    if s == 3:
+      let e = a+i*w*8 if w > 0 else dxload(a,i)
+      x = dxload(e,at & 65535) *% 6364136223846793005 +% dxload(e,at >> 16)
+    elif w > 0: x = dxload(a,i*w+at)
     elif at >= 0: x = dxload(dxload(a,i),at)
     else: x = dxload(a,i)
     if s == 2: x = dxnumkey(x)
