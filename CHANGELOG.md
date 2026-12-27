@@ -7,6 +7,24 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Arguments in the order written, also when a later one changes an earlier one
+
+SPEC.md says that arguments are evaluated in the order written. Calls of the program's own functions did so, but many
+built-ins put theirs into one C call, and C leaves the order of a call's arguments to the C compiler:
+`m.get(i, next(&i))` looked up the new `i` with clang, and could look up the old one with another compiler. Text was
+read where it stands, after the later arguments had changed it: `s + grow(&s)` joined the new `s`.
+
+Now an argument is made first, in a variable of its own, when the order can show: a later argument changes a variable it
+reads, the other way round, or both run a function (`order_shows`, `bw_hold`, `hold_values`). It covers `+` and the
+comparisons on Str, `s += a + b`, `.get` and `.remove` on maps, the Str methods (`.find`, `.replace`, `.split`, `.join`, `.ljust` and
+the rest), `fma`, `.reserve`, `.write_le` and `.write_be`, and the bounds of slices. `xs[f()].m[g()] = v` finds `f`'s
+place before it makes the key. **`m.get(i, next(&i))` and `s + grow(&s)` give another result now.**
+
+Not changed: `x in y` and the pairs of a map literal compute their right side first. vuc fixes that order itself, so it
+is the same with every C compiler, and SPEC.md says nothing about it.
+
+@@CHECKS@@
+
 ## An index that calls a function runs once (a memory-safety fix)
 
 `xs[next()].s += "z"` ran `next()` twice, and once more for each further piece appended: the C for a
@@ -37,8 +55,7 @@ of 335 programs and of the compiler itself is the same byte for byte.
 
 Attack rounds: the first found the write methods, `.sift_up`, the loops over `.split()` and the double read of
 `|=` with a set of the same list; the second, the statements whose value changes the index; the third, that two
-indexes of one place were left to the C compiler's order. A fourth found nothing new for assignments. Still open:
-arguments of one call whose order C leaves open, or that a later argument changes (`m.get(i, next(&i))`).
+indexes of one place were left to the C compiler's order. A fourth found nothing new for assignments.
 
 Checked: 561 targeted tests; the probes in quick and release builds; tests 7411 (50 forms, the order printed), 7412 (an index
 from a channel) and 7413 (34 forms) with sanitizers too; gcc 14 with the gate's flags reports nothing.

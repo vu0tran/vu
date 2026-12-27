@@ -554,8 +554,9 @@ fn smap_method(var g: G, e: Node) -> CT:
   let mi = inner_of(b.ty)
   let key = map_key(mi)
   let val = map_val(mi)
-  let kb = key_begin(&g, e.kids[1].kids[0], key)
+  var kb = key_begin(&g, e.kids[1].kids[0], key)
   let vr = value(&g, e.kids[2].kids[0], val)
+  bw_hold(&g, &kb, e.kids[1].kids[0], e.kids[2].kids[0])
   var vin = "(int64_t)(" + vr.code + ")"
   if val == "Float": vin = "vu_sm_fbits(" + vr.code + ")"
   var sfx = "i"
@@ -568,11 +569,15 @@ fn smap_method(var g: G, e: Node) -> CT:
 
 fn reserve(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".reserve takes one count: s.reserve(n)")
-  let p = place(&g, e.kids[0].kids[0])
+  var p = place(&g, e.kids[0].kids[0])
   if not p.ok or (p.ty != "Str" and tkind(g, p.ty) != "list"):
     err(g, e.line, ".reserve(n) works on a string or list stored in a variable")
   write_check(&g, p, e.line, false)
   let n = value(&g, e.kids[1].kids[0], "Int")
+  if not p.is_name and order_shows(&g, e.kids[0].kids[0], e.kids[1].kids[0]):
+    let pre = take_place(&g, &p)
+    let f = "vu_str_reserve_n" if p.ty == "Str" else "vu_reserve_" + mg(g, p.ty)
+    return CT("({{ " + pre + f + "(&" + p.code + ", " + n.code + ", {lnc(e.line)}); }})", "~void")
   if p.ty == "Str": return CT("vu_str_reserve_n(&" + p.code + ", " + n.code + ", {lnc(e.line)})", "~void")
   if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nreserve(&" + p.code + ", " + nl_sz(nl_wv(g, p.root)) + ", " + n.code + ", {lnc(e.line)})", "~void")
   return CT("vu_reserve_" + mg(g, p.ty) + "(&" + p.code + ", " + n.code + ", {lnc(e.line)})", "~void")
@@ -649,7 +654,7 @@ fn write_int_call(var g: G, e: Node, which: Str) -> CT:
   # (the values first, then the list's address: xs[f()].bs.write_le(v, n))
   let recv = e.kids[0].kids[0]
   let pre = hold_place(&g, recv, &p)
-  if pre != "" or moves_place(&g, recv, e.kids[1].kids[0]) or moves_place(&g, recv, e.kids[2].kids[0]):
+  if pre != "" or moves_place(&g, recv, e.kids[1].kids[0]) or moves_place(&g, recv, e.kids[2].kids[0]) or order_shows(&g, e.kids[1].kids[0], e.kids[2].kids[0]):
     let a = tmp(&g)
     let b = tmp(&g)
     return CT("({{ int64_t " + a + " = " + v.code + ", " + b + " = " + n.code + "; " + pre + "vu_write_int(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap, " + a + ", " + b + ", " + big + ", {lnc(e.line)}); }})", "~void")
@@ -1951,6 +1956,10 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     let x = value(&g, e.kids[1].kids[0], "Float")
     let y = value(&g, e.kids[2].kids[0], "Float")
     let z = value(&g, e.kids[3].kids[0], "Float")   # (each is a Float: value() refuses anything else)
+    let es = [copy_node(e.kids[1].kids[0]), copy_node(e.kids[2].kids[0]), copy_node(e.kids[3].kids[0])]
+    var cs = [CT(x.code + "", "Float"), CT(y.code + "", "Float"), CT(z.code + "", "Float")]
+    let pre = hold_values(&g, es, &cs)
+    if pre != "": return CT("({{ " + pre + "fma(" + cs[0].code + ", " + cs[1].code + ", " + cs[2].code + "); }})", "Float")
     return CT("fma(" + x.code + ", " + y.code + ", " + z.code + ")", "Float")
   if n == "float_from_bits" or n == "float_from_bits32":
     # float_from_bits(i): the double whose 64 bits are i (x.bits() turned back); float_from_bits32(i):
@@ -2691,7 +2700,8 @@ fn just_method(var g: G, e: Node) -> CT:
   var how = "'c'"
   if name == "ljust": how = "'<'"
   if name == "rjust": how = "'>'"
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
+  for k in 1..e.kids.len: bw_hold(&g, &b, recv, e.kids[k].kids[0])
   if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let w = value(&g, e.kids[1].kids[0], "Int")
@@ -2700,20 +2710,30 @@ fn just_method(var g: G, e: Node) -> CT:
   let a2 = e.kids[2].kids[0]
   let fb = bw_begin(&g, a2, "")
   if fb.ty != "Str": err(g, e.line, "s." + name + "(width, fill) takes a Str fill of one character, not " + tn(fb.ty))
-  let inner = bw_end(&g, a2, fb, "vu_str_just(&(" + b.code + "), " + w.code + ", " + how + ", &(" + fb.code + "), {lnc(e.line)})", "Str")
-  return bw_end(&g, recv, b, inner.code, inner.ty)
+  # (the width first, then the fill)
+  var wc = w.code + ""
+  var pre = ""
+  if order_shows(&g, e.kids[1].kids[0], a2):
+    wc = tmp(&g)
+    pre = "int64_t " + wc + " = " + w.code + "; "
+  let inner = bw_end(&g, a2, fb, "vu_str_just(&(" + b.code + "), " + wc + ", " + how + ", &(" + fb.code + "), {lnc(e.line)})", "Str")
+  return bw_end(&g, recv, b, inner.code if pre == "" else "({{ " + pre + inner.code + "; }})", inner.ty)
 
 # s.find(sub, start): as Python's: the first sub at or after byte start (a negative start counts from
 # the end), or -1.
 fn find_from(var g: G, e: Node) -> CT:
   let recv = e.kids[0].kids[0]
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, ".find() is a Str method; this is " + tn(b.ty))
   let a1 = e.kids[1].kids[0]
-  let ab = bw_begin(&g, a1, "")
+  var ab = bw_begin(&g, a1, "")
   if ab.ty != "Str": err(g, e.line, "s.find(sub, start) takes a Str and an Int, not " + tn(ab.ty))
   let st = value(&g, e.kids[2].kids[0], "Int")
   if st.ty != "Int": err(g, e.line, "s.find(sub, start): start is an Int, not " + tn(st.ty))
+  let a2 = e.kids[2].kids[0]
+  bw_hold(&g, &b, recv, a1)
+  bw_hold(&g, &b, recv, a2)
+  bw_hold(&g, &ab, a1, a2)
   var call = "vu_str_find_from(&(" + b.code + "), &(" + ab.code + "), " + st.code + ")"
   if long_fixed(g, recv): call = find_ix_code(&g, b.code, ab.code, st.code)
   let inner = bw_end(&g, a1, ab, call, "Int")
@@ -2828,9 +2848,10 @@ fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   if count_only and tm == "chars": slice_view_ok(&g, recv, e)
   if name == "count" and recv.k == "slice" and long_fixed(g, recv.kids[0]) and fixed_text(g, e.kids[1].kids[0]) and fixed_text_of(g, e.kids[1].kids[0]).len == 1: return count_rank(&g, e, recv)
   if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
   if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
+  for k in 1..e.kids.len: bw_hold(&g, &b, recv, e.kids[k].kids[0])
   let rc = b.code
   if want == 0:
     var code = ""
@@ -2879,7 +2900,7 @@ fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
       ty = lt
     return bw_end(&g, recv, b, code, ty)
   let a1 = e.kids[1].kids[0]
-  let ab = bw_begin(&g, a1, "")
+  var ab = bw_begin(&g, a1, "")
   if ab.ty != "Str": err(g, e.line, "s." + name + "() takes Str arguments, not " + tn(ab.ty))
   if name == "normalize":
     # Unicode normalization, with the tables in rt/norm.c (Python's unicodedata)
@@ -2897,6 +2918,7 @@ fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   let a2 = e.kids[2].kids[0]
   let ab2 = bw_begin(&g, a2, "")
   if ab2.ty != "Str": err(g, e.line, "s.replace(old, new) takes Str arguments, not " + tn(ab2.ty))
+  bw_hold(&g, &ab, a1, a2)
   var op = "vu_str_replace"
   var result_ty = "Str"
   if count_only:
@@ -3058,11 +3080,12 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   # Keep the snapshot if evaluating the separator could change the source.
   if name == "split" and count_only and recv.k == "slice": slice_view_ok(&g, recv, e)
   if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
     err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
+  if na > 0: bw_hold(&g, &b, recv, e.kids[1].kids[0])
   let rc = b.code
   # A view needs stable backing unless we consume its length before bw_end releases the receiver.
   if stripping and na <= 1 and (count_only or (e.id in g.slice_views and (b.p.ok or is_view_code(b)))):

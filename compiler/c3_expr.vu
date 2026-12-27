@@ -601,10 +601,72 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 4:
     let rv = tmp(&g)
     return CT("({{ uint8_t " + b.tv + "_bytes[128]; vu_str " + b.tv + " = " + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; drop_Str(&" + b.tv + "); " + rv + "; }})", rt)
-  let dr = drop_code(g, b.ty, b.tv)
+  let dr = "" if is_copy(g, b.ty) else drop_code(g, b.ty, b.tv)
   if rt == "~void": return CT("({{ " + ct(g, b.ty) + " " + b.tv + " = " + b.gcode + "; " + rc + "; " + dr + " }})", "~void")
   let rv = tmp(&g)
   return CT("({{ " + ct(g, b.ty) + " " + b.tv + " = " + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + dr + " " + rv + "; }})", rt)
+
+# Whether e names a variable that evaluating later may change.
+fn reads_changed(var g: G, e: Node, later: Node) -> Bool:
+  if not runs_code(&g, later): return false
+  var roots: {Int: Bool} = {}
+  mutated_roots(&g, later, &roots)
+  for v in roots:
+    if mentions_name(e, g.vars[v].name): return true
+  return false
+
+# Whether the order in which a and b are evaluated can show: one changes a variable the other reads, or
+# both run a function. As arguments of one C call it would be the C compiler's choice.
+fn order_shows(var g: G, a: Node, b: Node) -> Bool:
+  let ra = runs_code(&g, a)
+  let rb = runs_code(&g, b)
+  if not ra and not rb: return false
+  return (ra and rb) or reads_changed(&g, a, b) or reads_changed(&g, b, a)
+
+# Arguments are evaluated in the order written. b is argument e of one C call, borrowed, and later is an
+# argument after it: when their order can show, e's value is made first, in a variable of its own.
+fn bw_hold(var g: G, var b: Bw, e: Node, later: Node):
+  if b.mode != 1 and b.mode != 2: return
+  if not reads_changed(&g, e, later) and not (b.mode == 2 and order_shows(&g, e, later)): return
+  if b.ty == "Str": b.gcode = "vu_str_copy(&" + b.gcode + ")"
+  elif not is_copy(g, b.ty):
+    # (rs[i].m.get(k, next(&i)): the map found first, and read in place)
+    if b.mode == 2 and b.p.ok and not b.p.is_name:
+      let pv = tmp(&g)
+      b.tv = pv + ""
+      b.code = "(*" + pv + ")"
+      b.mode = 1
+    return
+  let tv = tmp(&g)
+  b.tv = tv + ""
+  b.code = tv + ""
+  b.mode = 3
+  b.p = no_place()
+
+# The same for the values cs of the arguments es: the C that puts them into variables, in order, when it can
+# show ("" when not).
+fn hold_values(var g: G, es: [Node], var cs: [CT]) -> Str:
+  var need = false
+  for i in 0..es.len:
+    for j in i + 1..es.len:
+      if order_shows(&g, es[i], es[j]): need = true
+  if not need: return ""
+  var pre = ""
+  for i in 0..cs.len:
+    let tv = tmp(&g)
+    pre += ct(g, cs[i].ty) + " " + tv + " = " + cs[i].code + "; "
+    cs[i].code = tv
+  return pre
+
+# (the two bounds of slice e)
+fn hold_bounds(var g: G, e: Node, var lo: CT, var hi: CT) -> Str:
+  if not runs_code(&g, e.kids[1]) or not runs_code(&g, e.kids[2]): return ""
+  let es = [copy_node(e.kids[1]), copy_node(e.kids[2])]
+  var cs = [CT(lo.code + "", "Int"), CT(hi.code + "", "Int")]
+  let pre = hold_values(&g, es, &cs)
+  lo.code = cs[0].code + ""
+  hi.code = cs[1].code + ""
+  return pre
 
 fn wrap(var g: G, pre: [Str], expr: Str, post: [Str], ret: Str) -> CT:
   if pre.len == 0 and post.len == 0: return CT(expr, ret)
@@ -633,6 +695,9 @@ fn runs_code(var g: G, e: Node) -> Bool:
 # (before anything reads or writes the place), and p goes on through that pointer. "" for a plain one.
 fn hold_place(var g: G, e: Node, var p: Place) -> Str:
   if not p.ok or p.is_name or not runs_code(&g, e): return ""
+  return take_place(&g, &p)
+
+fn take_place(var g: G, var p: Place) -> Str:
   let q = tmp(&g)
   let pre = ct(g, p.ty) + " *" + q + " = &" + p.code + "; "
   p.code = "(*" + q + ")"
@@ -1097,6 +1162,8 @@ fn str_op(var g: G, e: Node) -> CT:
     if ops.len >= 3 or (seeded and ops.len == 2):
       var bs: [Bw] = []
       for x in ops: bs.push(bw_begin(&g, x, ""))
+      for i in 0..ops.len:
+        for j in i + 1..ops.len: bw_hold(&g, &bs[i], ops[i], ops[j])
       let tv = tmp(&g)
       var lens: [Str] = []
       var cats: [Str] = []
@@ -1200,6 +1267,7 @@ fn str_op(var g: G, e: Node) -> CT:
   var bl = vr_bw_begin(&g, e.kids[0], e.kids[1])
   let br = vr_bw_begin(&g, e.kids[1], e.kids[0])
   vr_bw_check(&g, e.kids[0], &bl)
+  bw_hold(&g, &bl, e.kids[0], e.kids[1])
   if br.ty == "Str?" or bl.ty == "Str?":
     err(g, e.line, "can't use '" + e.op + "' on " + tn(bl.ty) + " and " + tn(br.ty) + ": a Str? may be nil; give a default for nil in parentheses, (x else \"\"), or unwrap it first: if x = ...:")
   if br.ty != "Str":
@@ -2767,8 +2835,9 @@ fn g_slice(var g: G, e: Node) -> CT:
   if b.ty != "Str": err(g, e.line, "slices like s[a..b] work on strings and lists, not " + tn(b.ty))
   pure_index(&g, e.kids[1])
   pure_index(&g, e.kids[2])
-  let lo = value(&g, e.kids[1], "Int")
-  let hi = value(&g, e.kids[2], "Int")
+  var lo = value(&g, e.kids[1], "Int")
+  var hi = value(&g, e.kids[2], "Int")
+  let pre = hold_bounds(&g, e, &lo, &hi)
   let hc = lt_hi(&g, e, b.code, hi.code)
   var f = "vu_str_slice"
   if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
@@ -2776,7 +2845,8 @@ fn g_slice(var g: G, e: Node) -> CT:
   elif g.vp_on and e.id in g.vp_slices and b.p.ok and b.p.is_name and g.vars[b.p.root].kind == "param" and not g.vars[b.p.root].mutable: f = "vu_str_slice_view"
   elif e.id in g.slice_owned: f = "vu_str_slice_own"
   let lc = lt_lo(&g, e, lo.code, hi.code)
-  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})", "Str")
+  let call = f + "(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})"
+  return bw_end(&g, e.kids[0], b, call if pre == "" else "({{ " + pre + call + "; }})", "Str")
 
 # The end of s[a..i] where the loop's test showed i <= s.len (lt_facts): told to the C compiler, which
 # then drops that half of the slice's check
@@ -3001,16 +3071,21 @@ fn map_method(var g: G, e: Node) -> CT:
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   if name == "remove":
     if nargs_of(e) != 1: err(g, e.line, "m.remove(key) takes one key")
-    let p = place(&g, e.kids[0].kids[0])
+    var p = place(&g, e.kids[0].kids[0])
     if not p.ok or tkind(g, p.ty) != "map": err(g, e.line, ".remove(key) works on a map or set stored in a variable")
     write_check(&g, p, e.line, false)
     let key = map_key(p.ty)
     var kb = Bw(0, "", "", "", "", no_place())
     if is_set(p.ty): kb = elem_begin(&g, e.kids[1].kids[0], key)
     else: kb = key_begin(&g, e.kids[1].kids[0], key)
-    return bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mremove", p.ty, e.kids[1].kids[0]) + "&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    let ke = e.kids[1].kids[0]
+    let pre = take_place(&g, &p) if not p.is_name and order_shows(&g, e.kids[0].kids[0], ke) else ""
+    let r = bw_end(&g, ke, kb, mfn(g, "mremove", p.ty, ke) + "&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    if pre != "": return CT("({{ " + pre + r.code + "; }})", "Bool")
+    return r
   if nargs_of(e) != 2: err(g, e.line, "m.get(key, default) takes a key and a default value")
-  let bm = bw_begin(&g, e.kids[0].kids[0], "")
+  var bm = bw_begin(&g, e.kids[0].kids[0], "")
+  for k in 1..3: bw_hold(&g, &bm, e.kids[0].kids[0], e.kids[k].kids[0])
   let mt = bm.ty
   if is_set(mt): err(g, e.line, "sets have no .get(); test an element with 'x in s'")
   if tkind(g, mt) != "map": err(g, e.line, ".get(key, default) works on maps, not " + tn(mt))
@@ -3019,8 +3094,13 @@ fn map_method(var g: G, e: Node) -> CT:
   let key = map_key(mt)
   # (a key only looked up: a slice or strip of a variable is read where it is)
   slice_view_ok(&g, e.kids[1].kids[0], e)
-  let kb = lookup_key(&g, e.kids[1].kids[0], key)
+  let ke = e.kids[1].kids[0]
+  var kb = lookup_key(&g, ke, key)
   let d = value(&g, e.kids[2].kids[0], val)
+  let was = kb.mode
+  bw_hold(&g, &kb, ke, e.kids[2].kids[0])
+  # (a key held here isn't the variable whose hash is kept)
+  let held = kb.mode != was
   if val == "Str":
     # a copy of the value (the map keeps its own), or the default
     let dv = tmp(&g)
@@ -3028,10 +3108,10 @@ fn map_method(var g: G, e: Node) -> CT:
     # (lent where the result is only read: vr_get_roots)
     var cp = "vu_str_copy("
     if e.id in g.vr_ids: cp = "vu_str_lend_get("
-    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = " + cp + ev + "); }} " + dv + "; }})"
+    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + ("vu_mfindv_" + mg(g, mt) + "(" if held else mfn(g, "mfindv", mt, ke)) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = " + cp + ev + "); }} " + dv + "; }})"
     let sinner = bw_end(&g, e.kids[1].kids[0], kb, sc, "Str")
     return bw_end(&g, e.kids[0].kids[0], bm, sinner.code, sinner.ty)
-  let inner = bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mgetor", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
+  let inner = bw_end(&g, e.kids[1].kids[0], kb, ("vu_mgetor_" + mg(g, mt) + "(" if held else mfn(g, "mgetor", mt, ke)) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
   return bw_end(&g, e.kids[0].kids[0], bm, inner.code, inner.ty)
 
 fn construct_variant(var g: G, e: Node, vname: Str, expect: Str) -> CT:
