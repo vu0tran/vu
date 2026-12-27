@@ -314,7 +314,7 @@ fn kp_term(g: G, s: KpScan, e: Node, et: Str, ty: {Int: Str}) -> Str:
   if e.k == "name":
     if e.name == s.iv: return "Int"
     var t = ty.get(e.id, "")
-    if t == "" and e.name in g.consts: t = "Int"
+    if t == "" and e.name in g.consts: t = g.consts[e.name] + ""
     return t if t == "Int" or t == "Bool" or t == "Byte" else ""
   if e.k == "un":
     let a = kp_term(g, s, e.kids[0], et, ty)
@@ -448,12 +448,14 @@ fn kp_calls(k: Kp, e: Node, root: Str) -> Int:
 
 # ---- the rewrite
 
+# (ids far below those the struct-of-arrays rewrite gives, which reach -(1 << 42) in a program of 128
+# modules: two nodes with one id share what the checker keeps by id)
 fn kp_node(var k: Kp, kd: Str, line: Int) -> Node:
   var n = blank_node()
   n.k = kd + ""
   n.line = line
   k.nid += 1
-  n.id = -(1 << 42) - k.nid
+  n.id = -(1 << 50) - k.nid
   return n
 
 fn kp_nm(var k: Kp, name: Str, line: Int) -> Node:
@@ -469,7 +471,7 @@ fn kp_new(var k: Kp, e: Node, iv: Str, sub_: [Node]) -> Node:
     return kp_new(&k, b, "", [])
   var c = copy_node(e)
   k.nid += 1
-  c.id = -(1 << 42) - k.nid
+  c.id = -(1 << 50) - k.nid
   if e.id in k.ety: k.ety[c.id] = k.ety[e.id] + ""
   for i in 0..c.kids.len: c.kids[i] = kp_new(&k, e.kids[i], iv, sub_)
   return c

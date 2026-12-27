@@ -9550,7 +9550,9 @@ typedef struct {
     uint32_t epoch, good;
     uint8_t on, built, strikes;
 } vu_kp_site;
-typedef struct { int64_t stores, len, n; vu_kp_site s[]; } vu_kp;
+/* live: some scan has blocks to mark. Not once every block is to be computed again anyway, so the stores
+   of a list that changes all over test one word */
+typedef struct { int64_t stores, len, n, live; vu_kp_site s[]; } vu_kp;
 #define VU_KP(w) ((vu_kp *)(uintptr_t)((w) & ~(int64_t)1))
 static inline int64_t vu_kp_add(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_add_overflow(a, b, &r); return r; }
 static inline int64_t vu_kp_sub(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_sub_overflow(a, b, &r); return r; }
@@ -9568,7 +9570,7 @@ static __attribute__((noinline)) void vu_kp_drop(int64_t w) {
 }
 static __attribute__((noinline)) void vu_kp_all(int64_t w) {
     vu_kp *k = VU_KP(w);
-    k->stores = 0;
+    k->stores = 0; k->live = 0;
     for (int i = 0; i < k->n; i++) { k->s[i].nb = 0; k->s[i].most = 0; }
 }
 static __attribute__((noinline)) void vu_kp_from(int64_t w, int64_t len) {
@@ -9580,12 +9582,13 @@ static inline void vu_kp_mark(vu_kp_site *s, int64_t b) {
     s->mark[b >> 6] |= (uint64_t)1 << (b & 63);
     if (s->up) s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));
 }
-static __attribute__((noinline)) void vu_kp_at(int64_t w, int64_t i) {
+static __attribute__((noinline)) void vu_kp_at_(int64_t w, int64_t i) {
     vu_kp *k = VU_KP(w);
     /* (more stores than elements/16 since the last scan: it's as well to start over) */
     if (++k->stores > (k->len >> 4) + 1024) { vu_kp_all(w); return; }
     for (int j = 0; j < k->n; j++) vu_kp_mark(&k->s[j], i >> 6);
 }
+static inline void vu_kp_at(int64_t w, int64_t i) { if (VU_KP(w)->live) vu_kp_at_(w, i); }
 static __attribute__((noinline)) void vu_kp_range(int64_t w, int64_t a, int64_t b) {
     vu_kp *k = VU_KP(w);
     if (a < 0) a = 0;
@@ -9645,6 +9648,8 @@ static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int s
             s->rest = span > INT64_MAX >> 24 ? INT64_MAX : span * ((int64_t)64 << (s->strikes < 16 ? s->strikes : 16));
             s->strikes++; s->good = 0;
             vu_kp_off(s);
+            k->live = 0;
+            for (int i = 0; i < k->n; i++) k->live |= k->s[i].nb > 0;
             return false;
         }
         if (++s->good == 256) { s->strikes = 0; s->good = 0; }
@@ -9659,7 +9664,7 @@ static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int s
     }
     if (vals && s->nb < nb) for (int64_t b = s->nb >> 6; b <= (nb - 1) >> 6; b++) s->upok[b >> 6] &= ~((uint64_t)1 << (b & 63));
     if (s->nb < nb) s->nb = nb;
-    s->seen = span >> 6; s->redo = 0;
+    s->seen = span >> 6; s->redo = 0; k->live = 1;
     *epoch = s->epoch;
     return true;
 }
@@ -180366,4 +180371,4 @@ VU_FN L_Str fn_cp_code(T_G *restrict v_g) {
     #line 16981 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1290977417 */
+#include "vuc_seed_tail.h" /* 1913817299 */
