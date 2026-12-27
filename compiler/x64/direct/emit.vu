@@ -324,7 +324,8 @@ fn typ(g: Info,b: B,e: N) -> Str:
       if f.startswith("<(") or f.startswith("<!("):
         let of=fn_types("<("+f[f.find("(")+1..f.len])
         return of[of.len-1]+""
-    if n in g.fun: return g.items[g.fun[n]].ret + ""
+    # (line.split(","), where the program has a function called split: the language's)
+    if n in g.fun and (e.c[0].k!="field" or not built_in(typ(g,b,e.c[0].c[0]),n)): return g.items[g.fun[n]].ret + ""
     if e.c[0].k=="field" and (n=="get" or n=="pop"):
       let t=typ(g,b,e.c[0].c[0])
       if t.startswith("{{") and t.endswith("}}"): return t[t.find(": ")+2..t.len-1]
