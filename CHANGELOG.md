@@ -7,6 +7,13 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Tests: three programs calling C failed the split check on macOS
+
+- `run_split.sh` failed ffi 102, 106 and 115 on arm64 Macs, and none was a fault of the compiler: 102 and 106
+  print whether the program keeps x28, which rightly differs split and whole (now left out of that comparison,
+  what they compute is still compared, 106's C result now too), and 115's C gave
+  `getcontext` 56 bytes for the 880 it writes.
+
 ## Carved slabs handed out while in use
 
 A program with par loops or tasks could write over its own memory, since carved memory is given back

@@ -122,7 +122,14 @@ for m in ffi/*/main.vu; do
   case "$m" in *vips*) pkg-config --exists vips || continue;; esac
   d=$(dirname "$m")
   o1=$(cd "$d" && VU_SPLIT=off timeout 120 "$VU" run main.vu 2>&1); o2=$(cd "$d" && VU_SPLIT=always VU_SPLIT_LINES=40 timeout 120 "$VU" run main.vu 2>&1)
-  if [ "$o1" = "$o2" ] && [ "$o2" = "$want" ]; then nf=$((nf+1)); else badf="$badf $m: [$o1] [$o2]"; fi
+  # (two of them print whether the program keeps x28 (VU_FTL_X28, macOS on arm64) before what it computes.
+  # That choice rightly differs: 102's split build can't keep it, and 106's instruction that clears x28 is
+  # only in optimized code, which a split vu run isn't. Only that digit is left out, on all three sides;
+  # run_ffi.py checks the choice itself)
+  nomode=""
+  case "$m" in */102_x28_split_value/*) nomode='1s/^[01] /- /';; */106_x28_inline_branch/*) nomode='1s/^mode [01] /mode - /';; esac
+  c1=$(printf '%s\n' "$o1" | sed "$nomode"); c2=$(printf '%s\n' "$o2" | sed "$nomode"); cw=$(printf '%s\n' "$want" | sed "$nomode")
+  if [ "$c1" = "$c2" ] && [ "$c2" = "$cw" ]; then nf=$((nf+1)); else badf="$badf $m: [$o1] [$o2]"; fi
 done
 [ -z "$badf" ] && [ $nf -ge 10 ]; check "programs calling C print the same split and whole ($nf programs)" $? "$badf"
 }
