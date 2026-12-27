@@ -7,6 +7,18 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## vtsc and vgolint compile again
+
+Built optimized, `ts/vtsc.vu`, `ts/vlint.vu` and `golint/main.vu` stopped at the C compiler on main, with gcc
+and with clang, since `e06a9c82` (Dec 23): @@FAILS@@. Loops hold the header of a list they only
+index in a local copy (`hdr_hold`), and that commit let them hold an [Int]'s. A list a function lends out of
+a struct is a view that's copied when the struct changes, and the copy it makes is told from the original by
+the view's pointer; held, it was a value there. A list that may still have to be copied isn't held now.
+
+Nothing in the gate built these programs optimized: they were built with `--debug`, or their C was made and
+not compiled. `tests/run_tool_builds.sh` now compiles the C of 11 of the repository's programs with gcc and
+with clang (checking only, 53 s on two cores). Test 7394 is the case in 30 lines.
+
 ## Automatic optimizations: everyday spellings, and #194's on today's main
 
 The rewrites of #194 (below, as its author measured them) brought to today's main, and new ones for

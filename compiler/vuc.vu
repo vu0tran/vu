@@ -20626,6 +20626,12 @@ type HdrHold:
   # reachable from nowhere, which LeakSanitizer reports (tests/targeted/628 under gcc on x86-64).
   root: Str = ""
 
+# Whether v may still have to be copied before the variable it points into changes
+fn soft_held(g: G, v: Int) -> Bool:
+  for sc in g.scopes:
+    if has_int(sc.softs, v): return true
+  return false
+
 fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
   var held: [HdrHold] = []
   if n.is_par or g.par_on: return held
@@ -20644,6 +20650,9 @@ fn hdr_hold(var g: G, n: Node, var decls: [Str]) -> [HdrHold]:
     # copy of it made at every entry to this loop was 3 words moved for nothing: bench/field's picker
     # copied its grid's header at each of its 4-step loops, once per cell visited)
     if v in g.hh_on: continue
+    # (nor one that points into another variable until that one changes, soft_copy: the copy it then
+    # makes is told from the original by the pointer, which a held header isn't)
+    if soft_held(g, v): continue
     let ty = g.vars[v].ty + ""
     if tkind(g, ty) != "list": continue
     let el = inner_of(ty)

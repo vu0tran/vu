@@ -16220,6 +16220,7 @@ VU_FN void fn_pm_note(T_G *restrict v_g, int64_t v_line, vu_str *restrict v_note
 VU_FN vu_str fn_pm_why(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN int64_t fn_delta_enter(T_G *restrict v_g, T_Node *restrict v_loop, L_Str *restrict v_decls);
 VU_FN VU_CLONE bool fn_stmt(T_G *restrict v_g, T_Node *restrict v_n);
+VU_FN bool fn_soft_held(T_G *restrict v_g, int64_t v_v);
 VU_FN L_S_HdrHold fn_hdr_hold(T_G *restrict v_g, T_Node *restrict v_n, L_Str *restrict v_decls);
 VU_FN VU_CLONE void fn_hh_walk(T_Node *restrict v_e, bool v_ok, M3_StrBool *restrict v_uses, M3_StrBool *restrict v_pushed, bool *restrict v_stop);
 VU_FN int64_t fn_last_use(T_G *restrict v_g, T_Node *restrict v_e);
@@ -180025,4 +180026,4 @@ VU_FN bool fn_jz_strs1(T_G *restrict v_g, vu_str *restrict v_t, M3_StrBool *rest
     #line 16572 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2817510238 */
+#include "vuc_seed_tail.h" /* 7783608 */
