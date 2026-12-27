@@ -451,7 +451,7 @@ fn kill(var b:B,p:Str,inside:Bool):
     if gone: b.seen[i].key=""
 
 fn reads_only(n:Str)->Bool:
-  return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","write","send","recv","close"] or reads_more(n)
+  return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","send","recv","close"] or reads_more(n)
 
 # Drops what running e may change (before a loop: its body has run when it comes round again).
 fn kill_all(g:Info,var b:B,e:N):
