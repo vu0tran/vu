@@ -26,11 +26,12 @@ if [ -x "$py" ] && "$py" -c 'import mcp_server_fetch' 2>/dev/null; then
   jobs=${VU_FETCH_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
   mkdir "$work/cmd" "$work/out"
   # one small script per run, named for it; xargs gets the names
+  n=3000 rounds=200; [ -z "$SUITE_QUICK" ] || { n=600 rounds=60; }
   for part in url robots guard tok charset; do for s in 1 2; do
-    printf '"%s" "%s" %s "%s" --seed %s --n 3000\n' "$py" "$d/mcp_fetch/parts.py" $part "$work/$part" $s > "$work/cmd/part-$part-$s"
+    printf '"%s" "%s" %s "%s" --seed %s --n %s\n' "$py" "$d/mcp_fetch/parts.py" $part "$work/$part" $s $n > "$work/cmd/part-$part-$s"
   done; done
   for b in $([ -n "$SUITE_QUICK" ] && echo san || echo plain san); do for s in 1 2; do
-    printf 'python3 "%s" "%s" "%s" --seed %s --rounds 200\n' "$d/run_mcp_fetch.py" "$work/$b" "$py" $s > "$work/cmd/server-$b-$s"
+    printf 'python3 "%s" "%s" "%s" --seed %s --rounds %s\n' "$d/run_mcp_fetch.py" "$work/$b" "$py" $s $rounds > "$work/cmd/server-$b-$s"
   done; done
   parts="part-url-1 part-url-2 part-robots-1 part-robots-2 part-guard-1 part-guard-2 part-tok-1 part-tok-2 part-charset-1 part-charset-2"
   servers="server-plain-1 server-plain-2 server-san-1 server-san-2"

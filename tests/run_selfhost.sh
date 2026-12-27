@@ -66,6 +66,8 @@ cd ../tests/selfhost
 # against the lexer and parser in order: VU_PARSE=split, Round 22P)
 for pmode in "" split; do
 while IFS=$'\t' read -r f want sum; do
+  # (20,000 links: the unoptimized compiler's larger frames run out of stack. The whole gate checks it)
+  [ -n "$SUITE_QUICK" ] && [ "$f" = r22_13_chain_20000.vu ] && continue
   got=$(VU_PARSE=$pmode "$work/s2" check "$f" 2>&1 | head -1)
   gsum=-
   [ -z "$got" ] && got=- && gsum=$(VU_PARSE=$pmode "$work/s2" run "$f" 2>&1 | md5sum | cut -c1-12)

@@ -76,9 +76,9 @@ PROGRAMS = {
     "run_zstd.sh": ["zstd/vuzstd.vu"],
 }
 
-PARTS = 11          # x86-64 runners at most: with the other jobs, what the account's 20 leave beside main's runs
-PART = 140          # seconds of suites a part should take
-BUDGET = 640        # seconds of a runner for the targeted tests on x86-64
+PARTS = 13          # x86-64 runners at most: with the other jobs, what the account's 20 leave beside main's runs
+PART = 150          # seconds of suites a part should take
+BUDGET = 420        # seconds of a runner for the targeted tests on x86-64
 OTHER = {"ubuntu-24.04-arm": (2, 130), "macos-15": (1, 110)}   # jobs, and each one's seconds of targeted tests
 SMOKE = 150         # targeted tests when the change isn't the compiler's but can't be placed
 TWICE = 2           # programs that run each shared piece of changed C
