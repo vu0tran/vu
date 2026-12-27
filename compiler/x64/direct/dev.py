@@ -10,7 +10,7 @@
 NAME is part of a program's path. Kept in ~/.cache/vu-x64: the C runtime's object, stock vuc's
 binaries (clang-19) with their output, each under a hash of what it was made from.
 measure.py doesn't use any of it: a cold build is timed with nothing kept."""
-import hashlib, json, os, platform, statistics as S, subprocess, sys, tempfile, threading, time
+import functools, hashlib, json, os, platform, re, statistics as S, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 D = Path(__file__).resolve().parent
@@ -36,8 +36,11 @@ PROGRAMS = {
 
 def digest(*parts):
     h = hashlib.sha256()
-    for p in parts: h.update(p.read_bytes() if isinstance(p, Path) else str(p).encode())
+    for p in parts: h.update(of_file(p, p.stat().st_mtime_ns) if isinstance(p, Path) else str(p).encode())
     return h.hexdigest()[:16]
+
+@functools.lru_cache(None)
+def of_file(p, changed): return hashlib.sha256(p.read_bytes()).digest()
 
 def kept(name, make):
     """The file STORE/name, made by make(path) the first time."""
@@ -80,8 +83,18 @@ def tree(src, glue=""):
     if r.returncode: raise RuntimeError(r.stderr.decode()[:300])
     return r.stdout
 
+def modules(src):
+    """src and the modules beside it that it imports, and that these do."""
+    found, todo = {}, [Path(src)]
+    while todo:
+        p = todo.pop()
+        if p in found or not p.exists(): continue
+        found[p] = True
+        todo += [p.parent / (m + ".vu") for m in re.findall(r"^(?:import|from)\s+(\w+)", p.read_text(errors="replace"), re.M)]
+    return sorted(found)
+
 def tree_of(src):   # (the checked tree depends on the source and what it imports, never on emit.vu)
-    parts = [D / "front", *sorted(src.parent.glob("*.vu")), *sorted((ROOT / "std").glob("*.vu"))]
+    parts = [D / "front", *modules(src), *sorted((ROOT / "std").glob("*.vu"))]
     name = "tree-" + digest(str(src), *parts)
     return kept(name, lambda out: out.write_bytes(tree(src, STORE / (name + ".glue"))))
 
