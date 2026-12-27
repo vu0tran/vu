@@ -30,14 +30,33 @@ fn searches(g: G, n: Node, var look: {Int: Str}):
     if names.len > 0 or shape != "": look[n.id] = join(names, ",") + "|" + shape
   for kid in n.kids: searches(g, kid, &look)
 
+# The names, by node, at which a connection or a listener, or a struct with one in a field, moves on.
+fn given_away(g: G) -> {Int: Bool}:
+  var holds = {"Conn": true, "Listener": true}
+  var more = g.gone.len > 0
+  while more:
+    more = false
+    for name, s in g.structs:
+      if name in holds: continue
+      for f in s.fields:
+        if f.ty.strip("?") in holds:
+          holds[name] = true
+          more = true
+          break
+  var out: {Int: Bool} = {}
+  for id, _ in g.gone:
+    if g.ety.get(id, "").strip("?") in holds: out[id] = true
+  return out
+
 # Output the checked tree in pre-order, a line for each node: how many nodes under it follow, its kind,
 # line and number, and then what it has of the rest, each behind a letter. (parse in emit.vu reads them.)
 #   n m o v   name, name2, op, v       t r   the type written there, a function's result
 #   y         the type the checker found   s   names, with commas between them
 #   i p       ival, prec                 B F G   big, flag, flag2
+#   M         a variable of a connection, or a struct that holds one, that gives it away here
 #   u         what's proven: 1, its result fits in an Int; 2, its index is in range
 #   l         what searches found
-fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, var buf: Str):
+fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, gone: {Int: Bool}, var buf: Str):
   buf += "{n.kids.len} {n.k} {n.line} {n.id}"
   text(&buf, " n", n.name)
   text(&buf, " m", n.name2)
@@ -57,11 +76,12 @@ fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, var
   if n.big: buf += " B"
   if n.flag: buf += " F"
   if n.flag2: buf += " G"
+  if n.id in gone: buf += " M"
   let proven = sure.get(n.id, 0)
   if proven != 0: buf += " u{proven}"
   text(&buf, " l", look.get(n.id, ""))
   buf += "\n"
-  for kid in n.kids: tree_line(kid, types, sure, look, &buf)
+  for kid in n.kids: tree_line(kid, types, sure, look, gone, &buf)
 
 # A text as it is; in hex behind a % when it has a space, an end of a line or a % in it.
 fn text(var buf: Str, letter: Str, s: Str):
@@ -509,7 +529,8 @@ fn main(fs: Fs, os: Os) throws:
     fs.write(glue, lines)?
   # (support.vu's own generic functions are called by the emitter, by name)
   if "dxload" not in tables[0].fns: items = settled(&tables[0], items)
+  let gone = given_away(tables[0])
   for it in items:
     var buf = ""
-    tree_line(it, tables[0].ety, sure, look, &buf)
+    tree_line(it, tables[0].ety, sure, look, gone, &buf)
     write(buf)

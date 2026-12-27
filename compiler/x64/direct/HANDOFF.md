@@ -42,8 +42,8 @@ emit.vu needs to know none of it. support.vu's own generic functions stay as the
    (auto/split_count, cold/split_tag), bytes skipped 16 at a time (scan/findbyte, rtscan/strs), a set used only
    for its size (intent/distinct), searches for a text's start or end (auto/path_lookup).
    Not the range proofs: tried, they took out no check (RESULTS.md).
-2. What's refused most: spans__pack of unordered loops, functions declared inside functions, memo(), share() of
-   a channel, most of Net. `sweep.py tests` lists them.
+2. What's refused still: Shared's unique() (below), TLS, unordered loops' packed spans, connections in lists, maps and
+   channels. `sweep.py tests` lists them.
 3. Searches by two fields at once: collection_paths/join is at 2%. The analysis finds them (column2 in LixM,
    c4_stmt.vu), `searches` leaves them out, and dxindex has keys of one field only.
 4. The Mac: assembling is over half of its cold build.
@@ -155,6 +155,24 @@ What to try next. The figures are Graviton4's, of LLVM:
 The checked tree (front.vu writes it, emit.vu's parse reads it) has a line for a node: how many children, its
 kind, line and number, then a letter and a value for each field that isn't empty (tree_line in front.vu lists
 them). `front` and `emit` must be of one version.
+
+Shared's `unique` is refused, on purpose: vuc stops the program unless the handle is the only one, and here handles
+aren't counted. What counting would take, so that nobody starts it by accident:
+
+* Only the types on which `unique` is called need it. For them share(), copy() and .share() each add one: the small part.
+* The drops are the work: locals, `own` parameters, fields and elements that are overwritten, and every list, map and
+  struct that contains such a value.
+* What sits in enums, optionals and closures is never freed here, so a handle there would stay counted, and
+  `unique` would stop a right program: those drops have to be written too.
+* The danger is the other way round. One drop too many makes a shared value look like the only one: a silent wrong
+  answer, where a refusal is loud. Every new drop needs its cases for that.
+* The builds that people use come from vuc and LLVM, which count. So it stays out until somebody needs it here.
+
+Connections and listeners close when their owner ends (Info.shut in emit.vu). The checker's own moves say where one
+is given away: front.sh notes in move_place which name it was (g.gone, `M` in the tree). The emitter empties the variable
+there, and closes at each way out of a scope what a variable still holds (Local.shut, Vdxshut); a struct with a connection in
+a field is closed the same way, its memory stays. `placed` refuses every place that isn't known to give or to keep one,
+a name that moves without the mark among them. So a new kind of expression is refused until it's thought through.
 
 Things that cost time to find:
 
