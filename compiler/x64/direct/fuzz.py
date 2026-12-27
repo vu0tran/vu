@@ -297,6 +297,12 @@ class Gen:
         if k < .62:
             q, v = self.place(r.choice(["Int?", "Str?"])), self.new("w")
             return [f"{pad}let {v} = {q} else {self.value('Str' if q.endswith('.e') else 'Int')}", f"{pad}{self.mix(v + ('.len' if q.endswith('.e') else ''))}"] if q else []
+        if k < .67:             # a closure's own copy
+            v, f, d, n = self.new("w"), self.new("f"), self.new("d"), self.place("Int")
+            out = [f"{pad}var {v} = {self.row()}", f"{pad}let {f} = own fn({d}: Int) => {v}.n * 10 + {v}.id + {d}"]
+            self.vars.append((v, "Row", True))
+            out.append(f"{pad}{v}.n += 1" if r.random() < .5 else f"{pad}{v} = {self.row()}")
+            return out + [f"{pad}{self.mix(f'{f}({n or 1}) + {v}.n')}"]
         if k < .8:              # one arm or the other, changed afterwards
             t = r.choice(["Row", "Row", "Row", "Ev", "Str", "[Int]", "In"])
             v = self.new("w")

@@ -24,6 +24,10 @@ The first four were silent: programs built with this backend before should be bu
 swapped out of them, both arms of a conditional, one struct stored in several places, repeated lists and enums:
 31 of its first 895 programs differed from vuc, none of the 1,351 after the mends.
 
+Three more, about what a statement computes: the default in `m.get(k, d)` was only computed when the key is
+missing, so what it printed or where it stops was lost; `f().get(k, d)` called `f` twice; and so did
+`xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
+
 ## CI: a merge asks for the whole gate itself
 
 The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule
