@@ -1119,6 +1119,10 @@ enum { VU_T_PF, VU_T_IPF, VU_T_KEYS, VU_T_SPF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, 
 #endif
 #endif
 #endif
+/* A lookup in a map with Int keys (rt/map_ic.c, map_io.c) reads its control bytes, then the bucket they
+   name: two cache misses in a big map, the second's address known only from the first. The bucket is
+   nearly always within the first few after the probe's start, so that place is fetched at once and
+   the two overlap. */
 #ifndef VU_EARLY
 #define VU_EARLY(p) __builtin_prefetch(p)
 #endif
@@ -1809,13 +1813,11 @@ static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <=
    pages (2 MB on x86-64 and most ARM64), so that a read of it doesn't also miss in the processor's
    table of pages, and so that filling it takes one page fault where it took 512. Only from
    VU_HUGE_MIN bytes on: a huge page is given whole when any of it is touched, so what a block doesn't
-   use costs at most its last 2 MB. Only a hint: where huge pages are off, or always on, it changes
+   use costs at most its last 2 MB. (Not the slabs small objects are carved from: each size's slab is
+   partly unused, and vuc checking itself took 26% more memory for 13% less CPU.) Only a hint: where huge pages are off, or always on, it changes
    nothing. */
 #ifndef VU_HUGE_MIN
 #define VU_HUGE_MIN ((size_t)4 << 20)
-#endif
-#ifndef VU_CV_HUGE
-#define VU_CV_HUGE ((size_t)8 << 20)   /* (a power of two) */
 #endif
 #if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(VU_MALLOC)
 __attribute__((noinline, cold)) VU_ONCE void vu_huge_ask(void *p, size_t b);
@@ -1833,7 +1835,6 @@ __attribute__((noinline, cold)) VU_ONCE void vu_huge_ask(void *p, size_t b) {
     errno = e;
 }
 #endif
-#define VU_HUGE_ON 1
 #define VU_HUGE(p, b) do { if (__builtin_expect((b) >= VU_HUGE_MIN, 0)) vu_huge_ask((p), (b)); } while (0)
 #else
 #define VU_HUGE(p, b) ((void)0)
@@ -1948,12 +1949,6 @@ __attribute__((noinline)) VU_ONCE void *vu_cv_slab(char **cur, char **end, int p
         vu_cv_hdr *h = (vu_cv_hdr *)s;
         h->size = (uint32_t)size; h->pool = (uint32_t)pool; h->k = (uint32_t)k;
         vu_cv_fresh += VU_CV_SLAB;
-#ifdef VU_HUGE_ON
-        /* (from VU_CV_HUGE bytes on, huge pages for what comes next: as much again as is in use, asked
-           for once a doubling, and slabs are used in order, so no more than 2 MB of it is ever idle) */
-        if (vu_cv_used >= VU_CV_HUGE && !(vu_cv_used & (vu_cv_used - 1)))
-            vu_huge_ask(s, vu_cv_used < VU_CV_SPAN - vu_cv_used ? vu_cv_used : VU_CV_SPAN - vu_cv_used);
-#endif
         __atomic_store_n(&vu_cv_used, vu_cv_used + VU_CV_SLAB, __ATOMIC_RELEASE);
         *cur = s + 16 + size;
         *end = s + VU_CV_SLAB;
