@@ -230,6 +230,9 @@ fn settle(var g: G, var e: Node, var used: {Str: Bool}):
     let of = copy_node(e.kids[0])
     let name = of.name + ""
     e = named(&g, "let", name, e.line, "", [of])
+  if e.k == "assign" and e.kids[0].k == "index" and e.kids[0].kids[0].k == "name":
+    let t = g.ety.get(e.kids[0].kids[0].id, "")
+    if t != "": same_name(&g, e.kids[1], e.kids[0].kids[0].name, t)
   for i in 0..e.kids.len: settle(&g, &e.kids[i], &used)
   if e.k == "call" and e.kids[0].k == "field": whose(g, &e)
   if e.k == "call" and e.id in g.to: meant(&g, &e, &used)
@@ -309,6 +312,13 @@ fn choices(g: G, var e: Node):
     for v in g.enums[t].variants:
       if v.name == name or v.name == bare or (found == "" and v.name.endswith("__" + bare)): found = v.name + ""
     if found != "": e.kids[i].name = found
+
+# m[k] = m.get(k, d) + x: the checker does this in one step and keeps no type for the second m. It's the first
+# one's, a variable of type t.
+fn same_name(var g: G, e: Node, name, t: Str):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "name" and e.name == name and e.id not in g.ety: g.ety[e.id] = t + ""
+  for x in e.kids: same_name(&g, x, name, t)
 
 # x.f(y) that's still written so, with a function f in the program: name2 stays only if f is what the checker
 # took it for. Its own table of what's built in has the last word where it kept nothing; "?" when even that

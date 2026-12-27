@@ -19,6 +19,9 @@ The list is gone. The checker decides whether `x.f(y)` is a function of the prog
 backend now gets that decision with the call; a call the checker has kept no decision for goes by the checker's
 own table, and one that even that can't tell is refused. `vu build` wasn't affected.
 
+**Later**: that refused `m[k] = m.get(k, 0) + 5` in programs with a function `get` of their own (13 of the repository's
+tests): the checker does such a line in one step and keeps nothing for the call. The second m now has the first one's type.
+
 `names.py`, new and part of `dev.py test`, reads the names from the checker's source: a program for each of 12 kinds
 of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`; one more calls them in generic
 functions, and one has functions with every name the backend compares with. A method that's added to the language
