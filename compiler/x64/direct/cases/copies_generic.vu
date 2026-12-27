@@ -1,0 +1,101 @@
+# Copies of plain structs in generic functions, tuples, comprehensions and parallel loops.
+type Row:
+  id, n: Int
+type Pt:
+  x, y: Float
+type En:
+  A(r: Row)
+  B
+type Box[T]:
+  v: T
+  all: [T]
+type W:
+  r: Row
+  e: En
+fn rr(r: Row) -> Str: return "{r.id}:{r.n} "
+fn se(e: En) -> Str:
+  match e:
+    A(r): return rr(r)
+    B: return "b "
+fn keep[T](var b: Box[T], x: T):
+  b.all.push(x)
+  b.v = x
+fn same[T](x: T) -> T: return x
+fn pick[T](a: T, b: T, c: Bool) -> T: return a if c else b
+fn first[T](xs: [T]) -> T?:
+  if xs.len == 0: return nil
+  return xs[0]
+fn twice[T](x: T) -> [T]: return [x, x]
+fn two(xs: [Row]) -> (Row, [Row], Int):
+  var c = xs[0..xs.len]
+  return (xs[0], c, 3)
+fn main():
+  var r = Row(1, 1)
+  var b = Box(r, [r])
+  keep(&b, r)
+  b.v.n = 5
+  b.all[1].n = 6
+  print(rr(r) + rr(b.v) + rr(b.all[0]) + rr(b.all[1]))
+  var s = same(r)
+  s.n = 7
+  var p = pick(r, s, true)
+  p.n = 8
+  var f = first([r, s]) else Row(0, 0)
+  f.n = 9
+  var tw = twice(r)
+  tw[0].n = 10
+  print(rr(r) + rr(s) + rr(p) + rr(f) + rr(tw[0]) + rr(tw[1]))
+  var rs = [r, s, p]
+  var (h, all, k) = two(rs)
+  h.n = 11
+  all[0].n = 12
+  all[1].id = 13
+  print(rr(rs[0]) + rr(rs[1]) + rr(h) + rr(all[0]) + rr(all[1]) + "{k}")
+  var w = W(r, A(r))
+  var v = w
+  match var v.e:
+    A(x): x.n = 21
+    B: print("?")
+  v.r.n = 22
+  print(rr(w.r) + se(w.e) + rr(v.r) + se(v.e) + rr(r))
+  var ws = [w] * 2
+  ws.push(v)
+  match var ws[0].e:
+    A(x): x = Row(3, 30)
+    B: print("?")
+  ws[1].e = ws[2].e
+  match var ws[1].e:
+    A(x): x.id = 4
+    B: print("?")
+  for x in ws: print(rr(x.r) + se(x.e))
+  var out = [Row(0, 0)] * 4
+  par for i in 0..4:
+    var mine = r
+    mine.n = i
+    out[i] = mine
+  out[0].id = 9
+  print(rr(out[0]) + rr(out[3]) + rr(r))
+  let mapped = [Row(x.n, x.id) for x in out]
+  let kept = [x for x in out]
+  out[1].n = 100
+  print(rr(mapped[1]) + rr(kept[1]) + rr(out[1]))
+  var pts = [Pt(1.0, 2.0)] * 3
+  pts[0].x = 5.0
+  let q = pts[0]
+  pts[0].y = 6.0
+  pts[2] = pts[0]
+  pts[0].x = 1.5
+  print("{q.x} {q.y} {pts[0].x} {pts[1].x} {pts[2].x} {pts[2].y}")
+  for var x in rs: x.n += 100
+  print(rr(rs[0]) + rr(r) + rr(rs[2]))
+  let add = fn(d: Int) => r.n + d
+  print("{add(1)}")
+  var grown: [Row] = []
+  for i in 0..3:
+    grown.push(r)
+    grown[i].id += i
+  let end = grown[2]
+  grown.truncate(1)
+  grown.push(Row(50, 50))
+  grown.push(Row(60, 60))
+  print(rr(grown[0]) + rr(end) + rr(grown[2]) + rr(r))

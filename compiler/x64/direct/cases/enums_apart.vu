@@ -1,0 +1,95 @@
+# A copied enum of plain data stays as it was when match var changes the other one.
+type Row:
+  id, n: Int
+type En:
+  Has(r: Row)
+  Num(v: Int)
+  No
+type P:
+  e: En
+  k: Int
+type Q:
+  o: Row?
+  i: Int?
+  k: Int
+fn se(e: En) -> Str:
+  match e:
+    Has(r): return "h{r.id}:{r.n} "
+    Num(v): return "v{v} "
+    No: return "no "
+fn up(var e: En):
+  match var e:
+    Has(r): r.n += 1
+    Num(v): v += 1
+    No: print("-")
+fn sq(q: Q) -> Str:
+  var s = "q{q.k}"
+  if r = q.o: s += " {r.id}:{r.n}"
+  if i = q.i: s += " i{i}"
+  return s + "; "
+fn giv(e: En) -> En: return e
+fn givp(p: P) -> P: return p
+fn both(p: P) -> (P, P): return (p, p)
+fn main():
+  var e = Num(1)
+  let a = e
+  up(&e)
+  print(se(a) + se(e))
+  var b = giv(e)
+  up(&b)
+  print(se(b) + se(e))
+  var p = P(e, 1)
+  up(&e)
+  print(se(p.e) + se(e))
+  var p2 = p
+  up(&p2.e)
+  print(se(p.e) + se(p2.e))
+  var p3 = givp(p)
+  up(&p3.e)
+  print(se(p.e) + se(p3.e))
+  var ps = [p] * 3
+  up(&ps[1].e)
+  print(se(p.e) + se(ps[0].e) + se(ps[1].e) + se(ps[2].e))
+  ps[0] = ps[1]
+  up(&ps[0].e)
+  print(se(ps[0].e) + se(ps[1].e))
+  ps.push(p)
+  up(&ps[3].e)
+  print(se(p.e) + se(ps[3].e))
+  let (x, y) = both(p)
+  var z = x
+  up(&z.e)
+  print(se(p.e) + se(x.e) + se(y.e) + se(z.e))
+  var es = [e] * 3
+  up(&es[1])
+  es[2] = es[1]
+  up(&es[2])
+  print(se(e) + se(es[0]) + se(es[1]) + se(es[2]))
+  var m: {Int: En} = {}
+  m[1] = e
+  m[2] = m[1]
+  up(&e)
+  print(se(e) + se(m[1]) + se(m[2]))
+  var h = Has(Row(1, 1))
+  var hs = [h, h]
+  up(&hs[0])
+  print(se(h) + se(hs[0]) + se(hs[1]))
+  p.e = h
+  up(&h)
+  print(se(h) + se(p.e))
+  var c = h if p.k == 1 else e
+  up(&c)
+  print(se(h) + se(c))
+  let old = c
+  for i in 0..3:
+    let was = c
+    up(&c)
+    print(se(was) + se(c))
+  print(se(old))
+  let ch: Chan[En] = chan(2)
+  ch.send(c)
+  up(&c)
+  print(se(ch.recv() else No) + se(c))
+  var o: En? = c
+  if var v = o: up(&v)
+  print(se(o else No) + se(c))

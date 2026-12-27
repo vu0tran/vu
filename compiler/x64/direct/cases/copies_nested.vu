@@ -1,0 +1,116 @@
+# Copies of structs that hold structs, and of enums and maps with them.
+type Row:
+  id, n: Int
+type In:
+  k: Int
+  r: Row
+  s: Str
+type Deep:
+  a: Row
+  b: Row
+  c: Byte
+  f: Float
+type Tree:
+  v: Int
+  kids: [Tree]
+  d: Deep
+type Shape:
+  Box(d: Deep, k: Int)
+  Line(s: Str)
+  Many(xs: [Row])
+fn rr(r: Row) -> Str: return "{r.id}:{r.n} "
+fn dd(d: Deep) -> Str: return rr(d.a) + rr(d.b) + "{d.c} {d.f} "
+fn bump(var r: Row): r.n += 1
+fn deep(var d: Deep):
+  bump(&d.a)
+  d.b = d.a
+  bump(&d.b)
+  d.f += 0.5
+fn choose(a: Deep, b: Deep, k: Int) -> Deep:
+  if k == 1: return a
+  if k == 2: return b
+  var c = a if k > 5 else b
+  c.a.n = 900
+  return c
+fn chain(var t: Tree) -> Int:
+  var n = 0
+  for i in 0..t.kids.len:
+    t.kids[i].d = t.d
+    deep(&t.kids[i].d)
+    n += chain(&t.kids[i])
+  return n + t.d.a.n
+fn opt(k: Int) -> Deep?:
+  if k == 0: return nil
+  return Deep(Row(k, k), Row(k, k), 'a', 1.5)
+fn fails(d: Deep, k: Int) -> Deep throws:
+  if k == 0: fail "no"
+  return d
+fn st(s: Shape) -> Str:
+  match s:
+    Box(d, k): return dd(d) + "{k}"
+    Line(x): return x
+    Many(xs): return "{xs.len}" + (rr(xs[0]) if xs.len > 0 else "")
+fn main():
+  let base = Deep(Row(1, 1), Row(2, 2), 'x', 0.5)
+  var a = base
+  deep(&a)
+  print(dd(base) + dd(a))
+  var c = choose(base, a, 9)
+  print(dd(c) + dd(base))
+  var c1 = choose(base, a, 1)
+  deep(&c1)
+  var c2 = choose(base, a, 3)
+  deep(&c2)
+  print(dd(c1) + dd(c2) + dd(base) + dd(a))
+  var t = Tree(1, [Tree(2, [], a), Tree(3, [Tree(4, [], a)], a)], base)
+  print("{chain(&t)} " + dd(t.d) + dd(t.kids[0].d) + dd(t.kids[1].kids[0].d) + dd(a))
+  var o = opt(2) else base
+  deep(&o)
+  var o2 = opt(0) else base
+  deep(&o2)
+  print(dd(o) + dd(o2) + dd(base))
+  var f = fails(base, 1) else a
+  deep(&f)
+  var f2 = fails(base, 0) else a
+  deep(&f2)
+  print(dd(f) + dd(f2) + dd(base) + dd(a))
+  var s = Box(a, 1)
+  let s0 = Box(a, 2)
+  match var s:
+    Box(d, k):
+      deep(&d)
+      k = 7
+    Line(x): print(x)
+    Many(xs): print("{xs.len}")
+  print(st(s) + st(s0) + dd(a))
+  var sh = [Box(a, 1), Line("q"), Many([a.a, a.b, a.a])]
+  for i in 0..3:
+    match var sh[i]:
+      Box(d, k): d.a = d.b
+      Line(x): x += "!"
+      Many(xs):
+        xs[0].n += 5
+        xs[1] = xs[2]
+        xs[2].n = 0
+        xs.push(xs[1])
+        xs[3].id = 77
+        print(rr(xs[0]) + rr(xs[1]) + rr(xs[2]) + rr(xs[3]))
+  print(st(sh[0]) + st(sh[1]) + st(sh[2]) + dd(a))
+  var mp = {"a": a, "b": base}
+  mp["a"].a.n = 1000
+  mp["c"] = mp["a"]
+  bump(&mp["c"].a)
+  for k, v in mp: print(k + dd(v))
+  print(dd(a))
+  var rows = [a.a, a.b]
+  rows.sort(key: fn(x) => -x.n)
+  let top = rows[0]
+  rows[0].n = -5
+  print(rr(top) + rr(rows[0]) + rr(a.a) + rr(a.b))
+  rows.swap(0, 1)
+  rows.push(rows[0])
+  bump(&rows[0])
+  print(rr(rows[0]) + rr(rows[2]))
+  let last = rows.pop()
+  bump(&rows[1])
+  print(rr(last) + rr(rows[1]))
