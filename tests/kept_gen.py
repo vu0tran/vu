@@ -4,7 +4,7 @@
 Structs with lists in fields, functions that scan them (skip, sum, count, max, min, first match, with
 random tests, searches by a key that changes), and functions that change them in every way the language has. main runs them in a random
 order and prints every result. The program must print the same with VU_KEEP=off."""
-import random, sys
+import random, re, sys
 
 
 def program(seed):
@@ -94,7 +94,7 @@ def program(seed):
         scans.append((i, var and kind == 'skip' and not each))
 
     # searches by a key that is another each time: through what is kept of the keys' hashes
-    finds = []
+    finds, given = [], []
     for i in range(r.randint(1, 4)):
         by = 'hp' if plain else r.choice(['name', 'name', 'hp', 'pos.x'])
         key = 'key' if r.random() < .8 else 'q.key'
@@ -122,6 +122,10 @@ def program(seed):
             o.append('  return h')
         o.append('')
         finds.append((i, ty, var))
+        if kind == 'first' and form != 'i' and '.key' not in same and not re.search(r'\bk\b', same) and r.random() < .6:
+            # (the same search in a function that is given the list)
+            o += [f'fn in_list{i}(items: [Item], key: {ty}) -> Int:', f'  {head}'.replace('w.items', 'items'), f'    if {same}: return {what}', '  return -1', '']
+            given.append((i, ty))
     o += ['type QStr:', '  key: Str = ""', '', 'type QInt:', '  key: Int = 0', '']
 
     muts = [
@@ -154,11 +158,14 @@ def program(seed):
     for i, ty, var in finds:
         kx = r.choice(['"n{j % 12}"', '"n{step % 9}x"', '"n{j % 9}"'] if ty == 'Str' else ['j % 90 - 20', 'step % 60', 'j % 19'])
         o.append(f'    let f{i} = find{i}({"&" if var else ""}w, {kx}, Q{ty}({kx}), k, {r.choice(["0", "5", "64", "step"])})')
+    for i, ty in given:
+        kx = r.choice(['"n{j % 12}"', '"n{step % 9}"'] if ty == 'Str' else ['j % 90 - 20', 'j % 19'])
+        o.append(f'    let g{i} = in_list{i}({r.choice(["w", "w", "other"])}.items, {kx})')
     pure = [i for i, var in scans if not var]
     if pure and r.random() < .4:   # the same struct read from every thread, by loops that copy its words
         i = r.choice(pure)
         o += ['    var got = [0] * 12', f'    par for q in 0..12: got[q] = scan{i}(w, k + q % 2, 0)', '    var all = 0', '    for g in got: all = (all * 7 + g) % 1000003', '    print("{all}")']
-    o.append('    print("' + ' '.join(['{r%d}' % i for i, _ in scans] + ['{f%d}' % i for i, _, _ in finds]) + '")')
+    o.append('    print("' + ' '.join(['{r%d}' % i for i, _ in scans] + ['{f%d}' % i for i, _, _ in finds] + ['{g%d}' % i for i, _ in given]) + '")')
     return '\n'.join(o) + '\n'
 
 

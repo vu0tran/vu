@@ -2397,8 +2397,9 @@ The loop is `for x in s.items` or `for i in a..s.items.len` with one statement, 
 - `m = max(m, VALUE)` or `min`, or `if VALUE > m: m = VALUE` (and `at = i`), for Ints.
 
 TEST and VALUE read the element and its plain fields, the counter, literals, and at most three Int,
-Bool or Byte variables; a variable with another value than the last time starts over. Not kept: a loop
-over a list in a local variable, a parameter that is a list, a Float sum, a test that calls a function
+Bool or Byte variables; a variable with another value than the last time starts over. A function that is
+given the list (`fn find(rows: [Row], name: Str)`, called `find(b.rows, name)`) counts too. Not kept: a loop
+over a list in a local variable, a Float sum, a test that calls a function
 (but see the next paragraph), a struct used in JSON or given to C code, a field a generic function
 names.
 

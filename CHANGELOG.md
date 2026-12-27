@@ -17,6 +17,10 @@ first, a body runs for the same elements in the same order, and stores are notic
 A sum or best value of one key's elements, kept for that key only, falls back on such a search when the
 key is another each time.
 
+A function that is given the list (`find(b.rows, name)`) can't reach what is kept beside it in the struct.
+Such a call of a function that scans a list parameter it only reads now goes to a copy of it that takes the
+struct (`kp_lend`, `VU_KEEP_LEND=off`); this goes for every kind of kept scan.
+
 Also in kept scans: a loop whose body changes a variable of its test by a method call (`k.bump()`) isn't
 kept now, as with `bump(&k)` before.
 

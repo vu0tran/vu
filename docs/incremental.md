@@ -198,5 +198,9 @@ against 2. With the bits a search stays O(n), with a much smaller constant.
 
 It turns itself off, as the others do, where more than a quarter of the blocks changed between two
 searches, and also where half of the blocks or more had to be looked at: a key such as one of five states.
+A function given the list (`find(b.rows, name)`) is copied for the struct and field it is called with, as
+what is kept hangs from the struct. The copy takes the whole struct, so a call that also passes another part
+of it by `&`, or calls something with it, keeps the function as written.
+
 Blocks computed for the first time don't count as changed: a search that returns at its match leaves the
 rest of the list to later ones.

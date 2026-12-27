@@ -33,6 +33,11 @@
 # the loop as written either. What stands before the comparison must be such that skipping it can't be
 # seen, as for the other tests. The loop may count too: for i, e in w.items.
 #
+# A function given the list (fn find(rows: [Row], name: Str), called find(b.rows, name)) can't reach the
+# word in the struct. Such a call, of a function that scans a parameter it only reads, calls a copy of
+# it that takes the struct in the list's place and reads the field (kp_lend). The other calls, and what
+# the function does, stay as they were.
+#
 # When it pays is found out as the program runs (vu_kp_begin in rt/kept.c, which only a program with
 # a kept scan has in its C): nothing is allocated
 # until scans of a list have read about four times its length, and a scan that finds more than a
@@ -79,6 +84,8 @@ type Kp:
   ety: {Int: Str} = {}           # what the struct-of-arrays rewrite, made after this one, knows of nodes
   nid: Int = 0
   nv: Int = 0
+  tys: Bool = false              # kp_new gives a copy its original's type in ty too
+  lent: {Str: Bool} = {}         # the copies kp_lend made
   nokey: Bool = false            # (VU_KEEP_KEYS=off: searches by key as written)
   edit: Bool = false             # rewriting (else only looking for what rules a field out)
   made: Int = 0
@@ -594,6 +601,7 @@ fn kp_new(var k: Kp, e: Node, iv: Str, sub_: [Node]) -> Node:
   k.nid -= 1
   c.id = k.nid
   if e.id in k.ety: k.ety[c.id] = k.ety[e.id] + ""
+  if k.tys and e.id in k.ty: k.ty[c.id] = k.ty[e.id] + ""
   for i in 0..c.kids.len: c.kids[i] = kp_new(&k, e.kids[i], iv, sub_)
   return c
 
@@ -958,6 +966,182 @@ fn kp_breaks(var k: Kp, var b: Node, sv: Str):
     out.push(st)
   b.kids = out
 
+# ---- lists given to functions
+
+# The parameters of function it that are lists it only reads and scans over their whole length
+fn kp_lendable(it: Node) -> [Int]:
+  var out: [Int] = []
+  if not kp_item(it) or it.names.len > 0 or it.name.startswith("__op__"): return out
+  for i in 0..it.kids[0].kids.len:
+    let p = copy_node(it.kids[0].kids[i])
+    if p.flag or p.flag2 or p.op != "" or p.kids.len > 0 or not p.ty.startswith("["): continue
+    # (another variable of its name inside would be replaced too)
+    if kp_sets(it.kids[1], p.name) or kp_has(it.kids[1], ["lambda", "fnstmt", "spawn", "select"]): continue
+    if kp_scans_name(it.kids[1], p.name): out.push(i)
+  return out
+
+fn kp_scans_name(e: Node, name: Str) -> Bool:
+  if kp_loopish(e):
+    let n = kp_written(e)
+    if (n.k == "each" and lix_is(n.kids[0], name)) or (n.k == "range" and n.kids.len == 3 and n.kids[1].k == "field" and n.kids[1].name == "len" and n.kids[1].kids.len == 1 and lix_is(n.kids[1].kids[0], name)):
+      let f = kp_as_field(n, name)
+      let a = kp_match(f)
+      let b = kp_match_key(f)
+      if a.ok or b.ok: return true
+  for c in e.kids:
+    if kp_scans_name(c, name): return true
+  return false
+
+# (the loop as it reads in the copy: name's place taken by a field)
+fn kp_as_field(e: Node, name: Str) -> Node:
+  if e.k == "name" and e.name == name:
+    var f = blank_node()
+    f.k = "field"
+    f.name = "$list"
+    f.line = e.line
+    f.kids.push(copy_node(e))
+    return f
+  var c = copy_node(e)
+  for i in 0..c.kids.len: c.kids[i] = kp_as_field(e.kids[i], name)
+  return c
+
+# The functions kp_lend may copy, by name, with those parameters. (A name two items have isn't one.)
+fn kp_lenders(items: [Node]) -> {Str: [Int]}:
+  var out: {Str: [Int]} = {}
+  var seen: {Str: Bool} = {}
+  for it in items:
+    if it.k != "fn": continue
+    if it.name in seen:
+      if it.name in out: out.remove(it.name)
+      continue
+    seen[it.name] = true
+    let ps = kp_lendable(it)
+    if ps.len > 0: out[it.name] = ps
+  return out
+
+# (the first pass keeps the types of the fields such calls pass, and of the names those scans test)
+fn kp_look_lent(items: [Node], var names: {Str: Bool}, var ids: {Int: Bool}):
+  let fs = kp_lenders(items)
+  if fs.len == 0: return
+  var used: {Str: Bool} = {}
+  for it in items:
+    if kp_item(it): kp_look_calls(it.kids[1], fs, &names, &used)
+  for it in items:
+    if it.k != "fn" or not (it.name in used): continue
+    for i in fs[it.name]:
+      let nm = it.kids[0].kids[i].name + ""
+      let b = kp_as_field(it.kids[1], nm)
+      var ns: {Str: Bool} = {}
+      kp_look(b, &ns, &ids)
+
+fn kp_look_calls(e: Node, fs: {Str: [Int]}, var names: {Str: Bool}, var used: {Str: Bool}):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in fs:
+    for i in fs[e.kids[0].name]:
+      if i + 1 >= e.kids.len: continue
+      let a = copy_node(e.kids[i + 1])
+      if a.k == "arg" and a.name == "" and a.kids.len > 0 and a.kids[0].k == "field" and kp_path(a.kids[0]):
+        names[a.kids[0].name] = true
+        used[e.kids[0].name] = true
+  for c in e.kids: kp_look_calls(c, fs, &names, &used)
+
+# The calls of those functions with a list of flds, each to a copy that takes the struct. The copies'
+# own calls too: they may pass the list on, or call themselves.
+fn kp_lend(g: G, var k: Kp, items: [Node]) -> [Node]:
+  let fs = kp_lenders(items)
+  if fs.len == 0: return []
+  var at: {Str: Int} = {}
+  for i in 0..items.len:
+    if items[i].k == "fn": at[items[i].name] = i
+  k.tys = true
+  var made: [Node] = []
+  var out: [Node] = []
+  for it in items:
+    var c = copy_node(it)
+    if kp_item(it) and it.names.len == 0: kp_lend_in(g, &k, &c, it, fs, at, items, &made)
+    out.push(c)
+  var i = 0
+  while i < made.len:
+    let whole = copy_node(made[i])
+    var c = copy_node(whole)
+    kp_lend_in(g, &k, &c, whole, fs, at, items, &made)
+    made[i] = c
+    i += 1
+  k.tys = false
+  if made.len == 0: return []
+  for m in made: out.push(copy_node(m))
+  return out
+
+fn kp_lend_in(g: G, var k: Kp, var e: Node, whole: Node, fs: {Str: [Int]}, at: {Str: Int}, items: [Node], var made: [Node]):
+  for i in 0..e.kids.len: kp_lend_in(g, &k, &e.kids[i], whole, fs, at, items, &made)
+  if e.k != "call" or e.kids.len == 0 or e.kids[0].k != "name" or not (e.kids[0].name in fs): return
+  let f = e.kids[0].name + ""
+  # (a variable of that name)
+  if kp_binds(whole, f): return
+  for i in fs[f]:
+    if i + 1 >= e.kids.len: continue
+    let a = copy_node(e.kids[i + 1])
+    if a.k != "arg" or a.name != "" or a.kids.len != 1 or a.kids[0].k != "field" or a.kids[0].op != "" or not kp_path(a.kids[0]): continue
+    let fld = a.kids[0].name + ""
+    let st = k.ty.get(a.kids[0].id, "")
+    if not (st in k.flds) or not (fld in k.flds[st]): continue
+    let fi = at[f]
+    let pt = items[fi].kids[0].kids[i].ty + ""
+    if pt != "[" + k.flds[st][fld] + "]": continue
+    # (the whole struct is lent now, not one field: nothing else in the call may change it or take part of it)
+    var alone = true
+    let root = root_name_node(a.kids[0])
+    for j in 1..e.kids.len:
+      if j == i + 1: continue
+      if names_node(e.kids[j], root) and not kp_reads_only(e.kids[j]): alone = false
+      if j - 1 < items[fi].kids[0].kids.len and items[fi].kids[0].kids[j - 1].flag2 and names_node(e.kids[j], root): alone = false
+    if not alone: continue
+    let nm = f + "__kp_" + st + "_" + fld
+    if not (nm in k.lent):
+      if nm in at: continue
+      k.lent[nm] = true
+      k.fns[nm] = true
+      made.push(kp_lent_copy(&k, items[fi], i, nm, st, fld))
+    e.kids[0].name = nm
+    e.kids[i + 1].kids[0] = copy_node(a.kids[0].kids[0])
+    return
+
+# (a plain expression: no call, no &)
+fn kp_reads_only(e: Node) -> Bool:
+  return not kp_has(e, ["call", "ref", "lambda", "compr", "try", "orelse"]) and not kp_amp(e)
+
+fn kp_amp(e: Node) -> Bool:
+  if e.k == "un" and e.op == "&": return true
+  for c in e.kids:
+    if kp_amp(c): return true
+  return false
+
+# Whether function it has a variable or parameter of this name
+fn kp_binds(it: Node, name: Str) -> Bool:
+  for p in it.kids[0].kids:
+    if p.name == name: return true
+  return kp_sets(it.kids[1], name)
+
+fn kp_lent_copy(var k: Kp, it: Node, i: Int, nm: Str, st: Str, fld: Str) -> Node:
+  var c = copy_node(it)
+  let p = it.kids[0].kids[i].name + ""
+  let line = it.line
+  var root = kp_nm(&k, p, line)
+  var f = kp_node(&k, "field", line)
+  f.name = fld + ""
+  k.ty[f.id] = st + ""
+  k.ty[root.id] = st + ""
+  k.ety[root.id] = st + ""
+  let lt = it.kids[0].kids[i].ty + ""
+  k.ety[f.id] = lt
+  f.kids.push(root)
+  c.kids[0] = kp_new(&k, it.kids[0], "", [])
+  c.kids[0].kids[i].ty = st + ""
+  c.kids[1] = kp_new(&k, it.kids[1], p, [f])
+  k.nid -= 1
+  c.id = k.nid
+  c.name = nm + ""
+  return c
+
 fn kp_item(it: Node) -> Bool:
   return it.k == "fn" and it.op != "extern" and it.kids.len >= 2
 
@@ -991,11 +1175,12 @@ fn kp_many(g: G) -> {Str: Bool}:
 
 # The program with its scans kept, [] when there are none. flds: each struct's fields that get a word.
 # ety: the types kept for the struct-of-arrays rewrite, with those of the nodes made here.
-fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var ety: {Int: Str}, var flds: {Str: [Str]}, var sites: {Str: Int}, var low: Int) -> [Node]:
+fn kp_rewrite(g: G, items0: [Node], own ty: {Int: Str}, names: {Str: Bool}, var ety: {Int: Str}, var flds: {Str: [Str]}, var sites: {Str: Int}, var low: Int) -> [Node]:
   var k = Kp()
   k.nid = low
   k.ty = ty
   k.nokey = g.kp_nokey
+  var items = kp_copies(items0)
   for it in items:
     if it.k == "fn": k.fns[it.name] = true
   for n, _ in g.fns: k.fns[n] = true
@@ -1025,6 +1210,11 @@ fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var e
       for f, _ in fs: k.names[f] = true
       k.flds[n] = fs
   if k.flds.len == 0: return []
+  if not g.kp_nolend:
+    swap(&k.ety, &ety)
+    let with_copies = kp_lend(g, &k, items)
+    swap(&k.ety, &ety)
+    if with_copies.len > 0: items = kp_copies(with_copies)
   # which lists are scanned at all, then what rules them out (until nothing more does)
   for it in items:
     if kp_item(it) and it.names.len == 0: kp_wants(g, &k, it)
