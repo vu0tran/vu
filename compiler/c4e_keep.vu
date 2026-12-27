@@ -151,7 +151,8 @@ fn kp_has(e: Node, kinds: [Str]) -> Bool:
 fn kp_sets(e: Node, name: Str) -> Bool:
   if e.k == "assign" and root_name_node(e.kids[0]) == name: return true
   if (e.k == "ref" or (e.k == "un" and e.op == "&")) and names_node(e, name): return true
-  if (e.k == "let" or e.k == "range" or e.k == "each" or e.k == "if" or e.k == "arm" or e.k == "dlet" or e.k == "letand") and (e.name == name or e.name2 == name or has_str(e.names, name)): return true
+  # (name2 of a loop's parallel form says which kind it is: "find", "red")
+  if (e.k == "let" or e.k == "range" or e.k == "each" or e.k == "if" or e.k == "arm" or e.k == "dlet" or e.k == "letand") and (e.name == name or (e.name2 == name and e.op != "parmap") or has_str(e.names, name)): return true
   for c in e.kids:
     if kp_sets(c, name): return true
   return false
@@ -1039,13 +1040,13 @@ fn kp_lendable(it: Node, given: {Str: [Int]}) -> [Int]:
     if (kp_scans_name(it.kids[1], p.name) or kp_gives(it.kids[1], p.name, given)) and kp_uses_ok(it.kids[1], p.name): out.push(i)
   return out
 
-# Every use of list name in e is one that a field can stand in for: gone over, its length, an element,
+# Every use of list name in e is one that a field can stand in for: gone over, its length, an element, a slice,
 # searched with in, or given to a function. (There's no way back once the program is rewritten.)
 fn kp_uses_ok(e: Node, name: Str) -> Bool:
   if lix_is(e, name): return false
   for i in 0..e.kids.len:
     if lix_is(e.kids[i], name):
-      let fine = i == 0 and (e.k == "each" or e.k == "index" or (e.k == "field" and e.name == "len" and e.op == ""))
+      let fine = i == 0 and (e.k == "each" or e.k == "index" or e.k == "slice" or (e.k == "field" and e.name == "len" and e.op == ""))
       let asked = i == 1 and e.k == "bin" and e.op == "in"
       if not (fine or asked): return false
     elif e.k == "call" and i > 0 and e.kids[0].k == "name" and e.kids[i].k == "arg" and e.kids[i].kids.len == 1 and lix_is(e.kids[i].kids[0], name): continue

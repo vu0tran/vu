@@ -10,7 +10,7 @@ type Walk:
   todo: [Str] = []
 
 type Same:
-  names: [Str] = []
+  words: [Str] = []
 
 fn note(var s: Seen, name: Str, id: Int) -> Bool:
   if name in s.names or id in s.ids: return false
@@ -30,12 +30,12 @@ fn put(var xs: [Str], x: Str) -> Bool:
   return true
 
 fn odd(var s: Same, x: Str) -> Bool:
-  return put(&s.names, x) and x in s.names
+  return put(&s.words, x) and x in s.words
 
 fn main():
   var w = Walk()
   var same = Same()
-  for i in 0..600: same.names.push("s{i}")
+  for i in 0..600: same.words.push("s{i}")
   var h = 0
   for step in 0..5000:
     let k = step * 7919 % 4001
@@ -47,5 +47,5 @@ fn main():
     if step % 500 == 499:
       w.seen.names[step % w.seen.names.len] = "name {4000 + step}"
       w.seen.ids.truncate(w.seen.ids.len - 40)
-    if step % 40 == 3 and odd(&same, "t{step}"): h = (h * 3 + same.names.len) % 1000000007
+    if step % 40 == 3 and odd(&same, "t{step}"): h = (h * 3 + same.words.len) % 1000000007
   print("{h} {w.seen.names.len} {w.seen.ids.len}")
