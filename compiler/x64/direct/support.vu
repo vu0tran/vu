@@ -366,6 +366,30 @@ fn dxgather(a,n,at: Int) -> Int:
 fn dxungather(p,n: Int):
   dxfree(p,n*8)
 
+# The first place from i on, before n, where the text s has the byte c; else n, or s's end if that's first.
+# (a place outside the text stays: the loop it's for stops the program there)
+fn dxskip(s,c,i0,n: Int) -> Int:
+  let end = min(n,dxload(s,1))
+  if i0 < 0 or i0 >= end: return i0
+  let p = dxload(s,0)
+  var i = i0
+  if i + 8 <= end:
+    let every = c * 72340172838076673
+    let low = 9187201950435737471
+    let near = min(end,i+64)
+    while i + 8 <= near:
+      let x = dxload(p+i,0) ^ every
+      let t = (((x & low) +% low) | x | low) ^ -1
+      if t != 0: return i + (dxctz(t) >>> 3)
+      i += 8
+    if end - i > 8:
+      let at = dxmemchr(p+i,c,end-i)
+      return end if at == 0 else at - p
+  while i < end:
+    if dxload1(p+i,0) == c: return i
+    i += 1
+  return end
+
 # Where piece i of s.split(byte c) starts, and where the piece that starts at from ends.
 fn dxfrom(s,c,i: Int) -> Int:
   if i < 0: dxfail()

@@ -3194,6 +3194,140 @@ fn drop_index(var b:B,at:Str):
 fn pass(var b:B,fresh:[Str]):
   for x in fresh: b.code+=" movq $0,{x}\n"
 
+# The index node s[i] of a text in the test `s[i] == c`, and c, a byte that reading can't change; [] if e isn't one.
+fn byte_test(g:Info,b:B,e:N,i,op:Str)->[N]:
+  var out:[N]=[]
+  if e.k!="bin" or e.o!=op or e.c.len!=2: return out
+  for k in 0..2:
+    let at=copy_path(e.c[k])
+    let c=copy_path(e.c[1-k])
+    if at.k!="index" or at.c[1].k!="name" or at.c[1].n!=i or not steady(at.c[0]) or root(at.c[0])==i or typ(g,b,at.c[0])!="Str": continue
+    if ((c.k=="int" or c.k=="char") and c.num>=0 and c.num<256) or (c.k=="name" and c.n!=i and lookup(b,c.n)>=0 and typ(g,b,c)=="Byte"):
+      out.push(copy_path(at.c[0]))
+      out.push(copy_path(c))
+      return out
+  return out
+
+# A loop that looks for one byte: once 16 bytes (48 in a while loop) went by without it, moves its counter i, a slot, to the next
+# place before n (a slot or a constant, "": the text's end) that has the byte, or to the end. The loop's own
+# test is still made there. A call costs what 10 bytes do: after one that gained less than 16 the next is 512
+# bytes on, after a better one at once. (stop: the slot with the place of the next call; end: where a range
+# loop goes when i is n, tested here then and not by the loop)
+fn skip_to(g:Info,var b:B,test:[N],i,stop,n,end:Str):
+  let last=tmp(&b)
+  let label=b.code[b.code.len-end_label(b.code)..b.code.len]+""
+  b.code=b.code[0..b.code.len-label.len]+" movq $-1,{last}\n"+label
+  let far=newlabel(&b)
+  let back=newlabel(&b)
+  let known=b.seen.len
+  var hold=""
+  swap(&b.code,&hold)
+  let str=argval(g,&b,test[0])
+  let c=argval(g,&b,test[1])
+  let from=tmp(&b)
+  let some=newlabel(&b)
+  if end!="": b.code+=" mov {i},%rax\n cmp {n},%rax\n jge {end}\n"
+  b.code+=" mov {i},%rax\n mov %rax,{from}\n"
+  call(&b,"Vdxskip",[str,c,from,"$9223372036854775807" if n=="" else n])
+  b.code+=" mov %rax,{i}\n mov %rax,%rcx\n sub {from},%rcx\n add $1,%rax\n cmp $16,%rcx\n jge {some}\n mov {from},%rcx\n cmp {last},%rcx\n jne {some}\n add $511,%rax\n{some}:\n mov %rax,{stop}\n mov {i},%rcx\n add $1,%rcx\n mov %rcx,{last}\n"
+  if end!="":
+    # (stop is the loop's limit too: a pass has one test)
+    let less=newlabel(&b)
+    b.code+=" mov {n},%rcx\n cmp %rcx,%rax\n jle {less}\n mov %rcx,{stop}\n{less}:\n mov {i},%rax\n cmp %rcx,%rax\n jge {end}\n"
+  swap(&b.code,&hold)
+  forget(&b,known)
+  b.code+=" mov {i},%rax\n cmp {stop},%rax\n jge {far}\n{back}:\n"
+  aside(&b,far,hold,back)
+
+# The length of the label that code ends with.
+fn end_label(code:Str)->Int:
+  let at=code[0..code.len-1].rfind("\n")
+  return code.len-1-at
+
+fn skip_stop(var b:B,i,hi:Str)->Str:
+  let stop=tmp(&b)
+  b.code+=" mov {i},%rax\n add ${48 if hi=="" else 16},%rax\n mov %rax,{stop}\n"
+  if hi!="":
+    let less=newlabel(&b)
+    b.code+=" mov {hi},%rcx\n cmp %rcx,%rax\n jle {less}\n mov %rcx,{stop}\n{less}:\n"
+  return stop
+
+# The same for a loop that does nothing else (while i < n and s[i] != c: i += 1), in front of it: 8 bytes at
+# a time in place, as dxskip does, which has the rest after 64. The last 7 are the loop's.
+fn skip_run(g:Info,var b:B,e:N,test:[N],i,n,end:Str):
+  let known=b.seen.len
+  # (a run of a few bytes ends in the first passes, written out)
+  for k in 0..12:
+    cond(g,&b,e.c[0],end,false)
+    stmt(g,&b,e.c[1])
+  let str=argval(g,&b,test[0])
+  let c=argval(g,&b,test[1])
+  let to=tmp(&b)
+  let data=tmp(&b)
+  let every=tmp(&b)
+  let far=tmp(&b)
+  let next=newlabel(&b)
+  let found=newlabel(&b)
+  let long=newlabel(&b)
+  let done=newlabel(&b)
+  let less=newlabel(&b)
+  let v=tmp(&b)
+  b.code+=" mov {i},%rax\n cmp $0,%rax\n jl {done}\n mov {str},%rcx\n mov (%rcx),%rax\n mov %rax,{data}\n mov 8(%rcx),%rax\n mov %rax,{to}\n"
+  if n!="": b.code+=" mov {n},%rcx\n cmp %rcx,%rax\n jle {less}\n mov %rcx,{to}\n{less}:\n"
+  b.code+=" mov {i},%rax\n add $64,%rax\n mov %rax,{far}\n"
+  if c.startswith("$"): b.code+=" movabs ${val(c[1..c.len])*%72340172838076673},%rax\n"
+  else: b.code+=" mov {c},%rax\n movabs $72340172838076673,%rcx\n imul %rcx,%rax\n"
+  b.code+=" mov %rax,{every}\n subq $8,{to}\n{next}:\n mov {i},%rax\n cmp {to},%rax\n jg {done}\n cmp {far},%rax\n jge {long}\n mov {data},%rcx\n mov (%rcx,%rax),%rax\n xor {every},%rax\n mov %rax,{v}\n movabs $9187201950435737471,%rcx\n and %rcx,%rax\n add %rcx,%rax\n or {v},%rax\n or %rcx,%rax\n xor $-1,%rax\n cmp $0,%rax\n jne {found}\n addq $8,{i}\n jmp {next}\n{found}:\n bsf %rax,%rax\n mov $3,%ecx\n shr %cl,%rax\n add %rax,{i}\n{done}:\n"
+  var hold=""
+  swap(&b.code,&hold)
+  call(&b,"Vdxskip",[str,c,i,"$9223372036854775807" if n=="" else n])
+  b.code+=" mov %rax,{i}\n"
+  swap(&b.code,&hold)
+  aside(&b,long,hold,done)
+  forget(&b,known)
+
+fn adds_one(e:N,i:Str)->Bool:
+  return e.k=="assign" and e.o=="+=" and e.c[0].k=="name" and e.c[0].n==i and e.c[1].k=="int" and e.c[1].num==1
+
+# Writes the label a while loop begins with: while i < n and s[i] != c: i += 1 (before), or while i < n: if s[i] == c: ..; i += 1
+fn while_skips(g:Info,var b:B,e:N,begin,end:Str):
+  b.code+="{begin}:\n"
+  if b.trusted or e.c[1].k!="block" or e.c[1].c.len==0 or e.c[1].c.len>2: return
+  let before=e.c[1].c.len==1
+  let last=copy_path(e.c[1].c[e.c[1].c.len-1])
+  if last.k!="assign" or last.c[0].k!="name" or not adds_one(last,last.c[0].n): return
+  let i=last.c[0].n+""
+  let at=lookup(b,i)
+  if at<0 or b.locals[at].ref or b.locals[at].ty!="Int" or not b.locals[at].slot.startswith("-"): return
+  var test:[N]=[]
+  var under=copy_path(e.c[0])
+  if before:
+    if under.k!="bin" or under.o!="and": return
+    test=byte_test(g,b,under.c[1],i,"!=")
+    under=copy_path(e.c[0].c[0])
+  else:
+    let x=copy_path(e.c[1].c[0])
+    if x.k!="if" or x.b or x.c.len!=2: return
+    test=byte_test(g,b,x.c[0],i,"==")
+  if test.len==0 or under.k!="bin" or under.o!="<" or under.c[0].k!="name" or under.c[0].n!=i: return
+  let to=copy_path(under.c[1])
+  var n=""
+  if to.k=="field" and to.n=="len" and steady(to.c[0]) and path(g,b,to.c[0],false)==path(g,b,test[0],false): n=""
+  elif to.k=="name" and to.n!=i and lookup(b,to.n)>=0 and typ(g,b,to)=="Int": n=local_slot(b,to)
+  else: return
+  if (n=="" and to.k=="name") or not b.code.endswith("{begin}:\n"): return
+  let slot=b.locals[at].slot+""
+  if before:
+    b.code=b.code[0..b.code.len-begin.len-2]+""
+    skip_run(g,&b,e,test,slot,n,end)
+    b.code+="{begin}:\n"
+    return
+  # (the label again, after what's done once)
+  b.code=b.code[0..b.code.len-begin.len-2]+""
+  let stop=skip_stop(&b,slot,"")
+  b.code+="{begin}:\n"
+  skip_to(g,&b,test,slot,stop,n,"")
+
 fn loop1(g:Info,var b:B,e:N):
   var again:[Str]=[]
   swap(&b.fresh,&again)
@@ -3216,7 +3350,7 @@ fn loop1(g:Info,var b:B,e:N):
   if (e.k=="range" and e.o!="") or (e.k=="each" and e.o!="" and e.o!="droplast"): missed(&b,e,"loop "+e.o)
   if e.k=="while":
     enter_loop(g,&b,e)
-    b.code += "{begin}:\n"
+    while_skips(g,&b,e,begin,end)
     cond(g,&b,e.c[0],end,false)
     sure=b.sure
     stmt(g,&b,e.c[1])
@@ -3282,7 +3416,18 @@ fn loop1(g:Info,var b:B,e:N):
         if at.k=="index" and at.c[1].k=="name" and at.c[1].n==e.n and typ(g,b,at.c[0])=="Str" and path(g,b,at.c[0],false)==path(g,b,e.c[1].c[0],false):
           let str=argval(g,&b,at.c[0])
           b.code+=" mov {str},%rdi\n mov {i},%rsi\n call dxwide\n mov %rax,{i}\n"
-    b.code += " mov {i},%rax\n cmp {hi},%rax\n jge {end}\n"
+    var chunked=false
+    if e.c[2].k=="block" and e.c[2].c.len==1 and not b.trusted:
+      let x=e.c[2].c[0]
+      if x.k=="if" and not x.b and x.c.len==2 and not replaced(e.c[2],e.n):
+        let test=byte_test(g,b,x.c[0],e.n,"==")
+        if test.len>0 and b.code.endswith("{begin}:\n"):
+          chunked=true
+          b.code=b.code[0..b.code.len-begin.len-2]+""
+          let stop=skip_stop(&b,i,hi)
+          b.code+="{begin}:\n"
+          skip_to(g,&b,test,i,stop,hi,end)
+    if not chunked: b.code += " mov {i},%rax\n cmp {hi},%rax\n jge {end}\n"
     pass(&b,again)
     stmt(g,&b,e.c[2])
     if bounded: b.under.pop()
