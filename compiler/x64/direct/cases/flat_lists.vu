@@ -1,0 +1,152 @@
+# Lists that hold small structs themselves: every way an element gets in, out, moved and changed.
+type P:
+  a, b: Int
+
+type Q:
+  x: Float
+  n: Int
+  on: Bool
+
+type One:
+  v: Int
+
+type Six:
+  a, b, c, d, e, f: Int
+
+type Holder:
+  name: Str
+  ps: [P]
+
+fn swap_ends(var xs: [P]):
+  if xs.len > 1: xs.swap(0, xs.len - 1)
+
+fn turned[T](xs: [T]) -> [T]:
+  var out: [T] = []
+  var i = xs.len
+  while i > 0:
+    i -= 1
+    out.push(xs[i])
+  return out
+
+fn pick[T](xs: [T], f: fn(T) -> Bool) -> [T]:
+  var out: [T] = []
+  for x in xs:
+    if f(x): out.push(x)
+  return out
+
+fn best[T](xs: [T], less: fn(T, T) -> Bool) -> T:
+  var at = 0
+  for i in 1..xs.len:
+    if less(xs[i], xs[at]): at = i
+  return xs[at]
+
+fn show(ps: [P]) -> Str:
+  var s = "{ps.len}:"
+  for p in ps: s += " {p.a}/{p.b}"
+  return s
+
+fn bump(var p: P):
+  p.a += 100
+
+fn add(var ps: [P], p: P):
+  ps.push(p)
+  ps.push(P(p.b, p.a))
+
+fn take(var ps: [P]) -> P:
+  let first = ps[0]
+  let last = ps.pop()
+  if ps.len > 0: ps[0] = last
+  return first
+
+fn made(k: Int) -> P: return P(k, k * k)
+
+fn late(k: Int) -> P:
+  if k > 2: return P(k, 1)
+  return P(1, k)
+
+fn main():
+  var ps: [P] = []
+  for i in 0..9: ps.push(P(i, 9 - i))
+  print(show(ps))
+  let old = ps[2]
+  ps[2] = ps[7]
+  ps[7] = old
+  ps[3].a = 33
+  ps[4].b += 5
+  ps[5] = P(ps[5].b, ps[6].a)
+  ps[8] = made(4)
+  ps.push(ps[0])
+  ps.push(late(5))
+  ps.push(late(1))
+  print(show(ps))
+  var copy = ps[1]
+  copy.a = 70
+  bump(&copy)
+  ps.push(copy)
+  print("{show(ps)} {ps[1].a} {old.a} {old.b}")
+  swap_ends(&ps)
+  ps.swap(1, 2)
+  print("{show(ps)} | {show(turned(ps))} | {show(pick(ps, fn(p) => p.a > p.b))}")
+  let b = best(ps, fn(p, q) => p.b < q.b)
+  print("{b.a} {b.b} {best([P(3, 1), P(2, 2)], fn(p, q) => p.a < q.a).b}")
+  let third = made(3)
+  add(&ps, third)
+  var part = ps[2..6]
+  part[0].a = -1
+  part.push(P(8, 8))
+  if part.len > 3:
+    let view = ps[2..5]
+    print("{show(part)} {show(ps)} {show(view)} {view[1].b}")
+  ps.sort(by: fn(p, q) => p.a < q.a or (p.a == q.a and p.b < q.b))
+  print(show(ps))
+  var total = 0
+  while ps.len > 3:
+    let p = ps.pop()
+    total = (total * 7 + p.a * 3 + p.b) % 100003
+    if p.a % 4 == 0 and ps.len > 5: ps.pop()
+    if p.b == 9: ps.push(P(0, 0))
+  print("{total} {show(ps)} {take(&ps).a} {show(ps)}")
+  ps.truncate(1)
+  ps.reserve(50)
+  ps.push(P(5, 6))
+  print(show(ps))
+  let grid = [P(1, 2)] * 3
+  var zeros = [Q(0.5, 3, true)] * 4
+  zeros[2].on = false
+  zeros[1] = Q(1.5, zeros[0].n + 1, not zeros[2].on)
+  var sum = 0.0
+  for q in zeros: sum += q.x * float(q.n) + (10.0 if q.on else 0.0)
+  print("{show(grid)} {sum}")
+  var hs: [Holder] = []
+  for i in 0..3: hs.push(Holder("h{i}", [P(i, i)]))
+  hs[1].ps.push(P(7, 8))
+  hs[1].ps[0].b = 4
+  hs[2].ps = turned(hs[1].ps)
+  for h in hs: print("{h.name} {show(h.ps)}")
+  var rows: [[P]] = []
+  for i in 0..4:
+    rows.push([])
+    for k in 0..i: rows[i].push(P(i, k))
+  rows[3][1] = P(9, 9)
+  print("{show(rows[3])} {rows[2][1].b}")
+  var m: {Str: [P]} = {}
+  for i in 0..6:
+    let k = "k{i % 2}"
+    if k not in m: m[k] = []
+    m[k].push(P(i, 0))
+  for k, v in m: print("{k} {show(v)}")
+  var ones: [One] = []
+  var six: [Six] = []
+  for i in 0..20:
+    ones.push(One(i))
+    six.push(Six(i, i + 1, i + 2, i + 3, i + 4, i + 5))
+    if i % 3 == 2: ones[i / 2] = ones[i]
+    if i % 5 == 4: six.swap(i, 1)
+  var s = 0
+  for i in 0..20: s = (s * 5 + ones[i].v + six[i].f * six[19 - i].a) % 1000003
+  print("{s} {six[1].c}")
+  six.sort(by: fn(p, q) => p.d % 7 < q.d % 7)
+  for x in six: write("{x.a},{x.f} ")
+  print("")
+  let none: [P] = []
+  print("{none.len} {show(turned(none))}")

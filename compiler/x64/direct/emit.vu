@@ -37,6 +37,9 @@ type Info:
   scratch: {Str: Bool} = {}  # functions a scoped one reaches: their garbage goes with the region
   limit: Int = 40
   fields: {Str: Int} = {}
+  # Structs of up to six numbers whose lists hold the fields themselves, one element after another, in
+  # place of pointers: a name's number of fields. An element's address is what a pointer to it was.
+  flat: {Str: Int} = {}
 
 type Local:
   name, slot, ty: Str
@@ -100,6 +103,8 @@ type B:
   cold: Str = ""      # what's seldom run: it goes behind the function's code
   lams: [Lam] = []    # closures that are expanded where they're called
   parts: [[Str]] = [] # structs passed to a function expanded here, a slot for each field
+  unsure: Bool = false  # something here can't be done with lists of g.flat's structs
+  generic: Bool = false # a generic function: types may be unknown
   bare: Bool = false  # the code goes to the assembler as it is, not through regalloc.vu (scoped)
 
 fn newlabel(var b: B) -> Str:
@@ -192,7 +197,9 @@ fn typ(g: Info,b: B,e: N) -> Str:
   # (in a generic function the front end leaves these without a type)
   if k=="int": return "Int"
   if k=="bool": return "Bool"
-  if k=="list": return "[?]"
+  if k=="list":
+    let x=typ(g,b,e.c[0]) if e.c.len>0 else ""
+    return "[{x}]" if x in g.flat else "[?]"
   if k=="bin" or k=="slice" or k=="ref" or k=="try": return typ(g,b,e.c[0])
   if k=="name":
     let i = lookup(b,e.n)
@@ -219,6 +226,63 @@ fn typ(g: Info,b: B,e: N) -> Str:
   return e.ty + ""
 
 # an index that is a byte by construction
+# The words an element of a list of type t takes when they lie in the list itself, else 0.
+fn width(g:Info,t:Str)->Int:
+  if t.len<3 or t[0]!='[' or t[t.len-1]!=']': return 0
+  return g.flat.get(t[1..t.len-1],0)
+
+# The list e's width, where the type must be known.
+fn width_of(g:Info,var b:B,e:N)->Int:
+  if g.flat.len==0: return 0
+  let t=typ(g,b,e)
+  if not b.generic and (t=="" or t.startswith("[?")): b.unsure=true
+  return width(g,t)
+
+# %rax, an element's index, becomes its address; %rcx is the storage.
+fn at_width(var b:B,w:Int):
+  if w==2 or w==4: b.code+=" shl ${w/2+3},%rax\n add %rcx,%rax\n"
+  elif w==1: b.code+=" lea (%rcx,%rax,8),%rax\n"
+  elif w==3 or w==5: b.code+=" lea (%rax,%rax,{w-1}),%rax\n lea (%rcx,%rax,8),%rax\n"
+  else: b.code+=" imul ${w*8},%rax\n add %rcx,%rax\n"
+
+# The fields of the struct e, each in a slot of its own.
+fn fields_in(g:Info,var b:B,e:N,w:Int)->[Str]:
+  if loose(g,b,e): return parts_of(g,&b,e)
+  expr(g,&b,e)
+  let p=save(&b)
+  var out:[Str]=[]
+  for i in 0..w:
+    b.code+=" mov {p},%rcx\n mov {8*i}(%rcx),%rax\n"
+    let v=save(&b)
+    out.push(v)
+  if fresh(g,e) and not b.leak: b.code+=" mov {p},%rdi\n mov ${8*w},%esi\n call Vdxfree\n"
+  return out
+
+# xs.pop() for a list that holds its structs: %rax is where the last one lay, good until the next push.
+fn pop_flat(g:Info,var b:B,h:N,w:Int):
+  let x=argval(g,&b,h.c[0])
+  let m=mirrored(b,h.c[0])
+  b.code+=" mov {x},%rcx\n mov 8(%rcx),%rax\n sub $1,%rax\n js .Lbounds\n mov %rax,8(%rcx)\n"
+  if m>=0: b.code+=" mov %rax,{b.locals[m].len}\n"
+  b.code+=" mov (%rcx),%rcx\n"
+  at_width(&b,w)
+  let p=path(g,b,h.c[0],true)
+  let at=save(&b)
+  kill(&b,p,true)
+  b.code+=" mov {at},%rax\n"
+
+fn push_flat(g:Info,var b:B,x:Str,h:N,e:N,w:Int):
+  let fs=fields_in(g,&b,e,w)
+  let m=mirrored(b,h.c[0])
+  let slow=newlabel(&b)
+  let back=newlabel(&b)
+  b.code+=" mov {x},%rdi\n mov 8(%rdi),%rax\n cmp 16(%rdi),%rax\n jae {slow}\n{back}:\n mov (%rdi),%rcx\n"
+  aside(&b,slow," mov {x},%rdi\n mov ${w},%rsi\n call Vdxgrow\n mov {x},%rdi\n mov 8(%rdi),%rax\n",back)
+  b.code+=" lea 1(%rax),%rdx\n mov %rdx,8(%rdi)\n"
+  at_width(&b,w)
+  for i in 0..w: b.code+=" mov {fs[i]},%rdx\n mov %rdx,{8*i}(%rax)\n"
+  reload(&b,m)
+
 fn byteindex(g:Info,b:B,e:N)->Bool:
   if e.k=="call" and e.c.len==2 and e.c[0].n=="int": return typ(g,b,e.c[1].c[0])=="Byte"
   return typ(g,b,e)=="Byte"
@@ -519,6 +583,7 @@ fn loose(g:Info,b:B,e:N)->Bool:
   if e.k=="name":
     let i=lookup(b,e.n)
     return i>=0 and b.locals[i].parts.len>0
+  if e.k=="call" and e.c[0].k=="field" and e.c[0].n=="pop": return width(g,typ(g,b,e.c[0].c[0]))>0
   if e.k!="call" or e.c[0].k!="name" or lookup(b,e.c[0].n)>=0: return false
   let n=e.c[0].n
   if n in g.rec:
@@ -541,6 +606,10 @@ fn apart(g:Info,b:B,e:N,name:Str,deep:Int)->Bool:
   if e.k=="lambda" or e.k=="spawn": return not uses(e,name)
   if e.k=="field" and e.c[0].k=="name" and e.c[0].n==name: return true
   if (e.k=="assign" or e.k=="ref") and root(e.c[0])==name: return false
+  # (its fields go straight into a list, or into the block a function gives back)
+  if e.k=="assign" and e.o=="=" and e.c[1].k=="name" and e.c[1].n==name and e.c[0].k=="index" and width(g,typ(g,b,e.c[0].c[0]))>0: return apart(g,b,e.c[0],name,deep)
+  if e.k=="call" and e.c[0].k=="field" and e.c[0].n=="push" and e.c.len==2 and e.c[1].c[0].k=="name" and e.c[1].c[0].n==name and width(g,typ(g,b,e.c[0].c[0]))>0: return apart(g,b,e.c[0].c[0],name,deep)
+  if e.k=="return" and deep==b.deep and e.c.len>0 and e.c[0].k=="name" and e.c[0].n==name: return true
   if e.k=="call" and e.c[0].k=="name" and e.c[0].n in g.fun and lookup(b,e.c[0].n)<0:
     let f=g.items[g.fun[e.c[0].n]]
     let into=deep<2 and f.o!="extern" and inlinable(g,b,f) and e.c.len-1==f.c[0].c.len
@@ -559,6 +628,15 @@ fn parts_of(g:Info,var b:B,e:N)->[Str]:
   var out:[Str]=[]
   if e.k=="name":
     for x in b.locals[lookup(b,e.n)].parts: out.push(x+"")
+    return out
+  if e.c[0].k=="field":
+    let w=width(g,typ(g,b,e.c[0].c[0]))
+    pop_flat(g,&b,e.c[0],w)
+    let p=save(&b)
+    for i in 0..w:
+      b.code+=" mov {p},%rcx\n mov {8*i}(%rcx),%rax\n"
+      let v=save(&b)
+      out.push(v)
     return out
   if e.c[0].n in g.rec:
     for i in 1..e.c.len:
@@ -881,6 +959,9 @@ fn place(g:Info,var b:B,e:N,put:Bool):
         if old!="": b.code+="{l}:\n"
         drop_temp(g,&b,e.c[1],x,true)
     else:
+      let w=width_of(g,&b,e.c[0])
+      # (a place holds a pointer: here there is none)
+      if w>0: b.unsure=true
       element(g,&b,e)
       if t=="Str": b.code += " add %rcx,%rax\n"
       else: b.code += " lea (%rcx,%rax,8),%rax\n"
@@ -1078,7 +1159,11 @@ fn cat(g:Info,var b:B,p:Str,e:N):
     call(&b,"dxcat",[p,x])
     if not cut: drop_temp(g,&b,e,x,false)
 
-fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str):
+# w: the width of a list that is repeated
+fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
+  if op=="*" and w>0:
+    call(&b,"Vdxrepeatw",[x,y,"${w}"])
+    return
   if op=="*" and e.t.startswith("[") and e.c[0].k=="list" and e.c[0].c.len==1:
     call(&b,"Vdxrepeat",[x,y])
     return
@@ -1176,7 +1261,7 @@ fn numbers(g:Info,t:Str)->Bool:
   return true
 
 fn is_place(b:B,e:N)->Bool:
-  if e.k=="name": return lookup(b,e.n)>=0
+  if e.k=="name": return lookup(b,e.n)>=0 and b.locals[lookup(b,e.n)].parts.len==0
   if e.k=="ifx": return is_place(b,e.c[1]) or is_place(b,e.c[2])
   if e.k=="orelse": return is_place(b,e.c[0]) or (not e.a and is_place(b,e.c[1]))
   if e.k=="call": return e.c[0].k=="field" and e.c[0].n=="get"
@@ -1367,8 +1452,10 @@ fn expr(g:Info,var b:B,e:N):
       place(g,&b,e,false)
       b.code+=" mov (%rax),%rax\n"
     else:
+      let w=width_of(g,&b,e.c[0])
       element(g,&b,e)
       if t=="Str": b.code+=" movzbq (%rcx,%rax),%rax\n"
+      elif w>0: at_width(&b,w)
       else: b.code+=" mov (%rcx,%rax,8),%rax\n"
       note(&b,path(g,b,e,false))
   elif k=="ref": place(g,&b,e.c[0],true)
@@ -1424,7 +1511,7 @@ fn expr(g:Info,var b:B,e:N):
       let u=typ(g,b,e.c[1])
       var t=typ(g,b,e.c[0])
       if (u=="Float" or e.t=="Float") and e.o!="in": t="Float"
-      binary(&b,e,e.o,t,u,x,y)
+      binary(&b,e,e.o,t,u,x,y,width(g,t))
   elif k=="un" and e.o!="not" and e.t!="Float" and e.c[0].k=="int" and e.c[0].num>=0 and e.c[0].num<=2147483647:
     b.code += " movq $-{e.c[0].num},%rax\n"
   elif k=="un":
@@ -1437,7 +1524,17 @@ fn expr(g:Info,var b:B,e:N):
     elif e.t=="Float": b.code += " btc $63,%rax\n"
     else: b.code += " neg %rax\n"
   elif k=="call": invoke(g,&b,e)
+  elif k=="list" and e.c.len>0 and width(g,typ(g,b,e))>0:
+    let w=width(g,typ(g,b,e))
+    let p=alloc(&b,3)
+    let a=alloc(&b,e.c.len*w)
+    b.code+=" mov {p},%rcx\n mov %rax,(%rcx)\n movq ${e.c.len},8(%rcx)\n movq ${e.c.len},16(%rcx)\n"
+    for i in 0..e.c.len:
+      let fs=fields_in(g,&b,e.c[i],w)
+      for j in 0..w: b.code+=" mov {fs[j]},%rax\n mov {a},%rcx\n mov %rax,{8*(i*w+j)}(%rcx)\n"
+    b.code+=" mov {p},%rax\n"
   elif k=="list" or k=="map":
+    if e.c.len>0 and g.flat.len>0 and not b.generic and typ(g,b,e).startswith("[?") and typ(g,b,e.c[0])=="": b.unsure=true
     let p = alloc(&b,4 if k=="map" else 3)
     if e.c.len>0:
       let a = alloc(&b,e.c.len)
@@ -1461,6 +1558,10 @@ fn expr(g:Info,var b:B,e:N):
         b.code+=" mov {p},%rcx\n"
         give_up(&b,"%rcx")
       call(&b,"dxpeek" if peek else "Vdxview",[p,lo,hi])
+    elif width_of(g,&b,e.c[0])>0:
+      let w=width(g,typ(g,b,e.c[0]))
+      call(&b,"Vdxslicew",[p,lo,hi,"${w}"])
+      if not b.view: b.code+=" mov %rax,%rdi\n mov ${w},%rsi\n call Vdxownw\n"
     else:
       call(&b,"Vdxslice",[p,lo,hi])
       # a list of its own, unless it's only read while its source is frozen (let, for)
@@ -1686,6 +1787,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
   elif t=="Float": words="3"
   elif t=="Str": words="4"
   elif t.startswith("["):
+    if width(g,t)>0: b.unsure=true
     let elem=descriptor(g,&b,t[1..t.len-1])
     words="5,"+elem
   elif t in g.rec:
@@ -1730,8 +1832,11 @@ fn droptable(g:Info,t:Str,var more:[Str])->Str:
   var parts:[Str]=[]
   if t=="Str": return ".balign 8\n{dropname(t)}: .quad 4\n"
   if t.startswith("["):
-    words="1"
-    parts.push(t[1..t.len-1]+"")
+    # (the last word is how many an element takes)
+    let x=t[1..t.len-1]+""
+    if width(g,t)>0: return ".balign 8\n{dropname(t)}: .quad 1,0,{width(g,t)}\n"
+    if owning(g,x): more.push(x+"")
+    return ".balign 8\n{dropname(t)}: .quad 1,{dropname(x) if owning(g,x) else "0"},1\n"
   elif t.startswith("{{"):
     words="5" if t.startswith("{{Str:") else "2"
     parts.push(t[t.find(": ")+2..t.len-1]+"")
@@ -1753,7 +1858,7 @@ fn fresh(g:Info,e:N)->Bool:
   if e.k=="orelse": return fresh(g,e.c[0]) and (e.a or fresh(g,e.c[1]))
   if e.k!="call": return false
   let h=e.c[0]
-  if h.k=="field": return h.n=="recv" or h.n=="split"
+  if h.k=="field": return h.n=="recv" or h.n=="split" or (h.n=="pop" and width(g,h.c[0].t)>0)
   if h.n in g.rec: return true
   return h.n in g.fun and g.items[g.fun[h.n]].o!="extern"
 
@@ -2037,6 +2142,7 @@ fn push_record(g:Info,var b:B,p:Str,e:N):
     b.code+=" mov {vals[i]},%rcx\n mov %rcx,{8*i}(%rax)\n"
 
 fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
+  if width_of(g,&b,lhs)>0: b.unsure=true
   let v=argval(g,&b,rhs.c[0].c[0])
   let n=argval(g,&b,rhs.c[1])
   place(g,&b,lhs,false)
@@ -2073,13 +2179,19 @@ fn invoke(g:Info,var b:B,e:N):
     let p=path(g,b,h.c[0],true)
     # (a list grows or shrinks where it is; reserving a string gives its owner a new one)
     kill(&b,p,typ(g,b,h.c[0])!="Str")
-    if h.n!="push" and h.n!="pop": reload(&b,mirrored(b,h.c[0]))
+    if (h.n!="push" and h.n!="pop") or width(g,typ(g,b,h.c[0]))>0: reload(&b,mirrored(b,h.c[0]))
 
 # After a call: the texts made for its borrowed parameters.
 fn drop_args(g:Info,var b:B,e:N,p:[Str],at:[Int],f:Int):
   for i in 0..at.len:
     if at[i]<0 or i>=p.len: continue
     if f>=0 and i<g.items[f].c[0].c.len and g.items[f].c[0].c[i].b: continue
+    let a=e.c[at[i]].c[0]
+    if a.k=="call" and not b.leak and p[i].startswith("-") and fresh(g,a) and typ(g,b,a) in g.flat:
+      let x=save(&b)
+      let y=tmp(&b)
+      b.code+=" mov %rdx,{y}\n mov {p[i]},%rdi\n mov ${8*g.flat[typ(g,b,a)]},%esi\n call Vdxfree\n mov {x},%rax\n mov {y},%rdx\n"
+      continue
     drop_temp(g,&b,e.c[at[i]].c[0],p[i],true)
 
 fn melt_call(g:Info,var b:B,e:N,l:Str,yes:Bool):
@@ -2112,6 +2224,34 @@ fn invoke1(g:Info,var b:B,e:N):
   elif method or lookup(b,n)>=0:
     indirect = true
     dest = argval(g,&b,h)
+  if method and n in ["push","pop","swap","sort","reserve"] and t.startswith("[") and width_of(g,&b,h.c[0])>0:
+    let w=width(g,t)
+    let x=p[0]+""
+    if n=="push": push_flat(g,&b,x,h,e.c[1].c[0],w)
+    elif n=="pop":
+      pop_flat(g,&b,h,w)
+      let from=save(&b)
+      let to=alloc(&b,w)
+      for i in 0..w: b.code+=" mov {from},%rcx\n mov {8*i}(%rcx),%rdx\n mov {to},%rax\n mov %rdx,{8*i}(%rax)\n"
+    elif n=="swap":
+      let i=argval(g,&b,e.c[1].c[0])
+      let j=argval(g,&b,e.c[2].c[0])
+      b.code+=" mov {x},%rdx\n mov {i},%rax\n cmp 8(%rdx),%rax\n jae .Lbounds\n mov (%rdx),%rcx\n"
+      at_width(&b,w)
+      let one=save(&b)
+      b.code+=" mov {x},%rdx\n mov {j},%rax\n cmp 8(%rdx),%rax\n jae .Lbounds\n mov (%rdx),%rcx\n"
+      at_width(&b,w)
+      let two=save(&b)
+      for k in 0..w: b.code+=" mov {one},%rcx\n mov {two},%rdx\n mov {8*k}(%rcx),%rsi\n mov {8*k}(%rdx),%rdi\n mov %rdi,{8*k}(%rcx)\n mov %rsi,{8*k}(%rdx)\n"
+    elif n=="reserve":
+      let i=argval(g,&b,e.c[1].c[0])
+      call(&b,"Vdxreservew",[x,i,"${w}"])
+    else:
+      if e.c.len!=2 or (e.c[1].n!="by" and e.c[1].n!=""): missed(&b,h,"sort")
+      else:
+        let order=argval(g,&b,e.c[1].c[0])
+        call(&b,"Vdxsortw",[x,order,"${w}"])
+    return
   if method and n=="push" and flat_record(g,e.c[1].c[0]):
     push_record(g,&b,p[0],e.c[1].c[0])
     reload(&b,mirrored(b,h.c[0]))
@@ -2524,7 +2664,9 @@ fn loopstmt(g:Info,var b:B,e:N):
       else:
         let key = bind(&b,e.n,t[1..j],false)
     else:
-      b.code += " mov (%rcx,%rax,8),%rax\n"
+      let w=width_of(g,&b,e.c[0])
+      if w>0: at_width(&b,w)
+      else: b.code += " mov (%rcx,%rax,8),%rax\n"
       let item = bind(&b,e.n,t[1..t.len-1] if t.len>1 else "Str",false)
       if t=="[Str]" or t=="[Int]":
         var m=copy_path(e.c[0])
@@ -2644,14 +2786,20 @@ fn stmt1(g:Info,var b:B,e:N):
           b.code+=" mov {c},%rax\n"
           let s=bind(&b,x.n,t,false)
           continue
-      if x.k=="let" and not x.a and x.c[0].k=="call" and loose(g,b,x.c[0]):
+      # (or a copy, when the list or struct it's read from changes later on)
+      var copy=false
+      if x.k=="let" and not x.a and g.flat.len>0 and (x.c[0].k=="index" or x.c[0].k=="field") and typ(g,b,x.c[0]) in g.flat:
+        let from=root(x.c[0])
+        for j in i+1..e.c.len:
+          if from=="" or changes(e.c[j],from): copy=true
+      if copy or (x.k=="let" and not x.a and x.c[0].k=="call" and loose(g,b,x.c[0])):
         var whole=false
         for j in i+1..e.c.len:
           if not apart(g,b,e.c[j],x.n,b.deep): whole=true
         if not whole:
           let t=typ(g,b,x.c[0])
-          var of=parts_of(g,&b,x.c[0])
-          b.locals.push(Local(x.n+"","?",t+"",false,false,"","","",of))
+          var of=fields_in(g,&b,x.c[0],g.flat.get(t,0))
+          b.locals.push(Local(x.n+"","?",t+"",false,true,"","","",of))
           continue
       # let of a struct of plain values is a copy: made when what it's read from changes later on
       if x.k=="let" and is_place(b,x.c[0]) and plain(g,typ(g,b,x.c[0])):
@@ -2714,7 +2862,7 @@ fn stmt1(g:Info,var b:B,e:N):
         b.code+=" mov {p},%rax\n"
     else: expr(g,&b,e.c[0])
     b.view=false
-    let t = typ(g,b,e.c[0])
+    let t = e.ty+"" if width(g,e.ty)>0 else typ(g,b,e.c[0])
     if grows: pass_text()
     elif e.a and t=="Str":
       # (a text just made is this variable's already)
@@ -2728,6 +2876,7 @@ fn stmt1(g:Info,var b:B,e:N):
     if not is_place(b,e.c[0]):
       let at=b.locals.len-1
       b.locals[at].mine=true
+  elif k=="exprstmt" and e.c[0].k=="call" and e.c[0].c[0].k=="field" and e.c[0].c[0].n=="pop" and loose(g,b,e.c[0]): pop_flat(g,&b,e.c[0].c[0],width(g,typ(g,b,e.c[0].c[0].c[0])))
   elif k=="exprstmt": expr(g,&b,e.c[0])
   elif k=="fail":
     expr(g,&b,e.c[0])
@@ -2790,7 +2939,8 @@ fn stmt1(g:Info,var b:B,e:N):
     var old=""
     let lhs=e.c[0]
     let t=typ(g,b,lhs) if e.o=="=" else ""
-    if t!="" and not b.leak and not in_place(e) and owning(g,t) and t.find("?")<0:
+    let inside=lhs.k=="index" and width(g,typ(g,b,lhs.c[0]))>0
+    if t!="" and not inside and not b.leak and not in_place(e) and owning(g,t) and t.find("?")<0:
       let at=lookup(b,lhs.n) if lhs.k=="name" else -1
       # (a local that may have been moved out of still holds the old pointer)
       if lhs.k=="field" or (lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("[")) or (at>=0 and (b.locals[at].ref or b.locals[at].drop!="")):
@@ -2906,6 +3056,13 @@ fn assign(g:Info,var b:B,e:N):
         if v.startswith("$") and e.o=="=": b.code+=" movq {v},{off*8}(%rax)\n"
         else: b.code+=" mov {b.stored},%rcx\n movq %rcx,{off*8}(%rax)\n"
         return
+    if e.o=="=" and lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("[") and width_of(g,&b,lhs.c[0])>0:
+      let w=width(g,typ(g,b,lhs.c[0]))
+      let fs=fields_in(g,&b,rhs,w)
+      element(g,&b,lhs)
+      at_width(&b,w)
+      for i in 0..w: b.code+=" mov {fs[i]},%rdx\n mov %rdx,{8*i}(%rax)\n"
+      return
     if e.o=="=":
       let v = storeval(g,&b,rhs)
       if lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("["):
@@ -4923,6 +5080,120 @@ fn loadtree(var g:Info,src:Str,support:Bool):
         if sep>=0: g.variants[name[sep+2..name.len]]=j
     g.items.push(e)
 
+# ---- structs inside lists: which, and copies of the generic functions they're passed to
+
+fn word_char(c:Byte)->Bool: return (c>='a' and c<='z') or (c>='A' and c<='Z') or (c>='0' and c<='9') or c=='_'
+
+# The type t with the names `from` replaced.
+fn subst(t:Str,from:[Str],to:[Str])->Str:
+  var out=""
+  var i=0
+  while i<t.len:
+    if not word_char(t[i]):
+      out+=t[i..i+1]
+      i+=1
+      continue
+    let j=i
+    while i<t.len and word_char(t[i]): i+=1
+    var w=t[j..i]+""
+    for k in 0..from.len:
+      if from[k]==w:
+        w=to[k]+""
+        break
+    out+=w
+  return out
+
+fn names_flat(g:Info,t:Str)->Bool:
+  var i=0
+  while i<t.len:
+    let j=i
+    while i<t.len and word_char(t[i]): i+=1
+    if i>j and t[j..i] in g.flat: return true
+    if i==j: i+=1
+  return false
+
+fn unify(p:Str,t:Str,names:[Str],var vals:[Str]):
+  if t=="": return
+  for k in 0..names.len:
+    if names[k]==p:
+      if vals[k]=="": vals[k]=t+""
+      return
+  if p.startswith("[") and t.startswith("[") and p.endswith("]") and t.endswith("]"): unify(p[1..p.len-1]+"",t[1..t.len-1]+"",names,&vals)
+  elif p.startswith("{{") and t.startswith("{{"): unify(p[p.find(": ")+2..p.len-1]+"",t[t.find(": ")+2..t.len-1]+"",names,&vals)
+
+fn subst_tree(var e:N,from:[Str],to:[Str]):
+  if e.ty!="": e.ty=subst(e.ty,from,to)
+  if e.ret!="": e.ret=subst(e.ret,from,to)
+  if e.t!="": e.t=subst(e.t,from,to)
+  for i in 0..e.c.len: subst_tree(&e.c[i],from,to)
+
+# Points the calls in e that give a generic function one of these structs at a copy made for its types.
+# false: a call whose types can't be told.
+fn instances(var g:Info,var b:B,var e:N,var todo:[Int])->Bool:
+  let depth=b.locals.len
+  if e.k=="call" and e.c[0].k=="name" and lookup(b,e.c[0].n)<0 and e.c[0].n in g.fun and g.items[g.fun[e.c[0].n]].ns!="":
+    let f=g.fun[e.c[0].n]
+    let names=g.items[f].ns.split(",")
+    var from:[Str]=[]
+    var vals:[Str]=[]
+    for x in names:
+      from.push(x+"")
+      vals.push("")
+    for i in 1..e.c.len:
+      if e.c[i].c[0].k=="typearg": return false
+      if e.c[i].n!="" or i>g.items[f].c[0].c.len: continue
+      let t=typ(g,b,e.c[i].c[0].c[0]) if e.c[i].c[0].k=="ref" else typ(g,b,e.c[i].c[0])
+      unify(g.items[f].c[0].c[i-1].ty+"",t,from,&vals)
+    var known=true
+    var some=false
+    for v in vals:
+      if v=="" or v.find("?")>=0: known=false
+      if names_flat(g,v): some=true
+    if not known: return false
+    if some:
+      let name="{e.c[0].n}__{"_".join(vals).hex()}"
+      if not (name in g.fun):
+        var c=copy_path(g.items[f])
+        subst_tree(&c,from,vals)
+        c.n=name+""
+        c.ns=""
+        g.fun[name]=g.items.len
+        todo.push(g.items.len)
+        g.items.push(c)
+      e.c[0].n=name+""
+  if e.k=="lambda" or e.k=="fn":
+    for x in e.c[0].c: b.locals.push(Local(x.n+"","-0",x.ty+"",false))
+  for i in 0..e.c.len:
+    if not instances(&g,&b,&e.c[i],&todo): return false
+    if i==0 and e.k=="each":
+      let t=typ(g,b,e.c[0])
+      if t.startswith("["): b.locals.push(Local(e.n+"","-0",t[1..t.len-1]+"",false))
+      else: b.locals.push(Local(e.n+"","-0","",false))
+    if i==1 and e.k=="range": b.locals.push(Local(e.n+"","-0","Int",false))
+  if e.k=="let":
+    let t=typ(g,b,e.c[0])
+    b.locals.push(Local(e.n+"","-0",e.ty+"" if e.ty!="" else t,false))
+  elif e.k!="fn": scope(&b,depth)
+  return true
+
+fn flatten(var g:Info,own:Int):
+  for i in own..g.items.len:
+    if g.items[i].k!="type" or g.items[i].ns!="" or g.items[i].c.len>6: continue
+    if numbers(g,g.items[i].n): g.flat[g.items[i].n+""]=g.items[i].c.len
+  if g.flat.len==0: return
+  var todo:[Int]=[]
+  for i in own..g.items.len:
+    if g.items[i].k=="fn" and g.items[i].o!="extern" and g.items[i].ns=="": todo.push(i)
+  while todo.len>0:
+    let i=todo.pop()
+    var f=copy_path(g.items[i])
+    var b=B()
+    let ok=instances(&g,&b,&f,&todo)
+    if not ok or g.items.len>own+3000:
+      g.flat={}
+      return
+    g.items[i]=f
+
 fn main(fs:Fs) throws:
   var av:[Str]=[]
   var arm=false
@@ -4937,6 +5208,7 @@ fn main(fs:Fs) throws:
   if av.len<3: fail "usage: emit support.tree program.tree [function:param=ctor|out|keep,...]..."
   var g=Info()
   loadtree(&g,fs.read(av[1])?,true)
+  let own=g.items.len
   loadtree(&g,fs.read(av[2])?,false)
   prelude(arm,mac)
   var scopes: {Str: {Str: Str}} = {}
@@ -4955,33 +5227,49 @@ fn main(fs:Fs) throws:
   var id=0
   var errors=0
   var jobs:[Job]=[]
-  for f in g.items:
-    if f.k!="fn" or f.o=="extern": continue
-    if intrinsic(f.n): continue
-    var b=B()
-    b.id=id
-    b.func=f.n+""
-    b.arm=arm
-    swap(&b.lits,&lits)
-    b.leak=f.n in g.scratch
-    b.status=fallible(f)
-    b.ret=f.ret+""
-    params(&b,f.c[0])
-    own_params(g,&b,f)
-    begin_texts(g,&b,f)
-    stmt(g,&b,f.c[1])
-    if not ends(f.c[1]): drop_from(&b,0)
-    for key,v in b.drops: drops[key]=v
-    id=b.id
-    swap(&b.lits,&lits)
-    errors+=b.errors.len
-    b.data+=".balign 8\nClos{f.n}: .quad V{f.n}\n"
-    var suffix="_slow" if f.n=="dxpush" or f.n=="dxrepeat" else ""
-    if f.n in scopes:
-      suffix="_body"
-      scoped(g,f,scopes[f.n],arm)
-    let j=job(b,"V"+f.n+suffix)
-    jobs.push(j)
+  # Lists of small structs hold them (g.flat), unless something in the program can't work with that: then
+  # everything is compiled again with pointers.
+  if scopes.len==0: flatten(&g,own)
+  var again=true
+  while again:
+    again=false
+    var unsure=false
+    for f in g.items:
+      if f.k!="fn" or f.o=="extern": continue
+      if intrinsic(f.n): continue
+      var b=B()
+      b.id=id
+      b.func=f.n+""
+      b.arm=arm
+      swap(&b.lits,&lits)
+      b.leak=f.n in g.scratch
+      b.generic=f.ns!=""
+      b.status=fallible(f)
+      b.ret=f.ret+""
+      params(&b,f.c[0])
+      own_params(g,&b,f)
+      begin_texts(g,&b,f)
+      stmt(g,&b,f.c[1])
+      if not ends(f.c[1]): drop_from(&b,0)
+      for key,v in b.drops: drops[key]=v
+      id=b.id
+      swap(&b.lits,&lits)
+      errors+=b.errors.len
+      if b.unsure: unsure=true
+      b.data+=".balign 8\nClos{f.n}: .quad V{f.n}\n"
+      var suffix="_slow" if f.n=="dxpush" or f.n=="dxrepeat" else ""
+      if f.n in scopes:
+        suffix="_body"
+        scoped(g,f,scopes[f.n],arm)
+      let j=job(b,"V"+f.n+suffix)
+      jobs.push(j)
+    if unsure and g.flat.len>0:
+      g.flat={}
+      drops={}
+      lits={}
+      errors=0
+      jobs=[]
+      again=true
   var texts:[Str]=[]
   for i in 0..jobs.len: texts.push("")
   par for i in 0..jobs.len: texts[i]=finish(jobs[i])
