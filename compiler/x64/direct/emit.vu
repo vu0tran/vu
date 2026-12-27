@@ -2424,17 +2424,17 @@ fn has_shut(g:Info,e:N)->Bool:
   return false
 
 # What the value of e is to who takes it: 1 its own from now on, 0 a look at something that stays where it is,
-# 3 nil, 2 one or the other.
+# 3 nil, 2 one or the other, or not known.
 fn gives(e:N)->Int:
   if e.k=="name": return 1 if e.gone else 0
   if e.k=="nil": return 3
   if e.k=="field" or e.k=="index": return 0
-  if e.k=="try" or e.k=="wrap": return gives(e.c[0])
+  if e.k=="try" or e.k=="wrap" or e.k=="arg": return gives(e.c[0])
   if e.k=="orelse":
     if e.a or e.c[1].k=="assign": return gives(e.c[0])
     return one_of(gives(e.c[0]),gives(e.c[1]))
   if e.k=="ifx": return one_of(gives(e.c[1]),gives(e.c[2]))
-  return 1
+  return 1 if e.k=="call" else 2
 
 fn one_of(x,y:Int)->Int:
   if x==3: return y
@@ -2474,7 +2474,7 @@ fn placed(g:Info,var b:B,e:N,ok:Bool):
       elif i<=ps.len: takes=ps[i-1].startswith("^")
       # (what was given to an argument is lost when a later one fails)
       if given and stops(e.c[i]): missed(&b,e,"a connection given beside what may fail")
-      if gone_in(e.c[i],""): given=true
+      if gone_in(e.c[i],"") or (takes and e.c[i].c.len>0 and shuts(g,typ(g,b,e.c[i].c[0]))): given=true
     placed(g,&b,e.c[i],takes)
 
 # The parameters written in a function's type, those that are own with ^ before them.
