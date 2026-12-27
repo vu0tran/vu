@@ -54,12 +54,17 @@ fn place_at(var g: G, e: Node) -> Place:
     return Place(true, hv, var_lv(g, hv), g.vars[hv].ty + "", true, false)
   if e.k == "name":
     let v = lookup(g, e.name)
-    if v >= 0: return Place(true, v, var_lv(g, v), g.vars[v].ty + "", true, false)
+    if v >= 0:
+      if g.kp_on and e.id in g.kp_ids:
+        let kt = g.vars[v].ty + ""
+        kp_note(&g, e.id, kt)
+      return Place(true, v, var_lv(g, v), g.vars[v].ty + "", true, false)
     return no_place()
   if e.k == "field":
     let b = place(&g, e.kids[0])
     if not b.ok: return no_place()
     let bk = tkind(g, b.ty)
+    if g.kp_on and e.name in g.kp_names: kp_note(&g, e.id, b.ty)
     if ((bk == "list" or bk == "map") and e.name == "len") or b.ty == "Str": return no_place()
     let ft = field_type(g, b.ty, e.name, e.line)
     # (.unique: writable while it's the only handle, checked when used: before it's shared with tasks)

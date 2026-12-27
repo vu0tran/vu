@@ -2688,6 +2688,8 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "return": return s_return(&g, n)
   if k == "$ixpush": return s_ixpush(&g, n)
   if k == "$ixscan": return s_ixscan(&g, n)
+  if k == "$kpmark": return s_kpmark(&g, n)
+  if k == "$kpscan": return s_kpscan(&g, n)
   if k == "fail": return s_fail(&g, n)
   if k == "break" or k == "continue": return loop_exit(&g, n, k)
   if k == "if":
