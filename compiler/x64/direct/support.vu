@@ -589,6 +589,23 @@ fn dxdrop(d,p: Int):
   if dxload(p,3) != 0: dxfree(dxload(p,3),cap*8)
   dxfree(p,48)
 
+# A [Byte]'s elements side by side, as C has them (a block of words that hold them, one more than enough),
+# and back into the list.
+fn dxpack(p: Int) -> Int:
+  let n=dxload(p,1)
+  let from=dxload(p,0)
+  let a=dxnew(n/8+1)
+  var i=0
+  for w in 0..n/8+1:
+    var x=0
+    for k in 0..min(8,n-i): x=x|(dxload(from,i+k)<<(8*k))
+    dxstore(a,w,x)
+    i+=8
+  return a
+fn dxunpack(p,a: Int):
+  let to=dxload(p,0)
+  for i in 0..dxload(p,1): dxstore(to,i,dxload1(a,i))
+
 # ---- the rest of the language: what the block at the end of emit.vu calls
 
 # Functions of the C runtime, for these only: dxc_NAME is vu_NAME (emit.vu's c_call).

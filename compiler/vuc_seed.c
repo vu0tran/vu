@@ -1120,6 +1120,13 @@ enum { VU_T_PF, VU_T_IPF, VU_T_KEYS, VU_T_SPF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, 
 #endif
 #endif
 #endif
+/* A lookup in a map with Int keys (rt/map_ic.c, map_io.c) reads its control bytes, then the bucket they
+   name: two cache misses in a big map, the second's address known only from the first. The bucket is
+   nearly always within the first few after the probe's start, so that place is fetched at once and
+   the two overlap. */
+#ifndef VU_EARLY
+#define VU_EARLY(p) __builtin_prefetch(p)
+#endif
 #ifndef VU_PF_ON
 #if (defined(__x86_64__) || defined(__i386__)) && !defined(VU_PF_BYTES)
 #define VU_PF_ON 0
@@ -1803,6 +1810,36 @@ typedef struct { void *free[5]; int32_t num[5]; char *cvc[5], *cve[5]; int ddept
 #endif
 VU_FTL(vu_spool, vu_sp)
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
+/* A big block that is read at random (a map's table and its entries, a long list): asks Linux for huge
+   pages (2 MB on x86-64 and most ARM64), so that a read of it doesn't also miss in the processor's
+   table of pages, and so that filling it takes one page fault where it took 512. Only from
+   VU_HUGE_MIN bytes on: a huge page is given whole when any of it is touched, so what a block doesn't
+   use costs at most its last 2 MB. (Not the slabs small objects are carved from: each size's slab is
+   partly unused, and vuc checking itself took 26% more memory for 13% less CPU.) Only a hint: where huge pages are off, or always on, it changes
+   nothing. */
+#ifndef VU_HUGE_MIN
+#define VU_HUGE_MIN ((size_t)4 << 20)
+#endif
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(VU_MALLOC)
+__attribute__((noinline, cold)) VU_ONCE void vu_huge_ask(void *p, size_t b);
+#ifndef VU_PART
+__attribute__((noinline, cold)) VU_ONCE void vu_huge_ask(void *p, size_t b) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    /* (every page the block touches, its first and last too, which it may share: the C library's own
+       mapping of a big block starts just before p, and with the first page left out the hint cut that
+       mapping in two, which mremap won't move, so each realloc copied the block instead: 56% more
+       page faults in bench/lib/knucleotide) */
+    uintptr_t mask = (uintptr_t)page - 1, lo = (uintptr_t)p & ~mask, hi = ((uintptr_t)p + b + mask) & ~mask;
+    int e = errno;
+    (void)madvise((void *)lo, hi - lo, MADV_HUGEPAGE);
+    errno = e;
+}
+#endif
+#define VU_HUGE(p, b) do { if (__builtin_expect((b) >= VU_HUGE_MIN, 0)) vu_huge_ask((p), (b)); } while (0)
+#else
+#define VU_HUGE(p, b) ((void)0)
+#endif
 /* Carving. A short string's or small list's buffer that no free list has is carved from a slab of
    its size instead of coming from malloc: macOS's malloc took about 100 instructions a buffer, and a
    program that builds a big value (a parsed document, a syntax tree) calls it for nearly every one
@@ -2304,6 +2341,7 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
 #endif
     uint8_t *d = (uint8_t *)malloc((size_t)*cap);
     if (!d) vu_oom();
+    VU_HUGE(d, (size_t)*cap);
     return d;
 }
 /* A 16-byte string buffer from the thread's list, or NULL (the list is empty: vu_salloc's way then).
@@ -2793,6 +2831,7 @@ __attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b) {
 #endif
     void *p = malloc(b ? b : 1);
     if (!p) vu_oom();
+    VU_HUGE(p, b);
     return p;
 }
 #endif
@@ -3335,6 +3374,7 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
 #endif
     void *d = realloc(p, nb);
     if (!d) vu_oom();
+    VU_HUGE(d, nb);
     return d;
 }
 /* Room for n more pushes to list L, made before a loop whose every pass pushes (presize in
@@ -3409,6 +3449,7 @@ VU_ONCE void vu_str_grow(vu_str *s, int64_t extra) {
     if (s->cap > 0 && !small) {   /* a large buffer grows in place when it can */
         d = (uint8_t *)realloc(s->data, (size_t)c);
         if (!d) vu_oom();
+        VU_HUGE(d, (size_t)c);
     } else {
         d = vu_salloc(&c);
         if (s->len) memcpy(d, s->data, (size_t)s->len);
@@ -4066,6 +4107,7 @@ static inline bool vu_bulk_ready(vu_bulk_ids *ids, int64_t n) {
         ids->data = calloc((size_t)n, sizeof(uint32_t));
         ids->n = n;
         if (!ids->data) ids->enabled = false;
+        else VU_HUGE(ids->data, (size_t)n * sizeof(uint32_t));
     }
     return ids->data && n == ids->n;
 }
@@ -6043,7 +6085,9 @@ static inline void *vu_scratch(size_t n) {
 #ifdef VU_BG
     if (n >= VU_SCRATCH_BG) { void *g = vu_bg_alloc_fixed(n); if (g) return g; }
 #endif
-    return vu_malloc(n);
+    void *p = vu_malloc(n);
+    VU_HUGE(p, n);
+    return p;
 }
 /* ---- sorting. Every sort is stable (equal elements keep their order, with rev too, as in Python's
    sorted(reverse=True)); Floats sort NaN after every number (before them with rev).
@@ -10209,6 +10253,7 @@ static void vu_lix_build_i64(vu_lix *ix, const int64_t *a, int64_t n) {
         uint64_t span = (uint64_t)hi - (uint64_t)lo;
         uint32_t *s = (uint32_t *)calloc(span + 1, sizeof(uint32_t));
         if (s) {
+            VU_HUGE(s, ((size_t)span + 1) * sizeof(uint32_t));
             for (int64_t i = n; i > 0; i--)
                 s[(uint64_t)a[i-1] - (uint64_t)lo] = (uint32_t)i;
             ix->slot = s; ix->base = (uint64_t)lo; ix->mask = span; ix->sh = 0;
@@ -10303,6 +10348,7 @@ static bool vu_join_ready(vu_lix *ix, const int64_t *a, int64_t n) {
     }
     ix->next = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
     if (!ix->next) { ix->on = false; return false; }
+    VU_HUGE(ix->next, (size_t)n * sizeof(uint32_t));
     for (int64_t i = n; i > 0; i--) {
         /* The dense table uses key offsets, not hash buckets. */
         uint64_t h = ix->sh ? vu_lix_hi(a[i-1]) >> ix->sh : (uint64_t)a[i-1] - ix->base;
@@ -18937,6 +18983,7 @@ static inline int64_t vu_mdfind_M3_IntStr(const M3_IntStr *m, int64_t kv) {
 static inline int64_t vu_mfindh_M3_IntStr(const M3_IntStr *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -18954,6 +19001,7 @@ static inline int64_t vu_mfindh_M3_IntStr(const M3_IntStr *m, const int64_t *k, 
 static inline int64_t vu_mfindh_at_M3_IntStr(const M3_IntStr *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -24242,6 +24290,7 @@ static inline int64_t vu_mdfind_M3_IntBool(const M3_IntBool *m, int64_t kv) {
 static inline int64_t vu_mfindh_M3_IntBool(const M3_IntBool *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -24259,6 +24308,7 @@ static inline int64_t vu_mfindh_M3_IntBool(const M3_IntBool *m, const int64_t *k
 static inline int64_t vu_mfindh_at_M3_IntBool(const M3_IntBool *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -25746,6 +25796,7 @@ static inline int64_t vu_mdfind_M3_IntL_S_Node(const M3_IntL_S_Node *m, int64_t 
 static inline int64_t vu_mfindh_M3_IntL_S_Node(const M3_IntL_S_Node *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -25763,6 +25814,7 @@ static inline int64_t vu_mfindh_M3_IntL_S_Node(const M3_IntL_S_Node *m, const in
 static inline int64_t vu_mfindh_at_M3_IntL_S_Node(const M3_IntL_S_Node *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -27269,6 +27321,7 @@ static inline int64_t vu_mdfind_M3_IntInt(const M3_IntInt *m, int64_t kv) {
 static inline int64_t vu_mfindh_M3_IntInt(const M3_IntInt *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -27286,6 +27339,7 @@ static inline int64_t vu_mfindh_M3_IntInt(const M3_IntInt *m, const int64_t *k, 
 static inline int64_t vu_mfindh_at_M3_IntInt(const M3_IntInt *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -31373,6 +31427,7 @@ static inline int64_t vu_mdfind_M3_IntS_Node(const M3_IntS_Node *m, int64_t kv) 
 static inline int64_t vu_mfindh_M3_IntS_Node(const M3_IntS_Node *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -31390,6 +31445,7 @@ static inline int64_t vu_mfindh_M3_IntS_Node(const M3_IntS_Node *m, const int64_
 static inline int64_t vu_mfindh_at_M3_IntS_Node(const M3_IntS_Node *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -32432,6 +32488,7 @@ static inline int64_t vu_mdfind_M3_IntL_Str(const M3_IntL_Str *m, int64_t kv) {
 static inline int64_t vu_mfindh_M3_IntL_Str(const M3_IntL_Str *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -32449,6 +32506,7 @@ static inline int64_t vu_mfindh_M3_IntL_Str(const M3_IntL_Str *m, const int64_t 
 static inline int64_t vu_mfindh_at_M3_IntL_Str(const M3_IntL_Str *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -33491,6 +33549,7 @@ static inline int64_t vu_mdfind_M3_IntL_Int(const M3_IntL_Int *m, int64_t kv) {
 static inline int64_t vu_mfindh_M3_IntL_Int(const M3_IntL_Int *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -33508,6 +33567,7 @@ static inline int64_t vu_mfindh_M3_IntL_Int(const M3_IntL_Int *m, const int64_t 
 static inline int64_t vu_mfindh_at_M3_IntL_Int(const M3_IntL_Int *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -35464,6 +35524,7 @@ static inline int64_t vu_mdfind_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, int6
 static inline int64_t vu_mfindh_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -35481,6 +35542,7 @@ static inline int64_t vu_mfindh_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, cons
 static inline int64_t vu_mfindh_at_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -36716,6 +36778,7 @@ static inline int64_t vu_mdfind_M3_IntL_S_PhTable(const M3_IntL_S_PhTable *m, in
 static inline int64_t vu_mfindh_M3_IntL_S_PhTable(const M3_IntL_S_PhTable *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -36733,6 +36796,7 @@ static inline int64_t vu_mfindh_M3_IntL_S_PhTable(const M3_IntL_S_PhTable *m, co
 static inline int64_t vu_mfindh_at_M3_IntL_S_PhTable(const M3_IntL_S_PhTable *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -38811,6 +38875,7 @@ static inline int64_t vu_mdfind_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry 
 static inline int64_t vu_mfindh_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry *m, const int64_t *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -38828,6 +38893,7 @@ static inline int64_t vu_mfindh_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry 
 static inline int64_t vu_mfindh_at_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry *m, const int64_t *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -180066,4 +180132,4 @@ VU_FN bool fn_jz_strs1(T_G *restrict v_g, vu_str *restrict v_t, M3_StrBool *rest
     #line 16581 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 2394735119 */
+#include "vuc_seed_tail.h" /* 456869551 */

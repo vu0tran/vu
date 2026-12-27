@@ -64,6 +64,9 @@ suite() {
   SHARD=$sh ./"$name" > "$out/$1.log" 2>&1
   echo $? > "$out/$1.rc"; echo $((SECONDS - t)) > "$out/$1.t"
   times > "$out/$1.tm"; echo $(($(cpu "$out/$1.tm") - c0)) > "$out/$1.cpu"
+  # (said as it happens: the report comes at the end, so a run stopped halfway showed nothing, and one
+  # that took 50 minutes for 15 couldn't be told from one that hung)
+  echo "  finished $1 (exit $(cat "$out/$1.rc")) [$(cat "$out/$1.t") s]"
 }
 export -f suite cpu; export out
 

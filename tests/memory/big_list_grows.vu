@@ -1,0 +1,33 @@
+# A big list grows by moving its pages, not by copying them (glibc's realloc of a big block is mremap,
+# which moves only a block in one mapping). The hint for huge pages (vu_huge_ask, rt/runtime.c) once
+# left out the block's first page, which cut its mapping in two: every doubling then copied, with the
+# old and the new block resident at once. 17,000,000 Floats take 136 MB; copied, the last doubling
+# alone took 256 MB. The same for a Str built up to 136 MB. Peak resident memory, Linux's (VmHWM).
+fn peak_kb(fs: Fs) -> Int:
+  let t = fs.read("/proc/self/status") else ""
+  for l in t.split("\n"):
+    if l.startswith("VmHWM:"): return int(l[6..].replace("kB", "").strip()) else 0
+  return 0
+
+fn main(fs: Fs, os: Os):
+  let n = arg(1, 17000000)
+  var xs: [Float] = []
+  var i = 0
+  while i < n:
+    xs.push(float(i) * 0.5)
+    i += 1
+  let a = peak_kb(fs)
+  var bad = ""
+  if a > 190000: bad += "list: peak {a} KB; "
+  if xs.len != n or xs[n - 1] != float(n - 1) * 0.5: bad += "wrong list; "
+  xs = []
+  var s = ""
+  i = 0
+  while i < n:
+    s += "abcdefgh"
+    i += 1
+  let b = peak_kb(fs)
+  if b > 190000: bad += "text: peak {b} KB; "
+  if s.len != 8 * n or s[8 * n - 3..] != "fgh": bad += "wrong text; "
+  if bad == "": print("ok")
+  else: print(bad)

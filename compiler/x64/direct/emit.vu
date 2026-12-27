@@ -2111,8 +2111,10 @@ fn called(e:N,var out:[Str]):
 fn reach(var g:Info,start:Str):
   var todo:[Str]=[start+""]
   while todo.len>0:
-    let n=todo.pop()
-    if n in g.scratch or not (n in g.fun): continue
+    let name=todo.pop()
+    if not (name in g.fun): continue
+    let n=g.items[g.fun[name]].n+""
+    if n in g.scratch: continue
     g.scratch[n+""]=true
     called(g.items[g.fun[n]],&todo)
 
@@ -2736,13 +2738,9 @@ fn invoke1(g:Info,var b:B,e:N):
   if not method and n in g.fun:
     let f = g.items[g.fun[n]]
     if f.o=="extern":
-      var abi:[Str]=[]
-      for i in 1..p.len: abi.push(p[i]+"")
-      if f.a: throwing(&b,f.v,abi,f.ret)
-      elif f.ret=="Str": sret(&b,f.v,abi)
-      else:
-        call(&b,f.v,abi)
-        if f.ret=="Bool": b.code += " movzbq %al,%rax\n"
+      foreign_call(g,&b,f,p,e)
+      drop_args(g,&b,e,p,at,g.fun[n])
+      return
     else:
       for i in p.len..f.c[0].c.len:
         let param = f.c[0].c[i]
@@ -2752,7 +2750,7 @@ fn invoke1(g:Info,var b:B,e:N):
           p.push(v)
           at.push(-1)
       if whole: expand(g,&b,f,p,e,at)
-      else: call(&b,"V"+n,p)
+      else: call(&b,"V"+f.n,p)
       let inl=b.inl
       drop_args(g,&b,e,p,at,g.fun[n])
       b.inl=inl
@@ -3285,7 +3283,10 @@ fn loop1(g:Info,var b:B,e:N):
   b.cont = cont
 
 # The type of a variant's j-th field.
-fn field_type(g:Info,name:Str,j:Int)->Str:
+fn field_type(g:Info,of,name:Str,j:Int)->Str:
+  if of in g.enums:
+    for v in g.items[g.enums[of]].c:
+      if (v.n==name or v.n.endswith("__"+name)) and j<v.c.len: return v.c[j].ty+""
   for t,i in g.enums:
     for v in g.items[i].c:
       if (v.n==name or v.n.endswith("__"+name)) and j<v.c.len: return v.c[j].ty+""
@@ -3293,6 +3294,7 @@ fn field_type(g:Info,name:Str,j:Int)->Str:
 
 # Whether a variant's values have one owner: one of its enum's fields is more than a number.
 fn alone(g:Info,name:Str)->Bool:
+  if name.find("__as__")>=0: return true   # (an interface's value)
   for t,i in g.enums:
     var mine=false
     var more=false
@@ -3334,6 +3336,7 @@ fn arms(g:Info,var b:B,e:N):
   # an enum: its variant's number read once (and enough tests of it make a jump table: regalloc.vu)
   var value=""
   var tag0=""
+  let kind_of="" if choice else typ(g,b,e.c[0])
   if not choice:
     for i in 1..e.c.len:
       if e.c[i].n in g.variants and e.c[i].n!="ok" and e.c[i].n!="err" and e.c[i].n!="_" and tag0=="":
@@ -3367,7 +3370,7 @@ fn arms(g:Info,var b:B,e:N):
         for j in 0..names.len:
           if names[j]=="_": continue
           b.code+=" mov {value},%rax\n {"lea" if cellof!="" else "mov"} {8+8*j}(%rax),%rax\n"
-          let item = bind(&b,names[j],field_type(g,a.n,j),cellof!="")
+          let item = bind(&b,names[j],field_type(g,kind_of,a.n,j),cellof!="")
     stmt(g,&b,a.c[a.c.len-1])
     forget(&b,sure)
     scope(&b,depth)
@@ -5830,7 +5833,10 @@ fn loadtree(var g:Info,src:Str,support:Bool):
     if support and e.n=="main": continue
     let i=g.items.len
     if not support and e.n in g.fun: panic("duplicate or reserved native name {e.n}")
-    if e.k=="fn": g.fun[e.n]=i
+    if e.k=="fn":
+      g.fun[e.n]=i
+      # (front.vu's name for it where it's called as a method: no variable has that)
+      g.fun[e.n+"__f"]=i
     elif e.k=="type":
       g.rec[e.n]=i
       for j in 0..e.c.len: g.fields[e.n+"."+e.c[j].n]=j
@@ -6025,6 +6031,105 @@ fn flatten(var g:Info,own:Int,lists:Bool):
     generics(g,g.items[g.fun[n]].c[1],&used,&names)
   for i in own..g.items.len:
     if g.items[i].k=="fn" and g.items[i].ns!="" and not (g.items[i].n in used): g.unused[g.items[i].n+""]=true
+
+# ---- calling C
+
+# A call of a function written in C, by the machine's rules: numbers, Bools, pointers and handles in the
+# registers for them, Floats in theirs, a list as its elements' address and its length, and what's left
+# on the stack. What it returns or throws is what the program's own functions leave: %rax, and %rdx.
+fn foreign_call(g:Info,var b:B,f:N,p:[Str],e:N):
+  var words:[Str]=[]      # what goes to the integer registers and the stack behind them
+  var kinds=""            # and of each: b, one byte wide, or i
+  var floats:[Str]=[]
+  var packed:[Str]=[]     # the blocks made for [Byte] lists, each with its list, and whether it's changed
+  var lists:[Str]=[]
+  var back:[Bool]=[]
+  let text=f.ret=="Str" and not f.a
+  var out=""
+  var err=""
+  if text:
+    out=alloc(&b,3)
+    words.push(out+"")
+    kinds+="i"
+  for i in 0..f.c[0].c.len:
+    let x=f.c[0].c[i]
+    if x.ty in ["Ffi","Fs","Net","Os"]: continue
+    if i>=p.len:
+      missed(&b,e,"missing arg")
+      return
+    let list=x.ty=="[Byte]" or x.ty=="[Int]" or x.ty=="[Float]"
+    if x.b and x.ty=="Str" or (x.a and not list): missed(&b,e,"C parameter "+x.ty)
+    if x.ty=="Float": floats.push(p[i]+"")
+    elif list:
+      var at=p[i]+""
+      if x.a:
+        b.code+=" mov {at},%rax\n mov (%rax),%rax\n"
+        at=save(&b)
+      if x.ty=="[Byte]":
+        # (a list holds a byte in each word: C gets them side by side)
+        call(&b,"Vdxpack",[at])
+        packed.push(save(&b))
+        lists.push(at+"")
+        back.push(x.a)
+        words.push(packed[packed.len-1]+"")
+      else:
+        b.code+=" mov {at},%rax\n mov (%rax),%rax\n"
+        words.push(save(&b))
+      b.code+=" mov {at},%rax\n mov 8(%rax),%rax\n"
+      words.push(save(&b))
+      kinds+="ii"
+    else:
+      words.push(p[i]+"")
+      kinds+="b" if x.ty=="Bool" or x.ty=="Byte" else "i"
+  if f.a:
+    out=alloc(&b,3)
+    b.code+=" movq $0,(%rax)\n movq $0,8(%rax)\n movq $0,16(%rax)\n"
+    err=alloc(&b,3)
+    b.code+=" movq $0,(%rax)\n movq $0,8(%rax)\n movq $0,16(%rax)\n"
+    if f.ret!="~void":
+      words.push(out+"")
+      kinds+="i"
+    words.push(err+"")
+    kinds+="i"
+  if floats.len>8: missed(&b,e,"C parameters: more than 8 Floats")
+  # (on the stack a push takes 16 bytes on ARM64, and arm64.vu lays them out as C wants them)
+  var i=words.len
+  let extra=max(0,i-6)
+  if extra%2==1 and not b.arm: b.code+=" sub $8,%rsp\n"
+  while i>6:
+    i-=1
+    b.code+=" pushq {words[i]}\n"
+  for j in 0..floats.len: b.code+=" movq {floats[j]},%xmm{j}\n"
+  for j in 0..i: b.code+=" mov {words[j]},{reg(j)}\n"
+  let how="c:{"s" if text else ""}{kinds[i..kinds.len]}:" if b.arm else ""
+  b.code+=" call {how}{f.v}\n" if b.bare else " call {how}{f.v},{i}\n"
+  if extra>0: b.code+=" add ${extra*16 if b.arm else (extra+1)/2*16},%rsp\n"
+  if f.ret=="Float" and not f.a: b.code+=" movq %xmm0,%rax\n"
+  elif f.ret=="Bool" or f.ret=="Byte" or f.a: b.code+=" movzbq %al,%rax\n"
+  if packed.len>0:
+    let kept=save(&b)
+    for j in 0..packed.len:
+      if back[j]: call(&b,"Vdxunpack",[lists[j],packed[j]])
+      b.code+=" mov {lists[j]},%rax\n mov 8(%rax),%rsi\n add $8,%rsi\n and $-8,%rsi\n mov {packed[j]},%rdi\n call Vdxfree\n"
+    b.code+=" mov {kept},%rax\n"
+  let handle=not (f.ret in ["Int","Float","Bool","Byte","Str","~void","Int32"])
+  let null=newlabel(&b)
+  if text: b.code+=" mov {out},%rax\n"
+  elif f.a:
+    # (true: it went well. An error that says nothing gets a text)
+    let good=newlabel(&b)
+    let end=newlabel(&b)
+    let mute=literal(&b,f.v+" failed")
+    b.code+=" test %rax,%rax\n jnz {good}\n mov {err},%rdx\n cmpq $0,8(%rdx)\n jne {end}\n mov {mute},%rdx\n jmp {end}\n{good}:\n"
+    if f.ret=="Str": b.code+=" mov {out},%rax\n"
+    else: b.code+=" mov {out},%rax\n mov (%rax),%rax\n"
+    if handle: b.code+=" test %rax,%rax\n jz {null}\n"
+    b.code+=" xor %edx,%edx\n{end}:\n"
+  elif handle: b.code+=" test %rax,%rax\n jz {null}\n"
+  if handle:
+    let name=literal(&b,f.v+"")
+    aside(&b,null," mov {name}b_,%rdi\n mov ${e.line%1000000},%esi\n call vu_ffi_null,2\n",null+"back")
+    b.code+="{null}back:\n"
 
 fn main(fs:Fs) throws:
   var av:[Str]=[]
