@@ -1,0 +1,588 @@
+# attack: a value that changes the index of the place it goes to, each statement next to the same one with its value in a variable first (value first, then the place, once)
+# expect: output 34 right, wrong:
+type R:
+  n: Int
+  xs: [Int]
+  s: Str
+  ws: [Str]
+  st: Set[Str]
+  si: Set[Int]
+  m: {Int: Int}
+  bs: [Byte]
+  o: Int?
+  os: Str?
+  f: Float
+  by_: Byte
+type Pos:
+  i: Int
+type Row:
+  a: Int
+  b: Int
+fn bump(var i: Int) -> Int:
+  i += 1
+  return i
+fn nm(var i: Int) -> Str:
+  i += 1
+  return "n{i} a longer text than sixteen"
+fn bb(var i: Int) -> [Byte]:
+  i += 1
+  return [byte(65), byte(66)]
+fn li(var i: Int) -> [Int]:
+  i += 1
+  return [i, 7]
+fn se(var i: Int) -> Set[Str]:
+  i += 1
+  return {"k", "z"}
+fn so(var i: Int) -> Set[Str]:
+  i += 1
+  return {"j1", "z"}
+fn at(p: Pos) -> Int: return p.i
+fn go(var p: Pos) -> Int:
+  p.i += 1
+  return p.i
+fn tx(var p: Pos) -> Str:
+  p.i += 1
+  return "t{p.i}"
+fn mk(q: Int) -> R: return R(q, [q, 2, 3, 4], "s{q}", ["a{q}", "b{q}", "c", "d"], {"k", "j{q}", "n1 a longer text than sixteen"}, {q, 1}, {0: 1, 1: 2, 2: 3}, [byte(q)], nil, nil, 1.5, byte(q))
+fn mm(m: {Int: Int}) -> Str:
+  var o = ""
+  for k, v in m: o += "{k}:{v},"
+  return o
+fn sr(rs: [R]) -> Str:
+  var o = ""
+  for r in rs:
+    o += "|{r.n} {r.s} {r.f} {int(r.by_)} " + to_json(r.xs) + to_json(r.ws) + mm(r.m)
+    for x in r.st: o += x + ","
+    for x in r.si: o += "{x};"
+    for x in r.bs: o += "{x}."
+    o += "{r.o else -1}" + (r.os else "nil")
+  return o
+type All:
+  xs: [Int]
+  ws: [Str]
+  rs: [R]
+  rows: [Row]
+  m: {Int: Int}
+  ms: {Int: Str}
+  ml: {Int: [Int]}
+
+fn all() -> All: return All([1, 2, 3, 4], ["a", "b", "c", "d"], [mk(1), mk(2), mk(3), mk(4)], [Row(1, 1), Row(2, 2), Row(3, 3)], {0: 10, 1: 11, 2: 12}, {0: "x", 1: "y", 2: "z"}, {0: [1], 1: [2], 2: [3]})
+
+fn show(z: All, i: Int, p: Pos) -> Str: return to_json(z.xs) + to_json(z.ws) + to_json(z.rows) + mm(z.m) + to_json([z.ms[0], z.ms[1], z.ms[2]]) + to_json(z.ml[0]) + to_json(z.ml[1]) + to_json(z.ml[2]) + "{i}{p.i}" + sr(z.rs)
+
+fn a0() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.xs[i] += bump(&i)
+  return show(z, i, p)
+fn b0() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.xs[i] += h0
+  return show(z, i, p)
+fn a1() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.xs[i] = bump(&i)
+  return show(z, i, p)
+fn b1() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.xs[i] = h0
+  return show(z, i, p)
+fn a2() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].n += bump(&i)
+  return show(z, i, p)
+fn b2() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].n += h0
+  return show(z, i, p)
+fn a3() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].n = bump(&i)
+  return show(z, i, p)
+fn b3() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].n = h0
+  return show(z, i, p)
+fn a4() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].xs.push(bump(&i))
+  return show(z, i, p)
+fn b4() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].xs.push(h0)
+  return show(z, i, p)
+fn a5() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].xs[i] += bump(&i)
+  return show(z, i, p)
+fn b5() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].xs[i] += h0
+  return show(z, i, p)
+fn a6() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rows[i] = Row(bump(&i), i)
+  return show(z, i, p)
+fn b6() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rows[i] = Row(h0, 1)
+  return show(z, i, p)
+fn a7() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ws[i] += nm(&i)
+  return show(z, i, p)
+fn b7() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.ws[i] += h0
+  return show(z, i, p)
+fn a8() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ws[i] = nm(&i)
+  return show(z, i, p)
+fn b8() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.ws[i] = h0
+  return show(z, i, p)
+fn a9() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ws[i] += "x{bump(&i)}y{i}"
+  return show(z, i, p)
+fn b9() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.ws[i] += "x{h0}y{1}"
+  return show(z, i, p)
+fn a10() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ws[i] += "q" + nm(&i)
+  return show(z, i, p)
+fn b10() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.ws[i] += "q" + h0
+  return show(z, i, p)
+fn a11() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].s += nm(&i)
+  return show(z, i, p)
+fn b11() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.rs[i].s += h0
+  return show(z, i, p)
+fn a12() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].s = nm(&i)
+  return show(z, i, p)
+fn b12() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.rs[i].s = h0
+  return show(z, i, p)
+fn a13() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].s += "{bump(&i):>4}"
+  return show(z, i, p)
+fn b13() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].s += "{h0:>4}"
+  return show(z, i, p)
+fn a14() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].ws[i] += nm(&i)
+  return show(z, i, p)
+fn b14() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.rs[i].ws[i] += h0
+  return show(z, i, p)
+fn a15() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].st |= se(&i)
+  return show(z, i, p)
+fn b15() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = se(&i)
+  z.rs[i].st |= h0
+  return show(z, i, p)
+fn a16() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].st &= so(&i)
+  return show(z, i, p)
+fn b16() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = so(&i)
+  z.rs[i].st &= h0
+  return show(z, i, p)
+fn a17() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].st ^= so(&i)
+  return show(z, i, p)
+fn b17() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = so(&i)
+  z.rs[i].st ^= h0
+  return show(z, i, p)
+fn a18() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].m[i] = bump(&i)
+  return show(z, i, p)
+fn b18() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].m[i] = h0
+  return show(z, i, p)
+fn a19() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].m[i] += bump(&i)
+  return show(z, i, p)
+fn b19() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].m[i] += h0
+  return show(z, i, p)
+fn a20() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].bs.write(nm(&i))
+  return show(z, i, p)
+fn b20() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.rs[i].bs.write(h0)
+  return show(z, i, p)
+fn a21() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].bs.write_le(bump(&i), 1)
+  return show(z, i, p)
+fn b21() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.rs[i].bs.write_le(h0, 1)
+  return show(z, i, p)
+fn a22() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[i].bs.write_be(bump(&i), bump(&i))
+  return show(z, i, p)
+fn b22() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  let h1 = bump(&i)
+  z.rs[i].bs.write_be(h0, h1)
+  return show(z, i, p)
+fn a23() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.m[i] += bump(&i)
+  return show(z, i, p)
+fn b23() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.m[i] += h0
+  return show(z, i, p)
+fn a24() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ms[i] += nm(&i)
+  return show(z, i, p)
+fn b24() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.ms[i] += h0
+  return show(z, i, p)
+fn a25() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ms[i] = nm(&i)
+  return show(z, i, p)
+fn b25() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = nm(&i)
+  z.ms[i] = h0
+  return show(z, i, p)
+fn a26() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ml[i].push(bump(&i))
+  return show(z, i, p)
+fn b26() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = bump(&i)
+  z.ml[i].push(h0)
+  return show(z, i, p)
+fn a27() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[at(p)].n += go(&p)
+  return show(z, i, p)
+fn b27() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = go(&p)
+  z.rs[at(p)].n += h0
+  return show(z, i, p)
+fn a28() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[at(p)].s = tx(&p)
+  return show(z, i, p)
+fn b28() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = tx(&p)
+  z.rs[at(p)].s = h0
+  return show(z, i, p)
+fn a29() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[at(p)].s += tx(&p)
+  return show(z, i, p)
+fn b29() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = tx(&p)
+  z.rs[at(p)].s += h0
+  return show(z, i, p)
+fn a30() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[at(p)].xs.push(go(&p))
+  return show(z, i, p)
+fn b30() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = go(&p)
+  z.rs[at(p)].xs.push(h0)
+  return show(z, i, p)
+fn a31() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[at(p)].xs[p.i] = go(&p)
+  return show(z, i, p)
+fn b31() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = go(&p)
+  z.rs[at(p)].xs[p.i] = h0
+  return show(z, i, p)
+fn a32() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.rs[at(p)].bs.write_le(go(&p), 1)
+  return show(z, i, p)
+fn b32() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = go(&p)
+  z.rs[at(p)].bs.write_le(h0, 1)
+  return show(z, i, p)
+fn a33() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  z.ws[at(p)] += "x{tx(&p)}{p.i}"
+  return show(z, i, p)
+fn b33() -> Str:
+  var z = all()
+  var i = 0
+  var p = Pos(0)
+  let h0 = tx(&p)
+  z.ws[at(p)] += "x{h0}{1}"
+  return show(z, i, p)
+
+fn main():
+  var bad = ""
+  var n = 0
+  if a0() == b0(): n += 1
+  else: bad += " 0"
+  if a1() == b1(): n += 1
+  else: bad += " 1"
+  if a2() == b2(): n += 1
+  else: bad += " 2"
+  if a3() == b3(): n += 1
+  else: bad += " 3"
+  if a4() == b4(): n += 1
+  else: bad += " 4"
+  if a5() == b5(): n += 1
+  else: bad += " 5"
+  if a6() == b6(): n += 1
+  else: bad += " 6"
+  if a7() == b7(): n += 1
+  else: bad += " 7"
+  if a8() == b8(): n += 1
+  else: bad += " 8"
+  if a9() == b9(): n += 1
+  else: bad += " 9"
+  if a10() == b10(): n += 1
+  else: bad += " 10"
+  if a11() == b11(): n += 1
+  else: bad += " 11"
+  if a12() == b12(): n += 1
+  else: bad += " 12"
+  if a13() == b13(): n += 1
+  else: bad += " 13"
+  if a14() == b14(): n += 1
+  else: bad += " 14"
+  if a15() == b15(): n += 1
+  else: bad += " 15"
+  if a16() == b16(): n += 1
+  else: bad += " 16"
+  if a17() == b17(): n += 1
+  else: bad += " 17"
+  if a18() == b18(): n += 1
+  else: bad += " 18"
+  if a19() == b19(): n += 1
+  else: bad += " 19"
+  if a20() == b20(): n += 1
+  else: bad += " 20"
+  if a21() == b21(): n += 1
+  else: bad += " 21"
+  if a22() == b22(): n += 1
+  else: bad += " 22"
+  if a23() == b23(): n += 1
+  else: bad += " 23"
+  if a24() == b24(): n += 1
+  else: bad += " 24"
+  if a25() == b25(): n += 1
+  else: bad += " 25"
+  if a26() == b26(): n += 1
+  else: bad += " 26"
+  if a27() == b27(): n += 1
+  else: bad += " 27"
+  if a28() == b28(): n += 1
+  else: bad += " 28"
+  if a29() == b29(): n += 1
+  else: bad += " 29"
+  if a30() == b30(): n += 1
+  else: bad += " 30"
+  if a31() == b31(): n += 1
+  else: bad += " 31"
+  if a32() == b32(): n += 1
+  else: bad += " 32"
+  if a33() == b33(): n += 1
+  else: bad += " 33"
+  print("{n} right, wrong:{bad}")

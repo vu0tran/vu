@@ -86,10 +86,12 @@ fn place_at(var g: G, e: Node) -> Place:
     # when y is out of out's range: out[y] needs no check either, par_elem)
     let s_prow = g.par_row
     g.par_row = g.par_on and e.id in g.plain_idx and e.kids[0].k == "index"
-    let b = place(&g, e.kids[0])
+    var b = place(&g, e.kids[0])
     g.par_row = s_prow
     if not b.ok or b.ty == "Str": return no_place()
     if is_set(b.ty): err(g, e.line, "a set can't be indexed; test an element with 'x in s'")
+    # (xs[f()].b[g()]: f's place first; as two arguments of one C call, either could run first)
+    let pre = hold_place(&g, e.kids[0], &b) if runs_code(&g, e.kids[1]) else ""
     if tkind(g, b.ty) == "map":
       let kr = key_ref(&g, e.kids[1], map_key(b.ty), e.line)
       if kr == "": return no_place()
@@ -99,7 +101,8 @@ fn place_at(var g: G, e: Node) -> Place:
           if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
       let pe = pf_ptr(g, e.kids[0], e.kids[1])
       if pe != "": return Place(true, b.root, "(*({{ if ((uintptr_t)" + pe + " <= 1) " + pe + " = " + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {lnc(e.line)}); " + pe + "; }}))", map_val(b.ty), false, b.ro)
-      return Place(true, b.root, "(*" + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {lnc(e.line)}))", map_val(b.ty), false, b.ro)
+      let got = mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {lnc(e.line)})"
+      return Place(true, b.root, "(*" + (got if pre == "" else "({{ " + pre + got + "; }})") + ")", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
     # A pure call keyed by an index evaluates the index once, before
@@ -107,7 +110,8 @@ fn place_at(var g: G, e: Node) -> Place:
     let i = CT(g.ph_at[e.id] + "", "Int") if g.ph_at.len > 0 and e.id in g.ph_at else value(&g, e.kids[1], "Int")
     if b.is_name and g.vars[b.root].bits: return bits_place(&g, e, b, i.code)
     if b.is_name and g.vars[b.root].nlw != "": return nl_place(&g, e, b, i.code)
-    let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
+    var ep = elem_ptr(&g, e, b.ty, b.code, i.code)
+    if pre != "": ep = "({{ " + pre + ep + "; }})"
     # (read before an earlier call (ehl_plan): only the check is left here, in its place)
     if g.ehl.len > 0 and e.id in g.ehl: return Place(true, b.root, "(*((void)" + ep + ", &" + g.ehl[e.id] + "))", inner_of(b.ty), false, b.ro)
     return Place(true, b.root, "(*" + ep + ")", inner_of(b.ty), false, b.ro)
@@ -608,6 +612,31 @@ fn wrap(var g: G, pre: [Str], expr: Str, post: [Str], ret: Str) -> CT:
   if ret == "~void": return CT("({{ " + body + " " + expr + "; " + join(post, " ") + " }})", "~void")
   let rv = tmp(&g)
   return CT("({{ " + body + " " + ct(g, ret) + " " + rv + " = " + expr + "; " + join(post, " ") + " " + rv + "; }})", ret)
+
+# Whether evaluating e runs a function of the program's, so that running it twice, or before something
+# else, could show (effects also counts a variable that may be moved; reading one twice shows nothing)
+fn runs_code(var g: G, e: Node) -> Bool:
+  let k = e.k
+  if (k == "try" or k == "compr") and e.id in g.hoisted: return false
+  if k == "name" or k == "int" or k == "float" or k == "bool" or k == "nil" or k == "char" or k == "text": return false
+  var at = 0
+  if k == "call":
+    if e.kids[0].k != "name" or not is_pure_builtin(e.kids[0].name): return true
+    at = 1
+  elif k != "str" and k != "part" and k != "arg" and k != "slice" and k != "index" and k != "field" and k != "ref" and k != "un" and k != "bin": return true
+  for i in at..e.kids.len:
+    if runs_code(&g, e.kids[i]): return true
+  return false
+
+# Code that writes place p (what e names) more than once in its C would run e's index as often: xs[next()].s
+# holds next() in its text. When the index runs a function, p's address is taken once, by the C returned here
+# (before anything reads or writes the place), and p goes on through that pointer. "" for a plain one.
+fn hold_place(var g: G, e: Node, var p: Place) -> Str:
+  if not p.ok or p.is_name or not runs_code(&g, e): return ""
+  let q = tmp(&g)
+  let pre = ct(g, p.ty) + " *" + q + " = &" + p.code + "; "
+  p.code = "(*" + q + ")"
+  return pre
 
 # True if evaluating e could change state (calls, moves), so evaluation order matters.
 fn effects(var g: G, e: Node) -> Bool:
@@ -2941,19 +2970,23 @@ fn set_op(var g: G, e: Node, t: Str) -> CT:
   if rt != t: err(g, e.line, "'" + op + "' combines two sets of the same type; this is " + tn(t) + " " + op + " " + tn(rt))
   let ab = bw_begin(&g, e.kids[0], "")
   let bb = bw_begin(&g, e.kids[1], t)
+  let code = set_op_code(&g, op, t, ab.code, bb.code, e.line)
+  let inner = bw_end(&g, e.kids[1], bb, code, t)
+  return bw_end(&g, e.kids[0], ab, inner.code, t)
+
+# (a and b: the C of the two sets)
+fn set_op_code(var g: G, op: Str, t: Str, a: Str, b: Str, line: Int) -> Str:
   let m = mg(g, t)
   let rv = tmp(&g)
   let av = tmp(&g)
   let bv = tmp(&g)
-  let put = "vu_mset_" + m + "(&" + rv + ", @K, true, {lnc(e.line)});"
+  let put = "vu_mset_" + m + "(&" + rv + ", @K, true, {lnc(line)});"
   var body = ""
   if op == "|": body = set_loop(&g, t, av, put) + " " + set_loop(&g, t, bv, put)
   elif op == "&": body = set_loop(&g, t, av, "if (vu_mhas_" + m + "(" + bv + ", @K)) " + put)
   elif op == "-": body = set_loop(&g, t, av, "if (!vu_mhas_" + m + "(" + bv + ", @K)) " + put)
   else: body = set_loop(&g, t, av, "if (!vu_mhas_" + m + "(" + bv + ", @K)) " + put) + " " + set_loop(&g, t, bv, "if (!vu_mhas_" + m + "(" + av + ", @K)) " + put)
-  let code = "({{ " + m + " " + rv + " = {{0}}; const " + m + " *" + av + " = &(" + ab.code + "); const " + m + " *" + bv + " = &(" + bb.code + "); " + body + " " + rv + "; }})"
-  let inner = bw_end(&g, e.kids[1], bb, code, t)
-  return bw_end(&g, e.kids[0], ab, inner.code, t)
+  return "({{ " + m + " " + rv + " = {{0}}; const " + m + " *" + av + " = &(" + a + "); const " + m + " *" + bv + " = &(" + b + "); " + body + " " + rv + "; }})"
 
 fn any_named(e: Node) -> Bool:
   for i in 1..e.kids.len:

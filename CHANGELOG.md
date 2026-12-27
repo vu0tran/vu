@@ -7,6 +7,42 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## An index that calls a function runs once (a memory-safety fix)
+
+`xs[next()].s += "z"` ran `next()` twice, and once more for each further piece appended: the C for a
+place was written out where room was made and again where each piece was put in. When the index gives
+another number each time (a channel, a file, a clock, a random number), room was made in one element
+and the text written into another, past the end of its buffer: **memory was corrupted, and the program
+could crash** (test 7412 ended with a segmentation fault before this). An index that prints printed twice.
+
+It happened in: `+=` on a Str field, list element or map value; every `.sort()` form, `.sift_up` and `.sift_down`;
+`&=`, `^=`, and `|=` and `-=` with another set of the same list; `.write`, `.write_le`, `.write_be` and
+`.take_str` on a `[Byte]`; `.split` into a variable, and loops over `.split()`, `.chars()` and `.codes()`
+(there for each piece). Numbers, `.push`, `.pop`, `.swap` and `=` were right already.
+
+Such a place's address is now taken once, before anything reads or writes it (`hold_place`), and the
+rest goes through that pointer. Two indexes in one place that both run a function, `xs[f()].rows[g()]`, were
+arguments of one C call, and C leaves their order to the C compiler; `f` runs first now.
+
+**The value first, then the place, for every assignment.** `xs[i] = take(&i)` and `xs[i] += take(&i)` on numbers stored into
+the element at the new `i`, but `names[i] += text(&i)` appended to the one at the old `i`, and so did `+=` on a Str
+field or map value; `.write_le` and `.write_be` with such a value took the old one too. They follow the one rule
+now, and SPEC.md says it: an assignment computes its value first, then finds the place, and finds it once. **A
+program that appends with a call that changes the index of the element it appends to does something else now.**
+
+How it was looked for: 333 statement forms whose indexes each print their name, run and counted (65 of the
+327 tried on the compiler before were wrong, all by running an index again; none of the 333 is now), and 83 whose value changes the index, each
+against the same statement with its value in a variable first. An index that runs no function costs nothing: the C
+of 335 programs and of the compiler itself is the same byte for byte.
+
+Attack rounds: the first found the write methods, `.sift_up`, the loops over `.split()` and the double read of
+`|=` with a set of the same list; the second, the statements whose value changes the index; the third, that two
+indexes of one place were left to the C compiler's order. A fourth found nothing new for assignments. Still open:
+arguments of one call whose order C leaves open, or that a later argument changes (`m.get(i, next(&i))`).
+
+Checked: 561 targeted tests; the probes in quick and release builds; tests 7411 (50 forms, the order printed), 7412 (an index
+from a channel) and 7413 (34 forms) with sanitizers too; gcc 14 with the gate's flags reports nothing.
+
 ## Loops over maps with close Int keys
 
 The round below made these loops a little slower. Two changes:
