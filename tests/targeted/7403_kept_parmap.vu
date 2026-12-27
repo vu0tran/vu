@@ -1,0 +1,37 @@
+# attack: kept scans (c4e_keep.vu) of one struct from every thread of a par loop at once, between stores by the thread that holds it, and of a struct a task was given and changes
+# expect: output 125368 571609 571609
+type W:
+  xs: [Int] = []
+
+fn over(w: W, k: Int) -> Int:
+  var n = 0
+  for x in w.xs:
+    if x > k: n += x
+  return n
+
+fn work(own w: W, own out: Chan[Int]):
+  var mine = w
+  var h = 0
+  for r in 0..60:
+    mine.xs[r * 71 % mine.xs.len] = r
+    h = (h * 31 + over(mine, 50)) % 1000003
+  out.send(h)
+
+fn main():
+  var w = W()
+  for i in 0..6000: w.xs.push(i % 100)
+  var h = 0
+  for r in 0..40:
+    w.xs[r * 7919 % 6000] = r
+    var got = [0] * 16
+    par for i in 0..16: got[i] = over(w, 50 + i % 2)
+    for g in got: h = (h * 31 + g) % 1000003
+    h = (h * 31 + over(w, 50)) % 1000003
+  let c: Chan[Int] = chan(2)
+  let a = copy(w)
+  let b = copy(w)
+  spawn work(a, c)
+  spawn work(b, c)
+  let p = c.recv() else 0
+  let q = c.recv() else 0
+  print("{h} {p} {q}")

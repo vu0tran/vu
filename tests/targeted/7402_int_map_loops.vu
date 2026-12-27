@@ -1,0 +1,39 @@
+# attack: loops over maps with Int keys in every state (all close; a far key the buckets grew over; one removed before that, still in the order list; removed and put back; far again), with lookups and copies
+# expect: output 501/501 0a 1a 2a 3a 4a 5a 497b 498b 499b true true false; 500/500 0a 1a 2a 4a 5a 6a 497b 498b 499b 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 52/52 -900000000x 490b 491b 492b 493b 494b 737c 738c 739c 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new | 501/501 0a 1a 2a 3a 4a 5a 497b 498b 499b true true false; 500/500 0a 1a 2a 4a 5a 6a 497b 498b 499b 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 52/52 -900000000low 490b 491b 492b 493b 494b 737c 738c 739c 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new | 501/501 0a 1a 2a 3a 4a 5a 497b 498b 499b true true false; 500/500 0a 1a 2a 4a 5a 6a 497b 498b 499b 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 52/52 -900000000x 490b 491b 492b 493b 494b 737c 738c 739c 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new | 501/501 0a 1a 2a 3a 4a 5a 497b 498b 499b true true false; 500/500 0a 1a 2a 4a 5a 6a 497b 498b 499b 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 52/52 -900000000low 490b 491b 492b 493b 494b 737c 738c 739c 502/502 0a 1a 2a 4a 5a 6a 499b 3again 800000000new | 500/500 0a 1a 2a 3a 4a 5a 497b 498b 499b true false false; 499/499 0a 1a 2a 4a 5a 6a 497b 498b 499b 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 51/51 490b 491b 492b 493b 494b 495b 737c 738c 739c 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new | 500/500 0a 1a 2a 3a 4a 5a 497b 498b 499b true false false; 499/499 0a 1a 2a 4a 5a 6a 497b 498b 499b 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 51/51 490b 491b 492b 493b 494b 495b 737c 738c 739c 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new | 500/500 0a 1a 2a 3a 4a 5a 497b 498b 499b true false false; 499/499 0a 1a 2a 4a 5a 6a 497b 498b 499b 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 51/51 490b 491b 492b 493b 494b 495b 737c 738c 739c 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new | 500/500 0a 1a 2a 3a 4a 5a 497b 498b 499b true false false; 499/499 0a 1a 2a 4a 5a 6a 497b 498b 499b 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new b; 51/51 490b 491b 492b 493b 494b 495b 737c 738c 739c 501/501 0a 1a 2a 4a 5a 6a 499b 3again 800000000new |
+fn sum(m: {Int: Str}) -> Str:
+  var out = ""
+  var n = 0
+  for k, v in m:
+    out += "{k}{v} " if n < 6 or n > m.len - 4 else ""
+    n += 1
+  return "{n}/{m.len} {out}"
+
+fn build(gone: Int, order: Int) -> {Int: Str}:
+  var m: {Int: Str} = {}
+  for i in 0..12: m[i] = "a"
+  m[400] = "far"               # far now, grown over below
+  m[-900000000] = "low" if order == 1 else "x"
+  if gone == 1: m.remove(400)
+  if gone == 2: m.remove(-900000000)
+  if gone == 3:
+    m.remove(400)
+    m.remove(-900000000)
+  for i in 12..500: m[i] = "b"
+  return m
+
+fn main():
+  var out = ""
+  for gone in 0..4:
+    for order in 0..2:
+      var m = build(gone, order)
+      out += sum(m) + "{(400 in m)} {(-900000000 in m)} {(501 in m)}; "
+      m.remove(3)
+      out += sum(m)
+      m[3] = "again"
+      m[800000000] = "new"
+      out += sum(m) + "{m[400]}; "
+      let c = copy(m)
+      for i in 0..490: m.remove(i)
+      for i in 0..40: m[700 + i] = "c"
+      out += sum(m) + sum(c) + "| "
+  print(out.strip())

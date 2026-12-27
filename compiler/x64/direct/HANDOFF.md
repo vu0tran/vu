@@ -24,8 +24,8 @@ which earlier figures were without: compare nothing with a figure from before th
 
 **Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on 2026-12-27, of 2,295 programs, 2,086 were right, 209
 were refused and none was compiled wrongly (ARM64 macOS). On x86-64, merged with
-the six optimizations of RESULTS.md, of 2,296: 2,084 right, 209 refused, 3 wrong: 1725 prints -nan for nan, 833
-rounds 4503599627370497.5 down, and 5847 is right on its own but takes 6 GB. A wrong one is
+the six optimizations of RESULTS.md, of 2,296: 2,084 right, 209 refused, 3 wrong: 1725 printed -nan for nan and 833
+rounded 4503599627370497.5 down (both mended since: cases/number_texts.vu), and 5847 is right on its own but takes 6 GB. A wrong one is
 a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine. design/hof2 runs out of memory
 (closures are never freed).
 
