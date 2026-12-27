@@ -38,7 +38,8 @@ fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, var
   # (the values an arm matches may have commas of their own: each in hex)
   var names: [Str] = []
   for x in n.names: names.push(x.hex() if n.op == "lit" else x + "")
-  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {n.op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(names).hex() + " {sure.get(n.id, 0)} " + look.get(n.id, "").hex() + "\n"
+  let op = "par" if n.is_par and n.k == "range" else n.op + ""
+  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(names).hex() + " {sure.get(n.id, 0)} " + look.get(n.id, "").hex() + "\n"
   for kid in n.kids: tree_line(kid, types, sure, look, &buf)
 
 fn check(fs: Fs, os: Os, ctx: Ctx, src: Str, split: Bool, how: Str, var items: [Node], var tables: [G]):
