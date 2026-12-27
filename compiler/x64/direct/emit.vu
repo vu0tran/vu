@@ -1716,7 +1716,10 @@ fn expr(g:Info,var b:B,e:N):
   elif k=="int" or k=="char": b.code += " movabs ${e.num},%rax\n"
   elif k=="float":
     let l = newlabel(&b)
-    b.data += ".balign 8\n{l}: .double {e.v}\n"
+    # (its bits: GNU's assembler rounds some of them wrong, 4503599627370497.5 for one)
+    let plain_text=e.v.replace("_","")
+    let value=float(plain_text) else 0.0 / 0.0
+    b.data += ".balign 8\n{l}: "+(".quad {value.bits()}" if value==value else ".double {e.v}")+"\n"
     b.code += " mov {l}(%rip),%rax\n"
   elif k=="bool": b.code += " mov "+flag(e.a)+",%rax\n"
   elif k=="nil": b.code += " xor %eax,%eax\n mov $1,%edx\n"
@@ -10524,7 +10527,7 @@ fn styled(g:Info,var b:B,p:Str,e:N,x,t:Str)->Bool:
   elif e.o=="e":
     b.code+=" mov {x},%rax\n"
     if t!="Float": b.code+=" cvtsi2sdq %rax,%xmm0\n"
-    else: b.code+=" movq %rax,%xmm0\n"
+    else: b.code+=" mov %rax,%rcx\n btr $63,%rax\n movabs $9218868437227405312,%rdx\n cmp %rdx,%rax\n cmova %rax,%rcx\n movq %rcx,%xmm0\n"
     call(&b,"vu_str_cat_sci",[p,"${e.prec if e.prec>=0 else 6}","${0 if padded else width}",flag(zero and not padded)])
   else:
     var bare=copy_path(e)
