@@ -141,7 +141,7 @@ def build(emit, src, out, arm=ARM, tree=None):
                                stdout=f, stderr=subprocess.PIPE)
         if r.returncode: return r.stderr.decode().split("\n")[0]
         cross = CROSS if arm else ""
-        own, libs = glue_of(src)
+        own, libs = glue_of(src) if src else ([], [])   # (fuzz.py gives the tree itself)
         if MAC:
             # (straight to an object file; VU_X64_OBJECT=text: by way of text and the system's assembler, both: compared)
             how = os.environ.get("VU_X64_OBJECT", "own")
