@@ -1,0 +1,53 @@
+# attack: searches by an Int key with a counter (for i, e in), several matches, continue and return, and a body that changes keys further on in the list it goes over
+# expect: output 743666224
+type Cell:
+  id: Int
+  group: Int
+  v: Int = 0
+
+type Item:
+  id: Int
+  label: Str
+
+type W:
+  cells: [Cell] = []
+  items: [Item] = []
+
+fn all_of(w: W, id: Int) -> Int:
+  var h = 7
+  for i, c in w.cells:
+    if c.id == id and c.group != 3: h = (h * 31 + i * 5 + c.v) % 1000003
+  return h
+
+fn third(w: W, id: Int) -> Str:
+  var n = 0
+  for i, t in w.items:
+    if id == t.id:
+      n += 1
+      if n < 3: continue
+      return "{i}:{t.label}"
+  return "none"
+
+fn touch(var w: W, id: Int) -> Int:
+  var n = 0
+  for i in 0..w.cells.len:
+    if w.cells[i].id == id:
+      w.cells[i].v += 1
+      w.cells[(i + 700) % w.cells.len].id = id + 1
+      n += 1
+  return n
+
+fn main():
+  var w = W()
+  for i in 0..3000:
+    w.cells.push(Cell(i * 37 % 1000, i % 5))
+    w.items.push(Item(i * 41 % 900, "t{i % 7}"))
+  var h = 0
+  for step in 0..900:
+    let id = step * 613 % 1010
+    h = (h * 33 + all_of(w, id)) % 1000000007
+    let t = third(w, id)
+    for c in t.codes(): h = (h * 7 + c) % 1000000007
+    if step % 9 == 4: h = (h * 5 + touch(&w, id)) % 1000000007
+    if step % 11 == 6: w.items[step * 17 % 3000].id = step
+  print("{h}")

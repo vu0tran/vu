@@ -1,0 +1,47 @@
+# attack: a search by a name that is another each time, through what is kept between calls: elements renamed, pushed, swapped, cut off, sorted and replaced whole in between; every answer against a while loop
+# expect: output 0 wrong, 738474723
+type Row:
+  name: Str
+  hits: Int = 0
+  note: Str = ""
+
+type Book:
+  rows: [Row] = []
+  last: Int = 0
+
+fn find(b: Book, name: Str) -> Int:
+  for i in 0..b.rows.len:
+    if b.rows[i].name == name: return i
+  return -1
+
+fn plain(b: Book, name: Str) -> Int:
+  var i = 0
+  while i < b.rows.len:
+    if b.rows[i].name == name: return i
+    i += 1
+  return -1
+
+fn main():
+  var b = Book()
+  for i in 0..1500: b.rows.push(Row("row number {i * 7 % 1500}"))
+  var wrong = 0
+  var sum = 0
+  var j = 1
+  for step in 0..1500:
+    j = (j * 7919 + 13) % 1000003
+    let name = "row number {j % 1700}"
+    let at = find(b, name)
+    if at != plain(b, name): wrong += 1
+    sum = (sum * 31 + at + 2) % 1000000007
+    if at >= 0: b.rows[at].hits += 1
+    let k = j / 1700 % b.rows.len
+    if step % 40 == 7: b.rows[k].name = "row number {step + 1000}"
+    elif step % 40 == 17: b.rows[k].name += "0"
+    elif step % 40 == 27: b.rows.push(Row("row number {step + 1500}"))
+    elif step % 40 == 37: b.rows.swap(k, b.rows.len - 1)
+    elif step % 200 == 99: b.rows.truncate(b.rows.len - 3)
+    elif step == 750: b.rows.sort(key: .name)
+    elif step == 1100:
+      b.rows = []
+      for i in 0..900: b.rows.push(Row("row number {i}"))
+  print("{wrong} wrong, {sum}")

@@ -173,8 +173,7 @@ fixes that; the same load with the fix hasn't been read yet.
 1. **Structs rebuilt each pass** (the browser's plan, any batch program's intermediate lists): a
    function `T -> [U]` that makes one output element, or run of them, for each input element, kept with
    which inputs each run came from. It's what the browser needs, and the largest step.
-2. **Lookups by key**: `if m.bones[i].name == name: return i` is the most common shape that this pass
-   refuses, as `name` is another each time. The same marks can keep a hash index beside the list.
+2. **Lookups by key** (`if m.bones[i].name == name: return i`): built, see "Searches by key" below.
 3. **More than one list** in a scan (`g.on[i] and g.cost[i] < c`), and lists in local variables.
 4. **Any fold**, by keeping its state every so many elements and going on from the first change until
    the state is what it was: lexers, running balances, Float sums.
@@ -183,3 +182,25 @@ fixes that; the same load with the fix hasn't been read yet.
 Not looked at yet: reuse between runs of a program, sorting, grouping and joins kept up to date,
 trees and graphs, the comparison with Rust or an existing incremental framework, held-out programs
 written by someone else.
+
+## 6. Searches by key
+
+The table of a test is of use for one value of its variables. For a key that is another each time each block
+keeps 1024 bits, three set by each element's hash, so a searched key's three bits rule out nearly every
+block without it: of 64 elements at most 192 of 1024 bits are set, 0.5% of the blocks pass by chance
+(computed for random keys, not measured). The bits of 64 blocks with one number share a word, so a search reads three words for 4,096
+elements. A block that isn't ruled out runs the loop as written.
+
+Why not a hash table from the key to its positions: it would be faster for a single match in a long list,
+but it needs an update for each store instead of a mark, must keep the positions in order (the first
+match is the loop's answer, and a body may act on every match), and takes 8 to 16 bytes an element
+against 2. With the bits a search stays O(n), with a much smaller constant.
+
+It turns itself off, as the others do, where more than a quarter of the blocks changed between two
+searches, and also where half of the blocks or more had to be looked at: a key such as one of five states.
+A function given the list (`find(b.rows, name)`) is copied for the struct and field it is called with, as
+what is kept hangs from the struct. The copy takes the whole struct, so a call that also passes another part
+of it by `&`, or calls something with it, keeps the function as written.
+
+Blocks computed for the first time don't count as changed: a search that returns at its match leaves the
+rest of the list to later ones.
