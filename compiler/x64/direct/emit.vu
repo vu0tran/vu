@@ -2415,7 +2415,7 @@ fn splitloop(var b:B,x:Str,y:Str,chars:Bool,only:Int):
     let end = newlabel(&b)
     let item = alloc(&b,3)
     b.code += " movq $0,{i}\n{l}:\n"
-    if chars: call(&b,"vu_char_next",[x,ip,item])
+    if chars: call(&b,"vu_char_view",[x,ip,item])
     else: call(&b,"vu_split_view",[x,y,ip,item,"$1"])
     b.code += " test %al,%al\n jz {end}\n mov {item},%rcx\n mov (%rcx),%rax\n"
     let at=save(&b)
@@ -2532,9 +2532,9 @@ fn fresh(g:Info,e:N)->Bool:
   if e.k!="call": return false
   if got_struct(g,e): return true
   let h=e.c[0]
-  if h.k=="field": return h.n=="recv" or h.n=="split" or (h.n=="pop" and h.c[0].t.startswith("[")) or (h.n=="share" and tallied(g,h.c[0].t))
+  if h.k=="field": return h.n in ["recv","split","chars","codes"] or (h.n=="pop" and h.c[0].t.startswith("[")) or (h.n=="share" and tallied(g,h.c[0].t))
   if h.n in g.variants and h.n.find("__as__")>=0: return own_box(g,e)
-  if h.n in g.rec or h.n in g.variants or built(g,e,"copy") or built(g,e,"share") or built(g,e,"chan") or built(g,e,"shared_map") or built(g,e,"sorted"): return true
+  if h.n in g.rec or h.n in g.variants or built(g,e,"copy") or built(g,e,"bytes") or built(g,e,"share") or built(g,e,"chan") or built(g,e,"shared_map") or built(g,e,"sorted"): return true
   return h.n in g.fun and g.items[g.fun[h.n]].o!="extern"
 
 fn fresh_text(g:Info,b:B,e:N)->Bool:
@@ -3776,7 +3776,9 @@ fn invoke1(g:Info,var b:B,e:N):
   elif n=="abs" and e.t=="Float": b.code+=" mov {x},%rax\n btr $63,%rax\n"
   elif n=="sqrt": b.code+=" movq {x},%xmm0\n sqrtsd %xmm0,%xmm0\n movq %xmm0,%rax\n"
   elif n=="exit": call(&b,"exit",p)
-  elif n=="str": call(&b,"dxbytes",p)
+  elif n=="str":
+    call(&b,"dxbytes",p)
+    looked_at(g,&b,e.c[1].c[0],x)
   elif n=="chr": sret(&b,"vu_chr",[x,"$1"])
   elif n=="int" or n=="float" or n=="byte":
     let a = typ(g,b,e.c[1].c[0])
@@ -8397,7 +8399,8 @@ fn more_calls(g:Info,var b:B,e:N,p:[Str])->Bool:
     if not tabled(t): return false
     let of=shape(&b,t)
     call(&b,"Vdxtojson",[of,x])
-    looked_at(g,&b,a,x)
+    if fresh(g,a): looked_at(g,&b,a,x)
+    else: drop_temp(g,&b,a,x,true)
   elif n=="from_json":
     let of=shape(&b,e.c[2].c[0].ty)
     call(&b,"Vdxfromjson",[of,x])
@@ -8406,6 +8409,7 @@ fn more_calls(g:Info,var b:B,e:N,p:[Str])->Bool:
     let made=save(&b)
     let said=tmp(&b)
     b.code+=" mov %rdx,{said}\n mov {both},%rdi\n mov $16,%esi\n call Vdxfree\n mov {made},%rax\n mov {said},%rdx\n"
+    if not cuts(g,b,a): drop_temp(g,&b,a,x,true)
   elif n=="copy":
     if not tabled(t): return false
     if (fresh(g,a) or fresh_text(g,b,a)) and p.len==1: b.code+=" mov {x},%rax\n"
@@ -8431,7 +8435,9 @@ fn more_calls(g:Info,var b:B,e:N,p:[Str])->Bool:
     call(&b,"dxbytes",[x])
     let s=save(&b)
     b.code+=" mov 8(%rax),%rsi\n mov (%rax),%rdi\n call vu_write\n mov {s},%rdi\n call dxdropstr\n"
-  elif n=="bytes": call(&b,"Vdxbytelist",[x])
+  elif n=="bytes":
+    call(&b,"Vdxbytelist",[x])
+    if not cuts(g,b,e.c[1].c[0]): drop_temp(g,&b,e.c[1].c[0],x,true)
   elif n=="ord":
     call(&b,"vu_ord",[x,line])
     if not cuts(g,b,e.c[1].c[0]): drop_temp(g,&b,e.c[1].c[0],x,true)
@@ -8652,6 +8658,7 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
       let len=save(&b)
       call(&b,"vu_read_int",[d,len,y,z,flag(n=="read_be"),line])
     else: return false
+    b.done=x+""
     return true
   if t.startswith("Chan[") and (n=="send" and p.len>2 or n=="recv" and p.len>1):
     # (a time limit, in seconds)
