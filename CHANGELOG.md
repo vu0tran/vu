@@ -32,6 +32,11 @@ And one about functions expanded where they're called: `let d = xs[f(i)]` of a p
 was expanded, so a later change of the element changed `d`; and `if var x = s.a: x += f(x)` on a number that may be
 nil lost what it wrote.
 
+And the order within a statement, where it can be seen: in `xs[i] += f(&i)`, `rs[at(p)].s = f(&p)` and
+`rs[i].xs.push(f(&i))` the value is computed before the place is looked for, as vuc does it, and the place is looked
+for once. The place came first, so the wrong element was changed when `f` changes what the index reads. (One order
+stays open: in `m[i].get(i, f(&i))` vuc leaves it to the C compiler; the direct backend goes left to right.)
+
 ## CI: a merge asks for the whole gate itself
 
 The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule

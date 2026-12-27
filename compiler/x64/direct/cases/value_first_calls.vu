@@ -1,0 +1,74 @@
+type P:
+  i: Int
+type Row:
+  id, n: Int
+type R:
+  n: Int
+  xs: [Int]
+  s: Str
+  mp: {Int: Int}
+  rs: [Row]
+  o: Int?
+fn at(p: P) -> Int:
+  let z = p.i % 3
+  return z
+fn go(var p: P, k: Int) -> Int:
+  p.i += 1
+  return k
+fn slow(var p: P, k: Int) -> Int:
+  if k > 1000: return slow(&p, k - 1)
+  p.i += 1
+  return k
+fn bump(var i: Int, k: Int) -> Int:
+  i = (i + 1) % 3
+  return k
+fn three(a: Int, b: Int, c: Int) -> Int: return a * 10000 + b * 100 + c
+fn txt(var p: P) -> Str:
+  p.i += 1
+  return "t{p.i}"
+fn show(rs: [R]) -> Str:
+  var o = ""
+  for r in rs:
+    o += "{r.n} {r.s}"
+    for x in r.xs: o += " {x}"
+    for k, v in r.mp: o += " {k}={v}"
+    for q in r.rs: o += " {q.id}:{q.n}"
+    o += "|"
+  return o
+fn mk(k: Int) -> R: return R(k, [k, k + 10, k + 20], "s{k}", {1: k, 2: k + 1, 3: k + 2}, [Row(k, 1), Row(k, 2)], k)
+fn main():
+  var rs = [mk(1), mk(2), mk(3)]
+  var p = P(0)
+  var i = 0
+  rs[at(p)].xs.push(go(&p, 7))
+  rs[i].xs.push(bump(&i, 8))
+  rs[at(p)].rs.push(Row(slow(&p, 9), at(p)))
+  rs[i].rs.push(Row(bump(&i, 9), i))
+  print(show(rs) + "{i} {p.i}")
+  rs[at(p)].xs.swap(0, 2)
+  rs[i].xs.truncate(bump(&i, 2))
+  print(show(rs) + "{i} {p.i}")
+  rs[at(p)].mp.remove(slow(&p, 1))
+  rs[i].mp.remove(bump(&i, 2))
+  print(show(rs) + "{i} {p.i}")
+  let a = rs[at(p)].mp.get(go(&p, 3), 50)
+  let b = rs[at(p)].mp.get(3, go(&p, 60))
+  let c = rs[i].mp.get(i, 70)
+  print("{a} {b} {c} {i} {p.i}")
+  print("{three(p.i, go(&p, 1), p.i)} {three(at(p), slow(&p, 1), at(p))} {three(i, bump(&i, 1), i)}")
+  print("{three(rs[i].n, bump(&i, 1), rs[i].n)} {rs[i].n + bump(&i, 5) * rs[i].n}")
+  let l = [i, bump(&i, 4), i, rs[i].n]
+  print("{l[0]} {l[1]} {l[2]} {l[3]}")
+  let q = Row(i, bump(&i, 5))
+  let w = Row(bump(&i, 5), i)
+  print("{q.id} {q.n} {w.id} {w.n}")
+  print(rs[at(p)].s + txt(&p) + rs[at(p)].s + "{p.i}")
+  print("{rs[at(p)].s == "s1" and go(&p, 1) == 1 and rs[at(p)].s == "s2"} {rs[i].n < bump(&i, 2)}")
+  let t = rs[at(p)].n if go(&p, 1) == 1 else 0
+  print("{t} {rs[at(p)].xs[0]}")
+  let m = {i: bump(&i, 3), i + 10: i}
+  for k, v in m: print("{k} {v}")
+  print("{min(rs[i].n, bump(&i, 0) + 2)} {max(i, bump(&i, 0))} {abs(i - bump(&i, 0))}")
+  rs[i].o = bump(&i, 77)
+  rs[at(p)].o = go(&p, 78)
+  for r in rs: print("{r.o else -1}")

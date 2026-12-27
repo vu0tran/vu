@@ -1,0 +1,18 @@
+# A plain struct put into a list at an index its own value changes: the value first, then the index.
+type Row:
+  id, n: Int
+type In:
+  s: Str
+  rs: [Row]
+fn nx(var i: Int, k: Int) -> Int:
+  i = (i + 1) & 1
+  return k
+fn main():
+  var rows = [Row(1, 1), Row(2, 2)]
+  var ins = [In("a", [Row(3, 3), Row(4, 4)]), In("b", [Row(5, 5), Row(6, 6)])]
+  var i = 0
+  rows[i] = Row(nx(&i, 70), i)
+  print("{rows[0].id} {rows[0].n} {rows[1].id} {rows[1].n} {i}")
+  ins[i].rs[i] = Row(nx(&i, 80), i)
+  ins[i].s = "c{nx(&i, 9)}"
+  for x in ins: print("{x.s} {x.rs[0].id} {x.rs[0].n} {x.rs[1].id} {x.rs[1].n}")

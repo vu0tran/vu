@@ -62,6 +62,12 @@ fn up(k: Int) -> Int:
   var z = k & 255
   z += 1
   return z
+fn nx(var i: Int, k: Int) -> Int:
+  i = (i + 1) & 1
+  return k
+fn sx(var i: Int, s: Str) -> Str:
+  i = (i + 1) & 1
+  return s + "{i}"
 fn mkev(k: Int) -> Ev:
   if k & 3 == 0: return Zero if k & 4 == 0 else At(Row(k, 1), k)
   return Num(k) if k & 3 == 1 else Pair(k, k + 1)
@@ -282,8 +288,23 @@ class Gen:
         if change: out.append(f"{pad}  {self.r.choice(write)}")
         return out + [f"{pad}  {self.mix(read)}"]
 
+    # a value that changes what the index of its place reads
+    def moving(self, ind):
+        r, pad, j = self.r, "  " * ind, self.new("j")
+        t, call = r.choice([("Int", "nx"), ("Int", "nx"), ("Str", "sx"), ("[Int]", "nx"), ("Row", "nx")])
+        old, self.idx = self.idx, [j] * 3
+        ps = [x for x in self.places(t, True) if f"[{j}]" in x]
+        self.idx = old
+        if not ps: return []
+        p, v = r.choice(ps), f"{call}(&{j}, {self.value('Str' if call == 'sx' else 'Int')})"
+        if t == "Row": do = f"{p} = Row({v}, {j})"
+        elif t == "[Int]": do = f"{p}.push({v})"
+        else: do = f"{p} {r.choice(['=', '+='])} {v}" + (" & 1023" if t == "Int" and r.random() < .5 else "")
+        return [f"{pad}var {j} = {r.choice([0, 1])}", pad + do, f"{pad}{self.mix(j)}"]
+
     def shared(self, ind):
         r, pad, k = self.r, "  " * ind, self.r.random()
+        if r.random() < .15: return self.moving(ind)
         t = r.choice(["In?", "In?", "Row?", "Row?", "Int?", "[Int]?", "Str?"])
         p = self.place(t, True)
         if k < .2 and p: return [f"{pad}{p} = {self.value(t)}"] + self.look(pad, p, t, r.random() < .3)
@@ -621,17 +642,29 @@ def run(binary, arg, emulate=False):
     except subprocess.TimeoutExpired: return "timeout", b"", b""
     return r.returncode, r.stdout, r.stderr
 
+def unordered(out):
+    """The order of effects within a statement is nobody's promise: lines with ! are compared sorted, up to the next other line."""
+    lines, bang = [], []
+    for l in out.split(b"\n"):
+        if l.startswith(b"!"): bang.append(l)
+        else:
+            lines += sorted(bang) + [l]
+            bang = []
+    return lines + sorted(bang)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--batches", type=int, default=5)
     ap.add_argument("--cases", type=int, default=30)
     ap.add_argument("--known", action="store_true")
+    ap.add_argument("--effects", action="store_true", help="the function in indexes prints: how often an index is computed counts too (off: vuc itself computes some twice)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--keep", default="/tmp/vu-fuzz")
     ap.add_argument("--arm64", action="store_true")
     a = ap.parse_args()
-    global ARM
+    global ARM, TYPES
+    if a.effects: TYPES = TYPES.replace("  let z = k & 1\n", "  let z = k & 1\n  print(\"!{k}\")\n")
     ARM = ARM or a.arm64
     keep = Path(a.keep)
     keep.mkdir(parents=True, exist_ok=True)
@@ -671,6 +704,7 @@ def main():
             if r.returncode: sys.exit("reference build failed: " + (r.stdout + r.stderr).decode()[:500])
             for c, src in cases.items():
                 x, y = run(tmp / "native", c, ARM and not dev.ARM), run(tmp / "ref", c)
+                if a.effects: x, y = (x[0], unordered(x[1]), x[2]), (y[0], unordered(y[1]), y[2])
                 total += 1
                 if y[0] == 101 and x[0] in (-6, 134, 101):
                     traps += 1
