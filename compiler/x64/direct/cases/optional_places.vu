@@ -1,0 +1,40 @@
+# if var x = PLACE where the place holds a number that may be nil: what changes x changes the place, on every way out.
+type G:
+  m: Int?
+  xs: [Float?]
+fn sub(var a: Int, b: Int): a -= b
+fn opt(var g: G) -> Int:
+  if var q = g.m:
+    q += 1
+    sub(&q, 5)
+    if q % 2 == 0:
+      q *= 3
+      return q
+    for i in 0..3: q += i
+    return -q
+  return 0
+fn main():
+  var g = G(3, [1.5, nil])
+  var out: [Str] = []
+  for i in 0..6:
+    out.push("{opt(&g)}")
+    if v = g.m: out.push("m{v}")
+  for i in 0..2:
+    if var f = g.xs[i]: f = f * 2.0 + 1.0
+    else: out.push("nil")
+  for x in g.xs:
+    if f = x: out.push("{f}")
+  var n: Int? = 9
+  if var x = n and x > 3: x -= 3
+  if x = n: out.push("n{x}")
+  g.m = nil
+  if var q = g.m: q = 7
+  out.push("{g.m == nil}")
+  var ok = 0
+  tried(1) else ok = 5
+  tried(2) else ok += 5
+  out.push("{ok}")
+  print(" ".join(out))
+fn tried(n: Int) -> Int throws:
+  if n < 5: fail "no"
+  return n

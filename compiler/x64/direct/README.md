@@ -87,8 +87,8 @@ still be compiled wrongly.
 
 Integer overflow, shifts past 63, a Byte or Int32 that doesn't fit, a Float too large for an Int, missing
 keys and indexes stop the program, as in vuc's builds, but the message doesn't say which it was or where.
-Among what's refused: functions declared inside functions, Shared's unique() and shared maps, memo(), most of
-Net, share() of a channel, `if` with several bindings, and unordered loops' packed spans. C that gets a Str it
+Among what's refused: Shared's unique() (handles aren't counted here), most of Net (a connection would stay open
+when its variable ends), `if` with several bindings, and unordered loops' packed spans. C that gets a Str it
 keeps (`own Str`), a list it changes other than numbers' and bytes', or more than eight Floats is refused too.
 A handle of C's (a type in an extern block) isn't freed when its variable ends, so what its drop function does
 doesn't happen. par loops run on one thread.

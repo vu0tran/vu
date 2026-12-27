@@ -114,7 +114,14 @@ type Index:
   col: Str      # the field its searches compare, "?" until the first is written
   deep: Int     # how many functions expanded here deep
 
+# if var name = PLACE, a number that may be nil: its slot, the slot of the place's address, and how many
+# locals there are with it
+type Back:
+  name, slot, to: Str
+  locals: Int
+
 type B:
+  backs: [Back] = []
   tuples: [Str] = []  # what `let (a, b) = f()` takes apart, made for it: its parts are a's and b's own
   code: Str = ""
   data: Str = ""
@@ -282,6 +289,10 @@ fn typ(g: Info,b: B,e: N) -> Str:
       let t=typ(g,b,e.c[0].c[0])
       if t.startswith("{{") and t.endswith("}}"): return t[t.find(": ")+2..t.len-1]
       if t.startswith("[") and t.endswith("]"): return t[1..t.len-1]
+    # (what's received has no type here but a number that may be nil, which is packed: vague)
+    if e.c[0].k=="field" and n=="recv":
+      let t=typ(g,b,e.c[0].c[0])
+      if t.startswith("Chan[") and vague(t[5..t.len-1]+""): return t[5..t.len-1]
     if n=="split": return "[Str]"
     if n=="read" or n=="strip" or n=="str": return "Str"
   return e.ty + ""
@@ -1488,7 +1499,7 @@ fn optional(g:Info,var b:B,e:N):
   if stored(b,e):
     if typ(g,b,e).endswith("?"): b.code+=" xor %edx,%edx\n test %rax,%rax\n sete %dl\n"
     else: b.code+=" xor %edx,%edx\n"
-  elif not e.t.endswith("?") and e.k!="try" and e.k!="orelse": b.code+=" xor %edx,%edx\n"
+  elif not e.t.endswith("?") and e.k!="try": b.code+=" xor %edx,%edx\n"
 
 # A field of 32 bits holds what's in %rax, or the program stops.
 fn narrow(var b:B,t:Str):
@@ -1790,6 +1801,7 @@ fn expr(g:Info,var b:B,e:N):
         let t=typ(g,b,e.c[0])
         let elem=t[1..max(1,t.len-1)]+""
         if plain(g,elem): b.code+=" mov %rax,%rdi\n mov ${g.items[g.rec[elem]].c.len},%rsi\n call Vdxownrec\n"
+  elif k=="orelse" and memo_else(g,&b,e): return
   elif k=="orelse" or k=="try":
     if stored(b,e.c[0]) or e.c[0].k=="ifx": optional(g,&b,e.c[0])
     else: expr(g,&b,e.c[0])
@@ -1805,7 +1817,7 @@ fn expr(g:Info,var b:B,e:N):
         else: as_message(&b,g.items[g.fun[c.c[0].n]].m)
       let out=leave(&b)
       b.code += out
-    elif e.a: stmt(g,&b,e.c[1])
+    elif e.a or e.c[1].k=="assign": stmt(g,&b,e.c[1])
     elif e.t.endswith("?"): optional(g,&b,e.c[1])
     else: expr(g,&b,e.c[1])
     forget(&b,sure)
@@ -2990,11 +3002,36 @@ fn invoke1(g:Info,var b:B,e:N):
     elif n=="close":
       guard(g,&b,"close() on a channel",e.line)
       call(&b,"vu_chan_close",[x,"$1"])
+    elif n=="signals":
+      guard(g,&b,"os.signals()",e.line)
+      call(&b,"vu_os_signals",[x,"${e.line % 1000000}"])
+    elif n=="stdin_ready":
+      b.code+=" mov {y},%rax\n movq %rax,%xmm0\n"
+      call(&b,"vu_os_stdin_ready",[x])
+      b.code+=" movzbq %al,%rax\n"
+    elif n=="list" and t=="Fs":
+      let items=tmp(&b)
+      let count=tmp(&b)
+      let err=alloc(&b,3)
+      b.code+=" lea {items},%rax\n"
+      let to=save(&b)
+      b.code+=" lea {count},%rax\n"
+      let many=save(&b)
+      call(&b,"vu_fs_list",[x,y,to,many,err])
+      let bad=newlabel(&b)
+      b.code+=" mov {err},%rdx\n test %al,%al\n jz {bad}\n"
+      call(&b,"Vdxlisted",[items,count])
+      b.code+=" xor %edx,%edx\n{bad}:\n"
+    elif n=="closed" and t.startswith("Chan["):
+      call(&b,"vu_chan_closed",[x])
+      b.code+=" movzbq %al,%rax\n"
     else: missed(&b,h,"method "+t)
     return
   if more_calls(g,&b,e,p): return
   if n=="swap": call(&b,"dxswap",p)
   elif n=="chan": call(&b,"vu_chan_new",[x,"$8","$0","$1"])
+  elif n=="shared_map": call(&b,"vu_smap_new",[])
+  elif n=="memo": call(&b,"vu_memo_new",["$0"])
   elif n=="Ffi": b.code += " xor %eax,%eax\n"
   elif n=="panic": b.code+=" mov {x},%rcx\n mov (%rcx),%rsi\n mov 8(%rcx),%rdx\n mov ${e.line % 1000000},%edi\n call vu_panic\n"
   elif n=="print" or n=="write" or n=="eprint":
@@ -3411,23 +3448,50 @@ fn arms(g:Info,var b:B,e:N):
   let depth = b.locals.len
   var sel = ""
   var cells:[Str]=[]
+  var numbers:[Int]=[]   # what vu_select calls each arm
   var cellof=""   # match var: where the value is kept
   if choice:
+    # (an arm that sits out, one with an if that's false, is kind 4. A timeout isn't an arm to the runtime)
     sel=alloc(&b,e.c.len*4)
+    var count=0
+    var limit=""
+    var limited="$0"
     for i in 0..e.c.len:
       let a = e.c[i]
       let v = tmp(&b)
       cells.push(v+"")
-      expr(g,&b,a.c[0].c[0].c[0])
+      numbers.push(-1 if a.o=="timeout" else count)
+      var takes=""
+      if a.a:
+        expr(g,&b,a.c[2])
+        b.code+=" movzbq %al,%rax\n"
+        takes=save(&b)
+      if a.o=="timeout":
+        expr(g,&b,a.c[0])
+        if typ(g,b,a.c[0])=="Int": b.code+=" cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
+        limit=save(&b)
+        limited=takes+"" if takes!="" else "$1"
+        continue
       let does=a.c[0].c[0].n+"" if a.c[0].k=="call" else ""
-      let kind = 0 if a.o=="recv" else 1 if does=="send" else 2
       if a.o!="recv" and does!="send" and does!="closed": missed(&b,a,"select {does}{a.o}")
+      let of=typ(g,b,a.c[0].c[0].c[0])
+      if a.o=="recv" and vague(of[5..max(5,of.len-1)]+""): missed(&b,a,"select recv {of}")
+      let kind = 0 if a.o=="recv" else 1 if does=="send" else 2
+      expr(g,&b,a.c[0].c[0].c[0])
       if kind==1:
         let ch=save(&b)
         let x=storeval(g,&b,a.c[0].c[1].c[0])
         b.code+=" mov {x},%rax\n mov %rax,{v}\n mov {ch},%rax\n"
-      b.code += " mov {sel},%rcx\n movq ${kind},{i*32}(%rcx)\n mov %rax,{i*32+8}(%rcx)\n lea {v},%rax\n mov %rax,{i*32+16}(%rcx)\n"
-    call(&b,"vu_select",[sel,"$"+strint(e.c.len),"$0","$1"])
+      let at=count*32
+      b.code += " mov {sel},%rcx\n movq ${kind},{at}(%rcx)\n mov %rax,{at+8}(%rcx)\n lea {v},%rax\n mov %rax,{at+16}(%rcx)\n"
+      if takes!="":
+        let on=newlabel(&b)
+        b.code+=" cmpq $0,{takes}\n jne {on}\n movq $4,{at}(%rcx)\n{on}:\n"
+      count+=1
+    for i in 0..numbers.len:
+      if numbers[i]<0: numbers[i]=count
+    if limit!="": b.code+=" movq {limit},%xmm0\n"
+    call(&b,"vu_select",[sel,"${count}",limited,"${e.line % 1000000}"])
   elif e.a and stored(b,e.c[0]):
     place(g,&b,e.c[0],true)
     cellof=save(&b)
@@ -3449,7 +3513,7 @@ fn arms(g:Info,var b:B,e:N):
     let a = e.c[i]
     let skip = newlabel(&b)
     if choice:
-      b.code += " cmp ${i},%eax\n jne {skip}\n"
+      b.code += " cmp ${numbers[i]},%eax\n jne {skip}\n"
       if a.n!="": b.locals.push(Local(a.n+"",cells[i]+"","",false))
     elif a.n=="ok" or a.n=="err":
       if a.n=="ok": b.code += " test %rdx,%rdx\n jnz {skip}\n"
@@ -3471,7 +3535,8 @@ fn arms(g:Info,var b:B,e:N):
           if names[j]=="_": continue
           b.code+=" mov {value},%rax\n {"lea" if cellof!="" else "mov"} {8+8*j}(%rax),%rax\n"
           let item = bind(&b,names[j],field_type(g,kind_of,a.n,j),cellof!="")
-    stmt(g,&b,a.c[a.c.len-1])
+    if choice: stmt(g,&b,a.c[1])
+    else: stmt(g,&b,a.c[a.c.len-1])
     forget(&b,sure)
     scope(&b,depth)
     b.code += " jmp {end}\n{skip}:\n"
@@ -3490,7 +3555,34 @@ fn stmt(g:Info,var b:B,e:N):
     swap(&b.moves,&moves)
   if opens(e): kill(&b,path(g,b,e.c[0],true),false)
   stmt1(g,&b,e)
+  if b.backs.len>0: write_back(&b,e)
   if opens(e): kill(&b,path(g,b,e.c[0],true),false)
+
+# After the statement e: the numbers of `if var` that it changed go back to their places.
+fn write_back(var b:B,e:N):
+  while b.backs.len>0 and b.backs[b.backs.len-1].locals>b.locals.len: b.backs.pop()
+  for i in 0..b.backs.len:
+    let name=b.backs[i].name+""
+    let at=lookup(b,name)
+    if at<0 or b.locals[at].slot!=b.backs[i].slot or not changes(e,name): continue
+    if e.k=="block": continue
+    if e.k in ["assign","exprstmt","let"]:
+      if gives_up(e): missed(&b,e,"if var {name} beside a return")
+      let slot=b.backs[i].slot+""
+      let to=b.backs[i].to+""
+      b.code+=" mov {slot},%rax\n"
+      pack(&b)
+      b.code+=" mov {to},%rcx\n mov %rax,(%rcx)\n"
+    else:
+      # (what's inside has seen to its own)
+      for x in e.c:
+        if not (x.k in ["block","if","arm","sarm"]) and changes(x,name): missed(&b,e,"if var {name} in {e.k}")
+
+fn gives_up(e:N)->Bool:
+  if e.k in ["try","return","break","continue","fail"]: return true
+  for x in e.c:
+    if gives_up(x): return true
+  return false
 
 fn stmt1(g:Info,var b:B,e:N):
   let k = e.k
@@ -3674,23 +3766,36 @@ fn stmt1(g:Info,var b:B,e:N):
   elif k=="if":
     let no = newlabel(&b)
     let end = newlabel(&b)
-    if e.b and e.a and stored(b,e.c[0]):
-      let t=typ(g,b,e.c[0])
-      if vague(t): missed(&b,e,"stored "+t)
-      place(g,&b,e.c[0],true)
+    # (if v = what and cond: a "letand" of the two)
+    let more=e.c[0].k=="letand"
+    let what=copy_path(e.c[0].c[0]) if more else copy_path(e.c[0])
+    if e.b and e.a and stored(b,what):
+      let t=typ(g,b,what)
+      place(g,&b,what,true)
       let at=save(&b)
       b.code+=" mov (%rax),%rax\n test %rax,%rax\n jz {no}\n"
       b.sure=b.seen.len
-      b.locals.push(Local(e.n+"",at+"",t[0..max(0,t.len-1)]+"",true))
+      if vague(t):
+        # (a number in the place isn't its own word there: e.n is a variable of its own, written back after
+        # each statement that changes it)
+        unpack(&b,t)
+        let v=bind(&b,e.n,t[0..t.len-1],false)
+        b.backs.push(Back(e.n+"",v+"",at+"",b.locals.len))
+      else: b.locals.push(Local(e.n+"",at+"",t[0..max(0,t.len-1)]+"",true))
     elif e.b:
-      expr(g,&b,e.c[0])
-      if stored(b,e.c[0]) and not vague(typ(g,b,e.c[0])):
+      expr(g,&b,what)
+      if stored(b,what) and not vague(typ(g,b,what)):
         # a stored optional: nil is a null pointer, so numbers can't be told from it
         b.code+=" xor %edx,%edx\n test %rax,%rax\n sete %dl\n"
       b.code += " test %rdx,%rdx\n jnz {no}\n"
       b.sure=b.seen.len
       let v = bind(&b,e.n,"",false)
-    else: cond(g,&b,e.c[0],no,false)
+    else: cond(g,&b,what,no,false)
+    if more:
+      if b.backs.len>0 and changes(e.c[0].c[1],e.n): missed(&b,e,"if var {e.n} and a test that changes it")
+      let known=b.sure
+      cond(g,&b,e.c[0].c[1],no,false)
+      b.sure=min(b.sure,known)
     let sure=b.sure
     stmt(g,&b,e.c[1])
     forget(&b,sure)
@@ -3952,8 +4057,22 @@ fn closure(g:Info,var b:B,e:N):
   if task: expr(g,&sub,e.c[0])
   else:
     params(&sub,e.c[0])
-    closure_value(g,&sub,e)
-    sub.code += " leave\n ret\n"
+    if e.c[1].k=="block":
+      # (one with statements: as any function, see main)
+      sub.status=fallible(e)
+      sub.both=e.a and e.ret.endswith("?")
+      sub.ret=e.ret+""
+      sub.generic=b.generic
+      for x in b.names: sub.names.push(x+"")
+      own_params(g,&sub,e)
+      begin_texts(g,&sub,e)
+      stmt(g,&sub,e.c[1])
+      if not ends(e.c[1]): drop_from(&sub,0)
+      if sub.unsure: b.unsure=true
+      sub.code+=" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"
+    else:
+      closure_value(g,&sub,e)
+      sub.code += " leave\n ret\n"
   b.id=sub.id
   swap(&sub.lits,&b.lits)
   b.aux += body(sub,label)
@@ -6618,7 +6737,7 @@ fn pack(var b:B):
 # In %rax the word a place holds for the value of e.
 fn word(g:Info,var b:B,e:N):
   let t=typ(g,b,e)
-  if not vague(t) or e.k=="nil":
+  if not vague(t) or e.k=="nil" or e.k=="ref":
     expr(g,&b,e)
     return
   if stored(b,e):
@@ -6647,8 +6766,9 @@ fn both(g:Info,b:B,e0:N)->Str:
   if h.t.startswith("<!("):
     let of=fn_types("<"+h.t[2..h.t.len])
     return of[of.len-1]+"" if of[of.len-1].endswith("?") else ""
-  if h.k=="field" and h.n=="recv" and h.c[0].t.startswith("Chan["):
-    let t=h.c[0].t[5..h.c[0].t.len-1]+""
+  if h.k=="field" and h.n=="recv" and typ(g,b,h.c[0]).startswith("Chan["):
+    let of=typ(g,b,h.c[0])
+    let t=of[5..of.len-1]+""
     return t if t.endswith("?") else ""
   if built(g,e,"from_json"): return e.c[2].c[0].ty+"" if e.c[2].c[0].ty.endswith("?") else ""
   let n=h.m+"" if h.k=="field" else h.n+""
@@ -6943,6 +7063,57 @@ fn sort_by_key(g:Info,var b:B,e:N,x:Str,p:[Str],from,w:Int)->Bool:
   return true
 
 # p[0] is what the method is called on.
+# Asks the Memo in m for the key in k: what the runtime keeps for it in %rax, two words with the value in
+# the second, and the flags of whether that's there. When it isn't, it's this thread's to compute: the slot
+# given back holds the runtime's name for it.
+fn memo_claim(var b:B,t,m,k,line:Str)->Str:
+  let entry=tmp(&b)
+  var from=""
+  var size="$8"
+  if t.startswith("Memo[{{Str:"):
+    b.code+=" mov {k},%rcx\n mov 8(%rcx),%rax\n"
+    size=save(&b)
+    b.code+=" mov (%rcx),%rax\n"
+    from=save(&b)
+  else: from=address(&b,k)
+  b.code+=" lea {entry},%rax\n"
+  let to=save(&b)
+  call(&b,"vu_memo_claim",[m,from,size,to,line])
+  b.code+=" test %rax,%rax\n"
+  return entry
+
+# The value in %rax, computed, is what the Memo has from now on.
+fn memo_fill(var b:B,m,entry:Str):
+  let v=save(&b)
+  let cell=alloc(&b,2)
+  b.code+=" movq $1,(%rax)\n mov {v},%rcx\n mov %rcx,8(%rax)\n"
+  call(&b,"vu_memo_fill",[m,entry,cell])
+  b.code+=" mov {cell},%rax\n"
+
+# m.get(key) else VALUE
+fn memo_else(g:Info,var b:B,e:N)->Bool:
+  let get=e.c[0]
+  if e.k!="orelse" or get.k!="call" or get.c.len!=2 or get.c[0].k!="field" or get.c[0].n!="get" or get.c[0].c.len==0: return false
+  let t=typ(g,b,get.c[0].c[0])
+  if not t.startswith("Memo["): return false
+  expr(g,&b,get.c[0].c[0])
+  let m=save(&b)
+  expr(g,&b,get.c[1].c[0])
+  let k=save(&b)
+  let entry=memo_claim(&b,t,m,k,"${e.line % 1000000}")
+  let known=newlabel(&b)
+  let sure=b.seen.len
+  b.code+=" jnz {known}\n"
+  if vague(typ(g,b,e.c[1])) or (t.endswith("?}}]") and e.c[1].k=="nil"): word(g,&b,e.c[1])
+  elif t.endswith("?}}]"): missed(&b,e,t+" else")
+  else: expr(g,&b,e.c[1])
+  keep_value(g,&b,e.c[1])
+  if t.endswith(": Str}}]"): give_up(&b,"%rax")
+  memo_fill(&b,m,entry)
+  forget(&b,sure)
+  b.code+="{known}:\n mov 8(%rax),%rax\n"
+  return true
+
 fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
   let h=e.c[0]
   let n=h.n+""
@@ -6988,6 +7159,31 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
     guard(g,&b,n+"() on a channel",e.line)
     if n=="send": throwing(&b,"vu_chan_send_t",[x,value,"$1"],"~void")
     else: throwing(&b,"vu_chan_recv",[x,"$1"],"Int")
+    return true
+  if t.startswith("Memo["):
+    if n=="share": b.code+=" mov {x},%rax\n"
+    elif n=="len": call(&b,"vu_memo_len",[x])
+    elif n=="get" and p.len==3 and not t.endswith("?}}]"):
+      let cell=memo_claim(&b,t,x,y,line)
+      let known=newlabel(&b)
+      let sure=b.seen.len
+      b.code+=" jnz {known}\n mov {z},%r10\n"
+      call(&b,"*(%r10)",[y])
+      if t.endswith(": Str}}]"): give_up(&b,"%rax")
+      memo_fill(&b,x,cell)
+      forget(&b,sure)
+      b.code+="{known}:\n mov 8(%rax),%rax\n"
+    else: missed(&b,e,t+" "+n)
+    return true
+  if t.startswith("SharedMap["):
+    if n=="share": b.code+=" mov {x},%rax\n"
+    elif n=="len": call(&b,"vu_smap_len",[x])
+    elif n=="get" or n=="add": call(&b,"vu_smap_{n}_{"s" if t.startswith("SharedMap[{{Str:") else "i"}",[x,y,z])
+    else: return false
+    return true
+  # (a channel is never freed, so another handle to it needn't be counted)
+  if t.startswith("Chan[") and n=="share":
+    b.code+=" mov {x},%rax\n"
     return true
   if t.startswith("Shared[") and n=="share":
     b.code+=" mov {x},%rax\n"

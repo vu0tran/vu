@@ -105,11 +105,80 @@ fn type_of(var g: G, t: Str, line: Int) -> Str:
 
 # The expression or statement e with every call naming the function it means, and every value that
 # becomes an interface's or an optional number made one where that happens.
+# [x for ...] inside a statement: its list (or map, or set) and the loop that fills it stand before the
+# statement, which has the list's name instead. (The checker has seen to it that nothing the statement does
+# earlier could tell.) One behind a ? in the same statement stays, and emit.vu refuses it: the ? comes first.
+fn spread(var g: G, var st: Node, var out: [Node]):
+  var before: [Node] = []
+  var tried = false
+  let loop = st.k == "if" or st.k == "while" or st.k == "each" or st.k == "range" or st.k == "match"
+  for i in 0..st.kids.len:
+    if loop and (st.kids[i].k == "block" or st.kids[i].k == "arm" or (st.k == "if" and i > 0)): continue
+    lifted(&g, &st.kids[i], &before, &tried)
+  for i in 0..before.len:
+    var one = copy_node(before[i])
+    spread(&g, &one, &out)
+    out.push(one)
+
+fn lifted(var g: G, var e: Node, var out: [Node], var tried: Bool):
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "block": return
+  if e.k == "compr":
+    let t = g.ety.get(e.id, "")
+    if tried or t == "": return
+    let name = e.name + ""
+    let line = e.line
+    var list = named(&g, "let", name, line, "", [copy_node(e.kids[0].kids[0])])
+    list.flag = true
+    list.ty = t + ""
+    out.push(list)
+    out.push(compr_loop(e.kids[1]))
+    e = named(&g, "name", name, line, t, [])
+    return
+  for i in 0..e.kids.len: lifted(&g, &e.kids[i], &out, &tried)
+  if e.k == "try": tried = true
+
+# Whether the expression e has a [x for ...] of its own.
+fn gathers(e: Node) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "block": return false
+  if e.k == "compr": return true
+  for x in e.kids:
+    if gathers(x): return true
+  return false
+
 fn settle(var g: G, var e: Node, var used: {Str: Bool}):
+  if e.k == "block":
+    var out: [Node] = []
+    for i in 0..e.kids.len:
+      var st = copy_node(e.kids[i])
+      spread(&g, &st, &out)
+      out.push(st)
+    e.kids = out
   if e.k == "let" or e.k == "param" or e.k == "typearg": e.ty = type_of(&g, e.ty, e.line)
-  if e.k == "lambda": e.ret = type_of(&g, e.ret, e.line)
+  if e.k == "lambda":
+    let made = g.ety.get(e.id, "")
+    if made != "" and gathers(e.kids[1]):
+      # (the list's loop stands before what's given)
+      if e.ret == "": e.ret = fn_parts(made).ret
+      let line = e.line
+      let what = copy_node(e.kids[1])
+      let gives = made_node(&g, "return", line, "", [what])
+      e.kids[1] = made_node(&g, "block", line, "", [gives])
+    e.ret = type_of(&g, e.ret, e.line)
+  if e.k == "bin" and e.op == "in" and e.kids[1].k == "setlit":
+    # (x in {a, b}: a few comparisons, as for a list)
+    e.kids[1].k = "list"
+    g.ety[e.kids[1].id] = "[" + g.ety.get(e.kids[0].id, "") + "]"
+  # (a generic function as a value: the one of the types it's used at)
+  if e.k == "name" and e.id in g.to: e.name = g.to[e.id] + ""
   if e.id in g.chain: unchain(&g, &e)
-  if e.k == "match": choices(g, &e)
+  if e.k == "match":
+    apart(&e)
+    choices(g, &e)
+  if e.k == "fnstmt":
+    # (a function declared inside another is a variable that holds a closure)
+    let of = copy_node(e.kids[0])
+    let name = of.name + ""
+    e = named(&g, "let", name, e.line, "", [of])
   for i in 0..e.kids.len: settle(&g, &e.kids[i], &used)
   if e.k == "call" and e.id in g.to: meant(&g, &e, &used)
   elif e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.gtype_nodes:
@@ -158,6 +227,23 @@ fn unchain(var g: G, var e: Node):
     changes = g.ifns[one].params[0].is_var
   e = named(&g, "chain", name, line, result, [x, whole])
   e.flag = changes
+
+# An arm for several variants (Circle(r), Square(r): ...) as one for each: they may keep a name's value in
+# different places.
+fn apart(var e: Node):
+  var arms = [copy_node(e.kids[0])]
+  for i in 1..e.kids.len:
+    var arm = copy_node(e.kids[i])
+    var more: [Node] = []
+    while arm.kids.len > 1 and arm.kids[arm.kids.len - 1].k == "alt": more.push(arm.kids.pop())
+    let body = copy_node(arm.kids[0])
+    arms.push(arm)
+    while more.len > 0:
+      var other = more.pop()
+      other.k = "arm"
+      other.kids = [copy_node(body)]
+      arms.push(other)
+  e.kids = arms
 
 # A match's arms with their variants' whole names: two modules may each have a variant of that name.
 fn choices(g: G, var e: Node):

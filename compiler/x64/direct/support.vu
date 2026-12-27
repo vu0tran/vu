@@ -29,6 +29,16 @@ fn dxpush(p,x: Int):
   dxstore(dxload(p,0),n,x)
   dxstore(p,1,n+1)
 
+# A [Str] of n texts that C has laid side by side at p, three words each. (p itself isn't freed.)
+fn dxlisted(p,n: Int) -> Int:
+  let xs = dxnew(3)
+  dxreserve(xs,n)
+  for i in 0..n:
+    let s = dxnew(3)
+    dxcopy(s,p+24*i,3)
+    dxpush(xs,s)
+  return xs
+
 fn dxslice(p,i,j: Int) -> Int:
   if i < 0 or j < i or j > dxload(p,1): dxfail()
   let q = dxnew(3)

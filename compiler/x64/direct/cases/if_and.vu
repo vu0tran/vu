@@ -1,0 +1,21 @@
+# if x = f() and more: with the name in the second half and in the body.
+type R:
+  a: Int
+  s: Str
+fn find(i: Int) -> R?:
+  if i % 3 == 0: return nil
+  return R(i, "r{i}")
+fn num(i: Int) -> Int?:
+  if i % 3 == 0: return nil
+  return i
+fn main():
+  var h = 0
+  var out = ""
+  for i in 0..12:
+    if r = find(i) and r.a % 2 == 0:
+      h += r.a
+      out += r.s
+    else: out += "-{i}"
+    if v = num(i) and v > 5: h += v * 100
+    if v = num(i) and v > 5 and v < 11: h += 10000
+  print("{h} {out}")

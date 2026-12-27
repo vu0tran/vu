@@ -465,6 +465,8 @@ fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
       let from_imm = src[0] == '$'
       # mov S,%rax; mov %rax,D -> mov S,D
       if (op == "mov" or op == "movq") and code[j].a == dst and dies and not names_reg(code[j].b, t):
+        # (no instruction moves a constant to an xmm register)
+        if from_imm and code[j].b.startswith("%xmm"): continue
         if from_reg or code[j].b[0] == '%' or from_imm:
           code[j].a = src + ""
           code[j].op = "movq"

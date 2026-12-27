@@ -7,6 +7,8 @@ w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 ./vuc run ../tools/gen_runtime.vu
 sed -e 's/^fn main(fs: Fs, os: Os):/fn original_driver(fs: Fs, os: Os):/' -e 's/^  g.ety_on = .*/  g.ety_on = true/' -e 's/^  g.pc_off = .*/  g.pc_off = true/' c5_build.vu >"$w/driver.0"
+# (a split's pieces kept as places in its text, spl_inline, need built-ins that emit.vu has other ways for)
+sed -i.bak '/^ *spl_inline(&g/d' "$w/driver.0"
 # The rewrite of lists of plain structs into a list per field (c4b_soa.vu) gives a second program: it
 # and its types are what's kept. (The rewrite takes the first one's types: a copy stays.)
 awk '/^    swap\(&ety, &g.ety\)$/ && !n++ {print; print "    for key, v in ety: g.ety[key] = v + \"\""; next}
@@ -21,11 +23,13 @@ awk '/^    swap\(&ety, &g.ety\)$/ && !n++ {print; print "    for key, v in ety: 
 # number into an optional. g.chain: for x?.f, the node of f on what x holds, and its type (g.ety).
 awk '/^fn ety_put\(/{print;print "  g.ety[e.id] = t + \"\"";skip=1;next} /^fn place\(/{skip=0} skip{next}
      /^fn coerce\(/{print "fn turned(var g: G, e: Node, t: Str, want: Str):"; print "  if want == \"\" or t == want or t == \"~nil\": g.turn.remove(e.id)"; print "  else: g.turn[e.id] = t + \">\" + want"; print ""}
+     /^  return lambda_code\(&g, e, expect, \[\], false, false\)$/{print "  let made = lambda_code(&g, e, expect, [], false, false)"; print "  g.ety[e.id] = made.ty + \"\""; print "  return made"; a++; next}
+     /^    name = instantiate_fn\(&g, name, targs, e\.line\)$/{print; print "    g.to[e.id] = name + \"\""; a++; next}
      /^  return coerce\(g, code, r\.ty, expect, e\.line\)$/{print "  turned(&g, e, r.ty, expect)"; a++}
      /^  # through the interface value.s table$/{print "  g.to[e.id] = \"@\" + n"; b++}
      /^    rt = oc_result\(g, ft\)$/{print "    g.chain[e.id] = fx.id"; print "    g.ety[fx.id] = ft + \"\""; c++}
      /^    rt = oc_result\(g, cr\.ty\)$/{print "    g.chain[e.id] = c.id"; print "    g.ety[c.id] = cr.ty + \"\""; c++}
-     {print} END{if(a!=1||b!=1||c!=2) exit 1}' c3_expr.vu >"$w/expr"
+     {print} END{if(a!=3||b!=1||c!=2) exit 1}' c3_expr.vu >"$w/expr"
 awk '/^fn call_user_or_spawn\(/{print; print "  g.to[e.id] = name + \"\""; a++; next}
      /^            c = box_iface\(g, mc, r\.ty, pt\)$/{print "            turned(&g, a, r.ty, pt)"; b++}
      /^          let co = coerce\(g, r\.code, r\.ty, pt, a\.line\)$/{print "          turned(&g, a, r.ty, pt)"; b++}
@@ -34,7 +38,9 @@ awk '/^fn call_user_or_spawn\(/{print; print "  g.to[e.id] = name + \"\""; a++; 
 awk '/^  return coerce\(g, rv \+ "\.val", inner_of\(cr\.ty\), expect, e\.line\)$/{print "  turned(&g, e, inner_of(cr.ty), expect)"; a++}
      /^    else: lc = coerce\(g, lc\.code, lc\.ty, ty, n\.line\)$/{print "    else:"; print "      turned(&g, e, lc.ty, ty)"; print "      lc = coerce(g, lc.code, lc.ty, ty, n.line)"; a++; next}
      /^    c = coerce\(g, code, r\.ty, ty, e\.line\)$/{print "    turned(&g, e, r.ty, ty)"; a++}
-     {print} END{if(a!=3) exit 1}' c4_stmt.vu >"$w/stmt"
+     /^  let c = g_lambda\(&g, lam, ""\)$/{print; print "  g.ety[lam.id] = c.ty + \"\""; a++; next}
+     /^  lt.ty = t$/{print; print "  g.ety[e.id] = t + \"\""; a++; next}
+     {print} END{if(a!=5) exit 1}' c4_stmt.vu >"$w/stmt"
 # What a loop's own test proves of its index (lt_facts), kept by node for front.vu. Its proofs of ranges
 # (rprove) aren't used: nearly all need a test before the loop, and the ones that don't took out none of
 # the 385 overflow checks in dev.py's 33 programs.

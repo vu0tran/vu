@@ -29,6 +29,18 @@ With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the tw
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
 
+## The direct backend: nested functions, Memo, SharedMap, channels' handles
+
+Another 169 of the 209 programs it refused of the repository's tests, by `sweep.py`'s way of comparing: functions
+declared inside functions, `if v = f() and more`, `if var` on a number that may be nil, Memo, SharedMap, a channel's
+share() and closed(), `if` and `timeout` arms of select, comprehensions in closures, sets written where they're
+searched, generic functions as values, arms for several variants, os.signals(), fs.list().
+
+- **Found on the way**: `return (f() else g()) if c else h()` in a function giving an optional could give nil for
+  g()'s value, if g() left something in the register that says so. A silent wrong answer.
+- **And**: a channel of numbers that may be nil gave the packed word, not the number, to `let x = ch.recv()?`, and
+  passing such a number with & passed something else than its place, a crash.
+
 ## The direct backend on a Mac: object files without the assembler
 
 Most of the time a large program took on a Mac went into the system's assembler. `arm64 --object` encodes the
