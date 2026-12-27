@@ -319,7 +319,14 @@ fn byteindex(g:Info,b:B,e:N)->Bool:
 # A list of numbers or literal texts that nothing can change is laid out once, in the program's
 # data. Its cap is 0, as a slice's: nobody owns its storage.
 fn constlist(g:Info,var b:B,e:N)->Str:
-  if e.k=="name" and lookup(b,e.n)<0 and e.n in g.con: return constlist(g,&b,g.items[g.con[e.n]].c[0])
+  if e.k=="name" and lookup(b,e.n)<0 and e.n in g.con:
+    # (a constant once in the whole program: "\0" isn't in a text a program has as a name)
+    let key="\0"+"list "+e.n
+    let old=b.lits.get(key,"")
+    if old!="": return "$"+old
+    let l=constlist(g,&b,g.items[g.con[e.n]].c[0])
+    if l!="": b.lits[key]=l[1..l.len]+""
+    return l
   if e.k!="list" or e.c.len==0: return ""
   var words=""
   for x in e.c:
@@ -328,7 +335,9 @@ fn constlist(g:Info,var b:B,e:N)->Str:
       let l=literal(&b,textbytes(x))
       words+=l[1..l.len]
     else:
-      let v=scalar(g,b,x)
+      var v=scalar(g,b,x)
+      if not v.startswith("$"): v=wide(g,b,x,e.t=="[Float]")
+      if v=="" and x.k=="list": v=constlist(g,&b,x)
       if not v.startswith("$"): return ""
       words+=v[1..v.len]
   let l=newlabel(&b)
@@ -6591,6 +6600,18 @@ fn both(g:Info,b:B,e0:N)->Str:
 fn unpack_both(g:Info,var b:B,e:N):
   let t=both(g,b,e)
   if t!="": unpack(&b,t)
+
+# An element of a list that's laid out once, where it takes more than 32 bits: "$" and the number.
+fn wide(g:Info,b:B,x:N,float_list:Bool)->Str:
+  let minus=x.k=="un" and x.o=="-"
+  let y=copy_path(x.c[0]) if minus else copy_path(x)
+  if y.k=="name" and not minus and lookup(b,y.n)<0 and y.n in g.con: return wide(g,b,g.items[g.con[y.n]].c[0],float_list)
+  if y.k!="int" and y.k!="float": return ""
+  if y.k=="float" or y.t=="Float" or float_list:
+    let v=(float(y.v) else 0.0/0.0) if y.k=="float" else float(y.num)
+    if y.k=="float" and v!=v: return ""
+    return "${(-v if minus else v).bits()}"
+  return "${-y.num if minus else y.num}"
 
 # The body of a closure: its value, and in %rdx whether it's nil or failed.
 fn closure_value(g:Info,var b:B,e:N):

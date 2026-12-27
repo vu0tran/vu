@@ -21,6 +21,7 @@
 # address is the first argument on x86-64 and x8 here.
 
 type L:
+  since: Int = 0  # where in out the function's first check since the last failures() is
   out: [Str] = []
   flags: Str = ""       # what set the flags last: "" an integer operation, "fp", "mul"
   framed: Bool = false  # inside a function with a frame, which has saved the return address
@@ -996,6 +997,14 @@ fn main(fs: Fs) throws:
   let lines = src.split("\n")
   for i in 0..lines.len:
     l.next = lines[i + 1] + "" if i + 1 < lines.len else ""
+    # (a conditional branch goes 1 MB far: in a long function the way out of a failed check is
+    # written now and then on the way, too)
+    if not l.fails: l.since = l.out.len
+    elif l.out.len - l.since > 60000:
+      let over = ".Lover{l.nf}"
+      put(&l, "b " + over)
+      failures(&l)
+      l.out.push(over + ":\n")
     line(&l, lines[i])
   failures(&l)
   polish(&l.out)
