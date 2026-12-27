@@ -35,7 +35,297 @@ and in CI run 52034688851 half the jobs waited 12 minutes or more for one.
 Checked on a 16-core Graviton: the C-calls suite in 4 shards and the threads' in 3 make the checks of the
 whole suites, once each (206 and 158). Two self-host shards on one machine failed at first: they built the
 same program at once, and one removed the parts the other was linking; each now has a folder of its own.
-Not measured yet: a gate with these, and one of 32 parts.
+
+Measured, gate run 52045236606 (16 parts, everything built anew but the compiler, which was in the cache):
+288 job-minutes, the parts 14 to 25 minutes, against 300 and 12.6 to 24.7 in run 52031505864, where every part
+built the compiler. So at 16 parts the shards alone change little: what they allow is 32. Not measured yet:
+that, and a merge whose files had already passed.
+## Automatic optimizations: everyday spellings, and #194's on today's main
+
+The rewrites of #194 (below, as its author measured them) brought to today's main, and new ones for
+code written the obvious way. Left out of #194: tuning a program from its repeated runs, its
+precompiled headers and its CI changes.
+
+New here:
+
+- `s.find(x) == 0` looks at the start only.
+- A split read only for its first or last piece, or its count, doesn't find or keep the other pieces;
+  a sorted `[Int]` read only at fixed places near its ends picks those Ints in one pass.
+- A list built and read only for `.len` is only counted. A loop that only sets `found = true` stops
+  at the first match.
+- `m[k] = m.get(k, d) + x` is one lookup also when an Int key is arithmetic (`x % 5000`), and so is
+  keeping a `max` or `min` per key.
+- `lower()` and `upper()` of list elements are compared without building the strings, as those of
+  variables were.
+- `.replace("<", "&lt;").replace(">", "&gt;")`: literal single-byte replaces in one pass, when no text put
+  in holds a byte replaced later.
+- `is_digit()` and the other character tests take ASCII text 16 bytes at a time; on x86-64 a byte
+  class is tested 16 at a time from the first byte.
+
+`bench/automatic/idioms.py`, a pass on one thread of a Graviton4, CPU time:
+
+| | main | now |
+|---|---:|---:|
+| `s.split(" ")`, last piece | 2,287 us | 42 us |
+| `sorted(nums)[0]` | 4,702 us | 190 us |
+| `[x for x in nums if ...]`, only `.len` read | 771 us | 189 us |
+| `s.chars().len` | 17,743 us | 441 us |
+| a search that only sets a flag | 10,793 us | 1 us |
+| `a[i].lower() == a[i - 1].lower()` | 1,148 us | 226 us |
+| counting into a map by `x % 5000` | 1,988 us | 1,501 us |
+| two chained replaces | 2,381 us | 2,107 us |
+
+(`chars().len` is #194's.) Those are the patterns themselves. Whole programs, `bench/automatic/survey.py`:
+49 programs, medians of 9 runs on a 16-core Graviton4, CPU time as a geometric mean. This branch
+takes 0.607 of main's time, and 0.344 of Rust's (`rustc -O -C target-cpu=native`, the 43 with a twin). Most of
+that comes from programs shaped like what these rewrites look for: `services`, `intent`, `text_lines`.
+The ten everyday programs of `bench/general` didn't change (0.997 of main, 0.488 of Rust), and the twelve of
+`bench/lib` took 0.986. The slowest against main were `rows` parse (1.058; 1.016 in wall time) and
+`general/wordfreq` (1.021). Two take more CPU than Rust: `services` keywords (1.278, on threads: a tenth of the wall
+time) and the first join (1.052, 0.856 in wall time).
+
+Attacked with programs run by this compiler, by main's and with `VU_WORKLOAD=off`, under the sanitizers, and
+for tests 7392 and 7393 against a Python model. Found on the way: the compiler stopped with "index 1
+out of bounds" on a bounded split in a loop, a split build didn't link, and the tokenizer took 10% more on
+x86-64 (now 10% less than main). Tests 7382-7390 take their expected output from main's compiler, not from a
+separate model.
+
+### Pure calls over indexed strings
+
+In an innermost range loop, `classify(names[ids[i]])` or
+`score(names[i % names.len], key)` can use a small table of results
+private to the loop or worker chunk. Only inferred pure calls returning
+a scalar qualify. The list and the other arguments must stay unchanged.
+Evaluate the index once, then call and check on the first use. Limit
+storage to two tables of 64 entries each. Index 64 and above takes the
+normal path. Calls with effects and writes through aliases stay in order.
+
+The first trial added a check on every pass. Classifying file names by
+suffix over 1.6 million indirect indices with one worker and 64 names
+went from 19.86 to 1.63 ms. With 65,536 names it went from 22.70 to
+23.92 ms. Choose the loop before it starts, requiring at least 128
+iterations and at most 128 names. In 17 rotating rounds against the
+compiler at `5e84c79ef`, the corresponding medians were 19.15 and
+1.56 ms, then 22.55 and 22.59 ms. At the default worker count a
+longer run with 6.4 million indices and 65,536 names took 11.63 and
+11.68 ms in 29 rounds. These are local loop timings on an M1 Max.
+The compiler also tried a faster copy for lists of plain values.
+Both C compilers already emitted equivalent instructions, so that
+experiment was dropped.
+
+Use a local string's last call to `lower` or `upper` in a new binding
+to transfer the owned buffer. The first attempt missed a named string
+because the compiler had taken its address to borrow it. Emitted C
+now shows the transfer in Mosaic's index preparation. Continue in place
+for equal-width Unicode mappings, handing off the original suffix at
+the first change of width.
+
+On a synthetic index of 120,000 Mosaic items, 21 alternating rounds
+of search preparation took 5.46 ms before the buffer transfer, 5.52 ms
+with just the transfer and 5.20 ms with equal-width Unicode handling.
+The category loop varied from 0.46 to 0.50 ms and listing rows stayed
+near 3.24 ms. These times exclude the filesystem scan.
+
+Round one exercised dictionary and iteration cutoffs, indirect bounds
+failures, mutable arguments, output, a skipped failing call, multiple
+result types, Unicode and retained strings. Ten new tests passed.
+Round two compared the in-place and ordinary case functions in 2,355,202
+calls covering every Unicode scalar, every two-byte string and empty
+input in both directions. The strict Apple Clang audit also flagged
+two old warnings. Initialize the thread-local storage probe and copy
+the directory name and file name using their known lengths. The
+comparison then passed under Clang ASan/UBSan and GCC 14 with no
+further differences or warnings.
+
+### Sparse group sums
+
+Compute home positions in batches of up to 256, fetching up to 64
+ahead. Overlap sparse reads with the next 48 entries in insertion
+order. Keep collision checks and updates in source order. On Linux,
+request transparent huge pages only for complete pages inside
+allocations of at least 8 MiB.
+The table works without the hint. [Runner trials](https://github.com/vu0tran/vu/actions/runs/50154586945)
+compared 12 variants of emitted C with the original and the C baseline.
+The combined variant took 58.14, 72.92 and 145.21 ms on ARM64 for
+3, 4 and 10 million rows. The supplied C took 108.21, 133.91 and
+295.43 ms. Those were prototype medians over nine measured rounds.
+
+With the rebuilt compiler the ten-million-row sparse case on an M1 Max
+took 92.38 ms against 188.54 ms with the rewrites off, 112.58 ms in C
+and 167.28 ms for the faster Rust implementation. The million-row
+mode 1 regression now took 7.88 ms against 15.75 ms with rewrites off.
+See [all 21-round comparisons](bench/automatic/README.md).
+
+Checked all six table sizes, batches of zero through 256, 129 keys
+colliding across the end of the table and the seven-eighths load
+cutoff. The traversal tests compared 1,050 results against the ordinary
+map. No differences were found. A second round of 464 generated
+data cases and 1,552 text cases matched with the rewrites disabled
+and under both sanitizer configurations.
+
+### Pure text operations inside workers
+
+Reuse a search, normalization or other eligible string operation on
+its first execution when the input and arguments stay unchanged.
+Keep an owned result until the loop exits, lend it to immediate readers
+and copy it for longer-lived uses. Leave fused case comparisons intact.
+
+The first implementation stopped a file-search loop from running in
+parallel. In 11 alternating rounds, searching 1.5 million paths from
+an eight-entry sample went from 12.43 to 21.06 ms with default settings,
+even though it improved with one worker. Let each chunk of an automatic
+parallel loop reuse the result of a direct operation or a short text
+predicate independently. With that change, a repeat took 13.30 and
+6.66 ms at the default thread count, 44.60 and 21.55 ms with one worker.
+These are times for the loop including startup on one M1 Max.
+
+Tests kept results past a break and a return, skipped calls and changed
+receivers and arguments. A second round exercised 1,552 cases including
+empty strings, embedded zeroes, malformed UTF-8, four normalization forms,
+nested loops and parallel reductions. Results matched the previous compiler
+and the disabled rewrites with one and four workers, also in both sanitizer
+modes. The generated C passed the GCC 14 warning audit. No further
+difference was found.
+
+### Read-only group results and single-pass producers
+
+A fresh sum map whose only remaining uses are its length and read-only
+traversals can keep the two-byte sums. For sparse keys, use a single
+word per bucket for a signed 48-bit key and a sum from −32,767 through
+32,767. Remember first insertion order separately. Prefetch up to 64
+homes together and bound every probe. When a key or sum no longer fits,
+a probe gets too long or the table fills, copy the entries in order
+and resume on the same row. Preserve the original overflow check and
+the producer's errors. A short pure function that constructs a numeric
+row can feed the consumer directly. Costlier functions keep their
+opportunity to run on the worker pool.
+
+The first wider layout lost time on sparse inputs. Materializing a
+second table at the end also cost time. Keeping the small results
+through their last use helped both nearby and sparse keys. On an M1 Max
+in 21 rotating rounds, the ten-million-row sparse sum took 113.27 ms
+compared with 222.87 ms with the rewrites off, 135.71 ms for C and
+196.80 ms for the faster Rust implementation. All 13 medians beat
+the supplied C and Rust programs on this machine. See the
+[commands and results](bench/automatic/README.md).
+
+Attack rounds checked zero sums, signed boundaries, late outliers,
+partial batches, overflow, producer errors, repeated traversal, early
+exits, mutations and returned maps. Generated C checks also distinguish
+a simple producer from a heavy one. All 139 targeted tests and 22
+workload checks passed. The default build and both sanitizer modes
+agreed with the original loops on 1,050 generated cases and another
+464 cases for the earlier rewrites. The GCC 14 audits were clean after
+selecting macOS deployment target 15 to avoid the assembler warning.
+
+### Small running sums and sparse map batches
+
+Store group sums between −32,767 and 32,767 in two bytes while the map
+is private. A biased encoding distinguishes a real zero from an unused
+bucket. Widen before an outlier or an update outside that range. At the
+end, materialize ordinary Int values and presence bits in blocks of 64.
+Keep first insertion order even after a key is removed and put back.
+For widely spaced keys, fetch both halves of the first probe ahead of
+time and reuse the ordinary probe's empty slot when the map has room.
+
+In 21 rotating rounds on the M1 Max, the million-row case that had
+regressed 4% took 11.05 ms, against 32.61 ms with the rewrite disabled.
+At three million rows the two wide-range sums took 18.72 and 47.59 ms.
+The C versions took 24.41 and 51.43 ms. At ten million rows with sparse
+keys C led, 112.13 ms to Vu's 147.96. See the [complete comparisons and
+commands](bench/automatic/README.md).
+
+The initial layout experiments found that zeroing the full table and
+skipping order tracking still lost to C. Reserving twice the capacity
+hurt the three-million-row case. The smaller table keeps the original
+order. Boundary tests cover signed limits, late keys, map edits and
+overflow on the last partial batch. Both sanitizer configurations
+agreed with the reference on 464 generated combinations. The compiler
+reached a fixed point and 81 targeted tests passed.
+
+Integration with the new map prefetcher revealed that a consumer of
+already grouped records still planned fetches for its empty list. Keep
+type checking the consumer and skip its prefetch setup. Two generated
+code checks cover the interaction.
+
+A separate cache check found that `vu run -o name` could search PATH on
+a cold run and omit the output on a warm run. Always use the local path,
+copy out an independent file on hits, and verify the executable digest
+before reuse. Linux native cache keys now include ARM features and CPU
+part numbers. A repeated check found no discrepancy with a conflicting
+executable on PATH, altered output copies or damaged cache entries.
+
+### Reusing pure string results and reading fewer fields
+
+A loop can keep the result of a pure string helper until its arguments
+change. Results are computed on first use. Immediate readers can borrow
+the result and retained strings get a copy. A variable changed through
+a reference prevents reuse. The compiler also recognizes comparisons of
+case-mapped strings, short literal classifiers, bounded split fields,
+scratch buffers and an early page of a stable sort. A search starting
+at a byte offset can test up to 1,024 starts with a vector filter before
+returning to the ordinary substring search.
+
+In 21 alternating runs on an M1 Max, reading two log fields took 5.58 ms
+after the change and 18.61 ms before. Repeated project name normalization
+went from 12.88 to 4.36 ms. Reusing a scratch list changed 53.59 to 52.33 ms.
+See [the workloads and single-worker comparisons](bench/automatic/README.md).
+A separate Mosaic test compared all responses byte for byte. Its seven
+searches went from 10.42 to 7.35 ms. Filesystem scan times varied widely.
+
+Quick builds can use clang for the built-in thread pool. Large GCC debug
+builds group small modules together. GCC can prepare a shared header for
+a cold split build. The fallback still compiles each part with the header
+as text. The vgolint debug build on this Mac took 26.04 s with GCC 14 and
+11.11 s with the default clang. Their help output matched. Constant Int
+negations and in-range literal shifts no longer carry an unnecessary panic
+location. This also keeps object files reusable after an unrelated edit.
+
+The first checks found that a compact split still scanned every field.
+A short-search prototype regressed on repeated bytes. Bound the search
+and keep the older algorithm for uninformative samples. A first Mosaic
+run showed slower filtering and noisy scan times, so the search work was
+measured separately. A trial GCC header build on macOS needed compile-only
+mode. GCC also needed the C thread-local path on Apple silicon.
+
+The first CI run found that the tuning test discarded the gate wrapper's
+compiler path and that a line edit rebuilt five compiler parts. Preserve
+the path and omit redundant arithmetic checks. Three successive edits
+rebuilt 3, 1 and 2 parts, with identical generated C. Changing hash weights
+did not improve keyword lookup. Inlining small leaf classifiers did.
+
+The final focused round found no mismatches in its tests (7300-7381 here) against the
+previous compiler and the disabled rewrites, including sanitizer runs
+with both allocators. GCC 14 audited their C. Checked callback linkage
+across split builds with clang and GCC. The local command-line run passed
+94 checks. Its Linux static ELF test requires a Linux linker and failed on
+this Mac with both compiler revisions.
+
+### Streaming record producers
+
+A fresh list of numeric records consumed only by a small sorted prefix,
+a distinct count or grouped sums can now disappear during production.
+A bounded heap preserves ties, and grouped updates keep first insertion
+order. A set used only for its length can count a bitmap and partition
+wide keys. The checked sum still fails after the producer completes.
+See [the measurements](bench/automatic/README.md) for commands,
+compiler choices, and cases where C is faster.
+
+On arm64 macOS, 11 rounds of the three original 3M-row, 1,000-key
+programs gave 7, 8 and 11 ms for top 100, distinct and grouped sums.
+The fastest Rust variants measured 16, 18 and 19 ms, and hand-tuned C
+14, 15 and 15 ms. The 1M-row grouped sum with 2M possible keys previously
+lost about 4%. In 21 alternating runs it took 14.16 ms here, 33.75 ms
+with the rewrites disabled and 16.11 ms in C. At 3M rows with 2M keys
+C still led for grouped sums in both distributions.
+
+The first round missed a named sort key. Grouping sparse inputs into an
+ordinary map was slower on large tables. Added bounded presizing, batched
+prefetch and a count-only partition path.
+
+The final round found no discrepancy in its tests (7300-7381 here) or 464 generated
+size, ordering and key combinations compared with the rewrite disabled,
+including both address-sanitized builds. GCC 14 audited the generated C.
 
 ## Carved slabs handed out while in use
 

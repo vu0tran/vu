@@ -1,0 +1,90 @@
+# Small kernels from request handlers, diagnostics and a file browser.
+# Each returns a checksum, including order where that is observable.
+
+fn header(line: Str, wanted: Str) -> Bool:
+  let end = line.find(":")
+  return end > 0 and line[0..end].lower() == wanted
+
+fn log_entry(line: Str) -> Int:
+  let fields = line.split("|")
+  if fields.len < 3: return 0
+  return fields[0].len + 3 * fields[2].len
+
+fn token(s: Str) -> Int:
+  if s in ["while", "for", "break", "continue", "loop", "return"]: return 1
+  if s in ["if", "else", "switch", "case", "default", "match"]: return 2
+  if s in ["class", "struct", "enum", "type", "interface", "fn"]: return 3
+  if s in ["let", "var", "static", "const", "global", "export"]: return 4
+  if s in ["try", "throw", "catch", "finally", "panic", "fail"]: return 5
+  if s in ["import", "from", "module", "package", "include", "use"]: return 6
+  return 0
+
+fn project_key(name: Str) -> Str:
+  return name.lower().replace("-", "_")
+
+fn requests(test: Int, n: Int, project: Str) -> Int:
+  let headers = ["Content-Type: text/html", "X-Request-ID: f2", "Accept: */*", "content-TYPE: application/json", "Connection: close", "Host: local", "malformed", "CONTENT-TYPE: text/plain"]
+  let records = ["GET|/|200|129B|10ms|127.0.0.1|edge|ok|gzip|A12|req|v1|no-cache|html",
+                 "POST|/api|201|0B|3ms|10.0.0.1|local|ok|raw|B32|req|v2|cached|json",
+                 "HEAD||304|0B|0s|10.0.0.2|edge|hit|raw|C9|req|v1|hit|html", "bad"]
+  let words = ["else", "while", "id", "catch", "run", "match", "let", "case", "module", "struct", "private", "entry", "package", "static", "finally", "interface"]
+  let keys = ["build_log", "web_controller", "main_screen", "mosaic_view", "user_id", "mosaic_view", "items", "server"]
+  var total = 0
+  if test == 1:
+    for i in 0..n:
+      if header(headers[i % headers.len], "content-type"): total += i % 31
+  if test == 2:
+    for i in 0..n: total += log_entry(records[i % records.len])
+  if test == 3:
+    for i in 0..n: total += token(words[i % words.len])
+  if test == 4:
+    for i in 0..n:
+      if keys[i % keys.len] == project_key(project): total += i % 31
+  return total
+
+fn scratch(n: Int) -> Int:
+  var total = 0
+  for pass in 0..n:
+    let size = 64 + (total + pass) % 193
+    var scores = [0.5] * size
+    for j in 1..size:
+      scores[j] += scores[j-1] + float((j + pass) % 7)
+    total += int(scores[size-1])
+  return total
+
+type Hit:
+  score, number: Int
+
+fn page(offset: Int, seed: Int) -> Int:
+  var hits: [Hit] = []
+  for i in 0..50000: hits.push(Hit((i * 3727 + seed) % 10429, i))
+  hits.sort(key: fn(h) => h.score)
+  var sum = hits.len
+  for j in offset..min(offset + 50, hits.len): sum += (j + 1) * hits[j].number
+  return sum
+
+# Search paths already normalized at indexing time. A query that starts
+# with a dot can include hidden entries.
+fn show_hidden(query: Str) -> Bool:
+  return query.find(".") == 0
+
+fn search_paths(query: Str, n: Int) -> Int:
+  let paths = ["src/mosaic-view/window.vu", "test/index.vu", ".cache/mosaic-view", "server/routes.vu",
+               "mosaic-view/preview.png", "mosaic/model.vu", "mosaic-view.vu", "docs/setup.md"]
+  var total = 0
+  for i in 0..n:
+    let path = paths[i % paths.len]
+    if not show_hidden(query) and path.startswith("."): continue
+    if path.find(query.lower()) >= 0: total += i % 31
+  return total
+
+fn main():
+  let test = arg(1, 1)
+  let n = arg(2, 10)
+  var total = 0
+  if test <= 4: total = requests(test, n, args()[3])
+  if test == 5: total = scratch(n)
+  if test == 6:
+    for j in 0..n: total += page(j % 10 * 50, j * 7)
+  if test == 7: total = search_paths(args()[3], n)
+  print("{total}")
