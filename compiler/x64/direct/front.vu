@@ -1,9 +1,14 @@
-# Output the checked tree in pre-order. Text fields are hex-encoded so any
+fn count_ids(n: Node, var seen: {Int: Int}):
+  seen[n.id] = seen.get(n.id, 0) + 1
+  for kid in n.kids: count_ids(kid, &seen)
+
+# Output the checked tree in pre-order. The last number says what's proven of a node: 1, its result fits
+# in an Int; 2, its index is in range. Text fields are hex-encoded so any
 # byte string including newlines can be represented without quoting.
-fn tree_line(n: Node, types: {Int: Str}, var buf: Str):
+fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, var buf: Str):
   let t = types.get(n.id, "")
-  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {n.op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(n.names).hex() + "\n"
-  for kid in n.kids: tree_line(kid, types, &buf)
+  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {n.op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(n.names).hex() + " {sure.get(n.id, 0)}\n"
+  for kid in n.kids: tree_line(kid, types, sure, &buf)
 
 fn main(fs: Fs, os: Os) throws:
   let av = args()
@@ -25,7 +30,16 @@ fn main(fs: Fs, os: Os) throws:
   # rewrite's own estimate, made for C, is too careful. (VU_X64_SOA=auto keeps to it, 0 turns it off.)
   let how = os.env("VU_X64_SOA")
   let unused = compile_source(fs, ctx, src, &par_used, &links, &ext, std_dir(os), [], {}, false, &rep, how != "0", "" if how == "auto" else "full", false, "", true, false, false, false, true, true, false, false, os, false, false, false, 0.0, IncOpts({}, "", "", ""), &items, &tables)
+  # (a node that's in the program twice stands for two places, and one in a generic function for several)
+  var seen: {Int: Int} = {}
+  for it in items:
+    count_ids(it, &seen)
+    if it.k == "fn" and it.names.len > 0: count_ids(it, &seen)
+  var sure: {Int: Int} = {}
+  if os.env("VU_X64_FITS") != "0":
+    for id, x in tables[0].fits:
+      if (x == 1 or x == 2) and seen.get(id, 0) == 1: sure[id] = 3 - x
   for it in items:
     var buf = ""
-    tree_line(it, tables[0].ety, &buf)
+    tree_line(it, tables[0].ety, sure, &buf)
     write(buf)

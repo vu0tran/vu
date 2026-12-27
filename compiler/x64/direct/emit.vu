@@ -5,6 +5,7 @@ type N:
   line,id,num,prec: Int
   big,a,b: Bool
   c: [N]
+  fits: Bool = false   # the checker proved that the result fits in an Int
 
 # Checked tree fields are emitted in exactly this order by front.vu.
 fn dec(s: Str) -> Str:
@@ -24,8 +25,8 @@ fn parse(src: Str, var pos: Int) -> N:
     let child = parse(src, &pos)
     kids.push(child)
   # (uindex: an element the front end knows is there. It's an index whose bounds aren't tested)
-  let sure = p[1] == "uindex"
-  return N("index" if sure else p[1] + "",dec(p[4]),dec(p[5]),"u" if sure else dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids)
+  let sure = p[1] == "uindex" or (p[1] == "index" and p[17] == "2")
+  return N("index" if sure else p[1] + "",dec(p[4]),dec(p[5]),"u" if sure else dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids,p[17]=="1")
 
 type Info:
   items: [N] = []
@@ -469,7 +470,7 @@ fn bases(g:Info,b:B,e:N,var out:[N],var keys:[Str]):
 fn copy_path(e:N)->N:
   var kids:[N]=[]
   for x in e.c: kids.push(copy_path(x))
-  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids)
+  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids,e.fits)
 
 # In front of a loop: drops what its body may change, and loads the lengths and storage of the lists
 # it leaves alone. A row whose index is out of bounds gives an empty list here: the loop's own access
@@ -1846,7 +1847,7 @@ fn counted(g:Info,var b:B,e:N)->Bool:
   if c.k=="call" and c.c[0].k=="name" and lookup(b,c.c[0].n)>=0 and b.locals[lookup(b,c.c[0].n)].lam>=0: expr(g,&b,c)
   elif flat(g,b,c,true) and count_nodes(c)<=20: flat_value(g,&b,c)
   else: return false
-  let more="o" if spills(g,b,x.o[0..1],span_of(g,b,x.c[0],false),Span(0,1)) else ""
+  let more="o" if not x.fits and spills(g,b,x.o[0..1],span_of(g,b,x.c[0],false),Span(0,1)) else ""
   b.code+=" {"add" if x.o=="+=" else "sub"}{more} %rax,{slot}\n"
   let p=path(g,b,x.c[0],true)
   kill(&b,p,false)
@@ -1929,6 +1930,7 @@ fn spills(g:Info,b:B,o:Str,x,y:Span)->Bool:
   return false
 
 fn checked(g:Info,b:B,e:N)->Bool:
+  if e.fits: return false
   if e.c.len<2 or not (e.o in ["+","-","*","/","%"]) or (typ(g,b,e) if e.t=="" else e.t+"")!="Int": return false
   return spills(g,b,e.o,span_of(g,b,e.c[0],false),span_of(g,b,e.c[1],false))
 
@@ -3446,7 +3448,7 @@ fn assign(g:Info,var b:B,e:N):
       let slot=b.locals[at].slot+"" if at>=0 and not b.locals[at].ref else ""
       if slot!="" and (e.o=="=" or ((e.o=="+=" or e.o=="-=") and t=="Int")):
         let v=scalar(g,b,rhs)
-        let more="o" if e.o!="=" and spills(g,b,e.o[0..1],span_of(g,b,lhs,false),span_of(g,b,rhs,false)) else ""
+        let more="o" if e.o!="=" and not e.fits and spills(g,b,e.o[0..1],span_of(g,b,lhs,false),span_of(g,b,rhs,false)) else ""
         if v.startswith("$") and e.o!="=":
           let ins="addq" if e.o=="+=" else "subq"
           b.code+=" {ins}{more} {v},{slot}\n"
@@ -3472,7 +3474,7 @@ fn assign(g:Info,var b:B,e:N):
           return
         if t=="Int" or t=="Float":
           let y=argval(g,&b,rhs)
-          b.over=t=="Int" and spills(g,b,e.o[0..e.o.len-1],span_of(g,b,lhs,false),span_of(g,b,rhs,false))
+          b.over=t=="Int" and not e.fits and spills(g,b,e.o[0..e.o.len-1],span_of(g,b,lhs,false),span_of(g,b,rhs,false))
           binary(&b,e,e.o[0..e.o.len-1],t,t,slot,y)
           b.code+=" mov %rax,{slot}\n"
           return
@@ -3489,7 +3491,7 @@ fn assign(g:Info,var b:B,e:N):
         if e.o!="=":
           let old=argval(g,&b,lhs)
           let op="add" if e.o=="+=" else "sub"
-          b.code+=" mov {old},%rax\n {op}{"" if b.trusted else "o"} {v},%rax\n"
+          b.code+=" mov {old},%rax\n {op}{"" if b.trusted or e.fits else "o"} {v},%rax\n"
           narrow(&b,small)
           b.stored=save(&b)
         elif v.startswith("$") and not v.startswith("$."): b.stored=v+""
@@ -3542,7 +3544,7 @@ fn assign(g:Info,var b:B,e:N):
         let y = argval(g,&b,rhs)
         if t.startswith("["): call(&b,"Vdxappend",[x,y])
         else:
-          b.over=t=="Int" and spills(g,b,e.o[0..e.o.len-1],Span(),span_of(g,b,rhs,false))
+          b.over=t=="Int" and not e.fits and spills(g,b,e.o[0..e.o.len-1],Span(),span_of(g,b,rhs,false))
           binary(&b,e,e.o[0..e.o.len-1],t,t,x,y)
           if t=="Byte": b.code+=" cmp $255,%rax\n ja .Lbounds\n"
           narrow(&b,t)
