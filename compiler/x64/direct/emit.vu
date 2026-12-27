@@ -1601,6 +1601,11 @@ fn impure(e:N)->Bool:
 
 # e's value, taken now: a variable's own slot won't do when what runs next changes it.
 fn early(g:Info,var b:B,e:N,next:N)->Str:
+  if typ(g,b,e)=="Str" and is_place(b,e) and impure(next) and (root(e)=="" or changes(next,root(e))):
+    # (a text grows where it is)
+    expr(g,&b,e)
+    keep_value(g,&b,e)
+    return save(&b)
   if e.k=="name" and changes(next,e.n):
     expr(g,&b,e)
     return save(&b)
@@ -3022,6 +3027,14 @@ fn as_call(g:Info,e:N)->N:
   for i in 1..e.c.len: kids.push(copy_path(e.c[i]))
   return node("call","","",e.t,e,kids)
 
+# Whether an argument of the call e, from the one at `from`, may change x, which is evaluated before it.
+fn changed_later(g:Info,b:B,x:N,e:N,from:Int)->Bool:
+  if not is_place(b,x): return false
+  let name=root(x)
+  for i in from..e.c.len:
+    if impure(e.c[i]) and (name=="" or changes(e.c[i],name)): return true
+  return false
+
 fn invoke1(g:Info,var b:B,e:N):
   let peek=b.peek
   b.peek=false
@@ -3041,7 +3054,12 @@ fn invoke1(g:Info,var b:B,e:N):
   var dest = ""
   if method and not h.t.startswith("<"):
     t = typ(g,b,h.c[0])
-    let recv = argval(g,&b,h.c[0])
+    var recv = argval(g,&b,h.c[0])
+    if t=="Str" and not recv.startswith("$") and changed_later(g,b,h.c[0],e,1):
+      # (s.f(change(&s)): s as it was before)
+      b.code+=" mov {recv},%rax\n"
+      keep_value(g,&b,h.c[0])
+      recv=save(&b)
     p.push(recv)
   elif not method and lookup(b,n)>=0 and b.locals[lookup(b,n)].lam>=0:
     melt_call(g,&b,e,"",false)
@@ -3115,6 +3133,7 @@ fn invoke1(g:Info,var b:B,e:N):
       if scalar(g,b,key)=="" or key.k=="name":
         let of=typ(g,b,key)
         expr(g,&b,key)
+        if of=="Str" and changed_later(g,b,key,e,2): keep_value(g,&b,key)
         let name=newlabel(&b)
         let kept=bind(&b,name,of,false)
         key=node("name",name,"",of,e,[])
@@ -3163,6 +3182,8 @@ fn invoke1(g:Info,var b:B,e:N):
     if (a.k!="call" and plain(g,typ(g,b,a))) or (is_place(b,a) and mixes(g,typ(g,b,a),a)):
       for j in i+1..e.c.len:
         if impure(e.c[j]): later=true
+    # (a text grows where it is: what it was needs a place of its own)
+    if (typ(g,b,a)=="Str" or typ(g,b,a)=="Str?") and changed_later(g,b,a,e,i+1): later=true
     if (next or later) and not v.startswith("$"):
       b.code+=" mov {v},%rax\n"
       if later: keep_value(g,&b,a)

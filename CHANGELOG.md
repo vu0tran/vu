@@ -69,6 +69,13 @@ variables first, 142 of them with sanitizers too; 27 more are refused at compile
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
+## Direct backend: what an argument was before the next one changes it
+
+`s.center(grow(&s).len)`, `t.replace(s, grow(&s))`, `m.get(s, grow(&s))` and `s == grow(&s)` read `s` after `grow`
+had changed it when they were built by the direct backend: a text that has room grows where it is, and only its
+address was kept. It now keeps the text as it was (arguments are evaluated in the order written, SPEC). Found by main's
+test 7414. 99 forms, each with a text that has room, are in `cases/args_in_order.vu`; all give what vuc's own build gives.
+
 ## Direct backend: a function named like a built-in method
 
 With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
