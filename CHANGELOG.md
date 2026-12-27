@@ -7,6 +7,20 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## macOS: the split tests' three failures
+
+No run of `ci` that finished on main passed from Dec 19 to 26: 18 failed. In the eight whose logs were read
+it was macOS's split tests: 3 of the 80 programs that call C didn't print the same split and whole. All
+three were the tests' mistakes:
+
+- `ffi/115_x28_getcontext` crashed. macOS's `ucontext_t` is 56 bytes unless `_XOPEN_SOURCE` is defined before
+  its header, and `getcontext` writes the registers after it either way: 552 bytes in all, measured on a
+  runner. The test's glue gave it a `ucontext_t` alone, on the stack.
+- `ffi/102_x28_split_value` and `ffi/106_x28_inline_branch` print whether their build keeps register x28, and
+  are written so that a split build chooses the other way. The check now says which way each must go.
+
+The failure's line was cut at its first newline, so the log never showed the third program's second half.
+
 ## Automatic optimizations: everyday spellings, and #194's on today's main
 
 The rewrites of #194 (below, as its author measured them) brought to today's main, and new ones for

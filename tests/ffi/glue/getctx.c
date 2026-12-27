@@ -14,7 +14,10 @@ static int64_t gc_mode(void) {
 #endif
 }
 static int64_t gc_run(int64_t k) {
-    ucontext_t uc;
-    if (getcontext(&uc) != 0) return -1;
+    /* (macOS's ucontext_t is 56 bytes unless _XOPEN_SOURCE was defined before its header, and getcontext
+       writes the registers after it either way, some 500 bytes: with a ucontext_t alone it wrote over
+       the stack, and quick builds crashed) */
+    union { ucontext_t uc; char room[8192]; } u;
+    if (getcontext(&u.uc) != 0) return -1;
     return k;
 }
