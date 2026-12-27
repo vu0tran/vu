@@ -29,7 +29,8 @@ missing, so what it printed or where it stops was lost; `f().get(k, d)` called `
 `xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
 
 And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
-was expanded, so a later change of the element changed `d`.
+was expanded, so a later change of the element changed `d`; and `if var x = s.a: x += f(x)` on a number that may be
+nil lost what it wrote.
 
 ## CI: a merge asks for the whole gate itself
 
