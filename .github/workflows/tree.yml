@@ -10,12 +10,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - {name: macOS APFS, os: macos-15}
+          - {name: Linux ext4, os: ubuntu-24.04}
+          - {name: Linux btrfs, os: ubuntu-24.04, disk: btrfs}
+          - {name: Linux XFS, os: ubuntu-24.04, disk: xfs}
+          - {name: Linux ARM64 btrfs, os: ubuntu-24.04-arm, disk: btrfs}
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - name: build
         run: ./vu build tree/tree.vu -o tree/tree
+      - name: disks that share blocks
+        if: matrix.disk
+        run: |
+          which mkfs.btrfs mkfs.xfs || { sudo apt-get update; sudo apt-get install -y btrfs-progs xfsprogs; }
+          for d in big:8G small:320M; do
+            truncate -s "${d#*:}" "$RUNNER_TEMP/${d%:*}.img"
+            mkfs.${{ matrix.disk }} "$RUNNER_TEMP/${d%:*}.img"
+            sudo mkdir "/mnt/${d%:*}"
+            sudo mount -o loop "$RUNNER_TEMP/${d%:*}.img" "/mnt/${d%:*}"
+            sudo chown "$USER" "/mnt/${d%:*}"
+          done
+          mkdir "$RUNNER_TEMP/other"
+          echo "TMPDIR=/mnt/big" >> "$GITHUB_ENV"
+          echo "TREE_SMALL_DISK=/mnt/small" >> "$GITHUB_ENV"
+          echo "TREE_OTHER_DISK=$RUNNER_TEMP/other" >> "$GITHUB_ENV"
       - name: test
-        run: python3 tree/tests/test.py tree/tree
+        run: python3 tree/tests/test.py tree/tree --big

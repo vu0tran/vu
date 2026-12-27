@@ -23,6 +23,8 @@
 #define MTIME(s) ((s).st_mtimespec)
 #define CTIME(s) ((s).st_ctimespec)
 #else
+#include <linux/fiemap.h>
+#include <linux/fs.h>
 #include <sys/ioctl.h>
 #define T_FICLONE _IOW(0x94, 9, int)
 #define MTIME(s) ((s).st_mtim)
@@ -218,23 +220,34 @@ static bool names_in(const vu_str *dir, vu_str *out, vu_str *err) {
 
 /* lstat of many paths under a folder, ten numbers each: whether it is there, mode, size, mtime (s, ns),
    ctime (s, ns), device, inode, user and group in one. */
-static void stats_of(const vu_str *root, const vu_str *paths, int64_t *out, int64_t room) {
-    char at[8192]; size_t n = root->len; int64_t i = 0;
-    if (n + 2 > sizeof at) return;
-    memcpy(at, root->data, n); if (n) at[n++] = '/';
-    const char *p = paths->data, *end = p + paths->len;
-    for (; p < end && i + 10 <= room; i += 10) {
-        const char *z = memchr(p, 0, end - p); if (!z) z = end;
-        struct stat s; out[i] = 0;
-        if (n + (z - p) < sizeof at) {
-            memcpy(at + n, p, z - p); at[n + (z - p)] = 0;
-            if (!lstat(n ? at : "/", &s)) {
-                int64_t v[10] = {1, s.st_mode, s.st_size, MTIME(s).tv_sec, MTIME(s).tv_nsec, CTIME(s).tv_sec, CTIME(s).tv_nsec, (int64_t)s.st_dev, (int64_t)s.st_ino, ((int64_t)s.st_uid << 32) | (uint32_t)s.st_gid};
-                memcpy(out + i, v, sizeof v);
-            }
+typedef struct { const vu_str *root; const char **names; int64_t *out, n; _Atomic int64_t *next; pthread_t id; } t_stats;
+static void *t_stat_some(void *arg) {
+    t_stats *me = arg; char at[8192]; size_t n = me->root->len;
+    if (n + 2 > sizeof at) return NULL;
+    memcpy(at, me->root->data, n); if (n) at[n++] = '/';
+    enum { AT_ONCE = 64 };
+    for (int64_t from; (from = atomic_fetch_add(me->next, AT_ONCE)) < me->n; )
+        for (int64_t i = from; i < from + AT_ONCE && i < me->n; i++) {
+            const char *p = me->names[i]; size_t k = me->names[i + 1] - p - 1; struct stat s;
+            if (n + k >= sizeof at) continue;
+            memcpy(at + n, p, k); at[n + k] = 0;
+            if (lstat(n ? at : "/", &s)) continue;
+            int64_t v[10] = {1, s.st_mode, s.st_size, MTIME(s).tv_sec, MTIME(s).tv_nsec, CTIME(s).tv_sec, CTIME(s).tv_nsec, (int64_t)s.st_dev, (int64_t)s.st_ino, ((int64_t)s.st_uid << 32) | (uint32_t)s.st_gid};
+            memcpy(me->out + i * 10, v, sizeof v);
         }
-        p = z + 1;
-    }
+    return NULL;
+}
+static void stats_of(const vu_str *root, const vu_str *paths, int64_t *out, int64_t room) {
+    enum { MOST = 8 }; t_stats all[MOST]; _Atomic int64_t next = 0; int64_t n = 0; int m = 1;
+    const char *end = paths->data + paths->len, **names = malloc((room / 10 + 1) * sizeof *names);
+    memset(out, 0, room * sizeof *out);
+    if (!names) return;
+    for (const char *p = paths->data, *z; p < end && n < room / 10; p = z + 1) { z = memchr(p, 0, end - p); if (!z) break; names[n++] = p; names[n] = z + 1; }
+    for (int i = 0; i < MOST; i++) all[i] = (t_stats){.root = root, .names = names, .out = out, .n = n, .next = &next};
+    while (n > 1000 && m < MOST && !pthread_create(&all[m].id, NULL, t_stat_some, &all[m])) m++;
+    t_stat_some(&all[0]);
+    for (int i = 1; i < m; i++) pthread_join(all[i].id, NULL);
+    free(names);
 }
 
 /* Whether a name is one of those asked for: "x" exactly, "x*" by its start, "*x" by its end; each ended by a zero byte. */
@@ -362,18 +375,38 @@ static void t_below(t_walk *w, char *path, size_t skip) {
     free(q.dirs);
 }
 #else
+/* The bytes of a file that it shares with no other, by its extents; all it takes where the disk doesn't tell. */
+static int64_t t_own(const char *path, const struct stat *s) {
+    int64_t own = 0, all = s->st_blocks * 512; uint64_t at = 0; bool last = false;
+    union { struct fiemap map; char room[sizeof(struct fiemap) + 64 * sizeof(struct fiemap_extent)]; } u;
+    int d = S_ISREG(s->st_mode) && all ? open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
+    if (d < 0) return all;
+    while (!last) {
+        memset(&u, 0, sizeof u); u.map.fm_start = at; u.map.fm_length = FIEMAP_MAX_OFFSET - at; u.map.fm_extent_count = 64;
+        if (ioctl(d, FS_IOC_FIEMAP, &u.map)) { own = all; break; }
+        if (!u.map.fm_mapped_extents) break;
+        for (uint32_t i = 0; i < u.map.fm_mapped_extents; i++) {
+            struct fiemap_extent *e = &u.map.fm_extents[i];
+            if (!(e->fe_flags & FIEMAP_EXTENT_SHARED)) own += e->fe_length;
+            at = e->fe_logical + e->fe_length; last = e->fe_flags & FIEMAP_EXTENT_LAST;
+        }
+    }
+    close(d); return own;
+}
 static void t_below(t_walk *w, char *path, size_t skip) {
     char *roots[] = {path, NULL}; FTSENT *f;
     FTS *t = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
-    while (t && (f = fts_read(t))) {
-        if (f->fts_info == FTS_DNR || f->fts_info == FTS_ERR || (f->fts_info == FTS_D && f->fts_statp->st_dev != w->disk)) w->blind++;
+    if (!t) w->blind++;
+    while (t && (errno = 0, f = fts_read(t))) {
+        if (f->fts_info == FTS_NS) { w->blind += f->fts_errno != ENOENT; continue; }
+        if (f->fts_info == FTS_DNR || f->fts_info == FTS_ERR || f->fts_info == FTS_DC || (f->fts_info == FTS_D && f->fts_statp->st_dev != w->disk)) w->blind++;
         if (f->fts_level == 0 || f->fts_info == FTS_DP || !f->fts_statp) continue;
         if ((w->files & 255) == 0 && t_now() > w->end) { w->late = true; break; }
         if (f->fts_info == FTS_D && t_skipped(w, f->fts_path + skip)) { fts_set(t, f, FTS_SKIP); continue; }
         struct stat *s = f->fts_statp;
-        /* What a file shares with others isn't asked here: `own` is all it takes. */
-        t_see(w, (t_seen){t_kind(s->st_mode), f->fts_path, f->fts_name, T_NS(MTIME(*s)), T_NS(CTIME(*s)), s->st_size, s->st_blocks * 512, s->st_blocks * 512, (int64_t)s->st_ino}, skip);
+        t_see(w, (t_seen){t_kind(s->st_mode), f->fts_path, f->fts_name, T_NS(MTIME(*s)), T_NS(CTIME(*s)), s->st_size, w->sizes ? t_own(f->fts_path, s) : 0, s->st_blocks * 512, (int64_t)s->st_ino}, skip);
     }
+    if (t && errno && !w->late) w->blind++;      /* the list broke off: what is missing isn't known */
     if (t) fts_close(t);
 }
 #endif
@@ -396,6 +429,8 @@ static vu_str walk_under(const vu_str *root, const vu_str *skip, const vu_str *a
 #ifdef __APPLE__
                 struct attrlist al = {ATTR_BIT_MAP_COUNT, 0, 0, 0, 0, 0, ATTR_CMNEXT_PRIVATESIZE}; struct { uint32_t n; off_t own; } __attribute__((packed)) a;
                 if (!getattrlist(path, &al, &a, sizeof a, FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)) own = a.own;
+#else
+                own = t_own(path, &s);
 #endif
                 t_see(&w, (t_seen){t_kind(s.st_mode), path, name, T_NS(MTIME(s)), T_NS(CTIME(s)), s.st_size, own, s.st_blocks * 512, (int64_t)s.st_ino}, root->len);
             }

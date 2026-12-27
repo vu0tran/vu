@@ -140,6 +140,11 @@ fn run(ffi: Ffi, argv: [Str]) -> Str throws:
 fn git(ffi: Ffi, dir: Str, argv: [Str]) -> Str throws:
   return run_command(ffi, list(["git", "-C", dir]) + list(argv), "")?
 
+fn joined(a: [Str], b: [Str]) -> [Str]:
+  var out = [x + "" for x in a]
+  for x in b: out.push(x + "")
+  return out
+
 type Said:
   ok: Bool
   text: Str           # what it wrote, or why it failed

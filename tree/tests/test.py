@@ -4,7 +4,11 @@
     tests/test.py PROGRAM [NAME ...]        only the tests whose names hold NAME
     tests/test.py PROGRAM --big             also the slow ones (100,000 files, a full disk on a disk image)
 
-Nothing outside of that folder is touched. The rule behind most of them: no byte anybody wrote is ever lost.
+Most tests of clones need a disk that can share blocks (APFS, btrfs, XFS): elsewhere they are left out, and said to be.
+On Linux TREE_OTHER_DISK names a folder on another disk, and TREE_SMALL_DISK an empty one of about 300 MB that shares
+blocks: with them --big tries those cases too. macOS makes disk images of its own for that.
+
+Nothing outside of these folders is touched. The rule behind most of them: no byte anybody wrote is ever lost.
 """
 import hashlib, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -20,8 +24,18 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')}, 'HOM
 TESTS, BIGS = [], []
 
 
+def shares_blocks(at):
+    a, b = Path(at) / 'probe', Path(at) / 'probe2'; a.write_text('x' * 9000)
+    ok = subprocess.run(['cp', '-c', a, b] if MAC else ['cp', '--reflink=always', a, b], capture_output=True).returncode == 0
+    a.unlink(); b.unlink(missing_ok=True); return ok
+
+
+SHARES = shares_blocks(TOP)
+
+
 def test(f): TESTS.append(f); return f
 def big(f): BIGS.append(f); return f
+def clones(f): f.clones = True; return f
 
 
 def git(at, *a, ok=True):
@@ -44,9 +58,9 @@ def put(at, text='x'):
     return at
 
 
-def repo(name='app', files=None, ignore='node_modules/\nbuild/\ntarget/\n.env\nnotes.txt\n.venv/\n*.log\n'):
+def repo(name='app', files=None, ignore='node_modules/\nbuild/\ntarget/\n.env\nnotes.txt\n.venv/\n*.log\n', under=None):
     """A repository with a commit, whose files are older than its index, as they are in real life."""
-    at = TOP / test.now / name; at.mkdir(parents=True)
+    at = (under or TOP / test.now) / name; at.mkdir(parents=True)
     git(at, 'init', '-q', '-b', 'main')
     put(at / '.gitignore', ignore)
     for n, t in (files or {'a.txt': 'a\n', 'src/b.txt': 'b\n', 'src/deep/c.txt': 'c\n'}).items(): put(at / n, t)
@@ -80,7 +94,10 @@ def state(at):
 
 
 def private(at):
-    """Bytes of a file that no other file shares (APFS)."""
+    """Bytes of a file that no other file shares."""
+    if not MAC:
+        os.sync(); rows = [l.split(':') for l in subprocess.run(['filefrag', '-v', '-s', at], capture_output=True, text=True, check=True).stdout.splitlines() if re.match(r' *\d+:', l)]
+        return sum(int(x[3]) for x in rows if 'shared' not in x[-1]) * 4096
     import ctypes, struct
     class L(ctypes.Structure): _fields_ = [('n', ctypes.c_ushort), ('r', ctypes.c_ushort), *[(x, ctypes.c_uint32) for x in 'cvdfx']]
     b = ctypes.create_string_buffer(64)
@@ -99,6 +116,7 @@ def nothing_left(at):
 # ---- new ----
 
 @test
+@clones
 def new_plain():
     r = repo(); put(r / 'node_modules/x/index.js', 'js'); put(r / 'target/o.o', 'o' * 50000); before = state(r)
     w = new(r, 'one')
@@ -109,8 +127,8 @@ def new_plain():
 
 
 @test
+@clones
 def new_shares_blocks():
-    if not MAC: return
     r = repo(files={'big.bin': os.urandom(3_000_000).hex()}); put(r / 'target/big.o', os.urandom(4_000_000))
     w = new(r, 'one'); same(private(w / 'target/big.o'), 0); same(private(w / 'big.bin'), 0, 'tracked files are clones too')
     put(w / 'target/big.o', b'new'); same((r / 'target/big.o').stat().st_size, 4_000_000, 'the source keeps its own')
@@ -151,6 +169,7 @@ def new_overlooked_files():
 
 
 @test
+@clones
 def new_other_commit():
     r = repo(); put(r / 'a.txt', 'second\n'); put(r / 'only-new.txt', 'n'); os.unlink(r / 'src/b.txt'); old(r, 50); git(r, 'add', '-A'); git(r, 'commit', '-qm', 'second')
     put(r / 'target/x.o', 'o'); old(r, 40)
@@ -160,6 +179,7 @@ def new_other_commit():
 
 
 @test
+@clones
 def new_secrets():
     r = repo(ignore='.env\n.env.*\nconfig/\nnode_modules/\n*.pem\n')
     for n in ('.env', '.env.local', 'my.pem', 'config/.env', 'config/plain.txt', 'node_modules/tls/test.pem'): put(r / n, 'KEY=1')
@@ -172,6 +192,7 @@ def new_secrets():
 
 
 @test
+@clones
 def new_config():
     r = repo(); put(r / '.treeconfig', '# ours\nleave build\nbring build/keep/this\nshare node_modules\npaths target/gen\n'); git(r, 'add', '-A'); git(r, 'commit', '-qm', 'c')
     put(r / 'build/log/x', 'x'); put(r / 'build/keep/this/y', 'y'); put(r / 'build/keep/other', 'z'); put(r / 'node_modules/m/i.js', 'i'); put(r / 'target/gen/where', f'{r}/src {r}2/src -I{r}/inc /y{r}/z file://{r}')
@@ -184,6 +205,7 @@ def new_config():
 
 
 @test
+@clones
 def new_names():
     r = repo('my app'); w = new(r, 'with a space'); same(w.name, 'my app-with a space'); same(git(w, 'branch', '--show-current'), 'with-a-space'); clean(w)
     w = new(r, 'feature/x'); same(w.name, 'my app-feature-x'); same(git(w, 'branch', '--show-current'), 'feature/x'); clean(w)
@@ -204,6 +226,7 @@ def new_branch_exists():
 
 
 @test
+@clones
 def new_detached_and_like():
     r = repo(); put(r / 'target/x', 'main'); a = new(r, 'a'); put(a / 'target/x', 'of a'); put(a / 'a.txt', 'a2\n'); git(a, 'commit', '-qam', 'a2')
     w = new(r, 'b', '--detach'); same(git(w, 'branch', '--show-current'), ''); same((w / 'target/x').read_text(), 'main')
@@ -213,6 +236,7 @@ def new_detached_and_like():
 
 
 @test
+@clones
 def new_nested_worktrees():
     r = repo(ignore='trees/\nbuild/\n'); inner = r / 'trees/inner'; git(r, 'worktree', 'add', '-q', '-b', 'inner', str(inner)); put(inner / 'work.txt', 'work')
     other = repo('other'); git(other, 'worktree', 'add', '-q', '-b', 'z', str(r / 'build/deep/of-other')); put(r / 'build/deep/kept', 'k')
@@ -229,6 +253,7 @@ def new_submodule():
 
 
 @test
+@clones
 def new_links_and_odd_files():
     r = repo(); put(r / 'build/real', 'r'); os.symlink(r / 'build/real', r / 'build/abs'); os.symlink('real', r / 'build/rel'); os.symlink('/etc/hosts', r / 'build/out'); os.symlink(r / 'gone', r / 'build/broken'); os.symlink(r / '.env', r / 'build/secret'); put(r / '.env', 'k')
     os.mkfifo(r / 'build/pipe'); here = os.getcwd(); os.chdir(r / 'build'); s = socket.socket(socket.AF_UNIX); s.bind('sock'); os.chdir(here)
@@ -242,6 +267,7 @@ def new_links_and_odd_files():
 
 
 @test
+@clones
 def new_while_a_build_writes():
     r = repo(); put(r / 'target/done.o', 'done'); f = open(r / 'target/half.o', 'w'); f.write('half'); f.flush()
     o = tree(r, 'new', 'one'); f.close(); w = r.parent / 'app-one'
@@ -265,6 +291,7 @@ for i in itertools.count():
 
 
 @test
+@clones
 def new_two_at_once():
     r = repo()
     for i in range(500): put(r / f'node_modules/{i % 20}/{i}.js', str(i))
@@ -276,6 +303,7 @@ def new_two_at_once():
 
 
 @test
+@clones
 def new_cut_off():
     """Killed at any moment: the source is whole, the name can be had again, no half worktree looks like a whole one."""
     r = repo()
@@ -302,6 +330,7 @@ def new_from_odd_places():
 
 
 @test
+@clones
 def new_index_kinds():
     for v in ('2', '3', '4'):
         r = repo(f'v{v}'); git(r, 'update-index', '--index-version', v); put(r / 'target/x', 'x'); before = state(r); w = new(r, 'one'); clean(w); same(state(w), before, f'version {v}: nothing written anew')
@@ -314,6 +343,7 @@ def new_index_kinds():
 # ---- builds that name their folder ----
 
 @test
+@clones
 def paths_cmake():
     if not shutil.which('cmake'): return
     r = repo('cm', files={'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.10)\nproject(x C)\nadd_executable(x main.c a.c)\n', 'main.c': '#include <stdio.h>\nint a(void);int main(void){printf("%d",a());}', 'a.c': 'int a(void){return 1;}'})
@@ -327,6 +357,7 @@ def paths_cmake():
 
 
 @test
+@clones
 def paths_cargo():
     if not shutil.which('cargo'): return
     r = repo('rs', files={'Cargo.toml': '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n[workspace]\n', 'src/main.rs': 'mod m;fn main(){println!("{}",m::f())}', 'src/m.rs': 'pub fn f()->u32{7}'}, ignore='target/\nCargo.lock\n')
@@ -336,6 +367,7 @@ def paths_cargo():
 
 
 @test
+@clones
 def paths_venv():
     r = repo('py', files={'mod.py': 'x = 1\n'}); subprocess.run([sys.executable, '-m', 'venv', '--without-pip', '.venv'], cwd=r, check=True)
     lib = next((r / '.venv/lib').glob('python*/site-packages')); put(lib / 'app.pth', f'{r}\n'); put(r / '.venv/bin/tool', f'#!{r}/.venv/bin/python\nprint(1)\n')
@@ -346,6 +378,7 @@ def paths_venv():
 # ---- the prepared clone ----
 
 @test
+@clones
 def ready_follows_the_source():
     r = repo()
     for i in range(400): put(r / f'target/d{i % 9}/e{i % 5}/{i}.o', str(i))
@@ -371,6 +404,7 @@ def wait_for(r):
 
 
 @test
+@clones
 def ready_at_random():
     """Random changes in the source; the worktree made from the prepared clone must always equal one cloned anew."""
     import random
@@ -397,6 +431,7 @@ def ready_at_random():
 
 
 @test
+@clones
 def ready_two_takers():
     r = repo()
     for i in range(300): put(r / f'target/{i}', str(i))
@@ -497,8 +532,8 @@ def done_submodule():
 # ---- slim and list ----
 
 @test
+@clones
 def slim_equal():
-    if not MAC: return
     r = repo(); data = os.urandom(2_000_000); a = new(r, 'a'); b = new(r, 'b')
     put(a / 'target/x.o', data); put(b / 'target/x.o', data); put(b / 'target/again.o', data); put(b / 'target/near.o', data[:-1] + bytes([data[-1] ^ 1])); os.chmod(b / 'target/x.o', 0o751); old(b, 1000)
     before = state(a), state(b); o = tree(r, 'slim', 'a', 'b', '--equal').stdout; assert 'Nothing was changed' in o; same((state(a), state(b)), before)
@@ -508,8 +543,8 @@ def slim_equal():
 
 
 @test
+@clones
 def slim_leaves_used_folders():
-    if not MAC: return
     r = repo(); data = os.urandom(2_000_000); a = new(r, 'a'); b = new(r, 'b'); put(a / 'target/x.o', data); put(b / 'target/x.o', data); inode = (b / 'target/x.o').stat().st_ino, (a / 'target/x.o').stat().st_ino
     ps = [subprocess.Popen(['sleep', '100'], cwd=x) for x in (a, b)]
     try: time.sleep(.1); tree(r, 'slim', 'a', 'b', '--yes'); same(((b / 'target/x.o').stat().st_ino, (a / 'target/x.o').stat().st_ino), inode); assert (a / 'target').exists()
@@ -587,6 +622,7 @@ def done_cut_off():
 
 
 @test
+@clones
 def new_with_filters():
     """Files whose bytes on disk aren't the ones git keeps."""
     r = repo(files={'a.txt': 'a\n', 'x.up': 'loud\n', '.gitattributes': '*.up filter=up\n*.crlf text eol=crlf\n', 'w.crlf': 'one\ntwo\n'}); git(r, 'config', 'filter.up.clean', 'tr A-Z a-z'); git(r, 'config', 'filter.up.smudge', 'tr a-z A-Z')
@@ -606,10 +642,11 @@ def two_done_at_once():
         w = new(r, f'x{turn}'); ps = [subprocess.Popen([TREE, 'done', f'x{turn}', '--yes'], cwd=r, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(3)]; outs = [p.communicate()[0] for p in ps]
         assert sum(p.returncode == 0 for p in ps) <= 1 and all(p.returncode in (0, 1) for p in ps), outs
         if w.exists(): clean(w); tree(r, 'done', f'x{turn}', '--yes')  # each saw the others at work there
-        assert not w.exists(); nothing_left(r.parent); assert git(r, 'rev-parse', f'x{turn}'); assert f'x{turn}' not in git(r, 'worktree', 'list')
+        assert not w.exists(); nothing_left(r.parent); assert git(r, 'rev-parse', f'x{turn}'); assert f'/app-x{turn} ' not in git(r, 'worktree', 'list')
 
 
 @test
+@clones
 def patterns_for_what_is_inside():
     """build/* and **/gen/*.o: the folders themselves aren't ignored, only what is in them."""
     r = repo(ignore='build/*\n!build/keep\n**/gen/*.o\n*.tmp.d\n'); put(r / 'build/keep', 'k'); git(r, 'add', '-A'); git(r, 'commit', '-qm', 'k'); put(r / 'build/x.o', 'o'); put(r / 'build/deep/er/y.o', 'o'); put(r / 'src/gen/z.o', 'z'); put(r / 'lib/gen/z.o', 'z'); put(r / 'src/gen/not-ignored', 'n'); put(r / 'all/ignored/x.tmp.d', 'd')
@@ -618,6 +655,7 @@ def patterns_for_what_is_inside():
 
 
 @test
+@clones
 def ready_with_paths():
     """A prepared clone knows which texts name the source, and learns of new ones."""
     r = repo(); put(r / 'build/one/CMakeCache.txt', f'dir={r}\n'); put(r / 'build/one/a.txt', f'x {r}/a.txt'); put(r / 'build/one/b.txt', 'nothing'); put(r / 'build/one/sub/c.txt', 'nothing')
@@ -637,15 +675,16 @@ def done_deep_and_wide():
     o = os.getcwd()
     try:
         os.chdir(w / 'target')
-        for i in range(12): os.mkdir('n' * 200); os.chdir('n' * 200)
+        for i in range(24): os.mkdir('n' * 200); os.chdir('n' * 200)  # longer than any system's paths
         Path('notes.txt').write_text('mine')
     finally: os.chdir(o)
-    out = tree(r, 'done', 'one', '--yes', ok=None); deep = subprocess.run('cd target; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do cd n*; done; cat notes.txt', shell=True, cwd=w, capture_output=True, text=True).stdout if w.exists() else ''
+    out = tree(r, 'done', 'one', '--yes', ok=None); deep = subprocess.run('cd target; for i in $(seq 24); do cd n*; done; cat notes.txt', shell=True, cwd=w, capture_output=True, text=True).stdout if w.exists() else ''
     assert out.returncode and deep == 'mine' and "can't be read" in out.stdout, out.stdout + out.stderr
     subprocess.run(['rm', '-rf', 'target'], cwd=w); goes(r, 'one')
 
 
 @test
+@clones
 def ready_by_itself():
     """From 20,000 files on the next clone is prepared without being asked for, unless somebody said never."""
     r = repo(); spare = r.parent / '.app-ready'; new(r, 'small'); time.sleep(.5); assert not spare.exists(), 'a small project needs none'
@@ -673,15 +712,72 @@ def new_when_nothing_must_be_written():
     git(r, 'branch', 'side'); put(r / 'a.txt', 'more\n'); git(r, 'commit', '-qam', 'more'); time.sleep(1.1); git(r, 'status'); w = new(r, 'side'); clean(w); same((w / 'a.txt').read_text(), 'a\n'); same(git(w, 'rev-parse', 'HEAD'), git(r, 'rev-parse', 'side')); w = new(r, 'last'); clean(w); same((w / 'a.txt').read_text(), 'more\n'); goes(r, 'last')
 
 
+@test
+@clones
+def new_beside_a_big_unknown_folder():
+    """An untracked folder isn't cloned, so nothing in it is looked at, whatever git ignores there."""
+    r = repo(); put(r / 'target/x.o', 'x'); trace = r.parent / 'trace'
+    def visited(*a): trace.unlink(missing_ok=True); o = tree(r, 'new', *a, env={'GIT_TRACE2_EVENT': str(trace)}); return sum(int(x) for x in re.findall(r'"directories-visited","value":"(\d+)"', trace.read_text())), o.stderr
+    n0, before = visited('before')
+    for i in range(50_000): put(r / f'theirs/d{i // 100}/{i}.{"log" if i % 5 else "txt"}', 'x')
+    for n in ('theirs/.env', 'theirs/d1/.env', 'theirs/d2/node_modules/x/i.js', 'theirs/d3/key.pem', 'theirs/d4/target/y.o'): put(r / n, 'KEY=1')
+    git(r / 'theirs/d5', 'init', '-q')
+    n1, after = visited('after'); assert n1 <= n0 + 10, f'git looked into {n1} folders, {n0} before'
+    lines = lambda s: [l for l in s.splitlines() if 'ready in' not in l]; same([l for l in lines(after) if l not in lines(before)], ['  not brought, not saved in git: theirs'])
+    w = r.parent / 'app-after'; assert not (w / 'theirs').exists() and (w / 'target/x.o').exists(); clean(w)
+    n2, o = visited('secrets', '--secrets'); assert not (r.parent / 'app-secrets/theirs').exists() and '.env' not in o, o
+
+
+def on_a_disk_that_cannot_share(at):
+    """Sources written by git, everything else left out and named; with --copy all of it, in whole copies."""
+    r = repo(files={'a.txt': 'a\n', 'src/b.txt': 'b\n', 'src/deep/c.txt': 'c\n'}, ignore='node_modules/\nbuild/\ntarget/\n.env\n*.log\n')
+    put(r / 'node_modules/m/i.js', 'i'); os.symlink('m', r / 'node_modules/link'); put(r / 'target/x.o', 'o' * 9000); put(r / 'target/.env', 'KEY=1'); put(r / '.env', 'KEY=1'); put(r / 'some.log', 'log'); put(r / 'build/CMakeCache.txt', f'dir={r}/build\n'); put(r / 'mine.txt', 'mine')
+    old(r); os.chmod(r / 'target/x.o', 0o751); before = state(r); sources = {k: v[:2] for k, v in before.items() if k in ('a.txt', 'src/b.txt', 'src/deep/c.txt', '.gitignore')}; plain = lambda w: {k: v[:2] for k, v in state(w).items()}
+    o = tree(r, 'new', 'one', '--at', str(at / 'one')).stderr; w = at / 'one'; clean(w); same(plain(w), sources, 'the sources and nothing else')
+    named = ' '.join(l for l in o.splitlines() if "can't share blocks" in l and '--copy' in l)
+    for n in ('node_modules', 'target', 'build', 'some.log'): assert n in named, o
+    assert 'secrets: ' in o and '.env' in o and 'not saved in git: mine.txt' in o and 'brought along' not in o, o
+    o = tree(r, 'new', 'two', '--at', str(at / 'two'), '--copy').stderr; w = at / 'two'; clean(w); got = state(w)
+    for k, v in before.items():
+        if k in ('mine.txt', '.env', 'target/.env'): assert k not in got, k
+        elif k == 'build/CMakeCache.txt': same((w / k).read_text(), f'dir={w}/build\n')
+        elif k in sources: same(got[k][:2], v[:2], k)
+        elif v[0] == 'link': same(got[k], v, k)
+        else: same((*got[k][:2], got[k][2] // 10**9), (*v[:2], v[2] // 10**9), k)
+    assert 'brought along' in o and '.env' in o, o; same(set(got) - set(before), set())
+    w = Path(tree(r, 'new', 'three', '--at', str(at / 'three'), '--copy', '--secrets').stdout.strip()); same((w / '.env').read_text(), 'KEY=1'); same((w / 'target/.env').read_text(), 'KEY=1')
+    put(r / 'a.txt', 'two\n'); git(r, 'commit', '-qam', 'two'); w = Path(tree(r, 'new', 'four', '--at', str(at / 'four'), '--from', 'HEAD~1', '--copy').stdout.strip()); clean(w); same((w / 'a.txt').read_text(), 'a\n'); same((w / 'target/x.o').stat().st_size, 9000); same(state(r)['target/x.o'], before['target/x.o'])
+    put(at / 'two/idea.txt', 'idea'); tree(r, 'done', 'two', '--yes', ok=False); assert (at / 'two/idea.txt').exists()
+    for n in ('one', 'three', 'four'): tree(r, 'done', str(at / n), '--yes'); assert not (at / n).exists()
+    same(len(git(r, 'worktree', 'list').splitlines()), 2); nothing_left(at)
+    return r
+
+
+@test
+def without_shared_blocks():
+    if SHARES: return print('   this disk shares blocks: see other_disk')
+    at = TOP / test.now / 'at'; at.mkdir(); r = on_a_disk_that_cannot_share(at); assert "can't share blocks" in tree(r, 'ready', ok=False).stderr; same([n for n in os.listdir(r.parent) if 'ready' in n], [])
+
+
 # ---- slow ones ----
+
+def made_disk(name, size, kind):
+    """An empty folder on a disk of its own, or None where nobody gave one."""
+    if not MAC: at = os.environ.get({'small': 'TREE_SMALL_DISK', 'other': 'TREE_OTHER_DISK'}[name]); return Path(at).resolve() if at else print(f'   no {name} disk was given')
+    img = TOP / f'{name}.sparseimage'; at = TOP / name; at.mkdir()
+    subprocess.run(['hdiutil', 'create', '-size', size, '-type', 'SPARSE', '-fs', kind, '-volname', f'tree{name}', str(img)], check=True, capture_output=True); subprocess.run(['hdiutil', 'attach', str(img), '-nobrowse', '-mountpoint', str(at)], check=True, capture_output=True)
+    return at
+
+
+def give_back(at):
+    if MAC: subprocess.run(['hdiutil', 'detach', str(at), '-force'], capture_output=True)
 
 @big
 def full_disk():
-    if not MAC: return
-    img = TOP / 'small.sparseimage'; at = TOP / 'small'; at.mkdir()
-    subprocess.run(['hdiutil', 'create', '-size', '140m', '-type', 'SPARSE', '-fs', 'APFS', '-volname', 'treesmall', str(img)], check=True, capture_output=True); subprocess.run(['hdiutil', 'attach', str(img), '-nobrowse', '-mountpoint', str(at)], check=True, capture_output=True)
+    at = made_disk('small', '140m', 'APFS')
+    if not at: return
     try:
-        keep = test.now; test.now = 'small'; r = repo(); test.now = keep
+        r = repo(under=at)
         for i in range(20000): put(r / f'node_modules/{i // 100}/{i}', 'x')
         put(r / 'a.txt', 'second'); git(r, 'commit', '-qam', 's'); before = state(r); refs = git(r, 'show-ref')
         with open(at / 'fill', 'wb') as f:
@@ -693,21 +789,19 @@ def full_disk():
             if o.returncode: break
             clean(at / f'app-n{i}')
         assert o.returncode, 'the disk never got full'; assert 'full' in o.stderr or 'space' in o.stderr, o.stderr; assert not (at / f'app-n{i}').exists(); same(state(r), before); assert f'n{i}' not in git(r, 'branch'); nothing_left(at)
-    finally: subprocess.run(['hdiutil', 'detach', str(at), '-force'], capture_output=True)
+    finally: give_back(at)
 
 
 @big
 def other_disk():
-    if not MAC: return
-    img = TOP / 'other.sparseimage'; at = TOP / 'other'; at.mkdir()
-    subprocess.run(['hdiutil', 'create', '-size', '100m', '-type', 'SPARSE', '-fs', 'HFS+', '-volname', 'treeother', str(img)], check=True, capture_output=True); subprocess.run(['hdiutil', 'attach', str(img), '-nobrowse', '-mountpoint', str(at)], check=True, capture_output=True)
-    try:
-        r = repo(); put(r / 'target/x', 'x'); o = tree(r, 'new', 'one', '--at', str(at / 'one')); clean(at / 'one'); assert "can't share blocks" in o.stderr and not (at / 'one/target').exists()
-        tree(r, 'new', 'two', '--at', str(at / 'two'), '--copy'); clean(at / 'two'); same((at / 'two/target/x').read_text(), 'x')
-    finally: subprocess.run(['hdiutil', 'detach', str(at), '-force'], capture_output=True)
+    at = made_disk('other', '100m', 'HFS+')
+    if not at: return
+    try: on_a_disk_that_cannot_share(at)
+    finally: give_back(at)
 
 
 @big
+@clones
 def many_files():
     r = repo()
     for i in range(100_000): put(r / f'node_modules/p{i // 4000}/q{i // 400}/r{i // 40}/{i}.js', 'x' * (i % 900))
@@ -719,6 +813,7 @@ def many_files():
 
 def main():
     failed = 0; todo = [t for t in TESTS + (BIGS if BIG else []) if not ONLY or any(o in t.__name__ for o in ONLY)]
+    if not SHARES: print('this disk can\'t share blocks, left out:', ', '.join(t.__name__ for t in todo if hasattr(t, 'clones'))); todo = [t for t in todo if not hasattr(t, 'clones')]
     for t in todo:
         test.now = t.__name__; (TOP / t.__name__).mkdir(); start = time.time()
         try: t(); print(f'ok      {t.__name__}  {time.time() - start:.1f} s', flush=True)

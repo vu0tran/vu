@@ -42,16 +42,23 @@ type Source:
 fn study(ffi: Ffi, fs: Fs, r: repo.Repo, at: Str, secrets: Bool, mine: [Str]) -> Source throws:
   let c = rules.config(fs, at)?
   let tmp = path.join(r.common, "tree-{sys.own_pid(ffi)}.index")
-  # ("matching" doesn't look into an ignored folder, which with 100,000 files in it takes a second)
-  let said = sys.runs(ffi, [["git", "-C", at, "rev-parse", "-q", "--verify", "HEAD^{{commit}}"], ["git", "-C", at, "rev-parse", "--path-format=absolute", "--git-path", "index"], ["env", "GIT_INDEX_FILE=" + tmp, "git", "-C", at, "-c", "core.splitIndex=false", "-c", "index.version=2", "-c", "index.sparse=false", "read-tree", "HEAD"], ["git", "-C", at, "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"]])
+  # Never --ignored: git then walks through every folder it doesn't know, though nothing of it is wanted. The two lists
+  # name such a folder once. What only the second names is ignored, or a folder with nothing but ignored files.
+  let said = sys.runs(ffi, [["git", "-C", at, "rev-parse", "-q", "--verify", "HEAD^{{commit}}"], ["git", "-C", at, "rev-parse", "--path-format=absolute", "--git-path", "index"], ["env", "GIT_INDEX_FILE=" + tmp, "git", "-C", at, "-c", "core.splitIndex=false", "-c", "index.version=2", "-c", "index.sparse=false", "read-tree", "HEAD"], ["git", "-C", at, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"], ["git", "-C", at, "ls-files", "-z", "--others", "--directory", "--no-empty-directory"]])
   let head = said[0].text.strip()
-  if not said[0].ok or not said[2].ok or not said[3].ok:
+  if not said[0].ok or not said[2].ok or not said[3].ok or not said[4].ok:
     sys.sweep(ffi, tmp)
     if not said[0].ok: fail "{at} has no commit yet"
     if not said[2].ok: fail "git read-tree: " + said[2].text
-    fail said[3].text + ""
+    if not said[3].ok: fail said[3].text + ""
+    fail said[4].text + ""
   let index_at = said[1].text.strip()
-  let status = said[3].text
+  var status = said[3].text + ""
+  var unknown: Set[Str] = {}
+  for x in sys.unlist(status):
+    if x.startswith("?? "): unknown.add(x[3..])
+  for x in sys.unlist(said[4].text):
+    if x not in unknown: status += "!! " + x + "\0"
   let fresh = fs.read(tmp)?
   sys.sweep(ffi, tmp)
   var old = ""
@@ -244,6 +251,10 @@ fn checkout(ffi: Ffi, at: Str, admin: Str) throws:
 # was cloned, or something only the source's commit ignores. It is still in the source, and belongs there.
 fn stray(ffi: Ffi, at: Str, admin: Str, links: [Str], var left: [rules.Left]) -> Bool throws:
   var clean = true
+  # First the quick question, which reads no file. The long one follows only where that names something.
+  let git = ["git", "-C", at, "--git-dir=" + admin, "--work-tree=" + at, "-c", "core.fsmonitor=false"]
+  let quick = sys.runs(ffi, [sys.joined(git, ["ls-files", "-z", "--others", "--exclude-standard", "--directory", "--no-empty-directory"]), sys.joined(git, ["diff-index", "--cached", "--quiet", "HEAD"])])
+  if quick[0].ok and quick[0].text == "": return quick[1].ok
   # (git ls-files --others --directory would also name folders that hold only ignored files: those are wanted)
   for x in sys.unlist(sys.git(ffi, at, ["--git-dir=" + admin, "--work-tree=" + at, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"])?):
     if not x.startswith("?? "):

@@ -164,6 +164,17 @@ fn from_status(status: Str, source: Str, trees: [Str], subs: [Str], c: Config, s
     if not secrets and secret(name): leave(&p, at, SECRET)
     elif passing(name): say(&p, at, false)
     else: p.answer[at] = wanted(p, path.dir(at))
+  # A folder that stays away is named once, and not what lies in it.
+  var tops: Set[Str] = {}
+  for l in p.left: tops.add(l.at)
+  p.left = [copy(l) for l in p.left if not below(l.at, tops)]
   return p
+
+fn below(at: Str, tops: Set[Str]) -> Bool:
+  var up = path.dir(at)
+  while up != "" and up != ".":
+    if up in tops: return true
+    up = path.dir(up)
+  return false
 
 const SECRET = "may hold secrets"
