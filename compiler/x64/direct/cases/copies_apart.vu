@@ -1,0 +1,141 @@
+# Structs of plain values: every place has its own.
+type Row:
+  id, n: Int
+type Two:
+  a: Row
+  b: Row
+  t: Str = "t"
+type En:
+  Has(r: Row)
+  Two2(r: Row, s: Row)
+  No
+type D:
+  r: Row = Row(1, 2)
+  xs: [Row] = [Row(3, 4)] * 2
+fn dflt(r: Row = Row(5, 6)) -> Row: return r
+fn pair(r: Row) -> (Row, Row): return (r, r)
+fn show(rs: [Row]) -> Str:
+  var s = ""
+  for r in rs: s += "{r.id}:{r.n} "
+  return s
+fn last(rs: [Row]) -> Row: return rs[rs.len - 1]
+fn firstn(rs: [Row], n: Int) -> [Row]:
+  var part = rs[0..n]
+  return part
+fn main() throws:
+  var r = Row(1, 1)
+  # tuples, map values, structs of structs
+  let (p, q) = pair(r)
+  var p2 = p
+  p2.n = 50
+  print("{p.n} {q.n} {p2.n} {r.n}")
+  var m: {Int: Row} = {}
+  m[1] = r
+  m[2] = r
+  m[1].n = 9
+  print("{m[1].n} {m[2].n} {r.n}")
+  var g = m.get(2, r)
+  g.n = 70
+  print("{m[2].n} {g.n} {r.n}")
+  var t = Two(r, r)
+  t.a.n = 8
+  print("{t.a.n} {t.b.n} {r.n}")
+  t.b = t.a
+  t.b.id = 33
+  print("{t.a.id} {t.b.id}")
+  var ts = [Two(r, r), Two(t.a, t.b, "u")]
+  ts[0].a = ts[1].b
+  ts[1].b.n = 99
+  print("{ts[0].a.n} {ts[1].b.n} {t.b.n}")
+  # enums
+  var e = Has(r)
+  match var e:
+    Has(x): x.n = 21
+    Two2(_, _): print("?")
+    No: print("?")
+  let e2 = e
+  match var e:
+    Has(x): x.n += 1
+    Two2(_, _): print("?")
+    No: print("?")
+  match e2:
+    Has(x): print("{x.n} {r.n}")
+    _: print("?")
+  var es = [Two2(r, r)] * 3
+  match var es[1]:
+    Two2(x, y):
+      x.n = 5
+      y.n = 6
+    _: print("?")
+  for v in es:
+    match v:
+      Two2(x, y): print("{x.n} {y.n}")
+      _: print("?")
+  # defaults
+  var d1 = D()
+  var d2 = D()
+  d1.r.n = 44
+  d1.xs[0].n = 45
+  print("{d2.r.n} {show(d2.xs)}{show(d1.xs)}")
+  var f1 = dflt()
+  f1.n = 66
+  print("{dflt().n} {f1.n}")
+  # loops, slices, appends, sorts
+  var rs = [r, Row(2, 2), Row(3, 3)]
+  for x in rs:
+    var y = x
+    y.n += 10
+    r.id += y.n
+  print(show(rs) + "{r.id}")
+  let sl = firstn(rs, 2)
+  rs[0].n = 77
+  print(show(sl) + show(rs))
+  var both = rs[0..rs.len]
+  for x in rs: both.push(x)
+  both[0].id = 500
+  print(show(both) + show(rs))
+  for x in rs: both.push(x)
+  both[6].id = 600
+  print(show(both) + show(rs))
+  var z = last(rs)
+  z.n = 1000
+  rs.push(z)
+  rs.push(rs[0])
+  rs[4].n = 3
+  z.id = 9
+  print(show(rs))
+  rs[0] = rs[1]
+  rs[0].n = 123
+  print(show(rs))
+  let mapped = [x for x in rs if x.n > 5]
+  rs[0].id = 321
+  print(show(mapped))
+  # closures and channels
+  var c = Row(7, 7)
+  let c0 = c
+  let add = fn(k: Int) => c0.n + k
+  c.n = 8
+  print("{add(1)}")
+  let sh = share(Two(c, c))
+  var sc = sh.value.a
+  sc.n = 5
+  print("{sh.value.a.n} {sc.n}")
+  var o: Row? = c
+  if var x = o: x.n = 31
+  print("{c.n} {o?.n else -1}")
+  var u = o else Row(0, 0)
+  u.n = 32
+  print("{o?.n else -1} {u.n}")
+  var w = c if c.n > 100 else u
+  w.n = 34
+  print("{u.n} {w.n} {c.n}")
+  u = w
+  u.n = 35
+  print("{w.n} {u.n}")
+  swap(&u, &w)
+  w.id = 4
+  print("{w.n} {u.n} {u.id} {w.id}")
+  var grid = [[Row(1, 1)] * 2, [w] * 2]
+  grid[0][0] = grid[1][1]
+  grid[1][1].n = 2
+  print(show(grid[0]) + show(grid[1]) + "{w.n}")

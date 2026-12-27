@@ -25,7 +25,9 @@ concurrency:
   # (the whole gates on main have a group of their own, and a merge mustn't stop one. The schedule only makes
   # up for one that wasn't asked for: GitHub hadn't started it once in its first 6 hours)
   # (and one run by hand on main is the whole gate a merge asked for: the "whole" job)
-  group: gate-${{ github.ref }}${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '-stores' || '' }}
+  # (a merge's own run is short and only asks: none stops another, or a merge that needs a whole gate could be
+  # stopped, before it asked, by one that doesn't)
+  group: gate-${{ github.ref }}${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '-stores' || github.event_name == 'push' && format('-{0}', github.run_id) || '' }}
   # (nor may the next of those stop it: they're the only ones that run everything)
   cancel-in-progress: ${{ !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
 on:

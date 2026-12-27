@@ -465,6 +465,34 @@ static inline const uint8_t *vu_jindent(const uint8_t *p, const uint8_t *end) {
     }
     return p;
 }
+/* A field of an object that the type it's read into doesn't have, as it came in the last object of
+   that type: the name with its quotes and colon, and the field after which it came (nx in jdec_fields).
+   A service seldom uses every field its clients send, and they send them in the same order every time, so
+   the next object's is passed over with one comparison of the whole token, where reading the name, looking
+   it up and finding it's none of the fields took a call and a scan. A hit is the same bytes that weren't
+   a field then, so they aren't now; anything else goes the ordinary way. */
+#define VU_JUNKS 16
+typedef struct { uint8_t len, at; uint8_t text[30]; } vu_junk;
+static VU_AINL bool vu_junk_is(const vu_junk *u, const uint8_t *p, int64_t left, int nx) {
+    int64_t n = u->len;
+    if (n == 0 || u->at != nx || left < n) return false;
+    if (n < 8) return memcmp(p, u->text, (size_t)n) == 0;
+    uint64_t a, b;
+    for (int64_t i = 0; i + 8 <= n; i += 8) {
+        memcpy(&a, p + i, 8); memcpy(&b, u->text + i, 8);
+        if (a != b) return false;
+    }
+    memcpy(&a, p + n - 8, 8); memcpy(&b, u->text + n - 8, 8);
+    return a == b;
+}
+/* (key, just read by vu_jobj_key: kept when it's a view of the text, so has no escapes, with its colon right after it) */
+static void vu_junk_note(vu_junk *u, const vu_str *key, int nx) {
+    u->len = 0;
+    if (key->cap != -1 || key->len > (int64_t)sizeof u->text - 3 || key->data[key->len + 1] != ':') return;
+    memcpy(u->text, key->data - 1, (size_t)key->len + 3);
+    u->len = (uint8_t)(key->len + 3);
+    u->at = (uint8_t)nx;
+}
 /* vu_jobj_next for a struct's or an enum's fields, whose names are only compared: a name without
    escapes (almost every one) is a view into the text, not a copy (dropping it frees nothing). */
 static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
@@ -531,6 +559,16 @@ static bool vu_jskip(vu_jp *j) {
     const uint8_t *a;
     bool whole;
     return vu_jnum(j, &a, &whole);
+}
+/* vu_jskip, with a plain string (a skipped value's usual kind) read here */
+static VU_AINL bool vu_jpass(vu_jp *j) {
+    const uint8_t *p = j->p, *end = j->end;
+    if (p < end && *p == ' ') p++;
+    if (p < end && *p == '"') {
+        const uint8_t *q = vu_jplain(p + 1, end);
+        if (q < end && *q == '"') { j->p = q + 1; return true; }
+    }
+    return vu_jskip(j);
 }
 /* After the whole value: only whitespace may follow. Then the error, if any, gets its path. */
 static bool vu_jdone(vu_jp *j, bool ok, vu_str *err) {
