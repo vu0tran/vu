@@ -4,12 +4,12 @@
 #   plan   tests/gate_seen.py: whether a gate has already passed on these very files (a merge usually puts
 #          on main what its pull request's gate tested): then nothing more runs. Otherwise
 #          tests/gate_plan.py: which suites the change needs (all of them on main and when run by hand),
-#          and how to split them, sharded suites included, into parts of about the same length. A pull
-#          request runs less: a change to the
-#          compiler's Vu source leaves the suites that repeat run_targeted.sh's programs in other ways to the
-#          whole gate after the merge, and of the targeted tests runs those whose C it changes (tools/changed_tests.py).
-#          "gh workflow run gate.yml --ref BRANCH" runs every suite on a branch before it's merged. And the
-#          compiler, built once for all the parts when no earlier run built it from this seed
+#          and how to split them, sharded suites included, into parts of about the same length, and the
+#          compiler, built once for all the parts when no earlier run built it from this seed.
+#          "gh workflow run gate.yml --ref BRANCH" runs every suite on a branch before it's merged
+#   quick  a pull request's plan (tests/quick.py), instead: only what its change can affect, each program built
+#          once, with the sanitizers, in jobs of about 3 minutes: the aim is 5 from the push to the verdict
+#   other  the same tests, fewer of them, on Linux ARM64 and macOS (ci.yml runs every group there on main)
 #   part   one runner per part: GATE_SUITES="..." tests/gate.sh, every tool installed, so a suite that
 #          skips itself fails (GATE_NO_SKIPS=1)
 #   gate   one check to require: passed if every part passed
@@ -34,6 +34,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '41 */2 * * *'
   workflow_dispatch:
@@ -52,6 +53,7 @@ permissions:
   contents: read
 jobs:
   plan:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -62,14 +64,11 @@ jobs:
       tree: ${{ steps.seen.outputs.tree }}
       base: ${{ steps.seen.outputs.base }}
       scope: ${{ steps.plan.outputs.scope }}
-      light: ${{ steps.seen.outputs.light }}
       whole: ${{ steps.whole.outputs.whole }}
-      targeted: ${{ steps.changed.outputs.names }}
     steps:
       - uses: actions/checkout@v5
         with:
-          # The PR merge commit has the base as a direct parent. A
-          # manual comparison with origin/main still needs full history.
+          # (a comparison with origin/main by hand needs the whole history)
           fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
       # (never for a run started by hand: whoever starts one wants it to run)
       - name: Whether a gate has already passed on these files
@@ -84,14 +83,12 @@ jobs:
           base=""
           if git rev-parse -q --verify 'HEAD^2' >/dev/null; then base=$(git rev-parse 'HEAD^1^{tree}'); fi
           case "${{ github.event_name }}" in
-            pull_request) a=$(python3 tests/gate_seen.py --light "$tree" $base) || a="no: gate_seen.py failed" ;;
             push) a=$(python3 tests/gate_seen.py "$tree" $base) || a="no: gate_seen.py failed" ;;
             schedule) a=$(python3 tests/gate_seen.py --stores "$tree") || a="no: gate_seen.py failed" ;;
             *) a="no: started by hand" ;;
           esac
           echo "already done? $a" | tee -a "$GITHUB_STEP_SUMMARY"
-          case "$a" in "yes: "*|"light: "*) d=true ;; *) d=false ;; esac
-          case "$a" in "light: "*) echo "light=true" >> "$GITHUB_OUTPUT" ;; esac
+          case "$a" in "yes: "*) d=true ;; *) d=false ;; esac
           { echo "done=$d"; echo "tree=$tree"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
       # (every suite the merge can affect, those a pull request leaves out too. A push that isn't one merge has
       # no such base: always)
@@ -106,13 +103,11 @@ jobs:
           fi
           echo "a whole gate: $w" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "whole=$w" >> "$GITHUB_OUTPUT"
-      # What the change is from, and whether it's one a pull request runs less for (gate_plan.py --light)
       - id: what
         if: steps.seen.outputs.done != 'true' && github.event_name != 'push'
         run: |
           python3 tests/test_gate_plan.py
-          if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }} --light"
-          elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
+          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
           else sel="--all"; fi
           # (run_arm64.sh runs the targeted tests for ARM64 under qemu: CI's ci.yml runs them on ARM64
           # runners natively, with the sanitizers, so here it only repeated them: 44 job-minutes a run)
@@ -141,40 +136,14 @@ jobs:
         with:
           path: compiler/vuc
           key: vuc-ubuntu-24.04-${{ steps.what.outputs.image }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
-      - name: The compiler, for the next step
-        if: steps.what.outputs.scope == 'light' && steps.compiler.outputs.cache-hit == 'true'
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: compiler/vuc
-          key: vuc-ubuntu-24.04-${{ steps.what.outputs.image }}-${{ hashFiles('compiler/vuc_seed.c', 'compiler/vuc_seed_tail.h', 'compiler/bootstrap.sh') }}
-      # The targeted tests whose C or error the change alters, and those it adds: the others do what they did.
-      # When that's most of them, or can't be told, all run.
-      - name: Which targeted tests the change can change
-        if: steps.what.outputs.scope == 'light'
-        id: changed
-        continue-on-error: true
-        timeout-minutes: 12
-        run: |
-          [ -x compiler/vuc ] || ./vu version
-          touch compiler/vuc
-          python3 tools/changed_tests.py --base HEAD^1 --jobs "$(nproc)" --list > "$RUNNER_TEMP/changed"
-          n=$(grep -c . "$RUNNER_TEMP/changed" || true); all=$(ls tests/targeted/*.vu | wc -l)
-          echo "$n of $all targeted tests" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ $((n * 2)) -gt "$all" ]; then echo "most of them: all run"; exit 0; fi
-          { echo "share=$(awk -v n="$n" -v a="$all" 'BEGIN{printf "%.4f", n / a}')"; echo "names=$(tr '\n' ' ' < "$RUNNER_TEMP/changed")"; } >> "$GITHUB_OUTPUT"
       - id: plan
         if: steps.seen.outputs.done != 'true' && github.event_name != 'push'
         env:
           SEL: ${{ steps.what.outputs.sel }}
-          SHARE: ${{ steps.changed.outcome == 'success' && steps.changed.outputs.share || '' }}
         run: |
-          # (GATE_PARTS, a repository variable: more, shorter parts once the account runs more than 20
-          # jobs at once; with 20, more parts only wait for the others' runners. Fewer for a smaller run: a
-          # part takes 3 minutes to set up, so each has 10 minutes' work or more)
+          # (GATE_PARTS, a repository variable: more, shorter parts once the account runs more than 20 jobs at once)
           parts=${{ inputs.parts || vars.GATE_PARTS || '16' }}
-          sel="$SEL${SHARE:+ --targeted $SHARE}"
-          parts=$(python3 tests/gate_plan.py --parts "$parts" $sel --fewer)
+          sel="$SEL"
           python3 tests/gate_plan.py --parts "$parts" $sel | tee -a "$GITHUB_STEP_SUMMARY"
           m=$(python3 tests/gate_plan.py --parts "$parts" $sel --json)
           # (an empty matrix is an error in Actions: one part with nothing to run)
@@ -182,12 +151,167 @@ jobs:
           echo "matrix=$m" >> "$GITHUB_OUTPUT"
           echo "scope=$(python3 tests/gate_plan.py $sel --scope)" >> "$GITHUB_OUTPUT"
 
+  # A pull request's plan: about a minute, most of it both compilers (built without optimization, in seconds)
+  # writing every program's C
+  quick:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      done: ${{ steps.seen.outputs.done }}
+      tree: ${{ steps.seen.outputs.tree }}
+      base: ${{ steps.seen.outputs.base }}
+      any: ${{ steps.plan.outputs.any }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      targeted: ${{ steps.plan.outputs.targeted }}
+      other_any: ${{ steps.plan.outputs.other_any }}
+      other: ${{ steps.plan.outputs.other }}
+      macos: ${{ steps.plan.outputs.macos }}
+      scope: ${{ steps.plan.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2   # the merge commit and its parents: HEAD^1 is main
+      - name: Whether these files have passed
+        id: seen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}'); base=$(git rev-parse 'HEAD^1^{tree}')
+          a=$(python3 tests/gate_seen.py --light "$tree" "$base") || a="no: gate_seen.py failed"
+          echo "already done? $a" | tee -a "$GITHUB_STEP_SUMMARY"
+          case "$a" in "yes: "*|"light: "*) d=true ;; *) d=false ;; esac
+          { echo "done=$d"; echo "tree=$tree"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
+      - name: What the change can affect
+        id: plan
+        if: steps.seen.outputs.done != 'true'
+        run: |
+          set -o pipefail
+          if git diff --name-only HEAD^1 HEAD | grep -qE '^(compiler/[^x]|std/)'; then sh tests/quick_compiler.sh; fi
+          # (the scripts' tests, only when one of them changed)
+          if git diff --name-only HEAD^1 HEAD | grep -qE '^(tests/(gate|quick|test_|shard)|\.github/)'; then echo "planner=true" >> "$GITHUB_OUTPUT"; fi
+          python3 tests/quick.py --base HEAD^1 ${{ github.event.pull_request.draft && '--draft' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The planning scripts' own tests
+        if: steps.seen.outputs.done != 'true' && steps.plan.outputs.planner == 'true'
+        run: python3 tests/test_gate_seen.py && python3 tests/test_gate_plan.py && python3 tests/test_quick.py
+
+  quick-part:
+    needs: quick
+    if: needs.quick.outputs.any == 'true'
+    name: quick ${{ matrix.part }} (~${{ matrix.est }} s)
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.quick.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GATE_SUITES: ${{ matrix.suites }}
+      GATE_NO_SKIPS: '1'
+      SUITE_QUICK: '--san'
+      VU_TARGETED_ONLY: ${{ needs.quick.outputs.targeted }}
+      VU_TARGETED_POOL: '0'
+      VU_TARGETED_TIMEOUT: '60'
+      VU_COMPILE_SLACK: '5'
+      VU_FETCH_JOBS: '4'
+      VU_MARCH: x86-64-v3
+      VU_CACHE: ''      # (what runs here has other C than main's stores hold)
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: The runner's image
+        id: image
+        run: |
+          echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
+          sudo sysctl vm.mmap_rnd_bits=28
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/gate-tools
+          key: gate-tools-v1-${{ steps.image.outputs.v }}
+      - name: The tools these suites use, and the compiler
+        run: |
+          bash tests/quick_tools.sh & tools=$!
+          sh tests/quick_compiler.sh && ./vu version
+          wait $tools
+      - name: The suites
+        run: |
+          echo "suites: $GATE_SUITES"
+          tests/gate.sh 2>&1 | tee gate.log
+          tail -1 gate.log | grep -q 'GATE PASSED' || {
+            fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$fails"; exit 1; }
+
+  other:
+    needs: quick
+    if: needs.quick.outputs.other_any == 'true'
+    name: ${{ matrix.os }} ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.quick.outputs.other) }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
+    timeout-minutes: 15
+    env:
+      SHARD: ${{ matrix.shard }}
+      SUITE_QUICK: '--san'
+      VU_TARGETED_ONLY: ${{ matrix.targeted }}
+      VU_TARGETED_POOL: '0'
+      VU_TARGETED_TIMEOUT: '120'
+      VU_COMPILE_SLACK: '5'
+      VU_CACHE: ''
+    steps:
+      - uses: actions/checkout@v5
+      - name: What the tests use
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils libomp openssl@3
+            echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          else sudo sysctl vm.mmap_rnd_bits=28; fi
+      - run: sh tests/quick_compiler.sh && ./vu version
+      - run: bash tests/quick_other.sh
+
+  # (a job of its own that the verdict doesn't wait for: GitHub took over 10 minutes to find a macOS runner with
+  # none of the account's in use. A failure still shows on the pull request)
+  macos:
+    needs: quick
+    if: needs.quick.outputs.other_any == 'true'
+    name: ${{ matrix.os }} ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.quick.outputs.macos) }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
+    timeout-minutes: 15
+    env:
+      SHARD: ${{ matrix.shard }}
+      SUITE_QUICK: '--san'
+      VU_TARGETED_ONLY: ${{ matrix.targeted }}
+      VU_TARGETED_POOL: '0'
+      VU_TARGETED_TIMEOUT: '120'
+      VU_COMPILE_SLACK: '5'
+      VU_CACHE: ''
+    steps:
+      - uses: actions/checkout@v5
+      - name: What the tests use
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils libomp openssl@3
+            echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          else sudo sysctl vm.mmap_rnd_bits=28; fi
+      - run: sh tests/quick_compiler.sh && ./vu version
+      - run: bash tests/quick_other.sh
+
   part:
     needs: plan
     if: needs.plan.outputs.done != 'true' && github.event_name != 'push'
     name: part ${{ matrix.part }} (~${{ matrix.est }} s)
     strategy:
       fail-fast: false
+      # (main's whole gate after a merge holds nobody up: it leaves most of the account's 20 runners to pull
+      # requests, which waited up to 80 minutes behind its 16 parts. A run by hand on a branch has 14)
+      max-parallel: ${{ github.ref == 'refs/heads/main' && 5 || 14 }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 90
@@ -198,8 +322,6 @@ jobs:
       # 465, which recurses until the stack ends under the sanitizers, 10 s alone, took over 20 beside
       # four workers and three suites. The limit is there to end a hang, which 60 s still does.)
       VU_TARGETED_TIMEOUT: '60'
-      # (of the targeted tests, only these; empty: all)
-      VU_TARGETED_ONLY: ${{ needs.plan.outputs.targeted }}
       # (binaries for a CPU every hosted x86-64 runner has, not for the one this part landed on: a
       # -march=native binary is kept under its CPU's name and flags, the runners are of several CPUs,
       # and a part that landed on another found its store useless: 3 parts of the 10 that kept theirs
@@ -315,7 +437,7 @@ jobs:
           grep -a -E '^run_.*\[[0-9]+ s\]' gate.log >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the store for the next runs
         # (a smaller run's store would hide a whole one's: the newest is taken)
-        if: matrix.suites != '' && github.event_name != 'pull_request' && needs.plan.outputs.scope == 'all' && !cancelled()
+        if: matrix.suites != '' && needs.plan.outputs.scope == 'all' && !cancelled()
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -344,34 +466,48 @@ jobs:
         run: gh workflow run gate.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   gate:
-    needs: [plan, part]
+    needs: [plan, part, quick, quick-part, other]
     if: always()
     runs-on: ubuntu-24.04
     env:
-      DONE: ${{ needs.plan.outputs.done }}
-      TREE: ${{ needs.plan.outputs.tree }}
-      BASE: ${{ needs.plan.outputs.base }}
-      SCOPE: ${{ needs.plan.outputs.scope }}
-      LIGHT: ${{ needs.plan.outputs.light }}
+      PR: ${{ github.event_name == 'pull_request' }}
+      DONE: ${{ needs.plan.outputs.done || needs.quick.outputs.done }}
+      TREE: ${{ needs.plan.outputs.tree || needs.quick.outputs.tree }}
+      BASE: ${{ needs.quick.outputs.base }}
+      SCOPE: ${{ needs.plan.outputs.scope || needs.quick.outputs.scope }}
     steps:
       - id: verdict
         run: |
-          echo "plan: ${{ needs.plan.result }}, parts: ${{ needs.part.result }}, already passed: ${DONE:-false}"
-          if [ "${{ needs.plan.result }}" = success ] && [ "$DONE" = true ] && [ "${{ needs.part.result }}" = skipped ]; then
+          plan=${{ needs.plan.result }} part=${{ needs.part.result }}
+          quick=${{ needs.quick.result }} qpart=${{ needs.quick-part.result }} other=${{ needs.other.result }}
+          echo "plan: $plan, parts: $part, quick plan: $quick, quick parts: $qpart, other systems: $other, already passed: ${DONE:-false}"
+          if [ "$PR" = true ]; then
+            # (a job is skipped when its plan has nothing for it; the plan itself must have passed)
+            ok=yes; [ "$quick" = success ] || ok=no
+            for r in "$qpart" "$other"; do case "$r" in success|skipped) ;; *) ok=no ;; esac; done
+            [ "${{ needs.quick.outputs.any }}" != true ] || [ "$qpart" = success ] || ok=no
+            [ "${{ needs.quick.outputs.other_any }}" != true ] || [ "$other" = success ] || ok=no
+            [ $ok = yes ] || { echo "GATE FAILED"; exit 1; }
+            echo "GATE PASSED (what a pull request runs)"
+          elif [ "$plan" = success ] && [ "$DONE" = true ] && [ "$part" = skipped ]; then
             echo "GATE PASSED (these files already had)"
-          elif [ "${{ needs.plan.result }}" = success ] && [ "${{ github.event_name }}" = push ] && [ "${{ needs.part.result }}" = skipped ]; then
+          elif [ "$plan" = success ] && [ "${{ github.event_name }}" = push ] && [ "$part" = skipped ]; then
             echo "nothing run here (a whole gate asked for: ${{ needs.plan.outputs.whole }})"; exit 0
-          elif [ "${{ needs.plan.result }}" = success ] && [ "${{ needs.part.result }}" = success ]; then echo "GATE PASSED"
+          elif [ "$plan" = success ] && [ "$part" = success ]; then echo "GATE PASSED"
           else echo "GATE FAILED"; exit 1; fi
           # What this run can say about its files (gate_seen.py). Only for the runners every run uses, and
           # not for a run by hand of a part of the suites.
           standard=${{ (!inputs.runner || inputs.runner == 'ubuntu-24.04') && 'yes' || 'no' }}
           name=""
-          if [ $standard = yes ]; then
-            if [ "$DONE" = true ]; then [ "${{ github.event_name }}" = schedule ] || [ "$LIGHT" = true ] || name="gate-passed-$TREE"
-            elif [ "$SCOPE" = light ]; then name="gate-light-$TREE"
-            elif [ "$SCOPE" = all ]; then name="gate-passed-$TREE"
-            elif [ "${{ github.event_name }}" = pull_request ] && [ -n "$BASE" ]; then name="gate-part-$TREE-$BASE"; fi
+          # (a pull request's run never says "passed": it ran less, and main's whole gate must still take place)
+          # (nor does a draft's say anything: it had no ARM64 or macOS job, which marking it ready then runs)
+          if [ "${{ github.event.pull_request.draft == true }}" = true ]; then :
+          elif [ "$PR" = true ]; then
+            if [ "$DONE" != true ] && [ "$SCOPE" = light ]; then name="gate-light-$TREE"
+            elif [ "$DONE" != true ] && [ -n "$BASE" ]; then name="gate-part-$TREE-$BASE"; fi
+          elif [ $standard = yes ]; then
+            if [ "$DONE" = true ]; then [ "${{ github.event_name }}" = schedule ] || name="gate-passed-$TREE"
+            elif [ "$SCOPE" = all ]; then name="gate-passed-$TREE"; fi
           fi
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "$name" > "$RUNNER_TEMP/passed"
@@ -385,7 +521,7 @@ jobs:
           retention-days: 90
           overwrite: true
       - name: Say that main's stores were filled from these files
-        if: needs.plan.outputs.done != 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.plan.outputs.scope == 'all'
+        if: github.event_name != 'pull_request' && needs.plan.outputs.done != 'true' && github.ref == 'refs/heads/main' && needs.plan.outputs.scope == 'all'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:

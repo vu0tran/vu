@@ -38,10 +38,13 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
    runtime change. Nothing CPU-heavy runs while it does: it already uses every core, and several
    checks measure time and fail on a starved machine.
 
-CI on a pull request runs less than the gate: a change to the compiler's source skips `run_split.sh`,
-`run_differential.sh`, `run_mt.sh` and `run_wasm.sh`, and runs only the targeted tests whose C it changes. A
-merge then has the whole gate run on main (one at a time, for the newest merge). For a risky change, run it all first:
-`gh workflow run gate.yml --ref BRANCH`.
+CI on a pull request is the quick tier (`tests/quick.py`), meant to take 5 minutes: only the suites and targeted
+tests whose C the change alters, each program built once with the sanitizers (`SUITE_QUICK=--san`), and a
+sample when nearly every program's C changes (its summary says how many affected tests were left out). It never
+runs `run_split.sh`, `run_differential.sh`, `run_mt.sh`, `run_wasm.sh` or `run_memo.sh` whole. A merge then has the
+whole gate run on main (one at a time, for the newest merge). For a risky change, run it all first:
+`gh workflow run gate.yml --ref BRANCH`. A new suite that only builds programs of the repository goes in
+`PROGRAMS` in `tests/quick.py`, and its time in `tests/quick_times.tsv`.
 
 Batching branches: `tools/combine.sh [--prs 12,14] NEW BRANCH...` merges several pushed
 branches into one new branch (worktree `../vu-NEW`, off `origin/main`) with one rebuild, so the

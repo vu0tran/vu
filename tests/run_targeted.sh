@@ -24,7 +24,8 @@ one() {
   args=$(sed -n '3s/^# args: //p' "$f")
   if [ "$kind" = compile ]; then
     ms=$(timeout 120 $VU build "$f" --debug --time -o "$work/prog" 2>&1 | sed -n 's/^vu: front end \([0-9]*\).*/\1/p')
-    if [ -n "$ms" ] && [ "$ms" -le "$want" ]; then pass=$((pass+1)); echo "ok    $f"; why="front end took $ms ms"
+    # (VU_COMPILE_SLACK: times the limit, where the compiler under test isn't optimized; tests/quick.py)
+    if [ -n "$ms" ] && [ "$ms" -le $((want * ${VU_COMPILE_SLACK:-1})) ]; then pass=$((pass+1)); echo "ok    $f"; why="front end took $ms ms"
     else fail=$((fail+1)); echo "FAIL  $f"; why="front end took ${ms:-?} ms (limit $want)"; fi
     echo "      attack: $attack"; echo "      result: $why"; rm -rf "$work"; return
   fi

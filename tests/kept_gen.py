@@ -168,11 +168,20 @@ def program(seed):
     for i, ty in given:
         kx = r.choice(['"n{j % 12}"', '"n{step % 9}"'] if ty == 'Str' else ['j % 90 - 20', 'j % 19'])
         o.append(f'    let g{i} = in_list{i}({r.choice(["w", "w", "other"])}.items, {kx})')
+    # (filtered comprehensions, types unwritten: their loops are scans too)
+    comps = []
+    for m in range(r.choice([0, 0, 1, 2, 3])):
+        lst, e = r.choice([('w.cells', 'e'), ('w.items', 'e.hp'), ('other.cells', 'e')])
+        t = r.choice([f'{e} > k', f'{e} == k', f'{e} != 3 and {e} > k'])
+        o.append(f'    let c{m} = ' + r.choice([f'[{e} for e in {lst} if {t}]', f'[{e} + i for i, e in {lst} if {t}]', f'{{{e} for e in {lst} if {t}}}',
+                 f'{{i: {e} + 1 for i, e in {lst} if {t}}}', f'[i for i in 0..{lst}.len if {lst}[i]{e[1:]} > k]']))
+        comps.append(m)
+    if r.random() < .3: o.append('    if step % 3 == 0: other.cells = [e + 1 for e in other.cells if e != j % 50]\n    while other.cells.len < 600: other.cells.push(j % 90)')
     pure = [i for i, var in scans if not var]
     if pure and r.random() < .4:   # the same struct read from every thread, by loops that copy its words
         i = r.choice(pure)
         o += ['    var got = [0] * 12', f'    par for q in 0..12: got[q] = scan{i}(w, k + q % 2, 0)', '    var all = 0', '    for g in got: all = (all * 7 + g) % 1000003', '    print("{all}")']
-    o.append('    print("' + ' '.join(['{r%d}' % i for i, _ in scans] + ['{f%d}' % i for i, _, _ in finds] + ['{g%d}' % i for i, _ in given] + (['{m0}{m1}'] if asked else [])) + '")')
+    o.append('    print("' + ' '.join(['{r%d}' % i for i, _ in scans] + ['{f%d}' % i for i, _, _ in finds] + ['{g%d}' % i for i, _ in given] + (['{m0}{m1}'] if asked else []) + ['{c%d.len}' % m for m in comps]) + '")')
     return '\n'.join(o) + '\n'
 
 

@@ -16557,7 +16557,10 @@ VU_FN bool fn_compr_effect(T_Node *restrict v_e);
 VU_FN void fn_hoist_walk(T_G *restrict v_g, T_Node *restrict v_e, bool v_top, T_Hoist *restrict v_h);
 VU_FN void fn_hoist_tries(T_G *restrict v_g, T_Node *restrict v_st);
 VU_FN T_Node fn_compr_loop(T_Node *restrict v_e);
+VU_FN T_Node fn_compr_first(T_Node *restrict v_b);
 VU_FN vu_str fn_compr_probe(T_G *restrict v_g, T_Node *restrict v_e);
+VU_FN vu_str fn_compr_makes(T_G *restrict v_g, T_Node *restrict v_first, T_Node *restrict v_lp);
+VU_FN vu_str fn_compr_body(T_G *restrict v_g, T_Node *restrict v_b);
 VU_FN VU_CLONE vu_str fn_compr_type(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN void fn_comprs(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_want);
 VU_FN bool fn_bits_init(T_Node *restrict v_n);
@@ -18362,6 +18365,7 @@ VU_FN VU_CLONE void fn_bound_unify__kp_Node_names(T_G *restrict v_g, vu_str *res
 VU_FN bool fn_has_str__kp_Node_names(T_Node *restrict v_xs, vu_str *restrict v_s);
 VU_FN bool fn_has_int__kp_Scope_softs(T_Scope *restrict v_xs, int64_t v_x);
 VU_FN bool fn_has_str__kp_G_eb_skip(T_G *restrict v_xs, vu_str *restrict v_s);
+VU_FN vu_str fn_stack_elem_type__kp_Node_kids(T_G *restrict v_g, vu_str *restrict v_ty, T_Node *restrict v_elems);
 VU_FN bool fn_has_str__kp_IxhScan_marks(T_IxhScan *restrict v_xs, vu_str *restrict v_s);
 VU_FN bool fn_has_str__kp_SoaW_pw(T_SoaW *restrict v_xs, vu_str *restrict v_s);
 VU_FN bool fn_has_str__kp_TNest_names(T_TNest *restrict v_xs, vu_str *restrict v_s);
@@ -129814,23 +129818,23 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
         #line 9026 "vuc.vu"
         VU_AT(VU_L(9026));
         #line 9026 "vuc.vu"
-        vu_str v_ct_ = ({ T_G* _t120 = &(*v_g); T_Node _t121 = fn_compr_loop(&(*vu_atn_L_S_Node(&(*v_e).f_kids, 1, VU_L(9026)))); vu_str _t122 = fn_compr_type(_t120, &_t121); drop_S_Node(&_t121); _t122; });
+        vu_str v_ct_ = fn_compr_makes(&(*v_g), &(*vu_atn_L_S_Node(&(*v_e).f_kids, 0, VU_L(9026))), &(*vu_atn_L_S_Node(&(*v_e).f_kids, 1, VU_L(9026))));
         #line 9027 "vuc.vu"
         VU_AT(VU_L(9027));
         #line 9027 "vuc.vu"
-        ({ T_G* _t123 = &(*v_g); T_Snap* _t124 = &v_snap; fn_restore(_t123, _t124);  });
+        ({ T_G* _t120 = &(*v_g); T_Snap* _t121 = &v_snap; fn_restore(_t120, _t121);  });
         #line 9028 "vuc.vu"
         VU_AT(VU_L(9028));
         #line 9028 "vuc.vu"
         {
             #line 9028 "vuc.vu"
-            T_CT _t127 = ({ vu_str _t125 = vu_str_lit("0", 1); vu_str _t126 = VU_MV(v_ct_); ((T_CT){.f_code = _t125, .f_ty = _t126}); });
+            T_CT _t124 = ({ vu_str _t122 = vu_str_lit("0", 1); vu_str _t123 = VU_MV(v_ct_); ((T_CT){.f_code = _t122, .f_ty = _t123}); });
             #line 9028 "vuc.vu"
             drop_S_Snap(&v_snap);
             #line 9028 "vuc.vu"
             drop_Str(&_t1);
             #line 9028 "vuc.vu"
-            return _t127;
+            return _t124;
         #line 9028 "vuc.vu"
         }
     #line 9024 "vuc.vu"
@@ -129838,17 +129842,17 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
     #line 9029 "vuc.vu"
     VU_AT(VU_L(9029));
     #line 9029 "vuc.vu"
-    if (({ vu_str *_t128 = &(*v_k); bool _t129 = (vu_str_eq_lit(&(*_t128), "compr", 5)); _t129; })) {
+    if (({ vu_str *_t125 = &(*v_k); bool _t126 = (vu_str_eq_lit(&(*_t125), "compr", 5)); _t126; })) {
         #line 9029 "vuc.vu"
         VU_AT(VU_L(9029));
         #line 9029 "vuc.vu"
         {
             #line 9029 "vuc.vu"
-            T_CT _t134 = ({ T_G* _t130 = &(*v_g); int64_t _t131 = (*v_e).f_line; vu_str _t132 = vu_str_lit("a comprehension can't be used here (its loop runs just before the statement holding it: not in an elif condition, a constant or a default value); compute it on a line of its own first: let ys = [...]", 199); T_CT _t133 = fn_die_ct(_t130, _t131, &_t132); drop_Str(&_t132); _t133; });
+            T_CT _t131 = ({ T_G* _t127 = &(*v_g); int64_t _t128 = (*v_e).f_line; vu_str _t129 = vu_str_lit("a comprehension can't be used here (its loop runs just before the statement holding it: not in an elif condition, a constant or a default value); compute it on a line of its own first: let ys = [...]", 199); T_CT _t130 = fn_die_ct(_t127, _t128, &_t129); drop_Str(&_t129); _t130; });
             #line 9029 "vuc.vu"
             drop_Str(&_t1);
             #line 9029 "vuc.vu"
-            return _t134;
+            return _t131;
         #line 9029 "vuc.vu"
         }
     #line 9029 "vuc.vu"
@@ -129856,17 +129860,17 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
     #line 9030 "vuc.vu"
     VU_AT(VU_L(9030));
     #line 9030 "vuc.vu"
-    if (({ vu_str *_t135 = &(*v_k); bool _t136 = (vu_str_eq_lit(&(*_t135), "orelse", 6)); _t136; })) {
+    if (({ vu_str *_t132 = &(*v_k); bool _t133 = (vu_str_eq_lit(&(*_t132), "orelse", 6)); _t133; })) {
         #line 9030 "vuc.vu"
         VU_AT(VU_L(9030));
         #line 9030 "vuc.vu"
         {
             #line 9030 "vuc.vu"
-            T_CT _t141 = ({ T_G* _t137 = &(*v_g); T_Node* _t138 = &(*v_e); vu_str* _t139 = &(*v_expect); T_CT _t140 = fn_g_orelse(_t137, _t138, _t139);  _t140; });
+            T_CT _t138 = ({ T_G* _t134 = &(*v_g); T_Node* _t135 = &(*v_e); vu_str* _t136 = &(*v_expect); T_CT _t137 = fn_g_orelse(_t134, _t135, _t136);  _t137; });
             #line 9030 "vuc.vu"
             drop_Str(&_t1);
             #line 9030 "vuc.vu"
-            return _t141;
+            return _t138;
         #line 9030 "vuc.vu"
         }
     #line 9030 "vuc.vu"
@@ -129874,17 +129878,17 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
     #line 9031 "vuc.vu"
     VU_AT(VU_L(9031));
     #line 9031 "vuc.vu"
-    if (({ vu_str *_t142 = &(*v_k); bool _t143 = (vu_str_eq_lit(&(*_t142), "ifx", 3)); _t143; })) {
+    if (({ vu_str *_t139 = &(*v_k); bool _t140 = (vu_str_eq_lit(&(*_t139), "ifx", 3)); _t140; })) {
         #line 9031 "vuc.vu"
         VU_AT(VU_L(9031));
         #line 9031 "vuc.vu"
         {
             #line 9031 "vuc.vu"
-            T_CT _t148 = ({ T_G* _t144 = &(*v_g); T_Node* _t145 = &(*v_e); vu_str* _t146 = &(*v_expect); T_CT _t147 = fn_g_ifx(_t144, _t145, _t146);  _t147; });
+            T_CT _t145 = ({ T_G* _t141 = &(*v_g); T_Node* _t142 = &(*v_e); vu_str* _t143 = &(*v_expect); T_CT _t144 = fn_g_ifx(_t141, _t142, _t143);  _t144; });
             #line 9031 "vuc.vu"
             drop_Str(&_t1);
             #line 9031 "vuc.vu"
-            return _t148;
+            return _t145;
         #line 9031 "vuc.vu"
         }
     #line 9031 "vuc.vu"
@@ -129892,7 +129896,7 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
     #line 9032 "vuc.vu"
     VU_AT(VU_L(9032));
     #line 9032 "vuc.vu"
-    if (({ vu_str *_t149 = &(*v_k); bool _t150 = (vu_str_eq_lit(&(*_t149), "call", 4)); _t150; })) {
+    if (({ vu_str *_t146 = &(*v_k); bool _t147 = (vu_str_eq_lit(&(*_t146), "call", 4)); _t147; })) {
         #line 9034 "vuc.vu"
         VU_AT(VU_L(9034));
         #line 9034 "vuc.vu"
@@ -129900,7 +129904,7 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
             #line 9035 "vuc.vu"
             VU_AT(VU_L(9035));
             #line 9035 "vuc.vu"
-            T_CT v_lc = ({ T_G* _t151 = &(*v_g); T_Node* _t152 = &(*v_e); vu_str* _t153 = &(*v_expect); T_CT _t154 = fn_lix_call(_t151, _t152, _t153);  _t154; });
+            T_CT v_lc = ({ T_G* _t148 = &(*v_g); T_Node* _t149 = &(*v_e); vu_str* _t150 = &(*v_expect); T_CT _t151 = fn_lix_call(_t148, _t149, _t150);  _t151; });
             #line 9036 "vuc.vu"
             VU_AT(VU_L(9036));
             #line 9036 "vuc.vu"
@@ -129910,11 +129914,11 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
                 #line 9036 "vuc.vu"
                 {
                     #line 9036 "vuc.vu"
-                    T_CT _t155 = VU_MV(v_lc);
+                    T_CT _t152 = VU_MV(v_lc);
                     #line 9036 "vuc.vu"
                     drop_Str(&_t1);
                     #line 9036 "vuc.vu"
-                    return _t155;
+                    return _t152;
                 #line 9036 "vuc.vu"
                 }
             #line 9036 "vuc.vu"
@@ -129928,11 +129932,11 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
         #line 9037 "vuc.vu"
         {
             #line 9037 "vuc.vu"
-            T_CT _t160 = ({ T_G* _t156 = &(*v_g); T_Node* _t157 = &(*v_e); vu_str* _t158 = &(*v_expect); T_CT _t159 = fn_g_call(_t156, _t157, _t158);  _t159; });
+            T_CT _t157 = ({ T_G* _t153 = &(*v_g); T_Node* _t154 = &(*v_e); vu_str* _t155 = &(*v_expect); T_CT _t156 = fn_g_call(_t153, _t154, _t155);  _t156; });
             #line 9037 "vuc.vu"
             drop_Str(&_t1);
             #line 9037 "vuc.vu"
-            return _t160;
+            return _t157;
         #line 9037 "vuc.vu"
         }
     #line 9032 "vuc.vu"
@@ -129940,17 +129944,17 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
     #line 9038 "vuc.vu"
     VU_AT(VU_L(9038));
     #line 9038 "vuc.vu"
-    if (({ vu_str *_t161 = &(*v_k); bool _t162 = (vu_str_eq_lit(&(*_t161), "lambda", 6)); _t162; })) {
+    if (({ vu_str *_t158 = &(*v_k); bool _t159 = (vu_str_eq_lit(&(*_t158), "lambda", 6)); _t159; })) {
         #line 9038 "vuc.vu"
         VU_AT(VU_L(9038));
         #line 9038 "vuc.vu"
         {
             #line 9038 "vuc.vu"
-            T_CT _t167 = ({ T_G* _t163 = &(*v_g); T_Node* _t164 = &(*v_e); vu_str* _t165 = &(*v_expect); T_CT _t166 = fn_g_lambda(_t163, _t164, _t165);  _t166; });
+            T_CT _t164 = ({ T_G* _t160 = &(*v_g); T_Node* _t161 = &(*v_e); vu_str* _t162 = &(*v_expect); T_CT _t163 = fn_g_lambda(_t160, _t161, _t162);  _t163; });
             #line 9038 "vuc.vu"
             drop_Str(&_t1);
             #line 9038 "vuc.vu"
-            return _t167;
+            return _t164;
         #line 9038 "vuc.vu"
         }
     #line 9038 "vuc.vu"
@@ -129960,11 +129964,11 @@ VU_FN T_CT fn_gen_kind(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict
     #line 9039 "vuc.vu"
     {
         #line 9039 "vuc.vu"
-        T_CT _t176 = ({ T_G* _t168 = &(*v_g); int64_t _t169 = (*v_e).f_line; vu_str _t174 = ({ vu_str _t170 = vu_str_lit("internal error: can't generate ", 31); vu_str _t173 = ({ vu_str *_t171 = &(*v_k); vu_str _t172 = vu_str_concat(&_t170, &(*_t171)); _t172; }); drop_Str(&_t170); _t173; }); T_CT _t175 = fn_die_ct(_t168, _t169, &_t174); drop_Str(&_t174); _t175; });
+        T_CT _t173 = ({ T_G* _t165 = &(*v_g); int64_t _t166 = (*v_e).f_line; vu_str _t171 = ({ vu_str _t167 = vu_str_lit("internal error: can't generate ", 31); vu_str _t170 = ({ vu_str *_t168 = &(*v_k); vu_str _t169 = vu_str_concat(&_t167, &(*_t168)); _t169; }); drop_Str(&_t167); _t170; }); T_CT _t172 = fn_die_ct(_t165, _t166, &_t171); drop_Str(&_t171); _t172; });
         #line 9039 "vuc.vu"
         drop_Str(&_t1);
         #line 9039 "vuc.vu"
-        return _t176;
+        return _t173;
     #line 9039 "vuc.vu"
     }
     #line 8999 "vuc.vu"
@@ -180940,4 +180944,4 @@ VU_FN VU_CLONE T_CT fn_pm_builtin(T_G *restrict v_g, T_Node *restrict v_e, vu_st
     #line 15050 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 3265961327 */
+#include "vuc_seed_tail.h" /* 1276765876 */

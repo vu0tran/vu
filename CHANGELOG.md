@@ -26,7 +26,64 @@ goes to a copy of it that takes the struct (`kp_lend`, `VU_KEEP_LEND=off`); this
 Also in kept scans: a loop whose body changes a variable of its test by a method call (`k.bump()`) isn't
 kept now, as with `bump(&k)` before.
 
-@@CHECKS@@
+`bench/kept/find.vu`, built as usual and with `VU_KEEP_KEYS=off VU_KEEP_IN=off`: instructions a search, before → now
+(times fewer), on an M1 Max. Cycles aren't given: the machine was too busy to measure them.
+
+| search | 1,000 elements | 10,000 | 10,000, 4 changed between searches |
+|---|---|---|---|
+| a Str key, the first match | 10,142 → 1,511 (6.71) | 98,191 → 2,683 (36.60) | 77,191 → 33,975 (2.27) |
+| an Int key, the first match | 3,561 → 1,036 (3.44) | 30,986 → 1,483 (20.89) | 32,344 → 17,050 (1.90) |
+| a Str key that no element has | 8,830 → 1,302 (6.78) | 81,982 → 2,308 (35.52) | 104,327 → 35,388 (2.95) |
+| a sum over one key's few elements | 6,623 → 1,655 (4.00) | 60,861 → 2,730 (22.30) | 62,332 → 19,056 (3.27) |
+| `x in s.names`, Str | 10,311 → 1,550 (6.65) | 98,227 → 2,779 (35.35) | 77,130 → 31,586 (2.44) |
+| an Int key that every eighth element has | 8,304 → 8,918 (0.93) | 77,428 → 83,622 (0.93) | 78,727 → 85,235 (0.92) |
+
+**It loses** where a key's elements are in nearly every block (the last row's search: up to 9% more instructions), and by
+up to 5% at 1,000 elements when 4 change between two searches. At 100 elements nothing is kept, and no search but
+the last row's costs over 2% more. Peak memory was the same to 0.1 MB.
+
+Checked: tests 7416 to 7423; 72 random programs with 636 kept scans give the same output as with `VU_KEEP=off`, 12 of
+them with sanitizers; gcc 14 with the gate's flags reports nothing.
+
+## Extern calls in a loop moved out of its function
+
+`vu build` gave C that didn't compile ("use of undeclared identifier 'vu_inpar'") for a function with a loop like
+
+```
+for t in tabs:
+  if web(t.url):
+    let site = window_name(ffi, t.url)
+    names[t.id] = site + ""
+    if site not in shown: shown.push(site)
+```
+
+The compiler moves such a loop's general version, which seldom runs, into a function of its own. A function that
+calls C asks once, at its start, whether it runs inside a par loop, and the function made for the loop didn't
+ask. Now it does, and where no par loop can reach it the question is left out, as elsewhere.
+
+Tests: `tests/ffi/116_loop_moved_out`, which the compiler before this can't build, and `117_moved_loop_in_par`: the
+same function called from a par loop still stops the program with the message. One round; nothing else found.
+
+## Comprehensions over a list whose scans are kept
+
+`let ids = [r.id for r in s.rows if r.id > n]`, with no type written, was refused by `vu build` ("can't tell the
+type of this comprehension's elements") when `s.rows` is a list in a struct, though `vu check` took it: since
+scans are kept between calls, the comprehension's loop is one, and the checker, which reads the type from what
+that loop adds, didn't look inside. So was `s.rows = [Row(...) for r in s.rows if ...]`, and maps, sets and
+nested ones. It looks inside now, and past the marks that may stand before the loop.
+
+Two older faults beside it:
+
+- In `[i + r.id for i, r in s.rows]` the counter `i` was taken for an element when the type isn't written, which
+  refused the program (`vu check` too). It's an Int now.
+- A comprehension inside an expression, or making a map or a set, over a list the compiler stores split by field:
+  `vu build` refused it ("'for r in ...' needs a list"), as the rewrite passed over its loop.
+
+Attacked with tests 7424 and 7425 and with the generator of random programs for kept scans, which writes filtered
+comprehensions now (it hadn't: that is why it missed this). 120 of its programs compile, and 48 were run against
+the same program with nothing kept, 8 of them with ASan and UBSan: no difference. Rounds one to three found the
+two older faults and two mistakes in the mend itself (an element put together inside the filter's block; a list
+that is itself split by field); the last found nothing.
 
 ## Loops over maps with close Int keys
 
@@ -229,6 +286,38 @@ runtime with 1, 2 and 4 threads and passes on this one; ThreadSanitizer (gcc) fi
 on main before it: on a busy machine the pieces were all in the pipe before the reader ran (141 tries of 200 beside
 12 busy processes on 2 cores). The writer now waits until its first piece has been read: 200 of 200 pass there, and
 a reader that never pauses still fails.
+
+## CI: macOS's split builds and services once a day
+
+A merge ran 9 jobs on macOS, where the account has 5 runners. The three split jobs took 7 to 14 minutes each and
+the services job about 5, mostly on what Linux checks too. They now run daily (and by hand); a merge keeps `core` and the
+targeted tests. **What this gives up**: a failure only they find (three on arm64 Macs so far, none the
+compiler's fault) shows up to a day later.
+
+## CI: a quick tier for pull requests, aimed at five minutes
+
+In the runs of Dec 27 a pull request's checks took 20 to 126 minutes, for three reasons: waiting for one of the
+account's 20 runners (5 for macOS), up to 80 minutes; work the change couldn't affect; and parts that ran 28 to 36
+minutes though planned at 14.
+
+- **`tests/quick.py` plans a pull request.** Both compilers write the C of every program, and a targeted test, or a
+  suite that only builds the repository's programs, runs only if its C or errors changed. Of 2,821 targeted tests,
+  #267 changes 149 and #263 279. #250 and #252 change about 2,150: then up to a budget are chosen, two for each piece
+  of changed C that programs share, and the rest are left to the whole gate on main.
+- **Each program is built once**, with the sanitizers: release, `--san`, `--san-pool` and `--tsan` builds compile
+  the same C, and the C compiler is nearly all the time (12 tests: 62 s building, 1.5 s running).
+- **The compiler is bootstrapped with clang -O0**: 8 s for 127 on two cores, and it writes the same C.
+- **The fixed point is checked by writing the seed again** from the compiler the seed made, in seconds.
+- **ARM64 and macOS**: 2 jobs and 1 for a pull request, with the tests it affects; they ran all of them in 13.
+- **main's own runs leave room**: at most 5 parts of the whole gate and 3 jobs of ci.yml at once.
+- The direct backend's jobs no longer build the optimized compiler on a pull request, and build its programs side by side.
+
+**What this gives up**: `run_memo.sh`, and for a runtime change `run_mt.sh` and `run_wasm.sh`, now run only after the
+merge, as do release and pool builds, and most of the tests when most C changes. The whole gate on main takes longer.
+**Measured** (gate run 52148767857, before the last replanning): planning 19 s, 14 of 16 jobs passed in 1 to 6 minutes. The other
+two were a shard of `run_split.sh`, now left to main always, and macOS, which got no runner in 11 minutes and which the
+verdict no longer waits for. **Not measured**: a pull request that changes the C the compiler writes.
+`r22_13_chain_20000.vu` runs only in the whole gate: the unoptimized compiler runs out of stack on it.
 
 ## CI: a pull request runs less, the scheduled gate everything
 

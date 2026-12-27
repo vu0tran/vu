@@ -8,7 +8,7 @@ PY=${STRIPE_PY:-python3}
 work=$(mktemp -d)
 pass=0; fail=0
 $PY stripe/model.py cases "$work/hooks" "${SEED:-$RANDOM}"
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build stripe/main.vu $flags -o "$work/main" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build $flags"; cat "$work/err"; continue; fi
   rm -f "$work/port"
   python3 stripe/model.py serve "$work/port" "$work/log" & srv=$!

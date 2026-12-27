@@ -1044,6 +1044,15 @@ fn soa_expr_own(var s: Soa, own n0: Node, ctx: Str) -> Node:
   if n.k == "block":
     soa_block(&s, &n)
     return n
+  # (a comprehension's loop is a statement, though it stands in an expression)
+  if n.k == "compr" and n.kids.len == 2 and n.kids[1].k == "each" and soa_of(s, n.kids[1].kids[0]) != "":
+    var made: [Node] = []
+    let lp = copy_node(n.kids[1])
+    soa_stmt(&s, lp, &made)
+    if made.len == 1: swap(&n.kids[1], &made[0])
+    let first = soa_expr(&s, n.kids[0], "")
+    n.kids[0] = first
+    return n
   # x.f of a for loop's variable over a split list
   if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in s.subp:
     let x = n.kids[0].name + ""
