@@ -2259,6 +2259,15 @@ fn sret(var b:B,name:Str,p:[Str]):
   call(&b,("sret:" if b.arm else "")+name,args1)
 
 # only: the separator, if it's one byte known here, else -1
+# x.lower() or x.upper(): in the C runtime when it isn't all ASCII.
+fn cased(var b:B,x,up:Str):
+  call(&b,"Vdxcased",[x,up])
+  let slow=newlabel(&b)
+  let done=newlabel(&b)
+  b.code+=" test %rax,%rax\n jz {slow}\n jmp {done}\n{slow}:\n"
+  sret(&b,"vu_case",[x,up])
+  b.code+="{done}:\n"
+
 fn splitloop(var b:B,x:Str,y:Str,chars:Bool,only:Int):
   b.code+=" mov {x},%rcx\n"
   give_up(&b,"%rcx")
@@ -3260,8 +3269,8 @@ fn invoke1(g:Info,var b:B,e:N):
       if not copy: b.code+=" movq $0,16(%rax)\n"
     elif n=="read_stdin" and p.len==1: throwing(&b,"vu_os_read_stdin_all_now",p,"Str")
     elif n=="read_stdin": throwing(&b,"vu_os_read_stdin_now",p,"Str")
-    elif n=="upper": sret(&b,"vu_case",[x,"$1"])
-    elif n=="lower": sret(&b,"vu_case",[x,"$0"])
+    elif n=="upper": cased(&b,x,"$1")
+    elif n=="lower": cased(&b,x,"$0")
     elif n=="get":
       call(&b,"Vdxfind",[x,y,flag(t.startswith("{{Str:"))])
       let l = newlabel(&b)
@@ -7829,7 +7838,7 @@ fn simplify(var g:Info,own:Int):
     simpler(g,&e,&id)
     if e.k=="fn":
       topped(g,&e,&id)
-      piecewise(&e,&id)
+      piecewise(g,&e,&id)
       blocked(g,&e,&id)
       made_once(g,&e,false,&id)
       pour(g,&e)
@@ -8241,10 +8250,11 @@ fn looked_into(g:Info,var e:N,var id:Int):
   var b=copy_path(e.c[0])
   while b.k=="field" or b.k=="index": b=copy_path(b.c[0])
   # (a text that's made only for its length)
-  let letters=e.k=="field" and e.n=="len" and b.k=="call" and b.t=="Str" and same_tree(b,e.c[0]) and b.c[0].k=="field" and b.c[0].n in ["lower","upper","replace","join"] and not b.c[0].t.startswith("<")
+  let letters=e.k=="field" and e.n=="len" and b.k=="call" and (b.t=="Str" or b.t=="") and same_tree(b,e.c[0]) and b.c[0].k=="field" and b.c[0].n in ["lower","upper","replace","join"] and not b.c[0].t.startswith("<")
   if b.k!="call" or not (letters or fresh(g,b)): return
   var t=b.t+""
   if t=="" and b.c[0].k=="field" and b.c[0].n=="split": t="[Str]"
+  if letters: t="Str"
   if t=="" and b.c[0].k=="name" and b.c[0].n in g.fun:
     let f=g.items[g.fun[b.c[0].n]]
     if f.ns=="" and not fallible(f): t=f.ret+""
@@ -8652,44 +8662,79 @@ fn blocked(g:Info,var e:N,var id:Int):
   let all=node("block","","","",e,[l_at,l_n,some])
   e=all
 
-# for line in t.split("\n"): the pieces are made one at a time, as the loop gets to them, and there's no list.
-fn piecewise(var e:N,var id:Int):
-  for i in 0..e.c.len: piecewise(&e.c[i],&id)
-  if e.k!="each" or e.a or e.m!="" or e.o!="" or e.look!="" or e.n=="_" or e.c[1].k!="block": return
-  let x=copy_path(e.c[0])
-  if x.k!="call" or x.c.len!=2 or x.c[0].k!="field" or x.c[0].n!="split" or x.c[0].c[0].t!="Str" or not istext(x.c[1].c[0]) or textbytes(x.c[1].c[0]).len==0: return
+# for line in t.split("\n"): the pieces are made one at a time, as the loop gets to them, and there's no list. The
+# same for t.split(), t.chars() and t.codes(), and for a function that does no more than give one of these.
+fn piecewise(g:Info,var e:N,var id:Int):
+  for i in 0..e.c.len: piecewise(g,&e.c[i],&id)
+  if e.k!="each" or e.a or e.o!="" or e.look!="" or e.c.len!=2 or e.c[1].k!="block": return
+  var x=copy_path(e.c[0])
+  if x.k=="call" and x.c.len==2 and x.c[0].k=="name" and x.c[0].t=="" and x.c[0].n in g.fun and x.c[1].k=="arg" and x.c[1].n=="" and (x.c[1].c[0].k=="name" or x.c[1].c[0].k=="str"):
+    let f=g.items[g.fun[x.c[0].n]]
+    if f.k!="fn" or f.o!="" or f.ns!="" or f.a or f.c.len!=2 or fallible(f) or f.c[0].c.len!=1 or f.c[0].c[0].b or f.c[0].c[0].a or f.c[0].c[0].ty!="Str": return
+    if f.c[1].k!="block" or f.c[1].c.len!=1 or f.c[1].c[0].k!="return" or f.c[1].c[0].c.len!=1: return
+    var gives=copy_path(f.c[1].c[0].c[0])
+    if gives.k!="call" or gives.c[0].k!="field" or gives.c[0].c[0].k!="name" or gives.c[0].c[0].n!=f.c[0].c[0].n: return
+    gives.c[0].c[0]=copy_path(x.c[1].c[0])
+    x=gives
+  if x.k!="call" or x.c[0].k!="field" or x.c[0].c[0].t!="Str" or x.c[0].t.startswith("<"): return
+  let how=x.c[0].n+""
+  let by_text=how=="split" and x.c.len==2 and x.c[1].n=="" and istext(x.c[1].c[0]) and textbytes(x.c[1].c[0]).len>0
+  if not by_text and not (x.c.len==1 and how in ["split","chars","codes"]): return
   let t=copy_path(x.c[0].c[0])
   # (what it goes through stays as it is while the loop runs)
   if t.k=="name" and (changes(e.c[1],t.n) or declares(e.c[1],t.n)): return
+  let name=e.m+"" if e.m!="" else e.n+""
   id+=1
   let s=node("name","$ps{id}","","Str",e,[])
   let from=node("name","$pf{id}","","Int",e,[])
-  let next=node("name","$pn{id}","","Int",e,[])
   let start=node("name","$pa{id}","","Int",e,[])
   let end=node("name","$pe{id}","","Int",e,[])
+  let at=node("name","$pi{id}","","Int",e,[])
+  let len=node("field","len","","Int",e,[copy_path(s)])
   var l_s=node("let",s.n,"","",e,[t])
   l_s.ty="Str"
-  var l_from=node("let",from.n,"","",e,[int_node(0,e)])
-  l_from.ty="Int"
-  l_from.a=true
-  var l_start=node("let",start.n,"","",e,[copy_path(from)])
-  l_start.ty="Int"
-  var l_next=node("let",next.n,"","",e,[support_call("dxnext",[copy_path(s),copy_path(x.c[1].c[0]),copy_path(start)],"Int",e)])
-  l_next.ty="Int"
-  let none=node("bin","","<","Bool",e,[copy_path(next),int_node(0,e)])
-  # (where the next one starts: -1 after the last)
-  var l_end=node("let",end.n,"","",e,[copy_path(next)])
-  l_end.ty="Int"
-  l_end.a=true
-  let ahead=node("assign","","=","",e,[copy_path(from),node("bin","","+%","Int",e,[copy_path(next),int_node(textbytes(x.c[1].c[0]).len,e)])])
-  let final=node("block","","","",e,[node("assign","","=","",e,[copy_path(end),node("field","len","","Int",e,[copy_path(s)])]),
-    node("assign","","=","",e,[copy_path(from),node("un","","-","Int",e,[int_node(1,e)])])])
-  let step=node("if","","","",e,[none,final,node("block","","","",e,[ahead])])
-  var item=node("let",e.n,"","",e,[node("slice","","","Str",e,[copy_path(s),copy_path(start),copy_path(end)])])
+  var out:[N]=[l_s,number_let(at,int_node(0,e),true)]
+  var turn:[N]=[number_let(start,from,false)]
+  var item=node("let",name,"","",e,[node("slice","","","Str",e,[copy_path(s),copy_path(start),copy_path(end)])])
   item.ty="Str"
-  let loop=node("while","","","",e,[node("bin","",">=","Bool",e,[copy_path(from),int_node(0,e)]),node("block","","","",e,[l_start,l_next,l_end,step,item,copy_path(e.c[1])])])
-  let all=node("block","","","",e,[l_s,l_from,loop])
+  var test=node("bin","","<","Bool",e,[copy_path(from),copy_path(len)])
+  if by_text:
+    let next=node("name","$pn{id}","","Int",e,[])
+    out.push(number_let(from,int_node(0,e),true))
+    turn.push(number_let(next,support_call("dxnext",[copy_path(s),copy_path(x.c[1].c[0]),copy_path(start)],"Int",e),false))
+    let none=node("bin","","<","Bool",e,[copy_path(next),int_node(0,e)])
+    # (where the next one starts: -1 after the last)
+    turn.push(number_let(end,next,true))
+    let ahead=node("assign","","=","",e,[copy_path(from),node("bin","","+%","Int",e,[copy_path(next),int_node(textbytes(x.c[1].c[0]).len,e)])])
+    let final=node("block","","","",e,[node("assign","","=","",e,[copy_path(end),copy_path(len)]),
+      node("assign","","=","",e,[copy_path(from),node("un","","-","Int",e,[int_node(1,e)])])])
+    turn.push(node("if","","","",e,[none,final,node("block","","","",e,[ahead])]))
+    test=node("bin","",">=","Bool",e,[copy_path(from),int_node(0,e)])
+  elif how=="split":
+    out.push(number_let(from,support_call("dxpastspace",[copy_path(s),int_node(0,e)],"Int",e),true))
+    turn.push(number_let(end,support_call("dxtospace",[copy_path(s),copy_path(start)],"Int",e),false))
+    turn.push(node("assign","","=","",e,[copy_path(from),support_call("dxpastspace",[copy_path(s),copy_path(end)],"Int",e)]))
+  else:
+    out.push(number_let(from,int_node(0,e),true))
+    turn.push(node("assign","","=","",e,[copy_path(from),node("bin","","+%","Int",e,[copy_path(start),support_call("dxcharsize",[copy_path(s),copy_path(start)],"Int",e)])]))
+    if how=="chars": item.c=[support_call("dxcharof",[copy_path(s),copy_path(start),copy_path(from)],"Str",e)]
+    else:
+      item.c=[support_call("dxcodeof",[copy_path(s),copy_path(start)],"Int",e)]
+      item.ty="Int"
+  if e.m!="":
+    if e.n!="_" and e.n!="": turn.push(number_let(node("name",e.n,"","Int",e,[]),at,false))
+    turn.push(node("assign","","=","",e,[copy_path(at),node("bin","","+%","Int",e,[copy_path(at),int_node(1,e)])]))
+  if name!="_": turn.push(item)
+  turn.push(copy_path(e.c[1]))
+  out.push(node("while","","","",e,[test,node("block","","","",e,turn)]))
+  let all=node("block","","","",e,out)
   e=all
+
+fn number_let(name,x:N,changes:Bool)->N:
+  var l=node("let",name.n,"","",name,[copy_path(x)])
+  l.ty="Int"
+  l.a=changes
+  return l
 
 # A function whose calls of itself are all the last thing it does, with numbers or structs that may be nil for
 # arguments (the others passed on as they are): a loop.

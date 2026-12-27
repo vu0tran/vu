@@ -2043,3 +2043,83 @@ fn dxcomparetexts(x,y: Int) -> Int:
   return m - n
 
 fn dxtextless(x,y: Int) -> Bool: return dxcomparetexts(x,y) < 0
+
+# s.lower(), or s.upper() (up): 8 letters at a time (dxcaseis). 0 when it isn't all ASCII.
+fn dxcased(s,up: Int) -> Int:
+  let n = dxload(s,1)
+  let p = dxload(s,0)
+  let first = 2242545357980376863 if up == 1 else 4557430888798830399
+  let past = 361700864190383365 if up == 1 else 2676586395008836901
+  let top = -9187201950435737472
+  let out = dxtext(n+16)
+  let to = dxload(out,0)
+  dxblit(to,p,n,p,p+n)
+  var i = 0
+  while i < n:
+    let w = dxload(to+i,0)
+    # (what's behind the last byte is 0 or left over: its bits don't count)
+    let mine = -1 if n-i >= 8 else (1 << (8*(n-i))) - 1
+    if w & top & mine != 0:
+      dxstore(out,1,0)
+      dxdropstr(out)
+      return 0
+    let hit = (w +% first) & ((w +% past) ^ -1) & top
+    if i+8 <= n: dxstore(to+i,0,w ^ (hit >>> 2))
+    else: dxstore(to+i,0,w ^ ((hit & mine) >>> 2))
+    i += 8
+  dxstore(out,1,n)
+  return out
+
+# Where the next word of s starts, from i on, and where the word at i ends (split() without a separator).
+fn dxpastspace(s,i: Int) -> Int:
+  let p = dxload(s,0)
+  let n = dxload(s,1)
+  var j = i
+  while j < n:
+    let c = dxload1(p,j)
+    if c != 32 and (c < 9 or c > 13): break
+    j += 1
+  return j
+
+fn dxtospace(s,i: Int) -> Int:
+  let p = dxload(s,0)
+  let n = dxload(s,1)
+  var j = i
+  while j < n:
+    let c = dxload1(p,j)
+    if c == 32 or (c >= 9 and c <= 13): break
+    j += 1
+  return j
+
+# How many bytes the character at i of s takes, the character as a text (bytes that are none are U+FFFD), and its
+# number.
+fn dxcharsize(s,i: Int) -> Int:
+  let p = dxload(s,0)
+  if dxload1(p,i) < 128: return 1
+  let cell = dxnew(1)
+  let k = dxc_utf8_next(p+i,dxload(s,1)-i,cell)
+  dxfree(cell,8)
+  return k
+
+fn dxcodeof(s,i: Int) -> Int:
+  let p = dxload(s,0)
+  let c = dxload1(p,i)
+  if c < 128: return c
+  let cell = dxnew(1)
+  let k = dxc_utf8_next(p+i,dxload(s,1)-i,cell)
+  let x = dxsigned(dxload(cell,0))
+  dxfree(cell,8)
+  return 65533 if x < 0 else x
+
+fn dxcharof(s,i,end: Int) -> Int:
+  let out = dxtext(16)
+  let to = dxload(out,0)
+  if dxload1(dxload(s,0),i) >= 128 and dxcodeof(s,i) == 65533:
+    dxstore4(to,0,12435439)
+    dxstore(out,1,3)
+    return out
+  var w = 0
+  for k in 0..end-i: w = w | (dxload1(dxload(s,0),i+k) << (8*k))
+  dxstore4(to,0,w)
+  dxstore(out,1,end-i)
+  return out
