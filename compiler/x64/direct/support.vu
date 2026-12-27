@@ -1718,12 +1718,13 @@ fn dxcutis(s,a,b,x: Int) -> Bool:
     if dxload1(p,i) != dxload1(q,i): return false
   return true
 
-# Numbers of 32 bits, 4 bytes each (slim in emit.vu): room for twice as many as c, and n of them that are all x.
+# Numbers of 32 bits, 4 bytes each (slim in emit.vu): room for twice as many as c (16 at least), and n of them that are all x.
 fn dxgrow4(p,c: Int) -> Int:
-  if c == 0: return dxnew(8)
-  let same = dxregrow(p,c*4,c*8)
+  let to = max(16,c*2)
+  if c == 0: return dxnew(to/2)
+  let same = dxregrow(p,c*4,to*4)
   if same != 0: return same
-  let a = dxnew(c)
+  let a = dxnew(to/2)
   dxcopy(a,p,(c+1)/2)
   dxfree(p,(c+1)/2*8)
   return a

@@ -9031,6 +9031,7 @@ fn slim(var f:N,var id:Int):
   var lets:{Str:N}={}
   var turns:{Str:Reach}={}
   var twice:{Str:Bool}={}
+  say_names(f.c[0],&lets,&turns,&twice)
   say_names(f.c[1],&lets,&turns,&twice)
   for k,v in twice:
     if k in lets: lets.remove(k)
