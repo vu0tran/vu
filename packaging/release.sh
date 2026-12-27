@@ -34,7 +34,8 @@ if [ -n "$march" ] && [ -f compiler/vuc.vu ] && grep -q -- '--pgo' compiler/rt/h
   r="$PWD"
   # (VU_PGO_CC: the C compiler for it; the release workflow names clang on Linux, where it made the
   # profile-guided compiler 23% faster than gcc's did, against 10.5% (bench/cflags.py, ARM64))
-  pgo() { (cd compiler && CC="$1" VU_MARCH="$march" ./vuc build vuc.vu -o "$t/vuc" --emit-c "$t/vuc.c" \
+  # (VU_MEMO and VU_PARMAP_OFF as in compiler/build.sh, or its C can't be the seed's)
+  pgo() { (cd compiler && CC="$1" VU_MARCH="$march" VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build vuc.vu -o "$t/vuc" --emit-c "$t/vuc.c" \
     --pgo "check $r/ts/vlint.vu" --pgo "check $r/knip/vknip.vu" --pgo "check $r/golint/main.vu"); }
   pgo "${VU_PGO_CC:-$cc}" || { [ "${VU_PGO_CC:-$cc}" != "$cc" ] && echo "release: no profile-guided build with $VU_PGO_CC; with $cc" && pgo "$cc"; } \
     || { echo "release: the profile-guided build failed"; exit 1; }

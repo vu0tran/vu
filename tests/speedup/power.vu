@@ -1,0 +1,12 @@
+fn power(base: Int, n: Int) -> Int:
+  if n < 0: return 0
+  var v = 1
+  for i in 0..n:
+    v = v * base
+    if v == 0 or v == 1: return power_small(base, n)
+  return v
+
+fn power_small(base: Int, n: Int) -> Int:
+  if n == 0 or base == 1: return 1
+  if base == -1: return 1 - 2 * (n % 2)
+  return 0

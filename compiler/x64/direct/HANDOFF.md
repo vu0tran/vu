@@ -102,6 +102,7 @@ The loop is [dev.py](dev.py), which keeps everything that doesn't depend on the 
     PDF_LIB=... dev.py vknip      vknip: check.py and paired.py. It must stay above 80%
     fuzz.py --seed N --known      a batch of edits; a new seed each time
     fuzz_texts.py --seed N        the same, for texts, numbers, maps, growing lists and closures
+    names.py                      functions of a program's own named like each built-in method (dev.py test runs it)
     stress.py NATIVE REFERENCE    the same
 
 Compare speeds only between runs taken side by side, as dev.py and paired.py do: a shared machine's
