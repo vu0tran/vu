@@ -82,6 +82,12 @@ type Index:
   col: Str      # the field its searches compare, "?" until the first is written
   deep: Int     # how many functions expanded here deep
 
+# A pure call that a loop repeats: whether its value is known yet, and the value. Slots.
+type Once:
+  id: Int
+  known, value: Str
+  each: Bool     # the value is for one pass
+
 type B:
   code: Str = ""
   data: Str = ""
@@ -106,6 +112,8 @@ type B:
   trusted: Bool = false # support.vu's own functions: nothing in them is checked
   index: [Index] = []   # of the loops around this code
   hunts: [Hunt] = []    # the searches among those loops
+  once: [Once] = []     # the pure calls they repeat
+  fresh: [Str] = []     # of those, what the loop about to be written must forget at the start of each pass
   leak: Bool = false  # drops nothing (see Info.scratch)
   drops: {Str: Int} = {}  # the types dropped
   stored: Str = ""    # the slot or constant the assignment just emitted wrote to its place
@@ -2461,6 +2469,26 @@ fn refs(g:Info,var b:B,e:N):
       reload(&b,mirrored(b,e.c[i].c[0].c[0]))
 
 fn invoke(g:Info,var b:B,e:N):
+  if e.look.startswith("@"):
+    # (a call this loop repeats: the first one leaves its value for the others)
+    let id=val(e.look[1..e.look.len])
+    var i=b.once.len-1
+    while i>=0 and b.once[i].id!=id: i-=1
+    if i>=0:
+      let known=b.once[i].known+""
+      let value=b.once[i].value+""
+      let have=newlabel(&b)
+      let sure=b.seen.len
+      b.code+=" cmpq $0,{known}\n jne {have}\n"
+      var plain=copy_path(e)
+      plain.look=""
+      invoke(g,&b,plain)
+      b.code+=" mov %rax,{value}\n movq $1,{known}\n"
+      forget(&b,sure)
+      b.code+="{have}:\n mov {value},%rax\n"
+      b.done=""
+      b.inl=false
+      return
   b.inl=false
   b.done=""
   invoke1(g,&b,e)
@@ -2990,8 +3018,9 @@ type Hunt:
 fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
   var h=Hunt()
   let bar=e.look.find("|")
-  if bar<0 or bar+1==e.look.len or b.index.len==0: return h
-  let part=e.look[bar+1..].split(" ")
+  if bar<0 or b.index.len==0: return h
+  let part=e.look.split("|")[1].split(" ")
+  if part.len<4: return h
   let body=e.c[e.c.len-1]
   let x=copy_path(body.c[val(part[0])].c[0].c[val(part[1])])
   let t=typ(g,b,xs)
@@ -3061,7 +3090,18 @@ fn loopstmt(g:Info,var b:B,e:N):
         let all=newlabel(&b)
         b.code+=" movq $0,{x.work}\n movq $0,{x.at}\n movabs $9223372036854775807,%rax\n mov %rax,{x.limit}\n mov {slot},%rcx\n mov 8(%rcx),%rax\n cmp ${12 if of=="Str" else 48},%rax\n jl {few}\n imul ${6 if of=="Str" else 24},%rax\n mov %rax,{x.limit}\n{few}:\n"
         b.index.push(x)
+  let calls=b.once.len
+  var fresh:[Str]=[]
+  if e.look.count("|")==2 and not b.trusted:
+    for x in e.look.split("|")[2].split(" "):
+      let p=x.split(":")
+      let y=Once(val(p[0]),tmp(&b),tmp(&b),p[1]=="2")
+      b.code+=" movq $0,{y.known}\n movq $0,{y.value}\n"
+      if y.each: fresh.push(y.known+"")
+      b.once.push(y)
+  b.fresh=fresh
   loop1(g,&b,e)
+  while b.once.len>calls: b.once.pop()
   while b.index.len>had:
     let x=b.index.pop()
     drop_index(&b,x.at)
@@ -3071,7 +3111,13 @@ fn drop_index(var b:B,at:Str):
   let l=newlabel(&b)
   b.code+=" mov {at},%rdi\n test %rdi,%rdi\n jz {l}\n call Vdxunindex,1\n{l}:\n"
 
+# The start of a pass.
+fn pass(var b:B,fresh:[Str]):
+  for x in fresh: b.code+=" movq $0,{x}\n"
+
 fn loop1(g:Info,var b:B,e:N):
+  var again:[Str]=[]
+  swap(&b.fresh,&again)
   let br = b.br + ""
   let cont = b.cont + ""
   let begin = newlabel(&b)
@@ -3121,6 +3167,7 @@ fn loop1(g:Info,var b:B,e:N):
       b.locals[at].lo=min(from.lo,to.lo)
       b.locals[at].hi=max(from.hi,to.hi)
     b.code += "{begin}:\n mov {i},%rax\n cmp {hi},%rax\n {("jl" if e.a else "jle") if down else ("jg" if e.a else "jge")} {end}\n"
+    pass(&b,again)
     stmt(g,&b,e.c[body])
     b.code += "{step}:\n mov {i},%rax\n add {stride},%rax\n jo {end}\n mov %rax,{i}\n"
   elif e.k=="range":
@@ -3157,6 +3204,7 @@ fn loop1(g:Info,var b:B,e:N):
           let str=argval(g,&b,at.c[0])
           b.code+=" mov {str},%rdi\n mov {i},%rsi\n call dxwide\n mov %rax,{i}\n"
     b.code += " mov {i},%rax\n cmp {hi},%rax\n jge {end}\n"
+    pass(&b,again)
     stmt(g,&b,e.c[2])
     if bounded: b.under.pop()
     b.code += "{step}:\n"
@@ -3219,6 +3267,7 @@ fn loop1(g:Info,var b:B,e:N):
           let back=newlabel(&b)
           b.code+=" mov {map},%rcx\n cmpq $65536,16(%rcx)\n jae {far}\n{back}:\n"
           aside(&b,far," mov {map},%rdi\n mov {i},%rax\n mov {data},%rsi\n lea (%rsi,%rax,8),%rsi\n mov {n},%rdx\n sub %rax,%rdx\n call {"Vdxahead" if t=="[Str]" else "Vdxaheadi"}\n",back)
+    pass(&b,again)
     stmt(g,&b,e.c[1])
     b.code += "{step}:\n"
     hunt_step(&b,hunting,i,begin)

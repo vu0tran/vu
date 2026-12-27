@@ -1,3 +1,29 @@
+# Pure calls loop n repeats, as ph_enter in c4_stmt.vu chooses them: those with the same value on every pass
+# (how 1), and those a pass makes twice or more (how 2). once_at: a call's slot, named by the first such call;
+# once_in: a loop's slots. Only calls that give a number or a Bool. An outer loop has its turn first.
+fn once_calls(var g: G, n: Node):
+  let lean = g.lean
+  g.lean = false
+  let calls = ph_cands(g, n)
+  g.lean = lean
+  var first: {Str: Int} = {}
+  var slots: [Str] = []
+  for i in 0..calls.len:
+    let c = calls[i]
+    if c.how == 3 or c.id in g.once_at or c.fname.startswith("."): continue
+    let t = g.fns[c.fname].ret
+    if t != "Int" and t != "Float" and t != "Bool" and t != "Byte": continue
+    if c.how == 2 and not (c.key in first):
+      var again = false
+      for j in i + 1..calls.len:
+        if calls[j].how == 2 and calls[j].key == c.key and not ph_apart(c.path, calls[j].path): again = true
+      if not again: continue
+    if not (c.key in first):
+      first[c.key] = c.id
+      slots.push("{c.id}:{c.how}")
+    g.once_at[c.id] = first[c.key]
+  if slots.len > 0: g.once_in[n.id] = join(slots, " ")
+
 fn count_ids(n: Node, var seen: {Int: Int}):
   seen[n.id] = seen.get(n.id, 0) + 1
   for kid in n.kids: count_ids(kid, &seen)
@@ -91,6 +117,11 @@ fn main(fs: Fs, os: Os) throws:
     for it in items: searches(tables[0], it, &all)
     for id, x in all:
       if seen.get(id, 0) == 1: look[id] = x + ""
+  if os.env("VU_X64_ONCE") != "0":
+    for id, x in tables[0].once_in:
+      if seen.get(id, 0) == 1: look[id] = look.get(id, "|") + "|" + x
+    for id, x in tables[0].once_at:
+      if seen.get(id, 0) == 1: look[id] = "@{x}"
   for it in items:
     var buf = ""
     tree_line(it, tables[0].ety, sure, look, &buf)
