@@ -1,0 +1,19 @@
+# loops over a few values written out (unrolled in emit.vu)
+fn main():
+  var s = 0
+  var a = 1
+  for i in 0..5:
+    for d in [i, -1, a, a * 2, 7]:
+      a += 1
+      if d == 7: s += 100
+      s = s * 3 % 100003 + d
+    for f in [0.5, float(i)]: s += int(f * 2.0)
+    for b in [true, i % 2 == 0]:
+      if b: s += 1
+    for d in [1, 2, 3]:
+      if d == 2: break
+      s += d
+    for d in [1, 2, 3]:
+      if d == 2: continue
+      s += d
+  print("{s} {a}")

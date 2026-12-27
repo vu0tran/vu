@@ -153,6 +153,9 @@ fn dxfetch(p: Int): return              # brings p's line into the cache
 fn dxraw(bytes: Int) -> Int: return 0   # dxsmall, not cleared
 fn dxwords(e,key: Int): return          # dxfill without the hash
 fn dxstore4(p,i,x: Int): return
+fn dxload4s(p,i: Int) -> Int: return 0
+fn dxlanes4(p,n,out: Int): return
+fn dxlanesless4(p,n,out,c: Int): return
 fn dxinthash(key: Int) -> Int:
   let x = key *% -7046029254386353131
   return x ^ (x >>> 32)
@@ -1714,3 +1717,50 @@ fn dxcutis(s,a,b,x: Int) -> Bool:
   for i in 0..n:
     if dxload1(p,i) != dxload1(q,i): return false
   return true
+
+# Numbers of 32 bits, 4 bytes each (slim in emit.vu): room for twice as many as c, and n of them that are all x.
+fn dxgrow4(p,c: Int) -> Int:
+  if c == 0: return dxnew(8)
+  let same = dxregrow(p,c*4,c*8)
+  if same != 0: return same
+  let a = dxnew(c)
+  dxcopy(a,p,(c+1)/2)
+  dxfree(p,(c+1)/2*8)
+  return a
+
+fn dxmake4(n,x: Int) -> Int:
+  let a = dxnew((n+1)/2)
+  if x != 0:
+    for i in 0..n: dxstore4(a,i,x)
+  return a
+
+fn dxsum4(p,n,s0: Int) -> Int:
+  var s = s0
+  var i = 0
+  if n >= 24:
+    let out = dxnew(2)
+    while n - i >= 8:
+      let m = min(n-i,1073741824) & -8
+      dxlanes4(p+4*i,m,out)
+      # (no more than 2^61 from where it was: when that can't leave 64 bits, no sum on the way did)
+      if s < 4611686018427387904 and s > -4611686018427387904: s = s +% dxload(out,0) +% dxload(out,1)
+      else:
+        for j in i..i+m: s = dxplus(s,dxload4s(p,j))
+      i += m
+    dxfree(out,16)
+  for j in i..n: s = dxplus(s,dxload4s(p,j))
+  return s
+
+fn dxless4(p,n,s0,c,no: Int) -> Int:
+  var k = 0
+  var i = 0
+  if n >= 24:
+    let out = dxnew(2)
+    let m = n & -4
+    dxlanesless4(p,m,out,c)
+    k = dxload(out,0) + dxload(out,1)
+    i = m
+    dxfree(out,16)
+  for j in i..n:
+    if dxload4s(p,j) < c: k += 1
+  return dxplus(s0,n-k if no == 1 else k)

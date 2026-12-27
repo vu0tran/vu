@@ -2304,7 +2304,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxregrow","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1","dxlanes","dxlanesless","dxpiece","dxask","dxsays"] or n.startswith("dxc_")
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxregrow","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxload4s","dxstore4","dxlanes4","dxlanesless4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1","dxlanes","dxlanesless","dxpiece","dxask","dxsays"] or n.startswith("dxc_")
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -3037,9 +3037,10 @@ fn invoke1(g:Info,var b:B,e:N):
   if n=="dxnew" and p[0].startswith("$") and val(p[0][1..p[0].len])<=128:
     b.code+=" mov ${val(p[0][1..p[0].len])*8},%edi\n call dxsmall\n"
     return
-  if n=="dxload4" or n=="dxstore4":
+  if n=="dxload4" or n=="dxstore4" or n=="dxload4s":
     b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n"
     if n=="dxload4": b.code+=" mov (%rcx,%rdx,4),%eax\n"
+    elif n=="dxload4s": b.code+=" mov (%rcx,%rdx,4),%eax\n shl $32,%rax\n sar $32,%rax\n"
     else: b.code+=" mov {p[2]},%rax\n mov %eax,(%rcx,%rdx,4)\n"
     return
   if b.trusted and n.startswith("dxc_"):
@@ -5412,6 +5413,44 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(" movupd %xmm0,(%rdx)")
   print(" movupd %xmm5,16(%rdx)")
   print(" ret")
+  # dxlanes4(p, n, out): the same for numbers of 32 bits: n (a multiple of 8) added up in out[0] + out[1]
+  print("Vdxlanes4:")
+  print(" pxor %xmm0,%xmm0")
+  print(" pxor %xmm1,%xmm1")
+  print("1:")
+  print(" pmovsxdq (%rdi),%xmm2")
+  print(" pmovsxdq 8(%rdi),%xmm3")
+  print(" pmovsxdq 16(%rdi),%xmm6")
+  print(" pmovsxdq 24(%rdi),%xmm7")
+  print(" paddq %xmm2,%xmm0")
+  print(" paddq %xmm3,%xmm1")
+  print(" paddq %xmm6,%xmm0")
+  print(" paddq %xmm7,%xmm1")
+  print(" add $32,%rdi")
+  print(" sub $8,%rsi")
+  print(" jnz 1b")
+  print(" paddq %xmm1,%xmm0")
+  print(" movupd %xmm0,(%rdx)")
+  print(" ret")
+  # dxlanesless4(p, n, out, c): how many are less than c
+  print("Vdxlanesless4:")
+  print(" pxor %xmm0,%xmm0")
+  print(" movq %rcx,%xmm6")
+  print(" unpcklpd %xmm6,%xmm6")
+  print("1:")
+  print(" pmovsxdq (%rdi),%xmm2")
+  print(" pmovsxdq 8(%rdi),%xmm3")
+  print(" psubq %xmm6,%xmm2")
+  print(" psubq %xmm6,%xmm3")
+  print(" psrlq $63,%xmm2")
+  print(" psrlq $63,%xmm3")
+  print(" paddq %xmm2,%xmm0")
+  print(" paddq %xmm3,%xmm0")
+  print(" add $16,%rdi")
+  print(" sub $4,%rsi")
+  print(" jnz 1b")
+  print(" movupd %xmm0,(%rdx)")
+  print(" ret")
   # dxregrow(p, bytes, to): a block of its own (malloc's) made longer, or 0
   print("Vdxregrow:")
   print(" cmp $262144,%rsi")
@@ -7647,6 +7686,7 @@ fn simplify(var g:Info,own:Int):
     var e=copy_path(g.items[i])
     simpler(g,&e,&id)
     if e.k=="fn":
+      topped(g,&e,&id)
       piecewise(&e,&id)
       blocked(g,&e,&id)
       made_once(g,&e,false,&id)
@@ -7656,6 +7696,7 @@ fn simplify(var g:Info,own:Int):
       fanned(g,&e,&id)
       lined(g,&e,&id)
       gathered(&e,&id)
+      slim(&e,&id)
     g.items[i]=e
   for i in own..g.items.len:
     if g.items[i].k!="fn": continue
@@ -8606,6 +8647,448 @@ fn gathered(var e:N,var id:Int):
   out.push(node("range",j.n,"","",e,[int_node(0,e),node("field","len","","Int",e,[copy_path(ids)]),node("block","","","",e,[ahead,item,body])]))
   let all=node("block","","","",e,out)
   e=all
+
+# ---- the first few of a list that's sorted
+
+fn len_of(e:N,name:Str)->Bool: return e.k=="field" and e.n=="len" and e.c[0].k=="name" and e.c[0].n==name
+
+# In e, name is only read as name.len (which: how many it had) and name[i], with an i below `most`. small: variables
+# known to stay below that, by how far.
+fn front_only(e:N,name:Str,most:Int,small:{Str:Int})->Bool:
+  if len_of(e,name): return true
+  if e.k=="index" and e.c[0].k=="name" and e.c[0].n==name: return below(e.c[1],most,small) and front_only(e.c[1],name,most,small)
+  if e.k=="name": return e.n!=name
+  if e.k=="lambda" or e.k=="spawn": return not uses(e,name)
+  if e.k=="range" and e.o=="" and not e.a and not e.b and e.c.len==3 and not replaced(e.c[2],e.n):
+    var more:{Str:Int}={}
+    for k,v in small: more[k]=v
+    if below_or(e.c[1],most,small): more[e.n]=most-1
+    return front_only(e.c[0],name,most,small) and front_only(e.c[1],name,most,small) and front_only(e.c[2],name,most,more)
+  for x in e.c:
+    if not front_only(x,name,most,small): return false
+  return true
+
+# e < most, and e <= most
+fn below(e:N,most:Int,small:{Str:Int})->Bool:
+  if e.k=="int": return e.num<most
+  if e.k=="name": return small.get(e.n,most)<most
+  if e.k=="bin" and e.o=="-" and e.c[1].k=="int" and e.c[1].num>0: return below_or(e.c[0],most,small)
+  return false
+
+fn below_or(e:N,most:Int,small:{Str:Int})->Bool:
+  if e.k=="int": return e.num<=most
+  if e.k=="name": return small.get(e.n,most+1)<=most
+  return below(e,most,small)
+
+# var k = 100; if rows.len < k: k = rows.len: k is 100 at most, as nothing else changes it.
+fn capped(rest:[N],name,k:Str)->Bool:
+  var n=0
+  for x in rest:
+    if x.k=="if" and x.c.len==2 and x.c[0].k=="bin" and x.c[1].k=="block" and x.c[1].c.len==1:
+      let test=x.c[0]
+      let set=x.c[1].c[0]
+      if test.o=="<" and len_of(test.c[0],name) and test.c[1].k=="name" and test.c[1].n==k and set.k=="assign" and (set.o=="=" or set.o=="") and set.c[0].k=="name" and set.c[0].n==k and len_of(set.c[1],name): continue
+    if changes(x,k) or declares(x,k): return false
+  return true
+
+fn counted_len(var e:N,name:Str,count:N):
+  if len_of(e,name):
+    e=copy_path(count)
+    return
+  for i in 0..e.c.len: counted_len(&e.c[i],name,count)
+
+# The key of a sort that goes by a number worked out of an element: the closure, or a tree that isn't one.
+fn sort_key(x:N,name:Str,var back:Bool)->N:
+  let none=node("pass","","","",x,[])
+  if x.k!="exprstmt" or x.c[0].k!="call" or x.c[0].c[0].k!="field" or x.c[0].c[0].n!="sort" or x.c[0].c[0].c[0].k!="name" or x.c[0].c[0].c[0].n!=name: return none
+  var key=copy_path(none)
+  for i in 1..x.c[0].c.len:
+    let a=x.c[0].c[i]
+    if a.n=="key" and a.c[0].k=="lambda" and a.c[0].c.len==2 and a.c[0].c[0].c.len==1: key=copy_path(a.c[0])
+    elif a.n=="reverse" and a.c[0].k=="bool": back=a.c[0].a
+    else: return none
+  if key.k=="lambda" and key.c[1].t!="Int": return none
+  return key
+
+# var rows=[]; a loop that pushes to it; rows.sort(key: ...); and from there on only rows.len and the first hundred
+# or so (or rows.truncate(100)): only so many are kept, in order, as the loop goes. (topk in c5_build.vu)
+fn topped(g:Info,var e:N,var id:Int):
+  for i in 0..e.c.len: topped(g,&e.c[i],&id)
+  if e.k!="block": return
+  for i in 0..e.c.len:
+    if i+2>=e.c.len or e.c[i].k!="let" or not e.c[i].a or e.c[i].c[0].k!="list" or e.c[i].c[0].c.len!=0: continue
+    let name=e.c[i].n+""
+    var fill=i+1
+    while fill<e.c.len and not uses(e.c[fill],name): fill+=1
+    if fill+1>=e.c.len or not (e.c[fill].k in ["range","while","each"]): continue
+    var back=false
+    let key=sort_key(e.c[fill+1],name,&back)
+    if key.k!="lambda": continue
+    let t=e.c[i].ty+"" if e.c[i].ty!="" else e.c[i].c[0].t+""
+    if not t.startswith("[") or not t.endswith("]") or not numbers(g,t[1..t.len-1]+""): continue
+    let of=t[1..t.len-1]+""
+    var given:[N]=[]
+    find_pushes(e.c[fill],name,&given)
+    if given.len!=1 or count_uses(e.c[fill],name)!=1: continue
+    # one of the two may stop the program, and nothing else can be seen
+    if ending(g,e.c[fill],0)+ending(g,key.c[1],0)>1 or not only_param(key.c[1],key.c[0].c[0].n): continue
+    # how many are needed
+    var most=0
+    var cut=false
+    var rest:[N]=[]
+    for j in fill+2..e.c.len: rest.push(copy_path(e.c[j]))
+    if rest.len>0:
+      let k=cut_off(e.c[fill+1],rest[0])
+      if k>0:
+        most=k
+        cut=true
+    if most==0:
+      var small:{Str:Int}={}
+      for x in rest:
+        if x.k=="let" and x.c[0].k=="int" and x.c[0].num>0 and x.c[0].num<=1000 and capped(rest_after(rest,x.n),name,x.n):
+          small[x.n]=x.c[0].num
+          most=max(most,x.c[0].num)
+      if most==0:
+        most=100
+      var fine=true
+      for x in rest:
+        if not front_only(x,name,most,small): fine=false
+      if not fine: continue
+    id+=1
+    let list=node("name",name,"",t,e.c[i],[])
+    let count=node("name","$many{id}","","Int",e.c[i],[])
+    let worst=node("name","$worst{id}","","Int",e.c[i],[])
+    let r=node("name","$new{id}","",of,e.c[i],[])
+    let k=node("name","$key{id}","","Int",e.c[i],[])
+    let j=node("name","$at{id}t","","Int",e.c[i],[])
+    let len=node("field","len","","Int",e.c[i],[copy_path(list)])
+    let at=copy_path(e.c[i])
+    var l_r=node("let",r.n,"","",at,[copy_path(given[0].c[1].c[0])])
+    l_r.ty=of+""
+    var l_k=node("let",k.n,"","",at,[key_at(key,r)])
+    l_k.ty="Int"
+    let one=int_node(1,at)
+    let up=node("assign","","=","",at,[copy_path(count),node("bin","","+%","Int",at,[copy_path(count),copy_path(one)])])
+    # (what comes later goes behind its equals)
+    let sooner=node("bin","",">" if back else "<","Bool",at,[copy_path(k),copy_path(worst)])
+    let room=node("bin","","<","Bool",at,[copy_path(len),int_node(most,at)])
+    var l_j=node("let",j.n,"","",at,[node("bin","","-%","Int",at,[copy_path(len),copy_path(one)])])
+    l_j.ty="Int"
+    l_j.a=true
+    let before=node("bin","","-%","Int",at,[copy_path(j),copy_path(one)])
+    let there=key_at(key,node("index","","",of,at,[copy_path(list),copy_path(before)]))
+    let moves=node("bin","","and","Bool",at,[node("bin","",">","Bool",at,[copy_path(j),int_node(0,at)]),node("bin","","<" if back else ">","Bool",at,[there,copy_path(k)])])
+    let swap_down=node("block","","","",at,[
+      node("exprstmt","","","",at,[node("call","","","~void",at,[node("field","swap","","",at,[copy_path(list)]),node("arg","","","",at,[copy_path(j)]),node("arg","","","",at,[copy_path(before)])])]),
+      node("assign","","=","",at,[copy_path(j),copy_path(before)])])
+    let too_many=node("if","","","",at,[node("bin","",">","Bool",at,[copy_path(len),int_node(most,at)]),node("block","","","",at,[
+      node("exprstmt","","","",at,[node("call","","","~void",at,[node("field","truncate","","",at,[copy_path(list)]),node("arg","","","",at,[int_node(most,at)])])])])])
+    let last=key_at(key,node("index","","",of,at,[copy_path(list),node("bin","","-%","Int",at,[copy_path(len),copy_path(one)])]))
+    let add=node("block","","","",at,[
+      node("exprstmt","","","",at,[node("call","","","~void",at,[node("field","push","","",at,[copy_path(list)]),node("arg","","","",at,[copy_path(r)])])]),
+      l_j,node("while","","","",at,[moves,swap_down]),too_many,node("assign","","=","",at,[copy_path(worst),last])])
+    let then=node("block","","","",at,[l_r,l_k,up,node("if","","","",at,[node("bin","","or","Bool",at,[room,sooner]),add])])
+    var loop=copy_path(e.c[fill])
+    var found=0
+    replace_push(&loop,name,1,then,&found)
+    if found!=1: continue
+    var out:[N]=[]
+    for q in 0..e.c.len:
+      if q==fill:
+        var l_count=node("let",count.n,"","",at,[int_node(0,at)])
+        l_count.ty="Int"
+        l_count.a=true
+        var l_worst=node("let",worst.n,"","",at,[int_node(0,at)])
+        l_worst.ty="Int"
+        l_worst.a=true
+        out.push(l_count)
+        out.push(l_worst)
+        out.push(copy_path(loop))
+      elif q!=fill+1:
+        var x=copy_path(e.c[q])
+        if q>fill and not cut: counted_len(&x,name,count)
+        out.push(x)
+    e.c=out
+    return
+
+fn rest_after(rest:[N],name:Str)->[N]:
+  var out:[N]=[]
+  var on=false
+  for x in rest:
+    if on: out.push(copy_path(x))
+    if x.k=="let" and x.n==name: on=true
+  return out
+
+fn only_param(e:N,p:Str)->Bool:
+  if e.k=="name": return e.n==p
+  if e.k=="call" or e.k=="lambda": return false
+  for x in e.c:
+    if not only_param(x,p): return false
+  return true
+
+# The closure's value for x
+fn key_at(key,x:N)->N:
+  var body=copy_path(key.c[1])
+  placed(&body,key.c[0].c[0].n,x)
+  return body
+
+fn placed(var e:N,name:Str,x:N):
+  if e.k=="name" and e.n==name:
+    e=copy_path(x)
+    return
+  for i in 0..e.c.len: placed(&e.c[i],name,x)
+
+# ---- lists of small numbers
+
+type Reach:
+  lo: Int = 0
+  hi: Int = -1     # (lo > hi: nothing yet)
+
+const FAR = 9223372036854775807
+
+fn wide_reach()->Reach: return Reach(-FAR,FAR)
+
+fn join_reach(a,b:Reach)->Reach:
+  if a.lo>a.hi: return Reach(b.lo,b.hi)
+  if b.lo>b.hi: return Reach(a.lo,a.hi)
+  return Reach(min(a.lo,b.lo),max(a.hi,b.hi))
+
+fn held_in(x:Float)->Int: return FAR if x>9.0e18 else -FAR if x < -9.0e18 else int(x)
+
+# What a number can be, as far as the tree says. (Arithmetic that would leave 64 bits stops the program, so that
+# sums and products of what isn't negative aren't either.) lets: what a name that never changes was given;
+# lists: what the elements of a list can be.
+fn reach_of(e:N,lets:{Str:N},turns:{Str:Reach},lists:{Str:Reach},deep:Int)->Reach:
+  if deep>8: return wide_reach()
+  if e.k=="int": return Reach(e.num,e.num)
+  if e.k=="name":
+    if e.n in turns:
+      let r=turns[e.n]
+      return Reach(r.lo,r.hi)
+    if e.n in lets: return reach_of(lets[e.n],lets,turns,lists,deep+1)
+    return wide_reach()
+  if (e.k=="index" or e.k=="uindex") and e.c[0].k=="name" and e.c[0].n in lists:
+    let r=lists[e.c[0].n]
+    return Reach(r.lo,r.hi)
+  if e.k=="field" and e.n=="len": return Reach(0,FAR)
+  if e.k!="bin": return wide_reach()
+  let a=reach_of(e.c[0],lets,turns,lists,deep+1)
+  let b=reach_of(e.c[1],lets,turns,lists,deep+1)
+  # (an element of a list with nothing in it yet)
+  if a.lo>a.hi or b.lo>b.hi: return Reach()
+  if e.o=="%" and b.lo==b.hi and b.lo>0:
+    if a.lo>=0: return Reach(0,min(a.hi,b.lo-1))
+    return Reach(1-b.lo,b.lo-1)
+  if e.o=="&" and b.lo==b.hi and b.lo>=0: return Reach(0,b.lo)
+  if e.o==">>>" and b.lo==b.hi and b.lo>0 and b.lo<64: return Reach(0,FAR>>(b.lo-1))
+  if e.o==">>" and b.lo==b.hi and b.lo>=0 and b.lo<64: return Reach(a.lo>>b.lo,a.hi>>b.lo)
+  if e.o=="+": return Reach(held_in(float(a.lo)+float(b.lo)),held_in(float(a.hi)+float(b.hi)))
+  if e.o=="-": return Reach(held_in(float(a.lo)-float(b.hi)),held_in(float(a.hi)-float(b.lo)))
+  if e.o=="*":
+    let p=float(a.lo)*float(b.lo)
+    let q=float(a.lo)*float(b.hi)
+    let r=float(a.hi)*float(b.lo)
+    let s=float(a.hi)*float(b.hi)
+    return Reach(held_in(min(min(p,q),min(r,s))),held_in(max(max(p,q),max(r,s))))
+  return wide_reach()
+
+fn say_names(e:N,var lets:{Str:N},var turns:{Str:Reach},var twice:{Str:Bool}):
+  if e.k=="let" or e.k=="range" or e.k=="each" or e.k=="param" or e.k=="if" or e.k=="chain":
+    if e.n!="":
+      if e.n in lets or e.n in turns or e.n in twice: twice[e.n]=true
+      if e.k=="let" and not e.a and e.o=="" and e.c[0].t!="": lets[e.n]=copy_path(e.c[0])
+      elif e.k=="range" and not e.b and e.c[0].k=="int" and not replaced(e.c[e.c.len-1],e.n): turns[e.n]=Reach(e.c[0].num,FAR if e.c[1].k!="int" else max(e.c[0].num,e.c[1].num))
+      else: twice[e.n]=true
+    if e.k=="each" and e.m!="": twice[e.m]=true
+  for x in e.c: say_names(x,&lets,&turns,&twice)
+
+# Whether every use of the list `name` in e is one that `slimmed` can write, and what's put into it (into).
+fn slim_uses(e:N,name:Str,var into:[N])->Bool:
+  if len_of(e,name): return true
+  if pushes(e,name) and e.c[0].c[0].c[0].k=="name":
+    into.push(copy_path(e.c[0].c[1].c[0]))
+    return slim_uses(e.c[0].c[1].c[0],name,&into)
+  if e.k=="assign" and (e.c[0].k=="index" or e.c[0].k=="uindex") and e.c[0].c[0].k=="name" and e.c[0].c[0].n==name:
+    if e.o!="=" and e.o!="": return false
+    into.push(copy_path(e.c[1]))
+    return slim_uses(e.c[0].c[1],name,&into) and slim_uses(e.c[1],name,&into)
+  if (e.k=="index" or e.k=="uindex") and e.c[0].k=="name" and e.c[0].n==name: return slim_uses(e.c[1],name,&into)
+  if e.k=="each" and e.c[0].k=="name" and e.c[0].n==name:
+    if e.a or e.m!="" or e.o!="" or changes(e.c[1],name): return false
+    return slim_uses(e.c[1],name,&into)
+  if e.k=="call" and e.c[0].k=="name" and (e.c[0].n=="dxsum" or e.c[0].n=="dxless") and e.c[1].c[0].k=="name" and e.c[1].c[0].n==name:
+    for i in 2..e.c.len:
+      if not slim_uses(e.c[i],name,&into): return false
+    return true
+  if e.k=="name": return e.n!=name
+  if e.k=="lambda" or e.k=="spawn" or (e.k=="let" and e.n==name): return not uses(e,name) and e.k!="let"
+  for x in e.c:
+    if not slim_uses(x,name,&into): return false
+  return true
+
+# The uses written with the list's three variables: where its numbers are, how many, and how many fit.
+# how: the way to read one; up: variables that are never negative.
+fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,up:{Str:Reach},var id:Int):
+  if len_of(e,name):
+    e=copy_path(n)
+    return
+  if pushes(e,name) and e.c[0].c[0].c[0].k=="name":
+    var v=copy_path(e.c[0].c[1].c[0])
+    slimmed(&v,name,d,n,c,how,up,&id)
+    id+=1
+    let x=node("name","$sv{id}","","Int",e,[])
+    var l=node("let",x.n,"","",e,[v])
+    l.ty="Int"
+    let grow=node("block","","","",e,[
+      node("assign","","=","",e,[copy_path(d),support_call("dxgrow4",[copy_path(d),copy_path(c)],"Int",e)]),
+      node("assign","","=","",e,[copy_path(c),node("call","","","Int",e,[node("name","max","","",e,[]),node("arg","","","",e,[int_node(16,e)]),node("arg","","","",e,[node("bin","","*%","Int",e,[copy_path(c),int_node(2,e)])])])])])
+    let all=node("block","","","",e,[l,
+      node("if","","","",e,[node("bin","","==","Bool",e,[copy_path(n),copy_path(c)]),grow]),
+      node("exprstmt","","","",e,[support_call("dxstore4",[copy_path(d),copy_path(n),x],"~void",e)]),
+      node("assign","","=","",e,[copy_path(n),node("bin","","+%","Int",e,[copy_path(n),int_node(1,e)])])])
+    e=all
+    return
+  if e.k=="assign" and (e.c[0].k=="index" or e.c[0].k=="uindex") and e.c[0].c[0].k=="name" and e.c[0].c[0].n==name:
+    let sure=e.c[0].c[1].k=="name" and up.get(e.c[0].c[1].n,Reach(-1,0)).lo>=0
+    var i=copy_path(e.c[0].c[1])
+    var v=copy_path(e.c[1])
+    slimmed(&i,name,d,n,c,how,up,&id)
+    slimmed(&v,name,d,n,c,how,up,&id)
+    id+=1
+    let at=node("name","$si{id}","","Int",e,[])
+    let x=node("name","$sv{id}","","Int",e,[])
+    var l_i=node("let",at.n,"","",e,[i])
+    l_i.ty="Int"
+    var l_v=node("let",x.n,"","",e,[v])
+    l_v.ty="Int"
+    let all=node("block","","","",e,[l_i,l_v,inside_of(at,n,sure),node("exprstmt","","","",e,[support_call("dxstore4",[copy_path(d),at,x],"~void",e)])])
+    e=all
+    return
+  if (e.k=="index" or e.k=="uindex") and e.c[0].k=="name" and e.c[0].n==name:
+    let sure=e.c[1].k=="name" and up.get(e.c[1].n,Reach(-1,0)).lo>=0
+    var i=copy_path(e.c[1])
+    slimmed(&i,name,d,n,c,how,up,&id)
+    if e.k=="uindex":
+      let read=support_call(how,[copy_path(d),i],"Int",e)
+      e=read
+      return
+    id+=1
+    let at=node("name","$si{id}","","Int",e,[])
+    var l_i=node("let",at.n,"","",e,[i])
+    l_i.ty="Int"
+    let all=node("seq","","","Int",e,[l_i,inside_of(at,n,sure),support_call(how,[copy_path(d),at],"Int",e)])
+    e=all
+    return
+  if e.k=="each" and e.c[0].k=="name" and e.c[0].n==name:
+    var body=copy_path(e.c[1])
+    slimmed(&body,name,d,n,c,how,up,&id)
+    id+=1
+    let j=node("name","$sj{id}","","Int",e,[])
+    var item=node("let",e.n,"","",e,[support_call(how,[copy_path(d),copy_path(j)],"Int",e)])
+    item.ty="Int"
+    let all=node("range",j.n,"","",e,[int_node(0,e),copy_path(n),node("block","","","",e,[item,body])])
+    e=all
+    return
+  if e.k=="call" and e.c[0].k=="name" and (e.c[0].n=="dxsum" or e.c[0].n=="dxless") and e.c[1].c[0].k=="name" and e.c[1].c[0].n==name:
+    var args=[copy_path(d),copy_path(n)]
+    for i in 2..e.c.len:
+      var a=copy_path(e.c[i].c[0])
+      slimmed(&a,name,d,n,c,how,up,&id)
+      args.push(a)
+    let all=support_call(e.c[0].n+"4",args,"Int",e)
+    e=all
+    return
+  for i in 0..e.c.len: slimmed(&e.c[i],name,d,n,c,how,up,&id)
+
+# The program stops unless at is one of n.
+fn inside_of(at,n:N,sure:Bool)->N:
+  let over=node("bin","",">=","Bool",at,[copy_path(at),copy_path(n)])
+  let out=over if sure else node("bin","","or","Bool",at,[node("bin","","<","Bool",at,[copy_path(at),int_node(0,at)]),over])
+  return node("if","","","",at,[out,node("block","","","",at,[node("exprstmt","","","",at,[support_call("dxfail",[],"~void",at)])])])
+
+# In main: var xs: [Int] = [] (or [0] * n) whose numbers all fit in 32 bits, and that's only pushed to, read and set
+# here: 4 bytes each, and its length and storage in variables. (narrow_lists in c4d_narrow.vu)
+fn slim(var f:N,var id:Int):
+  if f.n!="main" or f.k!="fn" or f.c.len!=2 or f.c[1].k!="block": return
+  var lets:{Str:N}={}
+  var turns:{Str:Reach}={}
+  var twice:{Str:Bool}={}
+  say_names(f.c[1],&lets,&turns,&twice)
+  for k,v in twice:
+    if k in lets: lets.remove(k)
+    if k in turns: turns.remove(k)
+  # the lists it could be
+  var names:[Str]=[]
+  var puts:[[N]]=[]
+  for i in 0..f.c[1].c.len:
+    let x=copy_path(f.c[1].c[i])
+    if x.k!="let" or not x.a or x.o!="" or (x.n in twice and count_lets(f.c[1],x.n)>1): continue
+    let v=copy_path(x.c[0])
+    let t=x.ty+"" if x.ty!="" else v.t+""
+    if t!="[Int]": continue
+    var into:[N]=[]
+    if v.k=="bin" and v.o=="*" and v.c[0].k=="list" and v.c[0].c.len==1: into.push(copy_path(v.c[0].c[0]))
+    elif v.k!="list" or v.c.len!=0: continue
+    var fine=true
+    for j in 0..f.c[1].c.len:
+      if j<i and uses(f.c[1].c[j],x.n): fine=false
+      if j>i and not slim_uses(f.c[1].c[j],x.n,&into): fine=false
+    if not fine or into.len==0: continue
+    names.push(x.n+"")
+    puts.push(into)
+  # what their numbers can be: from nothing up, as they're made of each other's
+  var lists:{Str:Reach}={}
+  for x in names: lists[x]=Reach()
+  for turn in 0..4:
+    for i in 0..names.len:
+      var r=Reach()
+      let had=lists[names[i]]
+      r=Reach(had.lo,had.hi)
+      for x in puts[i]: r=join_reach(r,reach_of(x,lets,turns,lists,0))
+      if turn==3 and (r.lo!=had.lo or r.hi!=had.hi): r=wide_reach()
+      lists[names[i]]=r
+  # (one that never settled makes what's worked out from it unknown too)
+  for turn in 0..names.len:
+    for i in 0..names.len:
+      var r=Reach()
+      for x in puts[i]: r=join_reach(r,reach_of(x,lets,turns,lists,0))
+      let had=lists[names[i]]
+      if r.lo<had.lo or r.hi>had.hi: lists[names[i]]=wide_reach()
+  for name in names:
+    let r=lists[name]
+    if r.lo>r.hi or r.lo < -2147483648 or r.hi>2147483647: continue
+    id+=1
+    let d=node("name","$sd{id}","","Int",f,[])
+    let n=node("name","$sn{id}","","Int",f,[])
+    let c=node("name","$sc{id}","","Int",f,[])
+    var out:[N]=[]
+    for i in 0..f.c[1].c.len:
+      var x=copy_path(f.c[1].c[i])
+      if x.k=="let" and x.n==name:
+        let v=copy_path(x.c[0])
+        var many=int_node(0,x)
+        if v.k=="bin": many=node("call","","","Int",x,[node("name","max","","",x,[]),node("arg","","","",x,[int_node(0,x)]),node("arg","","","",x,[copy_path(v.c[1])])])
+        var l_n=node("let",n.n,"","",x,[many])
+        l_n.ty="Int"
+        l_n.a=true
+        var l_c=node("let",c.n,"","",x,[copy_path(n)])
+        l_c.ty="Int"
+        l_c.a=true
+        var l_d=node("let",d.n,"","",x,[support_call("dxmake4",[copy_path(n),copy_path(v.c[0].c[0])],"Int",x) if v.k=="bin" else int_node(0,x)])
+        l_d.ty="Int"
+        l_d.a=true
+        out.push(l_n)
+        out.push(l_c)
+        out.push(l_d)
+        continue
+      slimmed(&x,name,d,n,c,"dxload4" if r.lo>=0 else "dxload4s",turns,&id)
+      out.push(x)
+    f.c[1].c=out
+
+fn count_lets(e:N,name:Str)->Int:
+  var n=1 if e.k in ["let","range","each","param","if","chain"] and e.n==name else 0
+  for x in e.c: n+=count_lets(x,name)
+  return n
 
 # ---- loops along several lists of Floats
 

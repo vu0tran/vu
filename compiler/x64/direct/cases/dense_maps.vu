@@ -1,0 +1,33 @@
+# maps whose keys are 0, 1, 2, ... in order, and what makes them other maps again
+fn show(m: {Int: Int}, n: Int) -> Int:
+  var s = 0
+  for k, v in m: s = s *% 31 +% k *% 7 +% v
+  for i in -3..n:
+    if i in m: s = s *% 3 +% m[i]
+    else: s = s +% m.get(i, 11)
+  return s
+
+fn main():
+  for n in [0, 5, 8, 9, 33, 200]:
+    var a: {Int: Int} = {}
+    for i in 0..n: a[i] = i * i
+    print("{n} {a.len} {show(a, n + 5)}")
+    var b: {Int: Int} = {}
+    for i in 0..n: b[i] = i
+    b[n + 100] = 1
+    b[n] = 2
+    for i in 0..n / 2: b[i] += 5
+    print("{b.len} {show(b, n + 5)} {show(b, n + 105)}")
+    var c: {Int: Int} = {}
+    for i in 0..n: c[i] = i
+    var gone = 0
+    for i in 0..n:
+      if i % 3 == 1 and c.remove(i): gone += 1
+    if c.remove(-1): gone += 1000
+    for i in n..n + 20: c[i] = -i
+    if n > 4: c[4] = 44
+    print("{gone} {c.len} {show(c, n + 25)}")
+    var d: {Int: Int} = {}
+    for i in 0..n: d[i + 1] = i
+    d[-1] = 4
+    print("{d.len} {show(d, n + 3)}")

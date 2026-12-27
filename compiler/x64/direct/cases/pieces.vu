@@ -1,0 +1,32 @@
+# split without its list (piecewise, one_piece in emit.vu)
+fn nth(s: Str, k: Int) -> Str: return s.split(":")[k] + ""
+
+fn main():
+  let s = "a:bb::ccc:"
+  for p in s.split(":"): print("[{p}]")
+  for p in "".split(","): print("<{p}>")
+  for p in "x--y---z".split("--"): print("({p})")
+  var kept: [Str] = []
+  var text = "1,2,3"
+  for p in text.split(","):
+    if p == "2": continue
+    kept.push(p + "")
+    kept.push(p)
+  text += "!"
+  print("{",".join(kept)} {text}")
+  for p in s.split(":"):
+    if p == "": break
+    for q in p.split("b"): print("{p}/{q}")
+  if s.split(":")[1] == "bb": print("yes")
+  if s.split(":")[2] != "": print("no")
+  if s.split(":")[4] == "": print("last")
+  print("{s.split(":")[3].len} {s.split(":").len} {"".split(":").len} {nth(s, 3)}")
+  let c = "Content-Type"
+  if c.lower() == "content-type": print("lower")
+  if c.upper() == "CONTENT-TYPE": print("upper")
+  if c.lower() == "content-typo": print("no")
+  if c.lower() != "content": print("other")
+  let kelvin = chr(8490) + "m"
+  if kelvin.lower() == "km": print("kelvin")
+  if s[0..1] == "a" and s[2..4] == "bb" and s[2..4] != "bc": print("cut")
+  if s[1..10] == ":bb::ccc:": print("nine")

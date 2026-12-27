@@ -1,0 +1,32 @@
+# sums and counts two at a time (summed in emit.vu)
+fn total(xs: [Int]) -> Int:
+  var s = 5
+  for x in xs: s += x
+  return s
+
+fn few(xs: [Int]) -> Int:
+  var a = 0
+  var b = 0
+  var c = 0
+  var d = 0
+  for x in xs:
+    if x < 100: a += 1
+  for x in xs:
+    if x <= 100: b += 1
+  for x in xs:
+    if x > 100: c += 1
+  for x in xs:
+    if x >= 100: d += 1
+  return a * 1000000 + b * 10000 + c * 100 + d
+
+fn main():
+  for n in [0, 1, 7, 8, 23, 24, 25, 39, 90]:
+    var xs: [Int] = []
+    for i in 0..n: xs.push((i * 37) % 201 - 50)
+    var s = 0
+    for i in 0..xs.len: s += xs[i]
+    print("{n} {total(xs)} {s} {few(xs)}")
+  # big ones, that come back before they leave 64 bits, or go through the slow way
+  var big: [Int] = []
+  for i in 0..64: big.push(4611686018427387904 if i % 2 == 0 else -4611686018427387904)
+  print("{total(big)} {few(big)}")

@@ -1,0 +1,32 @@
+# lists of small numbers in 4 bytes each (slim in emit.vu)
+fn main():
+  let n = arg(1, 100)
+  var xs: [Int] = []
+  var ys: [Int] = []
+  var x = 12345
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    xs.push((x >>> 33) % 1000)
+    ys.push(i * 104729 % 1000 - 500)
+  var zs: [Int] = []
+  for i in 0..n: zs.push(0)
+  for i in 0..n: zs[i] = xs[i] * 3 + ys[i]
+  var counts = [0] * 1000
+  for v in xs: counts[v] += 1
+  var few = 0
+  for v in ys:
+    if v < 0: few += 1
+  var s = 0
+  for v in xs: s += v
+  var t = 0
+  for v in ys: t += v
+  var big: [Int] = []
+  for i in 0..n: big.push(i * 1000000007)
+  var edge = [2147483647] * 3
+  edge.push(-2147483647 - 1)
+  var over = [2147483647]
+  over.push(2147483648)
+  var h = 0
+  for i in 0..n: h = (h * 31 + zs[i] + counts[i] + big[i] % 7) % 1000003
+  let none = [5] * 0
+  print("{s} {t} {few} {h} {zs.len} {edge[0]} {edge[3]} {over[1]} {zs[n - 1]} {none.len}")

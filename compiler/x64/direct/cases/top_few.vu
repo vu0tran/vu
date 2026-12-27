@@ -1,0 +1,31 @@
+# only the first few of a sorted list kept (topped in emit.vu)
+type Row:
+  key, val: Int
+
+fn top(n: Int, m: Int) -> Int:
+  var rows: [Row] = []
+  var x = 42
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    rows.push(Row((x >>> 33) % m, i))
+  rows.sort(key: fn(r) => -r.key)
+  var chk = 0
+  var k = 10
+  if rows.len < k: k = rows.len
+  for i in 0..k: chk = chk *% 31 +% rows[i].key *% 7 +% rows[i].val
+  if k > 0: chk = chk +% rows[k - 1].val
+  return chk +% rows.len
+
+fn first(n: Int, m: Int) -> Int:
+  var rows: [Row] = []
+  for i in 0..n: rows.push(Row((i * 7919) % m, i))
+  rows.sort(key: fn(r) => r.key, reverse: true)
+  rows.truncate(12)
+  var h = 0
+  for r in rows: h = h *% 31 +% r.val
+  return h +% rows.len
+
+fn main():
+  for n in [0, 1, 9, 10, 11, 100, 5000]: print("{n} {top(n, 7)} {top(n, 100000)}")
+  for n in [12, 13, 500]: print("{n} {first(n, 5)} {first(n, 1009)}")
+  print("{first(11, 5)}")
