@@ -1,4 +1,4 @@
-# attack: loops whose test calls a function (counting its calls through a var parameter, a method on the string, a function of the byte) must run every pass as written: the scan (c4d_scan.vu) can't test a call 16 at a time, so each call happens once for each position, in order
+# attack: preserve each call through a var parameter in order, while the pure guarded Byte offset can run 16 at a time
 # expect: output 30 31 | 25 26 | 40 | 24
 fn seen(var calls: Int, b: Byte) -> Bool:
   calls += 1

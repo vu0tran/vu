@@ -1,0 +1,55 @@
+# attack: lookups, edits and escapes need ordinary entries, two read-only traversals can share compact entries
+# expect: output -276 -226 -44 31003
+type Row:
+  k, v: Int
+
+fn row(var pos: Int) -> Row:
+  let i = pos
+  pos += 1
+  return Row(i % 31003 * 11172133, i % 77 - 38)
+
+fn reads() -> Int:
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70001: rows.push(row(&pos))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  var a = 0
+  for k in sums: a += sums[k]
+  return a
+
+fn edits() -> Int:
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70001: rows.push(row(&pos))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  var a = 0
+  for k, v in sums: a += v
+  sums[0] = 50
+  return a + sums[0]
+
+fn escape() -> {Int: Int}:
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70001: rows.push(row(&pos))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  for k, v in sums:
+    if k < 0: print("{v}")
+  return sums
+
+fn twice() -> Int:
+  var pos = 0
+  var rows: [Row] = []
+  for i in 0..70001: rows.push(row(&pos))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  var a = 0
+  for k in sums: a += 1
+  for k in sums: a += 1
+  return a / 2
+
+fn main():
+  let copy = escape()
+  print("{reads()} {edits()} {copy[0]} {twice()}")

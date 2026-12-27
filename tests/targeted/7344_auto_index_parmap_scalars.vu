@@ -1,0 +1,13 @@
+# attack: independent Bool and Float results from the same index and length, private to the worker chunk
+# expect: output 2750008
+fn has_a(s: Str) -> Bool:
+  return s.lower().find("a") >= 0
+fn size(s: Str) -> Float:
+  return float(s.upper().len)
+fn score(words: [Str], n: Int) -> Int:
+  var count = 0
+  for i in 0..n:
+    count += int(size(words[i % words.len])) + (i % 23 if has_a(words[i % words.len]) else 0)
+  return count
+fn main():
+  print("{score(["MiXeD","ßa","/","VU"],500003)}")
