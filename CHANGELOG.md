@@ -10,8 +10,8 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
 ## vtsc and vgolint compile again
 
 Built optimized, `ts/vtsc.vu`, `ts/vlint.vu` and `golint/main.vu` stopped at the C compiler on main, with gcc
-and with clang, since `e06a9c82` (Dec 23): @@FAILS@@. Loops hold the header of a list they only
-index in a local copy (`hdr_hold`), and that commit let them hold an [Int]'s. A list a function lends out of
+and with clang (6 of the 22 checks in the suite below). Loops hold the header of a list they only
+index in a local copy (`hdr_hold`), and since `e06a9c82` (Dec 23) an [Int]'s too. A list a function lends out of
 a struct is a view that's copied when the struct changes, and the copy it makes is told from the original by
 the view's pointer; held, it was a value there. A list that may still have to be copied isn't held now.
 

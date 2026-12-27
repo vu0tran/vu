@@ -1,8 +1,8 @@
 #!/bin/bash
 # The programs written in Vu that people use (the linters, the type checker, the formatter, vjq, vgrep...),
 # built optimized, as their releases are: the C must compile, with gcc and with clang. Nothing else in
-# the gate built them that way: on Dec 26 neither vtsc nor vgolint had compiled for three days, over a rule
-# whose bad C no targeted test showed. The C compilers only check the C here (-fsyntax-only: seconds, not
+# the gate built them that way: on Dec 26 neither vtsc nor vgolint compiled on main, over a
+# rule from Dec 23 whose bad C no test showed. The C compilers only check the C here (-fsyntax-only: seconds, not
 # minutes); the C is the one written for no C compiler (CC=true), which both must take.
 cd "$(dirname "$0")/.." || exit 1
 VU=${VU:-"$PWD/vu"}
