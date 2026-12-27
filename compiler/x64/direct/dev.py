@@ -10,7 +10,7 @@
 NAME is part of a program's path. Kept in ~/.cache/vu-x64: the C runtime's object, stock vuc's
 binaries (clang-19) with their output, each under a hash of what it was made from.
 measure.py doesn't use any of it: a cold build is timed with nothing kept."""
-import functools, hashlib, json, os, platform, re, statistics as S, subprocess, sys, tempfile, threading, time
+import functools, hashlib, json, os, platform, re, statistics as S, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 D = Path(__file__).resolve().parent
@@ -64,7 +64,7 @@ def runtime(arm=ARM, own=()):   # own: the program's C files
         ["sh", D / "runtime.sh", out, *own], check=True, env=dict(ENV, VU_X64_CROSS=CROSS if arm else "")))
 
 def lowering():
-    return kept("arm64-" + digest(VUC, D / "arm64.vu"), lambda out: subprocess.run(
+    return kept("arm64-" + digest(VUC, D / "arm64.vu", D / "macho.vu"), lambda out: subprocess.run(
         [VUC, "build", D / "arm64.vu", "-o", out], check=True, stdout=subprocess.DEVNULL))
 
 def emitter(fast):
@@ -103,6 +103,29 @@ def glue_of(src):
     lines = Path(str(tree_of(src)) + ".glue").read_text().split()
     return [x for x in lines if not x.startswith("-l")], [x for x in lines if x.startswith("-l")]
 
+def sections(path):
+    """A Mach-O file's sections: name -> address, size, alignment and bytes (none for what's all zero)."""
+    d, found, at = Path(path).read_bytes(), {}, 32
+    for _ in range(struct.unpack_from("<I", d, 16)[0]):
+        kind, size = struct.unpack_from("<II", d, at)
+        if kind == 0x19:   # LC_SEGMENT_64
+            for i in range(struct.unpack_from("<I", d, at + 64)[0]):
+                name, segment, addr, n, place, align, _, _, flags = struct.unpack_from("<16s16sQQIIIII", d, at + 72 + 80 * i)
+                found[segment.strip(b"\0") + b"," + name.strip(b"\0")] = addr, n, align, b"" if flags & 255 in (1, 0x12) else d[place:place + n]
+        at += size
+    return found
+
+class Differs(Exception): pass
+
+def differ(a, b):
+    """Where two files' sections aren't the same, or None."""
+    for name in sorted(a.keys() | b.keys()):
+        x, y = a.get(name), b.get(name)
+        if x == y: continue
+        if not x or not y or x[:3] != y[:3]: return "%s: %s, %s" % (name.decode(), x and x[:3], y and y[:3])
+        at = next(i for i in range(len(x[3])) if x[3][i] != y[3][i])
+        return "%s at %#x: %s, %s" % (name.decode(), x[0] + at, x[3][at:at + 8].hex(), y[3][at:at + 8].hex())
+
 def build(emit, src, out, arm=ARM, tree=None):
     """None, or why the backend refused the program."""
     with tempfile.TemporaryDirectory() as t:
@@ -112,13 +135,25 @@ def build(emit, src, out, arm=ARM, tree=None):
         if r.returncode: return r.stderr.decode().split("\n")[0]
         cross = CROSS if arm else ""
         own, libs = glue_of(src)
-        if arm:
-            with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s"] + ["--macos"] * MAC, stdout=f, check=True)
-            os.replace(t + "/b.s", t + "/a.s")
         if MAC:
-            subprocess.run(["cc", "-c", t + "/a.s", "-o", t + "/a.o"], check=True)
-            subprocess.run(["cc", "-Wl,-dead_strip", t + "/a.o", runtime(arm, own), *libs, "-o", out], check=True)
+            # (straight to an object file; VU_X64_OBJECT=text: by way of text and the system's assembler, both: compared)
+            how = os.environ.get("VU_X64_OBJECT", "own")
+            link = lambda o, to: subprocess.run(["cc", "-Wl,-dead_strip", o, runtime(arm, own), *libs, "-o", to], check=True)
+            if how != "text": subprocess.run([lowering(), t + "/a.s", "--macos", "--object", t + "/a.o"], check=True)
+            if how != "own":
+                with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s", "--macos"], stdout=f, check=True)
+                subprocess.run(["cc", "-c", t + "/b.s", "-o", t + "/b.o"], check=True)
+                if how == "text": os.replace(t + "/b.o", t + "/a.o")
+            link(t + "/a.o", out)
+            if how == "both":
+                link(t + "/b.o", t + "/b")
+                for one, other in ((t + "/a.o", t + "/b.o"), (out, t + "/b")):
+                    why = differ(sections(one), sections(other))
+                    if why: raise Differs("the object file isn't the assembler's: " + why)
             return
+        if arm:
+            with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s"], stdout=f, check=True)
+            os.replace(t + "/b.s", t + "/a.s")
         subprocess.run([cross + "as", t + "/a.s", "-o", t + "/a.o"], check=True)
         subprocess.run([cross + "gcc", "-no-pie", WRAP, t + "/a.o", runtime(arm, own), *libs, "-lm", "-pthread", "-o", out], check=True)
 
