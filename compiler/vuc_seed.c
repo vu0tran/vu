@@ -19050,7 +19050,7 @@ static inline void vu_mpf_M3_IntStr(const M3_IntStr *m, const int64_t *ks, int64
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const vu_str *dval = vu_mvals_M3_IntStr(m);
+    vu_str const *dval = vu_mvals_M3_IntStr(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntStr *ents = m->ents;
     if (j >= n) return;
@@ -19073,7 +19073,7 @@ static inline void vu_mpff_M3_IntStr(const M3_IntStr *m, const void *base, size_
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const vu_str *dval = vu_mvals_M3_IntStr(m);
+    vu_str const *dval = vu_mvals_M3_IntStr(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntStr *ents = m->ents;
     if (j >= n) return;
@@ -19096,7 +19096,7 @@ static inline void vu_mpfn_M3_IntStr(const M3_IntStr *m, const void *ks, unsigne
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const vu_str *dval = vu_mvals_M3_IntStr(m);
+    vu_str const *dval = vu_mvals_M3_IntStr(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntStr *ents = m->ents;
     if (j >= n) return;
@@ -24357,7 +24357,7 @@ static inline void vu_mpf_M3_IntBool(const M3_IntBool *m, const int64_t *ks, int
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const bool *dval = vu_mvals_M3_IntBool(m);
+    bool const *dval = vu_mvals_M3_IntBool(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntBool *ents = m->ents;
     if (j >= n) return;
@@ -24380,7 +24380,7 @@ static inline void vu_mpff_M3_IntBool(const M3_IntBool *m, const void *base, siz
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const bool *dval = vu_mvals_M3_IntBool(m);
+    bool const *dval = vu_mvals_M3_IntBool(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntBool *ents = m->ents;
     if (j >= n) return;
@@ -24403,7 +24403,7 @@ static inline void vu_mpfn_M3_IntBool(const M3_IntBool *m, const void *ks, unsig
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const bool *dval = vu_mvals_M3_IntBool(m);
+    bool const *dval = vu_mvals_M3_IntBool(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntBool *ents = m->ents;
     if (j >= n) return;
@@ -25089,7 +25089,7 @@ static inline bool vu_mremove_M3_IntBool(M3_IntBool *m, const int64_t *k) {
     return true;
 }
 static inline VU_MAI bool vu_mgetor_M3_IntBool(const M3_IntBool *m, const int64_t *k, bool d) {
-    const bool *vp = vu_mfindv_M3_IntBool(m, k);
+    bool const *vp = vu_mfindv_M3_IntBool(m, k);
     return vp ? *vp : d;
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
@@ -25345,7 +25345,7 @@ static inline bool *vu_mgetp_M3_IntBool(M3_IntBool *m, const int64_t *k, int lin
 }
 static inline bool vu_mhasp_M3_IntBool(const M3_IntBool *m, const int64_t *k) { return vu_mfindp_M3_IntBool(m, k) >= 0; }
 static inline bool vu_mgetorp_M3_IntBool(const M3_IntBool *m, const int64_t *k, bool d) {
-    const bool *vp = vu_mfindvp_M3_IntBool(m, k);
+    bool const *vp = vu_mfindvp_M3_IntBool(m, k);
     return vp ? *vp : d;
 }
 /* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames
@@ -25863,7 +25863,7 @@ static inline void vu_mpf_M3_IntL_S_Node(const M3_IntL_S_Node *m, const int64_t 
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_Node *dval = vu_mvals_M3_IntL_S_Node(m);
+    L_S_Node const *dval = vu_mvals_M3_IntL_S_Node(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_Node *ents = m->ents;
     if (j >= n) return;
@@ -25886,7 +25886,7 @@ static inline void vu_mpff_M3_IntL_S_Node(const M3_IntL_S_Node *m, const void *b
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_Node *dval = vu_mvals_M3_IntL_S_Node(m);
+    L_S_Node const *dval = vu_mvals_M3_IntL_S_Node(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_Node *ents = m->ents;
     if (j >= n) return;
@@ -25909,7 +25909,7 @@ static inline void vu_mpfn_M3_IntL_S_Node(const M3_IntL_S_Node *m, const void *k
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_Node *dval = vu_mvals_M3_IntL_S_Node(m);
+    L_S_Node const *dval = vu_mvals_M3_IntL_S_Node(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_Node *ents = m->ents;
     if (j >= n) return;
@@ -27388,7 +27388,7 @@ static inline void vu_mpf_M3_IntInt(const M3_IntInt *m, const int64_t *ks, int64
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const int64_t *dval = vu_mvals_M3_IntInt(m);
+    int64_t const *dval = vu_mvals_M3_IntInt(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntInt *ents = m->ents;
     if (j >= n) return;
@@ -27411,7 +27411,7 @@ static inline void vu_mpff_M3_IntInt(const M3_IntInt *m, const void *base, size_
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const int64_t *dval = vu_mvals_M3_IntInt(m);
+    int64_t const *dval = vu_mvals_M3_IntInt(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntInt *ents = m->ents;
     if (j >= n) return;
@@ -27434,7 +27434,7 @@ static inline void vu_mpfn_M3_IntInt(const M3_IntInt *m, const void *ks, unsigne
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const int64_t *dval = vu_mvals_M3_IntInt(m);
+    int64_t const *dval = vu_mvals_M3_IntInt(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntInt *ents = m->ents;
     if (j >= n) return;
@@ -28120,7 +28120,7 @@ static inline bool vu_mremove_M3_IntInt(M3_IntInt *m, const int64_t *k) {
     return true;
 }
 static inline VU_MAI int64_t vu_mgetor_M3_IntInt(const M3_IntInt *m, const int64_t *k, int64_t d) {
-    const int64_t *vp = vu_mfindv_M3_IntInt(m, k);
+    int64_t const *vp = vu_mfindv_M3_IntInt(m, k);
     return vp ? *vp : d;
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
@@ -28376,7 +28376,7 @@ static inline int64_t *vu_mgetp_M3_IntInt(M3_IntInt *m, const int64_t *k, int li
 }
 static inline bool vu_mhasp_M3_IntInt(const M3_IntInt *m, const int64_t *k) { return vu_mfindp_M3_IntInt(m, k) >= 0; }
 static inline int64_t vu_mgetorp_M3_IntInt(const M3_IntInt *m, const int64_t *k, int64_t d) {
-    const int64_t *vp = vu_mfindvp_M3_IntInt(m, k);
+    int64_t const *vp = vu_mfindvp_M3_IntInt(m, k);
     return vp ? *vp : d;
 }
 /* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames
@@ -31494,7 +31494,7 @@ static inline void vu_mpf_M3_IntS_Node(const M3_IntS_Node *m, const int64_t *ks,
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const T_Node *dval = vu_mvals_M3_IntS_Node(m);
+    T_Node const *dval = vu_mvals_M3_IntS_Node(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntS_Node *ents = m->ents;
     if (j >= n) return;
@@ -31517,7 +31517,7 @@ static inline void vu_mpff_M3_IntS_Node(const M3_IntS_Node *m, const void *base,
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const T_Node *dval = vu_mvals_M3_IntS_Node(m);
+    T_Node const *dval = vu_mvals_M3_IntS_Node(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntS_Node *ents = m->ents;
     if (j >= n) return;
@@ -31540,7 +31540,7 @@ static inline void vu_mpfn_M3_IntS_Node(const M3_IntS_Node *m, const void *ks, u
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const T_Node *dval = vu_mvals_M3_IntS_Node(m);
+    T_Node const *dval = vu_mvals_M3_IntS_Node(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntS_Node *ents = m->ents;
     if (j >= n) return;
@@ -32555,7 +32555,7 @@ static inline void vu_mpf_M3_IntL_Str(const M3_IntL_Str *m, const int64_t *ks, i
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_Str *dval = vu_mvals_M3_IntL_Str(m);
+    L_Str const *dval = vu_mvals_M3_IntL_Str(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_Str *ents = m->ents;
     if (j >= n) return;
@@ -32578,7 +32578,7 @@ static inline void vu_mpff_M3_IntL_Str(const M3_IntL_Str *m, const void *base, s
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_Str *dval = vu_mvals_M3_IntL_Str(m);
+    L_Str const *dval = vu_mvals_M3_IntL_Str(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_Str *ents = m->ents;
     if (j >= n) return;
@@ -32601,7 +32601,7 @@ static inline void vu_mpfn_M3_IntL_Str(const M3_IntL_Str *m, const void *ks, uns
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_Str *dval = vu_mvals_M3_IntL_Str(m);
+    L_Str const *dval = vu_mvals_M3_IntL_Str(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_Str *ents = m->ents;
     if (j >= n) return;
@@ -33616,7 +33616,7 @@ static inline void vu_mpf_M3_IntL_Int(const M3_IntL_Int *m, const int64_t *ks, i
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_Int *dval = vu_mvals_M3_IntL_Int(m);
+    L_Int const *dval = vu_mvals_M3_IntL_Int(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_Int *ents = m->ents;
     if (j >= n) return;
@@ -33639,7 +33639,7 @@ static inline void vu_mpff_M3_IntL_Int(const M3_IntL_Int *m, const void *base, s
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_Int *dval = vu_mvals_M3_IntL_Int(m);
+    L_Int const *dval = vu_mvals_M3_IntL_Int(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_Int *ents = m->ents;
     if (j >= n) return;
@@ -33662,7 +33662,7 @@ static inline void vu_mpfn_M3_IntL_Int(const M3_IntL_Int *m, const void *ks, uns
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_Int *dval = vu_mvals_M3_IntL_Int(m);
+    L_Int const *dval = vu_mvals_M3_IntL_Int(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_Int *ents = m->ents;
     if (j >= n) return;
@@ -35591,7 +35591,7 @@ static inline void vu_mpf_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, const int6
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const T_ScanPlan *dval = vu_mvals_M3_IntS_ScanPlan(m);
+    T_ScanPlan const *dval = vu_mvals_M3_IntS_ScanPlan(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntS_ScanPlan *ents = m->ents;
     if (j >= n) return;
@@ -35614,7 +35614,7 @@ static inline void vu_mpff_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, const voi
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const T_ScanPlan *dval = vu_mvals_M3_IntS_ScanPlan(m);
+    T_ScanPlan const *dval = vu_mvals_M3_IntS_ScanPlan(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntS_ScanPlan *ents = m->ents;
     if (j >= n) return;
@@ -35637,7 +35637,7 @@ static inline void vu_mpfn_M3_IntS_ScanPlan(const M3_IntS_ScanPlan *m, const voi
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const T_ScanPlan *dval = vu_mvals_M3_IntS_ScanPlan(m);
+    T_ScanPlan const *dval = vu_mvals_M3_IntS_ScanPlan(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntS_ScanPlan *ents = m->ents;
     if (j >= n) return;
@@ -36845,7 +36845,7 @@ static inline void vu_mpf_M3_IntL_S_PhTable(const M3_IntL_S_PhTable *m, const in
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_PhTable *dval = vu_mvals_M3_IntL_S_PhTable(m);
+    L_S_PhTable const *dval = vu_mvals_M3_IntL_S_PhTable(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_PhTable *ents = m->ents;
     if (j >= n) return;
@@ -36868,7 +36868,7 @@ static inline void vu_mpff_M3_IntL_S_PhTable(const M3_IntL_S_PhTable *m, const v
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_PhTable *dval = vu_mvals_M3_IntL_S_PhTable(m);
+    L_S_PhTable const *dval = vu_mvals_M3_IntL_S_PhTable(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_PhTable *ents = m->ents;
     if (j >= n) return;
@@ -36891,7 +36891,7 @@ static inline void vu_mpfn_M3_IntL_S_PhTable(const M3_IntL_S_PhTable *m, const v
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_PhTable *dval = vu_mvals_M3_IntL_S_PhTable(m);
+    L_S_PhTable const *dval = vu_mvals_M3_IntL_S_PhTable(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_PhTable *ents = m->ents;
     if (j >= n) return;
@@ -38942,7 +38942,7 @@ static inline void vu_mpf_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry *m, co
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_IndexEntry *dval = vu_mvals_M3_IntL_S_IndexEntry(m);
+    L_S_IndexEntry const *dval = vu_mvals_M3_IntL_S_IndexEntry(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_IndexEntry *ents = m->ents;
     if (j >= n) return;
@@ -38965,7 +38965,7 @@ static inline void vu_mpff_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry *m, c
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_IndexEntry *dval = vu_mvals_M3_IntL_S_IndexEntry(m);
+    L_S_IndexEntry const *dval = vu_mvals_M3_IntL_S_IndexEntry(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_IndexEntry *ents = m->ents;
     if (j >= n) return;
@@ -38988,7 +38988,7 @@ static inline void vu_mpfn_M3_IntL_S_IndexEntry(const M3_IntL_S_IndexEntry *m, c
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const L_S_IndexEntry *dval = vu_mvals_M3_IntL_S_IndexEntry(m);
+    L_S_IndexEntry const *dval = vu_mvals_M3_IntL_S_IndexEntry(m);
     const uint64_t *bits = m->bits;
     const ME_M3_IntL_S_IndexEntry *ents = m->ents;
     if (j >= n) return;
@@ -180132,4 +180132,4 @@ VU_FN bool fn_jz_strs1(T_G *restrict v_g, vu_str *restrict v_t, M3_StrBool *rest
     #line 16581 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 523168384 */
+#include "vuc_seed_tail.h" /* 1406197806 */

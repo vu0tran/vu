@@ -218,7 +218,7 @@ static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const @@VC@@ *dval = vu_mvals_@@M@@(m);
+    @@VC@@ const *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
@@ -241,7 +241,7 @@ static inline void vu_mpff_@@M@@(const @@M@@ *m, const void *base, size_t stride
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const @@VC@@ *dval = vu_mvals_@@M@@(m);
+    @@VC@@ const *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
@@ -264,7 +264,7 @@ static inline void vu_mpfn_@@M@@(const @@M@@ *m, const void *ks, unsigned w, int
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const @@VC@@ *dval = vu_mvals_@@M@@(m);
+    @@VC@@ const *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;

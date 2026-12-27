@@ -225,7 +225,7 @@ static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const @@VC@@ *dval = vu_mvals_@@M@@(m);
+    @@VC@@ const *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
@@ -248,7 +248,7 @@ static inline void vu_mpff_@@M@@(const @@M@@ *m, const void *base, size_t stride
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const @@VC@@ *dval = vu_mvals_@@M@@(m);
+    @@VC@@ const *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
@@ -271,7 +271,7 @@ static inline void vu_mpfn_@@M@@(const @@M@@ *m, const void *ks, unsigned w, int
     bool sip = m->sip;
     int64_t nidx = m->nidx, dbase = m->dbase;
     const uint8_t *ctrl = m->ctrl;
-    const @@VC@@ *dval = vu_mvals_@@M@@(m);
+    @@VC@@ const *dval = vu_mvals_@@M@@(m);
     const uint64_t *bits = m->bits;
     const ME_@@M@@ *ents = m->ents;
     if (j >= n) return;
@@ -957,7 +957,7 @@ static inline bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     return true;
 }
 static inline VU_MAI @@VC@@ vu_mgetor_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
-    const @@VC@@ *vp = vu_mfindv_@@M@@(m, k);
+    @@VC@@ const *vp = vu_mfindv_@@M@@(m, k);
     return vp ? *vp : d;
 }
 /* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when
@@ -1213,7 +1213,7 @@ static inline @@VC@@ *vu_mgetp_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
 }
 static inline bool vu_mhasp_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_mfindp_@@M@@(m, k) >= 0; }
 static inline @@VC@@ vu_mgetorp_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
-    const @@VC@@ *vp = vu_mfindvp_@@M@@(m, k);
+    @@VC@@ const *vp = vu_mfindvp_@@M@@(m, k);
     return vp ? *vp : d;
 }
 /* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames
