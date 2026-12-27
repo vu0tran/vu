@@ -1,4 +1,4 @@
-# The direct backend (compiler/x64/direct) on real ARM64 hardware, Linux and macOS: its tests, then its speed next
+# The direct backend (compiler/x64/direct) on ARM64 (Linux and macOS) and x86-64 (Linux): its tests, then its speed next
 # to stock vuc's (clang-19) in the same job. Results are in the run's summary.
 name: direct-arm
 on:
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-24.04-arm, ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -37,7 +37,8 @@ jobs:
       - name: Build the front end and the backend
         run: ./vu check compiler/x64/direct/emit.vu && sh $D/front.sh
       - name: Tests
-        run: VERBOSE=1 python3 $D/dev.py test
+        # (on a Mac, both ways to an object file, compared)
+        run: VERBOSE=1 VU_X64_OBJECT=both python3 $D/dev.py test
       - name: Random programs
         run: set -o pipefail; python3 $D/fuzz.py --seed ${{ github.run_number }}000 --batches 8 --cases 25 --known | tail -3
       - name: vknip, cold builds and against LLVM
