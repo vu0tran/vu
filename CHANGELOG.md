@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Direct backend: a function named like a built-in method
+
+With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
+function in the direct backend, with no message, where the language means the built-in method ("built-in methods
+come first"). The backend had a list of its own of what's built in, and those names, `ljust`, `rjust`, `normalize`,
+`read_le`, `read_be` and the other `is_` methods weren't in it. A function called `split` made `line.split(",")`
+have that function's type, and the program stopped (`tests/targeted/7401`).
+
+The list is gone. The checker decides whether `x.f(y)` is a function of the program's or a method of x, and the
+backend now gets that decision with the call; a call the checker has kept no decision for goes by the checker's
+own table, and one that even that can't tell is refused. `vu build` wasn't affected.
+
+`names.py`, new and part of `dev.py test`, reads the names from the checker's source: a program for each of 12 kinds
+of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`; one more calls them in generic
+functions, and one has functions with every name the backend compares with. A method that's added to the language
+fails it until it's told how that is called.
+
 ## Extern calls in a loop moved out of its function
 
 `vu build` gave C that didn't compile ("use of undeclared identifier 'vu_inpar'") for a function with a loop like
