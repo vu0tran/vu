@@ -1241,7 +1241,7 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
   if is_set(t) and op in ["|","&","-","^"]:
     set_op(&b,op,t,x,y,false)
     return
-  if (op=="==" or op=="!=" or op=="in") and (t.startswith("[") or t.startswith("{{") or t=="rec"): missed(&b,e,"compare "+t)
+  if (op=="==" or op=="!=" or op=="in") and (t.startswith("[") or t.startswith("{{") or t=="rec") and e.c[0].k!="nil" and e.c[1].k!="nil": missed(&b,e,"compare "+t)
   if op=="in":
     if u.startswith("{{"):
       call(&b,"Vdxfind",[y,x,flag(u.startswith("{{Str:"))])
@@ -1371,6 +1371,18 @@ fn keep_value(g:Info,var b:B,e:N):
     give_up(&b,"%rax")
     b.code+="{l}:\n"
   elif plain(g,t): copy_struct(g,&b,t)
+  elif mixes(g,t,e):
+    let l=newlabel(&b)
+    b.code+=" test %rax,%rax\n jz {l}\n"
+    let status=tmp(&b)
+    b.code+=" mov %rdx,{status}\n"
+    copy_struct(g,&b,t[0..t.len-1]+"")
+    b.code+=" mov {status},%rdx\n{l}:\n"
+
+# Whether e may make an optional of a plain struct that is somewhere already: (r if c else nil),
+# m.get(k). An optional read from a variable is moved, not copied.
+fn mixes(g:Info,t:Str,e:N)->Bool:
+  return t.endswith("?") and plain(g,t[0..t.len-1]+"") and e.k in ["ifx","orelse","chain","call"]
 
 # The struct at %rax, of plain values only: a copy of it.
 fn copy_struct(g:Info,var b:B,t:Str):
@@ -1400,7 +1412,7 @@ fn storeval(g:Info,var b:B,e:N)->Str:
   let v=scalar(g,b,e)
   if v.startswith("$"): return v
   let t=typ(g,b,e)
-  if not is_place(b,e) or (t!="Str" and t!="Str?" and not plain(g,t)): return argval(g,&b,e)
+  if not is_place(b,e) or (t!="Str" and t!="Str?" and not plain(g,t) and not mixes(g,t,e)): return argval(g,&b,e)
   expr(g,&b,e)
   keep_value(g,&b,e)
   return save(&b)
@@ -1688,6 +1700,11 @@ fn expr(g:Info,var b:B,e:N):
       if (u=="Float" or e.t=="Float") and e.o!="in": t="Float"
       b.over=checked(g,b,e)
       binary(&b,e,e.o,t,u,x,y,width(g,t))
+      if e.o=="*" and b.generic and e.t.startswith("[") and open_type(b,e.t[1..e.t.len-1]+""): missed(&b,e,"a repeated list in a generic function")
+      if e.o=="*" and e.t.startswith("[") and plain(g,e.t[1..e.t.len-1]+""):
+        let whole=save(&b)
+        apart_each(g,&b,e.t+"",whole)
+        b.code+=" mov {whole},%rax\n"
       if t=="Byte" and (u=="Byte" or e.o=="<<") and e.o in ["+","-","*","<<"]: b.code+=" cmp $255,%rax\n ja .Lbounds\n"
   elif k=="un" and e.o!="not" and e.t=="Int" and e.c[0].k=="float": b.code+=" xor %eax,%eax\n"
   elif k=="un" and e.o!="not" and e.t!="Float" and e.c[0].k=="int" and e.c[0].num>=0 and e.c[0].num<=2147483647:
@@ -2531,6 +2548,16 @@ fn push_record(g:Info,var b:B,p:Str,e:N):
   for i in 0..vals.len:
     b.code+=" mov {vals[i]},%rcx\n mov %rcx,{8*i}(%rax)\n"
 
+# The list in the slot p was filled with the same few structs over and over: a copy for each place.
+fn apart_each(g:Info,var b:B,t,p:Str):
+  if t.len<3 or t[0]!='[' or not plain(g,t[1..t.len-1]+"") or width(g,t)>0: return
+  let i=tmp(&b)
+  let loop=newlabel(&b)
+  let done=newlabel(&b)
+  b.code+=" movq $0,{i}\n{loop}:\n mov {p},%rax\n mov {i},%rcx\n cmp 8(%rax),%rcx\n jge {done}\n mov (%rax),%rax\n mov (%rax,%rcx,8),%rax\n"
+  copy_struct(g,&b,t[1..t.len-1]+"")
+  b.code+=" mov %rax,%rdx\n mov {p},%rax\n mov (%rax),%rax\n mov {i},%rcx\n mov %rdx,(%rax,%rcx,8)\n add $1,%rcx\n mov %rcx,{i}\n jmp {loop}\n{done}:\n"
+
 fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
   if width_of(g,&b,lhs)>0: b.unsure=true
   let v=argval(g,&b,rhs.c[0].c[0])
@@ -2540,6 +2567,7 @@ fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
   let p=save(&b)
   call(&b,"Vdxreserve",[p,n])
   b.code+=" mov {p},%rdi\n mov {n},%rcx\n xor %eax,%eax\n test %rcx,%rcx\n cmovs %rax,%rcx\n mov %rcx,8(%rdi)\n mov (%rdi),%rdi\n mov {v},%rax\n rep stosq\n"
+  apart_each(g,&b,typ(g,b,lhs),p)
 
 # What a call may have changed through its & arguments.
 fn refs(g:Info,var b:B,e:N):
@@ -2737,7 +2765,7 @@ fn invoke1(g:Info,var b:B,e:N):
     if kept: v=storeval(g,&b,a)
     else: v=argval(g,&b,a)
     var later=false
-    if a.k!="call" and plain(g,typ(g,b,a)):
+    if (a.k!="call" and plain(g,typ(g,b,a))) or (is_place(b,a) and mixes(g,typ(g,b,a),a)):
       for j in i+1..e.c.len:
         if impure(e.c[j]): later=true
     if (next or later) and not v.startswith("$"):
@@ -3431,11 +3459,17 @@ fn arms(g:Info,var b:B,e:N):
       if a.a:
         let names=a.ns.split(",")
         if cellof!="" and not alone(g,a.n):
-          # (a value of numbers only may be shared with a copy of it: the names change a new one)
+          # (a value of numbers and plain structs may be shared with a copy of it: the names change a new one)
           let size=g.sizes.get(a.n,names.len)
           let new=alloc(&b,1+size)
           for j in 0..size+1: b.code+=" mov {value},%rcx\n mov {8*j}(%rcx),%rdx\n mov {new},%rax\n mov %rdx,{8*j}(%rax)\n"
-          b.code+=" mov {cellof},%rcx\n mov %rax,(%rcx)\n mov %rax,{value}\n"
+          for j in 0..names.len:
+            let of=field_type(g,kind_of,a.n,j)
+            if not plain(g,of): continue
+            b.code+=" mov {new},%rcx\n mov {8+8*j}(%rcx),%rax\n"
+            copy_struct(g,&b,of)
+            b.code+=" mov {new},%rcx\n mov %rax,{8+8*j}(%rcx)\n"
+          b.code+=" mov {new},%rax\n mov {cellof},%rcx\n mov %rax,(%rcx)\n mov %rax,{value}\n"
         for j in 0..names.len:
           if names[j]=="_": continue
           b.code+=" mov {value},%rax\n {"lea" if cellof!="" else "mov"} {8+8*j}(%rax),%rax\n"
@@ -3508,7 +3542,7 @@ fn stmt1(g:Info,var b:B,e:N):
           b.locals.push(Local(x.n+"","?",t+"",false,true,"","","",of))
           continue
       # let of a struct of plain values is a copy: made when what it's read from changes later on
-      if x.k=="let" and is_place(b,x.c[0]) and plain(g,typ(g,b,x.c[0])):
+      if x.k=="let" and is_place(b,x.c[0]) and (plain(g,typ(g,b,x.c[0])) or mixes(g,typ(g,b,x.c[0]),x.c[0])):
         let from=root(x.c[0])
         for j in i+1..e.c.len:
           if from=="" or changes(e.c[j],from) or changes(e.c[j],x.n):
@@ -3542,7 +3576,8 @@ fn stmt1(g:Info,var b:B,e:N):
       b.grows=false
       # (what main holds outside its loops lives until the process ends)
       if x.k!="let" or b.leak or (b.func=="main" and b.deep==0 and b.br==""): continue
-      let t=typ(g,b,x.c[0])
+      # (var s: Str? = "a" may be nil later on)
+      let t=typ(g,b,x.c[0]) if not x.ty.endswith("?") else x.ty+""
       let part=x.o=="take" and root(x.c[0]) in b.tuples
       if part and x.c[0].n==strint(x.num-1):
         # (all its parts are taken)
@@ -3735,7 +3770,7 @@ fn appended(e:N,name:Str)->Bool:
     if appended(x,name): return true
   return false
 
-# x.f = [v] * n fills the list x.f already has
+# x.f = [v] * n fills the list x.f already has (an optional one may have none)
 fn in_place(e:N)->Bool:
   let rhs=e.c[1]
   return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
@@ -3753,7 +3788,7 @@ fn assign(g:Info,var b:B,e:N):
       if impure(lhs): missed(&b,e,"operator")
       assign(g,&b,node("assign","","=","",e,[copy_path(lhs),node("bin","",e.o[0..e.o.len-1],t,e,[copy_path(lhs),copy_path(rhs)])]))
       return
-    if in_place(e):
+    if in_place(e) and not t.endswith("?"):
       repeat_into(g,&b,lhs,rhs)
       return
     if lhs.k=="name":
@@ -3912,8 +3947,12 @@ fn closure(g:Info,var b:B,e:N):
     let slot = b.locals[i].slot+""
     b.code += " mov {slot},%rcx\n"
     if b.locals[i].ref: b.code += " mov (%rcx),%rcx\n"
-    # (what outlives this function keeps the text)
+    # (what outlives this function keeps the text, and has a struct of plain values of its own)
     if (task or e.b) and b.locals[i].ty=="Str": give_up(&b,"%rcx")
+    if (task or e.b) and plain(g,b.locals[i].ty):
+      b.code += " mov %rcx,%rax\n"
+      copy_struct(g,&b,b.locals[i].ty+"")
+      b.code += " mov %rax,%rcx\n mov {out},%rax\n"
     b.code += " mov %rcx,{8*i+8}(%rax)\n"
     sub.code += " mov {8*i+8}(%r10),%rax\n"
     let s = bind(&sub,name,b.locals[i].ty,false)
@@ -6587,7 +6626,7 @@ fn pack(var b:B):
 # In %rax the word a place holds for the value of e.
 fn word(g:Info,var b:B,e:N):
   let t=typ(g,b,e)
-  if not vague(t) or e.k=="nil":
+  if not vague(t) or e.k=="nil" or e.k=="ref":
     expr(g,&b,e)
     return
   if stored(b,e):
