@@ -224,6 +224,13 @@ on main before it: on a busy machine the pieces were all in the pipe before the 
 12 busy processes on 2 cores). The writer now waits until its first piece has been read: 200 of 200 pass there, and
 a reader that never pauses still fails.
 
+## CI: macOS's split builds and services once a day
+
+A merge ran 9 jobs on macOS, where the account has 5 runners. The three split jobs took 7 to 14 minutes each and
+the services job about 5, mostly on what Linux checks too. They now run daily (and by hand); a merge keeps `core` and the
+targeted tests. **What this gives up**: a failure only they find (three on arm64 Macs so far, none the
+compiler's fault) shows up to a day later.
+
 ## CI: a quick tier for pull requests, aimed at five minutes
 
 In the runs of Dec 27 a pull request's checks took 20 to 126 minutes, for three reasons: waiting for one of the
