@@ -4,7 +4,7 @@
     vu speedup FILE.py:FUNC [options]
 
 1. Reads FUNC: its source, its type hints (int, float, bool, str, bytes, list[...], dict[str, ...],
-   tuple[X, ...], X | None), and the module globals it uses.
+   tuple[X, ...], tuple[X, X], X | None), and the module globals it uses.
 2. Makes inputs: generated from the hints (edge cases, Unicode, sizes), plus real calls recorded from
    a script (--record) or given in a file (--inputs-file). Runs the original on each and keeps what it
    returns or raises. A function that changes its arguments is refused.
@@ -19,13 +19,14 @@
    what the program does.
 """
 import argparse, ast, copy, ctypes, ctypes.util, importlib.util, inspect, json, math, os, random
-import re, shutil, signal, subprocess, sys, tempfile, textwrap, time, typing, types, urllib.error, urllib.request
+import pickle, re, select, shutil, signal, subprocess, sys, tempfile, textwrap, time, typing, types, urllib.error, urllib.request, warnings
 
 VERSION = 1
 
 # ---------------------------------------------------------------- types
 # A type is a tuple: ("int",) ("float",) ("bool",) ("str",) ("bytes",) ("none",)
 # ("list", T) ("dict", T) (keys are str) ("opt", T) ("tuple", T) (a tuple of any length, all T)
+# ("tuple", T, N) (a tuple of exactly N, all T: tuple[float, float])
 
 class Unsupported(Exception):
     pass
@@ -45,13 +46,18 @@ def hint_type(h, where):
         return ("dict", hint_type(args[1], where))
     if origin in (tuple, typing.Tuple) and len(args) == 2 and args[1] is Ellipsis:
         return ("tuple", hint_type(args[0], where))
+    if origin in (tuple, typing.Tuple) and args and args != ((),):
+        each = [hint_type(a, where) for a in args]
+        if any(e != each[0] for e in each):
+            raise Unsupported(f"{where}: a tuple whose parts have different types ({h!r}) isn't handled yet; one type for all of them is (tuple[float, float])")
+        return ("tuple", each[0], len(each))
     if origin is typing.Union or (hasattr(types, "UnionType") and origin is types.UnionType):
         rest = [a for a in args if a is not type(None)]
         if len(rest) == 1 and len(args) == 2: return ("opt", hint_type(rest[0], where))
     if h is list or h is dict or h is tuple:
         raise Unsupported(f"{where}: say what's in it ({h.__name__}[...])")
     raise Unsupported(f"{where}: {h!r} isn't a type vu speedup handles yet "
-                      "(int, float, bool, str, bytes, list[T], dict[str, T], tuple[T, ...], T | None)")
+                      "(int, float, bool, str, bytes, list[T], dict[str, T], tuple[T, ...], tuple[T, T], T | None)")
 
 def vu_type(t):
     k = t[0]
@@ -65,8 +71,13 @@ def vu_type(t):
     if k == "opt": return vu_type(t[1]) + "?"
     raise Unsupported(f"no Vu type for {t}")
 
+def fixed(t):
+    """Whether a type holds a tuple of a fixed length somewhere."""
+    return len(t) > 2 or (len(t) > 1 and fixed(t[1]))
+
 def show_type(t):
     k = t[0]
+    if len(t) > 2: return "tuple[" + ", ".join([show_type(t[1])] * t[2]) + "]"
     if k in ("list", "tuple", "opt", "dict"):
         inner = show_type(t[1])
         return {"list": f"list[{inner}]", "tuple": f"tuple[{inner}, ...]", "opt": f"{inner} | None",
@@ -246,6 +257,7 @@ class Gen:
         if k == "bool": return r.random() < 0.5
         if k == "str": return self.string()
         if k == "bytes": return bytes(r.randrange(256) for _ in range(r.choice([0, 1, 3, 8, 30, 100])))
+        if len(t) > 2: return tuple(self.value(t[1], depth + 1) for _ in range(t[2]))
         if k in ("list", "tuple") and depth == 0 and self.length is not None:
             xs = [self.value(t[1], depth + 1) for _ in range(self.length)]
             return tuple(xs) if k == "tuple" else xs
@@ -279,7 +291,7 @@ def generate(t, n, seed, big=False):
     g = Gen(seed, big)
     calls = []
     nreq = sum(1 for _, _, d in t.params if d is inspect._empty)
-    lists = sum(1 for _, ty, _ in t.params if ty[0] in ("list", "tuple"))
+    lists = sum(1 for _, ty, _ in t.params if ty[0] in ("list", "tuple") and len(ty) == 2)
     for _ in range(n):
         # functions given several lists mostly want them the same length (pairs, columns): most calls
         # give them one
@@ -318,38 +330,93 @@ def record_calls(t, argv, limit):
 
 # ---------------------------------------------------------------- running the original
 
-class Timeout(Exception):
-    pass
+class Unsendable:
+    """A result that can't be pickled: only how it looks."""
+    def __init__(self, text): self.text = text
+    def __repr__(self): return self.text
 
-def run_original(f, calls, per_call=5.0):
-    """Each call's outcome: ["ok", value] or ["raise", exception type name, message]."""
-    out = []
-    def on_alarm(sig, frm): raise Timeout()
-    old = signal.signal(signal.SIGALRM, on_alarm) if hasattr(signal, "SIGALRM") else None
+def outcome(f, args):
+    before = copy.deepcopy(args)
     try:
+        res = ["ok", f(*args)]
+    except RecursionError:
+        res = ["slow"]
+    except Exception as e:
+        res = ["raise", type(e).__name__, str(e)]
+    return res if same_value(before, args) else ["changes", short(before)]
+
+def original_child(f, calls, fd):
+    """In a child process: each call's outcome to the pipe, its length first."""
+    with os.fdopen(fd, "wb") as out:
         for args in calls:
-            before = copy.deepcopy(args)
+            o = outcome(f, args)
             try:
-                if old is not None: signal.setitimer(signal.ITIMER_REAL, per_call)
-                v = f(*args)
-                if old is not None: signal.setitimer(signal.ITIMER_REAL, 0)
-                res = ["ok", v]
-            except Timeout:
-                res = ["slow"]
-            except RecursionError:
-                res = ["slow"]
-            except Exception as e:
-                if old is not None: signal.setitimer(signal.ITIMER_REAL, 0)
-                res = ["raise", type(e).__name__, str(e)]
-            if not same_value(before, args):
-                raise SystemExit(f"vu speedup: {f.__name__} changes its arguments (called with {short(before)}); "
-                                 "only functions that return their result and leave their arguments alone are handled")
-            out.append(res)
-    finally:
-        if old is not None:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old)
+                b = pickle.dumps(o)
+                pickle.loads(b)
+            except Exception:
+                b = pickle.dumps(["ok", Unsendable(short(o[1]))])
+            out.write(len(b).to_bytes(8, "little") + b)
+            out.flush()
+
+def run_original(f, calls, per_call=5.0, patience=15.0):
+    """Each call's outcome: ["ok", value], ["raise", exception type name, message] or ["slow"].
+    The calls run in a child process, which is killed at one that takes too long: a signal can't stop
+    Python inside one long operation (10 ** n for a huge n). Once such calls have cost `patience`
+    seconds, the ones after get much less time each (still far more than a usual call took)."""
+    if not hasattr(os, "fork"): return [no_change(f, outcome(f, args)) for args in calls]
+    out, lost, usual = [], 0.0, []
+    while len(out) < len(calls):
+        sys.stdout.flush(); sys.stderr.flush()
+        rd, wr = os.pipe()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")   # (Python 3.12 warns of forking when a module started threads)
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                os.close(rd)
+                original_child(f, calls[len(out):], wr)
+                sys.stdout.flush(); sys.stderr.flush()
+                code = 0
+            finally:
+                os._exit(code)
+        os.close(wr)
+        buf, gone = b"", False
+        try:
+            while len(out) < len(calls) and not gone:
+                limit = per_call
+                if lost > patience: limit = min(per_call, max(0.05, 20 * sorted(usual)[len(usual) // 2] if usual else 0.05))
+                start = time.monotonic()
+                while True:
+                    size = int.from_bytes(buf[:8], "little") if len(buf) >= 8 else None
+                    if size is not None and len(buf) >= 8 + size: break
+                    left = limit - (time.monotonic() - start)
+                    if left <= 0 or not select.select([rd], [], [], left)[0]:
+                        lost += limit
+                        gone = True
+                        break
+                    data = os.read(rd, 1 << 20)
+                    if not data:   # the call ended the process
+                        gone = True
+                        break
+                    buf += data
+                if gone: out.append(["slow"])
+                else:
+                    out.append(no_change(f, pickle.loads(buf[8:8 + size])))
+                    buf = buf[8 + size:]
+                    if len(usual) < 999: usual.append(time.monotonic() - start)
+        finally:
+            os.close(rd)
+            try: os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            os.waitpid(pid, 0)
     return out
+
+def no_change(f, o):
+    if o[0] == "changes":
+        raise SystemExit(f"vu speedup: {f.__name__} changes its arguments (called with {o[1]}); "
+                         "only functions that return their result and leave their arguments alone are handled")
+    return o
 
 def same_value(a, b):
     if type(a) is not type(b): return False
@@ -360,7 +427,11 @@ def same_value(a, b):
     return a == b
 
 def short(v, n=300):
-    r = repr(v)
+    if type(v) is int and v.bit_length() > 9000: return f"an int of {v.bit_length()} bits"
+    try:
+        r = repr(v)
+    except ValueError:   # (an int of over 4,300 digits inside it)
+        r = f"a {type(v).__name__} with a huge int in it"
     return r if len(r) <= n else r[:n] + f"... ({len(r)} characters)"
 
 def fits(v, t):
@@ -373,7 +444,7 @@ def fits(v, t):
     if k == "bytes": return type(v) is bytes
     if k == "none": return v is None
     if k == "list": return type(v) is list and all(fits(x, t[1]) for x in v)
-    if k == "tuple": return type(v) is tuple and all(fits(x, t[1]) for x in v)
+    if k == "tuple": return type(v) is tuple and (len(t) < 3 or len(v) == t[2]) and all(fits(x, t[1]) for x in v)
     if k == "dict": return type(v) is dict and all(type(a) is str and fits(b, t[1]) for a, b in v.items())
     if k == "opt": return v is None or fits(v, t[1])
     return False
@@ -391,6 +462,16 @@ VU_WORDS = {"fn", "let", "var", "if", "elif", "else", "for", "in", "while", "ret
 
 def fix_name(n):
     return n + "_" if n in VU_WORDS else n
+
+def lengths(x, t, why, ind, n=0):
+    """Vu lines that stop at a tuple in x whose length isn't its type's (Python then runs the original)."""
+    if not fixed(t): return []
+    if t[0] == "opt": return [f"{ind}if o{n} = {x}:"] + lengths(f"o{n}", t[1], why, ind + "  ", n + 1)
+    L = [f'{ind}if {x}.len != {t[2]}: fail "vu-speedup: {why}"'] if len(t) > 2 else []
+    if fixed(t[1]):
+        L.append(f"{ind}for k{n}, o{n} in {x}:" if t[0] == "dict" else f"{ind}for o{n} in {x}:")
+        L += lengths(f"o{n}", t[1], why, ind + "  ", n + 1)
+    return L
 
 def shim(t, port):
     """The exported function Python calls, appended to the port (so the port's line numbers stand)."""
@@ -425,10 +506,13 @@ def shim(t, port):
         if not t.params: lines.append("  unused: Int?")
         lines.append(f"export fn py_{t.name}(args: Str) -> Str throws:")
         lines.append(f"  let a = from_json(args, PyArgs_{t.name}) else fail \"vu-speedup: arguments\"")
+        for n, (_, ty, _) in zip(names, t.params): lines += lengths("a." + n, ty, "arguments", "  ")
         call = f"{t.name}({', '.join('a.' + n for n in names)}){q}"
         if t.ret == ("none",):
             lines.append(f"  {call}")
             lines.append('  return "null"')
+        elif fixed(t.ret):
+            lines += [f"  let r = {call}"] + lengths("r", t.ret, "result", "  ") + ["  return to_json(r)"]
         else:
             lines.append(f"  return to_json({call})")
     return port.rstrip() + "\n" + "\n".join(lines) + "\n"
@@ -623,6 +707,10 @@ def _fix(v, t):
     if k == "opt": return None if v is None else _fix(v, t[1])
     return v
 
+def _whole(s):
+    """A number JSON has without a point: -0 is the Float -0.0 (no Int is written so)."""
+    return -0.0 if s == "-0" else int(s)
+
 def _needs_fix(t):
     return t[0] in ("float", "tuple") or (len(t) > 1 and _needs_fix(t[1]))
 
@@ -647,7 +735,7 @@ def speedup(original, strict=False):
     args = ", ".join(names)
     g = {{"_fn": fn, "_orig": original, "_D": defaults, "_ct": _ct, "_free": _free, "_exc": _exc, "_array": _array,
          "_fix": _fix, "_ret": ret, "_mod": getattr(original, "__globals__", None), "_remap": _remap, "_dumps": _json.JSONEncoder(ensure_ascii=False, allow_nan=False, check_circular=False).encode,
-         "_loads": _json.loads, "_strict": strict}}
+         "_loads": _json.JSONDecoder(parse_int=_whole).decode if _needs_fix(ret) else _json.loads, "_strict": strict}}
     body = []
     fallback = "raise TypeError('vu speedup: the Vu version can not take this call')" if strict else "return _orig(" + args + ")"
     ext_path = _os.path.join(_here, spec["ext"]) if spec.get("ext") else ""
@@ -840,6 +928,7 @@ def encode(v):
     if isinstance(v, tuple): return {"__t": [encode(x) for x in v]}
     if isinstance(v, bytes): return {"__b": v.hex()}
     if isinstance(v, float) and not math.isfinite(v): return {"__f": repr(v)}
+    if type(v) is int and v.bit_length() > 64: return {"__i": hex(v)}   # (Python refuses to write one of over 4,300 digits)
     if isinstance(v, list): return [encode(x) for x in v]
     if isinstance(v, dict): return {"__d": [[k, encode(x)] for k, x in v.items()]}
     return v
@@ -850,6 +939,7 @@ def decode(v):
         if "__t" in v: return tuple(decode(x) for x in v["__t"])
         if "__b" in v: return bytes.fromhex(v["__b"])
         if "__f" in v: return float(v["__f"])
+        if "__i" in v: return int(v["__i"], 16)
         if "__d" in v: return {k: decode(x) for k, x in v["__d"]}
     return v
 
@@ -1065,6 +1155,10 @@ def main():
     raised = sum(1 for _, o in cases if o[0] == "raise")
     say(f"{len(cases)} inputs; the original raises on {raised}" + (f"; {len(calls) - len(cases)} too slow, left out" if len(cases) < len(calls) else ""))
 
+    if not cases:
+        raise SystemExit(f"vu speedup: {t.name} finished on none of {len(calls)} inputs, so there's nothing to check a port against; "
+                         "give it real calls with --record or --inputs-file")
+
     tmp = tempfile.mkdtemp(prefix="vu-speedup-")
     try:
         port = None
@@ -1121,7 +1215,7 @@ def main():
         if timing:
             say(speed_line(f"on the {timing['calls']} test inputs", timing))
             ratio = timing["python"] / timing["vu"] if timing["vu"] > 0 else math.inf
-        if any(ty[0] in ("list", "tuple", "dict") for _, ty, _ in t.params):
+        if any(ty[0] in ("list", "tuple", "dict") and len(ty) == 2 for _, ty, _ in t.params):
             bc = generate(t, 40, a.seed + 1, big=True)
             bigcalls = [c for c, o in zip(bc, run_original(t.func, bc)) if o[0] == "ok"]
             if bigcalls:

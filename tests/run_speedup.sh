@@ -121,6 +121,20 @@ EOF
 if [ "$use" = "3 3 5 True True 5 True 0" ]; then ok "a surrogate, NUL, a str subclass, ints over 64 bits, bools; 8 threads with overflow panics in between"
 else bad "edge values and threads" "$use"; fi
 
+# inputs on which Python never comes back (base ** n for a huge n): left out, in seconds and not hours
+t0=$(date +%s)
+out=$(cd "$t" && PYTHON=$PY "$VU" speedup edge.py:power --port power.vu --no-apply --inputs 600 2>&1); took=$(( $(date +%s) - t0 ))
+if printf '%s' "$out" | grep -q "too slow, left out" && printf '%s' "$out" | grep -q "^same answers" && [ $took -lt 120 ]; then ok "inputs the original never finishes: left out (${took} s)"
+else bad "inputs the original never finishes (${took} s)" "$out"; fi
+# tuples of a fixed length: tuple[float, float] is a list in Vu, and another length runs the original
+out=$(cd "$t" && PYTHON=$PY "$VU" speedup edge.py:middle --port middle.vu --force --inputs 1500 2>&1)
+use=$(cd "$t" && $PY -c "import edge; print(hasattr(edge.middle, '__vu_original__'), edge.middle((1.0, 2.0), (3.0, 5.0)), edge.middle((1.0, 2.0, 9.0), (3.0, 5.0)))" 2>&1)
+if printf '%s' "$out" | grep -q "^same answers" && [ "$use" = "True (2.0, 3.5) (2.0, 3.5)" ]; then ok "tuple[float, float]: checked, swapped in, and still a tuple"
+else bad "fixed tuples" "$out
+$use"; fi
+out=$(cd "$t" && PYTHON=$PY "$VU" speedup edge.py:names --prompt 2>&1); rc=$?
+if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q "different types"; then ok "a tuple of different types: refused, saying so"; else bad "a mixed tuple" "$out"; fi
+
 # Float methods and the library's pow: the same bits as Python's math module (a few hundred values)
 cat > "$work/fm.vu" <<'EOF'
 fn main():
