@@ -1,0 +1,577 @@
+# attack: arguments of one call, where a later one changes what an earlier one reads (each compared with the arguments held in variables first) or several print: evaluated in the order written
+# expect: output ABC AB ABC ABC ABC ABC ABC ABCD BCA AB CAB ABC AB AB 30 right, wrong:
+type R:
+  s: Str
+  rs: [Int]
+  m: {Int: Int}
+
+fn bump(var i: Int) -> Int:
+  i += 1
+  return i
+
+fn grow(var s: Str) -> Str:
+  s += "a"
+  return s + "b"
+
+fn nm(var i: Int) -> Str:
+  i += 1
+  return "n{i} a longer text than sixteen"
+
+fn at(name: Str) -> Int:
+  write(name)
+  return 0
+
+fn a0() -> Str:
+  var i = 0
+  var s = "a"
+  let m = {0: 10, 1: 11, 2: 12}
+  let r = m.get(i, bump(&i))
+  return "{r} {i} {s}"
+
+fn b0() -> Str:
+  var i = 0
+  var s = "a"
+  let m = {0: 10, 1: 11, 2: 12}
+  let a = i
+  let b = bump(&i)
+  let r = m.get(a, b)
+  return "{r} {i} {s}"
+
+fn a1() -> Str:
+  var i = 0
+  var s = "a"
+  let m = {0: 10, 1: 11, 2: 12}
+  let r = m.get(i, m.get(bump(&i), i))
+  return "{r} {i} {s}"
+
+fn b1() -> Str:
+  var i = 0
+  var s = "a"
+  let m = {0: 10, 1: 11, 2: 12}
+  let a = i
+  let b = bump(&i)
+  let c = i
+  let r = m.get(a, m.get(b, c))
+  return "{r} {i} {s}"
+
+fn a2() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  let r = rs[i].m.get(i, bump(&i))
+  return "{r} {i} {s}"
+
+fn b2() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  let a = i
+  let b = bump(&i)
+  let r = rs[a].m.get(a, b)
+  return "{r} {i} {s}"
+
+fn a3() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  let r = rs[i].m.get(bump(&i), bump(&i))
+  return "{r} {i} {s}"
+
+fn b3() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  let o = i
+  let a = bump(&i)
+  let b = bump(&i)
+  let r = rs[o].m.get(a, b)
+  return "{r} {i} {s}"
+
+fn a4() -> Str:
+  var i = 0
+  var s = "a"
+  let r = int(fma(float(i), float(bump(&i)), float(i)))
+  return "{r} {i} {s}"
+
+fn b4() -> Str:
+  var i = 0
+  var s = "a"
+  let a = i
+  let b = bump(&i)
+  let c = i
+  let r = int(fma(float(a), float(b), float(c)))
+  return "{r} {i} {s}"
+
+fn a5() -> Str:
+  var i = 0
+  var s = "a"
+  let w = {"a": "A", "aa": "B", "aab": "C"}
+  let r = w.get(s, grow(&s))
+  return "{r} {i} {s}"
+
+fn b5() -> Str:
+  var i = 0
+  var s = "a"
+  let w = {"a": "A", "aa": "B", "aab": "C"}
+  let a = s + ""
+  let b = grow(&s)
+  let r = w.get(a, b)
+  return "{r} {i} {s}"
+
+fn a6() -> Str:
+  var i = 0
+  var s = "a"
+  let wi = {"a": 1, "aa": 2, "aab": 3}
+  let r = wi.get(s, grow(&s).len)
+  return "{r} {i} {s}"
+
+fn b6() -> Str:
+  var i = 0
+  var s = "a"
+  let wi = {"a": 1, "aa": 2, "aab": 3}
+  let a = s + ""
+  let b = grow(&s)
+  let r = wi.get(a, b.len)
+  return "{r} {i} {s}"
+
+fn a7() -> Str:
+  var i = 0
+  var s = "a"
+  let m = {0: 10, 1: 11, 2: 12}
+  let r = m.get(bump(&i), i)
+  return "{r} {i} {s}"
+
+fn b7() -> Str:
+  var i = 0
+  var s = "a"
+  let m = {0: 10, 1: 11, 2: 12}
+  let a = bump(&i)
+  let b = i
+  let r = m.get(a, b)
+  return "{r} {i} {s}"
+
+fn a8() -> Str:
+  var i = 0
+  var s = "a"
+  let r = int(fma(float(bump(&i)), float(i), float(i)))
+  return "{r} {i} {s}"
+
+fn b8() -> Str:
+  var i = 0
+  var s = "a"
+  let a = bump(&i)
+  let b = i
+  let r = int(fma(float(a), float(b), float(b)))
+  return "{r} {i} {s}"
+
+fn a9() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let r = t.ljust(bump(&i) + 12, "{i}")
+  return "{r} {i} {s}"
+
+fn b9() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let a = bump(&i)
+  let b = "{i}"
+  let r = t.ljust(a + 12, b)
+  return "{r} {i} {s}"
+
+fn a10() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let r = t.rjust(i + 12, "{bump(&i)}")
+  return "{r} {i} {s}"
+
+fn b10() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let a = i
+  let b = "{bump(&i)}"
+  let r = t.rjust(a + 12, b)
+  return "{r} {i} {s}"
+
+fn a11() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s.center(grow(&s).len + 3)
+  return "{r} {i} {s}"
+
+fn b11() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a.center(b.len + 3)
+  return "{r} {i} {s}"
+
+fn a12() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s + grow(&s)
+  return "{r} {i} {s}"
+
+fn b12() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a + b
+  return "{r} {i} {s}"
+
+fn a13() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s + "-" + grow(&s) + s
+  return "{r} {i} {s}"
+
+fn b13() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let c = s + ""
+  let r = a + "-" + b + c
+  return "{r} {i} {s}"
+
+fn a14() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let r = t.replace(s, grow(&s))
+  return "{r} {i} {s}"
+
+fn b14() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let a = s + ""
+  let b = grow(&s)
+  let r = t.replace(a, b)
+  return "{r} {i} {s}"
+
+fn a15() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s.replace("a", grow(&s))
+  return "{r} {i} {s}"
+
+fn b15() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a.replace("a", b)
+  return "{r} {i} {s}"
+
+fn a16() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s.split(grow(&s)).len
+  return "{r} {i} {s}"
+
+fn b16() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a.split(b).len
+  return "{r} {i} {s}"
+
+fn a17() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s.join([grow(&s), s])
+  return "{r} {i} {s}"
+
+fn b17() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let c = s + ""
+  let r = a.join([b, c])
+  return "{r} {i} {s}"
+
+fn a18() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s.find(grow(&s), i)
+  return "{r} {i} {s}"
+
+fn b18() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a.find(b, i)
+  return "{r} {i} {s}"
+
+fn a19() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let r = t.find(s, grow(&s).len)
+  return "{r} {i} {s}"
+
+fn b19() -> Str:
+  var i = 0
+  var s = "a"
+  let t = "abcabcabc"
+  let a = s + ""
+  let b = grow(&s)
+  let r = t.find(a, b.len)
+  return "{r} {i} {s}"
+
+fn a20() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s == grow(&s)
+  return "{r} {i} {s}"
+
+fn b20() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a == b
+  return "{r} {i} {s}"
+
+fn a21() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s < grow(&s)
+  return "{r} {i} {s}"
+
+fn b21() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a < b
+  return "{r} {i} {s}"
+
+fn a22() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s.count(grow(&s))
+  return "{r} {i} {s}"
+
+fn b22() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a.count(b)
+  return "{r} {i} {s}"
+
+fn a23() -> Str:
+  var i = 0
+  var s = "a"
+  let r = s.startswith(grow(&s))
+  return "{r} {i} {s}"
+
+fn b23() -> Str:
+  var i = 0
+  var s = "a"
+  let a = s + ""
+  let b = grow(&s)
+  let r = a.startswith(b)
+  return "{r} {i} {s}"
+
+fn a24() -> Str:
+  var i = 0
+  var s = "a"
+  var bs = [byte(1)]
+  bs.write_le(bump(&i), i)
+  return "{bs.len} {bs[bs.len - 1]}" + " {i} {s}"
+
+fn b24() -> Str:
+  var i = 0
+  var s = "a"
+  var bs = [byte(1)]
+  let a = bump(&i)
+  let b = i
+  bs.write_le(a, b)
+  return "{bs.len} {bs[bs.len - 1]}" + " {i} {s}"
+
+fn a25() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  rs[i].m.remove(bump(&i))
+  return "{rs[0].m.len} {rs[1].m.len}" + " {i} {s}"
+
+fn b25() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  let a = i
+  let b = bump(&i)
+  rs[a].m.remove(b)
+  return "{rs[0].m.len} {rs[1].m.len}" + " {i} {s}"
+
+fn a26() -> Str:
+  var i = 0
+  var s = "a"
+  var t2 = "z"
+  t2 += s + grow(&s)
+  return "{t2}" + " {i} {s}"
+
+fn b26() -> Str:
+  var i = 0
+  var s = "a"
+  var t2 = "z"
+  let a = s + ""
+  let b = grow(&s)
+  t2 += a + b
+  return "{t2}" + " {i} {s}"
+
+fn a27() -> Str:
+  var i = 0
+  var s = "a"
+  var bs = [byte(1)]
+  bs.write_le(bump(&i), bump(&i))
+  return "{bs.len} {bs[bs.len - 1]} {bs[bs.len - 2]}" + " {i} {s}"
+
+fn b27() -> Str:
+  var i = 0
+  var s = "a"
+  var bs = [byte(1)]
+  let a = bump(&i)
+  let b = bump(&i)
+  bs.write_le(a, b)
+  return "{bs.len} {bs[bs.len - 1]} {bs[bs.len - 2]}" + " {i} {s}"
+
+fn a28() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  rs[i].s += rs[i].s + grow(&s)
+  return "{rs[0].s}" + " {i} {s}"
+
+fn b28() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  let a = rs[i].s + ""
+  let b = grow(&s)
+  rs[i].s += a + b
+  return "{rs[0].s}" + " {i} {s}"
+
+fn a29() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  rs[i].s += rs[i].s + nm(&i)
+  return "{rs[0].s + rs[1].s}" + " {i} {s}"
+
+fn b29() -> Str:
+  var i = 0
+  var s = "a"
+  var rs = [R("p", [1], {0: 10, 1: 11}), R("q", [2], {0: 20, 1: 21}), R("r", [3], {0: 30, 1: 31})]
+  let a = rs[i].s + ""
+  let b = nm(&i)
+  rs[i].s += a + b
+  return "{rs[0].s + rs[1].s}" + " {i} {s}"
+
+fn main():
+  var xs = [R("abc", [1], {0: 1})]
+  let w = "wv"
+  var n = 0
+  let p0 = xs[at("A")].m.get(at("B"), at("C"))
+  write(" ")
+  let p1 = xs[at("A")].s.split("{at("B")}").len
+  write(" ")
+  let p2 = xs[at("A")].s[at("B")..at("C") + 1]
+  write(" ")
+  let p3 = xs[at("A")].s.find("{at("B")}", at("C"))
+  write(" ")
+  let p4 = fma(float(at("A")), float(at("B")), float(at("C")))
+  write(" ")
+  let p5 = xs[at("A")].s.replace("{at("B")}", "{at("C")}")
+  write(" ")
+  let p6 = xs[at("A")].s + xs[at("B")].s + "{at("C")}"
+  write(" ")
+  let p7 = xs[at("A")].rs[at("B")] + xs[at("C")].rs[at("D")]
+  write(" ")
+  xs[at("A")].s += w[at("B")..at("C") + 1]
+  write(" ")
+  xs[at("A")].rs.reserve(at("B"))
+  write(" ")
+  xs[at("A")].m[at("B")] = at("C")
+  write(" ")
+  let p11 = xs[at("A")].rs[at("B")..at("C") + 1]
+  write(" ")
+  let p12 = xs[at("A")].s.split("{at("B")}")
+  write(" ")
+  for q in xs[at("A")].s.split("{at("B")}"): n += q.len
+  write(" ")
+  var bad = ""
+  n = 0
+  if a0() == b0(): n += 1
+  else: bad += " 0"
+  if a1() == b1(): n += 1
+  else: bad += " 1"
+  if a2() == b2(): n += 1
+  else: bad += " 2"
+  if a3() == b3(): n += 1
+  else: bad += " 3"
+  if a4() == b4(): n += 1
+  else: bad += " 4"
+  if a5() == b5(): n += 1
+  else: bad += " 5"
+  if a6() == b6(): n += 1
+  else: bad += " 6"
+  if a7() == b7(): n += 1
+  else: bad += " 7"
+  if a8() == b8(): n += 1
+  else: bad += " 8"
+  if a9() == b9(): n += 1
+  else: bad += " 9"
+  if a10() == b10(): n += 1
+  else: bad += " 10"
+  if a11() == b11(): n += 1
+  else: bad += " 11"
+  if a12() == b12(): n += 1
+  else: bad += " 12"
+  if a13() == b13(): n += 1
+  else: bad += " 13"
+  if a14() == b14(): n += 1
+  else: bad += " 14"
+  if a15() == b15(): n += 1
+  else: bad += " 15"
+  if a16() == b16(): n += 1
+  else: bad += " 16"
+  if a17() == b17(): n += 1
+  else: bad += " 17"
+  if a18() == b18(): n += 1
+  else: bad += " 18"
+  if a19() == b19(): n += 1
+  else: bad += " 19"
+  if a20() == b20(): n += 1
+  else: bad += " 20"
+  if a21() == b21(): n += 1
+  else: bad += " 21"
+  if a22() == b22(): n += 1
+  else: bad += " 22"
+  if a23() == b23(): n += 1
+  else: bad += " 23"
+  if a24() == b24(): n += 1
+  else: bad += " 24"
+  if a25() == b25(): n += 1
+  else: bad += " 25"
+  if a26() == b26(): n += 1
+  else: bad += " 26"
+  if a27() == b27(): n += 1
+  else: bad += " 27"
+  if a28() == b28(): n += 1
+  else: bad += " 28"
+  if a29() == b29(): n += 1
+  else: bad += " 29"
+  print("{n} right, wrong:{bad}")
