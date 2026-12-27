@@ -32,10 +32,15 @@ And one about functions expanded where they're called: `let d = xs[f(i)]` of a p
 was expanded, so a later change of the element changed `d`; and `if var x = s.a: x += f(x)` on a number that may be
 nil lost what it wrote.
 
-And the order within a statement, where it can be seen: in `xs[i] += f(&i)`, `rs[at(p)].s = f(&p)` and
-`rs[i].xs.push(f(&i))` the value is computed before the place is looked for, as vuc does it, and the place is looked
-for once. The place came first, so the wrong element was changed when `f` changes what the index reads. (One order
-stays open: in `m[i].get(i, f(&i))` vuc leaves it to the C compiler; the direct backend goes left to right.)
+And the order within a statement, where it can be seen: an assignment (`=`, `+=` and the rest) computes its value
+first, then finds the place, and finds it once, as vuc does it: `xs[i] += f(&i)`, `rs[at(p)].s = f(&p)`. So do
+`.push(v)`, `.write(v)`, `.write_le(v, n)` and `.write_be(v, n)`; other methods find what they're called on first.
+The place came first, so the wrong element was changed when `f` changes what the index reads. (One order stays open:
+in `m[i].get(i, f(&i))` vuc leaves it to the C compiler; the direct backend goes left to right.)
+
+Two more came out of comparing notes on that: `"{f():>4}"`, a value written with an alignment or a fill, called `f`
+twice; and in a program with a function named like a built-in method (`split`), a call of the method was taken to give
+what the function gives, which crashed.
 
 ## CI: a merge asks for the whole gate itself
 

@@ -292,7 +292,10 @@ fn typ(g: Info,b: B,e: N) -> Str:
       if f.startswith("<(") or f.startswith("<!("):
         let of=fn_types("<("+f[f.find("(")+1..f.len])
         return of[of.len-1]+""
-    if n in g.fun: return g.items[g.fun[n]].ret + ""
+    # (x.f(y) means the program's own f only where x has no f built in)
+    if e.c[0].k!="field":
+      if n in g.fun: return g.items[g.fun[n]].ret + ""
+    elif own_method(g,b,e): return g.items[g.fun[e.c[0].m]].ret + ""
     if e.c[0].k=="field" and (n=="get" or n=="pop"):
       let t=typ(g,b,e.c[0].c[0])
       if t.startswith("{{") and t.endswith("}}"): return t[t.find(": ")+2..t.len-1]
@@ -516,12 +519,20 @@ fn kill_path(var b:B,p:Str,inside:Bool):
 fn reads_only(n:Str)->Bool:
   return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","send","recv","close"] or reads_more(n)
 
+# Whether calling the method h leaves what it's called on as it was: the built-in ones above. One of the
+# program's own may have the same name.
+fn leaves(h:N)->Bool:
+  if not reads_only(h.n): return false
+  if h.m=="": return true
+  let t=h.c[0].t+""
+  return t.startswith("[") or t.startswith("{{") or t.startswith("Chan[") or t in ["Str","Fs","Os","Net"]
+
 # Drops what running e may change (before a loop: its body has run when it comes round again).
 fn kill_all(g:Info,var b:B,e:N):
   if e.k=="assign" or e.k=="ref":
     let p=path(g,b,e.c[0],true)
     kill(&b,p,false)
-  elif e.k=="call" and e.c[0].k=="field" and not e.c[0].t.startswith("<") and not reads_only(e.c[0].n):
+  elif e.k=="call" and e.c[0].k=="field" and not e.c[0].t.startswith("<") and not leaves(e.c[0]):
     let p=path(g,b,e.c[0].c[0],true)
     kill(&b,p,false)
   elif opens(e): kill(&b,path(g,b,e.c[0],true),false)
@@ -1191,7 +1202,7 @@ fn put_text(var b:B,at:Str,x:Str,off:Int):
 # Whether all e changes is numbers in locals: the texts it reads stay as they are.
 fn counts_only(g:Info,b:B,e:N)->Bool:
   if e.k=="ref": return e.c[0].k=="name" and typ(g,b,e.c[0])=="Int"
-  if e.k=="call" and (e.c[0].k=="field" and not reads_only(e.c[0].n)): return false
+  if e.k=="call" and (e.c[0].k=="field" and not leaves(e.c[0])): return false
   for x in e.c:
     if not counts_only(g,b,x): return false
   return true
@@ -1555,7 +1566,7 @@ fn harmless(g:Info,e:N)->Bool:
 
 # Whether running e changes any variable.
 fn impure(e:N)->Bool:
-  if e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not reads_only(e.c[0].n)): return true
+  if e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not leaves(e.c[0])): return true
   for x in e.c:
     if impure(x): return true
   return false
@@ -2807,7 +2818,7 @@ fn expand(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int]):
 
 # Whether e may change the variable called name.
 fn changes(e:N,name:Str)->Bool:
-  if e.k=="assign" or e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not reads_only(e.c[0].n)):
+  if e.k=="assign" or e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not leaves(e.c[0])):
     if root(e.c[0])==name: return true
   if opens(e) and root(e.c[0])==name: return true
   for x in e.c:
@@ -2898,7 +2909,7 @@ fn invoke(g:Info,var b:B,e:N):
     else: drop_temp(g,&b,e.c[1].c[0],done,true)
   refs(g,&b,e)
   let h=e.c[0]
-  if h.k=="field" and not h.t.startswith("<") and not reads_only(h.n):
+  if h.k=="field" and not h.t.startswith("<") and not leaves(h):
     let p=path(g,b,h.c[0],true)
     # (a list grows or shrinks where it is; reserving a string gives its owner a new one)
     kill(&b,p,typ(g,b,h.c[0])!="Str")
@@ -4079,13 +4090,21 @@ fn stmt1(g:Info,var b:B,e:N):
       b.locals[at].shut=""
     if not is_place(b,e.c[0]): b.locals[at].mine=true
   elif k=="exprstmt" and e.c[0].k=="call" and e.c[0].c[0].k=="field" and e.c[0].c[0].n=="pop" and loose(g,b,e.c[0]): pop_flat(g,&b,e.c[0].c[0],width(g,typ(g,b,e.c[0].c[0].c[0])))
-  elif k=="exprstmt" and pushed_first(e.c[0]):
+  elif k=="exprstmt" and pushed_first(g,b,e.c[0]):
     # (as value_first: what's pushed is computed before the list is looked for)
     let of=e.c[0]
-    var put=copy_path(of.c[1])
-    put.c[0]=held_now(g,&b,of.c[1].c[0])
-    b.moves.push(put.c[0].n+"")
-    stmt1(g,&b,node("exprstmt","","","",e,[node("call",of.n,of.o,of.t,of,[copy_path(of.c[0]),put])]))
+    var kids=[copy_path(of.c[0])]
+    for i in 1..of.c.len:
+      var put=copy_path(of.c[i])
+      if scalar(g,b,of.c[i].c[0])=="" or of.c[i].c[0].k=="name":
+        put.c[0]=held_now(g,&b,of.c[i].c[0])
+        if of.c[0].n=="push": b.moves.push(put.c[0].n+"")
+        elif typ(g,b,of.c[i].c[0])=="Str" and not b.leak: b.locals[b.locals.len-1].drop="Str"
+      kids.push(put)
+    let to=steady(g,&b,kids[0].c[0])
+    if calls(to): missed(&b,e,"a call in the place of "+of.c[0].n)
+    kids[0].c[0]=to
+    stmt1(g,&b,node("exprstmt","","","",e,[node("call",of.n,of.o,of.t,of,kids)]))
     drop_from(&b,depth)
     scope(&b,depth)
   elif k=="exprstmt":
@@ -4200,7 +4219,7 @@ fn stmt1(g:Info,var b:B,e:N):
       let t=typ(g,b,rhs)
       rhs=held_now(g,&b,rhs)
       if e.o=="=": b.moves.push(rhs.n+"")
-      elif t=="Str" and not b.leak and fresh_text(g,b,e.c[1]): b.locals[b.locals.len-1].drop="Str"
+      elif t=="Str" and not b.leak: b.locals[b.locals.len-1].drop="Str"
     let to=steady(g,&b,e.c[0])
     if calls(to): missed(&b,e,"a call in the place of "+e.o)
     else: stmt1(g,&b,node("assign","",e.o,"",e,[to,rhs]))
@@ -4277,12 +4296,14 @@ fn in_place(e:N)->Bool:
   let rhs=e.c[1]
   return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
 
-# The value of e, computed now, as a variable nothing else names.
+# The value of e, computed now, as a variable nothing else names: a var, which has a copy of its own of
+# a struct or a text that's somewhere already (or only a view of one).
 fn held_now(g:Info,var b:B,e:N)->N:
   let t=typ(g,b,e)
   let name="$"+newlabel(&b)
   var what=node("let",name,"","",e,[copy_path(e)])
   what.ty=t+""
+  what.a=true
   stmt(g,&b,what)
   return node("name",name,"",t,e,[])
 
@@ -4290,9 +4311,14 @@ fn indexed(e:N)->Bool:
   if e.k=="index": return true
   return e.c.len>0 and (e.k=="field" or e.k=="index") and indexed(e.c[0])
 
-fn pushed_first(e:N)->Bool:
-  if e.k!="call" or e.c.len!=2 or e.c[0].k!="field" or e.c[0].n!="push": return false
-  return indexed(e.c[0].c[0]) and impure(e.c[1].c[0])
+# (The other methods that change what they're called on look for it before their arguments, in vuc too.)
+fn pushed_first(g:Info,b:B,e:N)->Bool:
+  if e.k!="call" or e.c.len<2 or e.c[0].k!="field" or not (e.c[0].n in ["push","write","write_le","write_be"]): return false
+  if e.c[0].t.startswith("<") or own_method(g,b,e): return false
+  let to=e.c[0].c[0]
+  for i in 1..e.c.len:
+    if (indexed(to) and impure(e.c[i].c[0])) or (calls(to) and calls(e.c[i].c[0])): return true
+  return false
 
 # Whether the statement place op= value needs its value before its place is looked for (that's vuc's order,
 # and it shows when the value changes what an index reads), and its place looked for once.
@@ -7772,7 +7798,14 @@ fn styled(g:Info,var b:B,p:Str,e:N,x,t:Str)->Bool:
     bare.v=""
     bare.n=""
     bare.m=""
+    let had=b.locals.len
+    if calls(e.c[0]):
+      # (computed already, once)
+      let name=newlabel(&b)
+      b.locals.push(Local(name+"",x+"",t+"",false))
+      bare.c[0]=node("name",name,"",t,e,[])
     cat(g,&b,p,bare)
+    scope(&b,had)
   if not padded: return true
   let side="<" if e.v=="" and t=="Str" else ">" if e.v=="" else e.v[0..1]+""
   let fill=int(e.v[1]) if e.v.len>1 else 48 if e.n=="0" else 32
