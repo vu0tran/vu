@@ -1,0 +1,26 @@
+# A closure that outlives its function has its own copy of the structs it captured.
+type Row:
+  id, n: Int
+type Cfg:
+  r: Row
+  k: Float
+type Job:
+  f: fn(Int) -> Int
+  name: Str
+fn rr(r: Row) -> Str: return "{r.id}:{r.n} "
+fn make(r: Row) -> fn(Int) -> Int: return own fn(k: Int) => r.n + k
+fn given(c: Cfg) -> fn() -> Row: return own fn() => c.r
+fn main():
+  var r = Row(1, 1)
+  var jobs: [Job] = []
+  for i in 0..3:
+    r.n = i
+    jobs.push(Job(own fn(k: Int) => r.n * 10 + k, "j{i}"))
+  r.n = 77
+  for j in jobs: print("{j.name} {(j.f)(1)}")
+  var c = Cfg(r, 0.5)
+  let g = given(c)
+  c.r.n = 5
+  var got = g()
+  got.n = 6
+  print(rr(g()) + rr(got) + rr(c.r) + rr(r))
