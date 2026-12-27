@@ -1540,6 +1540,7 @@ fn dxnth(s,sep,k: Int) -> Int:
 fn dxnext(s,sep,from: Int) -> Int:
   let n = dxload(sep,1)
   let c = dxload1(dxload(sep,0),0)
+  if n == 1: return dxfindbyte(s,c,from)
   let len = dxload(s,1)
   let p = dxload(s,0)
   var i = from
@@ -1631,3 +1632,39 @@ fn dxless(xs,s0,c,no: Int) -> Int:
   for j in i..n:
     if dxload(p,j) < c: k += 1
   return dxplus(s0,n-k if no == 1 else k)
+
+fn dxc_ap_now() -> Int: return 0
+
+# n searches side by side, their states of w words from st on: step(state) does one step, and gives 0 when that
+# was its last.
+fn dxside(step,st,w,n: Int):
+  let on = dxnew(n)
+  for i in 0..n: dxstore(on,i,st+8*i*w)
+  var left = n
+  while left > 0:
+    var i = 0
+    while i < left:
+      if dxask(step,dxload(on,i)) == 0:
+        left -= 1
+        dxstore(on,i,dxload(on,left))
+      else: i += 1
+  dxfree(on,n*8)
+
+# Which way the next searches go. c: blocks so far, the time of the first way, of the other, when this block
+# began, which way it goes. Of 64 blocks the first four are timed, two each way.
+fn dxsooner(c: Int) -> Bool:
+  let k = dxload(c,0) & 63
+  if k == 0:
+    dxstore(c,1,0)
+    dxstore(c,2,0)
+  let side = k & 1 == 1 if k < 4 else dxload(c,2) < dxload(c,1)
+  dxstore(c,4,1 if side else 0)
+  if k < 4: dxstore(c,3,dxc_ap_now())
+  return side
+
+fn dxtook(c: Int):
+  let k = dxload(c,0) & 63
+  if k < 4:
+    let way = 1 + dxload(c,4)
+    dxstore(c,way,dxload(c,way) + (dxc_ap_now() - dxload(c,3)))
+  dxstore(c,0,dxload(c,0)+1)
