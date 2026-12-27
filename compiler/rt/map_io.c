@@ -1181,7 +1181,8 @@ static @@VC@@ *vu_mputat_@@M@@(@@M@@ *m, @@KC@@ *k, bool take) {
     e = vu_madd_@@M@@(m, k, h, at, take);
     return vu_mvnew_@@M@@(m, e);   /* (the map may be dense now) */
 }
-static inline void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) { *vu_mputat_@@M@@(m, k, take) = v; }
+/* (always inlined, here and in vu_mset: a big value is copied once, from the caller's variable to its block) */
+static inline VU_MAI void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) { *vu_mputat_@@M@@(m, k, take) = v; }
 #else
 static inline void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     if (m->dmode & 1) {
@@ -1194,6 +1195,9 @@ static inline void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     }
     vu_mputx_@@M@@(m, k, v, take);
 }
+#endif
+#if @@BIG@@
+VU_MAI
 #endif
 static inline void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, (@@KC@@ *)k, v, false); }
 /* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */

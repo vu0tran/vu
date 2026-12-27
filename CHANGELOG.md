@@ -52,6 +52,20 @@ count).
 Attacked with eight kinds of map copied together, the copy and the original each changed afterwards and both
 checked against a model, under ASan and UBSan: nothing found. Test 7400.
 
+## Big structs returned through functions are made in place
+
+A struct of 64 bytes or more was copied at each step on its way up: `return b` moved it into a temporary (and cleared `b`),
+and a call's result was passed out of the C block that made its arguments. Now `return b` returns the variable itself,
+which the C compiler makes in the caller's place from the start, and a call's result is written straight into the
+variable (or the `return`, or the value of `m[k] = f()`) it's for.
+
+A struct of about 460 bytes made by one function, changed by a second, returned by a third and stored in a map, 300,000 times: 198 to 140 million instructions
+(-29%), 47 to 34 million cycles.
+
+Attacked with returns from branches, loops, match arms, closures' scopes and functions that can fail, own
+parameters, variables assigned from calls on themselves, and results sent to tasks: the output of the compiler
+before, clean under ASan and UBSan. Test 7401.
+
 ## An optional Shared value is one pointer
 
 A `Shared[T]?` was a pointer to a node of its own holding the handle, so copying a struct with such

@@ -3895,7 +3895,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     g.rgn_used[rb] = true
     g.vars[v].rgn = rspec + ""
     emit(&g, "VU_RGN_DECL(" + rspec + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + ";")
-  else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  else: big_decl(&g, c.ty, cname, c.code)
   hc_decl(&g, v)
   if n.flag and e.k == "list" and e.kids.len == 0 and spare < 0 and rspec == "": lh_site(&g, v)
   if hold_pending:
@@ -5175,6 +5175,12 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
         emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; " + mfn(g, "mtake", mt, ke) + "&" + mp.code + ", &" + kv + ", " + tv + ", {lnc(n.line)}); }}")
         return false
   let kr = key_ref(&g, ke, key, n.line)
+  if is_big(g, val):
+    open(&g, "{{")
+    big_decl(&g, val, tv, c.code)
+    emit(&g, mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {lnc(n.line)});")
+    close(&g)
+    return false
   emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {lnc(n.line)}); }}")
   return false
 
@@ -5204,6 +5210,110 @@ fn set_assign(var g: G, n: Node, p: Place) -> Bool:
   let r = bw_end(&g, rhs, b, code, "~void")
   emit(&g, r.code + ";")
   return false
+
+# ---- Big structs made where they stay
+# A call's code is often a C block with its value last, ({ int64_t _t2 = ...; T_Big _t4 = fn_f(_t2); _t4; }),
+# and the C compiler copies a struct passed out of such a block, twice when the call is an argument's
+# or a result's. `name`, a variable of a struct type ty of BIG_AT bytes or more, is declared from code with
+# the block opened: its statements first, then `ty name = fn_f(_t2)`, which the call writes straight into
+# (its name for the block's own last variable).
+const BIG_AT = 64
+
+fn is_big(g: G, ty: Str) -> Bool: return tkind(g, ty) == "struct" and csize(g, ty) >= BIG_AT
+
+fn c_ident(s: Str) -> Bool:
+  if s.len == 0: return false
+  for i in 0..s.len:
+    let c = s[i]
+    if not is_ident(c) or (i == 0 and c >= '0' and c <= '9'): return false
+  return true
+
+# The places of the `;`s that end code's own statements, code being "({ ... })" ([]: it isn't one block,
+# or one of them is an if, a loop or a block, which ends without a `;`: f()? leaving when f failed)
+fn block_ends(code: Str) -> [Int]:
+  if not code.startswith("({{ ") or not code.endswith("; }})"): return []
+  var ends: [Int] = []
+  var depth = 0
+  var i = 0
+  while i < code.len:
+    let c = code[i]
+    if c == '"' or c == 39:   # (a string or a character: passed over)
+      i += 1
+      while i < code.len and code[i] != c: i += 2 if code[i] == 92 else 1
+    elif c == '(' or c == '{' or c == '[': depth += 1
+    elif c == ')' or c == '}' or c == ']':
+      depth -= 1
+      if depth == 0 and i < code.len - 1: return []
+    elif c == ';' and depth == 2: ends.push(i)
+    i += 1
+  var at = 3
+  for e in ends:
+    let st = code[at..e].strip()
+    for w in ["if", "for", "while", "do", "switch", "else", "{{", "#"]:
+      if st.startswith(w) and (st.len == w.len or not is_ident(st[w.len]) or w == "{{" or w == "#"): return []
+    if own_name(st): return []
+    at = e + 1
+  return ends
+
+# Whether C statement st declares a variable that isn't one of tmp()'s: a template's own name (`p`, `r`),
+# which two opened blocks of one function would both declare
+fn own_name(st: Str) -> Bool:
+  var lhs = st + ""
+  let eq = st.find(" = ")
+  if eq >= 0: lhs = st[0..eq] + ""
+  elif st.find("(") >= 0: return false
+  let sp = lhs.rfind(" ")
+  if sp < 0: return false
+  var i = sp + 1
+  while i < lhs.len and lhs[i] == '*': i += 1
+  return not lhs[i..lhs.len].startswith("_t")
+
+fn big_decl(var g: G, ty: Str, name: Str, code: Str):
+  let c = ct(g, ty)
+  var ends: [Int] = []
+  if is_big(g, ty): ends = block_ends(code)
+  if ends.len == 0:
+    emit(&g, c + " " + name + " = " + code + ";")
+    return
+  var parts: [Str] = []
+  var at = 3
+  for e in ends:
+    parts.push(code[at..e].strip())
+    at = e + 1
+  let last = parts[parts.len - 1] + ""
+  let head = c + " " + last + " = "
+  var k = -1
+  if c_ident(last):
+    for i in 0..parts.len - 1:
+      if parts[i].startswith(head): k = i
+  for i in 0..parts.len - 1:
+    if parts[i] == "": continue
+    if i == k: big_decl(&g, ty, name, parts[i][head.len..parts[i].len])
+    elif k >= 0 and i > k: emit(&g, c_rename(parts[i], last, name) + ";")
+    else: emit(&g, parts[i] + ";")
+  if k < 0: big_decl(&g, ty, name, last)
+
+# C text s with identifier a replaced by b
+fn c_rename(s: Str, a: Str, b: Str) -> Str:
+  var out = ""
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c == '"':   # (a string: as it is)
+      var j = i + 1
+      while j < s.len and s[j] != '"': j += 2 if s[j] == 92 else 1
+      out += s[i..min(j + 1, s.len)]
+      i = j + 1
+    elif is_ident(c):
+      var j = i
+      while j < s.len and is_ident(s[j]): j += 1
+      if s[i..j] == a: out += b
+      else: out += s[i..j]
+      i = j
+    else:
+      out += s[i..i + 1]
+      i += 1
+  return out
 
 fn s_return(var g: G, n: Node) -> Bool:
   if g.par_on: err(g, n.line, "'return' can't leave the par loop on line {lnum(g.par_line)} early; every iteration runs")
@@ -5276,9 +5386,22 @@ fn s_return(var g: G, n: Node) -> Bool:
       if rvar >= 0 and (g.vars[rvar].kind == "local" or g.vars[rvar].kind == "view") and g.vars[rvar].ty == "Str": g.ret_mv = rvar
     c = stmt_value(&g, n.kids[0], ret)
     g.ret_mv = -1
+  # (a big struct variable: returned itself, so that the C compiler makes it in the caller's place from
+  # the start. Moved out, it's not one of those dropped here, so it needn't be cleared either)
+  if n.kids[0].k == "name" and not g.fails and g.boxret == "" and is_big(g, ret):
+    let bv = lookup(g, n.kids[0].name)
+    let cn = g.vars[bv].cname + "" if bv >= 0 else ""
+    if bv >= 0 and g.vars[bv].kind == "local" and g.vars[bv].rgn == "" and not (bv in g.stack_vars) and c_ident(cn) and (c.code == "VU_MV(" + cn + ")" and g.vars[bv].state == "yes" or c.code == cn):
+      open(&g, "{{")
+      g.main_exit = g.run_once
+      emit_drops_from(&g, 0)
+      g.main_exit = false
+      emit(&g, "return " + cn + ";")
+      close(&g)
+      return true
   let rv = tmp(&g)
   open(&g, "{{")
-  emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
+  big_decl(&g, ret, rv, c.code)
   g.main_exit = g.run_once
   emit_drops_from(&g, 0)
   g.main_exit = false
