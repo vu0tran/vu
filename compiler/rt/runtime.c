@@ -2302,6 +2302,26 @@ __attribute__((noinline)) VU_ONCE void vu_sfree_full(uint8_t *p, int k) {
 }
 #endif
 #endif
+/* The C library's malloc and realloc for a buffer no free list keeps: they end the program when there's
+   no memory, and ask for huge pages for a big one. Functions of their own: written out in vu_salloc and
+   the grow functions, which are inlined where strings are made, the test and call of VU_HUGE alone cost a
+   JSON parser 1.8% (bench/http/server_tree.vu, bench/apps). */
+__attribute__((noinline)) VU_ONCE void *vu_big_new(size_t b);
+__attribute__((noinline)) VU_ONCE void *vu_big_grow(void *p, size_t b);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_big_new(size_t b) {
+    void *p = malloc(b ? b : 1);
+    if (!p) vu_oom();
+    VU_HUGE(p, b);
+    return p;
+}
+__attribute__((noinline)) VU_ONCE void *vu_big_grow(void *p, size_t b) {
+    void *d = realloc(p, b);
+    if (!d) vu_oom();
+    VU_HUGE(d, b);
+    return d;
+}
+#endif
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
 #ifndef VU_MALLOC
@@ -2338,10 +2358,7 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
     else if ((uint64_t)*cap <= VU_MD_MAX) return (uint8_t *)vu_md_alloc((size_t)*cap, cap);
 #endif
 #endif
-    uint8_t *d = (uint8_t *)malloc((size_t)*cap);
-    if (!d) vu_oom();
-    VU_HUGE(d, (size_t)*cap);
-    return d;
+    return (uint8_t *)vu_big_new((size_t)*cap);
 }
 /* A 16-byte string buffer from the thread's list, or NULL (the list is empty: vu_salloc's way then).
    For a short string copied from a buffer that has at least 16 bytes of its own from where the copy
@@ -2828,10 +2845,7 @@ __attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b) {
 #endif
 #endif
 #endif
-    void *p = malloc(b ? b : 1);
-    if (!p) vu_oom();
-    VU_HUGE(p, b);
-    return p;
+    return vu_big_new(b);
 }
 #endif
 /* Frees a buffer that holds at least b bytes (NULL: nothing, without a call of the C library's free:
@@ -3371,10 +3385,7 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
         if (b) return b;
     }
 #endif
-    void *d = realloc(p, nb);
-    if (!d) vu_oom();
-    VU_HUGE(d, nb);
-    return d;
+    return vu_big_grow(p, nb);
 }
 /* Room for n more pushes to list L, made before a loop whose every pass pushes (presize in
    c4_stmt.vu), at the capacity the pushes would have reached: L's capacity, or a first buffer's
@@ -3446,9 +3457,7 @@ VU_ONCE void vu_str_grow(vu_str *s, int64_t extra) {
 #endif
 #endif
     if (s->cap > 0 && !small) {   /* a large buffer grows in place when it can */
-        d = (uint8_t *)realloc(s->data, (size_t)c);
-        if (!d) vu_oom();
-        VU_HUGE(d, (size_t)c);
+        d = (uint8_t *)vu_big_grow(s->data, (size_t)c);
     } else {
         d = vu_salloc(&c);
         if (s->len) memcpy(d, s->data, (size_t)s->len);
