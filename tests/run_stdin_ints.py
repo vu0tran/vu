@@ -21,7 +21,7 @@ pauses given up for a writer whose pieces come 3 ms apart; and the same results 
 run_stdin_ints.py [--keep DIR]: prints a line per failure and a summary; exit 1 on any failure.
 VU_STDIN_INTS_FLAGS="--san": more options for every build (a sanitizer's report then fails the run it
 is in, its text being no part of what the model expects)."""
-import os, random, subprocess, sys, tempfile, time
+import array, fcntl, os, random, subprocess, sys, tempfile, termios, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VU = os.environ.get("VU", os.path.join(HERE, "..", "vu"))
@@ -97,7 +97,18 @@ def model(prog, data):
     return 0, (line + "\n").encode(), b""
 
 
-def run(binary, pieces=None, delay=0.0, stdin=None):
+def taken(fd):
+    """Waits, up to 30 s, until the reader has taken all that's in the pipe."""
+    left = array.array("i", [1])
+    for _ in range(30000):
+        fcntl.ioctl(fd, termios.FIONREAD, left)
+        if not left[0]: return
+        time.sleep(0.001)
+
+
+def run(binary, pieces=None, delay=0.0, stdin=None, first=False):
+    """first: the other pieces wait until the first has been read, so one small piece is read by itself
+    however busy the machine is."""
     if stdin is not None:
         p = subprocess.run([binary], stdin=stdin, capture_output=True, timeout=120)
         return p.returncode, p.stdout, p.stderr
@@ -108,6 +119,7 @@ def run(binary, pieces=None, delay=0.0, stdin=None):
             view = memoryview(c)                  # (straight to the pipe, every byte in order)
             while len(view): view = view[os.write(fd, view):]
             if delay: time.sleep(delay)
+            if first: taken(fd); first = False
     except BrokenPipeError:
         pass
     try: p.stdin.close()
@@ -301,13 +313,15 @@ def main():
                 ("nothing", [], 0.0, lambda l: l == [b"rnap: 0 reads, 0 pauses, never looked"], 1),
                 ("one byte", [b"x"], 0.0, lambda l: len(l) == 1 and b" 0 pauses, " not in l[0][:0] and l[0].startswith(b"rnap: 1 reads, "), 1),
                 ("quick small pieces", [body[i:i + 512] for i in range(0, len(body), 512)], 0.0,
-                 lambda l: len(l) == 1 and int(l[0].split()[3]) >= 1 and int(l[0].split()[1]) < 586, 3),
+                 lambda l: len(l) == 1 and int(l[0].split()[3]) >= 1 and int(l[0].split()[1]) < 586, 1),
                 ("pieces of 64 KB", [body[i:i + 65536] for i in range(0, len(body), 65536)], 0.0, lambda l: len(l) == 1, 1),
                 ("a slow writer", [body[i:i + 500] for i in range(0, 30000, 500)], 0.003,
                  lambda l: len(l) == 1 and l[0].endswith(b" gave up") and int(l[0].split()[3]) <= 16, 3)):
             data = b"".join(pieces)
             for attempt in range(tries):
-                got = run(f"{work}/fsread.rnap", pieces, delay)
+                # (else, on a machine with more busy processes than cores, the pipe was full before the
+                # reader ran: every read was a big one, with nothing to pause for, 141 times of 200)
+                got = run(f"{work}/fsread.rnap", pieces, delay, first=what == "quick small pieces")
                 runs += 1
                 if (got[0], got[1]) != (0, hashed(data)): fails.append(f"fsread.rnap [{what}]: {got[0]} {got[1][:80]!r} {got[2][:160]!r}")
                 if ok(rnap_of(got[2])): break

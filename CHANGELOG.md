@@ -29,6 +29,11 @@ Found by a load test of an in-memory server, whose 99th percentile was 0.2 ms in
 the next. Test 7405 (a sleep, a receive's timeout and a connection beside 64 busy pairs) fails on the old
 runtime with 1, 2 and 4 threads and passes on this one; ThreadSanitizer (gcc) finds nothing in it.
 
+`run_stdin_ints.py`'s check that `fs.read` pauses for quick small pieces failed in 2 of this change's 3 CI runs, and
+on main before it: on a busy machine the pieces were all in the pipe before the reader ran (141 tries of 200 beside
+12 busy processes on 2 cores). The writer now waits until its first piece has been read: 200 of 200 pass there, and
+a reader that never pauses still fails.
+
 ## CI: a pull request runs less, the scheduled gate everything
 
 A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
