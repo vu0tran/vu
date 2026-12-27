@@ -7,6 +7,13 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## copy() of a map with Int keys and Shared values
+
+`copy(m)` of an `{Int: Shared[T]}` (also with Byte or Bool keys) stopped at the C compiler: the loop over the
+map declared its value `const T *`, which for a `Shared` is a pointer to a const count, and copying it counts
+up. The `const` comes after the type now, as in `==`. Test 7410, which the compiler before doesn't build: the same with lists,
+structs and enums holding a `Shared`, `Str` keys, and optional structs as values.
+
 ## The direct backend on programs it wasn't tuned for
 
 `compiler/x64/direct` only; stock vuc is unchanged. `sweep.py` runs the repository's own tests and the

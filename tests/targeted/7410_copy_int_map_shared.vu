@@ -1,0 +1,40 @@
+# attack: copy() of maps with Int, Byte and Bool keys whose values are Shared, or hold one, or are optional structs: the original changed afterwards
+# expect: output 1 2 three 1 ex part q 1 2 false
+type Box:
+  id: Int
+  part: Shared[Str]
+
+type Pick:
+  None
+  One(s: Shared[Str])
+
+type Wide:
+  a: Int
+  t: Str
+  xs: [Int]
+  d: Int
+
+fn main():
+  var a: {Int: Shared[Str]} = {}
+  a[3] = share("three")
+  let a2 = copy(a)
+  a[4] = share("four")
+  var b: {Str: Shared[Str]} = {}
+  b["x"] = share("ex")
+  let b2 = copy(b)
+  b["y"] = share("why")
+  var c: {Int: Box} = {}
+  c[1] = Box(7, share("part"))
+  let c2 = copy(c)
+  var d: {Byte: [Shared[Str]]} = {}
+  d[byte(9)] = [share("p"), share("q")]
+  let d2 = copy(d)
+  var e: {Bool: Pick} = {}
+  e[true] = One(share("one"))
+  let e2 = copy(e)
+  var f: {Int: Wide?} = {}
+  f[5] = Wide(1, "w", [2, 3], 4)
+  f[6] = nil
+  let f2 = copy(f)
+  f[5] = nil
+  print("{a2.len} {a.len} {a2[3].value} {b2.len} {b2["x"].value} {c2[1].part.value} {d2[byte(9)][1].value} {e2.len} {f2.len} {f2[5] == nil}")
