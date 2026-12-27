@@ -111,7 +111,7 @@ def build(emit, src, out, arm=ARM, tree=None):
                                stdout=f, stderr=subprocess.PIPE)
         if r.returncode: return r.stderr.decode().split("\n")[0]
         cross = CROSS if arm else ""
-        own, libs = glue_of(src)
+        own, libs = glue_of(src) if src else ([], [])   # (fuzz.py gives the tree itself)
         if arm:
             with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s"] + ["--macos"] * MAC, stdout=f, check=True)
             os.replace(t + "/b.s", t + "/a.s")

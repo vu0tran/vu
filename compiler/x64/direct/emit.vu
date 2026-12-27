@@ -1457,7 +1457,7 @@ fn optional(g:Info,var b:B,e:N):
   if stored(b,e):
     if typ(g,b,e).endswith("?"): b.code+=" xor %edx,%edx\n test %rax,%rax\n sete %dl\n"
     else: b.code+=" xor %edx,%edx\n"
-  elif not e.t.endswith("?") and e.k!="try" and e.k!="orelse": b.code+=" xor %edx,%edx\n"
+  elif not e.t.endswith("?") and e.k!="try": b.code+=" xor %edx,%edx\n"
 
 # A field of 32 bits holds what's in %rax, or the program stops.
 fn narrow(var b:B,t:Str):
