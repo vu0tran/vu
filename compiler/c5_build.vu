@@ -13858,7 +13858,9 @@ fn lib_object(fs: Fs, os: Os, cc: Str, objs: [Str], out: Str) -> Int:
 # at once as there are cores, and each part's object file is kept, under the hash of its C and the
 # options, in $XDG_CACHE_HOME/vu/parts (or ~/.cache/vu/parts), one folder per program and options.
 # A rebuild after an edit compiles only the parts that changed. Returns the C compiler's exit code.
-fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
+# While it runs, a file busy-TAG in that folder keeps other builds from cleaning it (sp_busy). alone:
+# without the cache, in a folder of its own.
+fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str, alone: Bool) -> Int:
   var cflags: [Str] = []
   var lflags: [Str] = []
   var k = 0
@@ -13888,6 +13890,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   if sl > 0: size = sl
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  if alone: home = ""
   var abs = path + ""
   if not abs.startswith("/"): abs = (os.output(["pwd"]) else "").strip() + "/" + path
   let fkey = join(cflags, "\n") + "\n" + cpu_key(fs, os, cflags)
@@ -13959,6 +13962,10 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   let ncpu = int((os.output(["getconf", "_NPROCESSORS_ONLN"]) else "1").strip()) else 1
   let fresh = not fs.exists(slot)
   fs.mkdir(slot) else 0
+  let tag = random_bytes(6).hex()
+  # (before the first look at which objects are there)
+  let mark = slot + "/busy-" + tag
+  fs.write(mark, "{os.time()}") else 0
   # (stamped now as well as at the end: another build pruning the cache meanwhile skips a folder stamped in
   # the last 10 minutes, so it can't remove this one while its parts are being compiled into it)
   fs.write(slot + "/info", abs + "\n{os.time()}") else 0
@@ -13972,7 +13979,6 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   var hglue = ""
   if head.find(".h\"\n", 0) >= 0: hglue = glue
   let hkey = sha256(fkey + "\n" + head + hglue).hex() + "\n"
-  let tag = random_bytes(6).hex()
   # clang: the header compiled once (a precompiled header, kept with the parts) for every part but
   # part 0, instead of parsed by each. Made, when it isn't kept yet, by the jobs' driver below while
   # part 0 (which includes the header itself) already compiles; a part's job takes the header as it
@@ -14028,6 +14034,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       # (the whole C isn't written first in a split build: a temporary folder that's full shows here)
       eprint("vu: " + made[i].err)
       remove_dir(fs, pdir)
+      fs.remove(mark) else 0
       fs.remove(work) else 0
       exit(3)
   var job0 = false
@@ -14067,21 +14074,34 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if pch_job and job0: drive += "wait $p0 || r=1; "
     drive += "exit $r"
     rc = os.run(["sh", "-c", drive, pdir]) else 127
-  if rc == 0 and "-r" in lflags: rc = lib_object(fs, os, argl[0], objs, out)
-  elif rc == 0:
+  # (objects gone all the same: the cache deleted by hand, or cleaned by a build that looked for marks
+  # just before this one's was there)
+  var lost = sp_gone(fs, objs)
+  if rc != 0: lost = home != "" and not fs.exists(mark)
+  if rc == 0 and not lost and "-r" in lflags:
+    rc = lib_object(fs, os, argl[0], objs, out)
+    if rc != 0: lost = sp_gone(fs, objs)
+  elif rc == 0 and not lost:
     var link = copy_strs(cflags)
     for o in objs: link.push(o)
     link.push("-o")
     link.push(out + "")
     for a in lflags: link.push(a)
     rc = os.run(link) else 127
+    if rc != 0: lost = sp_gone(fs, objs)
   remove_dir(fs, pdir)
+  fs.remove(mark) else 0
+  if lost and not alone:
+    eprint("vu: files of this build in {slot} were deleted while it ran; compiling again without the cache")
+    return split_build(fs, os, csrc, path, argl, cfile, out, work, true)
   if home == "":
     remove_dir(fs, slot)
     return rc
   # what this folder kept from earlier versions of the program goes once it holds twice as many
   let have = fs.list(slot) else []
-  if have.len > 2 * objs.len + 8:
+  # (not while another build of the program runs: the objects it is about to link may be old ones, or of
+  # another version)
+  if have.len > 2 * objs.len + 8 and not sp_busy(fs, slot, have, os.time()):
     for n in have:
       var used = n == "info" or n == "hot" or (pch != "" and (pch.endswith("/" + n) or (pch[0..pch.len - 4] + ".h").endswith("/" + n)))
       for o in objs:
@@ -14091,6 +14111,26 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   if hot_id != "" and rc == 0: fs.write(slot + "/hot", sp_hot_record(hot_id, sums, hot)) else 0
   if fresh: prune_parts(fs, home + "/vu/parts", os.time())
   return rc
+
+# Whether some of a split build's objects aren't there
+fn sp_gone(fs: Fs, objs: [Str]) -> Bool:
+  for o in objs:
+    if not fs.exists(o): return true
+  return false
+
+# Whether a build is using a split build's folder (names: what's in it): a mark busy-TAG in it, the time
+# that build started, not a day old. An older one was left by a build that was killed, and goes.
+fn sp_busy(fs: Fs, slot: Str, names: [Str], now: Float) -> Bool:
+  var busy = false
+  for n in names:
+    if not n.startswith("busy-"): continue
+    let m = slot + "/" + n
+    # (gone since names was read: that build is over; empty: being written)
+    let txt = fs.read(m) else "0"
+    let t = float(txt) else now
+    if now - t < 86400.0: busy = true
+    else: fs.remove(m) else 0
+  return busy
 
 # Part i of a split build (split_build): its object file in the cache, named by the hash of what it's
 # made from, and when that isn't there yet, its C (src) and the job compiling it written to pdir, with
@@ -14193,7 +14233,8 @@ fn sp_batches(fs: Fs, os: Os, made: [SpJob], job_size: [Int], cflags: [Str], pch
   return list
 
 # The split builds' folders: the 16 programs built last, and none whose source file is gone; never one
-# stamped in the last 10 minutes (now: os.time()), which a build running at the same time may be using.
+# a build is using (sp_busy) or stamped in the last 10 minutes (now: os.time()): a compiler from before
+# the marks may be using that.
 fn prune_parts(fs: Fs, dir: Str, now: Float):
   let names = fs.list(dir) else return
   var slots: [Str] = []
@@ -14203,6 +14244,7 @@ fn prune_parts(fs: Fs, dir: Str, now: Float):
     let lines = (fs.read(slot + "/info") else "").split("\n")
     let t = (float(lines[1]) else 0.0) if lines.len >= 2 else 0.0
     if lines.len < 2 or now - t < 600.0: continue
+    if sp_busy(fs, slot, fs.list(slot) else [], now): continue
     if not fs.exists(lines[0]):
       remove_dir(fs, slot)
       continue
@@ -14224,7 +14266,7 @@ fn remove_dir(fs: Fs, d: Str):
 
 # The C compiler's run: one file, or the parts of a split build.
 fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
-  if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  if split: return split_build(fs, os, csrc, path, argl, cfile, out, work, false)
   # (a library's object: compiled, then its hidden names made local)
   if "-r" in argl:
     let whole = work + "/whole.o"
@@ -14371,6 +14413,13 @@ fn gpu_wins(fs: Fs, os: Os, work: Str) -> Bool:
   fs.remove(c) else 0
   fs.remove(prog) else 0
   return rc == 0
+
+# A run cache key, written whole or not at all: prune_run_cache, in another vu run, takes a program with
+# an unfinished key for a broken one and deletes it, which would be just before this one runs it.
+fn write_key(fs: Fs, slot: Str, text: Str):
+  let tmp = slot + ".key." + random_bytes(6).hex()
+  fs.write(tmp, text) else return
+  fs.rename(tmp, slot + ".key") else 0
 
 # The run cache keeps the 64 programs used last, and drops a program whose source file is gone
 # (a program run from a temporary folder).
@@ -15169,7 +15218,7 @@ fn main(fs: Fs, os: Os):
     let have = fs.read(slot + ".key") else ""
     var code = -1
     if have.split("\n")[0] == want and fs.exists(slot):
-      fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0   # (when it was last used)
+      write_key(fs, slot, want + "\n" + abs + "\n{os.time()}")   # (when it was last used)
       var ra = [slot + ""]
       for pa in prog_args: ra.push(pa)
       clean_up(fs, work, temps)
@@ -15201,7 +15250,7 @@ fn main(fs: Fs, os: Os):
             if moved:
               runp = tmpf + ""
               junk = tmpf + ""
-        fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
+        write_key(fs, slot, want + "\n" + abs + "\n{os.time()}")
         prune_run_cache(fs, rdir)
       var ra = [runp]
       for pa in prog_args: ra.push(pa)

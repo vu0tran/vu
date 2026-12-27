@@ -58,7 +58,7 @@ export -f one; export VU RUNOPT SPLIT_LINES
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 allprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu)
 # (the blocks of checks after the programs: see chk_* below)
-blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt"
+blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt chk_busy"
 # by measured time when tests/shard_times has the suite's (shard.py: the programs and the blocks dealt
 # together, the blocks being most of shard 1's time before), else every Nth of each
 if [ "$sn" != 1 ] && picked=$(printf '%s\n' $allprogs $blocks | python3 shard.py run_split.sh "$si" "$sn" 2>/dev/null); then
@@ -278,6 +278,61 @@ if command -v clang >/dev/null; then
   pok=$?
   [ "$p1" = "23 3" ] && [ "$p2" = "23 3" ] && [ "$p3" = "24 3" ] && [ $pok -eq 0 ]; check "builds go without a precompiled header clang won't take, and make it again" $? "[$p1] [$p2] [$p3] pch remade: $pok"
 fi
+}
+
+# a build still running keeps the objects it needs (sp_busy)
+chk_busy() {
+# another build cleans the parts' folder while one is between compiling its parts and linking them (its
+# C compiler, a script named cc, waits at the link until told to go on): 1, builds of later versions of
+# the same program, past the number of objects the folder keeps; 2, a build of a new program, once the
+# first's stamp is over 10 minutes old (written here) and its source is gone; 3, the objects go in spite
+# of the build's mark: it compiles them again in a folder of its own
+local bz="$work/bz" i ok; mkdir -p "$bz"
+cat > "$bz/cc" <<'CC'
+#!/bin/bash
+c=0; o=0; for a in "$@"; do case "$a" in -c) c=1;; *.o) o=1;; esac; done
+if [ -n "$HOLD" ] && [ $c = 0 ] && [ $o = 1 ] && [ ! -e "$HOLD.go" ]; then
+  : > "$HOLD.held"; for i in $(seq 1200); do [ -e "$HOLD.go" ] && break; sleep 0.1; done
+fi
+exec /usr/bin/env clang "$@"
+CC
+chmod +x "$bz/cc"
+command -v clang >/dev/null || return
+version() { printf 'fn f(x: Int) -> Int:\n  return x * 7 + %s\n\nfn g(x: Int) -> Int:\n  return x + %s\n\nfn h(x: Int) -> Int:\n  return x - %s\n\nfn main():\n  print("{f(3)} {g(1)} {h(9)}")\n' $1 $1 $1 > "$2"; }
+bzb() { CC="$bz/cc" VU_SPLIT=always VU_SPLIT_LINES=4 VU_SPLIT_HOT=off "$VU" build "$@"; }
+held() { for i in $(seq 1200); do [ -e "$1.held" ] && return 0; sleep 0.1; done; return 1; }
+rm -rf "$XDG_CACHE_HOME/vu/parts"
+version 1 "$bz/a.vu"
+HOLD="$bz/h1" bzb "$bz/a.vu" -o "$bz/a1" 2> "$bz/e1" & local p=$!
+held "$bz/h1"; ok=$?
+for i in 2 3 4 5; do version $i "$bz/a.vu"; bzb "$bz/a.vu" -o "$bz/a2" 2>/dev/null || ok=1; done
+: > "$bz/h1.go"; wait $p; local rc=$?
+[ $ok -eq 0 ] && [ $rc -eq 0 ] && [ "$("$bz/a1")" = "22 2 8" ] && [ "$("$bz/a2")" = "26 6 4" ] && ! grep -q 'compiling again' "$bz/e1"
+check "a build links while later versions of its program are built" $? "ok=$ok rc=$rc $(head -c 400 "$bz/e1")"
+# (once it's over, the folder is cleaned again; a mark left by a build killed two days ago doesn't stop it)
+for i in "$XDG_CACHE_HOME"/vu/parts/*/; do printf '%s' "$(($(date +%s) - 172800))" > "${i}busy-old"; done
+for i in 6 7 8 9; do version $i "$bz/a.vu"; bzb "$bz/a.vu" -o "$bz/a2" 2>/dev/null; done
+i=$(ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep -c '\.o$')
+[ "$i" -le 16 ] && ! ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep -q '^busy-'; check "the parts' folder is cleaned after it" $? "$i objects, $(ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep -c '^busy-') marks"
+
+version 1 "$bz/b.vu"
+HOLD="$bz/h2" bzb "$bz/b.vu" -o "$bz/b1" 2> "$bz/e2" & p=$!
+held "$bz/h2"; ok=$?
+for i in "$XDG_CACHE_HOME"/vu/parts/*/info; do
+  grep -q '/b.vu$' "$i" && printf '%s\n%s' "$bz/b.vu" "$(($(date +%s) - 700))" > "$i.new" && mv "$i.new" "$i"
+done
+rm "$bz/b.vu"; version 1 "$bz/c.vu"; bzb "$bz/c.vu" -o "$bz/c1" 2>/dev/null || ok=1
+: > "$bz/h2.go"; wait $p; rc=$?
+[ $ok -eq 0 ] && [ $rc -eq 0 ] && [ "$("$bz/b1")" = "22 2 8" ] && ! grep -q 'compiling again' "$bz/e2"
+check "a build that takes over 10 minutes keeps its folder when another program's cleans the cache" $? "ok=$ok rc=$rc $(head -c 400 "$bz/e2")"
+
+version 1 "$bz/d.vu"
+HOLD="$bz/h3" bzb "$bz/d.vu" -o "$bz/d1" 2> "$bz/e3" & p=$!
+held "$bz/h3"; ok=$?
+rm -rf "$XDG_CACHE_HOME"/vu/parts/*
+: > "$bz/h3.go"; wait $p; rc=$?
+[ $ok -eq 0 ] && [ $rc -eq 0 ] && [ "$("$bz/d1")" = "22 2 8" ] && grep -q 'compiling again' "$bz/e3"
+check "a build whose objects are deleted makes them again" $? "ok=$ok rc=$rc $(head -c 400 "$bz/e3")"
 }
 
 for b in $mine; do

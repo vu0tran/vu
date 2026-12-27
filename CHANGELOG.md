@@ -79,7 +79,7 @@ On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. The
 bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
 that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
 
-## Compiler fixes: colliding node ids, narrow lists against threads
+## Compiler fixes: colliding node ids, narrow lists against threads, the cache cleaned under a build
 
 - **Two checkers gave the same ids.** The struct-of-arrays rewrite checks and generates the program a
   second time, and what it generates from keeps nodes, and ids, of the first time: a generic function
@@ -103,6 +103,15 @@ that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
   (`bench/round4/narrow_lists/sum.vu` 1,191M instructions before and after; a first version, which
   asked whether anything in the outer loop was work, made it 5,935M). Of 301 programs in `bench` and
   `examples`, none has different C; of 2,673 tests and tools, 20 do.
+- **Cleaning the cache could take a running build's files** (`~/.cache/vu/parts`), which then failed
+  at the link with "no such file". Two ways, both reproduced: a second build of the same program
+  removes every object but its own once the folder holds twice as many as it needs; and a first build
+  of any program removes folders past the 16 newest, or whose source is gone, when they were stamped
+  over 10 minutes ago, however long their build takes. Now a build leaves a mark (`busy-TAG`) in its
+  folder while it runs, and no folder with one is cleaned (a day at most: a killed build leaves
+  its mark). If objects go all the same, the build compiles them again in a folder of its own.
+- `vu run`'s keys are written whole (a new file renamed): another run that read one half written took
+  the program for a broken one and deleted it. Found by reading; the moment is too short to reproduce.
 
 ## CI: what a run spent that wasn't tests
 
