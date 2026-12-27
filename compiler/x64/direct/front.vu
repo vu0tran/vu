@@ -1,9 +1,49 @@
-# Output the checked tree in pre-order. Text fields are hex-encoded so any
+fn count_ids(n: Node, var seen: {Int: Int}):
+  seen[n.id] = seen.get(n.id, 0) + 1
+  for kid in n.kids: count_ids(kid, &seen)
+
+# Loops that search a list again and again, by the LLVM path's own analysis (lix_loop in c4_stmt.vu): for a
+# loop, the lists it searches and doesn't change; for a search written as a loop, its shape: where its if
+# is, which side of the == is looked for, whether it goes on after the first match, and the field compared.
+# Searches for a text's start or end, and for two fields at once, aren't marked.
+fn searches(g: G, n: Node, var look: {Int: Str}):
+  if (n.k == "range" or n.k == "each" or n.k == "while") and not n.is_par:
+    var names: [Str] = []
+    var cands: [Str] = []
+    for i in 0..n.kids.len:
+      if n.k == "while" or i == n.kids.len - 1: lix_cands(g, n.kids[i], &cands)
+    for name in cands:
+      var u = LixUse(0, false)
+      for kid in n.kids: lix_scan(g, kid, name, &u)
+      if not u.bad and u.sites > 0: names.push(name + "")
+    var shape = ""
+    if n.k != "while":
+      var lp = copy_node(n)
+      if n.k == "each" and lix_each_match(n).ok: lp = lix_each_range(n, -1)
+      let m = lix_index_match(lp)
+      if m.ok and m.edge == "" and m.column2 == "":
+        let own = n.kids[n.kids.len - 1]
+        let body = lp.kids[2]
+        let test = body.kids[body.kids.len - 1].kids[0]
+        let side = 0 if test.kids[0].id == m.x.id else 1
+        shape = "{own.kids.len - 1} {side} {1 if m.many else 0} " + m.column
+    if names.len > 0 or shape != "": look[n.id] = join(names, ",") + "|" + shape
+  for kid in n.kids: searches(g, kid, &look)
+
+# Output the checked tree in pre-order. The last number says what's proven of a node: 1, its result fits
+# in an Int; 2, its index is in range. After it, what searches found. Text fields are hex-encoded so any
 # byte string including newlines can be represented without quoting.
-fn tree_line(n: Node, types: {Int: Str}, var buf: Str):
+fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, var buf: Str):
   let t = types.get(n.id, "")
-  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {n.op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(n.names).hex() + "\n"
-  for kid in n.kids: tree_line(kid, types, &buf)
+  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {n.op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(n.names).hex() + " {sure.get(n.id, 0)} " + look.get(n.id, "").hex() + "\n"
+  for kid in n.kids: tree_line(kid, types, sure, look, &buf)
+
+fn check(fs: Fs, os: Os, ctx: Ctx, src: Str, split: Bool, how: Str, var items: [Node], var tables: [G]):
+  var par_used = false
+  var links: [Str] = []
+  var ext = false
+  var rep = ""
+  let unused = compile_source(fs, ctx, src, &par_used, &links, &ext, std_dir(os), [], {}, false, &rep, split, "" if how == "auto" else "full", false, "", true, false, false, false, true, true, false, false, os, false, false, false, 0.0, IncOpts({}, "", "", ""), &items, &tables)
 
 fn main(fs: Fs, os: Os) throws:
   let av = args()
@@ -15,17 +55,43 @@ fn main(fs: Fs, os: Os) throws:
   let raw = fs.read(path)?
   let src = replace_all(raw, "\r\n", "\n")
   let ctx = Ctx(path + "", split_lines(src), false)
-  var par_used = false
-  var links: [Str] = []
-  var ext = false
-  var rep = ""
   var items: [Node] = []
   var tables: [G] = []
   # Lists of plain structs become a list per field wherever they can: here a [P] holds pointers, so the
   # rewrite's own estimate, made for C, is too careful. (VU_X64_SOA=auto keeps to it, 0 turns it off.)
   let how = os.env("VU_X64_SOA")
-  let unused = compile_source(fs, ctx, src, &par_used, &links, &ext, std_dir(os), [], {}, false, &rep, how != "0", "" if how == "auto" else "full", false, "", true, false, false, false, true, true, false, false, os, false, false, false, 0.0, IncOpts({}, "", "", ""), &items, &tables)
+  check(fs, os, ctx, src, how != "0", how, &items, &tables)
+  if tables[0].split and os.env("VU_X64_INDEX") != "0":
+    # (a list that's searched by a field of its structs is better kept whole: an index finds the struct)
+    var whole: [Node] = []
+    var facts: [G] = []
+    check(fs, os, ctx, src, false, how, &whole, &facts)
+    lix_prepare(&facts[0], whole)
+    var all: {Int: Str} = {}
+    for it in whole: searches(facts[0], it, &all)
+    var by_field = false
+    for _, x in all:
+      if x.find("|") > 0 and x.split("|")[0] != "" : by_field = true
+    if by_field:
+      swap(&items, &whole)
+      swap(&tables, &facts)
+  # (a node that's in the program twice stands for two places, and one in a generic function for several)
+  var seen: {Int: Int} = {}
+  for it in items:
+    count_ids(it, &seen)
+    if it.k == "fn" and it.names.len > 0: count_ids(it, &seen)
+  var sure: {Int: Int} = {}
+  if os.env("VU_X64_FITS") != "0":
+    for id, x in tables[0].fits:
+      if (x == 1 or x == 2) and seen.get(id, 0) == 1: sure[id] = 3 - x
+  var look: {Int: Str} = {}
+  if os.env("VU_X64_INDEX") != "0":
+    lix_prepare(&tables[0], items)
+    var all: {Int: Str} = {}
+    for it in items: searches(tables[0], it, &all)
+    for id, x in all:
+      if seen.get(id, 0) == 1: look[id] = x + ""
   for it in items:
     var buf = ""
-    tree_line(it, tables[0].ety, &buf)
+    tree_line(it, tables[0].ety, sure, look, &buf)
     write(buf)
