@@ -7,6 +7,19 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct backend: six more optimizations the LLVM path has
+
+`compiler/x64/direct` only; stock vuc is unchanged. A pure call a loop repeats is made once, a list searched again
+and again by two Int fields or by how a text starts or ends gets an index, `s.split(c)[i]` and `s.split(c).len` make
+no list, a set asked only for its size is counted, and a loop that looks for one byte takes 8 at a time.
+
+- Graviton4, of LLVM's speed: collection_paths/join 2% to 65%, auto/path_lookup to 77%, auto/split_count to 68%,
+  round4/pure_hoist/outlier to 65%. 33 programs: median 83%, geometric mean 78% (85 and 72% before, with other
+  LLVM builds). 164 others: median 57%, geometric mean 43%. The byte loops weren't in that run.
+- Attack rounds: 580 random programs against stock vuc, none different. The first byte-skipping version was up to
+  15 times slower on short fields; timing every length found it, and it was redone.
+- Not run: a Mac, the full gate. Details: `compiler/x64/direct/RESULTS.md`.
+
 ## Big maps and big blocks: fewer waits on memory
 
 Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples were in one map lookup
