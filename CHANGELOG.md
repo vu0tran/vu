@@ -7,6 +7,19 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct backend on ARM64: a 91% median
+
+`compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 the median of 33 programs other than vknip went
+from 70% to 91% of the LLVM build's speed (geometric mean 58% to 69%); vknip is at 88.6% on pdf-lib and builds cold
+in 2.9 s. Map lookups no longer guess which of two slots a key is in, lists that grow in a loop keep their
+length in a register, int, float, strip and split no longer go through the C runtime, and closures
+passed to small functions are expanded there. Rays, stc and join stay far behind (11%, 16%, 2%).
+
+Two bugs were found by rereading, not by fuzz.py: a growing list changed by a function called in a condition
+kept its old length, and one changed by a call that can fail lost the failure. Both were made in this round and
+are fixed; a new fuzzer, fuzz_texts.py, covers this round's additions. Not measured: a Mac, Neoverse V3. The
+full gate wasn't run. Details: `compiler/x64/direct/RESULTS.md`.
+
 ## The direct backend on ARM64: maps, texts and loops
 
 `compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 vknip went from 83.1% to 87.5% of the
