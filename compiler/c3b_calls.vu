@@ -4376,10 +4376,13 @@ fn cp_code(var g: G) -> [Str]:
         body = c + " r = {{0}}; if (a->len > 0) {{ r.data = (" + ec + " *)vu_la_" + m + "((size_t)a->len * sizeof(" + ec + ")); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = " + cp_expr(&g, et, "&a->data[i]") + "; r.len = a->len; }} return r;"
     elif k == "map":
       let vt = map_val(t)
-      if map_key(t) == "Str" and is_copy(g, vt): body = c + " r = {{0}}; vu_mcopy_" + m + "(&r, a); return r;"
-      else:
-        let ve = cp_expr(&g, vt, "@V")
-        body = c + " r = {{0}}; " + map_entries(g, t, "a", "vu_mset_" + m + "(&r, @K, " + ve + ", 0);") + " return r;"
+      # (the table copied as it is, then each value replaced by its copy)
+      body = c + " r = {{0}}; vu_mclone_" + m + "(&r, a);"
+      if not is_copy(g, vt):
+        let vc = ct(g, vt)
+        if map_key(t) == "Str": body += " for (int64_t i = 0; i < r.nents; i++) {{ " + vc + " *vp = &r.ents[i].val; *vp = " + cp_expr(&g, vt, "vp") + "; }}"
+        else: body += " for (int64_t i = 0; i < r.nents; i++) {{ " + ct(g, map_key(t)) + " kv; " + vc + " *vp = vu_mentkv_" + m + "(&r, i, &kv); if (vp) *vp = " + cp_expr(&g, vt, "vp") + "; }}"
+      body += " return r;"
     elif k == "opt" and opt_inline(g, t):
       body = c + " r = *a; if (a->has) r.v = " + cp_expr(&g, inner_of(t), "&a->v") + "; return r;"
     elif k == "opt" and opt_ptr(g, t):

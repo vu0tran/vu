@@ -1381,3 +1381,51 @@ static inline void vu_mputp_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
 }
 #endif
 static inline void vu_msetp_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputp_@@M@@(m, (@@KC@@ *)k, v, false); }
+/* copy(src) into r, an empty map: src's table, order list and far keys as they are, in the layout it has;
+   no key is hashed or inserted. The values are src's own, bit for bit (in blocks of their own when kept
+   outside): vu_cp_ (c3b_calls.vu) then puts a copy of each in its place. A table much bigger than its
+   keys need now (most of them removed) isn't copied: its keys are inserted one by one. */
+static inline void *vu_mdup_@@M@@(const void *p, size_t n) { void *d = vu_lalloc(n); memcpy(d, p, n); return d; }
+static void vu_mclone_@@M@@(@@M@@ *r, const @@M@@ *src) {
+    if (src->live == 0) return;
+    if ((uint64_t)src->nidx > 2 * vu_dsp_@@M@@() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
+        for (int64_t i = 0; i < src->nents; i++) {
+            @@KC@@ k;
+            const @@VC@@ *vp = vu_mentkv_@@M@@(src, i, &k);
+            if (vp) vu_mset_@@M@@(r, &k, *vp, 0);
+        }
+        return;
+    }
+    *r = *src;
+    const size_t n = (size_t)src->nidx;
+    if (src->cap) r->ord = (uint32_t *)vu_mdup_@@M@@(src->ord, (size_t)src->cap * sizeof(uint32_t));
+    if (src->dmode & 1) {
+        r->ents = (ME_@@M@@ *)vu_mdup_@@M@@(src->ents, n * sizeof(@@VS@@));
+        r->bits = vu_mbnew_@@M@@(src->nidx);
+        memcpy(r->bits, src->bits, vu_mdbits_@@M@@(src->nidx));
+        if (src->idx) r->idx = (uint32_t *)vu_mdup_@@M@@(src->idx, n * sizeof(uint32_t));
+        if (src->far) {
+            const vu_mfr_@@M@@ *f = vu_mfr_of_@@M@@(src);
+            *(vu_mfr_@@M@@ **)(void *)(r->bits - 1) = (vu_mfr_@@M@@ *)vu_mdup_@@M@@(f, vu_mfr_sz_@@M@@(f->cap));
+        }
+    } else {
+        r->ctrl = (uint8_t *)vu_mdup_@@M@@(src->ctrl, vu_mtbytes_@@M@@(src->nidx));
+        r->ents = (ME_@@M@@ *)(void *)(r->ctrl + vu_mtoff_@@M@@(src->nidx));
+    }
+#if @@BIG@@
+    for (int64_t i = 0; i < r->nents; i++) {
+        @@VS@@ *sp;
+        if (r->dmode == 3) { if (!vu_mdhas_@@M@@(r, (uint64_t)i)) continue; sp = vu_mvals_@@M@@(r) + i; }
+        else {
+            uint32_t b = r->ord[i];
+            if (r->dmode & 1) {
+                if (!vu_mdlive_@@M@@(r, i)) continue;
+                sp = b >= VU_FARB ? &vu_mfr_e_@@M@@(vu_mfr_of_@@M@@(r))[b - VU_FARB].val : vu_mvals_@@M@@(r) + b;
+            } else { if (r->ctrl[b] & 0x80) continue; sp = &r->ents[b].val; }
+        }
+        @@VC@@ *np = (@@VC@@ *)vu_lalloc(sizeof(@@VC@@));
+        *np = **sp;
+        *sp = np;
+    }
+#endif
+}

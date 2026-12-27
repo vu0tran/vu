@@ -37,6 +37,21 @@ report to see that every new line ran: the first round never compacted the order
 sliding window of removals. It found no wrong answer; reading the code before the first run found two faults (a sample
 read uninitialised, a smallest key not updated). Test 7399.
 
+## copy() of a map copies its table
+
+`copy(m)` inserted every entry anew, except for `Str` keys with plain values. Now every map's entries, hashes, index
+and order are copied as they are, then each value that needs one replaced by its copy. A map with removed
+keys is made compact on the way; one much bigger than its keys need still goes key by key.
+
+Instructions an entry, before and after, copy and drop: `{Str: Str}` 465 and 233, `{Str: [Int]}` 501 and 263, `{Int: Str}` 279 and 212,
+`{Int: Int}` 93 and 9 with close keys, 216 and 17 with keys far apart.
+
+Fixed on the way: `copy()` of an `{Int: Shared[T]}` made C that didn't compile (a const pointer given to the
+count).
+
+Attacked with eight kinds of map copied together, the copy and the original each changed afterwards and both
+checked against a model, under ASan and UBSan: nothing found. Test 7400.
+
 ## An optional Shared value is one pointer
 
 A `Shared[T]?` was a pointer to a node of its own holding the handle, so copying a struct with such
