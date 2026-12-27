@@ -1,100 +1,48 @@
-# Every push: the tests on Linux ARM64 and macOS (ARM64), as parallel jobs per platform (Linux x86-64 is
-# the gate's: gate.yml runs every suite these groups run there, so running them here too was 112 of a
-# full run's 486 job-minutes, and it held the plan's 20 concurrent jobs while these queued):
+# After a merge to main (and by hand): the tests on Linux ARM64 and macOS (ARM64), as parallel jobs per
+# platform. A pull request's checks there are gate.yml's "other" jobs, fewer and shorter: this workflow's 13 jobs
+# a pull request waited up to 50 minutes for one of the 5 macOS runners the account has at once. (Linux x86-64
+# is the gate's: gate.yml runs every suite these groups run there.)
 #   core      the compiler from its seed and to a fixed point, the examples, memoization, libraries
 #   targeted1-4  the targeted tests (several at a time), a quarter each
 #   services  PostgreSQL and the backend modules (Linux), std/ai against fake model APIs
 #   mcp       the MCP filesystem, time, SQLite and git servers against their references
 #   fetch     the MCP fetch server against its reference (Linux)
 #   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64;
-#             on macOS, only on pushes to main)
+#             on macOS, once a day, as services there)
 # Built binaries are kept between runs (VU_CACHE, keyed by everything a binary is made from), so a test
 # whose C didn't change isn't compiled again. The full gate (tests/gate.sh) stays a local run.
 name: ci
 concurrency:
-  group: ci-${{ github.ref }}
-  # (main's run is the only one with every group on macOS: the next merge waits for it, and of several
-  # that wait GitHub keeps the newest)
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # (the daily run in a group of its own: a merge that waits would take its place)
+  group: ci-${{ github.ref }}${{ github.event_name == 'schedule' && '-daily' || '' }}
+  # (the next merge waits for this run, and of several that wait GitHub keeps the newest)
+  cancel-in-progress: false
 on:
   push:
     branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: '23 10 * * *'   # (once a day: macOS's split builds and services, below)
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  # The test matrix. A pull request runs only the groups its changed files need (tests/ci_select.py:
-  # docs only, none; only tool folders such as golint/ and ts/, core; anything else, every group), and
-  # a draft runs at most core on Linux ARM64 (agents open many drafts, and each full matrix would fill
-  # the plan's concurrent jobs). Marking a draft ready, a push to main and a manual run get the full
-  # matrix, with the same job names. (The targeted tests run as 4 jobs and the split builds as 3, with
-  # run_split.sh dealing its checks to all 3, so a run takes as long as its longest group, not the sum.)
-  matrix:
-    runs-on: ubuntu-24.04
-    outputs:
-      m: ${{ steps.m.outputs.m }}
-      any: ${{ steps.m.outputs.any }}
-    steps:
-      - uses: actions/checkout@v5
-        if: github.event_name == 'pull_request'
-        with:
-          fetch-depth: 2  # PR merge commit and both parents
-      - id: m
-        env:
-          EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          DRAFT: ${{ github.event.pull_request.draft == true }}
-        run: |
-          g=all
-          if [ "$EVENT" = pull_request ]; then g=$(python3 tests/ci_select.py "$BASE") || g=all; fi
-          mac=yes
-          if [ "$EVENT" = pull_request ]; then mac=$(python3 tests/ci_select.py --mac "$BASE") || mac=yes; fi
-          echo "groups: $g (draft: $DRAFT), all of them on macOS: $mac"
-          G="$g" MAC="$mac" python3 - >> "$GITHUB_OUTPUT" <<'PY'
-          import json, os
-          full = ["core", "services", "mcp", "fetch", "split", "targeted1", "targeted2", "targeted3", "targeted4", "split2", "split3"]
-          g = os.environ["G"]
-          groups = full if g == "all" else [x for x in json.loads(g) if x in full]
-          oses = ["ubuntu-24.04-arm", "macos-15"]
-          if os.environ.get("DRAFT") == "true":
-              groups = [x for x in groups if x == "core"]
-              oses = ["ubuntu-24.04-arm"]
-          m = {"os": oses, "group": groups or ["core"]}
-          ex = []
-          if "macos-15" in oses and "fetch" in groups:
-              ex.append({"os": "macos-15", "group": "fetch"})
-          # (Linux ARM64 runs what can differ by CPU; the split builds and the backend services against
-          # PostgreSQL are the same code paths as on Linux x86-64, and were 36 of its job-minutes a run)
-          if "ubuntu-24.04-arm" in oses:
-              ex += [{"os": "ubuntu-24.04-arm", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
-          # (macOS on a pull request: the same four groups are left to the push to main. GitHub runs 5 macOS
-          # jobs at once on this plan, and a pull request asked for 10: with two in flight their macOS jobs
-          # queued for half an hour, and GitHub dropped some it couldn't place ("not acquired by Runner").
-          # A push to main still runs all of them on macOS.)
-          if "macos-15" in oses and os.environ.get("EVENT") == "pull_request":
-              ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
-          # (and where nothing in the change is macOS's own, only core: ci_select.py --mac)
-          if "macos-15" in oses and os.environ.get("MAC") == "no":
-              ex += [{"os": "macos-15", "group": x} for x in groups if x not in ("core", "mcp", "fetch", "split", "split2", "split3", "services")]
-          # (macOS's mcp group is one minute-long check: core runs it there. A pull request then asks for
-          # 5 macOS jobs, the number that run at once; with 6, one always waited, and one that found no
-          # runner at all failed a run whose tests had all passed.)
-          if "macos-15" in oses and "mcp" in groups and "core" in groups:
-              ex.append({"os": "macos-15", "group": "mcp"})
-          if ex:
-              m["exclude"] = ex
-          print("m=" + json.dumps(m, separators=(",", ":")))
-          print("any=" + ("true" if groups else "false"))
-          PY
   test:
     name: ${{ matrix.group }} (${{ matrix.os }})
-    needs: matrix
-    if: needs.matrix.outputs.any == 'true'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.matrix.outputs.m) }}
+      # (nobody waits for this run: it leaves runners, two of the 5 for macOS among them, to pull requests)
+      max-parallel: 3
+      # A merge: on Linux ARM64 what can differ by CPU (the split builds and the services against PostgreSQL are
+      # the same code paths as on x86-64); on macOS core (with the one mcp check it has) and the targeted tests.
+      # Once a day: macOS's split builds and services, the slowest there and mostly what Linux checks.
+      # By hand: both.
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'schedule'
+          && '[{"os":"macos-15","group":"split"},{"os":"macos-15","group":"split2"},{"os":"macos-15","group":"split3"},{"os":"macos-15","group":"services"}]'
+          || github.event_name == 'push'
+          && '[{"os":"ubuntu-24.04-arm","group":"core"},{"os":"ubuntu-24.04-arm","group":"mcp"},{"os":"ubuntu-24.04-arm","group":"fetch"},{"os":"ubuntu-24.04-arm","group":"targeted1"},{"os":"ubuntu-24.04-arm","group":"targeted2"},{"os":"ubuntu-24.04-arm","group":"targeted3"},{"os":"ubuntu-24.04-arm","group":"targeted4"},{"os":"macos-15","group":"core"},{"os":"macos-15","group":"targeted1"},{"os":"macos-15","group":"targeted2"},{"os":"macos-15","group":"targeted3"},{"os":"macos-15","group":"targeted4"}]'
+          || '[{"os":"ubuntu-24.04-arm","group":"core"},{"os":"ubuntu-24.04-arm","group":"mcp"},{"os":"ubuntu-24.04-arm","group":"fetch"},{"os":"ubuntu-24.04-arm","group":"targeted1"},{"os":"ubuntu-24.04-arm","group":"targeted2"},{"os":"ubuntu-24.04-arm","group":"targeted3"},{"os":"ubuntu-24.04-arm","group":"targeted4"},{"os":"macos-15","group":"core"},{"os":"macos-15","group":"targeted1"},{"os":"macos-15","group":"targeted2"},{"os":"macos-15","group":"targeted3"},{"os":"macos-15","group":"targeted4"},{"os":"macos-15","group":"split"},{"os":"macos-15","group":"split2"},{"os":"macos-15","group":"split3"},{"os":"macos-15","group":"services"}]') }}
     # (the longest group takes 15 minutes; a stuck macOS one held its runner for 99, and the limit was 360)
     timeout-minutes: 60
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && (vars.CI_RUNNER_LINUX_X64 || 'ubuntu-24.04') || matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
@@ -123,8 +71,7 @@ jobs:
       - name: The runner's image
         id: image
         run: echo "v=${ImageOS:-x}-${ImageVersion:-x}" >> "$GITHUB_OUTPUT"
-      # (read by every run, written by main's and manual ones: a pull request starts from what main last
-      # built, and the repository's 10 GB of caches hold main's stores, not every push's)
+      # (each run starts from what the last one built)
       - uses: actions/cache/restore@v4
         with:
           path: ~/vu-cache
@@ -294,7 +241,7 @@ jobs:
           elif [ "$(du -sk "$VU_CACHE" | cut -f1)" -gt 3000000 ]; then find "$VU_CACHE" -mindepth 1 -delete; fi
           echo "build store: $before before, $(du -sh "$VU_CACHE" | cut -f1) kept"
       - name: Keep the store for the next runs
-        if: github.event_name != 'pull_request' && !cancelled()
+        if: ${{ !cancelled() }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

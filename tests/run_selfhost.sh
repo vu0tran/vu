@@ -18,6 +18,17 @@ mine() { [ $((($1 - 1) % sn + 1)) = "$si" ]; }
 # (the parts of split builds in a folder of the shard's own: two shards on one machine build the same
 # program at once, and one removed the parts the other was about to link)
 [ "$sn" = 1 ] || export XDG_CACHE_HOME="$work/cache"
+# A pull request (tests/quick.py): the installed compiler was built from the seed. If it writes the seed again from
+# the source, the seed is what the source makes, and a fixed point: nothing need be compiled to know it. The
+# source must be the parts joined, with the runtime as gen_runtime.vu makes it.
+if [ -n "$SUITE_QUICK" ]; then
+  cp -r compiler tools "$work/"
+  (cd "$work/compiler" && ./vuc run ../tools/gen_runtime.vu >/dev/null) || { echo "FAIL tools/gen_runtime.vu doesn't run"; fail=1; }
+  cmp -s compiler/runtime_gen.vu "$work/compiler/runtime_gen.vu" || { echo "FAIL compiler/runtime_gen.vu isn't what compiler/rt/ makes: run compiler/build.sh"; fail=1; }
+  (cd compiler && cat $(sed -n 's/^cat \(.*\) > vuc\.vu$/\1/p' build.sh)) | cmp -s - compiler/vuc.vu || { echo "FAIL compiler/vuc.vu isn't its parts joined: run compiler/build.sh"; fail=1; }
+  rm -rf "$work/compiler" "$work/tools"
+  sn=4 si=4   # (the check of the seed, and the edge cases)
+fi
 cd compiler   # (built as build.sh does, so the #line paths in the C match the seed's)
 # (and with VU_PARMAP_OFF=pm,pr,pf,pp, as build.sh: the seed builds with a plain cc, no -DVU_PAR -pthread)
 if mine 1; then
@@ -55,6 +66,8 @@ cd ../tests/selfhost
 # against the lexer and parser in order: VU_PARSE=split, Round 22P)
 for pmode in "" split; do
 while IFS=$'\t' read -r f want sum; do
+  # (20,000 links: the unoptimized compiler's larger frames run out of stack. The whole gate checks it)
+  [ -n "$SUITE_QUICK" ] && [ "$f" = r22_13_chain_20000.vu ] && continue
   got=$(VU_PARSE=$pmode "$work/s2" check "$f" 2>&1 | head -1)
   gsum=-
   [ -z "$got" ] && got=- && gsum=$(VU_PARSE=$pmode "$work/s2" run "$f" 2>&1 | md5sum | cut -c1-12)
