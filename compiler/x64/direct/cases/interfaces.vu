@@ -1,0 +1,161 @@
+# Interfaces: values of them in lists, maps, fields and optionals, calls by a bound and by a value.
+type Trouble:
+  Empty
+  Big(n: Int, what: Str)
+
+interface Shape:
+  fn area(s: Self) -> Int
+  fn grow(var s: Self, more: Int)
+  fn named(s: Self, own before: Str, notes: [Str]) -> Str
+  fn cut(var s: Self, n: Int) -> Int throws Trouble
+  fn check(s: Self, limit: Int) throws
+
+type Square:
+  side: Int
+type Named:
+  name: Str
+  sides: [Int]
+type Dot:
+  At(x: Int, y: Int)
+  Nowhere
+
+impl Shape for Square:
+  fn area(s: Square) -> Int: return s.side * s.side
+  fn grow(var s: Square, more: Int): s.side += more
+  fn named(s: Square, own before: Str, notes: [Str]) -> Str: return before + "square {s.side} {notes.len}"
+  fn cut(var s: Square, n: Int) -> Int throws Trouble:
+    if s.side == 0: fail Empty
+    if n > s.side: fail Big(n, "side {s.side}")
+    s.side -= n
+    return s.side
+  fn check(s: Square, limit: Int) throws:
+    if s.side > limit: fail "side {s.side} over {limit}"
+impl Shape for Named:
+  fn area(s: Named) -> Int:
+    var sum = 0
+    for x in s.sides: sum += x
+    return sum
+  fn grow(var s: Named, more: Int):
+    s.sides.push(more)
+    s.name += "+"
+  fn named(s: Named, own before: Str, notes: [Str]) -> Str:
+    before += s.name
+    for x in notes: before += " " + x
+    return before
+  fn cut(var s: Named, n: Int) -> Int throws Trouble:
+    if s.sides.len == 0: fail Empty
+    return s.sides.pop() - n
+  fn check(s: Named, limit: Int) throws:
+    if s.sides.len > limit: fail s.name + " has {s.sides.len}"
+impl Shape for Dot:
+  fn area(s: Dot) -> Int: return 0
+  fn grow(var s: Dot, more: Int):
+    match var s:
+      At(x, _): x += more
+      Nowhere: s = At(more, 0)
+  fn named(s: Dot, own before: Str, notes: [Str]) -> Str:
+    match s:
+      At(x, y): return before + "at {x} {y}"
+      Nowhere: return before + "nowhere"
+  fn cut(var s: Dot, n: Int) -> Int throws Trouble: fail Big(n, "dot")
+  fn check(s: Dot, limit: Int) throws: return
+impl Shape for Int:
+  fn area(s: Int) -> Int: return s
+  fn grow(var s: Int, more: Int): s += more
+  fn named(s: Int, own before: Str, notes: [Str]) -> Str: return before + "{s}"
+  fn cut(var s: Int, n: Int) -> Int throws Trouble:
+    s -= n
+    return s
+  fn check(s: Int, limit: Int) throws:
+    if s > limit: fail "{s}"
+impl Shape for Str:
+  fn area(s: Str) -> Int: return s.len
+  fn grow(var s: Str, more: Int):
+    for _ in 0..more: s += "."
+  fn named(s: Str, own before: Str, notes: [Str]) -> Str: return before + s
+  fn cut(var s: Str, n: Int) -> Int throws Trouble:
+    if n > s.len: fail Big(n, s + "")
+    s = s[0..s.len - n] + ""
+    return s.len
+  fn check(s: Str, limit: Int) throws: return
+
+type Holder:
+  first: Shape
+  other: Shape? = nil
+  all: {Str: Shape} = {}
+
+fn total(xs: [Shape]) -> Int:
+  var sum = 0
+  for x in xs: sum += x.area()
+  return sum
+fn twice[T: Shape](var x: T) -> Int:
+  x.grow(1)
+  x.grow(2)
+  return x.area()
+fn say(s: Shape) -> Str: return s.named("<", ["n"]) + ">"
+fn less(var s: Shape, n: Int) -> Str:
+  match s.cut(n):
+    ok(v): return "{v}"
+    err(e):
+      match e:
+        Empty: return "empty"
+        Big(k, what): return "{k} {what}"
+fn checked(xs: [Shape], limit: Int) -> Int throws:
+  for x in xs: x.check(limit)?
+  return xs.len
+fn pick(n: Int) -> Shape:
+  if n == 0: return Square(9)
+  if n == 1: return "text"
+  return n
+fn some(n: Int) -> Shape?:
+  if n < 0: return nil
+  return Square(n)
+
+fn show(s: Shape):
+  print(say(s))
+
+fn main():
+  let kept = Named("kept", [5, 6])
+  var all: [Shape] = [Square(2), Named("n", [1, 2]), At(3, 4)]
+  all.push(7)
+  all.push("abc")
+  all.push(kept)
+  print("{total(all)}")
+  for i in 0..all.len: all[i].grow(i + 1)
+  print("{total(all)}")
+  for x in all: print(say(x))
+  for i in 0..all.len: print(less(&all[i], 4))
+  for i in 0..all.len: print(less(&all[i], 1))
+  let good = checked(all, 100) else -1
+  print("{good}")
+  match checked(all, 0):
+    ok(n): print("{n}")
+    err(e): print(e)
+  var one = Square(3)
+  var word = "w"
+  var num = 5
+  print("{twice(&one)} {twice(&word)} {twice(&num)} {one.side} {word} {num}")
+  # (`area` and `grow` are variables here, and still methods)
+  let area = one.area()
+  let grow = 2
+  one.grow(grow)
+  print("{area} {one.area()}")
+  var h = Holder(one)
+  h.first.grow(1)
+  if var o = h.other: print("none")
+  h.other = Named("late", [])
+  if var o = h.other: o.grow(8)
+  if o = h.other: print(say(o))
+  h.all["a"] = Nowhere
+  h.all["b"] = pick(1)
+  h.all["a"].grow(6)
+  for k, v in h.all: print(k + say(v))
+  swap(&h.first, &all[1])
+  print(say(h.first) + say(all[1]))
+  show(pick(0))
+  show(pick(30))
+  if s = some(4): print("{s.area()}")
+  print("{some(-1) == nil} {some(1) == nil}")
+  var taken: Shape? = nil
+  swap(&taken, &h.other)
+  print("{h.other == nil} {taken == nil}")

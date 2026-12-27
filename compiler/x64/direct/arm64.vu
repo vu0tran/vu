@@ -361,8 +361,44 @@ fn target(l: L, name: Str) -> Str:
   if is_num(name[0..name.len - 1]): return name + ""
   return mangle(l, name)
 
+# "call c:KINDS:f", a function of the program's that is C: f gets six integer registers and what was
+# pushed behind them, one KIND each: i, 8 bytes, or b, a byte. Two of those have a register here, and the
+# rest lie side by side, on macOS each as wide as it is. An s in front: a struct's address comes first,
+# which goes to x8.
+fn call_c(var l: L, kinds0, name: Str):
+  var kinds = kinds0 + ""
+  var from = 6
+  if kinds.startswith("s"):
+    kinds = kinds[1..kinds.len] + ""
+    put(&l, "mov x8,x0")
+    for i in 0..5: put(&l, "mov x{i},x{i + 1}")
+    from = 5
+  if not l.framed: panic("arm64: a call of C without a frame")
+  var at = 0
+  var places: [Int] = []
+  let regs = min(8 - from, kinds.len)
+  for i in regs..kinds.len:
+    let size = 1 if l.mac and kinds[i] == 'b' else 8
+    at = (at + size - 1) / size * size
+    places.push(at)
+    at += size
+  let room = (at + 15) / 16 * 16
+  for i in 0..regs: put(&l, "ldr x{from + i},[sp,#{16 * i}]")
+  if room > 0:
+    put(&l, "sub sp,sp,#{room}")
+    for i in regs..kinds.len:
+      put(&l, "ldr x16,[sp,#{room + 16 * i}]")
+      put(&l, "{"strb w16" if l.mac and kinds[i] == 'b' else "str x16"},[sp,#{places[i - regs]}]")
+  put(&l, "bl {"_" if l.mac else ""}{name}")
+  if room > 0: put(&l, "add sp,sp,#{room}")
+  put(&l, "mov x9,x0")
+
 fn call(var l: L, name0: Str):
   var name = name0 + ""
+  if name.startswith("c:"):
+    let end = name.find(":", 2)
+    call_c(&l, name[2..end] + "", name[end + 1..name.len] + "")
+    return
   let sret = name.startswith("sret:")
   if sret:
     name = name[5..name.len] + ""
