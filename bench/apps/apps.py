@@ -16,7 +16,7 @@ Every program's output must be the same for every label (servers: bench/http/che
 compared with the first: the median of the rounds' ratios, and their spread (the middle half). A change
 smaller than the spread, or under 2%, is not a result (on a Mac, more: nothing can be pinned to a core there): running the same compiler under two labels
 (a=X b=X) shows how much two equal builds differ. Needs wrk and redis-benchmark (else those are left out, and
-it says so). APPS="http* jq*" picks. Linux or macOS, 4 cores or more, and nothing else running."""
+it says so). APPS="http json*, jq*" picks (commas between). Linux or macOS, 4 cores or more, and nothing else running."""
 import fnmatch, hashlib, json, os, shutil, statistics as st, subprocess, sys, time
 from pathlib import Path
 
@@ -29,7 +29,7 @@ SECONDS = float(os.environ.get("SECONDS_EACH", "3"))
 TICK = os.sysconf("SC_CLK_TCK")
 PIN = shutil.which("taskset") is not None
 env = {k: v for k, v in os.environ.items() if not k.startswith("VU_")}
-only = os.environ.get("APPS", "*").split()
+only = [a.strip() for a in os.environ.get("APPS", "*").split(",")]
 PORT = 18200
 
 
@@ -126,6 +126,9 @@ if any(k.startswith("jq") for k in apps) and not R.exists():
     subprocess.run([sys.executable, ROOT / "jq/tools/gen_records.py", "30000000", out], check=True, stdout=subprocess.DEVNULL)
 if any(k.startswith("http") for k in apps) and not (ROOT / "bench/http/order.json").exists():
     subprocess.run([sys.executable, "gen_order.py"], cwd=ROOT / "bench/http", check=True, stdout=subprocess.DEVNULL)
+
+for o in only:
+    if not any(fnmatch.fnmatch(k, o) for k in apps): sys.exit(f"APPS: no app is named {o!r} (left out: {', '.join(skipped) or 'none'})")
 
 exes = {}
 for src in dict.fromkeys(v[0] for v in apps.values()):
