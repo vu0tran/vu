@@ -37,6 +37,7 @@ def tests(pattern):
         exe = Path(tmp.name) / name(p).replace("/", "_")
         try: why = dev.build(emit, p, exe)
         except subprocess.CalledProcessError as e: return "WRONG", name(p), "doesn't assemble or link"
+        except dev.Differs as e: return "WRONG", name(p), str(e)
         except RuntimeError as e: return "refused", name(p), "front: " + str(e).split("\n")[0][-80:]
         if why: return "refused", name(p), why
         with tempfile.TemporaryDirectory() as cwd: code, out = run(exe, cwd, args=given)
