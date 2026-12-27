@@ -163,7 +163,7 @@ fn classify(var v: Vars, var x: Ins):
   elif op.startswith("cmp") or op.startswith("test") or op.startswith("ucomis"):
     read_operand(&v, x.a, &u)
     read_operand(&v, x.b, &u)
-  elif op in ["add","sub","imul","and","or","xor","shl","sar","shr","addq","subq","btc","btr","addsd","subsd","mulsd","divsd","sqrtsd","negsd","abssd","divk","modk","divr","modr"]:
+  elif op in ["add","sub","imul","addo","subo","imulo","addqo","subqo","and","or","xor","shl","sar","shr","addq","subq","btc","btr","addsd","subsd","mulsd","divsd","sqrtsd","negsd","abssd","divk","modk","divr","modr"]:
     read_operand(&v, x.a, &u)
     read_operand(&v, x.b, &u)
     write_operand(&v, x.b, false, &u, &d)
@@ -508,14 +508,14 @@ fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
           again = true
           continue
       # mov S,%rax; op %rax,D -> op S,D
-      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor") and code[j].a == dst and dies and not names_reg(code[j].b, t):
+      if (op == "add" or op == "sub" or op == "addo" or op == "subo" or op == "and" or op == "or" or op == "xor") and code[j].a == dst and dies and not names_reg(code[j].b, t):
         if from_reg or code[j].b[0] == '%':
           code[j].a = src + ""
           code[i].dead = true
           again = true
           continue
       # mov S,%rax; add T,%rax; mov %rax,D -> mov S,D; add T,D
-      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor" or op == "imul" or op == "divk" or op == "modk" or op == "divr" or op == "modr") and code[j].b == dst:
+      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor" or op == "imul" or op == "addo" or op == "subo" or op == "imulo" or op == "divk" or op == "modk" or op == "divr" or op == "modr") and code[j].b == dst:
         let k = next_live(code, j, end)
         if k < end and (code[k].op == "mov" or code[k].op == "movq") and code[k].a == dst and not live_after(after, k - start, t):
           let d = code[k].b + ""
@@ -968,6 +968,8 @@ fn render(x: Ins) -> Str:
     let r = reg_id(x.b)
     if r >= 0: return " mov {x.a},{["%eax","%ecx","%edx","%esi","%edi","%r8d","%r9d","%r10d","%r11d","%ebx","%r12d","%r13d","%r14d","%r15d"][r] if r < X86 else x.b}\n"
   if x.b == "": return " {x.op} {x.a}\n"
+  # (what doesn't fit in an Int stops the program)
+  if x.op == "addo" or x.op == "subo" or x.op == "imulo" or x.op == "addqo" or x.op == "subqo": return " {x.op[0..x.op.len - 1]} {x.a},{x.b}\n jo .Lbounds\n"
   return " {x.op} {x.a},{x.b}\n"
 
 # The registers an instruction's uses and defs name, after the slots were rewritten.
