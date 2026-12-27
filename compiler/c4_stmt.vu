@@ -459,7 +459,11 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   # (an output) keeps the loop as written: alone_why)
   if e.k == "if" and e.op == "parmap" and name in g.nl_fc and e.kids.len == 3 and mentions(e.kids[1], name):
     if not nl_uses(g, e.kids[1], name): return false
-    return not nl_par_reads(e.kids[1], name) or nl_par_reads(e.kids[2], name)
+    if nl_par_reads(e.kids[1], name): return nl_par_reads(e.kids[2], name)
+    # (one it goes through, for v in xs, isn't changed, but the chunks take pieces of it, which only an
+    # ordinary list has: kept narrow it keeps the loop on one thread. That pays for a cheap pass, where
+    # fewer bytes beat threads, but not for one that does enough to be worth them)
+    return nl_writes(e.kids[1], name) or not nl_walk_work(e.kids[1], name)
   # (a loop with a parallel form beside it whose passes read a list of this block in runs, one element
   # after the next, and do nothing else with it: nl_run_form. The copies made of the loop around, one
   # for each width, nl_versions, give the chunks the list at one width, as one kept at a fixed width)
@@ -507,6 +511,13 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   for k in e.kids:
     if not nl_uses(g, k, name): return false
   return true
+
+# Whether some loop of e goes through name (for v in name) with passes worth threads (pm_work)
+fn nl_walk_work(e: Node, name: Str) -> Bool:
+  if e.k == "each" and e.kids.len == 2 and nl_is(e.kids[0], name) and pm_work(e.kids[1], []): return true
+  for k in e.kids:
+    if nl_walk_work(k, name): return true
+  return false
 
 # Whether e reads name's elements only in runs: name[c] or name[x + c], c the counter of the innermost
 # range loop around the read, which goes up by 1, and x without c: a loop inside reads one element
@@ -7880,7 +7891,7 @@ fn steady_int(g: G, s: VScan, name: Str) -> Str:
   if v >= 0:
     if g.vars[v].ty == "Int": return var_lv(g, v)
     return ""
-  if name in g.consts and g.consts[name] == "Int": return "C_" + name
+  if name in g.consts and g.consts[name] == "Int": return const_c(name)
   return ""
 
 fn mask_of(e: Node) -> Int:
@@ -8027,7 +8038,7 @@ fn list_len(g: G, key: Str) -> Str:
   let rk = row_key(key)
   if not rk.ok: return "(" + list_lv(g, key) + ").len"
   let bl = var_lv(g, lookup(g, rk.base))
-  var cv = "C_" + rk.name
+  var cv = const_c(rk.name)
   if lookup(g, rk.name) >= 0: cv = var_lv(g, lookup(g, rk.name))
   return "(((__int128)" + cv + " + ({rk.off}) >= 0 && (__int128)" + cv + " + ({rk.off}) < (__int128)(" + bl + ").len) ? (" + bl + ").data[" + row_ix(rk, cv) + "].len : 0)"
 

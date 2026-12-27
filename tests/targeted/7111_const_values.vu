@@ -1,0 +1,43 @@
+# attack: Int consts are written into the C as their values: the limits, negative division and remainder, shifts to bit 63 and of negative values, wrapping arithmetic, bits, consts of consts in any order, beside Byte, Float and Bool consts
+# expect: output 1947355 -149796 1048576 -9223372036854775808 9223372036854775807 -4611686018427387904 -9223372036854775808 -9223372036854775808 -3 -1 1 -2 -5 15 -1 5 -9223372036854775808 9223372036854775807 9223372036854775805 3824 -9223372030926249001 9223372033963249500 -9223372036854775808 -9223372036854775808 1947355 5 0 200 3 true 1947355 -9223372036854775808 9223372036854775807 0 9 4
+const LAST = FIRST + SPAN * 2 - 1
+const FIRST = -(SPAN / 7)
+const SPAN = 1 << 20
+const LOW = -9223372036854775807 - 1
+const HIGH = LOW ^ -1
+const HALF = LOW / 2
+const TOP = 1 << 63
+const OUT = 3 << 63
+const DIV = -7 / 2
+const REM = -7 % 2
+const REM2 = 7 % -2
+const REM3 = LOW % 3
+const DOWN = -9 >> 1
+const DOWN0 = -9 >>> 60
+const ALLS = LOW >> 63
+const SAME = 5 >> 0
+const WRAP = HIGH +% 1
+const WRAP2 = LOW -% 1
+const WRAP3 = HIGH *% 3
+const BITS = (0xF0F0 & 0xFF) | (0xF00 ^ 0x100)
+const PRODUCT = -3037000499 * 3037000499
+const EDGE = 3037000500 * 3037000499
+const LOWONE = LOW * 1
+const LOWSUM = -4611686018427387904 + -4611686018427387904
+const ALIAS = LAST
+const NEGNEG = -(-5)
+const NOTHING = LOW * 0
+const B: Byte = 200
+const F = 1.5 * 2.0
+const YES = SPAN > 3 and LOW < 0
+type Box:
+  at: Int = LAST
+  low: Int = LOW
+
+fn over(n: Int = HIGH) -> Int: return n
+
+fn main():
+  let b = Box()
+  var xs = [0] * (SPAN >> 18)
+  xs[REM3 + 3] = 9
+  print("{LAST} {FIRST} {SPAN} {LOW} {HIGH} {HALF} {TOP} {OUT} {DIV} {REM} {REM2} {REM3} {DOWN} {DOWN0} {ALLS} {SAME} {WRAP} {WRAP2} {WRAP3} {BITS} {PRODUCT} {EDGE} {LOWONE} {LOWSUM} {ALIAS} {NEGNEG} {NOTHING} {B} {F} {YES} {b.at} {b.low} {over()} {xs[0]} {xs[1]} {xs.len}")

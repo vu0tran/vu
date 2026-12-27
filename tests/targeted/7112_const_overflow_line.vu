@@ -1,0 +1,8 @@
+# attack: a const whose sum overflows still stops the program where it's used, not when it isn't
+# expect: panic 7112_const_overflow_line.vu:4
+const FINE = 9223372036854775806 + 1
+const OVER = FINE + 1
+
+fn main():
+  print("{FINE}")
+  if FINE > 0: print("{OVER}")

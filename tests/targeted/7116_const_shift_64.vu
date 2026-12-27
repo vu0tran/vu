@@ -1,0 +1,8 @@
+# attack: a const shift by 64 still stops, also inside another const
+# expect: panic 7116_const_shift_64.vu:4
+const BY = 8 * 8
+const WIDE = 1 << BY
+const MORE = WIDE + 1
+
+fn main():
+  print("{MORE}")

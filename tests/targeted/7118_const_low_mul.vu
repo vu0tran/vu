@@ -1,0 +1,7 @@
+# attack: the lowest Int times -1 in a const still overflows, and minus one too
+# expect: panic 7118_const_low_mul.vu:4
+const LOW = 1 << 63
+const OVER = -1 * LOW
+
+fn main():
+  print("{OVER}")
