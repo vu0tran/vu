@@ -16,7 +16,7 @@ export VU_STD="$root/std"
 newer() { [ ! -e "$1" ] || [ -n "$(find $2 -newer "$1" 2>/dev/null | head -1)" ]; }
 [ -x "$d/front" ] && [ -x "$d/emit" ] && [ -x "$d/arm64" ] || (cd "$root" && sh "$d/front.sh") >&2
 if newer "$d/emit" "$d/emit.vu $d/regalloc.vu"; then "$root/vu" build "$d/emit.vu" -o "$d/emit" >&2; fi
-if newer "$d/arm64" "$d/arm64.vu"; then "$root/vu" build "$d/arm64.vu" -o "$d/arm64" >&2; fi
+if newer "$d/arm64" "$d/arm64.vu $d/macho.vu"; then "$root/vu" build "$d/arm64.vu" -o "$d/arm64" >&2; fi
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 "$d/front" "$d/support.vu" >"$w/support"
@@ -36,13 +36,16 @@ arch=
 case $(uname -m) in aarch64|arm64) arch=--arm64;; esac
 [ "$(uname)" != Darwin ] || arch=--macos
 "$d/emit" "$w/support" "$w/program" $arch >"$w/a.s"
-if [ -n "$arch" ]; then
-  mac=; [ "$arch" != --macos ] || mac=--macos
-  "$d/arm64" "$w/a.s" $mac >"$w/b.s"
+if [ "$arch" = --arm64 ]; then
+  "$d/arm64" "$w/a.s" >"$w/b.s"
   mv "$w/b.s" "$w/a.s"
 fi
 if [ "$arch" = --macos ]; then
-  cc -c "$w/a.s" -o "$w/a.o"
+  # (by way of text and the system's assembler where macho.vu can't: it says what it doesn't know)
+  "$d/arm64" "$w/a.s" --macos --object "$w/a.o" || {
+    "$d/arm64" "$w/a.s" --macos >"$w/b.s"
+    cc -c "$w/b.s" -o "$w/a.o"
+  }
   # shellcheck disable=SC2086
   cc -Wl,-dead_strip "$w/a.o" "$lib" $libs -o "$out"
 else

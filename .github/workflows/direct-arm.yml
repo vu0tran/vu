@@ -46,7 +46,8 @@ jobs:
       - name: Build the front end and the backend
         run: ./vu check compiler/x64/direct/emit.vu && sh $D/front.sh
       - name: Tests
-        run: VERBOSE=1 python3 $D/dev.py test
+        # (on a Mac, both ways to an object file, compared)
+        run: VERBOSE=1 VU_X64_OBJECT=both python3 $D/dev.py test
       - name: Random programs
         run: set -o pipefail; python3 $D/fuzz.py --seed ${{ github.run_number }}000 --batches 8 --cases 25 --known | tail -3
       - name: vknip, cold builds and against LLVM
