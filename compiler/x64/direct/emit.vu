@@ -57,6 +57,8 @@ type Info:
   con: {Str: Int} = {}
   variants: {Str: Int} = {}
   enums: {Str: Int} = {}
+  held: {Str: Bool} = {}     # types some closure may keep what it's handed of (held_types)
+  known_held: Bool = false   # held is complete
   unused: {Str: Bool} = {}   # generic functions only their copies are called of
   sizes: {Str: Int} = {}     # how many fields a variant has
   keep: {Str: Bool} = {}
@@ -153,6 +155,7 @@ type Kern:
 
 type B:
   still: Bool = false   # loops are written as they are (nest)
+  lend: Bool = false    # the struct about to be made is only lent to a call: it can be in the frame
   tuples: [Str] = []  # what `let (a, b) = f()` takes apart, made for it: its parts are a's and b's own
   code: Str = ""
   data: Str = ""
@@ -660,6 +663,44 @@ fn element(g:Info,var b:B,e:N):
 fn alloc(var b:B,n:Int) -> Str:
   if n<=128: b.code += " mov ${n*8},%edi\n call dxsmall\n"
   else: b.code += " mov ${n},%edi\n mov $8,%esi\n call dxalloc\n"
+  return save(&b)
+
+# Whether e does anything with the struct called name but read its fields and lend it to functions that do no
+# more: it might be kept somewhere.
+fn holds(g:Info,e:N,name:Str,deep:Int)->Bool:
+  if e.k=="name": return e.n==name
+  if e.k=="field" and e.c[0].k=="name" and e.c[0].n==name: return false
+  if e.k=="lambda" or e.k=="spawn" or e.o=="par": return uses(e,name)
+  if (e.k=="let" or e.k=="each" or e.k=="range") and e.n==name: return true
+  let own=e.k=="call" and e.c[0].k=="name" and e.c[0].n in g.fun
+  let closure=g.known_held and e.k=="call" and not own and e.c[0].k=="name" and e.c[0].t.startswith("<")
+  for i in 0..e.c.len:
+    if closure and i>0 and e.c[i].k=="arg" and e.c[i].c[0].k=="name" and e.c[i].c[0].n==name and e.c[i].c[0].t!="" and not (e.c[i].c[0].t in g.held): continue
+    if own and i>0 and e.c[i].k=="arg" and e.c[i].n=="" and e.c[i].c[0].k=="name" and e.c[i].c[0].n==name:
+      let f=g.items[g.fun[e.c[0].n]]
+      if deep>0 and f.o!="extern" and i<=f.c[0].c.len and not f.c[0].c[i-1].b and not holds(g,f.c[1],f.c[0].c[i-1].n,deep-1): continue
+      return true
+    if holds(g,e.c[i],name,deep): return true
+  return false
+
+# The types of what the closures and function values of e are handed and might keep.
+fn held_types(var g:Info,e:N,head:Bool):
+  if e.k=="lambda":
+    var kept=false
+    for p in e.c[0].c:
+      if holds(g,e.c[e.c.len-1],p.n,3): kept=true
+    if kept:
+      let from=e.t.find("(")
+      for t in e.t[from+1..max(from+1,e.t.rfind(")"))].split(","): g.held[t.strip()+""]=true
+  if e.k=="name" and not head and e.n in g.fun:
+    let ps=copy_path(g.items[g.fun[e.n]].c[0])
+    for p in ps.c: g.held[p.ty+""]=true
+  for i in 0..e.c.len: held_types(&g,e.c[i],e.k=="call" and i==0)
+
+# n words of the function's own frame.
+fn in_frame(var b:B,n:Int)->Str:
+  let at=tmp(&b)
+  b.code+=" frame ${n},{at}\n lea {at},%rax\n"
   return save(&b)
 
 fn address(var b:B,s:Str) -> Str:
@@ -1675,7 +1716,8 @@ fn expr(g:Info,var b:B,e:N):
     let i = lookup(b,e.n)
     if i>=0 and b.locals[i].parts.len>0:
       let of=strs(b.locals[i].parts)
-      let q=alloc(&b,of.len)
+      let q=in_frame(&b,of.len) if b.lend else alloc(&b,of.len)
+      b.lend=false
       for j in 0..of.len: b.code+=" mov {of[j]},%rax\n mov {q},%rcx\n mov %rax,{8*j}(%rcx)\n"
       b.code+=" mov {q},%rax\n"
     elif i>=0:
@@ -2774,6 +2816,8 @@ fn as_call(g:Info,e:N)->N:
   return node("call","","",e.t,e,kids)
 
 fn invoke1(g:Info,var b:B,e:N):
+  let lend=b.lend
+  b.lend=false
   let peek=b.peek
   b.peek=false
   if own_method(g,b,e):
@@ -2884,7 +2928,15 @@ fn invoke1(g:Info,var b:B,e:N):
     let cut=not method and not indirect and (n=="int" or n=="float") and cuts(g,b,a)
     b.peek=cut
     if kept: v=storeval(g,&b,a)
-    else: v=argval(g,&b,a)
+    else:
+      # (a struct of plain values made for this call, of which the callee only reads fields: it's in the frame)
+      if indirect:
+        let of=typ(g,b,a)
+        b.lend=not (of in g.held)
+      else: b.lend=not method and n in g.fun and g.items[g.fun[n]].o!="extern" and not b.trusted and e.c[i].n=="" and i<=g.items[g.fun[n]].c[0].c.len and not holds(g,g.items[g.fun[n]].c[1],g.items[g.fun[n]].c[0].c[i-1].n,3)
+      if b.lend: b.lend=(a.k=="name" and lookup(b,a.n)>=0 and b.locals[lookup(b,a.n)].parts.len>0) or (a.k=="call" and a.c[0].k=="name" and a.c[0].n in g.rec and not (a.c[0].n in g.fun) and plain(g,a.c[0].n))
+      v=argval(g,&b,a)
+      b.lend=false
     var later=false
     if (a.k!="call" and plain(g,typ(g,b,a))) or (is_place(b,a) and mixes(g,typ(g,b,a),a)):
       for j in i+1..e.c.len:
@@ -2929,7 +2981,7 @@ fn invoke1(g:Info,var b:B,e:N):
     return
   if not method and n in g.rec:
     let rec = g.items[g.rec[n]]
-    let out = alloc(&b,max(1,rec.c.len))
+    let out = in_frame(&b,max(1,rec.c.len)) if lend else alloc(&b,max(1,rec.c.len))
     for i in 0..rec.c.len:
       if i<p.len:
         b.code += " mov {p[i]},%rax\n"
@@ -4548,7 +4600,15 @@ fn stmt1(g:Info,var b:B,e:N):
             b.grows=true
             break
       let first=span_of(g,b,x.c[0],false) if x.k=="let" else Span()
+      # (a struct of plain values that's only read, written to and lent here: it's in the frame)
+      if x.k=="let" and x.o=="" and not b.trusted and x.c[0].k=="call" and x.c[0].c[0].k=="name" and x.c[0].c[0].n in g.rec and not (x.c[0].c[0].n in g.fun) and plain(g,x.c[0].c[0].n):
+        var kept=false
+        for j in i+1..e.c.len:
+          if holds(g,e.c[j],x.n,3): kept=true
+        if not kept: b.lend=true
+      let lent=b.lend
       stmt(g,&b,x)
+      b.lend=false
       if x.k=="let" and b.locals[b.locals.len-1].name==x.n and b.locals[b.locals.len-1].ty=="Int":
         let s=kept_within(g,b,first,e,i+1,x.n) if x.a else first
         let at=b.locals.len-1
@@ -4569,7 +4629,7 @@ fn stmt1(g:Info,var b:B,e:N):
       b.copied=false
       b.grows=false
       # (what main holds outside its loops lives until the process ends)
-      if x.k!="let" or b.leak or (b.func=="main" and b.deep==0 and b.br==""): continue
+      if x.k!="let" or b.leak or lent or (b.func=="main" and b.deep==0 and b.br==""): continue
       # (var s: Str? = "a" may be nil later on)
       let t=typ(g,b,x.c[0]) if not x.ty.endswith("?") else x.ty+""
       let part=x.o=="take" and root(x.c[0]) in b.tuples
@@ -7319,6 +7379,10 @@ fn main(fs:Fs) throws:
   # Lists of small structs hold them (g.flat), unless something in the program can't work with that: then
   # everything is compiled again with pointers.
   flatten(&g,own,scopes.len==0)
+  for i in own..g.items.len:
+    let e=copy_path(g.items[i])
+    held_types(&g,e,false)
+  g.known_held=true
   var again=true
   while again:
     again=false
