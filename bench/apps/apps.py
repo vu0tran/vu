@@ -14,9 +14,9 @@ label, so only the compiler, the runtime and std differ. Each round runs every l
 
 Every program's output must be the same for every label (servers: bench/http/check.py). A label is
 compared with the first: the median of the rounds' ratios, and their spread (the middle half). A change
-smaller than the spread, or under 2%, is not a result: running the same compiler under two labels
+smaller than the spread, or under 2%, is not a result (on a Mac, more: nothing can be pinned to a core there): running the same compiler under two labels
 (a=X b=X) shows how much two equal builds differ. Needs wrk and redis-benchmark (else those are left out, and
-it says so). APPS="http* jq*" picks. Linux, 4 cores or more, and nothing else running."""
+it says so). APPS="http* jq*" picks. Linux or macOS, 4 cores or more, and nothing else running."""
 import fnmatch, hashlib, json, os, shutil, statistics as st, subprocess, sys, time
 from pathlib import Path
 
@@ -27,6 +27,7 @@ names = list(labels)
 (out / "bin").mkdir(parents=True, exist_ok=True)
 SECONDS = float(os.environ.get("SECONDS_EACH", "3"))
 TICK = os.sysconf("SC_CLK_TCK")
+PIN = shutil.which("taskset") is not None
 env = {k: v for k, v in os.environ.items() if not k.startswith("VU_")}
 only = os.environ.get("APPS", "*").split()
 PORT = 18200
@@ -35,7 +36,19 @@ PORT = 18200
 def sh(cmd, **kw): return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **kw)
 
 
+def on(cores): return ["taskset", "-c", cores] if PIN else []
+
+
+def ps_time(text):
+    """ps's processor time, [[days-]hours:]minutes:seconds, in seconds"""
+    days, _, rest = text.strip().rpartition("-")
+    s = 0.0
+    for part in rest.split(":"): s = s * 60 + float(part)
+    return s + 86400 * int(days or 0)
+
+
 def cpu_of(pid):
+    if sys.platform == "darwin": return ps_time(sh(["ps", "-o", "time=", "-p", pid]).stdout)   # (to 0.01 s, as the ticks are)
     f = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) / TICK
 
@@ -43,7 +56,7 @@ def cpu_of(pid):
 class Server:
     """A server on core 0 (two for redis), up when it answers a connection"""
     def __init__(self, exe, cores, port):
-        self.p = subprocess.Popen(["taskset", "-c", cores, str(exe), str(port)], env={**env, "VU_THREADS": str(cores.count(",") + 1)},
+        self.p = subprocess.Popen([*on(cores), str(exe), str(port)], env={**env, "VU_THREADS": str(cores.count(",") + 1)},
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         import socket
         for _ in range(200):
@@ -56,7 +69,7 @@ class Server:
 
 def http(exe, test):
     load = ["-s", ROOT / "bench/http/post.lua"] if test == "json" else []
-    def wrk(s): return sh(["taskset", "-c", "1", "wrk", "-t1", "-c50", f"-d{s:g}s", "--latency", *load, f"http://127.0.0.1:{PORT}/"], cwd=ROOT / "bench/http").stdout
+    def wrk(s): return sh([*on("1"), "wrk", "-t1", "-c50", f"-d{s:g}s", "--latency", *load, f"http://127.0.0.1:{PORT}/"], cwd=ROOT / "bench/http").stdout
     with Server(exe, "0", PORT) as p:
         c = sh([sys.executable, "check.py", PORT], cwd=ROOT / "bench/http")
         if c.returncode: sys.exit(f"{exe}: wrong answers: {c.stdout}{c.stderr}")
@@ -71,7 +84,7 @@ def redis(exe):
     n = int(400_000 * SECONDS)
     with Server(exe, "0,1", PORT + 1) as p:
         a = cpu_of(p.pid)
-        r = sh(["taskset", "-c", "2,3", "redis-benchmark", "-p", PORT + 1, "-t", "set,get,incr,lpush,hset", "-n", n, "-r", 100000, "-c", 50, "-P", 16, "--csv"])
+        r = sh([*on("2,3"), "redis-benchmark", "-p", PORT + 1, "-t", "set,get,incr,lpush,hset", "-n", n, "-r", 100000, "-c", 50, "-P", 16, "--csv"])
         b = cpu_of(p.pid)
     if r.returncode or "ERR" in r.stdout: sys.exit(f"{exe}: {r.stdout}{r.stderr}")
     return {"cost": (b - a) * 1e6 / (5 * n)}, None
@@ -79,7 +92,7 @@ def redis(exe):
 
 def tool(exe, args):
     with open(out / "stdout", "wb") as f:
-        p = subprocess.Popen(["taskset", "-c", "0-3", str(exe), *map(str, args)], stdout=f, stderr=subprocess.DEVNULL, env=env)
+        p = subprocess.Popen([*on("0-3"), str(exe), *map(str, args)], stdout=f, stderr=subprocess.DEVNULL, env=env)
         _, status, use = os.wait4(p.pid, 0); p.returncode = status
     if os.waitstatus_to_exitcode(status) not in (0, 1): sys.exit(f"{exe}: exit {os.waitstatus_to_exitcode(status)}")
     # (sorted: grep's files come in any order)

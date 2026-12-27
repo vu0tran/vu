@@ -25,6 +25,10 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 - #258's test for a big block, written out in `vu_salloc` and the buffers' grow functions, which are inlined wherever strings are
   made: 1.8%. It's in two functions of its own now, with the call of malloc or realloc.
 
+With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
+filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
+error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
 ## Big maps and big blocks: fewer waits on memory
 
 Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples were in one map lookup
