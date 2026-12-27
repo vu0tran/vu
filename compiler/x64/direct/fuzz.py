@@ -630,15 +630,24 @@ def main():
                 g = Gen(random.Random(seed), f"c{c}", a.known)
                 src = repair(g.case(), tmp, f"c{c}")
                 if src: cases[c] = src
-            body = "\n".join("\n".join(x) for x in cases.values())
-            disp = "\n".join(f"  if n == {c}: c{c}run()" for c in cases)
-            prog = tmp / "batch.vu"
-            prog.write_text(f"{TYPES}{body}\nfn main():\n  let av = args()\n  let n = int(av[1]) else 0\n{disp}\n")
-            tree = tmp / "tree"
-            r = front(prog)
-            if r.returncode: sys.exit("batch rejected: " + r.stderr.decode()[:500])
-            tree.write_bytes(r.stdout)
-            err = native(tree, tmp / "native")
+            refused = 0
+            while True:
+                body = "\n".join("\n".join(x) for x in cases.values())
+                disp = "\n".join(f"  if n == {c}: c{c}run()" for c in cases)
+                prog = tmp / "batch.vu"
+                prog.write_text(f"{TYPES}{body}\nfn main():\n  let av = args()\n  let n = int(av[1]) else 0\n{disp}\n")
+                tree = tmp / "tree"
+                r = front(prog)
+                if r.returncode: sys.exit("batch rejected: " + r.stderr.decode()[:500])
+                tree.write_bytes(r.stdout)
+                err = native(tree, tmp / "native")
+                # the cases with something the backend refuses are left out, not the whole batch
+                no = {int(c) for c in re.findall(r"^c(\d+)(?:run|h\d+):", err or "", re.M)} & set(cases)
+                if not no: break
+                refused += len(no)
+                for c in no: del cases[c]
+                if not cases: break
+            if not cases: continue
             if err:
                 print(f"batch {a.seed + batch}: not emitted: {err[:400]}")
                 continue
@@ -656,7 +665,7 @@ def main():
                     f = keep / f"s{(a.seed + batch) * 1000 + c}.vu"
                     f.write_text(TYPES + "\n".join(src) + f"\nfn main(): c{c}run()\n")
                     print(f"MISMATCH {f}: native {x[0]}, reference {y[0]} {y[2][:120]}")
-            print(f"batch {a.seed + batch}: {len(cases)}/{a.cases} accepted; {total} run, {bad} differ, {traps} trapped in both", flush=True)
+            print(f"batch {a.seed + batch}: {len(cases)}/{a.cases} accepted; {total} run, {bad} differ, {traps} trapped in both" + f", {refused} refused" * (refused > 0), flush=True)
     sys.exit(bad > 0)
 
 if __name__ == "__main__":
