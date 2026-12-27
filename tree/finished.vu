@@ -1,0 +1,223 @@
+# Whether a worktree may go: everything that would be lost with its folder, looked for before anything is removed.
+import path
+import sys
+import repo
+import rules
+
+type Folder:
+  tree: repo.Tree
+  reasons: [Str]      # why it may not go; none: it may
+  notes: [Str]
+  outputs: [Output]   # what builds made there
+  files, own: Int     # in all, and the bytes that only it holds
+  complete: Bool      # the numbers are
+
+type Output:
+  at: Str
+  own: Int
+
+type Ask:
+  drops: [Str]        # ignored paths the person says may go
+  unmerged: Bool      # the branch stays, so commits only it has are safe
+  me: Bool            # processes of other people count, and those above this one too
+  seconds: Float
+
+const STATES = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer"]
+
+fn some(xs: [Str], n: Int) -> Str:
+  if xs.len <= n: return ", ".join(xs)
+  return ", ".join([xs[i] for i in 0..n]) + " and {xs.len - n} more"
+
+fn covered(at: Str, tops: [Str]) -> Bool:
+  for t in tops:
+    if sys.inside(at, t): return true
+  return false
+
+# `t` may lie at another place than git thinks (tree done moves it first): `at` is where it is now.
+fn judge(ffi: Ffi, fs: Fs, r: repo.Repo, t: repo.Tree, at: Str, a: Ask, uses: [sys.Use]) -> Folder:
+  var f = Folder(copy(t), [], [], [], 0, 0, true)
+  if t.at == r.trees[0].at or t.bare:
+    f.reasons.push("it is the main folder")
+    return f
+  if t.gone:
+    f.reasons.push("its folder isn't there any more (git worktree prune forgets it)")
+    return f
+  if l = t.lock: f.reasons.push("it is locked" + (": " + l if l != "" else ""))
+  let admin = repo.admin(ffi, fs, at) else ""
+  if admin == "":
+    f.reasons.push("its .git file can't be read")
+    return f
+  for x in STATES:
+    if sys.there(ffi, path.join(admin, x)): f.reasons.push("a merge, rebase or bisect is under way ({x})")
+  for o in r.trees:
+    if o.at != t.at and sys.inside(o.at, t.at): f.reasons.push("another worktree lies in it: " + o.at)
+  users(ffi, at, uses, &f)
+  match work(ffi, at, a, t, &f):
+    ok(_): fine()
+    err(e): f.reasons.push("git can't say what is unsaved: " + sys.first_line(e))
+  match ignored(ffi, fs, r, at, admin, a, &f):
+    ok(_): fine()
+    err(e): f.reasons.push("the files git ignores can't be looked through: " + sys.first_line(e))
+  return f
+
+fn fine():
+  return
+
+fn users(ffi: Ffi, at: Str, uses: [sys.Use], var f: Folder):
+  if sys.inside(sys.real_path(ffi, "."), at): f.reasons.push("you are in it: go to another folder first")
+  var pids: {Int: Str} = {}
+  for u in uses:
+    if not sys.inside(u.at, at) or u.pid in pids: continue
+    let what = "works in it" if u.how == 'c' else "runs a program from it" if u.how == 'x' else "has a file of it open"
+    pids[u.pid] = "process {u.pid} {what}"
+  if pids.len == 0: return
+  var all: [Str] = []
+  for _, s in pids: all.push(s + "")
+  f.reasons.push(some(all, 3))
+
+# What git knows of: changes, files it was never told of, commits.
+fn work(ffi: Ffi, at: Str, a: Ask, t: repo.Tree, var f: Folder) -> Bool throws:
+  var changed: [Str] = []
+  var unknown: [Str] = []
+  for line in sys.unlist(sys.git(ffi, at, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=none"])?):
+    if line.len < 4: continue
+    if line.startswith("?? "): unknown.push(line[3..])
+    else: changed.push(line[3..])
+  if changed.len > 0: f.reasons.push("unsaved changes: " + some(changed, 4))
+  var matter: [Str] = []
+  for x in unknown:
+    if not covered(x.rstrip("/"), a.drops): matter.push(x + "")
+  if matter.len > 0: f.reasons.push("files git was never told of: " + some(matter, 4))
+  # Files git was asked not to look at may hide changes from its status.
+  var hidden: [Str] = []
+  for line in sys.unlist(sys.git(ffi, at, ["ls-files", "-v", "-z"])?):
+    let flag = line[0]
+    if flag != 'S' and not (flag >= 'a' and flag <= 'z'): continue
+    let x = line[2..]
+    if not sys.there(ffi, path.join(at, x)): continue
+    if sys.ask(ffi, at, ["rev-parse", "-q", "--verify", ":" + x]) != sys.ask(ffi, at, ["hash-object", "--", x]): hidden.push(x)
+  if hidden.len > 0: f.reasons.push("changes git was told to overlook: " + some(hidden, 4))
+  var subs: [Str] = []
+  for line in (sys.git(ffi, at, ["submodule", "status"]) else "").split("\n"):
+    if line.len > 42 and line[0] != '-':
+      let words = line[1..].split()
+      if words.len > 1 and not covered(words[1], a.drops): subs.push(words[1] + "")
+  if subs.len > 0: f.reasons.push("submodules are checked out there, and their commits may be nowhere else: " + some(subs, 4))
+  var only = ["rev-list", "--count", "HEAD", "--not"]
+  if t.branch != "": only.push("--exclude=" + t.branch)
+  for x in ["--branches", "--remotes", "--tags"]: only.push(x + "")
+  let n = int(sys.first_line(sys.git(ffi, at, only)?))?
+  if n > 0:
+    if t.branch == "": f.reasons.push("{n} commits are in no branch: git -C \"{t.at}\" branch NAME keeps them")
+    elif a.unmerged: f.notes.push("{n} commits are only in the branch {t.branch}, which stays")
+    else: f.reasons.push("{n} commits are only in its branch {t.branch} (--unmerged: the folder goes, the branch stays)")
+  return true
+
+# What git ignores: made by builds, or by a person who knew it would be overlooked?
+fn ignored(ffi: Ffi, fs: Fs, r: repo.Repo, at: Str, admin: Str, a: Ask, var f: Folder) -> Bool throws:
+  let c = rules.config(fs, at)?
+  let made = path.join(admin, "tree.made")
+  # Files that came with the folder were changed (ctime) before this moment; later ones are somebody's.
+  let since = sys.mtime_of(ffi, made if sys.there(ffi, made) else path.join(admin, "commondir"))
+  let source = sys.first_line(fs.read(made) else r.trees[0].at + "")
+  var tops: {Str: Int} = {}
+  # ("matching" would be quicker, but with a pattern like build/* it names each file and not their folder)
+  for line in sys.unlist(sys.git(ffi, at, ["status", "--porcelain=v1", "-z", "--ignored=traditional", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"])?):
+    if line.startswith("!! "): tops[line[3..].rstrip("/")] = 0
+  let w = sys.walk(ffi, at, sys.Look(asked: [".git"], since: since, big: 0, sizes: true, seconds: a.seconds))
+  f.files = w.files
+  f.own = w.own
+  f.complete = not w.late
+  if w.late: f.reasons.push("it is too big to be looked through in {a.seconds:.0} s (--seconds N)")
+  if w.blind > 0: f.reasons.push("{w.blind} folders in it can't be read, or are other disks")
+  var repos: [Str] = []
+  for e in w.seen:
+    if path.base(e.at) == ".git" and e.at != ".git": repos.push(path.dir(e.at))
+  var changed_repos: Set[Str] = {}
+  var matter: [Str] = []
+  for e in w.seen:
+    var top = e.at + ""
+    while top != "" and top != "." and top not in tops: top = path.dir(top)
+    if top == "" or top == ".": continue
+    tops[top] += e.own
+    if not e.fresh or e.kind != 'f' or covered(e.at, a.drops): continue
+    var nested = false
+    for x in repos:
+      if sys.inside(e.at, x):
+        nested = true
+        changed_repos.add(x)
+    if nested: continue
+    let name = path.base(e.at)
+    # The nearest folder with a known name says who writes there. Right in the top of any such folder a person's
+    # file is still noticed (target/plan.md).
+    var o = rules.origin(e.at, c)
+    if o == rules.Unknown: o = rules.origin(top, c)
+    match o:
+      rules.Made:
+        if not (path.dir(e.at) == top and rules.handmade(name)): continue
+      rules.Mixed:
+        if not rules.handmade(name): continue
+      rules.Unknown:
+        if rules.junk(name): continue
+    if sys.equal_files(ffi, path.join(source, e.at), path.join(at, e.at)): continue
+    matter.push(e.at + "")
+  if matter.len > 0: f.reasons.push("ignored files that may be somebody's work: {some(matter, 5)} (--drop PATH says that one may go)")
+  if changed_repos.len > 0:
+    var xs: [Str] = []
+    for x in changed_repos: xs.push(x + "")
+    f.reasons.push("repositories of their own in it: {some(xs, 4)} (--drop PATH)")
+  for top, own_bytes in tops:
+    let o = rules.origin(top, c)
+    if o != rules.Unknown and own_bytes > 0: f.outputs.push(Output(top + "", own_bytes))
+  f.outputs.sort(key: fn(x) => -x.own)
+  return true
+
+# ---- tree done ----
+
+fn remove(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, f: Folder, a: Ask) -> Str throws:
+  let at = f.tree.at
+  let admin = repo.admin(ffi, fs, at)?
+  let aside = path.join(path.dir(at), ".tree-{sys.own_pid(ffi)}-gone-" + path.base(at))
+  # First out of everybody's way, in one step; then looked at once more. What was written in between is seen now,
+  # and nothing new can be: nobody knows the new name.
+  sys.move_path(ffi, at, aside)?
+  let again = judge(ffi, fs, r, f.tree, aside, a, sys.uses(ffi, true))
+  let note = path.join(admin, "gitdir")
+  if again.reasons.len > 0:
+    # Git notes now and then where it met a worktree last: it must mean the old place again.
+    fs.write(note, path.join(at, ".git") + "\n")?
+    match sys.move_path(ffi, aside, at):
+      ok: fine()
+      err(e): fail "something changed just now, and {at} is taken: the folder is whole, at {aside}"
+    fail "something changed just now, so it stays: " + "; ".join(again.reasons)
+  # The list of all commits this folder was ever at: some may be in no branch (amended, reset). Git keeps those
+  # itself for two weeks; with their numbers they can be found.
+  let log = fs.read(path.join(admin, "logs/HEAD")) else ""
+  if log != "":
+    let kept = path.join(r.common, "tree-done")
+    fs.mkdir(kept)?
+    let t = int(os.time())
+    fs.write(path.join(kept, "{path.base(at)}-{t}.log"), log)?
+  # Git removes the folder under its new name: whatever somebody makes at the old one meanwhile is theirs.
+  fs.write(note, path.join(aside, ".git") + "\n")?
+  sys.git(ffi, r.trees[0].at, ["worktree", "remove", "--force", aside])?
+  sys.remove_all(ffi, aside)?
+  return aside
+
+# A worktree whose making was cut off holds nothing but what tree new put there.
+fn unfinished(ffi: Ffi, t: repo.Tree) -> Bool:
+  let l = t.lock else return false
+  if not l.startswith("tree: being made by "): return false
+  let pid = int(l[20..]) else return false
+  if sys.alive(ffi, pid): return false
+  if t.gone: return true
+  let names = sys.unlist(sys.names_in(ffi, t.at) else "?")
+  return names.len == 0 or (names.len == 1 and names[0] == "f.git")
+
+fn clean_unfinished(ffi: Ffi, r: repo.Repo, t: repo.Tree) throws:
+  let l = t.lock else ""
+  let pid = l[20..]
+  let up = path.dir(t.at)
+  for x in ["", ".claimed"]: sys.sweep(ffi, path.join(up, ".tree-{pid}-" + path.base(t.at) + x))
+  sys.git(ffi, r.trees[0].at, ["worktree", "unlock", t.at])?
+  sys.git(ffi, r.trees[0].at, ["worktree", "remove", "--force", t.at])?

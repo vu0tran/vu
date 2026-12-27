@@ -1,0 +1,21 @@
+name: tree
+on:
+  pull_request:
+    paths: ['tree/**', '.github/workflows/tree.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: build
+        run: ./vu build tree/tree.vu -o tree/tree
+      - name: test
+        run: python3 tree/tests/test.py tree/tree

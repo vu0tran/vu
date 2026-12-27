@@ -1,0 +1,169 @@
+# What comes along into a new worktree and what doesn't, and what may be thrown away in a finished one.
+import path
+import sys
+
+# The optional file in the project's top folder. A line is a word and a path from the top folder:
+#   leave PATH    don't bring it
+#   bring PATH    bring it, though it lies in something left out, or looks like a secret
+#   share PATH    don't clone it: a link to the source's own (huge data that is only read)
+#   paths PATH    texts in it name the source's folder: rewrite them for the new one
+#   output PATH   made by builds: may go when the worktree is finished
+const FILE = ".treeconfig"
+
+type Config:
+  leave, bring, share, paths, output: [Str]
+  text: Str
+
+fn config(fs: Fs, source: Str) -> Config throws:
+  var c = Config([], [], [], [], [], "")
+  c.text = fs.read(path.join(source, FILE)) else ""
+  var n = 0
+  for raw in c.text.split("\n"):
+    n += 1
+    let line = raw.strip()
+    if line == "" or line[0] == '#': continue
+    let k = line.find(" ")
+    if k < 0: fail "{FILE}, line {n}: a word and a path are needed"
+    let p = path.clean(line[k + 1..].strip())
+    if path.is_abs(p) or p == "." or p == ".." or p.startswith("../"): fail "{FILE}, line {n}: {p} isn't a path inside the project"
+    match line[..k]:
+      "leave": c.leave.push(p)
+      "bring": c.bring.push(p)
+      "share": c.share.push(p)
+      "paths": c.paths.push(p)
+      "output": c.output.push(p)
+      _: fail "{FILE}, line {n}: only leave, bring, share, paths and output are known"
+  return c
+
+const SECRET_NAMES = [".env", ".envrc", ".netrc", ".npmrc", ".pypirc", ".pgpass", ".htpasswd", ".aws", ".ssh", ".gnupg", ".secrets", "secrets", "credentials", "credentials.json", "secrets.json", "secrets.yml", "secrets.yaml", "secrets.toml", "master.key", "token.json"]
+const SECRET_STARTS = [".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "service-account", "client_secret"]
+const SECRET_ENDS = [".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".tfstate", ".tfvars", ".mobileprovision"]
+const HARMLESS_ENDS = [".example", ".sample", ".template", ".dist", ".defaults", ".pub"]
+# Whole packages of others: keys in there are test data, and a build breaks without them.
+const PACKAGES = ["node_modules", "site-packages", "vendor", "target", ".pnpm", ".yarn", "Pods", ".venv", "venv", "deps", ".cargo", ".gradle"]
+
+fn secret(name: Str) -> Bool:
+  let n = name.lower()
+  for e in HARMLESS_ENDS:
+    if n.endswith(e): return false
+  if n in SECRET_NAMES: return true
+  for s in SECRET_STARTS:
+    if n.startswith(s): return true
+  for e in SECRET_ENDS:
+    if n.endswith(e): return true
+  return false
+
+# The same as names to ask a walk for.
+fn secret_asks() -> [Str]:
+  var out: [Str] = []
+  for x in SECRET_NAMES: out.push(x + "")
+  for x in SECRET_STARTS: out.push(x + "*")
+  for x in SECRET_ENDS: out.push("*" + x)
+  return out
+
+fn in_packages(p: Str) -> Bool:
+  for part in p.split("/"):
+    if part in PACKAGES: return true
+  return false
+
+# Folders only tools write, whatever the language.
+const MADE = ["node_modules", "bower_components", "target", ".next", ".nuxt", ".output", ".svelte-kit", ".astro", ".turbo", ".parcel-cache", ".vite", ".angular", "__pycache__", ".venv", "venv", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".hypothesis", ".eggs", ".gradle", ".build", "DerivedData", "Pods", ".dart_tool", "_build", "deps", ".elixir_ls", "zig-cache", ".zig-cache", "zig-out", ".stack-work", "dist-newstyle", ".bundle", "CMakeFiles", ".ccls-cache", ".clangd", ".nyc_output"]
+# Folders where tools write, and people too now and then.
+const MIXED = ["build", "out", "dist", "bin", "obj", "tmp", "temp", "log", "logs", "coverage", ".cache", "cache", "Debug", "Release", "generated"]
+const HANDMADE_ENDS = [".md", ".patch", ".diff", ".org", ".rst", ".ipynb", ".sql", ".sh", ".py", ".bundle", ".docx", ".xlsx", ".pages", ".numbers", ".key", ".psd", ".fig", ".sketch", ".txt", ".swift", ".rs", ".go", ".vu"]
+const JUNK_ENDS = [".pyc", ".pyo", ".o", ".obj", ".log", ".tsbuildinfo", ".swp", ".swo", ".pid", ".tmp", ".DS_Store", ".class", ".d", ".gcda", ".gcno"]
+const JUNK_NAMES = [".DS_Store", "Thumbs.db", ".eslintcache", ".stylelintcache", ".coverage", ".localized"]
+
+type Origin:
+  Made                # only tools write there
+  Mixed               # tools, mostly
+  Unknown             # perhaps a person
+
+fn origin(p: Str, c: Config) -> Origin:
+  for o in c.output:
+    if sys.inside(p, o): return Made
+  if path.base(p) in MADE: return Made
+  for part in p.split("/"):
+    if part in MADE: return Made
+  if path.base(p) in MIXED: return Mixed
+  return Unknown
+
+fn junk(name: Str) -> Bool:
+  if name in JUNK_NAMES: return true
+  for e in JUNK_ENDS:
+    if name.endswith(e): return true
+  return false
+
+fn handmade(name: Str) -> Bool:
+  for e in HANDMADE_ENDS:
+    if name.endswith(e): return true
+  return secret(name)
+
+# What isn't worth bringing: it belongs to a program that runs in the source.
+fn passing(name: Str) -> Bool:
+  return name.endswith(".pid") or name.endswith(".sock") or name.endswith(".swp") or name.endswith(".swo") or name == ".DS_Store"
+
+type Left:
+  at: Str
+  why: Str
+
+# Which paths come along. A path has the nearest answer above it; `through` are the folders that
+# hold an answer further down and so can't be cloned in one piece.
+type Plan:
+  answer: {Str: Bool}
+  through: Set[Str]
+  toward: Set[Str]    # those on the way to something that is wanted
+  left: [Left]        # what is left out, with the reason
+  links: [Str]        # shared: a link in place of a clone
+
+fn plan() -> Plan:
+  return Plan({}, {}, {}, [], [])
+
+fn say(var p: Plan, at: Str, want: Bool):
+  p.answer[at] = want
+  var up = path.dir(at)
+  while up != "" and up != ".":
+    p.through.add(up)
+    if want: p.toward.add(up)
+    up = path.dir(up)
+
+fn leave(var p: Plan, at: Str, why: Str):
+  if at in p.answer: return
+  say(&p, at, false)
+  p.left.push(Left(at + "", why + ""))
+
+fn wanted(p: Plan, at: Str) -> Bool:
+  var up = at + ""
+  while up != "" and up != ".":
+    if up in p.answer: return p.answer[up]
+    up = path.dir(up)
+  return true
+
+# From what git says of the source: files it doesn't know are somebody's unsaved work and stay there.
+fn from_status(status: Str, source: Str, trees: [Str], subs: [Str], c: Config, secrets: Bool) -> Plan:
+  var p = plan()
+  # The project's own words first: the first answer for a path counts.
+  for x in c.share:
+    say(&p, x, false)
+    p.links.push(x + "")
+  for x in c.bring: say(&p, x, true)
+  for x in c.leave: leave(&p, x, "the project says so")
+  for t in trees:
+    if t != source and sys.inside(t, source): leave(&p, t[source.len + 1..], "another worktree")
+  for s in subs: leave(&p, s, "a submodule: git submodule update --init")
+  var ignored: [Str] = []
+  for line in status.split("\0"):
+    if line.len < 4: continue
+    let at = line[3..].rstrip("/")
+    if line.startswith("!! "): ignored.push(at)
+    elif line.startswith("?? "): leave(&p, at, "not saved in git")
+    elif line[0] == 'A' or line[1] == 'A' or line[0] == 'U' or line[1] == 'U': leave(&p, at, "not committed yet")
+  for at in ignored:
+    let name = path.base(at)
+    if at in p.answer: continue
+    if not secrets and secret(name): leave(&p, at, SECRET)
+    elif passing(name): say(&p, at, false)
+    else: p.answer[at] = wanted(p, path.dir(at))
+  return p
+
+const SECRET = "may hold secrets"

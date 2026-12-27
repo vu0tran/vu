@@ -1,0 +1,152 @@
+# Git's index: which files of a cloned folder are the ones git means, proven without reading them.
+#
+# The source folder's index says of each file which contents it had and what lstat said then. If lstat says the
+# same now (after the clone was made), and the clone has the same size and time, then the clone holds those contents.
+# Such files get the clone's own numbers in the new index; all others get none, so git writes them again.
+# That is git's own rule, with its two traps: a file changed in the very moment the index was written ("racily
+# clean") is not trusted, and flags that tell git not to look (assume-unchanged, skip-worktree) count as unknown.
+import sys
+
+type Entry:
+  at: Int             # where its numbers begin
+  flags: Int
+  name: Str
+
+type Index:
+  entries: [Entry]
+  whole: Bool         # false: a split index, whose other half lies elsewhere
+
+const FIXED = 40      # ten numbers of 4 bytes before the name of the contents
+
+fn read(s: Str, hash: Int) -> Index throws:
+  if s.len < 12 + hash or s[..4] != "DIRC": fail "not an index of git"
+  let version = s.read_be(4, 4)
+  let n = s.read_be(8, 4)
+  if version < 2 or version > 4: fail "an index of version {version}"
+  var out: [Entry] = []
+  out.reserve(n)
+  var p = 12
+  let end = s.len - hash
+  var before = ""
+  for i in 0..n:
+    let start = p
+    if p + FIXED + hash + 2 > end: fail "the index ends too soon"
+    p += FIXED + hash
+    var flags = s.read_be(p, 2)
+    p += 2
+    if flags & 0x4000 != 0:
+      if version < 3 or p + 2 > end: fail "an index of a kind unknown here"
+      flags = flags | (s.read_be(p, 2) << 16)
+      p += 2
+    var name = ""
+    if version == 4:
+      var c = int(s[p])
+      p += 1
+      var cut = c & 127
+      while c & 128 != 0:
+        if p >= end: fail "the index ends too soon"
+        c = int(s[p])
+        p += 1
+        cut = ((cut + 1) << 7) + (c & 127)
+      let z = s.find("\0", p)
+      if z < 0 or z > end or cut > before.len: fail "the index is damaged"
+      name = before[..before.len - cut] + s[p..z]
+      p = z + 1
+      before = name + ""
+    else:
+      let z = s.find("\0", p)
+      if z < 0 or z > end: fail "the index is damaged"
+      name = s[p..z]
+      p = start + (z - start + 8) / 8 * 8
+    out.push(Entry(start, flags, name))
+  var whole = true
+  while p + 8 <= end:
+    if s[p..p + 4] == "link": whole = false
+    p += 8 + s.read_be(p + 4, 4)
+  return Index(out, whole)
+
+fn mode(s: Str, e: Entry) -> Int:
+  return s.read_be(e.at + 24, 4)
+
+fn stage(e: Entry) -> Int:
+  return (e.flags >> 12) & 3
+
+# Every name, and the submodules among them.
+fn names(x: Index) -> [Str]:
+  return [e.name for e in x.entries]
+
+fn submodules(s: Str, x: Index) -> [Str]:
+  return [e.name for e in x.entries if mode(s, e) == 0xE000]
+
+fn put32(var b: [Byte], at: Int, v: Int):
+  b[at] = byte((v >> 24) & 255)
+  b[at + 1] = byte((v >> 16) & 255)
+  b[at + 2] = byte((v >> 8) & 255)
+  b[at + 3] = byte(v & 255)
+
+fn low(n: Int) -> Int:
+  return n & 0xFFFFFFFF
+
+# Whether the source's index entry at p was written from the file that s (ten numbers of lstat, from i on) describes.
+fn fits(text: Str, p: Int, s: [Int], i: Int, written: Int) -> Bool:
+  if s[i + sys.THERE] == 0: return false
+  if text.read_be(p, 4) != low(s[i + sys.CTIME]) or text.read_be(p + 4, 4) != low(s[i + sys.CTIME + 1]): return false
+  if text.read_be(p + 8, 4) != low(s[i + sys.MTIME]) or text.read_be(p + 12, 4) != low(s[i + sys.MTIME + 1]): return false
+  if text.read_be(p + 20, 4) != low(s[i + sys.INODE]) or text.read_be(p + 36, 4) != low(s[i + sys.SIZE]): return false
+  if text.read_be(p + 28, 4) != low(s[i + sys.OWNER] >> 32) or text.read_be(p + 32, 4) != low(s[i + sys.OWNER]): return false
+  let link = text.read_be(p + 24, 4) == 0xA000
+  if link != (s[i + sys.MODE] & 0xF000 == 0xA000): return false
+  if not link and (s[i + sys.MODE] & 0x40 != 0) != (text.read_be(p + 24, 4) & 0x40 != 0): return false
+  return s[i + sys.MTIME] * sys.SECOND + s[i + sys.MTIME + 1] < written
+
+type Proven:
+  text: Str           # the new index
+  kept: Int           # files that needn't be written
+  asked: Int          # files in it
+
+# `fresh` is an index git just made of a commit (it says nothing of files yet); `old` the source's, written at
+# `written` (ns). Fills in what is proven for the clone of `source` in `body`.
+fn prove(ffi: Ffi, fresh: Str, old: Str, written: Int, hash: Int, source: Str, body: Str) -> Proven throws:
+  let a = read(fresh, hash)?
+  let b = read(old, hash)?
+  if not b.whole: return Proven(fresh + "", 0, a.entries.len)
+  var paths: [Str] = []
+  var into: [Int] = []
+  var had: [Int] = []
+  var j = 0
+  for e in a.entries:
+    while j < b.entries.len and b.entries[j].name < e.name: j += 1
+    if j == b.entries.len: break
+    let o = b.entries[j].at
+    if b.entries[j].name != e.name or stage(b.entries[j]) != 0: continue
+    if b.entries[j].flags & 0x8000 != 0 or b.entries[j].flags >> 16 != 0: continue
+    if fresh[e.at + 24..e.at + 28] != old[o + 24..o + 28] or fresh[e.at + FIXED..e.at + FIXED + hash] != old[o + FIXED..o + FIXED + hash]: continue
+    if mode(fresh, e) == 0xE000: continue
+    paths.push(e.name)
+    into.push(e.at)
+    had.push(o)
+  # The source after the clone: a file changed while it was cloned doesn't fit any more.
+  let s = sys.stats(ffi, source, paths)
+  let c = sys.stats(ffi, body, paths)
+  var out = bytes(fresh)
+  var kept = 0
+  for k in 0..paths.len:
+    let i = k * sys.STATS
+    if not fits(old, had[k], s, i, written): continue
+    if c[i] == 0 or c[i + sys.SIZE] != s[i + sys.SIZE] or c[i + sys.MODE] != s[i + sys.MODE]: continue
+    if c[i + sys.MTIME] != s[i + sys.MTIME] or c[i + sys.MTIME + 1] != s[i + sys.MTIME + 1]: continue
+    let p = into[k]
+    put32(&out, p, c[i + sys.CTIME])
+    put32(&out, p + 4, c[i + sys.CTIME + 1])
+    put32(&out, p + 8, c[i + sys.MTIME])
+    put32(&out, p + 12, c[i + sys.MTIME + 1])
+    put32(&out, p + 16, c[i + sys.DEVICE])
+    put32(&out, p + 20, c[i + sys.INODE])
+    put32(&out, p + 28, c[i + sys.OWNER] >> 32)
+    put32(&out, p + 32, c[i + sys.OWNER])
+    put32(&out, p + 36, c[i + sys.SIZE])
+    kept += 1
+  out.truncate(out.len - hash)
+  let text = out.take_str()
+  let sum = sha1(text) if hash == 20 else sha256(text)
+  return Proven(text + sum, kept, a.entries.len)
