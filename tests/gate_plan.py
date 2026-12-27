@@ -12,8 +12,8 @@ Which suites (test-impact selection, conservative: anything it can't place runs 
   - compiler/x64/, the experimental direct backend: no suite. None builds it, and it is no part of vuc: its
     own workflow (direct-arm.yml) tests it on Linux x86-64, Linux ARM64 and macOS;
   - anything else (compiler/, std/, lib/, tools/, the vu script, tests/gate.sh, the workflows): every suite.
---light (a pull request, and a merge to main): a change to the compiler's or std/'s Vu source alone leaves the
-suites of LATER to the scheduled run of everything on main, at most two hours after the merge. They build and
+--light (a pull request): a change to the compiler's or std/'s Vu source alone leaves the
+suites of LATER to the whole gate that the merge asks for on main (gate.yml). They build and
 run again, in other ways, the programs that run_targeted.sh has. A change to the runtime (compiler/rt/) keeps
 the threads' and WebAssembly's.
 --targeted SHARE: only that part (0 to 1) of the targeted tests will run (tools/changed_tests.py), so
@@ -75,7 +75,7 @@ APPS = {"golint", "ts", "char", "examples", "mcp", "bench", "eval", "knip", "jq"
         "packaging", "ilse-tripo"}
 
 
-# left to the scheduled run on main when a pull request changes only the compiler's or std/'s Vu source
+# left to the whole gate on main when a pull request changes only the compiler's or std/'s Vu source
 LATER = {"run_split.sh", "run_differential.sh", "run_mt.sh", "run_wasm.sh"}
 RUNTIME = {"run_mt.sh", "run_wasm.sh"}   # (of those, what a change to the runtime keeps)
 SOURCE = re.compile(r"^(compiler/[A-Za-z0-9_]+\.vu|compiler/vuc_seed(_tail)?\.[ch]|compiler/rt/[^/]+|std/.*\.vu)$")

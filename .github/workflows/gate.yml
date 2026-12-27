@@ -5,24 +5,29 @@
 #          on main what its pull request's gate tested): then nothing more runs. Otherwise
 #          tests/gate_plan.py: which suites the change needs (all of them on main and when run by hand),
 #          and how to split them, sharded suites included, into parts of about the same length. A pull
-#          request (and a merge, when its pull request's gate ran on other files) runs less: a change to the
+#          request runs less: a change to the
 #          compiler's Vu source leaves the suites that repeat run_targeted.sh's programs in other ways to the
-#          scheduled run, and of the targeted tests runs those whose C it changes (tools/changed_tests.py).
+#          whole gate after the merge, and of the targeted tests runs those whose C it changes (tools/changed_tests.py).
 #          "gh workflow run gate.yml --ref BRANCH" runs every suite on a branch before it's merged. And the
 #          compiler, built once for all the parts when no earlier run built it from this seed
 #   part   one runner per part: GATE_SUITES="..." tests/gate.sh, every tool installed, so a suite that
 #          skips itself fails (GATE_NO_SKIPS=1)
 #   gate   one check to require: passed if every part passed
-# Every two hours, if main's files have changed since, the whole gate runs on them: every suite, and it fills
+#   whole  a merge to main runs nothing itself: it asks for the whole gate on main, in a run of its own that no
+#          later merge stops. One runs at a time and one waits, for the newest merge. Nothing is asked for when
+#          a whole gate has passed on these files, or when the merge can't affect any suite
+# The whole gate on main runs every suite, and it fills
 # the stores of built binaries that pull requests start from.
 # Runner size: `runner` (workflow_dispatch) picks a larger runner if the account has one (see the PR that
 # added this: a larger runner needs a paid plan and a runner group set up under the account's settings).
 name: gate
 concurrency:
-  # (the scheduled run is on main too, and a merge mustn't stop it)
-  group: gate-${{ github.ref }}${{ github.event_name == 'schedule' && '-stores' || '' }}
-  # (nor may the next scheduled run stop it: it's the only one that runs everything)
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  # (the whole gates on main have a group of their own, and a merge mustn't stop one. The schedule only makes
+  # up for one that wasn't asked for: GitHub hadn't started it once in its first 6 hours)
+  # (and one run by hand on main is the whole gate a merge asked for: the "whole" job)
+  group: gate-${{ github.ref }}${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '-stores' || '' }}
+  # (nor may the next of those stop it: they're the only ones that run everything)
+  cancel-in-progress: ${{ !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
 on:
   push:
     branches: [main]
@@ -56,6 +61,7 @@ jobs:
       base: ${{ steps.seen.outputs.base }}
       scope: ${{ steps.plan.outputs.scope }}
       light: ${{ steps.seen.outputs.light }}
+      whole: ${{ steps.whole.outputs.whole }}
       targeted: ${{ steps.changed.outputs.names }}
     steps:
       - uses: actions/checkout@v5
@@ -76,7 +82,8 @@ jobs:
           base=""
           if git rev-parse -q --verify 'HEAD^2' >/dev/null; then base=$(git rev-parse 'HEAD^1^{tree}'); fi
           case "${{ github.event_name }}" in
-            push|pull_request) a=$(python3 tests/gate_seen.py --light "$tree" $base) || a="no: gate_seen.py failed" ;;
+            pull_request) a=$(python3 tests/gate_seen.py --light "$tree" $base) || a="no: gate_seen.py failed" ;;
+            push) a=$(python3 tests/gate_seen.py "$tree" $base) || a="no: gate_seen.py failed" ;;
             schedule) a=$(python3 tests/gate_seen.py --stores "$tree") || a="no: gate_seen.py failed" ;;
             *) a="no: started by hand" ;;
           esac
@@ -84,13 +91,25 @@ jobs:
           case "$a" in "yes: "*|"light: "*) d=true ;; *) d=false ;; esac
           case "$a" in "light: "*) echo "light=true" >> "$GITHUB_OUTPUT" ;; esac
           { echo "done=$d"; echo "tree=$tree"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
+      # (every suite the merge can affect, those a pull request leaves out too. A push that isn't one merge has
+      # no such base: always)
+      - name: Whether main needs a whole gate
+        if: github.event_name == 'push' && steps.seen.outputs.done != 'true'
+        id: whole
+        run: |
+          w=true
+          if git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+            n=$(python3 tests/gate_plan.py --base HEAD^1 --json) || n=unknown
+            [ "$n" != '{"include": []}' ] || w=false
+          fi
+          echo "a whole gate: $w" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "whole=$w" >> "$GITHUB_OUTPUT"
       # What the change is from, and whether it's one a pull request runs less for (gate_plan.py --light)
       - id: what
-        if: steps.seen.outputs.done != 'true'
+        if: steps.seen.outputs.done != 'true' && github.event_name != 'push'
         run: |
           python3 tests/test_gate_plan.py
           if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }} --light"
-          elif [ "${{ github.event_name }}" = push ] && git rev-parse -q --verify 'HEAD^2' >/dev/null; then sel="--base HEAD^1 --light"
           elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
           else sel="--all"; fi
           # (run_arm64.sh runs the targeted tests for ARM64 under qemu: CI's ci.yml runs them on ARM64
@@ -100,7 +119,7 @@ jobs:
       # The compiler, once: every part of a run with a new seed built the same one (24 of the 301
       # job-minutes of run 52031505864). A part whose runner has another image still builds its own.
       - name: Whether an earlier run built the compiler from this seed
-        if: steps.seen.outputs.done != 'true' && (!inputs.runner || inputs.runner == 'ubuntu-24.04')
+        if: steps.seen.outputs.done != 'true' && github.event_name != 'push' && (!inputs.runner || inputs.runner == 'ubuntu-24.04')
         id: compiler
         continue-on-error: true
         uses: actions/cache/restore@v4
@@ -143,7 +162,7 @@ jobs:
           if [ $((n * 2)) -gt "$all" ]; then echo "most of them: all run"; exit 0; fi
           { echo "share=$(awk -v n="$n" -v a="$all" 'BEGIN{printf "%.4f", n / a}')"; echo "names=$(tr '\n' ' ' < "$RUNNER_TEMP/changed")"; } >> "$GITHUB_OUTPUT"
       - id: plan
-        if: steps.seen.outputs.done != 'true'
+        if: steps.seen.outputs.done != 'true' && github.event_name != 'push'
         env:
           SEL: ${{ steps.what.outputs.sel }}
           SHARE: ${{ steps.changed.outcome == 'success' && steps.changed.outputs.share || '' }}
@@ -163,7 +182,7 @@ jobs:
 
   part:
     needs: plan
-    if: needs.plan.outputs.done != 'true'
+    if: needs.plan.outputs.done != 'true' && github.event_name != 'push'
     name: part ${{ matrix.part }} (~${{ matrix.est }} s)
     strategy:
       fail-fast: false
@@ -310,6 +329,18 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  whole:
+    needs: plan
+    if: github.event_name == 'push' && needs.plan.outputs.whole == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Ask for the whole gate on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run gate.yml --repo "$GITHUB_REPOSITORY" --ref main
+
   gate:
     needs: [plan, part]
     if: always()
@@ -326,6 +357,8 @@ jobs:
           echo "plan: ${{ needs.plan.result }}, parts: ${{ needs.part.result }}, already passed: ${DONE:-false}"
           if [ "${{ needs.plan.result }}" = success ] && [ "$DONE" = true ] && [ "${{ needs.part.result }}" = skipped ]; then
             echo "GATE PASSED (these files already had)"
+          elif [ "${{ needs.plan.result }}" = success ] && [ "${{ github.event_name }}" = push ] && [ "${{ needs.part.result }}" = skipped ]; then
+            echo "nothing run here (a whole gate asked for: ${{ needs.plan.outputs.whole }})"; exit 0
           elif [ "${{ needs.plan.result }}" = success ] && [ "${{ needs.part.result }}" = success ]; then echo "GATE PASSED"
           else echo "GATE FAILED"; exit 1; fi
           # What this run can say about its files (gate_seen.py). Only for the runners every run uses, and
