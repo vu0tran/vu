@@ -610,8 +610,11 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       elif op == "cmpb": size = 1
       compare(&l, a, b, size)
     "test":
-      let w = width(l, a)
-      if w == 8: put(&l, "tst {xreg(l, a)},{xreg(l, b)}")
+      let w = width(l, a) if is_reg(l, a) else width(l, b)
+      if a[0] == '$':
+        if not mask(num(a[1..a.len])): panic("arm64: test {a}")
+        put(&l, "tst {xreg(l, b)},#{a[1..a.len]}")
+      elif w == 8: put(&l, "tst {xreg(l, a)},{xreg(l, b)}")
       elif w == 4: put(&l, "tst {wreg(l, a)},{wreg(l, b)}")
       else: put(&l, "tst {wreg(l, a)},#255")
       l.flags = ""
