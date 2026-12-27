@@ -46,6 +46,17 @@ With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the tw
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
 
+## The direct backend: connections, closed when their owner ends
+
+Net without TLS: listen, accept, connect, recv, send, resolve, peer, port, `net.readable` in a select. A connection
+or a listener, also one in a field of a struct, closes where its owner ends: at a block's end, a return, a failure,
+an assignment. The checker says where one moves (its own move_place), so the two can't disagree on it. Where the
+backend can't be sure that exactly one place closes it, it refuses: in lists, maps, channels, enums, closures and
+generic functions. fs.rename() is new too.
+
+- **A silent wrong answer, mended**: `[Like()] * 3`, of a plain struct, held the same struct three times: a change to
+  one was seen in all, and overwriting one freed what the others still used. fuzz.py makes such lists now.
+
 ## The direct backend: nested functions, Memo, SharedMap, channels' handles
 
 Of the repository's tests (`sweep.py tests`, on an M-series Mac, both ways to an object file compared) 2,257 of 2,296

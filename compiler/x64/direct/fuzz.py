@@ -207,6 +207,8 @@ class Gen:
         if t == "Row": return self.row()
         if t == "In": return f"mkin(({self.int(1)}) & 31)"
         if t == "S": return f"mk(({self.int(1)}) & 31)"
+        if t in ("[Int]", "[Row]") and self.r.random() < .15:
+            return f"[{self.int(1) if t == '[Int]' else self.row()}] * {self.r.randint(2, 4)}"
         if t == "[Int]":
             c = self.call("[Int]", pure=True) if self.r.random() < .3 else None
             return c or "[" + ", ".join(self.int(1) for _ in range(self.r.randint(2, 5))) + "]"
