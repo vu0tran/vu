@@ -500,7 +500,7 @@ on a wrong suppressions path) are there too; they are not counted as findings.
 
 ## `if x.f in m: ... m[x.f]` with an Int32 field was always false
 
-Found while building a browser in Vu. When the block after `if k in m` only indexes `m` with that same
+Found in a large program. When the block after `if k in m` only indexes `m` with that same
 key, the test and the index share one lookup (`in_fusion`, `if_chain`). For a key that is an `Int32`
 struct field, that lookup was given the field's own address, which it read as an 8-byte Int: a key
 made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
@@ -1039,8 +1039,7 @@ so that never depends on how they're listed. With the check that every mention i
 fail under ASan (heap-use-after-free), so they do test it.
 ## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
 
-A project embedding Vu in a macOS app (a browser's document library, 8,000 lines of CSS and layout
-code among others, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
+A project embedding Vu in a macOS app (a large library, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
 shared library nobody used (22 s), and then a C adapter that included the C compiled all of it again
 (21 s). Libraries were always one C file; now they're built in parts as programs are, and:
 
@@ -1052,9 +1051,8 @@ shared library nobody used (22 s), and then a C adapter that included the C comp
 
 That library, M-series Mac, 10 cores: 43 s -> 9.5 s from nothing, 1.8 s for the first edit of a
 function, 0.5 s for the next ones, 0.5 s with nothing changed, 5-7 s for an edit to the glue
-(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A parse, style and layout benchmark on it:
-3.82G -> 3.55G instructions (7% fewer), the same output; the browser's document, CSSOM, canvas and
-collection tests and its 1,973 HTML parsing cases pass with both. The object is bigger (each part has its
+(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A benchmark on it:
+3.82G -> 3.55G instructions (7% fewer), the same output; the project's own tests pass with both. The object is bigger (each part has its
 own copies of small functions): linked with `-dead_strip`, 2.28 MB against 2.26 MB.
 
 Attack rounds:
