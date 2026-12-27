@@ -1,6 +1,6 @@
 """How far the backend goes on programs nobody tuned it for: the repository's own tests and benchmarks.
 
-    sweep.py tests [PATTERN]    tests/targeted: each program's output, or that it stops, against its header
+    sweep.py tests [PATTERN]    tests/targeted and tests/modules: each program's output, or that it stops, against its header
     sweep.py bench [PATTERN]    every bench/ program dev.py doesn't have: output and speed against stock vuc
 
 A program is right, refused (the backend says what it can't do), or WRONG. Wrong ones are listed with
@@ -12,6 +12,8 @@ from pathlib import Path
 
 import dev
 
+def name(p): return p.name if p.parent.name == "targeted" else "modules/" + p.parent.name
+
 def run(exe, cwd, limit=20, args=()):
     env = {k: v for k, v in os.environ.items()}
     try: r = subprocess.run([exe, *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=limit, cwd=cwd, env=env)
@@ -22,8 +24,8 @@ def tests(pattern):
     emit, lib = dev.emitter(False), dev.runtime()
     if dev.ARM: dev.lowering()
     jobs = []
-    for p in sorted((dev.ROOT / "tests/targeted").glob("*.vu")):
-        if pattern and pattern not in p.name: continue
+    for p in [*sorted((dev.ROOT / "tests/targeted").glob("*.vu")), *sorted((dev.ROOT / "tests/modules").glob("*/main.vu"))]:
+        if pattern and pattern not in name(p): continue
         head = p.read_text(errors="replace").split("\n")[:4]
         given = next((line[7:].split() for line in head if line.startswith("# args:")), [])
         for line in head:
@@ -32,18 +34,18 @@ def tests(pattern):
     tmp = tempfile.TemporaryDirectory()
     def one(job):
         p, kind, text, given = job
-        exe = Path(tmp.name) / p.stem
+        exe = Path(tmp.name) / name(p).replace("/", "_")
         try: why = dev.build(emit, p, exe)
-        except subprocess.CalledProcessError as e: return "WRONG", p.name, "doesn't assemble or link"
-        except RuntimeError as e: return "refused", p.name, "front: " + str(e).split("\n")[0][-80:]
-        if why: return "refused", p.name, why
+        except subprocess.CalledProcessError as e: return "WRONG", name(p), "doesn't assemble or link"
+        except RuntimeError as e: return "refused", name(p), "front: " + str(e).split("\n")[0][-80:]
+        if why: return "refused", name(p), why
         with tempfile.TemporaryDirectory() as cwd: code, out = run(exe, cwd, args=given)
         exe.unlink()
         out = out.decode(errors="replace").replace("\0", "")   # (as the shell that runs them does)
         if kind == "panic":
-            return ("right", p.name, "") if code not in (0, "timeout") else ("WRONG", p.name, "ran on, exit %s, instead of: %s" % (code, text[:70]))
-        if code == 0 and out.rstrip("\n") == text.rstrip("\n"): return "right", p.name, ""
-        return "WRONG", p.name, "exit %s, want %r got %r" % (code, text[:90], out[:90])
+            return ("right", name(p), "") if code not in (0, "timeout") else ("WRONG", name(p), "ran on, exit %s, instead of: %s" % (code, text[:70]))
+        if code == 0 and out.rstrip("\n") == text.rstrip("\n"): return "right", name(p), ""
+        return "WRONG", name(p), "exit %s, want %r got %r" % (code, text[:90], out[:90])
     with ThreadPoolExecutor(int(os.environ.get("JOBS",0)) or len(dev.CORES)) as pool: rows = list(pool.map(one, jobs))
     n = collections.Counter(r[0] for r in rows)
     print("%d programs: %d right, %d refused, %d WRONG" % (len(rows), n["right"], n["refused"], n["WRONG"]))

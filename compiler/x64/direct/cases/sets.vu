@@ -1,0 +1,46 @@
+# Sets: literals, what's in them, the operators, loops, copies.
+type Id:
+  tags: Set[Str] = {}
+  seen: Set[Int]
+
+fn both(a, b: Set[Int]) -> Set[Int]: return a & b
+
+fn sum(s: Set[Int]) -> Int:
+  var t = 0
+  for x in s: t = t * 10 + x
+  return t
+
+fn main():
+  var a = {3, 1, 2}
+  let b = {2, 3, 4}
+  print("{a.len} {1 in a} {4 in a} {4 not in a}")
+  print("{sum(a | b)} {sum(a & b)} {sum(a - b)} {sum(b - a)} {sum(a ^ b)}")
+  print("{a.add(7)} {a.add(7)} {a.len} {a.remove(1)} {a.remove(1)} {a.len}")
+  a |= b
+  print("{sum(a)}")
+  a -= {3}
+  print("{sum(a)}")
+  a &= {2, 4, 9}
+  print("{sum(a)} {sum(both(a, b))}")
+  a ^= {9, 2}
+  print("{sum(a)}")
+  print("{({1, 2} == {2, 1})} {({1, 2} == {1, 3})} {({1} != {1, 2})}")
+  var words: Set[Str] = {"x"}
+  for w in "the cat and the dog and the bird".split(" "): words.add(w + "!")
+  words.add("x")
+  var line = ""
+  for w in words: line += w + " "
+  print("{line} {words.len} {"cat!" in words} {"cat" in words}")
+  let more = copy(words)
+  words.remove("x")
+  print("{more.len} {words.len} {"x" in more} {"x" in words}")
+  let l = words | {"new"}
+  print("{l.len} {"new" in l} {"the!" in l}")
+  var id = Id(seen: {5, 5, 6})
+  id.tags.add("a{1}")
+  id.tags |= {"b"}
+  print("{id.tags.len} {id.seen.len} {"a1" in id.tags}")
+  var many: Set[Int] = {}
+  for i in 0..1000: many.add(i * 7 % 613)
+  for i in 0..300: many.remove(i)
+  print("{many.len} {299 in many} {300 in many}")

@@ -1,0 +1,49 @@
+# x?.f and x?.f(y): fields and functions of what an optional holds, or nil.
+type In:
+  n: Int
+  s: Str
+  xs: [Int]
+  next: In? = nil
+type Out:
+  a: In? = nil
+  k: Int = 4
+interface Named:
+  fn named(s: Self) -> Str
+  fn add(var s: Self, n: Int) -> Int
+impl Named for In:
+  fn named(s: In) -> Str: return "in " + s.s
+  fn add(var s: In, n: Int) -> Int:
+    s.n += n
+    return s.n
+fn size(i: In) -> Int: return i.xs.len
+fn name(i: In) -> Str: return i.s + "!"
+fn renew(var i: In, n: Int): i = In(n, "new", [n])
+fn deeper(i: In) -> Str?: return i.next?.s
+fn go(var o: Out):
+  print("{o.a?.n else -1} {o.a?.s else "none"} {o.a?.size() else -2} {o.a?.name() else "-"}")
+  print("{o.a?.deeper() else "no next"} {o.a?.next?.n else -5} {o.a?.next?.name() else "nobody"}")
+  if x = o.a?.xs: print("{x.len}")
+  if x = o.a?.next: print(x.s)
+  o.a?.renew(6)
+  print("{o.a?.n else -1} {o.a?.size() else -2} {o.a?.next?.n else -5}")
+  let y = o.a?.s
+  print("{y == nil} {y else "nil"}")
+fn both(x: Named?, var y: Named?) -> Str:
+  var n = 0
+  if var q = y: n = q.add(3)
+  return (x?.named() else "nobody") + " {n} " + (y?.named() else "no one")
+fn main():
+  var none = Out()
+  go(&none)
+  var one = Out(In(1, "one", [1, 2]))
+  go(&one)
+  var two = Out(In(3, "two", [], In(4, "inner", [5, 6])))
+  go(&two)
+  var y: Named? = In(5, "y", [])
+  print(both(nil, &y))
+  print(both(In(1, "x", []), &y))
+  y = nil
+  print(both(nil, &y))
+  var xs: [In?] = [nil, In(7, "seven", [])]
+  for i in 0..2: xs[i]?.renew(9)
+  for x in xs: print(x?.s else "gone")
