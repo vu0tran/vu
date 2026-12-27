@@ -138,6 +138,36 @@ random programs (its own revision, both sides without this pass): of 60, 45 prin
 refused (`copy`), and 6 print something else. One cause found: `for var c in w.xs: c += 1` over a list
 of Ints doesn't change the list.
 
+### Under load: an in-memory web server
+
+`bench/kept/server/server.vu` on the branch `claude/kept-server`: orders in a list, one task that owns them,
+plain loops for every answer. I wrote it for this, so it shows what kept scans can do for a server that
+keeps its data in memory, not what servers in general gain: of 319 existing programs 14 hold a kept scan,
+and the servers' are over headers and streams too short to switch on. Requests a second, `VU_KEEP=off` and
+on, median of 4 (c8g.2xlarge, server on cores 0 to 3, wrk with 32 connections on 4 to 7):
+
+| orders | requests | off | on | |
+|---|---|---|---|---|
+| 1,000 | every kind | | | 0.95x to 1.02x |
+| 10,000 | one order / pay | 418,019 / 436,178 | 435,355 / 392,000 | 1.04x / **0.90x** |
+| 10,000 | dashboard, 10% / 50% writes | 25,414 / 29,575 | 397,712 / 375,694 | 15.7x / 12.7x |
+| 10,000 | late orders, 10% writes | 127,233 | 238,602 | 1.88x |
+| 10,000 | a customer / by region | 69,644 / 18,371 | 68,609 / 17,496 | 0.99x / 0.95x |
+| 10,000 | all mixed | 45,661 | 175,798 | 3.85x |
+| 100,000 | one order / pay | 395,717 / 453,774 | 412,766 / 397,210 | 1.04x / **0.88x** |
+| 100,000 | dashboard, 10% / 50% writes | 1,467 / 2,708 | 354,566 / 381,193 | 242x / 141x |
+| 100,000 | late orders, 10% writes | 7,182 | 91,962 | 12.8x |
+| 100,000 | a customer / by region | 5,895 / 2,018 | 5,783 / 1,791 | 0.98x / **0.89x** |
+| 100,000 | all mixed | 3,403 | 19,520 | 5.74x |
+
+Slower: writes by 10 to 12% (each marks its block), and the by-region map, a scan that isn't kept, by up to
+11%. 5,000 random requests got the same replies from both builds.
+
+**The latency isn't settled.** The 99th percentile passed 50 ms in 9 of 10 mixed runs at 100,000 orders with
+kept scans, and in none without; at 3,000 orders it was the other way round (none of 5, and 5 of 5). The
+cause was Vu's scheduler: a thread that always has a task ready never looked at its connections. PR #263
+fixes that; the same load with the fix hasn't been read yet.
+
 ## 5. Next, by expected worth
 
 1. **Structs rebuilt each pass** (the browser's plan, any batch program's intermediate lists): a
