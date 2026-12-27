@@ -1,0 +1,38 @@
+# attack: two generic functions of one shape, keep1 used with a split struct and keep2 not, pad placing their nodes on the same ids: keep2 returned a list the compiler had put on the stack for keep1 (0 0 0 for 7 2 3)
+# expect: output 4950 7 5 6 7 2 3 22 -1
+type P:
+  x: Float
+  y: Float
+  z: Float
+  w: Int
+
+fn keep1[T](xs: [T], k: Int) -> [Int]:
+  var a = [k, 2, 3]
+  var b = [k, 5, 6]
+  a[0] = xs.len + b[1]
+  return b
+
+fn keep2[T](xs: [T], k: Int) -> [Int]:
+  var a = [k, 2, 3]
+  var b = [k, 5, 6]
+  b[0] = xs.len + a[1]
+  return a
+
+fn pad[T](x: T, k: Int) -> Int:
+  return -k
+
+fn churn(n: Int) -> Int:
+  var t = [n, n * 2, n * 3, n * 4, n * 5, n * 6, n * 7, n * 8]
+  for i in 0..8: t[i] = t[(i + n) % 8] + 1
+  return t[n % 8]
+
+fn main():
+  var ps: [P] = []
+  for i in 0..100: ps.push(P(float(i), 1.0, 2.0, i))
+  var a = 0.0
+  for i in 0..ps.len: a += ps[i].x
+  let one = keep1(ps, 7)
+  let z = pad("q", 1)
+  let two = keep2(["a"], 7)
+  let c = churn(two.len)
+  print("{a} {one[0]} {one[1]} {one[2]} {two[0]} {two[1]} {two[2]} {c} {z}")

@@ -1,0 +1,29 @@
+# attack: an [Int] whose values fit fewer bytes, walked (for v in a) by a sum, a map, a filter and a nest, each calling a function with a loop: the list stays at 8 bytes so they can go to threads; one walked by a cheap sum stays narrow
+# expect: output 15086849 856 15152 44922855 1484836
+fn cost(k: Int) -> Int:
+  var h = k
+  for i in 0..300: h = (h * 31 + i) % 1000003
+  return h % 1000
+
+fn main():
+  # each walked by a loop worth threads: a sum, a map, a filter, a nest; and one cheap sum that stays narrow
+  var a: [Int] = []
+  var b: [Int] = []
+  var x = 99
+  for i in 0..30000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    a.push(x % 30000)
+    b.push(x % 100)
+  var t = 0
+  for v in a: t += cost(v + t % 1)
+  var out: [Int] = []
+  for v in a: out.push(cost(v))
+  var few: [Int] = []
+  for v in a:
+    if cost(v) > 500: few.push(v)
+  var u = 0
+  for r in 0..3:
+    for v in a: u += cost(v + r)
+  var w = 0
+  for v in b: w += v
+  print("{t} {out[7]} {few.len} {u} {w}")

@@ -81,7 +81,7 @@ fn t_steady(g: G, name: Str, names: [Str]) -> Str:
   if v >= 0:
     if t_vty(g, v) == "Int": return var_lv(g, v)
     return ""
-  if name in g.consts and g.consts[name] == "Int": return "C_" + name
+  if name in g.consts and g.consts[name] == "Int": return const_c(name)
   return ""
 
 fn find_str(xs: [Str], s: Str) -> Int:

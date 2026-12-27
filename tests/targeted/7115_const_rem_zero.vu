@@ -1,0 +1,7 @@
+# attack: a remainder by a const that is zero still stops
+# expect: panic 7115_const_rem_zero.vu:4
+const ZERO = 256 / 128 - 2
+const REM = 5 % ZERO
+
+fn main():
+  print("{REM}")

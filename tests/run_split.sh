@@ -58,7 +58,7 @@ export -f one; export VU RUNOPT SPLIT_LINES
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 allprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu)
 # (the blocks of checks after the programs: see chk_* below)
-blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt"
+blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt chk_busy chk_edit_header"
 # by measured time when tests/shard_times has the suite's (shard.py: the programs and the blocks dealt
 # together, the blocks being most of shard 1's time before), else every Nth of each
 if [ "$sn" != 1 ] && picked=$(printf '%s\n' $allprogs $blocks | python3 shard.py run_split.sh "$si" "$sn" 2>/dev/null); then
@@ -122,7 +122,14 @@ for m in ffi/*/main.vu; do
   case "$m" in *vips*) pkg-config --exists vips || continue;; esac
   d=$(dirname "$m")
   o1=$(cd "$d" && VU_SPLIT=off timeout 120 "$VU" run main.vu 2>&1); o2=$(cd "$d" && VU_SPLIT=always VU_SPLIT_LINES=40 timeout 120 "$VU" run main.vu 2>&1)
-  if [ "$o1" = "$o2" ] && [ "$o2" = "$want" ]; then nf=$((nf+1)); else badf="$badf $m: [$o1] [$o2]"; fi
+  # (two of them print whether the program keeps x28 (VU_FTL_X28, macOS on arm64) before what it computes.
+  # That choice rightly differs: 102's split build can't keep it, and 106's instruction that clears x28 is
+  # only in optimized code, which a split vu run isn't. Only that digit is left out, on all three sides;
+  # run_ffi.py checks the choice itself)
+  nomode=""
+  case "$m" in */102_x28_split_value/*) nomode='1s/^[01] /- /';; */106_x28_inline_branch/*) nomode='1s/^mode [01] /mode - /';; esac
+  c1=$(printf '%s\n' "$o1" | sed "$nomode"); c2=$(printf '%s\n' "$o2" | sed "$nomode"); cw=$(printf '%s\n' "$want" | sed "$nomode")
+  if [ "$c1" = "$c2" ] && [ "$c2" = "$cw" ]; then nf=$((nf+1)); else badf="$badf $m: [$o1] [$o2]"; fi
 done
 [ -z "$badf" ] && [ $nf -ge 10 ]; check "programs calling C print the same split and whole ($nf programs)" $? "$badf"
 }
@@ -278,6 +285,89 @@ if command -v clang >/dev/null; then
   pok=$?
   [ "$p1" = "23 3" ] && [ "$p2" = "23 3" ] && [ "$p3" = "24 3" ] && [ $pok -eq 0 ]; check "builds go without a precompiled header clang won't take, and make it again" $? "[$p1] [$p2] [$p3] pch remade: $pok"
 fi
+}
+
+# a build still running keeps the objects it needs (sp_busy)
+chk_busy() {
+# another build cleans the parts' folder while one is between compiling its parts and linking them (its
+# C compiler, a script named cc, waits at the link until told to go on): 1, builds of later versions of
+# the same program, past the number of objects the folder keeps; 2, a build of a new program, once the
+# first's stamp is over 10 minutes old (written here) and its source is gone; 3, the objects go in spite
+# of the build's mark: it compiles them again in a folder of its own
+local bz="$work/bz" i ok; mkdir -p "$bz"
+cat > "$bz/cc" <<'CC'
+#!/bin/bash
+c=0; o=0; for a in "$@"; do case "$a" in -c) c=1;; *.o) o=1;; esac; done
+if [ -n "$HOLD" ] && [ $c = 0 ] && [ $o = 1 ] && [ ! -e "$HOLD.go" ]; then
+  : > "$HOLD.held"; for i in $(seq 1200); do [ -e "$HOLD.go" ] && break; sleep 0.1; done
+fi
+exec /usr/bin/env clang "$@"
+CC
+chmod +x "$bz/cc"
+command -v clang >/dev/null || return
+version() { printf 'fn f(x: Int) -> Int:\n  return x * 7 + %s\n\nfn g(x: Int) -> Int:\n  return x + %s\n\nfn h(x: Int) -> Int:\n  return x - %s\n\nfn main():\n  print("{f(3)} {g(1)} {h(9)}")\n' $1 $1 $1 > "$2"; }
+bzb() { CC="$bz/cc" VU_SPLIT=always VU_SPLIT_LINES=4 VU_SPLIT_HOT=off "$VU" build "$@"; }
+held() { for i in $(seq 1200); do [ -e "$1.held" ] && return 0; sleep 0.1; done; return 1; }
+rm -rf "$XDG_CACHE_HOME/vu/parts"
+version 1 "$bz/a.vu"
+HOLD="$bz/h1" bzb "$bz/a.vu" -o "$bz/a1" 2> "$bz/e1" & local p=$!
+held "$bz/h1"; ok=$?
+for i in 2 3 4 5; do version $i "$bz/a.vu"; bzb "$bz/a.vu" -o "$bz/a2" 2>/dev/null || ok=1; done
+: > "$bz/h1.go"; wait $p; local rc=$?
+[ $ok -eq 0 ] && [ $rc -eq 0 ] && [ "$("$bz/a1")" = "22 2 8" ] && [ "$("$bz/a2")" = "26 6 4" ] && ! grep -q 'compiling again' "$bz/e1"
+check "a build links while later versions of its program are built" $? "ok=$ok rc=$rc $(head -c 400 "$bz/e1")"
+# (once it's over, the folder is cleaned again; a mark left by a build killed two days ago doesn't stop it)
+for i in "$XDG_CACHE_HOME"/vu/parts/*/; do printf '%s' "$(($(date +%s) - 172800))" > "${i}busy-old"; done
+for i in 6 7 8 9; do version $i "$bz/a.vu"; bzb "$bz/a.vu" -o "$bz/a2" 2>/dev/null; done
+i=$(ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep -c '\.o$')
+[ "$i" -le 16 ] && ! ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep -q '^busy-'; check "the parts' folder is cleaned after it" $? "$i objects, $(ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep -c '^busy-') marks"
+
+version 1 "$bz/b.vu"
+HOLD="$bz/h2" bzb "$bz/b.vu" -o "$bz/b1" 2> "$bz/e2" & p=$!
+held "$bz/h2"; ok=$?
+for i in "$XDG_CACHE_HOME"/vu/parts/*/info; do
+  grep -q '/b.vu$' "$i" && printf '%s\n%s' "$bz/b.vu" "$(($(date +%s) - 700))" > "$i.new" && mv "$i.new" "$i"
+done
+rm "$bz/b.vu"; version 1 "$bz/c.vu"; bzb "$bz/c.vu" -o "$bz/c1" 2>/dev/null || ok=1
+: > "$bz/h2.go"; wait $p; rc=$?
+[ $ok -eq 0 ] && [ $rc -eq 0 ] && [ "$("$bz/b1")" = "22 2 8" ] && ! grep -q 'compiling again' "$bz/e2"
+check "a build that takes over 10 minutes keeps its folder when another program's cleans the cache" $? "ok=$ok rc=$rc $(head -c 400 "$bz/e2")"
+
+version 1 "$bz/d.vu"
+HOLD="$bz/h3" bzb "$bz/d.vu" -o "$bz/d1" 2> "$bz/e3" & p=$!
+held "$bz/h3"; ok=$?
+rm -rf "$XDG_CACHE_HOME"/vu/parts/*
+: > "$bz/h3.go"; wait $p; rc=$?
+[ $ok -eq 0 ] && [ $rc -eq 0 ] && [ "$("$bz/d1")" = "22 2 8" ] && grep -q 'compiling again' "$bz/e3"
+check "a build whose objects are deleted makes them again" $? "ok=$ok rc=$rc $(head -c 400 "$bz/e3")"
+}
+
+# small edits that used to change the header every part compiles, and so compiled them all again
+chk_edit_header() {
+# 30 functions in parts of a few lines, using an Int const written as a sum. A line added above the const
+# (its operation held the line) and a small loop added to one function (each loop written out made consts
+# in the header, and renumbered the locals of those in every function after it): a few parts are compiled, not all
+local eh="$work/eh" i all n1 n2 o1 o2 o3; mkdir -p "$eh"
+{ echo '# first line'; echo 'const BASE = 1 << 10'; echo 'const STEP = BASE / 4 + 3'
+  for i in $(seq 30); do printf 'fn f%s(x: Int) -> Int:\n  var t = x\n  for a in 0..x %% 3 + 2:\n    for k in 0..3:\n      let u = k * STEP + a\n      t += u\n  return t %% 1000 + %s\n\n' $i $i; done
+  echo 'fn main():'; echo '  var t = 0'; for i in $(seq 30); do echo "  t += f$i(t)"; done; echo '  print("{t}")'; } > "$eh/m.vu"
+ehb() { VU_SPLIT=always VU_SPLIT_LINES=4 VU_SPLIT_HOT=off "$VU" build "$eh/m.vu" -o "$eh/m" 2> "$eh/err" && "$eh/m"; }
+# (the objects are named by what they are made from: those that weren't there are the parts compiled)
+objs() { ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep '\.o$' | sort; }
+rm -rf "$XDG_CACHE_HOME/vu/parts"
+o1=$(ehb); objs > "$eh/l1"; all=$(grep -c . "$eh/l1")
+edit "$eh/m.vu" "# first line" "# first line
+# and one more"
+o2=$(ehb); objs > "$eh/l2"; n1=$(comm -13 "$eh/l1" "$eh/l2" | grep -c .)
+edit "$eh/m.vu" "  return t % 1000 + 2" "  for a in 0..3:
+    for j in 0..4:
+      let w = j * a
+      t += w
+  return t % 1000 + 2"
+o3=$(ehb); objs > "$eh/l3"; n2=$(comm -13 "$eh/l2" "$eh/l3" | grep -c .)
+echo "a line above a const: $n1 of $all parts compiled again; a small loop more: $n2"
+[ "$o1" = 12990 ] && [ "$o2" = "$o1" ] && [ "$o3" = 14889 ] && [ $all -ge 10 ] && [ $n1 -le $((all / 3)) ] && [ $n2 -le $((all / 3)) ]
+check "a line above a const, and a small loop more in one function, compile few parts again" $? "[$o1] [$o2] [$o3] $n1 and $n2 of $all parts $(head -c 300 "$eh/err")"
 }
 
 for b in $mine; do

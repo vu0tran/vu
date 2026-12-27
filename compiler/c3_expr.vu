@@ -700,7 +700,7 @@ fn g_name(var g: G, e: Node, expect: Str) -> CT:
   if e.name in g.ro[0].value.str_consts:
     let lit = copy_node(g.ro[0].value.str_consts[e.name])
     return value(&g, lit, "Str")
-  if e.name in g.consts: return CT("C_" + e.name, g.consts[e.name])
+  if e.name in g.consts: return CT(const_c(e.name), g.consts[e.name])
   if e.name in g.fns or e.name in g.gfn_nodes: return fn_value(&g, e, expect)
   if e.name in g.structs: err(g, e.line, "'" + disp(e.name) + "' is a type; create one with " + disp(e.name) + "(...)")
   if e.name in g.ifns: err(g, e.line, disp(e.name) + "() is an interface function, which means a different function for each type, so it isn't a value; wrap it in a closure: fn(x: Circle) => " + disp(e.name) + "(x)")

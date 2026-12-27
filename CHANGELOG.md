@@ -18,6 +18,12 @@ the view's pointer; held, it was a value there. A list that may still have to be
 Nothing in the gate built these programs optimized: they were built with `--debug`, or their C was made and
 not compiled. `tests/run_tool_builds.sh` now compiles the C of 11 of the repository's programs with gcc and
 with clang (checking only, 53 s on two cores). Test 7394 is the case in 30 lines.
+## Tests: three programs calling C failed the split check on macOS
+
+- `run_split.sh` failed ffi 102, 106 and 115 on arm64 Macs, and none was a fault of the compiler: 102 and 106
+  print whether the program keeps x28, which rightly differs split and whole (now left out of that comparison,
+  what they compute is still compared, 106's C result now too), and 115's C gave
+  `getcontext` 56 bytes for the 880 it writes.
 
 ## Automatic optimizations: everyday spellings, and #194's on today's main
 
@@ -378,6 +384,69 @@ On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. The
 bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
 that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
 
+## A small edit no longer compiles a whole program again
+
+- A split build compiles a program's functions in parts, after one shared header, and keeps each part.
+  An edit that changes the header compiles every part again, and small ones did:
+  - **An Int const's arithmetic** was in the header with its line (`#define C_LATER (vu_shl(1, 40,
+    VU_L(2984)))`), so a line added anywhere above such a const, a comment too, changed it. It is
+    written as its value now (`const_eval` in `c5_build.vu`). What stops the program where the const is
+    used (an overflow, a division by zero, a shift by 64) stays an operation, with its line, as before.
+  - **A small loop written out** (`unr_inline`) made a const for each new counter name and value, in the
+    header. Its uses hold the value itself (`const_c` in `c2_types.vu`).
+  - Such loops' renamed locals were numbered through the whole program: one more loop renamed those of
+    every function after it. They are numbered in each function by itself.
+- Parts compiled again after a small edit, for a program of 31 functions built in parts of a few lines
+  (`chk_edit_header` in `run_split.sh`), 168 parts in all:
+
+  | edit | before | after |
+  |---|---|---|
+  | a comment above a const | 168 | 1 |
+  | a small loop more in one function | 171 | 20 |
+
+  (Counts of parts, not times: the builds were not timed.) `tools/edit_cost.py` counts them for any program,
+  with a C compiler that compiles nothing. A program with no such const or loop gains nothing:
+  `ts/vtsc.vu` (69 parts, 170 with `--debug`) compiled 1 to 3 (3 to 8) after three small edits before and
+  after. Still every part: a closure with captures added or changed (its struct is in the header), a
+  function that starts or stops being cached (its table's type is). `vu_intern_literal`, a switch over the
+  program's text literals, is in the header of a program that reads JSON and changes with some new literals.
+- Tests `7111`-`7119`: values against Python's, limits, wrapping, consts of consts, seven panics naming
+  the const's line, and same-named loops in two functions.
+
+## Compiler fixes: colliding node ids, narrow lists against threads, the cache cleaned under a build
+
+- **Two checkers gave the same ids.** The struct-of-arrays rewrite checks and generates the program a
+  second time, and what it generates from keeps nodes, and ids, of the first time: a generic function
+  used with a split struct becomes an ordinary function with its instance's body. The second checker
+  numbered the nodes it makes from -1 again, so a generic instance's nodes could have the ids of that
+  body's, and whatever is kept by id (a type, a call's instance, where a list lives) was read for the
+  wrong node. A program failed to compile with an error at a line that moved with every
+  edit; `vu check` and debug builds, which don't rewrite, passed.
+- **It could be silent too**: of two functions of one shape, the second returned a list kept on the
+  stack for the first (`0 0 0` for `7 2 3`, `tests/targeted/7055`). `7054` is the first error in
+  20 lines.
+- The rewrite's own nodes had ranges (-2^40 and -2^41 down) that the parallel build's parts also use.
+  Now one count goes on through both checkers and the rewrite, always down.
+- **A list walked by a loop worth threads is not kept narrow** (`for v in xs: t += cost(v)`). Since
+  the fixed widths (`7bb655fd1`, merged in #209) an `[Int]` whose values are proven to fit fewer bytes
+  was, whatever the loop did. The parallel form takes pieces of the list, which only an ordinary one
+  has, so the loop stayed on one thread, and lost the cache of `cost`'s results that threads share:
+  `tests/targeted/1776` took 4.16 s of CPU time and 9,711M instructions, now 0.27 s and 682M. Its
+  output was right all along, so the check is in `run_cli.sh` (`--checks` names the form picked).
+- The widths' gains stay: a walk whose own passes are cheap keeps its list narrow
+  (`bench/round4/narrow_lists/sum.vu` 1,191M instructions before and after; a first version, which
+  asked whether anything in the outer loop was work, made it 5,935M). Of 301 programs in `bench` and
+  `examples`, none has different C; of 2,673 tests and tools, 20 do.
+- **Cleaning the cache could take a running build's files** (`~/.cache/vu/parts`), which then failed
+  at the link with "no such file". Two ways, both reproduced: a second build of the same program
+  removes every object but its own once the folder holds twice as many as it needs; and a first build
+  of any program removes folders past the 16 newest, or whose source is gone, when they were stamped
+  over 10 minutes ago, however long their build takes. Now a build leaves a mark (`busy-TAG`) in its
+  folder while it runs, and no folder with one is cleaned (a day at most: a killed build leaves
+  its mark). If objects go all the same, the build compiles them again in a folder of its own.
+- `vu run`'s keys are written whole (a new file renamed): another run that read one half written took
+  the program for a broken one and deleted it. Found by reading; the moment is too short to reproduce.
+
 ## CI: what a run spent that wasn't tests
 
 A pull request that changed the compiler waited 38 minutes for CI when nothing went wrong (gate run
@@ -736,7 +805,7 @@ on a wrong suppressions path) are there too; they are not counted as findings.
 
 ## `if x.f in m: ... m[x.f]` with an Int32 field was always false
 
-Found while building a browser in Vu. When the block after `if k in m` only indexes `m` with that same
+Found in a large program. When the block after `if k in m` only indexes `m` with that same
 key, the test and the index share one lookup (`in_fusion`, `if_chain`). For a key that is an `Int32`
 struct field, that lookup was given the field's own address, which it read as an 8-byte Int: a key
 made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
@@ -1275,8 +1344,7 @@ so that never depends on how they're listed. With the check that every mention i
 fail under ASan (heap-use-after-free), so they do test it.
 ## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
 
-A project embedding Vu in a macOS app (a browser's document library, 8,000 lines of CSS and layout
-code among others, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
+A project embedding Vu in a macOS app (a large library, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
 shared library nobody used (22 s), and then a C adapter that included the C compiled all of it again
 (21 s). Libraries were always one C file; now they're built in parts as programs are, and:
 
@@ -1288,9 +1356,8 @@ shared library nobody used (22 s), and then a C adapter that included the C comp
 
 That library, M-series Mac, 10 cores: 43 s -> 9.5 s from nothing, 1.8 s for the first edit of a
 function, 0.5 s for the next ones, 0.5 s with nothing changed, 5-7 s for an edit to the glue
-(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A parse, style and layout benchmark on it:
-3.82G -> 3.55G instructions (7% fewer), the same output; the browser's document, CSSOM, canvas and
-collection tests and its 1,973 HTML parsing cases pass with both. The object is bigger (each part has its
+(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A benchmark on it:
+3.82G -> 3.55G instructions (7% fewer), the same output; the project's own tests pass with both. The object is bigger (each part has its
 own copies of small functions): linked with `-dead_strip`, 2.28 MB against 2.26 MB.
 
 Attack rounds:
