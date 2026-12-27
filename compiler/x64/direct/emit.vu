@@ -6626,7 +6626,7 @@ fn pack(var b:B):
 # In %rax the word a place holds for the value of e.
 fn word(g:Info,var b:B,e:N):
   let t=typ(g,b,e)
-  if not vague(t) or e.k=="nil":
+  if not vague(t) or e.k=="nil" or e.k=="ref":
     expr(g,&b,e)
     return
   if stored(b,e):

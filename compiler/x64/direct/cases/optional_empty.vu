@@ -3,6 +3,7 @@ type B:
   e: Str?
   d: [Int]?
   f: [Float]?
+  n: Int?
 fn label(b: B) -> Str:
   let t = "x{b.e else "-"}"
   var s: Str? = t + ""
@@ -15,7 +16,7 @@ fn fill(var b: B, k: Int):
   b.d = [k] * 2
   b.f = [0.5] * k
 fn main():
-  var b = B(nil, nil, nil)
+  var b = B(nil, nil, nil, nil)
   print(label(b))
   traded(&b)
   print(b.e else "nil")
@@ -25,3 +26,8 @@ fn main():
   fill(&b, 1)
   if x = b.d: print("{x.len} {x[1]}")
   if x = b.f: print("{x.len}")
+  var k: Int? = 5 if b.n == nil else nil
+  swap(&k, &b.n)
+  print("{k else -1} {b.n else -1}")
+  swap(&k, &b.n)
+  print("{k else -1} {b.n else -1}")
