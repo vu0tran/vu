@@ -1,0 +1,48 @@
+# attack: from_json into types that don't have some of the text's fields, whose names the decoder remembers from the last object and passes over whole: the same fields in every object, then in another order, missing, repeated, longer than it keeps, escaped, empty, a prefix of a real field's name and one with a real field as its prefix, a real field's name inside a skipped object, a space before the colon, a name that is a field of one type and not of another, a type inside itself, one with one field; the skipped value of each kind, and each broken
+# expect: output 1a3;1a3;1a3;|1a3;2b0;3c0;1a3;|4d0;5e0;|6f0;7h0;8i0;9j0;|![1]: expected a number at byte 38|![1]: expected ',' or '}' at byte 44|![1]: expected ',' or '}' at byte 40|![1]: missing field 'tag' at byte 40|![1]: expected a string at byte 50|![1]: expected a value at byte 48|1|2|3|40
+type P:
+  id: Int
+  tag: Str
+  n: Int?
+
+type One:
+  id: Int
+
+type Tree:
+  id: Int
+  kids: [Tree]
+
+fn sum(t: Tree) -> Int:
+  var s = t.id
+  for k in t.kids: s = s * 3 + sum(k)
+  return s
+
+fn p(text: Str) -> Str:
+  match from_json(text, [P]):
+    ok(ps):
+      var o = ""
+      for x in ps: o += "{x.id}{x.tag}{x.n else 0};"
+      return o
+    err(e): return "!" + e
+
+fn main():
+  let same = r##"{"x":1,"id":1,"i":2,"tag":"a","tagg":[1,{"id":9}],"n":3,"zz":null}"##
+  var out: [Str] = []
+  out.push(p("[" + same + "," + same + "," + same + "]"))
+  out.push(p("[" + same + r##",{"id":2,"x":1,"tagg":{"tag":"no"},"tag":"b","zz":"}"},{"tag":"c","zz":[],"i":"\"","id":3},"## + same + "]"))
+  out.push(p(r##"[{"id":4,"abcdefghijklmnopqrstuvwxyz":1,"abcdefghijklmnopqrstuvwxyz1":2,"abcdefghijklmnopqrstuvwxyz12":3,"tag":"d"},{"id":5,"abcdefghijklmnopqrstuvwxyz":1,"abcdefghijklmnopqrstuvwxyz2":2,"abcdefghijklmnopqrstuvwxyz13":3,"tag":"e"}]"##))
+  out.push(p(r##"[{"":1,"id":6,"ta\u0067":"f"},{"":2,"id":7,"tag":"g","ta\u0067":"h"},{"" :3,"id" : 8 , "q" : 1 ,"tag" :"i"},{ "" : 3 , "id" : 9 , "q" : 1 ,"tag" :"j" }]"##))
+  out.push(p(r##"[{"id":1,"q":1,"tag":"k"},{"id":1,"q":,"tag":"k"}]"##))
+  out.push(p(r##"[{"id":1,"q":"s","tag":"k"},{"id":1,"q":"s,"tag":"k"}]"##))
+  out.push(p(r##"[{"id":1,"q":1,"tag":"k"},{"id":1,"q":1 "tag":"k"}]"##))
+  out.push(p(r##"[{"id":1,"q":1,"tag":"k"},{"id":1,"q":1}]"##))
+  out.push(p(r##"[{"id":1,"tag":"k","q":1},{"id":1,"tag":"k","q":1,}]"##))
+  out.push(p(r##"[{"id":1,"tag":"k","q":1},{"id":1,"tag":"k","q":"##))
+  match from_json(r##"[{"tag":1,"id":1,"n":2},{"tag":{"id":5},"id":2,"n":2},{"tag":1,"id":3,"n":2 }]"##, [One]):
+    ok(xs):
+      for x in xs: out.push("{x.id}")
+    err(e): out.push(e)
+  match from_json(r##"{"c":0,"id":1,"kids":[{"c":1,"id":2,"kids":[{"c":1,"id":3,"kids":[],"d":4}],"d":5},{"c":1,"id":4,"kids":[],"d":[]}],"d":6}"##, Tree):
+    ok(t): out.push("{sum(t)}")
+    err(e): out.push(e)
+  print("|".join(out))

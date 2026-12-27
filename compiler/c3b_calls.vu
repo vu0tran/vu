@@ -3285,7 +3285,8 @@ fn jfind(name: Str, fs: [Fld]) -> Str:
   # One prediction table per schema per thread, shared by every split part
   # and by both the validating and materializing decoders.
   let table = "VU_G VU_TL unsigned char " + name + "_pred[{fs.len + 1}]; " if fs.len >= 3 and fs.len <= 64 else ""
-  return table + "static inline int " + name + "(const uint8_t *k, int64_t n, int nx) {{ (void)k; switch (nx) {{ " + join(guess, " ") + " default: break; }} switch (n) {{ " + join(cases, " ") + " default: break; }} return -1; }}"
+  let junk = "VU_G VU_TL vu_junk " + name + "_junk[VU_JUNKS]; " if fs.len >= 1 and fs.len <= 64 else ""
+  return table + junk + "static inline int " + name + "(const uint8_t *k, int64_t n, int nx) {{ (void)k; switch (nx) {{ " + join(guess, " ") + " default: break; }} switch (n) {{ " + join(cases, " ") + " default: break; }} return -1; }}"
 
 # Only immutable program literals can be interned. A small generated
 # dispatch table selects candidates; equality always checks every byte.
@@ -3553,7 +3554,11 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       guess = "pred[nx] ? pred[nx]-1 : nx"
       learn = " if (field >= 0) pred[nx] = (unsigned char)(field+1);"
     # (and a '}' right after the last value ends the object here, as vu_jobj_key would)
-    dispatch = "int field = -1; int guess = " + guess + "; const uint8_t *p = j->p; if (p < j->end && *p == '}}') {{ j->p = p + 1; j->depth--; break; }} if (first || (p < j->end && *p == ',')) {{ if (!first) p++; p = vu_jindent(p, j->end); int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + learn + " }}"
+    # (the names of the fields it doesn't have that came in the last object, and where they came: they are
+    # passed over by one comparison each, vu_junk in rt/json.c)
+    decl.push("vu_junk *unk = " + find + "_junk; int un = 0;")
+    learn += " if (field < 0 && un < VU_JUNKS) vu_junk_note(&unk[un++], &key, nx);"
+    dispatch = "int field = -1; int guess = " + guess + "; const uint8_t *p = j->p; if (p < j->end && *p == '}}') {{ j->p = p + 1; j->depth--; break; }} if (first || (p < j->end && *p == ',')) {{ if (!first) p++; p = vu_jindent(p, j->end); int64_t left = j->end - p; if (un < VU_JUNKS && vu_junk_is(&unk[un], p, left, nx)) {{ j->p = p + unk[un++].len; if (!vu_jpass(j)) goto fail; continue; }} switch (guess) {{ " + join(paths, " ") + " }} }} else {{ p = vu_jindent(p, j->end); if (p < j->end && *p == '}}') {{ j->p = p + 1; j->depth--; break; }} }} if (field < 0) {{ " + fallback + learn + " }}"
   var prefix = ""
   if ordered.len > 0: prefix = join(ordered, " ") + " scan: "
   return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; " + prefix + "for (bool first = nx == 0;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"

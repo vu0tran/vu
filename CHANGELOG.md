@@ -110,6 +110,24 @@ alike. Nothing in the language changes.
   are compile errors, as before. No fault found in the first round but one waste: the stack check above was
   made for every last drop. Tests 7396-7398, 7403, 7404.
 
+## from_json passes over fields a type doesn't have
+
+A service seldom uses every field its clients send. In the order benchmark's items two of six (`name`, `tags`) aren't
+in the type, and each threw off the decoder's guess of the next field: its name was read, looked up, found to be none, and
+its value skipped by a general routine. Each type's decoder now keeps the names it passed over in the last object, as they
+were written, and after which field they came (16 of them, up to 27 bytes, one table a thread). The next object's is
+one comparison of the whole token. And a `}` on a line of its own ends the object without that routine.
+
+Decoding the order alone (5.8 KB, indented): 12.5% fewer instructions on x86-64.
+
+Processor time a request on Graviton4, 7 rounds of bench/apps: the JSON server with its HTTP by hand 12.07 us -> 11.23
+(-7.6%), the one on std/http 12.91 -> 11.87 (-7.6%), and the one that parses into a tree, which doesn't use from_json,
+the same. (bench/http's text is indented; text on one line gains less from the `}`.) The table takes 512 bytes a type
+and thread.
+
+Checked: test 7396 (reordered, missing, repeated, escaped, long and empty names, names that are prefixes of a
+field's, broken values, a type inside itself) gives what the decoder before gave; 400 generated documents, ten
+of them malformed, give what Python's json gives, with sanitizers too; `run_json.sh`, 109 of 109.
 ## The direct backend copies what it must
 
 `compiler/x64/direct` only; stock vuc was right in all of these. Plain structs (numbers, Bools and structs of
