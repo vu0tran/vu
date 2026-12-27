@@ -2338,11 +2338,19 @@ fn heavy(g:Info,t:Str)->Bool:
       if not (f.ty in ["Int","Float","Bool","Byte","Int32"]) and not made(g,f.ty): return true
   return false
 
+# Whether a struct holds others of its own type (a tree's node, a list's cell): such a value has one owner.
+fn loops_back(g:Info,t,to:Str,deep:Int)->Bool:
+  if deep>4 or not (t in g.rec): return false
+  for f in g.items[g.rec[t]].c:
+    let x=f.ty[0..f.ty.len-1]+"" if f.ty.endswith("?") else f.ty+""
+    if x==to or loops_back(g,x,to,deep+1): return true
+  return false
+
 # The same for a part of a value: it may be nil.
 fn owned_part(g:Info,t:Str)->Bool:
   if t.endswith("?") and not vague(t):
     let x=t[0..t.len-1]+""
-    return x.find("?")<0 and not plain(g,x) and owning(g,x)
+    return x.find("?")<0 and (not plain(g,x) or loops_back(g,x,x,0)) and owning(g,x)
   return owning(g,t)
 
 fn part_name(t:Str)->Str: return dropname(t[0..t.len-1]+"") if t.endswith("?") else dropname(t)
@@ -8055,7 +8063,7 @@ fn one_piece(var e:N):
   if e.k=="bin" and (e.o=="==" or e.o=="!=") and istext(e.c[1]) and e.c[0].k=="slice" and e.c[0].c.len==3:
     let c=copy_path(e.c[0])
     if c.c[0].t=="Str" and (c.c[0].k=="name" or (c.c[0].k=="field" and c.c[0].c[0].k=="name")) and c.c[1].t=="Int" and c.c[2].t=="Int":
-      let is=support_call("dxcutis",[c.c[0],c.c[1],c.c[2],e.c[1]],"Bool",e)
+      let is=support_call("dxcutis",[copy_path(c.c[0]),copy_path(c.c[1]),copy_path(c.c[2]),copy_path(e.c[1])],"Bool",e)
       let no=e.o=="!="
       e=node("un","","not","Bool",e,[is]) if no else is
       return
