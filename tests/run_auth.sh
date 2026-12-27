@@ -10,7 +10,7 @@ pass=0; fail=0
 ok() { pass=$((pass+1)); echo "ok    $1"; }
 no() { fail=$((fail+1)); echo "FAIL  $1"; }
 $PY auth/model.py make "$work/h" "${SEED:-$RANDOM}"
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build auth/hashes.vu $flags -o "$work/hashes" 2>"$work/err"; then no "build hashes $flags"; cat "$work/err"; continue; fi
   if "$work/hashes" "$work/h" 2>"$work/err" > "$work/out" && $PY auth/model.py check "$work/h" < "$work/out" > "$work/res"; then ok "password hashes $flags ($(tail -1 "$work/res"))"
   else no "password hashes $flags"; cat "$work/res" | head; head -5 "$work/err"; fi
@@ -53,7 +53,7 @@ current user-9
 after logout nil
 no cookie nil
 left 0'
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build auth/sessions.vu $flags -o "$work/sessions" 2>"$work/err"; then no "build sessions $flags"; cat "$work/err"; continue; fi
   got=$("$work/sessions" "$port" 2>"$work/err"); rc=$?
   if [ "$got" = "$want" ] && [ $rc -eq 0 ] && ! grep -q 'ERROR\|runtime error' "$work/err"; then ok "sessions in PostgreSQL $flags"
@@ -61,7 +61,7 @@ for flags in "--release" "--san"; do
 done
 # the app `vu new api` makes, against the same database, driven over HTTP
 (cd "$work" && $VU new api notes-api >/dev/null) || no "vu new api"
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   asp "psql -h $work/sock -p $port -U postgres -q -d appdb -c 'drop table if exists notes, users, vu_sessions, vu_migrations' >/dev/null 2>&1"
   if ! $VU build "$work/notes-api/main.vu" $flags -o "$work/api" 2>"$work/err"; then no "build the api template $flags"; cat "$work/err"; continue; fi
   aport=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -85,7 +85,7 @@ sys.exit(base64.b64encode(hashlib.pbkdf2_hmac('sha256', b'an old password', salt
 done
 # the app `vu new app` makes, as a browser would use it
 (cd "$work" && $VU new app notes-app >/dev/null) || no "vu new app"
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   asp "psql -h $work/sock -p $port -U postgres -q -d appdb -c 'drop table if exists notes, users, vu_sessions, vu_migrations' >/dev/null 2>&1"
   if ! $VU build "$work/notes-app/main.vu" $flags -o "$work/app" 2>"$work/err"; then no "build the app template $flags"; cat "$work/err"; continue; fi
   aport=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')

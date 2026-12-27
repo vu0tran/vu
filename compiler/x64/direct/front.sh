@@ -47,7 +47,11 @@ awk '/^  var sig = ""$/{print "  let lt = lt_facts(g, node.kids[1], params)"; pr
      /^    for id, x in w.plain_idx: g.plain_idx\[id\] = x \+ ""$/{print; print "    for id, x in w.fits: g.fits[id] = x"; print "    for id, x in w.to: g.to[id] = x + \"\""; print "    for id, x in w.turn: g.turn[id] = x + \"\""; print "    for id, x in w.chain: g.chain[id] = x"; print "    for id, x in w.once_at: g.once_at[id] = x"; print "    for id, x in w.once_in: g.once_in[id] = x + \"\""; b++; next}
      {print} END{if(a!=1||b!=1) exit 1}' "$w/driver.1" >"$w/driver.2"
 cat c1_front.vu "$w/types" "$w/expr" "$w/calls" "$w/stmt.1" c4[a-z]*.vu "$w/driver.2" c6_pkg.vu c7_fmt.vu c8_report.vu runtime_gen.vu "$d/front.vu" >"$w/front.vu"
-VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build "$w/front.vu" -o "$d/front"
-./vuc build "$d/emit.vu" -o "$d/emit"
+# (the three side by side: each is one long run of the C compiler)
+VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build "$w/front.vu" -o "$d/front" & front=$!
+./vuc build "$d/emit.vu" -o "$d/emit" & emit=$!
+./vuc build "$d/arm64.vu" -o "$d/arm64" & arm64=$!
+bad=0
+for p in $front $emit $arm64; do wait "$p" || bad=1; done
+[ $bad = 0 ] || exit 1
 "$d/emit" --version
-./vuc build "$d/arm64.vu" -o "$d/arm64"

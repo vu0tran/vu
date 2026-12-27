@@ -81,6 +81,28 @@ on main before it: on a busy machine the pieces were all in the pipe before the 
 12 busy processes on 2 cores). The writer now waits until its first piece has been read: 200 of 200 pass there, and
 a reader that never pauses still fails.
 
+## CI: a quick tier for pull requests, aimed at five minutes
+
+In the runs of Dec 27 a pull request's checks took 20 to 126 minutes, for three reasons: waiting for one of the
+account's 20 runners (5 for macOS), up to 80 minutes; work the change couldn't affect; and parts that ran 28 to 36
+minutes though planned at 14.
+
+- **`tests/quick.py` plans a pull request.** Both compilers write the C of every program, and a targeted test, or a
+  suite that only builds the repository's programs, runs only if its C or errors changed. Of 2,821 targeted tests,
+  #267 changes 149 and #263 279. #250 and #252 change about 2,150: then up to a budget are chosen, two for each piece
+  of changed C that programs share, and the rest are left to the whole gate on main.
+- **Each program is built once**, with the sanitizers: release, `--san`, `--san-pool` and `--tsan` builds compile
+  the same C, and the C compiler is nearly all the time (12 tests: 62 s building, 1.5 s running).
+- **The compiler is bootstrapped with clang -O0**: 8 s for 127 on two cores, and it writes the same C.
+- **The fixed point is checked by writing the seed again** from the compiler the seed made, in seconds.
+- **ARM64 and macOS**: 2 jobs and 1 for a pull request, with the tests it affects; they ran all of them in 13.
+- **main's own runs leave room**: at most 5 parts of the whole gate and 3 jobs of ci.yml at once.
+- The direct backend's jobs no longer build the optimized compiler on a pull request, and build its programs side by side.
+
+**What this gives up**: `run_memo.sh`, and for a runtime change `run_mt.sh` and `run_wasm.sh`, now run only after the
+merge, as do release and pool builds, and most of the tests when most C changes. The whole gate on main takes longer.
+**Not measured**: a run of this. The times in `tests/quick_times.tsv` are estimates.
+
 ## CI: a pull request runs less, the scheduled gate everything
 
 A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
