@@ -395,6 +395,14 @@ fn dxmemofree(c: Int):
   if dxload(c,3) != 0: dxfree(dxload(c,3),327680)
   dxfree(c,32)
 
+# Whether rows r0 to r1 of the list of lists p are there and have elements c0 to c1.
+fn dxrowsok(p,r0,r1,c0,c1: Int) -> Int:
+  if r0 < 0 or r1 >= dxload(p,1) or c0 < 0: return 0
+  let rows = dxload(p,0)
+  for r in r0..r1+1:
+    if dxload(dxload(rows,r),1) <= c1: return 0
+  return 1
+
 # Field at of the n structs that a points to, side by side.
 fn dxgather(a,n,at: Int) -> Int:
   let out = dxnew(n)

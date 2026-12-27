@@ -499,6 +499,9 @@ fn compare(var l: L, a: Str, b: Str, size: Int):
     put(&l, "and w12,w{y[1..y.len]},#{255 if size == 1 else 65535}")
     put(&l, "cmp w13,w12")
 
+# An xmm register as a vector: q3 or v3.
+fn vreg(s, kind: Str) -> Str: return kind + s[4..s.len]
+
 fn move(var l: L, a: Str, b: Str, size: Int):
   let fa = xmm(a)
   let fb = xmm(b)
@@ -714,6 +717,19 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
     "addsd", "subsd", "mulsd", "divsd":
       let ins = "f" + op[0..3]
       put(&l, "{ins} {xmm(b)},{xmm(b)},{xmm(a)}")
+    # two numbers at a time (the kernels of emit.vu's nests)
+    "movupd":
+      let at = address(&l, b if a[0] == '%' else a, 16, "x16")
+      put(&l, "str {vreg(a, "q")},{at}" if a[0] == '%' else "ldr {vreg(b, "q")},{at}")
+    "movapd": put(&l, "mov {vreg(b, "v")}.16b,{vreg(a, "v")}.16b")
+    "addpd", "subpd", "mulpd", "divpd": put(&l, "f{op[0..3]} {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
+    "paddq", "psubq": put(&l, "{op[1..4]} {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
+    "pand", "por", "pxor":
+      let name = "and" if op == "pand" else "orr" if op == "por" else "eor"
+      put(&l, "{name} {vreg(b, "v")}.16b,{vreg(b, "v")}.16b,{vreg(a, "v")}.16b")
+    "sqrtpd": put(&l, "fsqrt {vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
+    "unpcklpd": put(&l, "zip1 {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
+    "unpckhpd": put(&l, "zip2 {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
     "prefetcht0":
       let at = address(&l, a, 8, "x14")
       put(&l, "prfm pldl1keep,{at}")

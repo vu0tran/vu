@@ -116,7 +116,43 @@ type Tally:
   byte: Int
   seen, count: Str
 
+# A nest of range loops around one assignment to an element (nest).
+type Part:
+  at: Int = -1         # the counter in this part of an index, by its depth, or -1
+  k: Int = 0           # what's added to it: a constant and names, each + or -
+  names: [Str] = []
+
+type Acc:
+  list: Str
+  flat: Bool = false   # xs[r * wide + c], or xs[c]; else xs[r][c]
+  row: Part = Part()
+  col: Part = Part()
+  wide: Str = ""
+  slot: Str = ""       # the list's
+  id: Int = 0
+
+type Nest:
+  loops: [N] = []
+  names: [Str] = []
+  accs: [Acc] = []     # the element assigned first
+  body: [N] = []
+  t: Str = ""
+  free: Bool = false   # each pass (but for one counter) assigns another element, that no other pass reads
+  slots: {Str: Str} = {}
+
+# The inner loop of a nest, a function of its own: what it's handed, and the registers with what stays the same.
+type Kern:
+  inner: Int
+  args: [Str] = []             # slots with the values of %rsi, %rdx, %rcx, %r8 and %r9
+  pointer: {Str: Int} = {}     # element (without its column's constant) -> argument
+  base: {Str: Int} = {}        # the column's constant that argument was made with
+  stays: {Str: Int} = {}       # a value that stays the same -> its register
+  setup: Str = ""
+  step: {Int: Int} = {}        # argument -> bytes an element
+  bad: Bool = false
+
 type B:
+  still: Bool = false   # loops are written as they are (nest)
   tuples: [Str] = []  # what `let (a, b) = f()` takes apart, made for it: its parts are a's and b's own
   code: Str = ""
   data: Str = ""
@@ -3343,7 +3379,7 @@ fn loopstmt(g:Info,var b:B,e:N):
   b.fresh=fresh
   let had_tally=b.tally.len
   tallies(&b,e)
-  loop1(g,&b,e)
+  if not nest(g,&b,e): loop1(g,&b,e)
   while b.tally.len>had_tally: b.tally.pop()
   while b.once.len>calls: b.once.pop()
   while b.index.len>had:
@@ -3524,6 +3560,509 @@ fn tallies(var b:B,e:N):
     b.code+=" movq $0,{t.seen}\n movq $0,{t.count}\n"
     b.tally.push(t)
     return
+
+# ---- Loop nests in the order of their rows (c4c_tile.vu has the reasons why that's allowed: two lists never share
+# elements, the only element a pass changes is the one it names, and each element's operations stay in their order).
+# One test before the nest shows that every index is in range; if not, or if it's small, it runs as written. Its
+# inner loop is a function that takes 8 passes at a time, 2 in a register, where the elements lie side by side.
+
+fn steady_int(g:Info,b:B,var t:Nest,name:Str)->Bool:
+  if name in t.names: return false
+  if name in t.slots: return true
+  let i=lookup(b,name)
+  if i<0 or b.locals[i].ref or b.locals[i].ty!="Int" or not b.locals[i].slot.startswith("-"): return false
+  t.slots[name]=b.locals[i].slot+""
+  return true
+
+# A part of an index: one counter at most, constants and names; and, once, a flat list's r * wide (a.wide).
+fn part_of(g:Info,b:B,e:N,sign:Int,var t:Nest,var p:Part,var a:Acc,prod:Bool)->Bool:
+  if e.k=="int":
+    if e.num>1000000000 or e.num< -1000000000: return false
+    p.k+=sign*e.num
+    return p.k<1000000000 and p.k> -1000000000
+  if e.k=="name":
+    var d= -1
+    for i in 0..t.names.len:
+      if t.names[i]==e.n: d=i
+    if d>=0:
+      if sign!=1 or p.at>=0: return false
+      p.at=d
+      return true
+    if lookup(b,e.n)<0:
+      if not (e.n in g.con): return false
+      let c=g.items[g.con[e.n]].c[0]
+      return c.k=="int" and part_of(g,b,c,sign,&t,&p,&a,false)
+    if not steady_int(g,b,&t,e.n) or p.names.len>5: return false
+    p.names.push(("+" if sign==1 else "-")+e.n)
+    return true
+  if e.k=="bin" and (e.o=="+" or e.o=="-") and e.t=="Int":
+    return part_of(g,b,e.c[0],sign,&t,&p,&a,prod) and part_of(g,b,e.c[1],sign if e.o=="+" else -sign,&t,&p,&a,prod)
+  if e.k=="bin" and e.o=="*" and e.t=="Int" and prod and sign==1 and a.wide=="":
+    for side in 0..2:
+      let f=e.c[side]
+      var wide=""
+      if f.k=="int" and f.num>=0 and f.num<1000000000: wide="${f.num}"
+      elif f.k=="name" and steady_int(g,b,&t,f.n): wide=f.n+""
+      if wide=="": continue
+      a.wide=wide
+      var r=Part()
+      if not part_of(g,b,e.c[1-side],1,&t,&r,&a,false): return false
+      a.row=r
+      return true
+  return false
+
+fn acc_of(g:Info,b:B,e:N,var t:Nest,var a:Acc)->Bool:
+  if e.k!="index": return false
+  let of=e.c[0]
+  a.flat=of.k=="name"
+  if not a.flat and (of.k!="index" or of.c[0].k!="name"): return false
+  let name=(of.n if a.flat else of.c[0].n)+""
+  let i=lookup(b,name)
+  if i<0: return false
+  let ty=b.locals[i].ty+""
+  if a.flat:
+    if ty!="[Float]" and ty!="[Int]": return false
+  elif ty!="[[Float]]" and ty!="[[Int]]": return false
+  a.list=name+""
+  a.id=e.id
+  var c=Part()
+  if not part_of(g,b,e.c[1],1,&t,&c,&a,a.flat): return false
+  a.col=c
+  if not a.flat:
+    var r=Part()
+    if not part_of(g,b,of.c[1],1,&t,&r,&a,false): return false
+    a.row=r
+  return true
+
+fn part_key(p:Part,k:Bool)->Str:
+  return "{p.at}{"".join(p.names)}{p.k if k else 0}"
+
+fn acc_key(a:Acc)->Str: return a.list+"|"+part_key(a.row,true)+"|"+a.wide+"|"+part_key(a.col,true)
+
+# The type of what's assigned, if working it out can't fail and changes nothing.
+fn nest_expr(g:Info,b:B,e:N,var t:Nest)->Str:
+  if e.k=="float": return "Float"
+  if e.k=="int": return "Int" if e.t=="Int" and e.num<=2147483647 and e.num>= -2147483647 else ""
+  if e.k=="name":
+    let i=lookup(b,e.n)
+    if e.n in t.names or i<0 or b.locals[i].ref or not b.locals[i].slot.startswith("-"): return ""
+    let ty=b.locals[i].ty+""
+    return ty if ty=="Int" or ty=="Float" else ""
+  if e.k=="index":
+    var a=Acc("")
+    if not acc_of(g,b,e,&t,&a): return ""
+    let ty=b.locals[lookup(b,a.list)].ty+""
+    t.accs.push(a)
+    return "Float" if ty.find("Float")>=0 else "Int"
+  if e.k=="un" and e.o=="-" and e.c.len==1: return "Float" if nest_expr(g,b,e.c[0],&t)=="Float" else ""
+  if e.k=="bin" and e.c.len==2:
+    let x=nest_expr(g,b,e.c[0],&t)
+    if x=="" or nest_expr(g,b,e.c[1],&t)!=x: return ""
+    if x=="Float" and e.o in ["+","-","*","/"]: return "Float"
+    if x=="Int" and e.o in ["+%","-%","&","|","^"]: return "Int"
+    return ""
+  if e.k=="call" and e.c.len==2 and e.c[0].k=="name" and (e.c[0].n=="sqrt" or e.c[0].n=="abs") and lookup(b,e.c[0].n)<0 and not (e.c[0].n in g.fun) and e.c[1].k=="arg":
+    return "Float" if nest_expr(g,b,e.c[1].c[0],&t)=="Float" else ""
+  return ""
+
+fn nest_bound(g:Info,b:B,e:N,var t:Nest)->Bool:
+  if e.k=="int": return true
+  if e.k=="name": return steady_int(g,b,&t,e.n)
+  if e.k=="field" and e.n=="len" and e.c[0].k=="name": return lookup(b,e.c[0].n)>=0 and typ(g,b,e.c[0]).startswith("[")
+  if e.k=="bin" and (e.o=="+" or e.o=="-") and e.t=="Int": return nest_bound(g,b,e.c[0],&t) and nest_bound(g,b,e.c[1],&t)
+  return false
+
+fn nest_of(g:Info,b:B,e:N,var t:Nest)->Bool:
+  var x=copy_path(e)
+  while true:
+    if x.o!="" or x.a or x.b or x.m!="" or x.c.len!=3 or x.n in t.names or x.n=="_" or t.loops.len==3: return false
+    if lookup(b,x.n)>=0: return false
+    if not nest_bound(g,b,x.c[0],&t) or not nest_bound(g,b,x.c[1],&t): return false
+    t.loops.push(copy_path(x))
+    t.names.push(x.n+"")
+    if x.c[2].k!="block" or x.c[2].c.len!=1: return false
+    let s=copy_path(x.c[2].c[0])
+    if s.k=="range": x=s
+    elif s.k=="assign":
+      t.body.push(s)
+      break
+    else: return false
+  for l in t.loops:
+    for name in t.names:
+      if uses(l.c[0],name) or uses(l.c[1],name): return false
+  let s=copy_path(t.body[0])
+  var w=Acc("")
+  if s.c.len!=2 or not acc_of(g,b,s.c[0],&t,&w): return false
+  t.t="Float" if b.locals[lookup(b,w.list)].ty.find("Float")>=0 else "Int"
+  if t.t=="Float":
+    if not (s.o in ["","=","+=","-=","*=","/="]): return false
+  elif not (s.o in ["","=","+%=","-%="]): return false
+  let key=acc_key(w)
+  let name=w.list+""
+  t.free=w.row.at>=0 and w.col.at>=0 and w.row.at!=w.col.at
+  t.accs.push(w)
+  if nest_expr(g,b,s.c[1],&t)!=t.t: return false
+  for a in t.accs:
+    if a.list==name and acc_key(a)!=key: return false
+  return true
+
+# How many rows a pass of the inner loop goes across, and how few elements it goes along, with counter x inside.
+fn nest_cost(t:Nest,x:Int)->Int:
+  var c=0
+  for a in t.accs:
+    if a.row.at==x: c+=64
+    elif a.col.at==x: c-=1
+  return c
+
+# for i: for j: (var s = 0.0; for k: s += a[i][k] * b[k][j]; c[i][j] = s), as acc_loop in c4c_tile.vu: every
+# c[i][j] is set to s's first value and then added to, which is a nest that can go along b's rows. For 16 columns
+# or more.
+fn sums_in_rows(g:Info,var b:B,e:N)->Bool:
+  if e.c.len!=3 or e.c[2].k!="block" or e.c[2].c.len!=1 or e.c[2].c[0].k!="range": return false
+  let l1=copy_path(e.c[2].c[0])
+  if l1.c.len!=3 or l1.c[2].k!="block" or l1.c[2].c.len!=3: return false
+  let s0=copy_path(l1.c[2].c[0])
+  let l2=copy_path(l1.c[2].c[1])
+  let s2=copy_path(l1.c[2].c[2])
+  if s0.k!="let" or s0.o!="" or s0.c.len!=1 or l2.k!="range" or l2.c.len!=3 or l2.c[2].k!="block" or l2.c[2].c.len!=1: return false
+  if s0.c[0].k!="float": return false
+  let add=copy_path(l2.c[2].c[0])
+  if add.k!="assign" or add.c[0].k!="name" or add.c[0].n!=s0.n or (add.o!="+=" and add.o!="-=") or uses(add.c[1],s0.n): return false
+  if s2.k!="assign" or (s2.o!="" and s2.o!="=") or s2.c[0].k!="index" or s2.c[1].k!="name" or s2.c[1].n!=s0.n or uses(s2.c[0],s0.n): return false
+  # the two nests
+  var first=copy_path(e)
+  first.c[2].c[0].c[2].c=[node("assign","",s2.o,"",s2,[copy_path(s2.c[0]),copy_path(s0.c[0])])]
+  var rest=copy_path(e)
+  var inner=copy_path(l2)
+  inner.c[2].c=[node("assign","",add.o,"",s2,[copy_path(s2.c[0]),copy_path(add.c[1])])]
+  rest.c[2].c[0].c[2].c=[inner]
+  var t=Nest()
+  if not nest_of(g,b,rest,&t) or not t.free or t.loops.len!=3 or nest_cost(t,t.accs[0].col.at)>=nest_cost(t,2): return false
+  var u=Nest()
+  if not nest_of(g,b,first,&u): return false
+  let known=b.seen.len
+  let as_is=newlabel(&b)
+  let done=newlabel(&b)
+  let from=argval(g,&b,l1.c[0])
+  let to=argval(g,&b,l1.c[1])
+  b.code+=" mov {to},%rax\n sub {from},%rax\n jo {as_is}\n cmp $16,%rax\n jl {as_is}\n"
+  forget(&b,known)
+  stmt(g,&b,first)
+  forget(&b,known)
+  stmt(g,&b,rest)
+  b.code+=" jmp {done}\n{as_is}:\n"
+  forget(&b,known)
+  b.still=true
+  loop1(g,&b,e)
+  b.still=false
+  b.code+="{done}:\n"
+  forget(&b,known)
+  return true
+
+fn nest(g:Info,var b:B,e:N)->Bool:
+  if b.still or b.trusted or e.k!="range": return false
+  if sums_in_rows(g,&b,e): return true
+  var t=Nest()
+  if not nest_of(g,b,e,&t): return false
+  let d=t.loops.len
+  var inner=d-1
+  if t.free:
+    for x in 0..d:
+      if nest_cost(t,x)<nest_cost(t,inner): inner=x
+    let along=t.accs[0].col.at
+    if nest_cost(t,along)==nest_cost(t,inner): inner=along
+  var order:[Int]=[]
+  for x in 0..d:
+    if x!=inner: order.push(x)
+  order.push(inner)
+  var across=false
+  for a in t.accs:
+    if a.row.at==inner: across=true
+  let tile=across and d==2 and t.free
+  if t.accs[0].row.at!=inner and t.accs[0].col.at!=inner: return false
+  # (tried first: what the inner loop can't be written for is left alone)
+  let known=b.seen.len
+  let as_is=newlabel(&b)
+  let done=newlabel(&b)
+  var hold=""
+  swap(&b.code,&hold)
+  var lo:[Str]=[]
+  var hi:[Str]=[]
+  for x in 0..d:
+    let from=argval(g,&b,t.loops[x].c[0])
+    let to=argval(g,&b,t.loops[x].c[1])
+    let l=tmp(&b)
+    let h=tmp(&b)
+    b.code+=" mov {from},%rax\n mov %rax,{l}\n mov {to},%rax\n mov %rax,{h}\n cmp {l},%rax\n jle {done}\n"
+    lo.push(l)
+    hi.push(h)
+  b.code+=" mov {hi[inner]},%rax\n sub {lo[inner]},%rax\n cmp $8,%rax\n jl {as_is}\n"
+  # every number small enough that nothing below overflows
+  for x in 0..d: b.code+=" mov {lo[x]},%rax\n cmp $-1000000000,%rax\n jl {as_is}\n mov {hi[x]},%rax\n cmp $1000000000,%rax\n jg {as_is}\n"
+  for name,slot in t.slots: b.code+=" mov {slot},%rax\n cmp $-1000000000,%rax\n jl {as_is}\n cmp $1000000000,%rax\n jg {as_is}\n"
+  for i in 0..t.accs.len: t.accs[i].slot=argval(g,&b,node("name",t.accs[i].list,"","",e,[]))
+  var tested:{Str:Bool}={}
+  for i in 0..t.accs.len:
+    let a=copy_acc(t.accs[i])
+    let key=acc_key(a)
+    if key in tested: continue
+    tested[key]=true
+    let c0=part_value(&b,t,a.col,lo,"",0)
+    let c1=part_value(&b,t,a.col,hi,"",-1)
+    if a.flat and a.wide=="":
+      b.code+=" mov {c0},%rax\n cmp $0,%rax\n jl {as_is}\n mov {a.slot},%rcx\n mov {c1},%rax\n cmp 8(%rcx),%rax\n jge {as_is}\n"
+      continue
+    let r0=part_value(&b,t,a.row,lo,"",0)
+    let r1=part_value(&b,t,a.row,hi,"",-1)
+    if a.flat:
+      let wide=by_value_of(t,a)
+      b.code+=" mov {c0},%rax\n cmp $0,%rax\n jl {as_is}\n mov {r0},%rax\n cmp $0,%rax\n jl {as_is}\n"
+      b.code+=" mov {wide},%rax\n cmp $0,%rax\n jl {as_is}\n"
+      if i==0 and t.free: b.code+=" cmp {c1},%rax\n jle {as_is}\n"
+      b.code+=" mov {r1},%rcx\n imul %rcx,%rax\n add {c1},%rax\n mov {a.slot},%rcx\n cmp 8(%rcx),%rax\n jge {as_is}\n"
+      continue
+    call(&b,"Vdxrowsok",[a.slot,r0,r1,c0,c1])
+    b.code+=" cmp $0,%rax\n je {as_is}\n"
+  forget(&b,known)
+  # the loops around the inner one, over all of their range or a tile of it
+  var from:[Str]=[]
+  var to:[Str]=[]
+  var ends:[Str]=[]
+  for x in 0..d:
+    from.push(lo[x]+"")
+    to.push(hi[x]+"")
+  if tile:
+    for x in order:
+      let begin=newlabel(&b)
+      let end=newlabel(&b)
+      let at=tmp(&b)
+      let stop=tmp(&b)
+      let less=newlabel(&b)
+      b.code+=" mov {lo[x]},%rax\n mov %rax,{at}\n{begin}:\n mov {at},%rax\n cmp {hi[x]},%rax\n jge {end}\n add $32,%rax\n mov %rax,{stop}\n cmp {hi[x]},%rax\n jle {less}\n mov {hi[x]},%rax\n mov %rax,{stop}\n{less}:\n"
+      from[x]=at+""
+      to[x]=stop+""
+      ends.push(" mov {stop},%rax\n mov %rax,{at}\n jmp {begin}\n{end}:\n")
+  var now:[Str]=[]
+  for x in 0..d: now.push("")
+  for x in order:
+    if x==inner: continue
+    let begin=newlabel(&b)
+    let end=newlabel(&b)
+    let i=tmp(&b)
+    b.code+=" mov {from[x]},%rax\n mov %rax,{i}\n{begin}:\n mov {i},%rax\n cmp {to[x]},%rax\n jge {end}\n"
+    now[x]=i+""
+    ends.push(" incq {i}\n jmp {begin}\n{end}:\n")
+  now[inner]=from[inner]+""
+  var k=Kern(inner)
+  let n=tmp(&b)
+  b.code+=" mov {to[inner]},%rax\n sub {from[inner]},%rax\n mov %rax,{n}\n"
+  let label=kernel(g,&b,&t,&k,now)
+  if k.bad or k.args.len>5:
+    b.code=hold
+    forget(&b,known)
+    return false
+  var args:[Str]=[n+""]
+  for x in k.args: args.push(x+"")
+  call(&b,label,args)
+  while ends.len>0: b.code+=ends.pop()
+  b.code+=" jmp {done}\n{as_is}:\n"
+  forget(&b,known)
+  b.still=true
+  loop1(g,&b,e)
+  b.still=false
+  b.code+="{done}:\n"
+  forget(&b,known)
+  swap(&b.code,&hold)
+  b.code+=hold
+  return true
+
+fn copy_acc(a:Acc)->Acc:
+  return Acc(a.list+"",a.flat,copy_part(a.row),copy_part(a.col),a.wide+"",a.slot+"",a.id)
+
+fn copy_part(p:Part)->Part:
+  var names:[Str]=[]
+  for x in p.names: names.push(x+"")
+  return Part(p.at,p.k,names)
+
+fn by_value_of(t:Nest,a:Acc)->Str:
+  if a.wide.startswith("$"): return a.wide+""
+  let name=a.wide+""
+  return t.slots[name]+""
+
+# A part's value, a slot, when the counters have these values (more is added).
+fn part_value(var b:B,t:Nest,p:Part,at:[Str],scale:Str,more:Int)->Str:
+  b.code+=" mov ${p.k+(more if p.at>=0 else 0)},%rax\n"
+  if p.at>=0: b.code+=" add {at[p.at]},%rax\n"
+  for x in p.names:
+    let name=x[1..x.len]+""
+    b.code+=" {"add" if x[0]=='+' else "sub"} {t.slots[name]},%rax\n"
+  return save(&b)
+
+# The inner loop's function; its arguments are worked out into slots here (k.args).
+fn kernel(g:Info,var b:B,var t:Nest,var k:Kern,now:[Str])->Str:
+  let s=copy_path(t.body[0])
+  let label="Vk"+newlabel(&b).replace(".","_")
+  # (one value at a time where a flat list is walked across its rows)
+  var lanes=2
+  for a in t.accs:
+    if a.flat and a.row.at==k.inner: lanes=1
+  # what assigning does: the operation in +=, with the element first
+  var value=copy_path(s.c[1])
+  if s.o!="" and s.o!="=": value=node("bin","",s.o[0..s.o.len-1],t.t,s,[copy_path(s.c[0]),value])
+  var next=0
+  var body=""
+  let many=8 if lanes==2 else 1
+  for off in 0..many:
+    if off%lanes!=0: continue
+    let r=lane(g,&b,&t,&k,value,0,off,lanes,now,&next)
+    body+=r.code+store(g,&b,&t,&k,r.reg,off,lanes,now,&next)
+  let r=lane(g,&b,&t,&k,value,0,0,1,now,&next)
+  let last=r.code+store(g,&b,&t,&k,r.reg,0,1,now,&next)
+  if k.bad: return ""
+  let regs=["%rsi","%rdx","%rcx","%r8","%r9"]
+  var step=""
+  var step1=""
+  if k.args.len>5:
+    k.bad=true
+    return ""
+  for i,wide in k.step:
+    if wide>=0:
+      step+=" add ${wide*many},{regs[i]}\n"
+      step1+=" add ${wide},{regs[i]}\n"
+    else:
+      # (a flat list's next row: the argument after it has the bytes between two)
+      step+=" add {regs[i+1]},{regs[i]}\n"
+      step1+=" add {regs[i+1]},{regs[i]}\n"
+  var text=".text\n.balign 16\n{label}:\n"+k.setup
+  if lanes==2: text+=" cmp $8,%rdi\n jl {label}t\n{label}m:\n{body}{step} sub $8,%rdi\n cmp $8,%rdi\n jge {label}m\n"
+  text+="{label}t:\n cmp $0,%rdi\n jle {label}e\n{label}u:\n{last}{step1} sub $1,%rdi\n cmp $0,%rdi\n jg {label}u\n{label}e:\n ret\n"
+  b.aux+=text
+  return label
+
+type Lane:
+  code, reg: Str
+
+fn xmm(i:Int)->Str: return "%xmm{i}"
+
+# The register with a value that stays the same during the inner loop: an argument (its slot), a constant's bits.
+fn stays(var b:B,var k:Kern,key,slot:Str,bits:Int,var next:Int)->Str:
+  if key in k.stays: return xmm(k.stays[key])
+  if next>=8: k.bad=true
+  let r=(16 if b.arm else 8)+next
+  next+=1
+  k.stays[key]=r
+  if slot!="":
+    if k.args.len>=5: k.bad=true
+    else: k.setup+=" movq {["%rsi","%rdx","%rcx","%r8","%r9"][k.args.len]},{xmm(r)}\n unpcklpd {xmm(r)},{xmm(r)}\n"
+    k.args.push(slot+"")
+  else: k.setup+=" movabs ${bits},%rax\n movq %rax,{xmm(r)}\n unpcklpd {xmm(r)},{xmm(r)}\n"
+  return xmm(r)
+
+# Where element a is `off` passes on: the argument with its address, and the bytes from there. Its row's address, for one
+# that goes across the rows (rows: the argument after has its place in the row).
+fn place_of(var b:B,t:Nest,var k:Kern,a:Acc,now:[Str])->Int:
+  let across=a.row.at==k.inner
+  let key=a.list+"|"+part_key(a.row,false if across else true)+"|"+a.wide+"|"+part_key(a.col,across)
+  if key in k.pointer: return k.pointer[key]
+  let at=k.args.len
+  k.pointer[key]=at
+  k.base[key]=a.row.k if across else a.col.k
+  if a.flat:
+    let c=part_value(&b,t,a.col,now,"",0)
+    b.code+=" mov {c},%rax\n"
+    if a.wide!="":
+      let r=part_value(&b,t,a.row,now,"",0)
+      b.code+=" mov {r},%rax\n mov {by_value_of(t,a)},%rcx\n imul %rcx,%rax\n add {c},%rax\n"
+    b.code+=" shl $3,%rax\n mov {a.slot},%rcx\n add (%rcx),%rax\n"
+    k.args.push(save(&b))
+    if across:
+      b.code+=" mov {by_value_of(t,a)},%rax\n shl $3,%rax\n"
+      k.args.push(save(&b))
+      k.step[at]=-1
+    else: k.step[at]=8
+    return at
+  let r=part_value(&b,t,a.row,now,"",0)
+  let c=part_value(&b,t,a.col,now,"",0)
+  b.code+=" mov {r},%rax\n shl $3,%rax\n mov {a.slot},%rcx\n add (%rcx),%rax\n"
+  if across:
+    k.args.push(save(&b))
+    b.code+=" mov {c},%rax\n shl $3,%rax\n"
+    k.args.push(save(&b))
+  else:
+    b.code+=" mov (%rax),%rcx\n mov {c},%rax\n shl $3,%rax\n add (%rcx),%rax\n"
+    k.args.push(save(&b))
+  k.step[at]=8
+  return at
+
+fn arg_reg(var k:Kern,i:Int)->Str:
+  if i>=5: k.bad=true
+  return ["%rsi","%rdx","%rcx","%r8","%r9"][min(i,4)]+""
+
+# e, `off` passes on, for one pass or two, in a register from %xmm{r} on.
+fn lane(g:Info,var b:B,var t:Nest,var k:Kern,e:N,r,off,lanes:Int,now:[Str],var next:Int)->Lane:
+  if r>5: k.bad=true
+  if e.k=="float":
+    let bits=(float(e.v) else 0.0).bits()
+    return Lane("",stays(&b,&k,"#{bits}","",bits,&next))
+  if e.k=="int": return Lane("",stays(&b,&k,"#{e.num}","",e.num,&next))
+  if e.k=="name":
+    let slot=b.locals[lookup(b,e.n)].slot+""
+    return Lane("",stays(&b,&k,"="+e.n,slot,0,&next))
+  if e.k=="index":
+    var a=Acc("")
+    if not acc_of(g,b,e,&t,&a): k.bad=true
+    a.slot=argval(g,&b,node("name",a.list,"","",e,[]))
+    let across=a.row.at==k.inner
+    if across and a.col.at==k.inner: k.bad=true
+    if not across and a.col.at!=k.inner:
+      let key="@"+acc_key(a)
+      if key in k.stays: return Lane("",xmm(k.stays[key]))
+      # (an element that stays the same: read once)
+      var one=Kern(-2)
+      let p=place_of(&b,t,&one,a,now)
+      b.code+=" mov {one.args[p]},%rcx\n mov (%rcx),%rax\n"
+      let held=save(&b)
+      return Lane("",stays(&b,&k,key,held,0,&next))
+    let p=place_of(&b,t,&k,a,now)
+    let key=a.list+"|"+part_key(a.row,false if across else true)+"|"+a.wide+"|"+part_key(a.col,across)
+    let d=(a.row.k if across else a.col.k)-k.base[key]
+    let to=xmm(r)
+    if not across: return Lane(" {"movupd" if lanes==2 else "movq"} {8*(off+d)}({arg_reg(&k,p)}),{to}\n",to)
+    if a.flat:
+      if d!=0: k.bad=true
+      return Lane(" movq ({arg_reg(&k,p)}),{to}\n",to)
+    var code=" mov {8*(off+d)}({arg_reg(&k,p)}),%rax\n mov (%rax),%rax\n movq (%rax,{arg_reg(&k,p+1)}),{to}\n"
+    if lanes==2: code+=" mov {8*(off+d+1)}({arg_reg(&k,p)}),%rax\n mov (%rax),%rax\n movq (%rax,{arg_reg(&k,p+1)}),{xmm(r+1)}\n unpcklpd {xmm(r+1)},{to}\n"
+    return Lane(code,to)
+  if e.k=="un" or e.k=="call":
+    let of=copy_path(e.c[0]) if e.k=="un" else copy_path(e.c[1].c[0])
+    let x=lane(g,&b,&t,&k,of,r,off,lanes,now,&next)
+    let to=xmm(r)
+    if e.k=="call" and e.c[0].n=="sqrt": return Lane(x.code+" {"sqrtpd" if lanes==2 else "sqrtsd"} {x.reg},{to}\n",to)
+    let mask=stays(&b,&k,"#-0","",-9223372036854775807-1,&next) if e.k=="un" else stays(&b,&k,"#abs","",9223372036854775807,&next)
+    return Lane(x.code+(" movapd {x.reg},{to}\n" if x.reg!=to else "")+" {"pxor" if e.k=="un" else "pand"} {mask},{to}\n",to)
+  let x=lane(g,&b,&t,&k,e.c[0],r,off,lanes,now,&next)
+  let y=lane(g,&b,&t,&k,e.c[1],r+1,off,lanes,now,&next)
+  let to=xmm(r)
+  var op=""
+  if t.t=="Float": op=("add" if e.o=="+" else "sub" if e.o=="-" else "mul" if e.o=="*" else "div")+("pd" if lanes==2 else "sd")
+  else: op="paddq" if e.o=="+%" else "psubq" if e.o=="-%" else "pand" if e.o=="&" else "por" if e.o=="|" else "pxor"
+  return Lane(x.code+y.code+(" movapd {x.reg},{to}\n" if x.reg!=to else "")+" {op} {y.reg},{to}\n",to)
+
+fn store(g:Info,var b:B,var t:Nest,var k:Kern,from:Str,off,lanes:Int,now:[Str],var next:Int)->Str:
+  let a=copy_acc(t.accs[0])
+  let across=a.row.at==k.inner
+  if across and a.col.at==k.inner: k.bad=true
+  let p=place_of(&b,t,&k,a,now)
+  let key=a.list+"|"+part_key(a.row,false if across else true)+"|"+a.wide+"|"+part_key(a.col,across)
+  let d=(a.row.k if across else a.col.k)-k.base[key]
+  if not across: return " {"movupd" if lanes==2 else "movq"} {from},{8*(off+d)}({arg_reg(&k,p)})\n"
+  if a.flat:
+    if d!=0: k.bad=true
+    return " movq {from},({arg_reg(&k,p)})\n"
+  var code=" mov {8*(off+d)}({arg_reg(&k,p)}),%rax\n mov (%rax),%rax\n movq {from},(%rax,{arg_reg(&k,p+1)})\n"
+  if lanes==2: code+=" mov {8*(off+d+1)}({arg_reg(&k,p)}),%rax\n mov (%rax),%rax\n movapd {from},{xmm(5)}\n unpckhpd {xmm(5)},{xmm(5)}\n movq {xmm(5)},(%rax,{arg_reg(&k,p+1)})\n"
+  return code
 
 fn loop1(g:Info,var b:B,e:N):
   var again:[Str]=[]
