@@ -1,5 +1,9 @@
 # Direct Vu backend
 
+To compile a program of your own (Linux on x86-64 or ARM64, or a Mac):
+
+    sh compiler/x64/direct/compile.sh hello.vu        # makes ./hello
+
 Experimental build of vknip for x86-64 Linux, ARM64 Linux and ARM64 macOS (arm64.vu lowers the
 x86-64 text this backend writes: see [HANDOFF.md](HANDOFF.md)). The compiler and application source
 revision is vu0tran/vu at 9490781726d809729b27436195c01710c3909f66. Start with [HANDOFF.md](HANDOFF.md) for the active performance targets.
