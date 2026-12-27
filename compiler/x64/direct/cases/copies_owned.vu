@@ -1,0 +1,60 @@
+type P:
+  name: Str
+  xs: [Int]
+  next: P? = nil
+type E:
+  A
+  B(s: Str, l: [Str])
+type W:
+  m: {Str: [P]}
+  s: Set[Str]
+fn mk(i: Int) -> P: return P("n{i}", [i, i + 1], P("m{i}", []))
+fn mb(i: Int) -> E: return B("b{i}", ["x{i}", "y"]) if i % 2 == 0 else A
+fn names(i: Int) -> [Str]: return ["a{i}", "b{i}"]
+fn main():
+  var n = 0
+  var keep: [P] = []
+  for i in 0..2000:
+    let a = mk(i)
+    let b = "n{i}"
+    if a == mk(i): n += 1
+    if [b, "q{i}"] == ["n{i}", "q{i}"]: n += 1
+    if mb(i) == B("b{i}", ["x{i}", "y"]): n += 1
+    if mb(i) != A: n += 1
+    if names(i) in [names(i + 1), names(i)]: n += 1
+    if [names(i)] == [names(i)]: n += 1
+    var c = copy(a)
+    c.xs.push(4)
+    c.name += "z"
+    if c != a and a.name == b: n += 1
+    if i % 100 == 0: keep.push(c)
+    let d = copy(names(i))
+    if d[0] == "a{i}": n += 1
+    let e = copy(b)
+    if e == b: n += 1
+  print("{n} {keep.len} {keep[3].name} {keep[3].xs.len}")
+  var w = W({}, {})
+  for i in 0..300:
+    w.s.add("k{i % 7}")
+    let k = "k{i % 5}"
+    if k in w.m: w.m[k].push(mk(i))
+    else: w.m["k{i % 5}"] = [mk(i)]
+  let z = copy(w)
+  w.m["k1"][0].name = "changed"
+  w.s.remove("k1")
+  w.m.remove("k2")
+  print("{z == w} {z.m["k1"][0].name} {w.m["k1"][0].name} {z.s.len} {w.s.len} {z.m.len} {w.m.len}")
+  let t = to_json(z)
+  match from_json(t, W):
+    ok(v): print("{v == z} {t.len}")
+    err(e): print(e)
+  var total = 0
+  for i in 0..500:
+    let s = to_json(mk(i))
+    match from_json(s, P):
+      ok(v): total += v.xs[1] + v.name.len
+      err(e): print(e)
+    match from_json(s[0..s.len - 3] + "", P):
+      ok(v): print("?")
+      err(e): total += e.len
+  print("{total}")

@@ -1,0 +1,64 @@
+# for i, x in a list, sort by a key, a heap's moves, and typed errors passed on as messages.
+type Job:
+  name: Str
+  at: Int
+
+type P:
+  x: Int
+  y: Int
+
+type Wrong:
+  Gone
+  Far(per: Int, who: Str, how: Float, list: [Int])
+
+fn names_of(js: [Job]) -> Str:
+  var s = ""
+  for j in js: s += j.name
+  return s
+
+fn check(n: Int) -> Int throws Wrong:
+  if n == 1: fail Gone
+  if n == 2: fail Far(7, "me", 1.5, [1])
+  return n
+
+fn pass(n: Int) -> Int throws: return check(n)? + 1
+
+fn main():
+  let names = ["a", "b", "c"]
+  var line = ""
+  for i, n in names: line += "{i}{n} "
+  for i, _ in names: line += "{i} "
+  for _, n in names: line += n
+  print("{line}")
+  var ps = [P(1, 2), P(3, 4)]
+  for i, p in ps: line += "{i}:{p.x + p.y} "
+  for i, var p in ps: p.x += i * 10
+  print("{line} {ps[1].x}")
+  for i, n in names:
+    if i == 1: continue
+    line += "{i}{n}"
+  print("{line}")
+  var js = [Job("d", 3), Job("a", 1), Job("c", 3), Job("b", 2)]
+  js.sort(key: fn(j) => j.at)
+  print(names_of(js))
+  js.sort(key: fn(j) => j.at, reverse: true)
+  print(names_of(js))
+  js.sort(key: fn(j) => j.name)
+  print(names_of(js))
+  ps.sort(key: fn(p) => -p.x)
+  print("{ps[0].x} {ps[1].x}")
+  var xs = [5, 3, 9, 1, 7, 2]
+  for i in 0..xs.len / 2: xs.sift_down(xs.len / 2 - 1 - i, by: fn(a, b) => a < b)
+  print(to_json(xs))
+  xs.push(0)
+  xs.sift_up(xs.len - 1, by: fn(a, b) => a < b)
+  print(to_json(xs))
+  for i in 0..4:
+    match pass(i):
+      ok(v): print("ok {v}")
+      err(e): print("fail {e}")
+  assert(xs.len == 7)
+  assert(xs[0] == 0, "first")
+  let s = share([1, 2, 3])
+  let f = fn(i: Int) => s.value[i]
+  print("{f(2)} {s.value.len}")

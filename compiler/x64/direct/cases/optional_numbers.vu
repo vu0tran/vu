@@ -1,0 +1,83 @@
+# Numbers that may be nil: in variables, fields, lists, maps, as results and across calls.
+type P:
+  a: Int? = nil
+  b: Float? = 1.5
+  c: Bool? = nil
+  d: Byte? = nil
+
+type Bad:
+  Empty
+  Wrong(at: Int)
+
+fn half(n: Int) -> Int?:
+  if n % 2 != 0: return nil
+  return n / 2
+
+fn text(n: Int) -> Str? throws:
+  if n < 0: fail "negative"
+  if n == 0: return nil
+  return "t{n}"
+
+fn count(n: Int) -> Int? throws Bad:
+  if n < 0: fail Wrong(n)
+  if n > 100: fail Empty
+  return half(n)
+
+fn both(n: Int) -> Int? throws Bad:
+  let v = count(n)?
+  if v != nil: return v
+  return nil
+
+fn show(x: Int?) -> Str:
+  if v = x: return "{v}"
+  return "nil"
+
+fn main():
+  var x: Int? = half(10)
+  print("{show(x)} {show(half(3))} {show(nil)} {show(0)}")
+  x = nil
+  print("{show(x)} {x == nil} {x != nil}")
+  x = 0
+  print("{show(x)} {x == nil} {x else 9}")
+  x = half(7)
+  print("{x else 9}")
+  var p = P()
+  print("{show(p.a)} {p.b else 0.0} {p.c else true} {p.d else 'x'}")
+  p.a = -5
+  p.b = nil
+  p.c = false
+  p.d = 'q'
+  print("{show(p.a)} {p.b else 0.25} {p.c else true} {p.d else 'x'}")
+  p.b = 0.0
+  print("{p.b == nil} {p.b else 9.0}")
+  let q = P(a: half(8), c: true)
+  print("{show(q.a)} {q.b else 0.0} {q.c else false} {q.d == nil}")
+  var xs: [Int?] = [1, nil, 0, half(5), half(6)]
+  xs.push(half(100))
+  xs.push(nil)
+  xs[0] = nil
+  var line = ""
+  for v in xs: line += show(v) + " "
+  print("{line} {xs.len}")
+  for i in -1..3:
+    match text(i):
+      ok(v): print("ok {v else "nothing"}")
+      err(e): print("fail {e}")
+  print("{(text(0) else "failed") else "nil"} {(text(5) else "failed") else "nil"} {(text(-1) else "failed") else "nil"}")
+  for i in [4, 5, -3, 101]:
+    match both(i):
+      ok(v): print("ok {show(v)}")
+      err(e):
+        match e:
+          Empty: print("empty")
+          Wrong(at): print("wrong {at}")
+  let same: Int? = 3
+  let other: Int? = 3
+  print("{same == other} {same == half(6)} {same == half(5)} {half(5) == nil}")
+  let big: Int? = 9223372036854775807
+  let low: Int? = -9223372036854775807
+  print("{show(big)} {show(low)}")
+  let f = fn(n: Int) => half(n)
+  print("{show(f(12))} {show(f(13))}")
+  let g = fn(n: Int) -> Str? throws => text(n)?
+  print("{(g(3) else "failed") else "nil"} {(g(0) else "failed") else "nil"} {(g(-2) else "failed") else "nil"}")
