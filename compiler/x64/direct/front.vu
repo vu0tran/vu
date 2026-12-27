@@ -176,6 +176,22 @@ fn meant(var g: G, var e: Node, var used: {Str: Bool}):
   else: kids.push(made_node(&g, "arg", line, "", [self]))
   for i in 1..e.kids.len: kids.push(copy_node(e.kids[i]))
   e.kids = kids
+  # (arguments by name, and the ones left out: an interface's function has its defaults in the interface)
+  var f = to[1..to.len] + "" if to.startswith("@") else to + ""
+  let mark = impl_mark(f)
+  if mark >= 0: f = f[0..mark] + ""
+  f = ifn_bare(f)
+  if to in g.fn_inst: f = g.fn_inst[to].tmpl + ""
+  if f in g.ro[0].value.psigs:
+    let ps = copy_node(g.ro[0].value.psigs[f])
+    let had = g.np_nid
+    var nid = had
+    var bad = 0
+    let said = np_fill(&e, ps, "", &nid, &bad)
+    g.np_nid = nid
+    if to in g.fns:
+      for i in 1..e.kids.len:
+        if e.kids[i].op == "default" and i <= g.fns[to].params.len: g.ety[e.kids[i].kids[0].id] = g.fns[to].params[i - 1].ty + ""
 
 # A function, written under the name it's called by.
 fn settle_fn(var g: G, var f: Node, name: Str, var used: {Str: Bool}):
