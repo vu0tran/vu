@@ -1573,19 +1573,32 @@ fn dxpartlen_at(s,sep,from: Int) -> Int:
   let to = dxnext(s,sep,from)
   return (dxload(s,1) if to < 0 else to) - from
 
-# s.lower() == x (up: s.upper() == x): 1, 0, or 2 when s isn't all ASCII
+# s.lower() == x (up: s.upper() == x): 1, 0, or 2 when that takes more than the ASCII letters. 8 bytes at a time: a
+# byte that is a letter to change gets its top bit set by the first sum and not by the second.
 fn dxcaseis(s,x,up: Int) -> Int:
   let n = dxload(s,1)
   let p = dxload(s,0)
   let q = dxload(x,0)
+  let same = n == dxload(x,1)
+  let first = 2242545357980376863 if up == 1 else 4557430888798830399
+  let past = 361700864190383365 if up == 1 else 2676586395008836901
+  let top = -9187201950435737472
+  var i = 0
+  while i + 8 <= n:
+    let w = dxload(p+i,0)
+    if w & top != 0: return 2
+    if same:
+      let hit = (w +% first) & ((w +% past) ^ -1) & top
+      if w ^ (hit >>> 2) != dxload(q+i,0): return 0
+    i += 8
   let from = 97 if up == 1 else 65
-  var same = n == dxload(x,1)
-  for i in 0..n:
+  while i < n:
     var c = dxload1(p,i)
     if c >= 128: return 2
     if same:
       if c >= from and c < from + 26: c = c ^ 32
-      if c != dxload1(q,i): same = false
+      if c != dxload1(q,i): return 0
+    i += 1
   return 1 if same else 0
 
 # x + y, or the program stops.

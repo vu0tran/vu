@@ -3096,7 +3096,7 @@ fn invoke1(g:Info,var b:B,e:N):
   if n=="dxload4" or n=="dxstore4" or n=="dxload4s":
     b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n"
     if n=="dxload4": b.code+=" mov (%rcx,%rdx,4),%eax\n"
-    elif n=="dxload4s": b.code+=" mov (%rcx,%rdx,4),%eax\n shl $32,%rax\n sar $32,%rax\n"
+    elif n=="dxload4s": b.code+=" movslq (%rcx,%rdx,4),%rax\n"
     else: b.code+=" mov {p[2]},%rax\n mov %eax,(%rcx,%rdx,4)\n"
     return
   if b.trusted and n.startswith("dxc_"):
@@ -4942,6 +4942,10 @@ fn stmt1(g:Info,var b:B,e:N):
       if now!="" and now.count("[")<=1: b.seen.push(seen(now,stored))
   elif k=="spawn": closure(g,&b,e)
   elif k=="fence": forget(&b,0)
+  elif k=="bound":
+    let at=argval(g,&b,e.c[0])
+    let n=argval(g,&b,e.c[1])
+    b.code+=" mov {at},%rax\n cmp {n},%rax\n jae .Lbounds\n"
   elif k=="fanout":
     let does=argval(g,&b,e.c[0])
     let turns=argval(g,&b,e.c[1])
@@ -7783,6 +7787,7 @@ fn simplify(var g:Info,own:Int):
       pour(g,&e)
       kept_storage(g,&e,&id)
       sum_loops(&e)
+      lifted(&e)
       sided(&g,&e,&id)
       mapped(g,&e,&id)
       fanned(g,&e,&id)
@@ -7804,50 +7809,62 @@ fn there(e:N)->N:
   x.o="u"
   return x
 
-# How running e may end: 0 always the same way, 1 it may stop the program (or go on for ever), 2 it does
-# something else that can be seen, or nobody here knows.
+# How running e may end: 0 always the same way; 1 it may stop the program, at a number, an index or a key it
+# can't go on with (this backend says the same whichever it was, so that two of these may change places); 2 it
+# may go on for ever; 3 it does something else that can be seen, or nobody here knows.
 fn ending(g:Info,e:N,deep:Int)->Int:
-  if deep>12: return 2
-  if e.k=="fanout": return 1
+  if deep>12: return 3
+  if e.k=="fanout": return 2
   var worst=0
-  if e.k in ["block","let","assign","if","range","each","return","break","continue","name","int","float","bool","char","field","arg","ref","ifexp","ifx","pass","exprstmt","str","text","part","uindex","list","map","pair","seq","rewind","fence","raw"]:
+  if e.k in ["block","let","assign","if","range","each","return","break","continue","name","int","float","bool","char","field","arg","ref","ifexp","ifx","pass","exprstmt","str","text","part","uindex","list","map","pair","seq","rewind","fence","raw","bound"]:
     # (an assignment with an operator, and one to an element)
     if e.k=="assign" and ((e.o!="=" and e.o!="") or e.c[0].k!="name"): worst=1
-    if e.k=="list" and e.o!="": return 2
+    if e.k=="list" and e.o!="": return 3
     if e.k=="range" and e.o!="": worst=1
-    if e.k=="part": worst=1
+    if e.k=="part" or e.k=="bound": worst=1
   elif e.k=="index": worst=0 if e.o=="u" else 1
-  elif e.k=="while" or e.k=="slice": worst=1
+  elif e.k=="while": worst=2
+  elif e.k=="slice": worst=1
   elif e.k=="un":
     if e.o=="-" and e.c[0].k!="int" and e.t!="Float": worst=1
   elif e.k=="bin":
     if e.o in ["+","-","*"]: worst=0 if e.t=="Float" else 1
     elif e.o=="/" or e.o=="%": worst=0 if e.t=="Float" or (e.c[1].k=="int" and e.c[1].num>0) else 1
     elif e.o in ["<<",">>",">>>"]: worst=0 if e.c[1].k=="int" and e.c[1].num>=0 and e.c[1].num<64 else 1
-    elif not (e.o in ["+%","-%","*%","&","|","^","<",">","<=",">=","==","!=","and","or","in"]): return 2
-    if (e.c[0].t=="" or made(g,e.c[0].t) or e.c[1].t=="" or made(g,e.c[1].t)) and own_ops(g): return 2
+    elif not (e.o in ["+%","-%","*%","&","|","^","<",">","<=",">=","==","!=","and","or","in"]): return 3
+    if (e.c[0].t=="" or made(g,e.c[0].t) or e.c[1].t=="" or made(g,e.c[1].t)) and own_ops(g): return 3
   elif e.k=="call":
     let h=e.c[0]
     if h.k=="field":
-      if h.t.startswith("<") or h.c[0].t.startswith("<") or h.c[0].k!="name" and h.c[0].k!="field" and h.c[0].k!="index": return 2
+      if h.t.startswith("<") or h.c[0].t.startswith("<") or h.c[0].k!="name" and h.c[0].k!="field" and h.c[0].k!="index": return 3
       if h.n in ["pop","remove","split","find","count","strip","lower","upper","replace","startswith","endswith"]: worst=1
-      elif not (h.n in ["get","push","add"]): return 2
+      elif not (h.n in ["get","push","add"]): return 3
       worst=max(worst,ending(g,h.c[0],deep))
-    elif h.k!="name" or h.t!="": return 2
+    elif h.k!="name" or h.t!="": return 3
     elif h.n=="dxfail" or h.n=="dxask": worst=1
     elif h.n in g.fun:
       let f=g.items[g.fun[h.n]]
-      if f.o!="" or f.ns!="" or fallible(f) or f.c.len!=2: return 2
-      worst=ending(g,f.c[1],deep+4)
+      if f.o!="" or f.ns!="" or fallible(f) or f.c.len!=2: return 3
+      worst=max(ending(g,f.c[1],deep+4),2 if uses(f.c[1],h.n) else 0)
     elif h.n in g.rec or h.n in g.variants: worst=0
-    elif not (h.n in ["min","max"]): return 2
+    elif not (h.n in ["min","max"]): return 3
     for i in 1..e.c.len: worst=max(worst,ending(g,e.c[i],deep))
     return worst
-  else: return 2
+  else: return 3
   for x in e.c:
-    if worst==2: return 2
+    if worst==3: return 3
     worst=max(worst,ending(g,x,deep))
   return worst
+
+# Whether parts that end like this can run in another order: nobody sees it, unless one goes on for ever.
+fn trade_places(ends:[Int])->Bool:
+  var most=0
+  var some=0
+  for x in ends:
+    if x>=3: return false
+    most=max(most,x)
+    if x>0: some+=1
+  return most<2 or some==1
 
 fn own_ops(g:Info)->Bool:
   for name,i in g.fun:
@@ -8026,11 +8043,7 @@ fn pour_one(g:Info,var e:N,at:Int)->Bool:
     names_of(e.c[j],&made2,&touched2,&said2)
     if leaves(e.c[j],true): return false
     ends[2]=max(ends[2],ending(g,e.c[j],0))
-  var stopping=0
-  for x in ends:
-    if x==2: return false
-    stopping+=x
-  if stopping>1: return false
+  if not trade_places(ends): return false
   if overlap(touched1,said2,name) or overlap(made1,said2,name) or overlap(touched2,said1,name) or overlap(made2,said1,name) or overlap(made1,made2,name): return false
   # (a middle that declares what the second loop changes is fine: both keep their order)
   var loop=copy_path(e.c[from])
@@ -8448,7 +8461,7 @@ fn sided(var g:Info,var e:N,var id:Int):
     if call.c[i].k!="arg" or call.c[i].n!="" or not simple(call.c[i].c[0]) or not still_there(body,call.c[i].c[0]): return
   # (what the turns do can't be seen, nor stop the program before a call would have)
   var rest=copy_path(body)
-  if instead(&rest,call,int_node(0,e))!=1 or ending(g,rest,0)>1: return
+  if instead(&rest,call,int_node(0,e))!=1 or ending(g,rest,0)>2: return
   let kind=stepping(g,f)
   var words=0
   if f.n+"__s" in g.fun:
@@ -8555,7 +8568,7 @@ fn blocked(g:Info,var e:N,var id:Int):
   for i in 1..call.c.len:
     if not still_there(body,call.c[i].c[0]): return
   var rest=copy_path(body)
-  if instead(&rest,call,int_node(0,e))<1 or ending(g,rest,0)>1: return
+  if instead(&rest,call,int_node(0,e))<1 or ending(g,rest,0)>2: return
   id+=1
   let at=node("name","$bat{id}","","Int",e,[])
   let n=node("name","$blen{id}","","Int",e,[])
@@ -8842,7 +8855,7 @@ fn topped(g:Info,var e:N,var id:Int):
     find_pushes(e.c[fill],name,&given)
     if given.len!=1 or count_uses(e.c[fill],name)!=1: continue
     # one of the two may stop the program, and nothing else can be seen
-    if ending(g,e.c[fill],0)+ending(g,key.c[1],0)>1 or not only_param(key.c[1],key.c[0].c[0].n): continue
+    if not trade_places([ending(g,e.c[fill],0),ending(g,key.c[1],0)]) or not only_param(key.c[1],key.c[0].c[0].n): continue
     # how many are needed
     var most=0
     var cut=false
@@ -9114,10 +9127,7 @@ fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,bools:Bool,up:{Str:Reach},var id:Int
   for i in 0..e.c.len: slimmed(&e.c[i],name,d,n,c,how,bools,up,&id)
 
 # The program stops unless at is one of n.
-fn inside_of(at,n:N,sure:Bool)->N:
-  let over=node("bin","",">=","Bool",at,[copy_path(at),copy_path(n)])
-  let out=over if sure else node("bin","","or","Bool",at,[node("bin","","<","Bool",at,[copy_path(at),int_node(0,at)]),over])
-  return node("if","","","",at,[out,node("block","","","",at,[node("exprstmt","","","",at,[support_call("dxfail",[],"~void",at)])])])
+fn inside_of(at,n:N,sure:Bool)->N: return node("bound","","","",at,[copy_path(at),copy_path(n)])
 
 # In main: var xs: [Int] = [] (or [0] * n) whose numbers all fit in 32 bits, and that's only pushed to, read and set
 # here: 4 bytes each, and its length and storage in variables. (narrow_lists in c4d_narrow.vu)
@@ -9347,7 +9357,7 @@ fn mapped(g:Info,var e:N,var id:Int):
     let v=copy_path(x.c[last].c[0].c[0].c[1].c[0])
     var found:[N]=[]
     calls_out(g,v,&found)
-    if found.len==0 or ending(g,v,0)>1: continue
+    if found.len==0 or ending(g,v,0)>2: continue
     if x.k=="each" and (x.c[0].k!="name" or not x.c[0].t.startswith("[") or not one_word(x.c[0].t[1..max(1,x.c[0].t.len-1)])): continue
     if x.k=="range" and not (simple(x.c[0]) and (simple(x.c[1]) or (x.c[1].k=="field" and x.c[1].n=="len" and x.c[1].c[0].k=="name"))): continue
     id+=1
@@ -9394,7 +9404,7 @@ fn mapped(g:Info,var e:N,var id:Int):
 fn fanned(g:Info,var e:N,var id:Int):
   for i in 0..e.c.len: fanned(g,&e.c[i],&id)
   if e.k!="range" or e.o!="par" or e.c.len!=3 or e.a: return
-  if ending(g,e.c[2],0)>1 or leaves(e.c[2],false) or not apart_writes(e.c[2],e.n): return
+  if ending(g,e.c[2],0)>2 or leaves(e.c[2],false) or not apart_writes(e.c[2],e.n): return
   id+=1
   let lo=node("name","$p{id}","","Int",e,[])
   let hi=node("name","$q{id}","","Int",e,[])
@@ -9439,6 +9449,37 @@ fn own_writes(e:N,made:{Str:Bool})->Bool:
     if not own_writes(x,made): return false
   return true
 
+# for x in 1..w: (let a = w - 1; ...): what a loop's first statements work out the same at every turn is worked out in
+# front of it, once it's known that there is a turn.
+fn lifted(var e:N):
+  for i in 0..e.c.len: lifted(&e.c[i])
+  if e.k!="range" or e.o!="" or e.a or e.b or e.c.len!=3 or e.c[2].k!="block": return
+  if not simple(e.c[0]) or not (simple(e.c[1]) or (e.c[1].k=="field" and e.c[1].n=="len" and e.c[1].c[0].k=="name")): return
+  var up:[N]=[]
+  var rest:[N]=[]
+  var on=true
+  for x in e.c[2].c:
+    if on and x.k=="let" and not x.a and x.o=="" and x.c[0].k=="bin" and simple(x.c[0]) and still_there(e,x.c[0]): up.push(copy_path(x))
+    else:
+      rest.push(copy_path(x))
+      # (as far as nothing before it leaves the turn, or can be seen)
+      if x.k!="let" and x.k!="assign" and x.k!="block" and x.k!="if": on=false
+      elif x.k!="let" and (leaves(x,false) or shows(x)): on=false
+      elif x.k=="let" and shows(x): on=false
+  if up.len==0: return
+  var loop=copy_path(e)
+  loop.c[2].c=rest
+  up.push(loop)
+  let some=node("if","","","",e,[node("bin","","<","Bool",e,[copy_path(e.c[0]),copy_path(e.c[1])]),node("block","","","",e,up)])
+  e=some
+
+# Whether e may do more than work something out: a call, a loop.
+fn shows(e:N)->Bool:
+  if e.k=="call" or e.k=="while" or e.k=="range" or e.k=="each" or e.k=="spawn" or e.k=="fanout" or e.k=="seq": return true
+  for x in e.c:
+    if shows(x): return true
+  return false
+
 # A call in a loop of a function that works something out in a loop of its own from its arguments alone.
 fn worked_out(g:Info,e:N)->Bool:
   if e.k!="call" or e.c[0].k!="name" or e.c[0].t!="" or not (e.c[0].n in g.fun): return false
@@ -9449,7 +9490,7 @@ fn worked_out(g:Info,e:N)->Bool:
     if p.a or p.b: return false
   for i in 1..e.c.len:
     if e.c[i].k!="arg" or e.c[i].n!="" or not simple(e.c[i].c[0]): return false
-  return loops_in(f.c[1]) and ending(g,f.c[1],4)<2
+  return loops_in(f.c[1]) and ending(g,f.c[1],4)<3
 
 fn loops_in(e:N)->Bool:
   if e.k in ["while","range","each"]: return true

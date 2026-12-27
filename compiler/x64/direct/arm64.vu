@@ -551,6 +551,11 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
         # (a 32-bit constant clears the rest)
         if a[0] == '$': size = 8
       move(&l, a, b, size)
+    "movslq":
+      if is_reg(l, a): put(&l, "sxtw {xreg(l, b)},{wreg(l, a)}")
+      else:
+        let at = address(&l, a, 4, "x16")
+        put(&l, "ldrsw {xreg(l, b)},{at}")
     "movzbq", "movzbl":
       if is_reg(l, a): put(&l, "and {wreg(l, b)},{wreg(l, a)},#255")
       else: load(&l, a, 1, xreg(l, b))
