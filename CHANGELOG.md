@@ -25,6 +25,13 @@ and thread.
 Checked: test 7396 (reordered, missing, repeated, escaped, long and empty names, names that are prefixes of a
 field's, broken values, a type inside itself) gives what the decoder before gave; 400 generated documents, ten
 of them malformed, give what Python's json gives, with sanitizers too; `run_json.sh`, 109 of 109.
+## CI: a merge asks for the whole gate itself
+
+The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule
+once in the 6 hours it had been on main: nothing had run every suite on the last four merges, and the whole runs
+that merges did start were cancelled by the next merge. Now a merge that can affect any suite asks for a whole gate
+on main, in a run of its own that later merges don't stop. One runs and one waits, for the newest merge. The first
+smaller gate under the new rules passed on #263: 8 parts, 280 of 2,832 targeted tests.
 
 ## CI: a pull request runs less, the scheduled gate everything
 
