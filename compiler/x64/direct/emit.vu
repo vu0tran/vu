@@ -1371,6 +1371,18 @@ fn keep_value(g:Info,var b:B,e:N):
     give_up(&b,"%rax")
     b.code+="{l}:\n"
   elif plain(g,t): copy_struct(g,&b,t)
+  elif mixes(g,t,e):
+    let l=newlabel(&b)
+    b.code+=" test %rax,%rax\n jz {l}\n"
+    let status=tmp(&b)
+    b.code+=" mov %rdx,{status}\n"
+    copy_struct(g,&b,t[0..t.len-1]+"")
+    b.code+=" mov {status},%rdx\n{l}:\n"
+
+# Whether e may make an optional of a plain struct that is somewhere already: (r if c else nil),
+# m.get(k). An optional read from a variable is moved, not copied.
+fn mixes(g:Info,t:Str,e:N)->Bool:
+  return t.endswith("?") and plain(g,t[0..t.len-1]+"") and e.k in ["ifx","orelse","chain","call"]
 
 # The struct at %rax, of plain values only: a copy of it.
 fn copy_struct(g:Info,var b:B,t:Str):
@@ -1400,7 +1412,7 @@ fn storeval(g:Info,var b:B,e:N)->Str:
   let v=scalar(g,b,e)
   if v.startswith("$"): return v
   let t=typ(g,b,e)
-  if not is_place(b,e) or (t!="Str" and t!="Str?" and not plain(g,t)): return argval(g,&b,e)
+  if not is_place(b,e) or (t!="Str" and t!="Str?" and not plain(g,t) and not mixes(g,t,e)): return argval(g,&b,e)
   expr(g,&b,e)
   keep_value(g,&b,e)
   return save(&b)
@@ -2753,7 +2765,7 @@ fn invoke1(g:Info,var b:B,e:N):
     if kept: v=storeval(g,&b,a)
     else: v=argval(g,&b,a)
     var later=false
-    if a.k!="call" and plain(g,typ(g,b,a)):
+    if (a.k!="call" and plain(g,typ(g,b,a))) or (is_place(b,a) and mixes(g,typ(g,b,a),a)):
       for j in i+1..e.c.len:
         if impure(e.c[j]): later=true
     if (next or later) and not v.startswith("$"):
@@ -3447,11 +3459,17 @@ fn arms(g:Info,var b:B,e:N):
       if a.a:
         let names=a.ns.split(",")
         if cellof!="" and not alone(g,a.n):
-          # (a value of numbers only may be shared with a copy of it: the names change a new one)
+          # (a value of numbers and plain structs may be shared with a copy of it: the names change a new one)
           let size=g.sizes.get(a.n,names.len)
           let new=alloc(&b,1+size)
           for j in 0..size+1: b.code+=" mov {value},%rcx\n mov {8*j}(%rcx),%rdx\n mov {new},%rax\n mov %rdx,{8*j}(%rax)\n"
-          b.code+=" mov {cellof},%rcx\n mov %rax,(%rcx)\n mov %rax,{value}\n"
+          for j in 0..names.len:
+            let of=field_type(g,kind_of,a.n,j)
+            if not plain(g,of): continue
+            b.code+=" mov {new},%rcx\n mov {8+8*j}(%rcx),%rax\n"
+            copy_struct(g,&b,of)
+            b.code+=" mov {new},%rcx\n mov %rax,{8+8*j}(%rcx)\n"
+          b.code+=" mov {new},%rax\n mov {cellof},%rcx\n mov %rax,(%rcx)\n mov %rax,{value}\n"
         for j in 0..names.len:
           if names[j]=="_": continue
           b.code+=" mov {value},%rax\n {"lea" if cellof!="" else "mov"} {8+8*j}(%rax),%rax\n"
@@ -3524,7 +3542,7 @@ fn stmt1(g:Info,var b:B,e:N):
           b.locals.push(Local(x.n+"","?",t+"",false,true,"","","",of))
           continue
       # let of a struct of plain values is a copy: made when what it's read from changes later on
-      if x.k=="let" and is_place(b,x.c[0]) and plain(g,typ(g,b,x.c[0])):
+      if x.k=="let" and is_place(b,x.c[0]) and (plain(g,typ(g,b,x.c[0])) or mixes(g,typ(g,b,x.c[0]),x.c[0])):
         let from=root(x.c[0])
         for j in i+1..e.c.len:
           if from=="" or changes(e.c[j],from) or changes(e.c[j],x.n):
@@ -3558,7 +3576,8 @@ fn stmt1(g:Info,var b:B,e:N):
       b.grows=false
       # (what main holds outside its loops lives until the process ends)
       if x.k!="let" or b.leak or (b.func=="main" and b.deep==0 and b.br==""): continue
-      let t=typ(g,b,x.c[0])
+      # (var s: Str? = "a" may be nil later on)
+      let t=typ(g,b,x.c[0]) if not x.ty.endswith("?") else x.ty+""
       let part=x.o=="take" and root(x.c[0]) in b.tuples
       if part and x.c[0].n==strint(x.num-1):
         # (all its parts are taken)
@@ -3751,7 +3770,7 @@ fn appended(e:N,name:Str)->Bool:
     if appended(x,name): return true
   return false
 
-# x.f = [v] * n fills the list x.f already has
+# x.f = [v] * n fills the list x.f already has (an optional one may have none)
 fn in_place(e:N)->Bool:
   let rhs=e.c[1]
   return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
@@ -3769,7 +3788,7 @@ fn assign(g:Info,var b:B,e:N):
       if impure(lhs): missed(&b,e,"operator")
       assign(g,&b,node("assign","","=","",e,[copy_path(lhs),node("bin","",e.o[0..e.o.len-1],t,e,[copy_path(lhs),copy_path(rhs)])]))
       return
-    if in_place(e):
+    if in_place(e) and not t.endswith("?"):
       repeat_into(g,&b,lhs,rhs)
       return
     if lhs.k=="name":
@@ -3928,8 +3947,12 @@ fn closure(g:Info,var b:B,e:N):
     let slot = b.locals[i].slot+""
     b.code += " mov {slot},%rcx\n"
     if b.locals[i].ref: b.code += " mov (%rcx),%rcx\n"
-    # (what outlives this function keeps the text)
+    # (what outlives this function keeps the text, and has a struct of plain values of its own)
     if (task or e.b) and b.locals[i].ty=="Str": give_up(&b,"%rcx")
+    if (task or e.b) and plain(g,b.locals[i].ty):
+      b.code += " mov %rcx,%rax\n"
+      copy_struct(g,&b,b.locals[i].ty+"")
+      b.code += " mov %rax,%rcx\n mov {out},%rax\n"
     b.code += " mov %rcx,{8*i+8}(%rax)\n"
     sub.code += " mov {8*i+8}(%r10),%rax\n"
     let s = bind(&sub,name,b.locals[i].ty,false)

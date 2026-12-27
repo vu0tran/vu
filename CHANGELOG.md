@@ -7,6 +7,22 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct backend copies what it must
+
+`compiler/x64/direct` only; stock vuc was right in all of these. Plain structs (numbers, Bools and structs of
+them) and enums of plain data are copied when they are stored. In six places that went wrong:
+
+- `[r] * n` held the same struct n times. Overwriting one freed what the others still used.
+- `r if c else nil` (and the like, with a type `Row?`) gave `r` itself, not a copy.
+- `match var` on a copied enum changed the original too when its variant holds a struct.
+- An `own fn` closure held the struct it captured, not a copy.
+- `x.f = [v] * n` stopped the program when `f` is an optional list and nil.
+- `var s: Str? = "a"` that is nil when its function ends stopped the program on macOS.
+
+The first four were silent: programs built with this backend before should be built again. Two were found by a large program, two by hand, two by `fuzz.py`, which now makes optional fields, values
+swapped out of them, both arms of a conditional, one struct stored in several places, repeated lists and enums:
+31 of its first 895 programs differed from vuc, none of the 1,351 after the mends.
+
 ## CI: a merge asks for the whole gate itself
 
 The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule
