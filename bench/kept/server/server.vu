@@ -1,0 +1,127 @@
+# An order-tracking server that keeps its data in memory: one task owns the store, and each
+# connection's task asks it through a channel. Every answer is computed from the orders when it's
+# asked for, with plain loops, as one would write it first.
+#   server PORT ORDERS
+#   GET  /health          no data
+#   GET  /order?id=N      one order
+#   POST /pay?id=N        changes one order's state
+#   GET  /dashboard       five figures over all orders
+#   GET  /late            the ids of orders open too long
+#   GET  /customer?name=X a customer's orders and what they spent
+#   GET  /regions         revenue by region
+import http
+
+const NEW = 0
+const PAID = 1
+const REFUNDED = 2
+
+type Order:
+  id, cents, day, state: Int = 0
+  region: Str = ""
+  customer: Str = ""
+  note: Str = ""
+
+type Store:
+  orders: [Order] = []
+  today: Int = 400
+
+type Dashboard:
+  open, paid, revenue, refunds, biggest: Int = 0
+
+type Ask:
+  what: Str
+  arg: Str
+  back: Chan[Str]
+
+fn dashboard(s: Store) -> Dashboard:
+  var d = Dashboard()
+  var open_ = 0
+  for o in s.orders:
+    if o.state == NEW: open_ += 1
+  var paid = 0
+  for o in s.orders:
+    if o.state == PAID: paid += 1
+  var revenue = 0
+  for o in s.orders:
+    if o.state == PAID: revenue += o.cents
+  var refunds = 0
+  for o in s.orders:
+    if o.state == REFUNDED: refunds += o.cents
+  var biggest = 0
+  for o in s.orders: biggest = max(biggest, o.cents)
+  d.open = open_
+  d.paid = paid
+  d.revenue = revenue
+  d.refunds = refunds
+  d.biggest = biggest
+  return d
+
+fn late(s: Store) -> [Int]:
+  var out: [Int] = []
+  let limit = s.today - 390
+  for o in s.orders:
+    if o.state == NEW and o.day < limit: out.push(o.id)
+  return out
+
+type Customer:
+  orders, spent: Int = 0
+
+fn customer(s: Store, name: Str) -> Customer:
+  var c = Customer()
+  for o in s.orders:
+    if o.customer == name:
+      c.orders += 1
+      if o.state == PAID: c.spent += o.cents
+  return c
+
+fn regions(s: Store) -> {Str: Int}:
+  var by_region: {Str: Int} = {}
+  for o in s.orders:
+    if o.state == PAID: by_region[o.region] = by_region.get(o.region, 0) + o.cents
+  return by_region
+
+fn pay(var s: Store, id: Int) -> Bool:
+  if id < 0 or id >= s.orders.len: return false
+  s.orders[id].state = (s.orders[id].state + 1) % 3
+  return true
+
+fn answer(var s: Store, a: Ask) -> Str:
+  if a.what == "/dashboard": return to_json(dashboard(s))
+  if a.what == "/late": return to_json(late(s))
+  if a.what == "/customer": return to_json(customer(s, a.arg))
+  if a.what == "/regions": return to_json(regions(s))
+  let id = int(a.arg) else -1
+  if a.what == "/pay": return to_json(pay(&s, id))
+  if id < 0 or id >= s.orders.len: return "null"
+  return to_json(s.orders[id])
+
+fn keep(own inbox: Chan[Ask], n: Int):
+  var s = Store()
+  let places = ["north", "south", "east", "west", "islands"]
+  for i in 0..n:
+    s.orders.push(Order(i, i * 7919 % 50000 + 100, i * 31 % 400, PAID if i % 10 != 0 else i / 10 % 3, places[i % 5] + "", "customer{i * 17 % 5000}", "left at the door"))
+  while true:
+    let a = inbox.recv() else return
+    a.back.send(answer(&s, a))
+
+fn serve(net: Net, own c: Conn, own store: Chan[Ask]):
+  var r = http.reader()
+  let back: Chan[Str] = chan(1)
+  while true:
+    let req = http.next(net, c, &r, 60.0) else return
+    var res = http.text(200, "ok")
+    if req.path != "/health":
+      let eq = req.query.find("=")
+      store.send(Ask(req.path + "", req.query[eq + 1..req.query.len] + "", back.share()))
+      let text = back.recv() else return
+      res = http.json(200, text)
+    http.reply(net, c, req, res) else return
+    if not http.keep_alive(req): return
+
+fn main(net: Net) throws:
+  let l = net.listen(arg(1, 8080))?
+  let store: Chan[Ask] = chan(256)
+  spawn keep(store.share(), arg(2, 100000))
+  while true:
+    let c = net.accept(l) else continue
+    spawn serve(net, c, store.share())
