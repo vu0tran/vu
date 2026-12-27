@@ -313,10 +313,19 @@ fn hoist_tries(var g: G, st: Node):
     s_let(&g, hl)
     g.hoisted[t.id] = name
 
-# The loop of a comprehension as written (any parallel form beside it left out).
+# The loop of a comprehension as written (any parallel form beside it left out, and what c4e_keep.vu
+# made of it: a scan kept between calls holds the loop it stands for).
 fn compr_loop(e: Node) -> Node:
-  if e.k == "if" and e.op == "parmap" and e.kids.len >= 2: return compr_loop(e.kids[1].kids[0])
+  if e.k == "if" and e.op == "parmap" and e.kids.len >= 2: return compr_loop(compr_first(e.kids[1]))
+  if e.k == "$kpscan": return compr_loop(compr_first(e.kids[0]))
   return copy_node(e)
+
+# (a block's first statement, after the marks c4e_keep.vu put before it, and the element c4b_soa.vu
+# puts together)
+fn compr_first(b: Node) -> Node:
+  for st in b.kids:
+    if st.k != "$kpmark" and st.k != "let": return copy_node(st)
+  return blank_node()
 
 # The type of a comprehension's value (a slice of a list is a list: static_type takes any slice for a Str).
 fn compr_probe(var g: G, e: Node) -> Str:
@@ -325,10 +334,32 @@ fn compr_probe(var g: G, e: Node) -> Str:
     if tkind(g, bt) == "list": return bt
   return probe_type(&g, e)
 
+# What a comprehension makes, first its let and lp its loop: the type its loop adds up to, or that of
+# what it starts from where the list it makes is split by field (P_soa(), c4b_soa.vu)
+fn compr_makes(var g: G, first: Node, lp: Node) -> Str:
+  if first.kids.len == 1 and first.kids[0].k == "call": return probe_type(&g, first.kids[0])
+  return compr_type(&g, compr_loop(lp))
+
+# (the same of a block of its loop, whose first statements may put an element together, where its list
+# is split by field: c4b_soa.vu)
+fn compr_body(var g: G, b: Node) -> Str:
+  push_scope(&g, false)
+  for st in b.kids:
+    if st.k != "let" or st.kids.len != 1 or lookup(g, st.name) >= 0: continue
+    let et = probe_type(&g, st.kids[0])
+    if et == "": continue
+    let cn = "u" + tmp(&g)
+    let v = new_var(&g, st.name, et, cn, "local", false, false, st.line)
+    scope_set(&g, st.name, v)
+  let r = compr_type(&g, compr_first(b))
+  pop_scope(&g)
+  return r
+
 # The type a comprehension builds: its loop's variables declared in a scope of their own for as long
 # as it takes to find the type of each value it adds ("" if it can't be known).
 fn compr_type(var g: G, n: Node) -> Str:
-  if n.k == "if": return compr_type(&g, n.kids[1].kids[0])
+  if n.k == "$kpscan": return compr_type(&g, compr_loop(n))
+  if n.k == "if": return compr_body(&g, n.kids[1])
   if n.k == "exprstmt" and n.kids[0].kids[0].name == "add":
     let st = compr_probe(&g, n.kids[0].kids[1].kids[0])
     if st == "": return ""
@@ -354,7 +385,12 @@ fn compr_type(var g: G, n: Node) -> Str:
     if t == "": t = probe_type(&g, n.kids[0])
     let tk = tkind(g, t)
     if tk == "list":
-      names.push(n.name + "")
+      # (for i, x in xs: the counter comes first)
+      if n.name2 != "":
+        names.push(n.name + "")
+        tys.push("Int")
+        names.push(n.name2 + "")
+      else: names.push(n.name + "")
       tys.push(inner_of(t))
     elif tk == "map":
       names.push(n.name + "")
@@ -372,18 +408,17 @@ fn compr_type(var g: G, n: Node) -> Str:
       scope_set(&g, names[j], v)
   let body = n.kids[n.kids.len - 1]
   var r = ""
-  if body.kids.len > 0: r = compr_type(&g, body.kids[0])
+  r = compr_body(&g, body)
   pop_scope(&g)
   return r
 
 # A comprehension, just before the statement holding it: var $cN: T = [] (or {}) and its loop, run as
 # if written there; the comprehension's value is then $cN (place_at), moved out where it's used.
 fn comprs(var g: G, e: Node, want: Str):
-  let lp = compr_loop(e.kids[1])
   var t = want
   if t == "":
     let snap = snapshot(g)
-    t = compr_type(&g, lp)
+    t = compr_makes(&g, e.kids[0], e.kids[1])
     restore(&g, snap)
   var lt = synth_node(&g, "let", e.line)
   lt.name = e.name + ""
@@ -1521,7 +1556,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     if st.k == "let" and st.ty == "" and (st.ret == "compr" or st.ret == "compr-let") and i + 1 < b.kids.len:
       # (let NAME = [e for x in xs] with no type written: the type of what its loop adds: s_let)
       let snap = snapshot(g)
-      let ct = compr_type(&g, compr_loop(b.kids[i + 1]))
+      var at = i + 1
+      while at + 1 < b.kids.len and b.kids[at].k == "$kpmark": at += 1
+      let ct = compr_makes(&g, st, b.kids[at])
       restore(&g, snap)
       g.compr_ty[st.id] = ct
     # (os.read_stdin()? whose words the next loop pushes as Ints: sints_shape)
@@ -6658,7 +6695,12 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   g.ncold += 1
   let fname = "fn_vu_cold" + fname_seq(&g)
   g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
-  g.bodies.push(join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
+  # (calls of extern functions moved with it: they test what a function asks once at its start, ffi_entry)
+  var asks = ""
+  if text.contains("VU_FFI_CK("):
+    asks = "\n    VU_FFI_ENTRY;\n"
+    g.ffi_marks += 1
+  g.bodies.push(asks + join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
   emit(&g, "char *" + cb + " = vu_cold_box(" + off + ");")
   for x in ins: emit(&g, x)
   emit(&g, fname + "(" + cb + ");")

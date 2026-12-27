@@ -5,16 +5,18 @@
 # a Python that has it); without it only a smoke test runs.
 d="$(cd "$(dirname "$0")" && pwd)"
 work=$(mktemp -d)
+# (a pull request: the sanitizer build only, one seed; tests/quick.py)
+builds="plain san" seeds="1 2 3"; [ -z "$SUITE_QUICK" ] || { builds=san seeds=1; }
 trap 'rm -rf "$work"' EXIT
-"$d/../vu" build "$d/../mcp/git/main.vu" -o "$work/plain" || exit 1
+[ -n "$SUITE_QUICK" ] || "$d/../vu" build "$d/../mcp/git/main.vu" -o "$work/plain" || exit 1
 "$d/../vu" build --san "$d/../mcp/git/main.vu" -o "$work/san" || exit 1
 py="${MCP_GIT_PY:-$d/.mcp_ref_py/bin/python}"
 if [ ! -x "$py" ] || ! "$py" -c 'import mcp_server_git' 2>/dev/null; then
   python3 -m venv "$d/.mcp_ref_py" >/dev/null 2>&1 && "$d/.mcp_ref_py/bin/pip" install -q "mcp-server-git==2026.10.28" "mcp==2.3.0" >/dev/null 2>&1
 fi
 if [ -x "$py" ] && "$py" -c 'import mcp_server_git' 2>/dev/null && command -v git >/dev/null; then
-  for b in plain san; do
-    for s in 1 2 3; do python3 "$d/run_mcp_git.py" "$work/$b" "$py" --seed $s --rounds 300 || exit 1; done
+  for b in $builds; do
+    for s in $seeds; do python3 "$d/run_mcp_git.py" "$work/$b" "$py" --seed $s --rounds 300 || exit 1; done
     python3 "$d/run_mcp_git.py" "$work/$b" "$py" --seed 4 --rounds 200 --confined || exit 1
   done
 else

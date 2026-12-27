@@ -1,0 +1,55 @@
+# attack: comprehensions, no type written, over lists the compiler stores split by field: sets, maps, with an index, in a call, and ones that take the whole element
+# expect: output 371833125
+type Item:
+  hp: Int
+  x: Int
+  y: Int
+  z: Int
+  w: Int
+  v: Int
+  name: Str = ""
+
+type W:
+  items: [Item] = []
+
+type Spot:
+  a, b, c, d, e, f: Int
+
+type Map:
+  spots: [Spot] = []
+
+fn weigh(w: W) -> Int:
+  var s = 0
+  for e in w.items: s += e.hp
+  return s
+
+fn far(m: Map) -> Int:
+  var s = 0
+  for p in m.spots: s += p.a
+  return s
+
+fn main():
+  var w = W()
+  var m = Map()
+  for i in 0..900:
+    w.items.push(Item(i, i * 2, i, i, i, i, "n{i}"))
+    m.spots.push(Spot(i, i * 3, 1, 2, 3, 4))
+  var h = 0
+  for step in 0..60:
+    let a = {e.hp for e in w.items if e.hp > step}
+    let b = {i: e.hp + 1 for i, e in w.items if e.hp > 800}
+    let c = [e.hp * i for i, e in w.items if e.hp > 890 - step]
+    let d = [p for p in m.spots if p.a % 7 == step % 7]
+    let g = total([p.b for p in m.spots if p.a > 880])
+    let k = {p.a: p for p in m.spots if p.b % 50 == step}
+    h = (h * 31 + a.len + b.len * 3 + total(c) + d[2].b + g + k.len * 5) % 1000000007
+    h = (h * 31 + weigh(w) + far(m)) % 1000000007
+    if step % 6 == 1: h = (h * 31 + far(Map([p for p in m.spots if p.a > 100 + step]))) % 1000000007
+    w.items[step * 7].hp = 850 + step
+    m.spots[step * 3].a = step
+  print("{h}")
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s

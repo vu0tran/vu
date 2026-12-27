@@ -9024,7 +9024,7 @@ fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
   if k == "try": return die_ct(g, e.line, "'?' must be applied to a whole value on its own: let v = f(x)?, x = f(x)?, return f(x)?, or f(x)? on its own line")
   if k == "compr" and g.probing > 0:
     let snap = snapshot(g)
-    let ct_ = compr_type(&g, compr_loop(e.kids[1]))
+    let ct_ = compr_makes(&g, e.kids[0], e.kids[1])
     restore(&g, snap)
     return CT("0", ct_)
   if k == "compr": return die_ct(g, e.line, "a comprehension can't be used here (its loop runs just before the statement holding it: not in an elif condition, a constant or a default value); compute it on a line of its own first: let ys = [...]")
@@ -9125,10 +9125,72 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 4:
     let rv = tmp(&g)
     return CT("({{ uint8_t " + b.tv + "_bytes[128]; vu_str " + b.tv + " = " + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; drop_Str(&" + b.tv + "); " + rv + "; }})", rt)
-  let dr = drop_code(g, b.ty, b.tv)
+  let dr = "" if is_copy(g, b.ty) else drop_code(g, b.ty, b.tv)
   if rt == "~void": return CT("({{ " + ct(g, b.ty) + " " + b.tv + " = " + b.gcode + "; " + rc + "; " + dr + " }})", "~void")
   let rv = tmp(&g)
   return CT("({{ " + ct(g, b.ty) + " " + b.tv + " = " + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + dr + " " + rv + "; }})", rt)
+
+# Whether e names a variable that evaluating later may change.
+fn reads_changed(var g: G, e: Node, later: Node) -> Bool:
+  if not runs_code(&g, later): return false
+  var roots: {Int: Bool} = {}
+  mutated_roots(&g, later, &roots)
+  for v in roots:
+    if mentions_name(e, g.vars[v].name): return true
+  return false
+
+# Whether the order in which a and b are evaluated can show: one changes a variable the other reads, or
+# both run a function. As arguments of one C call it would be the C compiler's choice.
+fn order_shows(var g: G, a: Node, b: Node) -> Bool:
+  let ra = runs_code(&g, a)
+  let rb = runs_code(&g, b)
+  if not ra and not rb: return false
+  return (ra and rb) or reads_changed(&g, a, b) or reads_changed(&g, b, a)
+
+# Arguments are evaluated in the order written. b is argument e of one C call, borrowed, and later is an
+# argument after it: when their order can show, e's value is made first, in a variable of its own.
+fn bw_hold(var g: G, var b: Bw, e: Node, later: Node):
+  if b.mode != 1 and b.mode != 2: return
+  if not reads_changed(&g, e, later) and not (b.mode == 2 and order_shows(&g, e, later)): return
+  if b.ty == "Str": b.gcode = "vu_str_copy(&" + b.gcode + ")"
+  elif not is_copy(g, b.ty):
+    # (rs[i].m.get(k, next(&i)): the map found first, and read in place)
+    if b.mode == 2 and b.p.ok and not b.p.is_name:
+      let pv = tmp(&g)
+      b.tv = pv + ""
+      b.code = "(*" + pv + ")"
+      b.mode = 1
+    return
+  let tv = tmp(&g)
+  b.tv = tv + ""
+  b.code = tv + ""
+  b.mode = 3
+  b.p = no_place()
+
+# The same for the values cs of the arguments es: the C that puts them into variables, in order, when it can
+# show ("" when not).
+fn hold_values(var g: G, es: [Node], var cs: [CT]) -> Str:
+  var need = false
+  for i in 0..es.len:
+    for j in i + 1..es.len:
+      if order_shows(&g, es[i], es[j]): need = true
+  if not need: return ""
+  var pre = ""
+  for i in 0..cs.len:
+    let tv = tmp(&g)
+    pre += ct(g, cs[i].ty) + " " + tv + " = " + cs[i].code + "; "
+    cs[i].code = tv
+  return pre
+
+# (the two bounds of slice e)
+fn hold_bounds(var g: G, e: Node, var lo: CT, var hi: CT) -> Str:
+  if not runs_code(&g, e.kids[1]) or not runs_code(&g, e.kids[2]): return ""
+  let es = [copy_node(e.kids[1]), copy_node(e.kids[2])]
+  var cs = [CT(lo.code + "", "Int"), CT(hi.code + "", "Int")]
+  let pre = hold_values(&g, es, &cs)
+  lo.code = cs[0].code + ""
+  hi.code = cs[1].code + ""
+  return pre
 
 fn wrap(var g: G, pre: [Str], expr: Str, post: [Str], ret: Str) -> CT:
   if pre.len == 0 and post.len == 0: return CT(expr, ret)
@@ -9157,6 +9219,9 @@ fn runs_code(var g: G, e: Node) -> Bool:
 # (before anything reads or writes the place), and p goes on through that pointer. "" for a plain one.
 fn hold_place(var g: G, e: Node, var p: Place) -> Str:
   if not p.ok or p.is_name or not runs_code(&g, e): return ""
+  return take_place(&g, &p)
+
+fn take_place(var g: G, var p: Place) -> Str:
   let q = tmp(&g)
   let pre = ct(g, p.ty) + " *" + q + " = &" + p.code + "; "
   p.code = "(*" + q + ")"
@@ -9621,6 +9686,8 @@ fn str_op(var g: G, e: Node) -> CT:
     if ops.len >= 3 or (seeded and ops.len == 2):
       var bs: [Bw] = []
       for x in ops: bs.push(bw_begin(&g, x, ""))
+      for i in 0..ops.len:
+        for j in i + 1..ops.len: bw_hold(&g, &bs[i], ops[i], ops[j])
       let tv = tmp(&g)
       var lens: [Str] = []
       var cats: [Str] = []
@@ -9724,6 +9791,7 @@ fn str_op(var g: G, e: Node) -> CT:
   var bl = vr_bw_begin(&g, e.kids[0], e.kids[1])
   let br = vr_bw_begin(&g, e.kids[1], e.kids[0])
   vr_bw_check(&g, e.kids[0], &bl)
+  bw_hold(&g, &bl, e.kids[0], e.kids[1])
   if br.ty == "Str?" or bl.ty == "Str?":
     err(g, e.line, "can't use '" + e.op + "' on " + tn(bl.ty) + " and " + tn(br.ty) + ": a Str? may be nil; give a default for nil in parentheses, (x else \"\"), or unwrap it first: if x = ...:")
   if br.ty != "Str":
@@ -11291,8 +11359,9 @@ fn g_slice(var g: G, e: Node) -> CT:
   if b.ty != "Str": err(g, e.line, "slices like s[a..b] work on strings and lists, not " + tn(b.ty))
   pure_index(&g, e.kids[1])
   pure_index(&g, e.kids[2])
-  let lo = value(&g, e.kids[1], "Int")
-  let hi = value(&g, e.kids[2], "Int")
+  var lo = value(&g, e.kids[1], "Int")
+  var hi = value(&g, e.kids[2], "Int")
+  let pre = hold_bounds(&g, e, &lo, &hi)
   let hc = lt_hi(&g, e, b.code, hi.code)
   var f = "vu_str_slice"
   if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
@@ -11300,7 +11369,8 @@ fn g_slice(var g: G, e: Node) -> CT:
   elif g.vp_on and e.id in g.vp_slices and b.p.ok and b.p.is_name and g.vars[b.p.root].kind == "param" and not g.vars[b.p.root].mutable: f = "vu_str_slice_view"
   elif e.id in g.slice_owned: f = "vu_str_slice_own"
   let lc = lt_lo(&g, e, lo.code, hi.code)
-  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})", "Str")
+  let call = f + "(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})"
+  return bw_end(&g, e.kids[0], b, call if pre == "" else "({{ " + pre + call + "; }})", "Str")
 
 # The end of s[a..i] where the loop's test showed i <= s.len (lt_facts): told to the C compiler, which
 # then drops that half of the slice's check
@@ -11525,16 +11595,21 @@ fn map_method(var g: G, e: Node) -> CT:
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   if name == "remove":
     if nargs_of(e) != 1: err(g, e.line, "m.remove(key) takes one key")
-    let p = place(&g, e.kids[0].kids[0])
+    var p = place(&g, e.kids[0].kids[0])
     if not p.ok or tkind(g, p.ty) != "map": err(g, e.line, ".remove(key) works on a map or set stored in a variable")
     write_check(&g, p, e.line, false)
     let key = map_key(p.ty)
     var kb = Bw(0, "", "", "", "", no_place())
     if is_set(p.ty): kb = elem_begin(&g, e.kids[1].kids[0], key)
     else: kb = key_begin(&g, e.kids[1].kids[0], key)
-    return bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mremove", p.ty, e.kids[1].kids[0]) + "&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    let ke = e.kids[1].kids[0]
+    let pre = take_place(&g, &p) if not p.is_name and order_shows(&g, e.kids[0].kids[0], ke) else ""
+    let r = bw_end(&g, ke, kb, mfn(g, "mremove", p.ty, ke) + "&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    if pre != "": return CT("({{ " + pre + r.code + "; }})", "Bool")
+    return r
   if nargs_of(e) != 2: err(g, e.line, "m.get(key, default) takes a key and a default value")
-  let bm = bw_begin(&g, e.kids[0].kids[0], "")
+  var bm = bw_begin(&g, e.kids[0].kids[0], "")
+  for k in 1..3: bw_hold(&g, &bm, e.kids[0].kids[0], e.kids[k].kids[0])
   let mt = bm.ty
   if is_set(mt): err(g, e.line, "sets have no .get(); test an element with 'x in s'")
   if tkind(g, mt) != "map": err(g, e.line, ".get(key, default) works on maps, not " + tn(mt))
@@ -11543,8 +11618,13 @@ fn map_method(var g: G, e: Node) -> CT:
   let key = map_key(mt)
   # (a key only looked up: a slice or strip of a variable is read where it is)
   slice_view_ok(&g, e.kids[1].kids[0], e)
-  let kb = lookup_key(&g, e.kids[1].kids[0], key)
+  let ke = e.kids[1].kids[0]
+  var kb = lookup_key(&g, ke, key)
   let d = value(&g, e.kids[2].kids[0], val)
+  let was = kb.mode
+  bw_hold(&g, &kb, ke, e.kids[2].kids[0])
+  # (a key held here isn't the variable whose hash is kept)
+  let held = kb.mode != was
   if val == "Str":
     # a copy of the value (the map keeps its own), or the default
     let dv = tmp(&g)
@@ -11552,10 +11632,10 @@ fn map_method(var g: G, e: Node) -> CT:
     # (lent where the result is only read: vr_get_roots)
     var cp = "vu_str_copy("
     if e.id in g.vr_ids: cp = "vu_str_lend_get("
-    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = " + cp + ev + "); }} " + dv + "; }})"
+    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + ("vu_mfindv_" + mg(g, mt) + "(" if held else mfn(g, "mfindv", mt, ke)) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = " + cp + ev + "); }} " + dv + "; }})"
     let sinner = bw_end(&g, e.kids[1].kids[0], kb, sc, "Str")
     return bw_end(&g, e.kids[0].kids[0], bm, sinner.code, sinner.ty)
-  let inner = bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mgetor", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
+  let inner = bw_end(&g, e.kids[1].kids[0], kb, ("vu_mgetor_" + mg(g, mt) + "(" if held else mfn(g, "mgetor", mt, ke)) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
   return bw_end(&g, e.kids[0].kids[0], bm, inner.code, inner.ty)
 
 fn construct_variant(var g: G, e: Node, vname: Str, expect: Str) -> CT:
@@ -13551,8 +13631,9 @@ fn smap_method(var g: G, e: Node) -> CT:
   let mi = inner_of(b.ty)
   let key = map_key(mi)
   let val = map_val(mi)
-  let kb = key_begin(&g, e.kids[1].kids[0], key)
+  var kb = key_begin(&g, e.kids[1].kids[0], key)
   let vr = value(&g, e.kids[2].kids[0], val)
+  bw_hold(&g, &kb, e.kids[1].kids[0], e.kids[2].kids[0])
   var vin = "(int64_t)(" + vr.code + ")"
   if val == "Float": vin = "vu_sm_fbits(" + vr.code + ")"
   var sfx = "i"
@@ -13565,11 +13646,15 @@ fn smap_method(var g: G, e: Node) -> CT:
 
 fn reserve(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".reserve takes one count: s.reserve(n)")
-  let p = place(&g, e.kids[0].kids[0])
+  var p = place(&g, e.kids[0].kids[0])
   if not p.ok or (p.ty != "Str" and tkind(g, p.ty) != "list"):
     err(g, e.line, ".reserve(n) works on a string or list stored in a variable")
   write_check(&g, p, e.line, false)
   let n = value(&g, e.kids[1].kids[0], "Int")
+  if not p.is_name and order_shows(&g, e.kids[0].kids[0], e.kids[1].kids[0]):
+    let pre = take_place(&g, &p)
+    let f = "vu_str_reserve_n" if p.ty == "Str" else "vu_reserve_" + mg(g, p.ty)
+    return CT("({{ " + pre + f + "(&" + p.code + ", " + n.code + ", {lnc(e.line)}); }})", "~void")
   if p.ty == "Str": return CT("vu_str_reserve_n(&" + p.code + ", " + n.code + ", {lnc(e.line)})", "~void")
   if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nreserve(&" + p.code + ", " + nl_sz(nl_wv(g, p.root)) + ", " + n.code + ", {lnc(e.line)})", "~void")
   return CT("vu_reserve_" + mg(g, p.ty) + "(&" + p.code + ", " + n.code + ", {lnc(e.line)})", "~void")
@@ -13646,7 +13731,7 @@ fn write_int_call(var g: G, e: Node, which: Str) -> CT:
   # (the values first, then the list's address: xs[f()].bs.write_le(v, n))
   let recv = e.kids[0].kids[0]
   let pre = hold_place(&g, recv, &p)
-  if pre != "" or moves_place(&g, recv, e.kids[1].kids[0]) or moves_place(&g, recv, e.kids[2].kids[0]):
+  if pre != "" or moves_place(&g, recv, e.kids[1].kids[0]) or moves_place(&g, recv, e.kids[2].kids[0]) or order_shows(&g, e.kids[1].kids[0], e.kids[2].kids[0]):
     let a = tmp(&g)
     let b = tmp(&g)
     return CT("({{ int64_t " + a + " = " + v.code + ", " + b + " = " + n.code + "; " + pre + "vu_write_int(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap, " + a + ", " + b + ", " + big + ", {lnc(e.line)}); }})", "~void")
@@ -14948,6 +15033,10 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     let x = value(&g, e.kids[1].kids[0], "Float")
     let y = value(&g, e.kids[2].kids[0], "Float")
     let z = value(&g, e.kids[3].kids[0], "Float")   # (each is a Float: value() refuses anything else)
+    let es = [copy_node(e.kids[1].kids[0]), copy_node(e.kids[2].kids[0]), copy_node(e.kids[3].kids[0])]
+    var cs = [CT(x.code + "", "Float"), CT(y.code + "", "Float"), CT(z.code + "", "Float")]
+    let pre = hold_values(&g, es, &cs)
+    if pre != "": return CT("({{ " + pre + "fma(" + cs[0].code + ", " + cs[1].code + ", " + cs[2].code + "); }})", "Float")
     return CT("fma(" + x.code + ", " + y.code + ", " + z.code + ")", "Float")
   if n == "float_from_bits" or n == "float_from_bits32":
     # float_from_bits(i): the double whose 64 bits are i (x.bits() turned back); float_from_bits32(i):
@@ -15688,7 +15777,8 @@ fn just_method(var g: G, e: Node) -> CT:
   var how = "'c'"
   if name == "ljust": how = "'<'"
   if name == "rjust": how = "'>'"
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
+  for k in 1..e.kids.len: bw_hold(&g, &b, recv, e.kids[k].kids[0])
   if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let w = value(&g, e.kids[1].kids[0], "Int")
@@ -15697,20 +15787,30 @@ fn just_method(var g: G, e: Node) -> CT:
   let a2 = e.kids[2].kids[0]
   let fb = bw_begin(&g, a2, "")
   if fb.ty != "Str": err(g, e.line, "s." + name + "(width, fill) takes a Str fill of one character, not " + tn(fb.ty))
-  let inner = bw_end(&g, a2, fb, "vu_str_just(&(" + b.code + "), " + w.code + ", " + how + ", &(" + fb.code + "), {lnc(e.line)})", "Str")
-  return bw_end(&g, recv, b, inner.code, inner.ty)
+  # (the width first, then the fill)
+  var wc = w.code + ""
+  var pre = ""
+  if order_shows(&g, e.kids[1].kids[0], a2):
+    wc = tmp(&g)
+    pre = "int64_t " + wc + " = " + w.code + "; "
+  let inner = bw_end(&g, a2, fb, "vu_str_just(&(" + b.code + "), " + wc + ", " + how + ", &(" + fb.code + "), {lnc(e.line)})", "Str")
+  return bw_end(&g, recv, b, inner.code if pre == "" else "({{ " + pre + inner.code + "; }})", inner.ty)
 
 # s.find(sub, start): as Python's: the first sub at or after byte start (a negative start counts from
 # the end), or -1.
 fn find_from(var g: G, e: Node) -> CT:
   let recv = e.kids[0].kids[0]
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, ".find() is a Str method; this is " + tn(b.ty))
   let a1 = e.kids[1].kids[0]
-  let ab = bw_begin(&g, a1, "")
+  var ab = bw_begin(&g, a1, "")
   if ab.ty != "Str": err(g, e.line, "s.find(sub, start) takes a Str and an Int, not " + tn(ab.ty))
   let st = value(&g, e.kids[2].kids[0], "Int")
   if st.ty != "Int": err(g, e.line, "s.find(sub, start): start is an Int, not " + tn(st.ty))
+  let a2 = e.kids[2].kids[0]
+  bw_hold(&g, &b, recv, a1)
+  bw_hold(&g, &b, recv, a2)
+  bw_hold(&g, &ab, a1, a2)
   var call = "vu_str_find_from(&(" + b.code + "), &(" + ab.code + "), " + st.code + ")"
   if long_fixed(g, recv): call = find_ix_code(&g, b.code, ab.code, st.code)
   let inner = bw_end(&g, a1, ab, call, "Int")
@@ -15825,9 +15925,10 @@ fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   if count_only and tm == "chars": slice_view_ok(&g, recv, e)
   if name == "count" and recv.k == "slice" and long_fixed(g, recv.kids[0]) and fixed_text(g, e.kids[1].kids[0]) and fixed_text_of(g, e.kids[1].kids[0]).len == 1: return count_rank(&g, e, recv)
   if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
   if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
+  for k in 1..e.kids.len: bw_hold(&g, &b, recv, e.kids[k].kids[0])
   let rc = b.code
   if want == 0:
     var code = ""
@@ -15876,7 +15977,7 @@ fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
       ty = lt
     return bw_end(&g, recv, b, code, ty)
   let a1 = e.kids[1].kids[0]
-  let ab = bw_begin(&g, a1, "")
+  var ab = bw_begin(&g, a1, "")
   if ab.ty != "Str": err(g, e.line, "s." + name + "() takes Str arguments, not " + tn(ab.ty))
   if name == "normalize":
     # Unicode normalization, with the tables in rt/norm.c (Python's unicodedata)
@@ -15894,6 +15995,7 @@ fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   let a2 = e.kids[2].kids[0]
   let ab2 = bw_begin(&g, a2, "")
   if ab2.ty != "Str": err(g, e.line, "s.replace(old, new) takes Str arguments, not " + tn(ab2.ty))
+  bw_hold(&g, &ab, a1, a2)
   var op = "vu_str_replace"
   var result_ty = "Str"
   if count_only:
@@ -16055,11 +16157,12 @@ fn str_method_impl(var g: G, e: Node, count_only: Bool, index_code: Str, index_l
   # Keep the snapshot if evaluating the separator could change the source.
   if name == "split" and count_only and recv.k == "slice": slice_view_ok(&g, recv, e)
   if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
-  let b = bw_begin(&g, recv, "")
+  var b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if b.ty != "Str" and e.id in g.lsh_ids: err(g, e.line, "expected Str, found " + tn(b.ty))
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
     err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
+  if na > 0: bw_hold(&g, &b, recv, e.kids[1].kids[0])
   let rc = b.code
   # A view needs stable backing unless we consume its length before bw_end releases the receiver.
   if stripping and na <= 1 and (count_only or (e.id in g.slice_views and (b.p.ok or is_view_code(b)))):
@@ -18337,10 +18440,19 @@ fn hoist_tries(var g: G, st: Node):
     s_let(&g, hl)
     g.hoisted[t.id] = name
 
-# The loop of a comprehension as written (any parallel form beside it left out).
+# The loop of a comprehension as written (any parallel form beside it left out, and what c4e_keep.vu
+# made of it: a scan kept between calls holds the loop it stands for).
 fn compr_loop(e: Node) -> Node:
-  if e.k == "if" and e.op == "parmap" and e.kids.len >= 2: return compr_loop(e.kids[1].kids[0])
+  if e.k == "if" and e.op == "parmap" and e.kids.len >= 2: return compr_loop(compr_first(e.kids[1]))
+  if e.k == "$kpscan": return compr_loop(compr_first(e.kids[0]))
   return copy_node(e)
+
+# (a block's first statement, after the marks c4e_keep.vu put before it, and the element c4b_soa.vu
+# puts together)
+fn compr_first(b: Node) -> Node:
+  for st in b.kids:
+    if st.k != "$kpmark" and st.k != "let": return copy_node(st)
+  return blank_node()
 
 # The type of a comprehension's value (a slice of a list is a list: static_type takes any slice for a Str).
 fn compr_probe(var g: G, e: Node) -> Str:
@@ -18349,10 +18461,32 @@ fn compr_probe(var g: G, e: Node) -> Str:
     if tkind(g, bt) == "list": return bt
   return probe_type(&g, e)
 
+# What a comprehension makes, first its let and lp its loop: the type its loop adds up to, or that of
+# what it starts from where the list it makes is split by field (P_soa(), c4b_soa.vu)
+fn compr_makes(var g: G, first: Node, lp: Node) -> Str:
+  if first.kids.len == 1 and first.kids[0].k == "call": return probe_type(&g, first.kids[0])
+  return compr_type(&g, compr_loop(lp))
+
+# (the same of a block of its loop, whose first statements may put an element together, where its list
+# is split by field: c4b_soa.vu)
+fn compr_body(var g: G, b: Node) -> Str:
+  push_scope(&g, false)
+  for st in b.kids:
+    if st.k != "let" or st.kids.len != 1 or lookup(g, st.name) >= 0: continue
+    let et = probe_type(&g, st.kids[0])
+    if et == "": continue
+    let cn = "u" + tmp(&g)
+    let v = new_var(&g, st.name, et, cn, "local", false, false, st.line)
+    scope_set(&g, st.name, v)
+  let r = compr_type(&g, compr_first(b))
+  pop_scope(&g)
+  return r
+
 # The type a comprehension builds: its loop's variables declared in a scope of their own for as long
 # as it takes to find the type of each value it adds ("" if it can't be known).
 fn compr_type(var g: G, n: Node) -> Str:
-  if n.k == "if": return compr_type(&g, n.kids[1].kids[0])
+  if n.k == "$kpscan": return compr_type(&g, compr_loop(n))
+  if n.k == "if": return compr_body(&g, n.kids[1])
   if n.k == "exprstmt" and n.kids[0].kids[0].name == "add":
     let st = compr_probe(&g, n.kids[0].kids[1].kids[0])
     if st == "": return ""
@@ -18378,7 +18512,12 @@ fn compr_type(var g: G, n: Node) -> Str:
     if t == "": t = probe_type(&g, n.kids[0])
     let tk = tkind(g, t)
     if tk == "list":
-      names.push(n.name + "")
+      # (for i, x in xs: the counter comes first)
+      if n.name2 != "":
+        names.push(n.name + "")
+        tys.push("Int")
+        names.push(n.name2 + "")
+      else: names.push(n.name + "")
       tys.push(inner_of(t))
     elif tk == "map":
       names.push(n.name + "")
@@ -18396,18 +18535,17 @@ fn compr_type(var g: G, n: Node) -> Str:
       scope_set(&g, names[j], v)
   let body = n.kids[n.kids.len - 1]
   var r = ""
-  if body.kids.len > 0: r = compr_type(&g, body.kids[0])
+  r = compr_body(&g, body)
   pop_scope(&g)
   return r
 
 # A comprehension, just before the statement holding it: var $cN: T = [] (or {}) and its loop, run as
 # if written there; the comprehension's value is then $cN (place_at), moved out where it's used.
 fn comprs(var g: G, e: Node, want: Str):
-  let lp = compr_loop(e.kids[1])
   var t = want
   if t == "":
     let snap = snapshot(g)
-    t = compr_type(&g, lp)
+    t = compr_makes(&g, e.kids[0], e.kids[1])
     restore(&g, snap)
   var lt = synth_node(&g, "let", e.line)
   lt.name = e.name + ""
@@ -19545,7 +19683,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     if st.k == "let" and st.ty == "" and (st.ret == "compr" or st.ret == "compr-let") and i + 1 < b.kids.len:
       # (let NAME = [e for x in xs] with no type written: the type of what its loop adds: s_let)
       let snap = snapshot(g)
-      let ct = compr_type(&g, compr_loop(b.kids[i + 1]))
+      var at = i + 1
+      while at + 1 < b.kids.len and b.kids[at].k == "$kpmark": at += 1
+      let ct = compr_makes(&g, st, b.kids[at])
       restore(&g, snap)
       g.compr_ty[st.id] = ct
     # (os.read_stdin()? whose words the next loop pushes as Ints: sints_shape)
@@ -22210,12 +22350,15 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
     read_check(g, b, n.line)
     pure_index(&g, e.kids[1])
     pure_index(&g, e.kids[2])
-    let lo = value(&g, e.kids[1], "Int")
-    let hi = value(&g, e.kids[2], "Int")
+    var lo = value(&g, e.kids[1], "Int")
+    var hi = value(&g, e.kids[2], "Int")
     if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
+    var pre = ""
+    if runs_code(&g, e.kids[1]) or runs_code(&g, e.kids[2]): pre = hold_place(&g, e.kids[0], &b) + hold_bounds(&g, e, &lo, &hi)
     let hc = lt_hi(&g, e, b.code, hi.code)
     let lc = lt_lo(&g, e, lo.code, hi.code)
-    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)});")
+    let call = "vu_str_view(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})"
+    emit(&g, "vu_str " + hv + " = " + (call if pre == "" else "({{ " + pre + call + "; }})") + ";")
   let ot = tmp(&g)
   let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
   declare(&g, ov)
@@ -22667,17 +22810,21 @@ type SliceV:
   code: Str
 
 fn slice_view(var g: G, e: Node, copy: Bool) -> SliceV:
-  let b = place(&g, e.kids[0])
+  var b = place(&g, e.kids[0])
   if not b.ok: err(g, e.line, "xs[a..b] needs the list in a variable (or a field), so the view has something to point into")
   read_check(g, b, e.line)
   pure_index(&g, e.kids[1])
   pure_index(&g, e.kids[2])
-  let lo = value(&g, e.kids[1], "Int")
-  let hi = value(&g, e.kids[2], "Int")
+  var lo = value(&g, e.kids[1], "Int")
+  var hi = value(&g, e.kids[2], "Int")
   if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
+  let rp = copy_place(b)
+  var pre = ""
+  if runs_code(&g, e.kids[1]) or runs_code(&g, e.kids[2]): pre = hold_place(&g, e.kids[0], &b) + hold_bounds(&g, e, &lo, &hi)
   var f = "vu_view_"
   if copy: f = "vu_sub_"
-  return SliceV(copy_place(b), f + mg(g, b.ty) + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)})")
+  let call = f + mg(g, b.ty) + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)})"
+  return SliceV(rp, call if pre == "" else "({{ " + pre + call + "; }})")
 
 # let part = xs[a..b]: a read-only view (nothing copied; xs is frozen while it lives), and
 # var part = xs[a..b]: a copy, for lists of plain values.
@@ -22840,11 +22987,13 @@ fn str_append(var g: G, n: Node, p: Place, pieces: Bool) -> Bool:
     let b = bw_begin(&g, rhs.kids[0], "")
     pure_index(&g, rhs.kids[1])
     pure_index(&g, rhs.kids[2])
-    let lo = value(&g, rhs.kids[1], "Int")
-    let hi = value(&g, rhs.kids[2], "Int")
+    var lo = value(&g, rhs.kids[1], "Int")
+    var hi = value(&g, rhs.kids[2], "Int")
+    let pre = hold_bounds(&g, rhs, &lo, &hi)
     let hc = lt_hi(&g, rhs, b.code, hi.code)
     let lc = lt_lo(&g, rhs, lo.code, hi.code)
-    let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lc + ", " + hc + ", {lnc(n.line)})", "~void")
+    let call = "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lc + ", " + hc + ", {lnc(n.line)})"
+    let r = bw_end(&g, rhs.kids[0], b, call if pre == "" else "({{ " + pre + call + "; }})", "~void")
     emit(&g, r.code + ";")
     return false
   if pieces and append_fused(&g, n, p.code): return false
@@ -23183,7 +23332,7 @@ fn plain_operand(e: Node, map_name: Str) -> Bool:
 # m[k] = v: insert or replace. The map keeps its own copy of the key.
 fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   let target = n.kids[0]
-  let mp = place(&g, target.kids[0])
+  var mp = place(&g, target.kids[0])
   if not mp.ok: err(g, n.line, "can only insert into a map stored in a variable")
   write_check(&g, mp, n.line, false)
   let ke = target.kids[1]
@@ -23210,11 +23359,13 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   let c = stmt_value(&g, n.kids[1], val)
   read_check(g, mp, n.line)
   pure_index(&g, target.kids[1])
+  # (xs[f()].m[g()] = v: v, then f's place, then the key)
+  let pre = hold_place(&g, target.kids[0], &mp) if runs_code(&g, ke) else ""
   let tv = tmp(&g)
   if key == "Str" and not place(&g, ke).ok and not (ke.k == "str" and all_text(ke)):
     let kc = value(&g, ke, "Str")
     let kv = tmp(&g)
-    emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc.code + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {lnc(n.line)}); }}")
+    emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + pre + "vu_str " + kv + " = " + kc.code + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {lnc(n.line)}); }}")
     return false
   if key == "Str":
     let kvar = last_use(&g, ke)
@@ -23230,10 +23381,10 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   if is_big(g, val):
     open(&g, "{{")
     big_decl(&g, val, tv, c.code)
-    emit(&g, mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {lnc(n.line)});")
+    emit(&g, pre + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {lnc(n.line)});")
     close(&g)
     return false
-  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {lnc(n.line)}); }}")
+  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + pre + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {lnc(n.line)}); }}")
   return false
 
 # s |= t and s -= t: t's elements added to or removed from s in place; s &= t and s ^= t (and |= or -=
@@ -24671,7 +24822,12 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   g.ncold += 1
   let fname = "fn_vu_cold" + fname_seq(&g)
   g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
-  g.bodies.push(join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
+  # (calls of extern functions moved with it: they test what a function asks once at its start, ffi_entry)
+  var asks = ""
+  if text.contains("VU_FFI_CK("):
+    asks = "\n    VU_FFI_ENTRY;\n"
+    g.ffi_marks += 1
+  g.bodies.push(asks + join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
   emit(&g, "char *" + cb + " = vu_cold_box(" + off + ");")
   for x in ins: emit(&g, x)
   emit(&g, fname + "(" + cb + ");")
@@ -32573,6 +32729,11 @@ fn split_call(var g: G, e: Node) -> Bool:
   let name = e.kids[0].name
   if name == "split":
     if e.kids.len > 2 or (e.kids.len == 2 and e.kids[1].flag): return false
+    # (a separator made by a call after the text is found, or that changes it: split as an ordinary call)
+    if e.kids.len == 2:
+      let recv = e.kids[0].kids[0]
+      let sep = e.kids[1].kids[0]
+      if runs_code(&g, sep) and (runs_code(&g, recv) or reads_changed(&g, recv, sep)): return false
   elif name == "chars" or name == "codes":
     if e.kids.len != 1: return false
   else: return false
@@ -33265,6 +33426,8 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
       lit.push(is_lit)
       if is_lit: bs.push(Bw(0, "", "Str", "", "", no_place()))
       else: bs.push(bw_begin(&g, x, ""))
+    for i in 0..ops.len:
+      for j in i + 1..ops.len: bw_hold(&g, &bs[i], ops[i], ops[j])
     var lens: [Str] = []
     var cats: [Str] = []
     for i in 0..bs.len:
@@ -37060,6 +37223,15 @@ fn soa_expr_own(var s: Soa, own n0: Node, ctx: Str) -> Node:
   var n = n0
   if n.k == "block":
     soa_block(&s, &n)
+    return n
+  # (a comprehension's loop is a statement, though it stands in an expression)
+  if n.k == "compr" and n.kids.len == 2 and n.kids[1].k == "each" and soa_of(s, n.kids[1].kids[0]) != "":
+    var made: [Node] = []
+    let lp = copy_node(n.kids[1])
+    soa_stmt(&s, lp, &made)
+    if made.len == 1: swap(&n.kids[1], &made[0])
+    let first = soa_expr(&s, n.kids[0], "")
+    n.kids[0] = first
     return n
   # x.f of a for loop's variable over a split list
   if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in s.subp:
