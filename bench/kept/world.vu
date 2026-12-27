@@ -1,0 +1,48 @@
+# A game's world: most entities sleep, a few move each tick. Every system goes over all entities.
+type Entity:
+  x, y, vx, vy: Int = 0
+  hp: Int = 100
+  awake: Bool = false
+  kind: Byte = 'r'
+
+type World:
+  things: [Entity] = []
+  tick: Int = 0
+  score: Int = 0
+
+fn move(var w: World):
+  for i in 0..w.things.len:
+    if w.things[i].awake:
+      w.things[i].x += w.things[i].vx
+      w.things[i].y += w.things[i].vy
+      if w.things[i].x > 1000 or w.things[i].x < 0: w.things[i].vx = 0 - w.things[i].vx
+      if (w.tick + i) % 50 == 0: w.things[i].awake = false
+
+fn hurt(var w: World):
+  for i in 0..w.things.len:
+    if w.things[i].awake and w.things[i].kind == 'm':
+      w.things[i].hp -= 1
+      w.score += 1
+
+fn wake(var w: World, i: Int):
+  w.things[i].awake = true
+
+fn alive(w: World) -> Int:
+  var n = 0
+  for e in w.things:
+    if e.hp > 0: n += 1
+  return n
+
+fn main():
+  let n = arg(1, 1000)
+  let ticks = arg(2, 100)
+  var w = World()
+  for i in 0..n: w.things.push(Entity(i % 1000, i / 1000, i % 7 - 3, i % 5 - 2, 100, i % 2000 == 0, 'm' if i % 3 == 0 else 'r'))
+  var h = 0
+  for t in 0..ticks:
+    w.tick = t
+    wake(&w, t * 7919 % n)
+    move(&w)
+    hurt(&w)
+    h = (h * 31 + alive(w) + w.score) % 1000000007
+  print("{h}")

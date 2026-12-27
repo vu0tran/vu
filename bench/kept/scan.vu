@@ -1,0 +1,92 @@
+# Scans of a list in a struct, repeated while part of it changes.
+#   scan WHAT N CHANGED PATTERN ROUNDS
+# WHAT: sum, filter (sum where a test passes), count, best, some (acts on the few that pass), first
+# CHANGED: elements stored into between two scans; PATTERN: random, cluster, same, append
+# Prints a checksum of every answer, and on stderr each round's scan and update times, in ns.
+type Row:
+  id, group, score: Int = 0
+  live: Bool = false
+  price: Float = 0.0
+
+type Table:
+  rows: [Row] = []
+  hits: Int = 0
+
+fn total(t: Table) -> Int:
+  var s = 0
+  for r in t.rows: s += r.score
+  return s
+
+fn filtered(t: Table, group: Int) -> Int:
+  var s = 0
+  for r in t.rows:
+    if r.group == group: s += r.score
+  return s
+
+fn count(t: Table) -> Int:
+  var n = 0
+  for r in t.rows:
+    if r.score > 900: n += 1
+  return n
+
+fn best(t: Table) -> Int:
+  var m = -1
+  var at = -1
+  for i in 0..t.rows.len:
+    if t.rows[i].score > m:
+      m = t.rows[i].score
+      at = i
+  return m * 1000 + at % 1000
+
+fn some(t: Table) -> Int:
+  var h = 0
+  for r in t.rows:
+    if r.live: h = (h * 31 + r.id) % 1000003
+  return h
+
+fn first(t: Table, id: Int) -> Int:
+  for i in 0..t.rows.len:
+    if t.rows[i].score == 1000000 and t.rows[i].id > id: return i
+  return -1
+
+fn ask(t: Table, what: Str) -> Int:
+  if what == "sum": return total(t)
+  if what == "filter": return filtered(t, 3)
+  if what == "count": return count(t)
+  if what == "best": return best(t)
+  if what == "some": return some(t)
+  return first(t, 5)
+
+fn update(var t: Table, i: Int, v: Int):
+  t.rows[i].score = v % 1000
+  t.rows[i].live = v % 1000 == 7
+
+fn main(os: Os):
+  let what = args()[1]
+  let n = arg(2, 1000)
+  let changed = arg(3, 1)
+  let pattern = args()[4]
+  let rounds = arg(5, 100)
+  var t = Table()
+  for i in 0..n: t.rows.push(Row(i, i % 10, i * 7919 % 1000, i % 5000 == 11, float(i)))
+  if what == "first": t.rows[n - n / 50 - 1].score = 1000000
+  var x = 12345
+  var h = 0
+  var log = ""
+  for r in 0..rounds:
+    let a = os.clock()
+    x = (x * 1103515245 + 12345) % 2147483648
+    let base = x / 7 % n
+    for c in 0..changed:
+      x = (x * 1103515245 + 12345) % 2147483648
+      var i = x / 7 % n
+      if pattern == "cluster": i = (base + c) % n
+      elif pattern == "same": i = c
+      if pattern == "append": t.rows.push(Row(t.rows.len, x / 9 % 10, x / 11 % 1000, x / 13 % 1000 == 7, 1.0))
+      else: update(&t, i, x / 11)
+    let b = os.clock()
+    h = (h * 31 + ask(t, what)) % 1000000007
+    let c = os.clock()
+    log += "{int((c - b) * 1000000000.0)} {int((b - a) * 1000000000.0)}\n"
+  print("{h}")
+  eprint(log)

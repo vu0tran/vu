@@ -259,6 +259,7 @@ type G:
   ncold: Int = 0               # blocks moved out of their function so far (fn_vu_cold<n>)
   cf_skip: Int = 0             # the loop copy_fused is generating as written (its fallback)
   split_tabs: Int = 0          # static tables of fixed text's pieces made so far (split_fixed_code: each its own name)
+  map_in: Int = 0              # VU_MAP_IN=N: map_outside's limit instead of MAP_IN (for measuring it)
   pm_offk: Str = ""             # VU_PARMAP_OFF=pm,pe,pr,pf,pp,al: those kinds of parallel loop run as written (for measuring their code size)
   pm_off: Bool = false          # VU_PARMAP=off: every parallel map runs as written (for measuring)
   pm_pick: {Int: Bool} = {}     # s_parmap: each parallel map's wrapper id -> whether its chunks were compiled
@@ -469,6 +470,15 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
+  # scans kept between calls (c4e_keep.vu): fields scanned by name and the nodes whose types the first
+  # pass keeps, those types, and, in the pass after the rewrite, each struct's fields with a word
+  kp_on: Bool = false
+  kp_names: {Str: Bool} = {}
+  kp_ids: {Int: Bool} = {}
+  kp_ty: {Int: Str} = {}
+  kp_flds: {Str: [Str]} = {}
+  kp_sites: {Str: Int} = {}   # "struct.field" -> how many scans of it are kept
+  kp_least: Int = 2048        # shorter lists are scanned as written (VU_KEEP=N: N, to test)
   split_ends: {Int: Int} = {}    # a split read only through its count (1), or its first and last pieces (2)
   sort_ends: {Int: Str} = {}     # a sort of Ints read only near its ends: how many at each, "2, 1"
   split_limit: {Int: Int} = {}   # only a bounded prefix of this split can be observed
@@ -1009,9 +1019,16 @@ fn opt_inline(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[i].copy
   return false
 
+# An optional Shared value is the handle itself, NULL for nil: a handle is never NULL (share() makes
+# one, and a variable it was moved out of isn't read again), so nothing else needs to say whether there
+# is one. A pointer to a box holding the handle made each copy of such a field allocate a node.
+fn opt_ptr(g: G, t: Str) -> Bool:
+  return t.len > 8 and t[t.len - 1] == '?' and t.startswith("Shared[") and tkind(g, t[0..t.len - 1]) == "shared"
+
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
   if k == "opt" and opt_inline(g, t): return mg(g, t)
+  if k == "opt" and opt_ptr(g, t): return ct(g, inner_of(t))
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"
@@ -2175,6 +2192,15 @@ fn csize(g: G, t: Str) -> Int:
     return layout_size(g, struct_ctys(g, t))
   if k == "enum": return g.enum_size[t]
   return 8
+
+const MAP_IN = 256
+
+# Whether map type t (Int, Byte or Bool keys) keeps each value in a block of its own, its table holding
+# a pointer (rt/map_ic.c, "Values kept outside"): values of more than MAP_IN bytes, which cost more to
+# move each time the table is rebuilt, and in its empty buckets, than the block and the extra load do.
+fn map_outside(g: G, t: Str) -> Bool:
+  if map_key(t) == "Str" or is_set(t): return false
+  return csize(g, map_val(t)) > (g.map_in if g.map_in > 0 else MAP_IN)
 
 fn calign(g: G, t: Str) -> Int:
   if t == "Int32": return 4
