@@ -40,11 +40,24 @@ def header(f):
     return kind, want, args
 
 
+# A build that never ends is stopped by its processor time: it was 300 s on the clock, which 1309, 77 s of
+# processor time alone, went past on a machine with three times as many busy processes as cores. (On the
+# clock too, much later, for one that hangs without computing.) Either fails that program, not the suite.
+CPU, WALL = int(os.environ.get('WASM_BUILD_CPU', 300)), int(os.environ.get('WASM_BUILD_WALL', 1500))
+
+
 def build(f):
     name = os.path.basename(f)[:-3]
     d = os.path.join(tmp, name)
     os.makedirs(d)
-    r = subprocess.run(vu + ['build', '--wasm', f, '-o', os.path.join(d, 'prog.wasm')], capture_output=True, text=True, timeout=300)
+    cmd = vu + ['build', '--wasm', f, '-o', os.path.join(d, 'prog.wasm')]
+    # (timeout, not subprocess's: it stops the C compiler as well, which would hold the pipes open)
+    cmd = ['timeout', str(WALL), 'bash', '-c', f'ulimit -t {CPU}; exec "$@"', 'build'] + cmd
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 124:
+        r.stderr = f'still building after {WALL} s'
+    elif r.returncode:
+        r.stderr += f' (stopped if it took over {CPU} s of processor time)'
     return d, r
 
 

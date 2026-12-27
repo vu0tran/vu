@@ -7,6 +7,16 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Two tests that failed on a busy machine
+
+- `wasm_programs.py` stopped a build after 300 s on the clock. 1309 takes 77 s of processor time alone, and went
+  past that in CI beside other suites. The limit is now 300 s of processor time (and 1,500 s on the clock, for
+  one that hangs), and it fails that program, where it ended the suite.
+- `run_stdin_ints.py` wants pauses when `fs.read` gets quick small pieces, in one of three tries. With more busy
+  processes than cores the pieces were all in the pipe before the reader ran, and it had only big reads (141 tries
+  of 200 beside 12 of them on 2 cores; none of 200 on a quiet machine). The writer now waits until its first
+  piece has been read, and the check has one try.
+
 ## CI: a pull request runs less, the scheduled gate everything
 
 A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
