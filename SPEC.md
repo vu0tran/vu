@@ -2375,6 +2375,41 @@ CHANGELOG.md, "Parallel recursion"). Without a tree, a range of a million leaves
 0.042 s instead of 0.336 s, and Fibonacci of 40 (`n += fib(k - 1)`, `n += fib(k - 2)`) 0.056 s instead of
 0.402 s, each a single call.
 
+
+## Scans kept between calls
+
+```
+fn overdue(b: Book) -> Int:          # called again and again
+  var n = 0
+  for o in b.orders:
+    if o.state == 1 and o.day < 2: n += 1
+  return n
+
+fn pay(var b: Book, i: Int):         # somewhere else
+  b.orders[i].state = 2
+```
+
+An optimized build remembers what a loop over the whole of a list **in a struct's field** found, a
+block of 64 elements at a time, and the next time computes only the blocks something was stored into
+since. Nothing is written for it and nothing about the results changes: the order, the panics and the
+line they stop at are the plain loop's. The loop and the stores may be in different functions.
+
+The loop is `for x in s.items` or `for i in a..s.items.len` with one statement, one of:
+
+- `if TEST: ...`, with any body (it goes only over blocks where some element passes);
+- `n += VALUE`, with or without a test, for Ints;
+- `m = max(m, VALUE)` or `min`, or `if VALUE > m: m = VALUE` (and `at = i`), for Ints.
+
+TEST and VALUE read the element and its plain fields, the counter, literals, and at most three Int,
+Bool or Byte variables; a variable with another value than the last time starts over. Not kept: a loop
+over a list in a local variable, a parameter that is a list, a Float sum, a test that calls a function
+or compares with a Str variable, a struct used in JSON or given to C code, a field a generic function
+names.
+
+It turns itself on where a list of 2,048 elements or more is scanned repeatedly, and off, for longer
+each time, where more than a quarter of the blocks changed. It takes an eighth of a byte an element for
+a sum, less for a test. `vu build --report` lists the loops; `VU_KEEP=off` at build time turns it off.
+
 ## Built-ins
 
 `print(s)` prints a string and a newline; `print("x = {x}, e = {e:.9}")` interpolates.

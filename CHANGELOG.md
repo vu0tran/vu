@@ -201,6 +201,31 @@ that merges did start were cancelled by the next merge. Now a merge that can aff
 on main, in a run of its own that later merges don't stop. One runs and one waits, for the newest merge. The first
 smaller gate under the new rules passed on #263: 8 parts, 280 of 2,832 targeted tests.
 
+## Scans of a struct's list kept between calls (one of 1,000,000 elements changed: 82x to 1,593x)
+
+A loop over the whole of a list in a struct's field that only acts where a test passes, or sums, counts
+or takes a best value, remembers what it found in each block of 64 elements. Every store into that
+field, in any function, marks its block; the next scan computes the marked blocks and skips those where
+nothing passes (`compiler/c4e_keep.vu`, `rt/kept.c`; SPEC.md, "Scans kept between calls"). It rests on
+values never aliasing and references not being storable: whatever changes `w.items` names `items`. It's
+a rewrite of the checked syntax tree, made before the list-per-field one, whose result that one splits.
+
+ARM64 (c8g.4xlarge, clang 18), `bench/kept/run.py`, the same compiler with `VU_KEEP=off` and as usual:
+one element changed between scans, 14x to 62x at 10,000 elements, 82x to 1,593x at 1,000,000, 41x to
+2,013x at 4,000,000. 0.1% changed at random: 3.6x and 6.8x. From 1% on, about what it was. Memory at
+most 0.6% more. Stores while a table is in use: up to 2.6x (4.3x for repeated stores to one place).
+`sheet.vu` 4.3x and `world.vu` 11.8x at 1,000,000. **The browser's layout isn't faster**: 44 of its
+scans are kept, and it spends its time making its plan of boxes again. vknip is as fast as it was.
+Programs with no such scan have the same C as before. Front ends of programs with one take longer, as
+they are generated twice: vtsc 12%, vlint about 18%, vgolint 88%. The whole account, with what failed
+and what to do next: `docs/incremental.md`.
+
+**Attack rounds.** 1: a scan whose body stores into its own list gave stale answers (the copy's nodes
+had no types). 2: scans that didn't pay were 3 to 5 times slower, the list-per-field layout lost. 3:
+vgolint, 179 modules, didn't compile: node ids met the other rewrite's. 4: a table made in a `par for`
+chunk leaked. All fixed. 5: 2,100 random programs on ARM64, 600 of them sanitized, with par loops:
+nothing. ThreadSanitizer (gcc, x86-64) on 7403: nothing. The full gate wasn't run here.
+
 ## A busy thread still looks at its timers and connections
 
 A thread looked at its sockets, its timers and the wakes other threads sent only when no task on it was
