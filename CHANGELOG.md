@@ -69,6 +69,23 @@ variables first, 142 of them with sanitizers too; 27 more are refused at compile
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
+## Direct backend: a function named like a built-in method
+
+With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
+function in the direct backend, with no message, where the language means the built-in method ("built-in methods
+come first"). The backend had a list of its own of what's built in, and those names, `ljust`, `rjust`, `normalize`,
+`read_le`, `read_be` and the other `is_` methods weren't in it. A function called `split` made `line.split(",")`
+have that function's type, and the program stopped (`tests/targeted/7401`).
+
+The list is gone. The checker decides whether `x.f(y)` is a function of the program's or a method of x, and the
+backend now gets that decision with the call; a call the checker has kept no decision for goes by the checker's
+own table, and one that even that can't tell is refused. `vu build` wasn't affected.
+
+`names.py`, new and part of `dev.py test`, reads the names from the checker's source: a program for each of 12 kinds
+of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`; one more calls them in generic
+functions, and one has functions with every name the backend compares with. A method that's added to the language
+fails it until it's told how that is called.
+
 ## An index that calls a function runs once (a memory-safety fix)
 
 `xs[next()].s += "z"` ran `next()` twice, and once more for each further piece appended: the C for a
