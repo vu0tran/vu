@@ -1,0 +1,37 @@
+# attack: a kept test whose variable the body changes by a method call, and searches by a name that a fortieth of the elements have (empty, short and longer than 16 bytes)
+# expect: output 750530748
+type Row:
+  kind: Int
+  tag: Str
+
+type W:
+  rows: [Row] = []
+
+fn bump(var k: Int):
+  k += 1
+
+fn walk(w: W, start: Int) -> Int:
+  var k = start
+  var n = 0
+  for r in w.rows:
+    if r.kind > k:
+      n += 1
+      k.bump()
+  return n
+
+fn tagged(w: W, tag: Str) -> Int:
+  var n = 0
+  for i, r in w.rows:
+    if r.tag == tag: n += i
+  return n
+
+fn main():
+  var w = W()
+  let xs = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  for i in 0..5000: w.rows.push(Row(i % 90, "" if i % 5 == 0 else xs[0..i % 40]))
+  var h = 0
+  for step in 0..300:
+    h = (h * 31 + walk(w, step % 3)) % 1000000007
+    h = (h * 31 + tagged(w, xs[0..step % 45])) % 1000000007
+    if step % 50 == 20: w.rows[step].tag = xs[0..44]
+  print("{h}")

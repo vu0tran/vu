@@ -1,0 +1,26 @@
+# Functions of the program's own named like built-in methods: x.f(y) is the built-in one where x has it, f(x, y) always theirs.
+type R:
+  a: Str
+  n: Int
+type Rule:
+  split: fn(Int) -> Int
+  strip: fn(Int) -> [Int]
+fn center(s: Str, w: Int) -> Str: return "own {w}"
+fn char_count(s: Str) -> Int: return -1
+fn is_digit(s: Str) -> Bool: return false
+fn split(line: Str) -> R:
+  let parts = line.split(",")
+  return R(parts[0], parts.len)
+fn strip(var xs: [Int]) -> Int: return xs.pop()
+fn upper[T](x: T) -> Str: return "own"
+fn loud[T](x: T) -> Str: return x.upper()
+fn main():
+  print("[{"ab".center(6)}] {center("ab", 6)}")
+  print("{"abc".char_count()} {char_count("abc")} {"12".is_digit()} {is_digit("12")}")
+  let r = split("one,two")
+  var xs = [1, 2, 3]
+  let last = xs.strip()
+  print("{r.a} {r.n} {last} {xs.len} {" x ".strip()}")
+  print("{loud("ab")} {loud(5)} {loud([1])}")
+  let rule = Rule(fn(n) => n + 1, fn(n) => [n, n])
+  print("{rule.split(4)} {rule.strip(3).len}")
