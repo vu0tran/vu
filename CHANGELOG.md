@@ -7,6 +7,20 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A busy thread still looks at its timers and connections
+
+A thread looked at its sockets, its timers and the wakes other threads sent only when no task on it was
+ready. Tasks that keep each other ready (two passing messages), or a task that other threads keep
+sending work, held up everything else on that thread: `os.sleep(0.05)` beside two such tasks took 4.4
+to 4.6 s, as long as they ran, and connections waited. Now a thread looks, without waiting, every 128th
+time a task on it stops (`vu_look` in `rt/tasks.c`): 0.05 s. Two tasks passing 10,000,000 messages, one
+thread, five runs each: 230 to 244 ns a round trip before, 196 to 240 ns after (x86-64, a shared
+machine). A task that computes without ever stopping still holds its thread, as before.
+
+Found by a load test of an in-memory server, whose 99th percentile was 0.2 ms in one run and over 1 s in
+the next. Test 7405 (a sleep, a receive's timeout and a connection beside 64 busy pairs) fails on the old
+runtime with 1, 2 and 4 threads and passes on this one; ThreadSanitizer (gcc) finds nothing in it.
+
 ## Big maps and big blocks: fewer waits on memory
 
 Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples were in one map lookup
