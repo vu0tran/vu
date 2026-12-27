@@ -8436,17 +8436,21 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     if soa_mode != "full" and soa_mode != "hotcold":
       for row, _ in g.lix_rows: targs.push(row + "")
     var items2: [Node] = []
-    # (scans kept between calls, c4e_keep.vu: a program gets one of the two rewrites, this one when it
-    # keeps any scan and no layout is forced)
+    # (scans kept between calls first, c4e_keep.vu; the lists are split after, in the result)
     var kflds: {Str: [Str]} = {}
-    if g.kp_on and soa_mode != "full" and soa_mode != "hotcold":
+    var ksites: {Str: Int} = {}
+    if g.kp_on:
       var kty: {Int: Str} = {}
       swap(&kty, &g.kp_ty)
       let knames = copy(g.kp_names)
-      items2 = kp_rewrite(g, items, kty, knames, &kflds)
-    let kept = items2.len > 0
-    if not kept and mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
-    elif not kept: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
+      if mono.len > 0: items2 = kp_rewrite(g, mono, kty, knames, &ety, &kflds, &ksites)
+      else: items2 = kp_rewrite(g, items, kty, knames, &ety, &kflds, &ksites)
+    if g.ety_on:
+      var split: [Node] = []
+      if items2.len > 0: split = soa_rewrite(&items2, ety, copy_strs(g.jtypes), targs, soa_mode)
+      elif mono.len > 0: split = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
+      else: split = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
+      if split.len > 0: items2 = split
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
@@ -8460,6 +8464,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       g2.oc_off = g.oc_off
       g2.fr_off = g.fr_off
       swap(&g2.kp_flds, &kflds)
+      swap(&g2.kp_sites, &ksites)
+      g2.kp_least = int(os.env("VU_KEEP")) else g2.kp_least
       swap(&g2.pm_prev, &g.pm_pick)   # (each parallel map as the first pass picked it: s_parmap)
       if not versions:
         g2.vdepth = 1000

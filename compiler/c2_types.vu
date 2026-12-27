@@ -471,6 +471,8 @@ type G:
   kp_ids: {Int: Bool} = {}
   kp_ty: {Int: Str} = {}
   kp_flds: {Str: [Str]} = {}
+  kp_sites: {Str: Int} = {}   # "struct.field" -> how many scans of it are kept
+  kp_least: Int = 2048        # shorter lists are scanned as written (VU_KEEP=N: N, to test)
   split_views: {Int: Bool} = {}
   lfl_n: Int = 0   # the drop-last flags lfl_inline made (lines__D0, ...)
   splb_n: Int = 0   # a function's split batches (spl_batch_core: splb__PL0, ...), counted from 0 in each function

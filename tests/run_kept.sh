@@ -7,13 +7,13 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 one() {
   s=$1; d="$work/$s"; mkdir -p "$d"; python3 tests/kept_gen.py "$s" > "$d/p.vu"
   VU_KEEP=off "$vu" build "$d/p.vu" -o "$d/off" > "$d/err" 2>&1 || { echo "BAD  $s: not a program: $(grep -m1 error "$d/err")"; rm -rf "$d"; return; }
-  "$vu" build "$d/p.vu" -o "$d/on" --emit-c "$d/on.c" > "$d/err" 2>&1 || { echo "FAIL $s: doesn't build: $(grep -m1 error "$d/err")"; return; }
+  VU_KEEP=${KEEP:-64} "$vu" build "$d/p.vu" -o "$d/on" --emit-c "$d/on.c" > "$d/err" 2>&1 || { echo "FAIL $s: doesn't build: $(grep -m1 error "$d/err")"; return; }
   kept=$(grep -c 'vu_kp_begin(&' "$d/on.c")
   timeout 60 "$d/off" > "$d/o0" 2> "$d/e0"; c0=$?
   timeout 60 "$d/on" > "$d/o1" 2> "$d/e1"; c1=$?
   if [ $c0 != $c1 ] || ! cmp -s "$d/o0" "$d/o1" || ! cmp -s "$d/e0" "$d/e1"; then echo "FAIL $s: exit $c0 and $c1, $(cmp "$d/o0" "$d/o1" 2>&1)"; return; fi
   if [ -n "$SAN" ]; then
-    "$vu" build "$d/p.vu" --san -o "$d/san" > "$d/err" 2>&1 || { echo "FAIL $s: sanitizer build"; return; }
+    VU_KEEP=${KEEP:-64} "$vu" build "$d/p.vu" --san -o "$d/san" > "$d/err" 2>&1 || { echo "FAIL $s: sanitizer build"; return; }
     timeout 120 "$d/san" > "$d/o2" 2> "$d/e2"
     if ! cmp -s "$d/o0" "$d/o2" || grep -q 'Sanitizer\|runtime error' "$d/e2"; then echo "FAIL $s: sanitizers: $(grep -m1 'Sanitizer\|runtime error' "$d/e2")"; return; fi
   fi

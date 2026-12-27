@@ -9533,7 +9533,7 @@ static __attribute__((noinline)) void vu_ixh_pop(vu_ixh *h) {
 /* Scans kept between calls (c4e_keep.vu): what a loop over the whole of a list in a struct's field found
    in each block of 64 elements, so that the next time it computes only the blocks stored into since.
    The struct's hidden word for the list is 0 or twice the elements its scans have read (even), until
-   that has paid for a table, then the table's address plus 1. A table has room for VU_KP_SITES scans.
+   that has paid for a table, then the table's address plus 1. A table has a place for each scan of the list.
    For each: a bit a block for "stored into since", one for "something passes the test", and for a sum
    or a best value 8 bytes a block and 8 for each 64 blocks (up). So a scan that keeps values takes an
    eighth of a byte an element, and one that only skips 1/256.
@@ -9541,8 +9541,6 @@ static __attribute__((noinline)) void vu_ixh_pop(vu_ixh *h) {
    A scan that finds more than a quarter of its blocks marked gives its table back and stays off while
    scans read 64 times the length, twice that the next time, and so on: a list that changes all over
    costs one more pass in 64, then in 128. */
-#define VU_KP_LEAST 512
-#define VU_KP_SITES 4
 typedef struct {
     uint64_t *mark, *some, *upok;
     int64_t *val, *up;
@@ -9551,7 +9549,7 @@ typedef struct {
     uint32_t epoch, good;
     uint8_t on, built, strikes;
 } vu_kp_site;
-typedef struct { int64_t stores, len; vu_kp_site s[VU_KP_SITES]; } vu_kp;
+typedef struct { int64_t stores, len, n; vu_kp_site s[]; } vu_kp;
 #define VU_KP(w) ((vu_kp *)(uintptr_t)((w) & ~(int64_t)1))
 static inline int64_t vu_kp_add(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_add_overflow(a, b, &r); return r; }
 static inline int64_t vu_kp_sub(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_sub_overflow(a, b, &r); return r; }
@@ -9564,17 +9562,17 @@ static void vu_kp_off(vu_kp_site *s) {
 static __attribute__((noinline)) void vu_kp_drop(int64_t w) {
     if (!(w & 1)) return;
     vu_kp *k = VU_KP(w);
-    for (int i = 0; i < VU_KP_SITES; i++) vu_kp_off(&k->s[i]);
+    for (int i = 0; i < k->n; i++) vu_kp_off(&k->s[i]);
     free(k);
 }
 static __attribute__((noinline)) void vu_kp_all(int64_t w) {
     vu_kp *k = VU_KP(w);
     k->stores = 0;
-    for (int i = 0; i < VU_KP_SITES; i++) { k->s[i].nb = 0; k->s[i].most = 0; }
+    for (int i = 0; i < k->n; i++) { k->s[i].nb = 0; k->s[i].most = 0; }
 }
 static __attribute__((noinline)) void vu_kp_from(int64_t w, int64_t len) {
     vu_kp *k = VU_KP(w);
-    for (int i = 0; i < VU_KP_SITES; i++) if (k->s[i].nb > len >> 6) k->s[i].nb = len >> 6;
+    for (int i = 0; i < k->n; i++) if (k->s[i].nb > len >> 6) k->s[i].nb = len >> 6;
 }
 static inline void vu_kp_mark(vu_kp_site *s, int64_t b) {
     if (b >= s->nb) return;
@@ -9585,13 +9583,13 @@ static __attribute__((noinline)) void vu_kp_at(int64_t w, int64_t i) {
     vu_kp *k = VU_KP(w);
     /* (more stores than elements/16 since the last scan: it's as well to start over) */
     if (++k->stores > (k->len >> 4) + 1024) { vu_kp_all(w); return; }
-    for (int j = 0; j < VU_KP_SITES; j++) vu_kp_mark(&k->s[j], i >> 6);
+    for (int j = 0; j < k->n; j++) vu_kp_mark(&k->s[j], i >> 6);
 }
 static __attribute__((noinline)) void vu_kp_range(int64_t w, int64_t a, int64_t b) {
     vu_kp *k = VU_KP(w);
     if (a < 0) a = 0;
     if (a >= b) return;
-    for (int j = 0; j < VU_KP_SITES; j++) {
+    for (int j = 0; j < k->n; j++) {
         vu_kp_site *s = &k->s[j];
         for (int64_t x = a >> 6; x <= (b - 1) >> 6 && x < s->nb; x++) vu_kp_mark(s, x);
     }
@@ -9622,16 +9620,17 @@ static void vu_kp_room(vu_kp_site *s, int64_t nb, bool vals) {
     }
     s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = vals ? v + c : NULL; s->cap = c;
 }
-static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int vals, int64_t len, int64_t span, int64_t k0, int64_t k1, int64_t k2, uint32_t *epoch) {
+static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int sites, int vals, int64_t len, int64_t span, int64_t k0, int64_t k1, int64_t k2, uint32_t *epoch) {
 #ifndef VU_ONE_THREAD
     if (!vu_kp_mine()) return false;
 #endif
     if (!(*word & 1)) {
         *word += 2 * span;
         if (*word < 2 * (4 * len + 8192)) return false;
-        vu_kp *n = (vu_kp *)calloc(1, sizeof *n);
+        vu_kp *n = (vu_kp *)calloc(1, sizeof *n + (size_t)sites * sizeof(vu_kp_site));
         if (!n) vu_oom();
-        for (int i = 0; i < VU_KP_SITES; i++) if (i != site) n->s[i].rest = 2 * len;
+        n->n = sites;
+        for (int i = 0; i < sites; i++) if (i != site) n->s[i].rest = 2 * len;
         *word = (int64_t)(uintptr_t)n | 1;
     }
     vu_kp *k = VU_KP(*word);

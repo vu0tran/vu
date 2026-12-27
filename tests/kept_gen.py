@@ -9,6 +9,7 @@ import random, sys
 
 def program(seed):
     r = random.Random(seed)
+    plain = r.random() < .5   # elements the compiler may keep as a list per field (c4b_soa.vu)
     n = r.choice([520, 640, 1000, 1024, 2111, 4096, 5000])
     fields = [('hp', 'Int'), ('kind', 'Byte'), ('on', 'Bool'), ('w', 'Float'), ('name', 'Str')]
     o = ['type Pos:', '  x, y: Int = 0', '', 'type Item:', '  hp: Int = 0', "  kind: Byte = 'a'", '  on: Bool = false',
@@ -25,8 +26,14 @@ def program(seed):
          '  if i % 2 == 0: fail "even"', '  xs[(i + 9) % xs.len] = 78', '  return i', '',
          'fn turn(var w: W, i: Int):', '  w.cells[i % w.cells.len] = i % 50', '']
 
+    if plain:
+        i = o.index('type Item:')
+        o[i+1:i+8] = ['  hp: Int = 0', "  kind: Byte = 'a'", '  on: Bool = false', '  w: Float = 0.0', '  x, y: Int = 0']
+        i = o.index('fn item(i: Int) -> Item:')
+        o[i+1] = "  return Item(i * 37 % 91 - 20, byte(97 + i % 5), i % 7 == 0, float(i % 13) * 0.5, i % 17, 0 - i % 5)"
+
     def ei(e, d=0):   # an Int of the element e
-        c = [f'{e}.hp', f'{e}.pos.x', f'{e}.pos.y', f'{e}.name.len', f'{e}.kids.len', str(r.randint(-5, 60)), f'{e}.hp']
+        c = [f'{e}.hp', f'{e}.x', f'{e}.y', str(r.randint(-5, 60))] if plain else [f'{e}.hp', f'{e}.pos.x', f'{e}.pos.y', f'{e}.name.len', f'{e}.kids.len', str(r.randint(-5, 60)), f'{e}.hp']
         if d < 2 and r.random() < .3: return f'({ei(e, d+1)} {r.choice("+-*")} {ei(e, d+1)})'
         return r.choice(c)
 
@@ -36,7 +43,7 @@ def program(seed):
         if k < .4: return f'{e}.on'
         if k < .48: return f'not {e}.on'
         if k < .56: return f"{e}.kind {r.choice(['==', '!=', '<'])} '{r.choice('abcde')}'"
-        if k < .64: return f'{e}.name == "n{r.randint(0, 9)}"'
+        if k < .64 and not plain: return f'{e}.name == "n{r.randint(0, 9)}"'
         if k < .72: return f'{e}.w {r.choice(["<", ">", ">="])} {r.randint(0, 6)}.5'
         if k < .8: return f'{e}.hp {r.choice(["==", "<", ">"])} k'
         return f'{ei(e)} {r.choice(["==", "<", ">", "<=", ">=", "!="])} {r.choice([str(r.randint(-20, 70)), "k", ei(e)])}'
@@ -64,7 +71,7 @@ def program(seed):
         if kind == 'skip':
             o += ['  var h = 7', f'  {head}', f'    if {test}:', f'      h = (h * 31 + {val if val != "1" else "3"} % 1000) % 1000003']
             if var and not each:
-                if lst == 'w.items': o.append(f'      {r.choice(["w.items[i].hp = 5", "w.items[i].on = false", "bump(&w.items[i], k)", "w.items[(i + 70) % w.items.len].on = k > 30", "w.lim += 1"])}')
+                if lst == 'w.items': o.append(f'      {r.choice(["w.items[i].hp = 5", "w.items[i].on = false", "bump(&w.items[i], k)" if not plain else "w.items[i].x = 3", "w.items[(i + 70) % w.items.len].on = k > 30", "w.lim += 1"])}')
                 elif lst != 'w.flags': o.append(f'      {r.choice([f"{lst}[i] = 2", f"{lst}[(i * 3) % {lst}.len] += 1", f"raise(&{lst}[i], 1)"])}')
                 else: o.append('      w.flags[(i + 200) % w.flags.len] = k % 2 == 0')
             o.append('  return h')
@@ -104,6 +111,8 @@ def program(seed):
     o += ['fn make(n: Int) -> W:', '  var w = W()', '  for i in 0..n:', '    w.cells.push(i * 7919 % 97)', '    w.items.push(item(i))', '    w.flags.push(i % 40 == 3)',
           '    w.inner.deep.push(i * 31 % 80)', '  w.others.push(1)', '  return w', '', 'fn main():', f'  let n = {n}', '  var w = make(n)', '  var other = make(600)', '  var j = 1']
     o += ['  for step in 0..160:', f'    j = (j * 1103515 + {r.randint(1, 9999)}) % 1000003', f'    let k = {r.choice(["30", "step / 40 * 7", "j % 3 + 20", "5"])}']
+    if plain:
+        muts = [m.replace('.pos.x', '.x') for m in muts if '.name' not in m and '.kids' not in m and (r.random() < .1 or '&w.items[' not in m and 'var e in w.items' not in m)]
     some = r.sample(muts, r.randint(2, 6))
     for m in some:
         if r.random() < .3 and '\n' not in m and not m.startswith('let') and not m.startswith('if') and not m.startswith('for'): o.append(f'    if step % {r.randint(2, 9)} == 1: {m}')
