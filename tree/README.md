@@ -105,8 +105,8 @@ rights and time stay; never in a folder where a process works), and what builds 
   ever and the rest is left out, or copied whole with `--copy`.
 - The clone isn't one moment in time. If an install runs in the source meanwhile, wait for it.
 - git 2.36 or later. The hook post-checkout isn't run. Windows isn't supported.
-- On Linux files are cloned one at a time, so the first `tree new` is slower than on a Mac: 100,000 files took 4.2 s on
-  btrfs and 9 to 12 s on XFS (disk images on a CI machine). With a prepared clone it is 0.3 s on both. Tried on Ubuntu
+- On Linux files are cloned one at a time, so the first `tree new` is slower than on a Mac: 100,000 files took 1.8 to 4.3 s on
+  btrfs and 2.4 to 12 s on XFS (disk images on CI machines). With a prepared clone it is 0.1 to 0.3 s on both. Tried on Ubuntu
   24.04 only, by the tests in CI (btrfs, XFS, ext4); nobody has worked with it there yet.
 
 ## Building and testing

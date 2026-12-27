@@ -118,7 +118,7 @@ fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
   claim.push(branch + "" if exists else commit + "")
   match sys.git(ffi, source, claim):
     ok(_): fine_so_far()
-    err(e): fail reason(e)
+    err(e): fail reason(e) + scarce(ffi, main)
   tick(os, &clock, "git worktree add")
   let tmp = path.join(path.dir(at), ".tree-{sys.own_pid(ffi)}-" + path.base(at))
   match build(ffi, fs, os, r, w, source, at, tmp, "" if exists else commit, &clock):
@@ -136,6 +136,11 @@ fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
       sys.ask(ffi, source, ["worktree", "remove", "--force", at])
       if branch != "" and not exists: sys.ask(ffi, source, ["update-ref", "-d", "refs/heads/" + branch, commit])
       fail e + " (nothing was left behind)"
+
+# Git doesn't always say that it was the disk.
+fn scarce(ffi: Ffi, at: Str) -> Str:
+  let n = sys.free_bytes(ffi, at)
+  return " (only {sys.bytes_text(n)} are free on this disk)" if n < 50000000 else ""
 
 # Of all that git said, the line that says why it failed.
 fn reason(said: Str) -> Str:
@@ -252,7 +257,7 @@ fn compared(ffi: Ffi, fs: Fs, hash: Int, at: Str, admin: Str) -> Int:
 fn checkout(ffi: Ffi, at: Str, admin: Str) throws:
   match sys.git(ffi, at, ["--git-dir=" + admin, "--work-tree=" + at, "-c", "checkout.workers=0", "-c", "core.fsmonitor=false", "reset", "-q", "--hard"]):
     ok(_): return
-    err(e): fail "git couldn't write the files: " + sys.first_line(e)
+    err(e): fail "git couldn't write the files: " + reason(e) + scarce(ffi, at)
 
 # What git doesn't know in a folder that was just made can only be somebody's work that slipped in while the source
 # was cloned, or something only the source's commit ignores. It is still in the source, and belongs there.

@@ -789,7 +789,7 @@ def full_disk():
             o = tree(r, 'new', f'n{i}', ok=None)
             if o.returncode: break
             clean(at / f'app-n{i}')
-        assert o.returncode, 'the disk never got full'; assert 'full' in o.stderr or 'space' in o.stderr, o.stderr; assert not (at / f'app-n{i}').exists(); same(state(r), before); assert f'n{i}' not in git(r, 'branch'); nothing_left(at)
+        assert o.returncode, 'the disk never got full'; assert 'full' in o.stderr or 'space' in o.stderr or 'free on this disk' in o.stderr, o.stderr; assert not (at / f'app-n{i}').exists(); same(state(r), before); assert f'n{i}' not in git(r, 'branch'); nothing_left(at)
     finally: give_back(at)
 
 
