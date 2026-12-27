@@ -180081,4 +180081,4 @@ VU_FN vu_str fn_sort_fn(vu_str *restrict v_t) {
     #line 15326 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 4105014920 */
+#include "vuc_seed_tail.h" /* 2363143194 */

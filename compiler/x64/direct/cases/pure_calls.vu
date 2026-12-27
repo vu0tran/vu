@@ -1,0 +1,51 @@
+# Pure calls a loop repeats: the same on every pass, twice in one pass, and ones that only look so.
+type P:
+  k: Int
+  w: Float
+fn mean(xs: [Float]) -> Float:
+  var s = 0.0
+  for x in xs: s += x
+  return s / float(xs.len)
+fn weight(w: Str) -> Int:
+  var t = 0
+  for i in 0..w.len: t += int(w[i]) * (i + 1)
+  return t
+fn odd(n: Int, p: P) -> Bool:
+  var t = p.k
+  for i in 0..n: t = (t * 5 + i) % 1009
+  return t % 2 == 1
+fn need(xs: [Int], i: Int) -> Int:
+  var t = xs[i]
+  for x in xs: t += x
+  return t
+fn run(xs: [Float], ws: [Str], ks: [Int], n: Int) -> Int:
+  var h = 7
+  var p = P(3, 0.5)
+  var ys = [1, 2, 3]
+  for i in 0..xs.len:
+    if xs[i] > mean(xs): h = (h * 31 + i) % 1000003
+  for w in ws:
+    if weight(w) > 700: h = (h + weight(w) * 3) % 1000003
+    if w.len % 2 == 0: h += weight(w)
+    else: h += weight(w) * 2
+  for i in 0..n:
+    if odd(20, p): h += 1
+    if i % 3 == 0: p.k += 1
+    if odd(i, p) and not odd(i, p): h += 1000000
+    for j in 0..3:
+      if odd(n + j, p) or odd(n, p): h = (h * 3 + weight(ws[i % ws.len])) % 1000003
+    ys.push(need(ys, 0) % 100)
+    let q = i * 2
+    h = (h + need(ys, 1) + need(ks, q % ks.len) + need(ks, q % ks.len)) % 1000003
+  var i = 0
+  while i < weight("abc") % 50 and h > 0:
+    i += 1
+    if i > 100: h += need(ks, 99)
+  return h
+fn main():
+  var xs: [Float] = []
+  var ws: [Str] = []
+  for i in 0..60:
+    xs.push(float(i * 37 % 61) * 0.25)
+    ws.push("w{i * 7919}"[0..2 + i % 4])
+  print("{run(xs, ws, [4, 5, 6, 7], 40)} {run(xs, ws, [9], 1)} {run([], ws, [1, 2], 0)}")

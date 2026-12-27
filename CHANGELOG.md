@@ -110,6 +110,18 @@ alike. Nothing in the language changes.
   are compile errors, as before. No fault found in the first round but one waste: the stack check above was
   made for every last drop. Tests 7396-7398, 7403, 7404.
 
+## The direct backend: six more optimizations the LLVM path has
+
+`compiler/x64/direct` only; stock vuc is unchanged. A pure call a loop repeats is made once, a list searched again
+and again by two Int fields or by how a text starts or ends gets an index, `s.split(c)[i]` and `s.split(c).len` make
+no list, a set asked only for its size is counted, and a loop that looks for one byte takes 8 at a time.
+
+- Graviton4, of LLVM's speed: collection_paths/join 2% to 65%, auto/path_lookup to 77%, auto/split_count to 68%,
+  round4/pure_hoist/outlier to 65%. 33 programs: median 83%, geometric mean 78% (85 and 72% before, with other
+  LLVM builds). 164 others: median 57%, geometric mean 43%. The byte loops weren't in that run.
+- Attack rounds: 580 random programs against stock vuc, none different. The first byte-skipping version was up to
+  15 times slower on short fields; timing every length found it, and it was redone.
+- Not run: a Mac, the full gate. Details: `compiler/x64/direct/RESULTS.md`.
 ## from_json passes over fields a type doesn't have
 
 A service seldom uses every field its clients send. In the order benchmark's items two of six (`name`, `tags`) aren't
@@ -152,6 +164,25 @@ once in the 6 hours it had been on main: nothing had run every suite on the last
 that merges did start were cancelled by the next merge. Now a merge that can affect any suite asks for a whole gate
 on main, in a run of its own that later merges don't stop. One runs and one waits, for the newest merge. The first
 smaller gate under the new rules passed on #263: 8 parts, 280 of 2,832 targeted tests.
+
+## A busy thread still looks at its timers and connections
+
+A thread looked at its sockets, its timers and the wakes other threads sent only when no task on it was
+ready. Tasks that keep each other ready (two passing messages), or a task that other threads keep
+sending work, held up everything else on that thread: `os.sleep(0.05)` beside two such tasks took 4.4
+to 4.6 s, as long as they ran, and connections waited. Now a thread looks, without waiting, every 128th
+time a task on it stops (`vu_look` in `rt/tasks.c`): 0.05 s. Two tasks passing 10,000,000 messages, one
+thread, five runs each: 230 to 244 ns a round trip before, 196 to 240 ns after (x86-64, a shared
+machine). A task that computes without ever stopping still holds its thread, as before.
+
+Found by a load test of an in-memory server, whose 99th percentile was 0.2 ms in one run and over 1 s in
+the next. Test 7405 (a sleep, a receive's timeout and a connection beside 64 busy pairs) fails on the old
+runtime with 1, 2 and 4 threads and passes on this one; ThreadSanitizer (gcc) finds nothing in it.
+
+`run_stdin_ints.py`'s check that `fs.read` pauses for quick small pieces failed in 2 of this change's 3 CI runs, and
+on main before it: on a busy machine the pieces were all in the pipe before the reader ran (141 tries of 200 beside
+12 busy processes on 2 cores). The writer now waits until its first piece has been read: 200 of 200 pass there, and
+a reader that never pauses still fails.
 
 ## CI: a pull request runs less, the scheduled gate everything
 

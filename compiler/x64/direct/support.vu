@@ -357,6 +357,53 @@ fn dxfindbyte(s,c,from: Int) -> Int:
     i += 1
   return -1
 
+# Field at of the n structs that a points to, side by side.
+fn dxgather(a,n,at: Int) -> Int:
+  let out = dxnew(n)
+  for i in 0..n: dxstore(out,i,dxload(dxload(a,i),at))
+  return out
+
+fn dxungather(p,n: Int):
+  dxfree(p,n*8)
+
+# The first place from i on, before n, where the text s has the byte c; else n, or s's end if that's first.
+# (a place outside the text stays: the loop it's for stops the program there)
+fn dxskip(s,c,i0,n: Int) -> Int:
+  let end = min(n,dxload(s,1))
+  if i0 < 0 or i0 >= end: return i0
+  let p = dxload(s,0)
+  var i = i0
+  if i + 8 <= end:
+    let every = c * 72340172838076673
+    let low = 9187201950435737471
+    let near = min(end,i+64)
+    while i + 8 <= near:
+      let x = dxload(p+i,0) ^ every
+      let t = (((x & low) +% low) | x | low) ^ -1
+      if t != 0: return i + (dxctz(t) >>> 3)
+      i += 8
+    if end - i > 8:
+      let at = dxmemchr(p+i,c,end-i)
+      return end if at == 0 else at - p
+  while i < end:
+    if dxload1(p+i,0) == c: return i
+    i += 1
+  return end
+
+# Where piece i of s.split(byte c) starts, and where the piece that starts at from ends.
+fn dxfrom(s,c,i: Int) -> Int:
+  if i < 0: dxfail()
+  var from = 0
+  for k in 0..i:
+    let at = dxfindbyte(s,c,from)
+    if at < 0: dxfail()
+    from = at+1
+  return from
+
+fn dxupto(s,c,from: Int) -> Int:
+  let at = dxfindbyte(s,c,from)
+  return dxload(s,1) if at < 0 else at
+
 fn dxhas(p,x,s: Int) -> Bool:
   for i in 0..dxload(p,1):
     let y = dxload(dxload(p,0),i)
@@ -394,24 +441,49 @@ fn dxnumkey(x: Int) -> Int:
 
 # An index of list p {map from a value to 1 + its first place, for each place the next one with the same
 # value or p's length, that length}. w: the words an element takes in p (0: a pointer to a struct, or the
-# value itself when at < 0), at: the field looked at.
+# value itself when at < 0), at: the field looked at. s 3: two Int fields at once, at + 65536 * the other,
+# under one number made of both (dxpair in emit.vu): two pairs can share it, so the search's own test stays.
+# s 4 and 5: texts by their first or last bytes, s >> 3 of them; texts with fewer are left out.
+fn dxedge(x,s: Int) -> Int:
+  let wide = s >> 3
+  var p = dxload(x,0)
+  if s & 1 == 1: p += dxload(x,1)-wide
+  var h = 0
+  var i = 0
+  while i+8 <= wide:
+    h = (h ^ dxload(p+i,0)) *% 6364136223846793005
+    h = h ^ (h >>> 32)
+    i += 8
+  while i < wide:
+    h = (h ^ dxload1(p,i)) *% 6364136223846793005
+    i += 1
+  return h ^ (h >>> 32)
+
 fn dxindex(p,w,at,s: Int) -> Int:
   let n = dxload(p,1)
   let a = dxload(p,0)
   let m = dxnew(6)
   let next = dxnew(n)
-  let r = dxnew(3)
+  let r = dxnew(4)
+  dxstore(r,3,s)
   dxstore(r,0,m)
   dxstore(r,1,next)
   dxstore(r,2,n)
   var i = n-1
   while i >= 0:
     var x = 0
-    if w > 0: x = dxload(a,i*w+at)
+    if s == 3:
+      let e = a+i*w*8 if w > 0 else dxload(a,i)
+      x = dxload(e,at & 65535) *% 6364136223846793005 +% dxload(e,at >> 16)
+    elif w > 0: x = dxload(a,i*w+at)
     elif at >= 0: x = dxload(dxload(a,i),at)
     else: x = dxload(a,i)
     if s == 2: x = dxnumkey(x)
-    if s == 2 and x == -1: dxstore(next,i,n)
+    var out = s == 2 and x == -1
+    if s > 3:
+      if dxload(x,1) < s >> 3: out = true
+      else: x = dxedge(x,s)
+    if out: dxstore(next,i,n)
     else:
       let cell = dxentry(m,x,1 if s == 1 else 0,2)
       let had = dxload(cell,0)
@@ -429,6 +501,12 @@ fn dxwhere(r,x0,s: Int) -> Int:
   if cell == 0: return dxload(r,2)
   return dxload(cell,0)-1
 
+# The first text with the same first or last bytes as x; -1 when x is shorter than what the index goes by.
+fn dxwhereedge(r,x: Int) -> Int:
+  let s = dxload(r,3)
+  if dxload(x,1) < s >> 3: return -1
+  return dxwhere(r,dxedge(x,s),0)
+
 fn dxunindex(r: Int):
   let m = dxload(r,0)
   let cap = dxload(m,2)
@@ -436,7 +514,7 @@ fn dxunindex(r: Int):
   if dxload(m,3) != 0: dxfree(dxload(m,3),cap*8)
   dxfree(m,48)
   dxfree(dxload(r,1),dxload(r,2)*8)
-  dxfree(r,24)
+  dxfree(r,32)
 
 fn dxremove(p,x,s:Int) -> Bool:
   let cell = dxfind(p,x,s)

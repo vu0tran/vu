@@ -1,0 +1,59 @@
+# Loops that look for one byte: every length, a match at any place, none, bounds that aren't the text's end,
+# starts past the end, a byte that changes, bodies that count, change the text or start again.
+type P:
+  s: Str
+  at: Int
+fn find_while(s: Str, c: Byte, from: Int) -> Int:
+  var i = from
+  while i < s.len and s[i] != c: i += 1
+  return i
+fn upto(s: Str, n: Int) -> Int:
+  var i = 0
+  while i < n and ',' != s[i]: i += 1
+  return i
+fn find_for(s: Str, c: Byte, from, to: Int) -> Int:
+  for i in from..to:
+    if s[i] == c: return i
+  return -1
+fn count(s: Str, c: Byte) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] == c: n = n * 3 % 10007 + i
+  return n
+fn third(s: Str) -> Int:
+  var i = 0
+  var left = 3
+  while i < s.len:
+    if s[i] == 'b':
+      left -= 1
+      if left == 0: break
+    i += 1
+  return i * 10 + left
+fn turning(s: Str) -> Int:
+  var c = s[0]
+  var h = 0
+  for i in 1..s.len:
+    if s[i] == c:
+      h = (h * 31 + i) % 1000003
+      c = s[s.len - i]
+  return h
+fn fields(p: P) -> [Int]:
+  var out: [Int] = []
+  var i = p.at
+  while i < p.s.len:
+    let from = i
+    while i < p.s.len and p.s[i] != ',': i += 1
+    out.push(i - from)
+    i += 1
+  return out
+fn main():
+  var h = 0
+  for n in 0..90:
+    for at in 0..n + 1:
+      var s = ""
+      for i in 0..n: s += "," if i == at else "xyb"[i % 3..i % 3 + 1]
+      h = (h * 31 + find_while(s, ',', at / 2) + find_while(s, 'z', n + 3) + upto(s, n) + upto(s, n / 2)) % 1000003
+      h = (h * 31 + find_for(s, ',', at / 3, n) + find_for(s, 'b', 0, n / 2) + find_for(s, 'q', 5, 2) + count(s, 'x') + third(s)) % 1000003
+      if n > 0: h = (h * 31 + turning(s)) % 1000003
+      for x in fields(P(s + ",ab,,é", at % 5)): h = (h * 31 + x) % 1000003
+  print("{h}")
