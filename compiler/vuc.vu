@@ -24619,7 +24619,12 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   g.ncold += 1
   let fname = "fn_vu_cold" + fname_seq(&g)
   g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
-  g.bodies.push(join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
+  # (calls of extern functions moved with it: they test what a function asks once at its start, ffi_entry)
+  var asks = ""
+  if text.contains("VU_FFI_CK("):
+    asks = "\n    VU_FFI_ENTRY;\n"
+    g.ffi_marks += 1
+  g.bodies.push(asks + join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
   emit(&g, "char *" + cb + " = vu_cold_box(" + off + ");")
   for x in ins: emit(&g, x)
   emit(&g, fname + "(" + cb + ");")
