@@ -1,6 +1,7 @@
 """Whether CI's gate has already passed on exactly these files (.github/workflows/gate.yml, the plan job).
 
   python3 tests/gate_seen.py TREE [BASE_TREE]     prints "yes: why" or "no: why"
+  python3 tests/gate_seen.py --light TREE [BASE_TREE]     also "light: why"
   python3 tests/gate_seen.py --stores TREE        the same for "main's stores were filled from TREE"
 
 A merge to main usually puts there the very files its pull request's gate has just tested, and the whole
@@ -13,6 +14,13 @@ pull request waited. So a gate that passes leaves an empty artifact named by its
 and a later gate on TREE is done at once if there is a gate-passed-TREE, or a gate-part-TREE-BASE with a
 gate-passed-BASE (the other suites passed on BASE, and the change can't affect them); it then leaves a
 gate-passed-TREE itself, so the next one finds it in one step.
+
+  gate-light-TREE          what a pull request runs passed on TREE (gate_plan.py --light); some suites the
+                           change can affect are left to the scheduled run on main
+
+With --light (a pull request's gate, and a merge's) that is enough to run nothing more, and so is a
+gate-part-TREE-BASE whose BASE hasn't passed everything yet. It never becomes a gate-passed-TREE: the
+scheduled run on main asks only for those, and runs every suite.
 
 Only artifacts of gate.yml's own successful runs from this repository's branches count: a fork's pull
 request can name an artifact anything. Whatever can't be read or isn't as expected is a "no", and the
@@ -63,6 +71,21 @@ def seen(tree, base, repo, api=gh):
         return False, f"couldn't tell ({type(e).__name__}: {e})"
 
 
+def light(tree, base, repo, api=gh):
+    """Whether what a pull request runs has passed on TREE, though not every suite has."""
+    names = [f"gate-light-{tree}"] + ([f"gate-part-{tree}-{base}"] if base else [])
+    if any(not re.fullmatch(r"[0-9a-f]{40}", t) for t in (tree, base) if t):
+        return False, "not a tree"
+    try:
+        for n in names:
+            run = left_by(n, repo, api)
+            if run:
+                return True, f"run {run} passed what this change runs before a merge; the rest is the scheduled run's"
+        return False, "no gate has passed on these files"
+    except Exception as e:
+        return False, f"couldn't tell ({type(e).__name__}: {e})"
+
+
 def stores(tree, repo, api=gh):
     try:
         run = left_by(f"gate-stores-{tree}", repo, api)
@@ -74,5 +97,12 @@ def stores(tree, repo, api=gh):
 if __name__ == "__main__":
     a = sys.argv[1:]
     repo = os.environ["GITHUB_REPOSITORY"]
-    ok, why = stores(a[1], repo) if a[0] == "--stores" else seen(a[0], a[1] if len(a) > 1 else "", repo)
-    print(("yes: " if ok else "no: ") + why)
+    ask = a.pop(0) if a[0].startswith("--") else ""
+    base = a[1] if len(a) > 1 else ""
+    ok, why = stores(a[0], repo) if ask == "--stores" else seen(a[0], base, repo)
+    word = "yes: " if ok else "no: "
+    if ask == "--light" and not ok:
+        ok, less = light(a[0], base, repo)
+        if ok:
+            word, why = "light: ", less
+    print(word + why)
