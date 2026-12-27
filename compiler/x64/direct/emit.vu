@@ -1283,7 +1283,7 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
   if is_set(t) and op in ["|","&","-","^"]:
     set_op(&b,op,t,x,y,false)
     return
-  if (op=="==" or op=="!=" or op=="in") and (t.startswith("[") or t.startswith("{{") or t=="rec"): missed(&b,e,"compare "+t)
+  if (op=="==" or op=="!=" or op=="in") and (t.startswith("[") or t.startswith("{{") or t=="rec") and e.c[0].k!="nil" and e.c[1].k!="nil": missed(&b,e,"compare "+t)
   if op=="in":
     if u.startswith("{{"):
       call(&b,"Vdxfind",[y,x,flag(u.startswith("{{Str:"))])
@@ -1730,6 +1730,11 @@ fn expr(g:Info,var b:B,e:N):
       if (u=="Float" or e.t=="Float") and e.o!="in": t="Float"
       b.over=checked(g,b,e)
       binary(&b,e,e.o,t,u,x,y,width(g,t))
+      if e.o=="*" and b.generic and e.t.startswith("[") and open_type(b,e.t[1..e.t.len-1]+""): missed(&b,e,"a repeated list in a generic function")
+      if e.o=="*" and e.t.startswith("[") and plain(g,e.t[1..e.t.len-1]+""):
+        let whole=save(&b)
+        apart_each(g,&b,e.t+"",whole)
+        b.code+=" mov {whole},%rax\n"
       if t=="Byte" and (u=="Byte" or e.o=="<<") and e.o in ["+","-","*","<<"]: b.code+=" cmp $255,%rax\n ja .Lbounds\n"
   elif k=="un" and e.o!="not" and e.t=="Int" and e.c[0].k=="float": b.code+=" xor %eax,%eax\n"
   elif k=="un" and e.o!="not" and e.t!="Float" and e.c[0].k=="int" and e.c[0].num>=0 and e.c[0].num<=2147483647:
@@ -2574,6 +2579,16 @@ fn push_record(g:Info,var b:B,p:Str,e:N):
   for i in 0..vals.len:
     b.code+=" mov {vals[i]},%rcx\n mov %rcx,{8*i}(%rax)\n"
 
+# The list in the slot p was filled with the same few structs over and over: a copy for each place.
+fn apart_each(g:Info,var b:B,t,p:Str):
+  if t.len<3 or t[0]!='[' or not plain(g,t[1..t.len-1]+"") or width(g,t)>0: return
+  let i=tmp(&b)
+  let loop=newlabel(&b)
+  let done=newlabel(&b)
+  b.code+=" movq $0,{i}\n{loop}:\n mov {p},%rax\n mov {i},%rcx\n cmp 8(%rax),%rcx\n jge {done}\n mov (%rax),%rax\n mov (%rax,%rcx,8),%rax\n"
+  copy_struct(g,&b,t[1..t.len-1]+"")
+  b.code+=" mov %rax,%rdx\n mov {p},%rax\n mov (%rax),%rax\n mov {i},%rcx\n mov %rdx,(%rax,%rcx,8)\n add $1,%rcx\n mov %rcx,{i}\n jmp {loop}\n{done}:\n"
+
 fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
   if width_of(g,&b,lhs)>0: b.unsure=true
   let v=argval(g,&b,rhs.c[0].c[0])
@@ -2583,6 +2598,7 @@ fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
   let p=save(&b)
   call(&b,"Vdxreserve",[p,n])
   b.code+=" mov {p},%rdi\n mov {n},%rcx\n xor %eax,%eax\n test %rcx,%rcx\n cmovs %rax,%rcx\n mov %rcx,8(%rdi)\n mov (%rdi),%rdi\n mov {v},%rax\n rep stosq\n"
+  apart_each(g,&b,typ(g,b,lhs),p)
 
 # What a call may have changed through its & arguments.
 fn refs(g:Info,var b:B,e:N):

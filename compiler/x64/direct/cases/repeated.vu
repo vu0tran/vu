@@ -1,0 +1,75 @@
+# A list repeated holds a struct of its own in each place.
+
+type Like:
+  token: Int = 0
+  w: Float = 0.0
+
+type Big:
+  a, b, c, d, e, f, g: Int = 0
+
+type Named:
+  n: Int
+  s: Str
+
+type Two:
+  a: Like
+  b: Like
+
+fn many(n: Int) -> [Like]: return [Like(3)] * n
+
+type Holder:
+  xs: [Like]
+
+fn rep[T](x: T, n: Int) -> [T]: return [x] * n
+
+fn main():
+  var some = [Like()] * 3
+  some[0].token = 7
+  print("{some[0].token} {some[1].token} {some[2].token}")
+  some[1] = Like(2)
+  some[2].token += 1
+  print("{some[0].token} {some[1].token} {some[2].token}")
+  var big = [Big()] * 4
+  big[2].g = 5
+  big[3] = Big(1)
+  print("{big[0].g} {big[1].g} {big[2].g} {big[3].a} {big[0].a}")
+  let one = Like(9)
+  var same = [one] * 3
+  same[1].token = 1
+  print("{one.token} {same[0].token} {same[1].token} {same[2].token}")
+  var m = many(2)
+  m[0].token = 4
+  print("{m[0].token} {m[1].token}")
+  var two = [Two(Like(1), Like(2))] * 2
+  two[0].a.token = 8
+  print("{two[0].a.token} {two[1].a.token}")
+  let base = [Like(1), Like(2)]
+  var both = [Like(1), Like(2)] * 2
+  both[0].token = 5
+  print("{both[0].token} {both[1].token} {both[2].token} {both[3].token} {base[0].token}")
+  for i in 0..3:
+    var t = [Like(i)] * 5
+    t[3] = Like(100)
+    t[1].token += 1
+    print("{t[0].token} {t[1].token} {t[2].token} {t[3].token} {t[4].token}")
+  var nest = [[Like(1)] * 2, [Like(2)] * 2]
+  nest[0][1].token = 3
+  print("{nest[0][0].token} {nest[0][1].token} {nest[1][0].token}")
+  var again = [Like(5)] * 3
+  for i in 0..3:
+    again[0].token += 1
+    print("{again[0].token} {again[1].token} {again[2].token}")
+    again = [Like(i)] * 3
+    again[1] = Like(50)
+  var bk: {Str: [Like]} = {}
+  bk["x"] = [Like(6)] * 2
+  bk["x"][0].token = 1
+  print("{bk["x"][0].token} {bk["x"][1].token}")
+  var h = Holder([])
+  for i in 0..3:
+    h.xs = [Like(i)] * 3
+    h.xs[1].token = 9
+    print("{h.xs[0].token} {h.xs[1].token} {h.xs[2].token}")
+  var g = rep(Like(1), 3)
+  g[0].token = 5
+  print("{g[0].token} {g[1].token}")
