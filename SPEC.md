@@ -1114,7 +1114,8 @@ against it. A 3-vector loop written with `[Float]` ran as fast as the same loop 
 
 An optional of a plain value (`Int?`, `Float?`, `Bool?`, `Byte?`, a struct or enum of plain data) is
 kept in place, as the value and whether there is one (as Rust's `Option`): a `[Int?]` or a result of
-`Hit?` allocates nothing. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive
+`Hit?` allocates nothing. An optional `Shared` value (`Shared[Config]?`) is the handle itself, one
+word, with a null pointer for `nil`. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive
 type's link is one word and `nil` is a null pointer. A struct's fields are laid out by size in C
 (8-byte ones, then `Int32`, then `Bool` and `Byte`), so none is padded; only the size shows.
 

@@ -1,0 +1,78 @@
+# attack: a chain of a million Shared[Item]? links is freed without running out of stack; tasks each take a handle or nil
+# expect: output |499999500000 499999500000 0|4 -1|dénonenonedé|6028|2247000 3000 n2998 -1
+type Item:
+  k: Int
+  next: Shared[Item]?
+
+type Doc:
+  name: Str
+  extra: Shared[[Int]]?
+  tags: [Str]
+
+type Pair:
+  a: Shared[Doc]?
+  b: Doc?
+
+fn chain(n: Int) -> Shared[Item]?:
+  var head: Shared[Item]? = nil
+  for i in 0..n:
+    head = share(Item(i, head))
+  return head
+
+fn walk(h: Shared[Item]?) -> Int:
+  var sum = 0
+  var at: Shared[Item]? = nil
+  if x = h: at = x.share()
+  while at != nil:
+    var next: Shared[Item]? = nil
+    if x = at:
+      sum += x.value.k
+      if y = x.value.next: next = y.share()
+    swap(&at, &next)
+  return sum
+
+fn first(d: Doc) -> Int:
+  let e = d.extra?.value
+  if xs = e: return xs[0]
+  return -1
+
+fn name_of(p: Pair) -> Str:
+  return (p.a?.value?.name else "none") + (p.b?.name else "none")
+
+fn work(id: Int, own d: Shared[Doc]?, own ch: Chan[Int]):
+  var n = 0
+  for i in 0..200:
+    var mine: Shared[Doc]? = nil
+    if x = d: mine = x.share()
+    if x = mine: n += x.value.tags.len + (x.value.extra?.value?.len else 0)
+  ch.send(n + id)
+
+fn main():
+  var said = ""
+  let h = chain(1000000)
+  let h2 = copy(h)
+  said += "|" + ("{walk(h)} {walk(h2)} {walk(nil)}")
+  let d = Doc("dé", share([4, 5, 6]), ["a", "b"])
+  let bare = Doc("", nil, [])
+  said += "|" + ("{first(d)} {first(bare)}")
+  let p = Pair(share(copy(d)), nil)
+  let q = Pair(nil, copy(d))
+  said += "|" + (name_of(p) + name_of(q))
+  let ch: Chan[Int] = chan(8)
+  let sd: Shared[Doc]? = share(copy(d))
+  for i in 0..8:
+    var give: Shared[Doc]? = nil
+    if x = sd and i % 4 != 0: give = x.share()
+    spawn work(i, give, ch.share())
+  var t = 0
+  for i in 0..8: t += ch.recv() else 0
+  said += "|" + ("{t}")
+  var docs: [Doc] = []
+  for i in 0..3000: docs.push(Doc("n{i}", (share([i]) if i % 2 == 0 else nil), []))
+  let firsts = [first(x) for x in docs]
+  var s = 0
+  for x in firsts: s += x
+  let again = copy(docs)
+  docs.sort(key: fn(x: Doc) => -first(x))
+  said += "|" + ("{s} {again.len} {docs[0].name} {first(docs[2999])}")
+  print(said)

@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## An optional Shared value is one pointer
+
+A `Shared[T]?` was a pointer to a node of its own holding the handle, so copying a struct with such
+fields allocated a node for every part that was set, besides taking its count. It is now the handle
+itself, with a null pointer for `nil`, in variables, fields, lists, maps, enums, results and channels
+alike. Nothing in the language changes.
+
+- 2 million copies of a struct with three `Shared[T]?` fields, each then changed and kept for a while:
+  294 to 175 million instructions (-40%), 82.5 to 73.0 million cycles (-12%, medians of three runs, M-series Mac).
+- The last handle's drop checks the stack only when what's shared can hold another such handle: a chain
+  of a million links is still freed without running out of it.
+- Attacked with nil and set values in every place that can hold one, replaced and set to nil, moved, copied,
+  read through `?.`, `else` and `if var`, sent to tasks: the output of the compiler before, clean under
+  ASan/UBSan/LSan and, for the two programs with tasks, TSan. Comparing two with `==`, JSON, and replacing one while it's borrowed
+  are compile errors, as before. No fault found in the first round but one waste: the stack check above was
+  made for every last drop. Tests 7394-7398.
+
 ## Tests: three programs calling C failed the split check on macOS
 
 - `run_split.sh` failed ffi 102, 106 and 115 on arm64 Macs, and none was a fault of the compiler: 102 and 106

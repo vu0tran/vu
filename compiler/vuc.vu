@@ -6331,9 +6331,16 @@ fn opt_inline(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[i].copy
   return false
 
+# An optional Shared value is the handle itself, NULL for nil: a handle is never NULL (share() makes
+# one, and a variable it was moved out of isn't read again), so nothing else needs to say whether there
+# is one. A pointer to a box holding the handle made each copy of such a field allocate a node.
+fn opt_ptr(g: G, t: Str) -> Bool:
+  return t.len > 8 and t[t.len - 1] == '?' and t.startswith("Shared[") and tkind(g, t[0..t.len - 1]) == "shared"
+
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
   if k == "opt" and opt_inline(g, t): return mg(g, t)
+  if k == "opt" and opt_ptr(g, t): return ct(g, inner_of(t))
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"
@@ -9035,6 +9042,7 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
     if t == "~nil" and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
     if t == "~nil": return CT("NULL", expect)
     if t == inner_of(expect) and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
+    if t == inner_of(expect) and opt_ptr(g, expect): return CT(code, expect)
     if t == inner_of(expect): return CT("vu_box_" + box_name(g, t) + "(" + code + ")", expect)
     let ie = inner_of(expect)
     if tkind(g, ie) == "iface" and implements(g, t, ie): return CT("vu_box_" + box_name(g, ie) + "(" + box_iface(g, code, t, ie) + ")", expect)
@@ -11653,6 +11661,10 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
     none = "!" + pv + ".has"
     take = pv + ".v"
     free = ""
+  elif opt_ptr(g, r.ty):
+    decl = cb + " " + pv
+    take = pv + ""
+    free = ""
   let snap = snapshot(g)
   if e.flag:
     var saved: [Str] = []
@@ -12803,6 +12815,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     err(g, line, "'" + oc_desc(x) + "' is a " + tn(t) + ", not an optional, so '?.' has nothing to skip; use '." + fname + "'")
   let bt = inner_of(t)
   let inl = opt_inline(g, t)
+  let ptr = opt_ptr(g, t)
   # (a method that changes its receiver, x?.push(v), x?.grow() with a var first parameter: x is bound
   # for writing, as if var v = x: binds it)
   var mut = false
@@ -12829,7 +12842,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     subj = cname
   else:
     let sv = tmp(&g)
-    if inl:
+    if inl or ptr:
       emit(&g, ct(g, t) + " *" + sv + " = &" + r.p.code + ";")
       subj = "(*" + sv + ")"
     else:
@@ -12840,6 +12853,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
   if inl:
     has = subj + ".has"
     ip = "&" + subj + ".v"
+  if ptr: ip = "&" + subj
   # (what's done when x isn't nil, made apart and put inside the if once the value's type is known)
   let res = tmp(&g)
   var head: [Str] = []
@@ -12872,7 +12886,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
       if owned != "": err(g, line, "can't take field '" + fname + "' out of a temporary " + tn(t) + "; store it in a variable first")
       view = true
       code = fr.code + ""
-      if tkind(g, ft) != "opt": code = "&(" + fr.code + ")"
+      if tkind(g, ft) != "opt" and not opt_ptr(g, rt): code = "&(" + fr.code + ")"
     elif ft == "Str?":
       code = res + ""
       emit(&g, "if (" + fr.code + ") " + res + " = " + coerce(g, "vu_str_copy(" + fr.code + ")", "Str", "Str?", line).code + ";")
@@ -17318,6 +17332,8 @@ fn cp_code(var g: G) -> [Str]:
         body = c + " r = {{0}}; " + map_entries(g, t, "a", "vu_mset_" + m + "(&r, @K, " + ve + ", 0);") + " return r;"
     elif k == "opt" and opt_inline(g, t):
       body = c + " r = *a; if (a->has) r.v = " + cp_expr(&g, inner_of(t), "&a->v") + "; return r;"
+    elif k == "opt" and opt_ptr(g, t):
+      body = "if (!*a) return NULL; return " + cp_expr(&g, inner_of(t), "a") + ";"
     elif k == "opt":
       body = "if (!*a) return NULL; return vu_box_" + box_name(g, inner_of(t)) + "(" + cp_expr(&g, inner_of(t), "*a") + ");"
     elif k == "struct":
@@ -24142,6 +24158,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if tkind(g, t) != "opt": err(g, n.line, "'" + word + " " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
   let inl = opt_inline(g, t)
+  let ptr = opt_ptr(g, t)   # (the handle, or NULL: v points at where it's kept)
   if not r.p.ok and os != "" and g.os_hit == cid:
     # (the call wrote its result into the slot, which owns it, or returned nil; a box it returned
     # anyway moves in)
@@ -24158,14 +24175,14 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
     order_push(&g, hv)
     subj = cname
-    if inl:
+    if inl or ptr:
       subj = tmp(&g)
       emit(&g, ct(g, t) + " *" + subj + " = &" + cname + ";")
   else:
     if n.flag: write_check(&g, r.p, n.line, false)
     subj = tmp(&g)
     # (kept in place: the binding points into the optional itself, so 'if var' changes it)
-    if inl: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
+    if inl or ptr: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
     else: emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
   let bt = inner_of(t)
   let snap = snapshot(g)
@@ -24175,6 +24192,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     okv = tmp(&g)
     emit(&g, "bool " + okv + " = false;")
   if inl: open(&g, "if (" + subj + "->has) {{")
+  elif ptr: open(&g, "if (*" + subj + ") {{")
   else: open(&g, "if (" + subj + ") {{")
   if r.p.ok:
     var mode = "read"
@@ -44540,7 +44558,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
     tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
   for t in g.types:
-    if tkind(g, t) == "opt" and not opt_inline(g, t):
+    if tkind(g, t) == "opt" and not opt_inline(g, t) and not opt_ptr(g, t):
       let bx = box_name(g, inner_of(t))
       out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
       tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
@@ -44684,7 +44702,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "opt" and opt_inline(g, t): continue
+    if tk == "opt" and (opt_inline(g, t) or opt_ptr(g, t)): continue
     if tk == "opt":
       let obx = box_name(g, inner_of(t))
       out.push(box_code(obx, ct(g, inner_of(t))))
@@ -44760,6 +44778,20 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       continue
     if tk == "opt" and opt_inline(g, t):
       out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
+    elif tk == "opt" and opt_ptr(g, t):
+      let it = inner_of(t)
+      var fp: {Str: Bool} = {}
+      # (what's shared is flat: the handle's own drop nests a bounded depth)
+      if drop_flat(g, inner_of(it), &fp): out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ drop_" + mg(g, it) + "(p); }}")
+      else:
+        # (what's shared can hold another such handle, as a list's links do: the last handle's drop
+        # checks the stack, as a box's does)
+        let sm = ct(g, t)
+        let si = inner_of(it)
+        var inner = ""
+        if not is_copy(g, si): inner = drop_code(g, si, "q->v") + " "
+        out.push(once_fn("void vu_freenode_" + m + "(void *v, int64_t n)", "(void)n; " + sm + "q = (" + sm + ")v; " + inner + "free(q);"))
+        out.push("static void drop_" + m + "(" + sm + " *p) {{ " + sm + "q = *p; if (!q) return; *p = NULL; if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) == 0) VU_NEST({{ " + inner + "free(q); }}, vu_freenode_" + m + ", q, 0); }}")
     elif tk == "opt":
       let it = inner_of(t)
       let x = box_name(g, it)

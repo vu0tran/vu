@@ -1,0 +1,93 @@
+# attack: an optional Shared value read through ?., else and if, moved, replaced while a handle of it is alive
+# expect: output 51 128 51 48 -1,1,-1,1000,-1,5, 3 -5 -5 25 7 true true 78 7 30 31 33 36 980 5 g0 1
+type Data:
+  n: Int
+  xs: [Int]
+
+type Node:
+  tag: Str
+  data: Shared[Data]?
+  kids: [Node]
+  more: {Int: Shared[Data]?}
+
+type Lookup:
+  best: (Int, Shared[Data]?)
+  last: Shared[Data]?
+
+fn data(n: Int) -> Shared[Data]: return share(Data(n, [n, n + 1]))
+
+fn maybe(n: Int) -> Shared[Data]?:
+  if n < 0: return nil
+  if n > 100: return data(n)
+  let d = data(n)
+  return d
+
+fn fails(n: Int) -> Shared[Data]? throws:
+  if n == 3: fail "three"
+  if n % 2 == 0: return nil
+  return data(n)
+
+fn pick(t: Node, k: Int) -> Shared[Data]?:
+  if k in t.more:
+    if x = t.more[k]: return x.share()
+  if x = t.data: return x.share()
+  return nil
+
+fn deep(t: Node) -> Int:
+  var s = t.data?.value?.n else 0
+  for k in t.kids: s += deep(k)
+  for k, v in t.more:
+    if x = v: s += x.value.xs[1] * k
+  return s
+
+fn replace_all_in(var t: Node, d: Shared[Data]?):
+  t.data = copy(d)
+  for i in 0..t.kids.len: replace_all_in(&t.kids[i], d)
+
+fn own_it(own d: Shared[Data]?) -> Shared[Data]?:
+  if var x = d: x.unique.n += 1
+  return d
+
+fn main():
+  var out = ""
+  var t = Node("root", nil, [Node("a", data(1), [], {}), Node("b", nil, [Node("c", data(2), [], {5: data(7), 6: nil})], {})], {1: nil, 2: data(3)})
+  out += "{deep(t)} "
+  let before = copy(t)
+  replace_all_in(&t, maybe(20))
+  out += "{deep(t)} {deep(before)} "
+  replace_all_in(&t, nil)
+  out += "{deep(t)} "
+  for i in 0..6:
+    let r = fails(i) else maybe(1000)
+    out += "{(r?.value?.n else -1)},"
+  let p = pick(before, 2)
+  let q = pick(before, 1)
+  let z = pick(before, 9)
+  out += " {(p?.value?.n else -5)} {(q?.value?.n else -5)} {(z?.value?.n else -5)}"
+  var h = Lookup((1, nil), maybe(4))
+  h.best = (2, maybe(5))
+  h.last = own_it(maybe(6))
+  if b = h.best.1: out += " {h.best.0}{b.value.n}"
+  if l = h.last: out += " {l.value.n}"
+  swap(&h.last, &t.data)
+  out += " {h.last == nil} {t.data != nil}"
+  let kept = own_it(maybe(77))
+  out += " {(kept?.value?.n else 0)} {(t.data?.value?.n else 0)}"
+  # replaced while a handle taken from it is alive
+  var cur = maybe(30)
+  var hold: [Shared[Data]] = []
+  for i in 0..5:
+    if x = cur: hold.push(x.share())
+    cur = maybe(31 + i) if i % 2 == 0 else nil
+  for x in hold: out += " {x.value.n}"
+  let get = own fn(k: Int) => (cur?.value?.n else 7) + k
+  out += " {get(1)}"
+  var opts: [Shared[Data]?] = [nil, data(8), nil]
+  for x in [9, -1]: opts.push(maybe(x))
+  let some = [x?.value?.n else 0 for x in opts]
+  out += " {some[0] + some[1] * 10 + some[3] * 100} {opts.len}"
+  var grown: [Node] = []
+  for i in 0..500: grown.push(Node("g{i}", (data(i) if i % 3 != 0 else nil), [], {}))
+  grown.sort(key: fn(x: Node) => -(x.data?.value?.n else 1000))
+  out += " {grown[0].tag} {deep(grown[499])}"
+  print(out)

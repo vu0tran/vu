@@ -1010,9 +1010,16 @@ fn opt_inline(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[i].copy
   return false
 
+# An optional Shared value is the handle itself, NULL for nil: a handle is never NULL (share() makes
+# one, and a variable it was moved out of isn't read again), so nothing else needs to say whether there
+# is one. A pointer to a box holding the handle made each copy of such a field allocate a node.
+fn opt_ptr(g: G, t: Str) -> Bool:
+  return t.len > 8 and t[t.len - 1] == '?' and t.startswith("Shared[") and tkind(g, t[0..t.len - 1]) == "shared"
+
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
   if k == "opt" and opt_inline(g, t): return mg(g, t)
+  if k == "opt" and opt_ptr(g, t): return ct(g, inner_of(t))
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"

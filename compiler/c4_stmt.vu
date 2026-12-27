@@ -6221,6 +6221,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if tkind(g, t) != "opt": err(g, n.line, "'" + word + " " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
   let inl = opt_inline(g, t)
+  let ptr = opt_ptr(g, t)   # (the handle, or NULL: v points at where it's kept)
   if not r.p.ok and os != "" and g.os_hit == cid:
     # (the call wrote its result into the slot, which owns it, or returned nil; a box it returned
     # anyway moves in)
@@ -6237,14 +6238,14 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
     order_push(&g, hv)
     subj = cname
-    if inl:
+    if inl or ptr:
       subj = tmp(&g)
       emit(&g, ct(g, t) + " *" + subj + " = &" + cname + ";")
   else:
     if n.flag: write_check(&g, r.p, n.line, false)
     subj = tmp(&g)
     # (kept in place: the binding points into the optional itself, so 'if var' changes it)
-    if inl: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
+    if inl or ptr: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
     else: emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
   let bt = inner_of(t)
   let snap = snapshot(g)
@@ -6254,6 +6255,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     okv = tmp(&g)
     emit(&g, "bool " + okv + " = false;")
   if inl: open(&g, "if (" + subj + "->has) {{")
+  elif ptr: open(&g, "if (*" + subj + ") {{")
   else: open(&g, "if (" + subj + ") {{")
   if r.p.ok:
     var mode = "read"

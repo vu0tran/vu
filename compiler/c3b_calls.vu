@@ -4382,6 +4382,8 @@ fn cp_code(var g: G) -> [Str]:
         body = c + " r = {{0}}; " + map_entries(g, t, "a", "vu_mset_" + m + "(&r, @K, " + ve + ", 0);") + " return r;"
     elif k == "opt" and opt_inline(g, t):
       body = c + " r = *a; if (a->has) r.v = " + cp_expr(&g, inner_of(t), "&a->v") + "; return r;"
+    elif k == "opt" and opt_ptr(g, t):
+      body = "if (!*a) return NULL; return " + cp_expr(&g, inner_of(t), "a") + ";"
     elif k == "opt":
       body = "if (!*a) return NULL; return vu_box_" + box_name(g, inner_of(t)) + "(" + cp_expr(&g, inner_of(t), "*a") + ");"
     elif k == "struct":

@@ -5368,7 +5368,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
     tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
   for t in g.types:
-    if tkind(g, t) == "opt" and not opt_inline(g, t):
+    if tkind(g, t) == "opt" and not opt_inline(g, t) and not opt_ptr(g, t):
       let bx = box_name(g, inner_of(t))
       out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
       tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
@@ -5512,7 +5512,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "opt" and opt_inline(g, t): continue
+    if tk == "opt" and (opt_inline(g, t) or opt_ptr(g, t)): continue
     if tk == "opt":
       let obx = box_name(g, inner_of(t))
       out.push(box_code(obx, ct(g, inner_of(t))))
@@ -5588,6 +5588,20 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       continue
     if tk == "opt" and opt_inline(g, t):
       out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
+    elif tk == "opt" and opt_ptr(g, t):
+      let it = inner_of(t)
+      var fp: {Str: Bool} = {}
+      # (what's shared is flat: the handle's own drop nests a bounded depth)
+      if drop_flat(g, inner_of(it), &fp): out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ drop_" + mg(g, it) + "(p); }}")
+      else:
+        # (what's shared can hold another such handle, as a list's links do: the last handle's drop
+        # checks the stack, as a box's does)
+        let sm = ct(g, t)
+        let si = inner_of(it)
+        var inner = ""
+        if not is_copy(g, si): inner = drop_code(g, si, "q->v") + " "
+        out.push(once_fn("void vu_freenode_" + m + "(void *v, int64_t n)", "(void)n; " + sm + "q = (" + sm + ")v; " + inner + "free(q);"))
+        out.push("static void drop_" + m + "(" + sm + " *p) {{ " + sm + "q = *p; if (!q) return; *p = NULL; if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) == 0) VU_NEST({{ " + inner + "free(q); }}, vu_freenode_" + m + ", q, 0); }}")
     elif tk == "opt":
       let it = inner_of(t)
       let x = box_name(g, it)
