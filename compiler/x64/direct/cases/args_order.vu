@@ -1,0 +1,48 @@
+type S:
+  a: Str
+  b: [Int] = []
+  c: Str = "c"
+type T:
+  V(a: Str, b: Int, c: [Int])
+fn f(own xs: [Int], s: Str, n: Int = 2) -> Str: return "{xs.len} {s} {n}"
+fn t(s: Str) -> Str:
+  print("t{s}")
+  return s
+fn bump(var n: Int, k: Int) -> Int:
+  n += k
+  return n
+fn risky(a: Int, b: Int) -> Int throws:
+  if a > b: fail "a {a} > b {b}"
+  return b - a
+fn main():
+  print(f(s: "q" + "r", xs: [1, 2, 3]))
+  print(f(n: 5, s: t("1"), xs: [t("2").len]))
+  let s = S(c: "x" + "y", a: "z")
+  print("{s.a} {s.b.len} {s.c}")
+  match V(c: [1], b: 6, a: t("v")):
+    V(a, b, c): print("{a} {b} {c.len}")
+  var n = 1
+  print("{bump(&n, k: 5)} {n}")
+  print("{risky(b: 5, a: 2) else -1} {risky(b: 1, a: t("9").len + 1) else -1}")
+  match risky(b: 1, a: 2):
+    ok(v): print("{v}")
+    err(e): print(e)
+  let g = [S(a: "k", c: t("w")), S("l")]
+  print("{g[0].c} {g[1].c} {g.len}")
+  order()
+fn say(s: Str, n: Int) -> Int:
+  print(s)
+  return n
+fn mix(a: Int, b: Int = 10, c: Int = 100, d: Str = "d") -> Str: return "{a} {b} {c} {d}"
+fn part(n: Int) -> Int?:
+  if n % 2 != 0: return nil
+  return n / 2
+fn whole(n: Int) -> Int? throws:
+  if n < 0: fail "x"
+  return part(n)
+fn order():
+  print(mix(c: say("c", 3), a: say("a", 1), b: say("b", 2)))
+  print(mix(d: "x{say("d", 1)}", a: say("a", 1)))
+  match whole(3):
+    ok(v): print("{v else -1}")
+    err(e): print(e)

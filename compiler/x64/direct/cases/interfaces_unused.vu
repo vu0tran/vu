@@ -1,0 +1,20 @@
+# An interface that no type of the program implements, and a value of it that's never there.
+interface Door:
+  fn open(var s: Self, n: Int) -> Str
+  fn shut(s: Self) throws
+type House:
+  door: Door? = nil
+  name: Str
+fn enter(var h: House) -> Str:
+  if var d = h.door: return d.open(2)
+  return h.name + " has no door"
+fn leave(h: House) throws:
+  if d = h.door:
+    d.shut()?
+  print("left")
+fn main():
+  var h = House(name: "hut")
+  print(enter(&h))
+  match leave(h):
+    ok: print("ok")
+    err(e): print(e)

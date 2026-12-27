@@ -1,0 +1,33 @@
+# A list of bytes written to in a loop that also pushes to it.
+fn fill(p: Str, a: Str, b: Str) -> Str:
+  var out: [Byte] = []
+  var i = 0
+  while i < p.len:
+    if p[i] == '%' and i + 1 < p.len:
+      if p[i + 1] == '0': out.write(a)
+      else: out.write(b)
+      i += 2
+      continue
+    out.push(p[i])
+    i += 1
+  return out.take_str()
+
+fn sizes(n: Int) -> Int:
+  var out: [Byte] = []
+  var t = 0
+  for i in 0..n:
+    out.push(byte(i % 200))
+    out.write_le(i, 4)
+    t += out.len
+    if i % 5 == 0: out.write(bytes("xyz"))
+    if i % 7 == 0: out.copy_within(0, 1, 3)
+    if out.len > 100:
+      t += out.take_str().len
+    out.push('q')
+    t += int(out[out.len - 1]) + int(out[0])
+  return t
+
+fn main():
+  print(fill("a %0 b %1 c", "FIRST", "and the second one"))
+  print(fill("%0%1%0", "", "x"))
+  print("{sizes(1000)}")
