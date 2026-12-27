@@ -9,6 +9,8 @@ interface Shape:
   fn named(s: Self, own before: Str, notes: [Str]) -> Str
   fn cut(var s: Self, n: Int) -> Int throws Trouble
   fn check(s: Self, limit: Int) throws
+interface Wide:
+  fn sum(s: Self, a: Int, b: Int = 10, c: Int = -3) -> Int
 
 type Square:
   side: Int
@@ -78,6 +80,10 @@ impl Shape for Str:
     s = s[0..s.len - n] + ""
     return s.len
   fn check(s: Str, limit: Int) throws: return
+
+impl Wide for Int:
+  fn sum(s: Int, a: Int, b: Int, c: Int) -> Int: return s * 1000 + a * 100 + b * 10 + c
+fn wide(x: Wide) -> Str: return "{x.sum(1)} {x.sum(1, 2)} {x.sum(2, c: 5)} {x.sum(c: 1, b: 2, a: 3)}"
 
 type Holder:
   first: Shape
@@ -159,3 +165,5 @@ fn main():
   var taken: Shape? = nil
   swap(&taken, &h.other)
   print("{h.other == nil} {taken == nil}")
+  let three = 3
+  print(wide(three) + " {three.sum(4)} {three.sum(c: 7, a: 1)}")
