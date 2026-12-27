@@ -90,7 +90,7 @@ def tool(exe, args):
 have = lambda c: shutil.which(c) is not None
 apps, skipped = {}, []   # name: (source, unit, run(exe))
 for t in ("json", "hello"):
-    for s, what in (("server", "by hand"), ("server_std", "std/http"), ("server_tree", "std/json")):
+    for s, what in (("server", "by hand"), ("server_std", "std/http"), ("server_tree", "a JSON tree")):
         apps[f"http {t}, {what}"] = (ROOT / f"bench/http/{s}.vu", "us/request", lambda e, t=t: http(e, t))
 apps["redis"] = (ROOT / "redis/main.vu", "us/command", redis)
 R = out / "records.json"

@@ -1,0 +1,57 @@
+# attack: comparison loops over two texts whose wide scan starts at the third pass: matches of every length from 0 to 70, at every offset, ending at the first text's end, at the second's, at a mismatch in each lane of a block, or at a counter that starts past zero; a counter read after the loop, a continue, range loops, and a loop entered again for each outer pass
+# expect: output 135349866
+fn same(a: Str, i: Int, b: Str) -> Int:
+  var j = 0
+  while j < b.len and i + j < a.len and a[i + j] == b[j]: j += 1
+  return j
+
+fn same_from(a: Str, i: Int, b: Str, from: Int) -> Int:
+  var j = from
+  while j < b.len and i + j < a.len and a[i + j] == b[j]: j += 1
+  return j
+
+fn begins(a: Str, i: Int, b: Str) -> Bool:
+  if a.len - i < b.len: return false
+  for j in 0..b.len:
+    if a[i + j] != b[j]: return false
+  return true
+
+fn low(c: Byte) -> Byte:
+  if c >= 'A' and c <= 'Z': return c + 32
+  return c
+
+fn finds(a: Str, b: Str) -> Int:
+  var i = 0
+  while i + b.len <= a.len:
+    var j = 0
+    while j < b.len and low(a[i + j]) == b[j]: j += 1
+    if j == b.len: return i
+    i += 1
+  return -1
+
+fn differ(a: Str, b: Str) -> Int:
+  let n = min(a.len, b.len)
+  var d = 0
+  for j in 0..n:
+    if a[j] == b[j]: continue
+    d = d * 31 % 1000003 + j + 1
+  return d
+
+fn main():
+  var base = ""
+  for k in 0..70: base += chr(97 + k * 7 % 23)
+  var sum = 0
+  for n in 0..71:
+    for at in 0..5:
+      let a = "zzzzz"[..at] + base[..n]
+      sum = (sum * 31 + same(a, at, base)) % 1000000007
+      sum = (sum * 31 + same(base, 0, a[at..])) % 1000000007
+      for f in 0..4: sum = (sum * 31 + same_from(a, at, base, f)) % 1000000007
+      if begins(a, at, base[..n]): sum += 1
+      if begins(a + "x", at, base[..n] + "y"): sum += 1000
+      sum = (sum * 31 + finds(a.upper() + "END", "end") + finds("--" + a.upper(), base[..n])) % 1000000007
+  for n in 0..70:
+    let b = base[..n] + "#" + base[n + 1..]
+    sum = (sum * 31 + same(b, 0, base) * 7 + differ(b, base)) % 1000000007
+    if begins(b, 0, base): sum += 5000
+  print("{sum}")
