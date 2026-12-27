@@ -164,12 +164,13 @@ fn main(): return
 # The number of zero bits under x's lowest one.
 fn dxctz(x: Int) -> Int: return 0
 
-fn dxpiece(out,at,n: Int):
+fn dxpiece(out,at,n: Int): return
+fn dxpieceslow(out,at,n: Int):
   let q = dxnew(3)
   dxstore(q,0,at)
   dxstore(q,1,n)
   let len = dxload(out,1)
-  if len >= dxload(out,2): dxreserve(out,len+1)
+  if len >= dxload(out,2): dxreserve(out,max(8,len+1))
   dxstore(dxload(out,0),len,q)
   dxstore(out,1,len+1)
 
@@ -220,7 +221,12 @@ fn dxstrip(s,sides,table,out: Int) -> Int:
 fn dxsplitws(out,s: Int):
   var i = dxload(s,0)
   let end = i + dxload(s,1)
+  # (variables, so that they're made once)
   let low = 9187201950435737471
+  let spaces = 2314885530818453536
+  let from9 = 8608480567731124087
+  let from14 = 8246779703540740722
+  let top = -9187201950435737472
   while i < end:
     let c = dxload1(i,0)
     if c == 32 or (c >= 9 and c <= 13):
@@ -231,10 +237,10 @@ fn dxsplitws(out,s: Int):
     var more = true
     while more and i + 8 <= end:
       let w = dxload(i,0)
-      let x = w ^ 2314885530818453536
+      let x = w ^ spaces
       let y = w & low
       let t = (((x & low) +% low) | x | low) ^ -1
-      let u = (y +% 8608480567731124087) & ((y +% 8246779703540740722) ^ -1) & (w ^ -1) & -9187201950435737472
+      let u = (y +% from9) & ((y +% from14) ^ -1) & (w ^ -1) & top
       if t | u != 0:
         i += dxctz(t | u) >>> 3
         more = false

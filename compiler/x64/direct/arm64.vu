@@ -28,6 +28,7 @@ type L:
   n: Int = 0
   fails: Bool = false   # .Lf{nf}, the jump to .Lbounds, is wanted at the end of this stretch of code
   nf: Int = 0
+  pool: Bool = false    # numbers loaded from behind the code wait to be laid down
   mac: Bool = false
   tls: {Str: Int} = {}  # a thread variable's place in the block x28 points at
   size: Int = -1        # the block's size so far, while its section is read
@@ -79,6 +80,14 @@ fn num(s: Str) -> Int:
 fn constant(var l: L, r: Str, v: Int):
   if v >= 0 and v < 65536 or (v < 0 and v >= -65536):
     put(&l, "mov {r},#{v}")
+    return
+  var pieces = 0
+  for i in 0..4:
+    if (v >>> (16 * i)) & 65535 != (65535 if v < 0 else 0): pieces += 1
+  # (one load instead of three or four instructions; the assembler keeps the numbers behind the function)
+  if pieces > 2:
+    put(&l, "ldr {r},={v}")
+    l.pool = true
     return
   var first = true
   for i in 0..4:
@@ -688,10 +697,12 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
 
 # Where code can't run on: the jump to .Lbounds that branches so far go through.
 fn failures(var l: L):
-  if not l.fails: return
-  l.out.push(".Lf{l.nf}: b .Lbounds\n")
-  l.nf += 1
-  l.fails = false
+  if l.fails:
+    l.out.push(".Lf{l.nf}: b .Lbounds\n")
+    l.nf += 1
+    l.fails = false
+  if l.pool: l.out.push(".ltorg\n")
+  l.pool = false
 
 fn line(var l: L, s: Str):
   if s.len == 0: return
