@@ -348,6 +348,7 @@ static inline int64_t vu_mdfind_@@M@@(const @@M@@ *m, int64_t kv) {
 static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
@@ -365,6 +366,7 @@ static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t 
 static inline int64_t vu_mfindh_at_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
     uint8_t tag = (uint8_t)(h >> 57);
+    VU_EARLY(&m->ents[pos]);
     for (;;) {
         uint64_t g = vu_mg_load(m->ctrl + pos);
         for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
