@@ -83,7 +83,7 @@ numerical conversions and collection operations covers a subset of Vu.
 The emitter has its own pointer-based value representation.
 
 `python3 sweep.py tests` runs the repository's own tests (tests/targeted) through it: on 2026-12-27, of
-2,248 programs, 1,647 were right, 600 were refused and 1 was wrong (os.sleep() in a par loop isn't stopped).
+2,249 programs, 1,649 were right, 599 were refused and 1 was wrong (os.sleep() in a par loop isn't stopped).
 A refusal names what it can't do and stops the build. That sweep is only as good as the tests: a program can
 still be compiled wrongly.
 

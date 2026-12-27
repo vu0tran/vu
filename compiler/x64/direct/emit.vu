@@ -5,6 +5,8 @@ type N:
   line,id,num,prec: Int
   big,a,b: Bool
   c: [N]
+  fits: Bool = false   # the checker proved that the result fits in an Int
+  look: Str = ""       # a loop that searches, or is a search of, a list (searches in front.vu)
 
 # Checked tree fields are emitted in exactly this order by front.vu.
 fn dec(s: Str) -> Str:
@@ -24,8 +26,8 @@ fn parse(src: Str, var pos: Int) -> N:
     let child = parse(src, &pos)
     kids.push(child)
   # (uindex: an element the front end knows is there. It's an index whose bounds aren't tested)
-  let sure = p[1] == "uindex"
-  return N("index" if sure else p[1] + "",dec(p[4]),dec(p[5]),"u" if sure else dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids)
+  let sure = p[1] == "uindex" or (p[1] == "index" and p[17] == "2")
+  return N("index" if sure else p[1] + "",dec(p[4]),dec(p[5]),"u" if sure else dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids,p[17]=="1",dec(p[18]))
 
 type Info:
   items: [N] = []
@@ -73,6 +75,13 @@ type Lam:
   body: N
   env: [Local]
 
+# A list some loop searches again and again without changing it. work: how many elements its searches have
+# looked at; past limit the places of its values go into an index (dxindex), at: that, or 0. Slots.
+type Index:
+  list, work, limit, at: Str
+  col: Str      # the field its searches compare, "?" until the first is written
+  deep: Int     # how many functions expanded here deep
+
 type B:
   code: Str = ""
   data: Str = ""
@@ -95,6 +104,8 @@ type B:
   fails: Str = ""     # the type of error the function fails with ("": a message)
   over: Bool = false    # the next sum or product (binary) may be past what an Int holds
   trusted: Bool = false # support.vu's own functions: nothing in them is checked
+  index: [Index] = []   # of the loops around this code
+  hunts: [Hunt] = []    # the searches among those loops
   leak: Bool = false  # drops nothing (see Info.scratch)
   drops: {Str: Int} = {}  # the types dropped
   stored: Str = ""    # the slot or constant the assignment just emitted wrote to its place
@@ -469,7 +480,7 @@ fn bases(g:Info,b:B,e:N,var out:[N],var keys:[Str]):
 fn copy_path(e:N)->N:
   var kids:[N]=[]
   for x in e.c: kids.push(copy_path(x))
-  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids)
+  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids,e.fits,e.look+"")
 
 # In front of a loop: drops what its body may change, and loads the lengths and storage of the lists
 # it leaves alone. A row whose index is out of bounds gives an empty list here: the loop's own access
@@ -1206,7 +1217,10 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
     if u.startswith("{{"):
       call(&b,"Vdxfind",[y,x,flag(u.startswith("{{Str:"))])
       b.code += " test %rax,%rax\n setne %al\n movzbq %al,%rax\n"
-    else: call(&b,"Vdxhas",[y,x,"$2" if t=="Float" else flag(t=="Str")])
+    else:
+      let k=index_for(&b,y,"") if b.index.len>0 and key_kind(t)>=0 else -1
+      if k>=0: seek(&b,k,y,x,key_kind(t))
+      else: call(&b,"Vdxhas",[y,x,"$2" if t=="Float" else flag(t=="Str")])
     return
   var cc = ""
   if op=="==": cc="e"
@@ -1712,7 +1726,8 @@ fn expr(g:Info,var b:B,e:N):
     if k=="try":
       let c=e.c[0]
       if c.k=="call" and c.c[0].n in g.fun and g.items[g.fun[c.c[0].n]].m!=b.fails: missed(&b,e,"error type")
-      b.code += leave(b)
+      let out=leave(&b)
+      b.code += out
     elif e.a: stmt(g,&b,e.c[1])
     elif e.t.endswith("?"): optional(g,&b,e.c[1])
     else: expr(g,&b,e.c[1])
@@ -1846,7 +1861,7 @@ fn counted(g:Info,var b:B,e:N)->Bool:
   if c.k=="call" and c.c[0].k=="name" and lookup(b,c.c[0].n)>=0 and b.locals[lookup(b,c.c[0].n)].lam>=0: expr(g,&b,c)
   elif flat(g,b,c,true) and count_nodes(c)<=20: flat_value(g,&b,c)
   else: return false
-  let more="o" if spills(g,b,x.o[0..1],span_of(g,b,x.c[0],false),Span(0,1)) else ""
+  let more="o" if not x.fits and spills(g,b,x.o[0..1],span_of(g,b,x.c[0],false),Span(0,1)) else ""
   b.code+=" {"add" if x.o=="+=" else "sub"}{more} %rax,{slot}\n"
   let p=path(g,b,x.c[0],true)
   kill(&b,p,false)
@@ -1929,6 +1944,7 @@ fn spills(g:Info,b:B,o:Str,x,y:Span)->Bool:
   return false
 
 fn checked(g:Info,b:B,e:N)->Bool:
+  if e.fits: return false
   if e.c.len<2 or not (e.o in ["+","-","*","/","%"]) or (typ(g,b,e) if e.t=="" else e.t+"")!="Int": return false
   return spills(g,b,e.o,span_of(g,b,e.c[0],false),span_of(g,b,e.c[1],false))
 
@@ -2199,7 +2215,22 @@ fn own_params(g:Info,var b:B,f:N):
 fn fallible(f:N)->Bool:
   return f.a or f.ret.endswith("?")
 
-fn leave(b:B)->Str:
+# What a return or a failure does after its values are in %rax and %rdx.
+fn leave(var b:B)->Str:
+  var own:[Str]=[]
+  for x in b.index:
+    if x.deep==b.deep: own.push(x.at+"")
+  var left:[Hunt]=[]
+  for x in b.hunts:
+    if x.deep==b.deep and b.index[x.k].deep<b.deep: left.push(Hunt(x.k,x.kind,x.w,x.at,"",x.i+"",x.deep))
+  if (own.len>0 and not b.leak) or left.len>0:
+    # (the indexes of the loops it leaves, and what the searches it ends have cost)
+    let value=save(&b)
+    let status=tmp(&b)
+    b.code+=" mov %rdx,{status}\n"
+    for x in left: hunt_end(&b,x)
+    for at in own: drop_index(&b,at)
+    b.code+=" mov {value},%rax\n mov {status},%rdx\n"
   if b.out!="": return " jmp {b.out}\n"
   return " leave\n ret\n"
 
@@ -2911,7 +2942,136 @@ fn looked_up(g:Info,b:B,e:N,key:Str,var m:N)->Bool:
     if looked_up(g,b,x,key,&m): return true
   return false
 
+# The number of the index for searches of the list in this slot that compare field col ("": the elements).
+fn index_for(var b:B,list,col:Str)->Int:
+  for i in 0..b.index.len:
+    if b.index[i].list==list and b.index[i].col==col: return i
+  for i in 0..b.index.len:
+    if b.index[i].list==list and b.index[i].col=="?":
+      b.index[i].col=col+""
+      return i
+  return -1
+
+fn key_kind(t:Str)->Int: return 0 if t=="Int" else 1 if t=="Str" else 2 if t=="Float" else -1
+
+# After a search that looked at %rax elements: the index, when searches have cost enough to pay for it.
+fn searched(var b:B,k:Int,w:Int,at:Int,kind:Int):
+  let build=newlabel(&b)
+  let back=newlabel(&b)
+  let code=" add %rax,{b.index[k].work}\n mov {b.index[k].work},%rax\n cmp {b.index[k].limit},%rax\n jg {build}\n{back}:\n"
+  let made=" mov {b.index[k].list},%rdi\n mov ${w},%rsi\n mov ${at},%rdx\n mov ${kind},%rcx\n call Vdxindex,4\n mov %rax,{b.index[k].at}\n"
+  b.code+=code
+  aside(&b,build,made,back)
+
+# x in xs, in a loop with an index for xs: 1 or 0 in %rax. list and x: slots or constants.
+fn seek(var b:B,k:Int,list,x:Str,kind:Int):
+  let far=newlabel(&b)
+  let got=newlabel(&b)
+  let at=b.index[k].at+""
+  b.code+=" cmpq $0,{at}\n jne {far}\n"
+  call(&b,"Vdxseek",[list,x,"$"+strint(kind)])
+  let place=save(&b)
+  searched(&b,k,0,-1,kind)
+  b.code+=" jmp {got}\n{far}:\n"
+  call(&b,"Vdxwhere",[at,x,"$"+strint(kind)])
+  b.code+=" mov %rax,{place}\n{got}:\n mov {list},%rcx\n mov {place},%rax\n cmp 8(%rcx),%rax\n setl %al\n movzbq %al,%rax\n"
+
+# A search written as a loop: what loopstmt needs to start it at the first match.
+type Hunt:
+  k: Int = -1        # the index, -1: none
+  kind: Int = 0
+  w: Int = 0
+  at: Int = -1
+  next: Str = ""     # the slot of the places' chain, when the loop goes on after a match
+  i: Str = ""        # the loop's counter
+  deep: Int = 0
+
+# Loop e over list (a slot), from place i to n: starts at the first match when there's an index.
+fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
+  var h=Hunt()
+  let bar=e.look.find("|")
+  if bar<0 or bar+1==e.look.len or b.index.len==0: return h
+  let part=e.look[bar+1..].split(" ")
+  let body=e.c[e.c.len-1]
+  let x=copy_path(body.c[val(part[0])].c[0].c[val(part[1])])
+  let t=typ(g,b,xs)
+  if not t.startswith("["): return h
+  var kt=t[1..t.len-1]+""
+  if part[3]!="":
+    if not (kt in g.rec) or not (kt+"."+part[3] in g.fields): return h
+    h.at=g.fields[kt+"."+part[3]]
+    h.w=width_of(g,&b,xs)
+    kt=g.items[g.rec[kt]].c[h.at].ty+""
+  h.kind=key_kind(kt)
+  if h.kind<0 or typ(g,b,x)!=kt: return h
+  if part[2]=="1" and (changes(body,root(x)) or replaced(body,e.n)): return h
+  h.k=index_for(&b,list,part[3])
+  if h.k<0: return h
+  let plain=newlabel(&b)
+  let at=b.index[h.k].at+""
+  if part[2]=="1":
+    h.next=tmp(&b)
+    b.code+=" movq $0,{h.next}\n"
+  b.code+=" cmpq $0,{at}\n je {plain}\n cmpq $0,{n}\n je {plain}\n"
+  let known=b.seen.len
+  let key=argval(g,&b,x)
+  call(&b,"Vdxwhere",[at,key,"$"+strint(h.kind)])
+  b.code+=" mov %rax,{i}\n"
+  if h.next!="": b.code+=" mov {at},%rcx\n mov 8(%rcx),%rax\n mov %rax,{h.next}\n"
+  forget(&b,known)
+  b.code+="{plain}:\n"
+  h.i=i+""
+  h.deep=b.deep
+  b.hunts.push(Hunt(h.k,h.kind,h.w,h.at,"",i+"",b.deep))
+  return h
+
+# The step of such a loop: to the next match.
+fn hunt_step(var b:B,h:Hunt,i,begin:Str):
+  if h.next=="": return
+  let one=newlabel(&b)
+  b.code+=" mov {h.next},%rcx\n test %rcx,%rcx\n jz {one}\n mov {i},%rax\n mov (%rcx,%rax,8),%rax\n mov %rax,{i}\n jmp {begin}\n{one}:\n"
+
+fn hunt_end(var b:B,h:Hunt):
+  if h.k<0: return
+  let done=newlabel(&b)
+  b.code+=" cmpq $0,{b.index[h.k].at}\n jne {done}\n mov {h.i},%rax\n"
+  searched(&b,h.k,h.w,h.at,h.kind)
+  b.code+="{done}:\n"
+
 fn loopstmt(g:Info,var b:B,e:N):
+  let had=b.index.len
+  let bar=e.look.find("|")
+  if bar>0 and not b.trusted:
+    for name in e.look[0..bar].split(","):
+      let i=lookup(b,name)
+      if i<0 or b.locals[i].ref or not b.locals[i].slot.startswith("-"): continue
+      let t=b.locals[i].ty+""
+      let slot=b.locals[i].slot+""
+      if not t.startswith("["): continue
+      let of=t[1..t.len-1]+""
+      if key_kind(of)<0 and not (of in g.rec): continue
+      var mine=false
+      for x in b.index:
+        if x.list==slot: mine=true
+      if mine: continue
+      # (as the C runtime's vu_lix: a scan of 24 times the list, 6 for texts, pays for the index)
+      for k in 0..(2 if of in g.rec else 1):
+        let x=Index(slot+"",tmp(&b),tmp(&b),tmp(&b),"?",b.deep)
+        let few=newlabel(&b)
+        let all=newlabel(&b)
+        b.code+=" movq $0,{x.work}\n movq $0,{x.at}\n movabs $9223372036854775807,%rax\n mov %rax,{x.limit}\n mov {slot},%rcx\n mov 8(%rcx),%rax\n cmp ${12 if of=="Str" else 48},%rax\n jl {few}\n imul ${6 if of=="Str" else 24},%rax\n mov %rax,{x.limit}\n{few}:\n"
+        b.index.push(x)
+  loop1(g,&b,e)
+  while b.index.len>had:
+    let x=b.index.pop()
+    drop_index(&b,x.at)
+
+fn drop_index(var b:B,at:Str):
+  if b.leak: return
+  let l=newlabel(&b)
+  b.code+=" mov {at},%rdi\n test %rdi,%rdi\n jz {l}\n call Vdxunindex,1\n{l}:\n"
+
+fn loop1(g:Info,var b:B,e:N):
   let br = b.br + ""
   let cont = b.cont + ""
   let begin = newlabel(&b)
@@ -2925,6 +3085,7 @@ fn loopstmt(g:Info,var b:B,e:N):
   var dead:[Str]=[]
   swap(&b.dead,&dead)
   var sure = 0
+  var hunting=Hunt()
   b.br = end+""
   b.cont = step+""
   if (e.k=="range" and e.o!="") or (e.k=="each" and e.o!="" and e.o!="droplast"): missed(&b,e,"loop "+e.o)
@@ -2983,6 +3144,9 @@ fn loopstmt(g:Info,var b:B,e:N):
     if not replaced(e.c[2],e.n):
       b.locals[mine].lo=start.lo
       b.locals[mine].hi=to.hi-1 if to.hi > -9223372036854775807 else to.hi
+    var h=Hunt()
+    if e.look!="" and e.c[1].k=="field": h=hunt(g,&b,e,e.c[1].c[0],local_slot(b,e.c[1].c[0]),i,hi)
+    hunting=h
     b.code += "{begin}:\n"
     # for i in a..s.len: if s[i] >= 128: ... does nothing until the first such byte
     if b.safe.len>nsafe and e.c[2].k=="block" and e.c[2].c.len==1:
@@ -2995,7 +3159,9 @@ fn loopstmt(g:Info,var b:B,e:N):
     b.code += " mov {i},%rax\n cmp {hi},%rax\n jge {end}\n"
     stmt(g,&b,e.c[2])
     if bounded: b.under.pop()
-    b.code += "{step}:\n incq {i}\n"
+    b.code += "{step}:\n"
+    hunt_step(&b,hunting,i,begin)
+    b.code += " incq {i}\n"
   else:
     # (what's looped over can't change until the loop ends)
     b.view=true
@@ -3021,6 +3187,7 @@ fn loopstmt(g:Info,var b:B,e:N):
       else: b.code+=" mov {b.locals[last].slot},%rax\n sub %rax,{n}\n"
     if t.startswith("{{"): b.code+=" mov 40(%rcx),%rax\n mov %rax,{i}\n"
     else: b.code+=" movq $0,{i}\n"
+    if e.look!="" and e.c[0].k=="name" and not e.a: hunting=hunt(g,&b,e,e.c[0],p,i,n)
     b.code += "{begin}:\n mov {i},%rax\n cmp {n},%rax\n jae {end}\n mov {data},%rcx\n"
     if t.startswith("{{"):
       let j = t.find(": ")
@@ -3053,9 +3220,13 @@ fn loopstmt(g:Info,var b:B,e:N):
           b.code+=" mov {map},%rcx\n cmpq $65536,16(%rcx)\n jae {far}\n{back}:\n"
           aside(&b,far," mov {map},%rdi\n mov {i},%rax\n mov {data},%rsi\n lea (%rsi,%rax,8),%rsi\n mov {n},%rdx\n sub %rax,%rdx\n call {"Vdxahead" if t=="[Str]" else "Vdxaheadi"}\n",back)
     stmt(g,&b,e.c[1])
-    b.code += "{step}:\n incq {i}\n"
+    b.code += "{step}:\n"
+    hunt_step(&b,hunting,i,begin)
+    b.code += " incq {i}\n"
   b.code += " jmp {begin}\n{end}:\n"
   forget(&b,sure)
+  if hunting.k>=0: b.hunts.pop()
+  hunt_end(&b,hunting)
   while b.safe.len>nsafe: b.safe.pop()
   if b.locals.len>depth and b.locals[depth].name=="" and b.locals[depth].drop!="":
     let t=b.locals[depth].drop+""
@@ -3303,7 +3474,9 @@ fn stmt1(g:Info,var b:B,e:N):
   elif k=="exprstmt": expr(g,&b,e.c[0])
   elif k=="fail":
     expr(g,&b,e.c[0])
-    b.code += " mov %rax,%rdx\n xor %eax,%eax\n" + leave(b)
+    b.code += " mov %rax,%rdx\n xor %eax,%eax\n"
+    let out=leave(&b)
+    b.code += out
   elif k=="return":
     if e.c.len>0:
       if e.c[0].k=="ifx" and b.status: optional(g,&b,e.c[0])
@@ -3322,7 +3495,8 @@ fn stmt1(g:Info,var b:B,e:N):
       let own=lookup(b,e.c[0].n) if e.c.len>0 and e.c[0].k=="name" else -1
       drop_but(&b,0,own)
       b.code+=" mov {val},%rax\n mov {status},%rdx\n"
-    b.code += leave(b)
+    let out=leave(&b)
+    b.code += out
   elif k=="break":
     let base=b.base
     drop_from(&b,base)
@@ -3446,7 +3620,7 @@ fn assign(g:Info,var b:B,e:N):
       let slot=b.locals[at].slot+"" if at>=0 and not b.locals[at].ref else ""
       if slot!="" and (e.o=="=" or ((e.o=="+=" or e.o=="-=") and t=="Int")):
         let v=scalar(g,b,rhs)
-        let more="o" if e.o!="=" and spills(g,b,e.o[0..1],span_of(g,b,lhs,false),span_of(g,b,rhs,false)) else ""
+        let more="o" if e.o!="=" and not e.fits and spills(g,b,e.o[0..1],span_of(g,b,lhs,false),span_of(g,b,rhs,false)) else ""
         if v.startswith("$") and e.o!="=":
           let ins="addq" if e.o=="+=" else "subq"
           b.code+=" {ins}{more} {v},{slot}\n"
@@ -3472,7 +3646,7 @@ fn assign(g:Info,var b:B,e:N):
           return
         if t=="Int" or t=="Float":
           let y=argval(g,&b,rhs)
-          b.over=t=="Int" and spills(g,b,e.o[0..e.o.len-1],span_of(g,b,lhs,false),span_of(g,b,rhs,false))
+          b.over=t=="Int" and not e.fits and spills(g,b,e.o[0..e.o.len-1],span_of(g,b,lhs,false),span_of(g,b,rhs,false))
           binary(&b,e,e.o[0..e.o.len-1],t,t,slot,y)
           b.code+=" mov %rax,{slot}\n"
           return
@@ -3489,7 +3663,7 @@ fn assign(g:Info,var b:B,e:N):
         if e.o!="=":
           let old=argval(g,&b,lhs)
           let op="add" if e.o=="+=" else "sub"
-          b.code+=" mov {old},%rax\n {op}{"" if b.trusted else "o"} {v},%rax\n"
+          b.code+=" mov {old},%rax\n {op}{"" if b.trusted or e.fits else "o"} {v},%rax\n"
           narrow(&b,small)
           b.stored=save(&b)
         elif v.startswith("$") and not v.startswith("$."): b.stored=v+""
@@ -3542,7 +3716,7 @@ fn assign(g:Info,var b:B,e:N):
         let y = argval(g,&b,rhs)
         if t.startswith("["): call(&b,"Vdxappend",[x,y])
         else:
-          b.over=t=="Int" and spills(g,b,e.o[0..e.o.len-1],Span(),span_of(g,b,rhs,false))
+          b.over=t=="Int" and not e.fits and spills(g,b,e.o[0..e.o.len-1],Span(),span_of(g,b,rhs,false))
           binary(&b,e,e.o[0..e.o.len-1],t,t,x,y)
           if t=="Byte": b.code+=" cmp $255,%rax\n ja .Lbounds\n"
           narrow(&b,t)
