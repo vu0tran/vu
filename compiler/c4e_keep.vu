@@ -331,9 +331,17 @@ fn kp_match_key(n: Node) -> KpScan:
         return s
     # (what comes before it: evaluated for every element by the loop as written, so nothing may show it)
     var t = kp_empty(s)
-    if not kp_shape(&t, c): return no
+    if not kp_shape(&t, c) or kp_counts(c): return no
     if s.ix != "" and names_node(c, s.ix): return no
   return no
+
+# (arithmetic, which may overflow and stop the program at an element a search would skip)
+fn kp_counts(e: Node) -> Bool:
+  if e.k == "bin" and e.op in ["+", "-", "*"]: return true
+  if e.k == "un" and e.op == "-" and e.kids[0].k != "int": return true
+  for c in e.kids:
+    if kp_counts(c): return true
+  return false
 
 # (the element's own key: the element, or a field of it)
 fn kp_keyish(s: KpScan, e: Node) -> Bool:

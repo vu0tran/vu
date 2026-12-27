@@ -1,0 +1,23 @@
+# attack: a search by key with arithmetic before the key's comparison: an element that isn't the one searched for overflows there, and the program must stop at it, not skip it
+# expect: panic integer overflow
+type Row:
+  name: Str
+  a: Int
+  b: Int = 1
+
+type Book:
+  rows: [Row] = []
+
+fn find(b: Book, name: Str) -> Int:
+  for i, r in b.rows:
+    if r.a + r.b > 0 and r.name == name: return i
+  return -1
+
+fn main():
+  var b = Book()
+  for i in 0..1000: b.rows.push(Row("n{i}", i))
+  var h = 0
+  for step in 0..200: h += find(b, "n{step * 5}")
+  b.rows[600].a = 9223372036854775807
+  print("{h} {find(b, "n599")}")
+  print("{find(b, "n700")}")
