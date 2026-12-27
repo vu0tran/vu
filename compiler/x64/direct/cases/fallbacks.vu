@@ -1,0 +1,18 @@
+# A function giving an optional returns (f() else g()): what g() leaves in the registers says nothing about nil.
+type R:
+  a: Int
+  s: Str
+fn no(i: Int) -> R?:
+  if i > 1000: return R(1, "x")
+  return nil
+fn mk(i: Int) -> R: return R(i, "r{i}")
+fn a(i: Int) -> R?: return (no(-1) else mk(i + 1000)) if i % 2 == 0 else no(-1)
+fn b(i: Int) -> R?: return no(-1) else mk(i + 1000)
+fn c(i: Int) -> R?:
+  let x = (no(-1) else mk(i + 1000)) if i % 2 == 0 else no(-1)
+  return x
+fn show(r: R?) -> Str:
+  if x = r: return "{x.a}{x.s}"
+  return "nil"
+fn main():
+  for i in 0..4: print(show(a(i)) + " " + show(b(i)) + " " + show(c(i)))

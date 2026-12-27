@@ -16,11 +16,11 @@ gate-passed-BASE (the other suites passed on BASE, and the change can't affect t
 gate-passed-TREE itself, so the next one finds it in one step.
 
   gate-light-TREE          what a pull request runs passed on TREE (gate_plan.py --light); some suites the
-                           change can affect are left to the scheduled run on main
+                           change can affect are left to the whole gate on main
 
-With --light (a pull request's gate, and a merge's) that is enough to run nothing more, and so is a
+With --light (a pull request's gate) that is enough to run nothing more, and so is a
 gate-part-TREE-BASE whose BASE hasn't passed everything yet. It never becomes a gate-passed-TREE: the
-scheduled run on main asks only for those, and runs every suite.
+merge asks only for those, and has the whole gate run on main without one.
 
 Only artifacts of gate.yml's own successful runs from this repository's branches count: a fork's pull
 request can name an artifact anything. Whatever can't be read or isn't as expected is a "no", and the
@@ -80,7 +80,7 @@ def light(tree, base, repo, api=gh):
         for n in names:
             run = left_by(n, repo, api)
             if run:
-                return True, f"run {run} passed what this change runs before a merge; the rest is the scheduled run's"
+                return True, f"run {run} passed what this change runs before a merge; the rest is the whole gate's after it"
         return False, "no gate has passed on these files"
     except Exception as e:
         return False, f"couldn't tell ({type(e).__name__}: {e})"

@@ -1,0 +1,25 @@
+# Functions of Floats, their bits, min and max, and NaN's place in a sorted list.
+fn texts(xs: [Float]) -> Str:
+  var s = ""
+  for x in xs: s += "{x} "
+  return s
+
+fn main():
+  let x = 2.25
+  print("{sqrt(x)} {x.floor()} {x.ceil()} {x.trunc()} {abs(x)} {int(x)}")
+  print("{x.sin():.12} {x.cos():.12} {x.tan():.12} {x.exp():.12} {x.log():.12} {x.log2():.12} {x.log10():.12}")
+  print("{x.pow(3.0):.12} {x.atan2(1.0):.12} {x.hypot(3.0):.12} {x.fmod(1.0):.12} {x.copysign(-1.0)}")
+  print("{x.bits()} {float_from_bits(x.bits())} {(-0.0).bits()} {x.bits32()} {float_from_bits32(1078530011)}")
+  print("{fma(2.0, 3.0, 4.0)} {fma(0.1, 10.0, -1.0) != 0.1 * 10.0 - 1.0}")
+  let nan = 0.0 / 0.0
+  print("{min(1.0, 2.0)} {max(1.0, 2.0)} {min(3.0, 1.0, 2.0)} {max(3.0, 1.0, 5.0)} {min(nan, 1.0)} {min(1.0, nan)} {max(nan, 1.0)} {max(1.0, nan)}")
+  print("{min([3.5, 1.5, 2.5])} {max([3.5, 1.5, 9.5])} {min([4, 2, 3])} {max([4, 2, 9])} {min(["b", "a"])} {max(["b", "c"])}")
+  var xs = [nan, 3.0, -1.0, nan, 2.0, -0.0, 1.0 / 0.0]
+  xs.sort()
+  print(texts(xs))
+  xs.sort(reverse: true)
+  print(texts(xs))
+  print("{to_json(sorted([3, 1, 2]))} {to_json(sorted([3, 1, 2], reverse: true))} {to_json(sorted(["b", "a"]))}")
+  var i = 5
+  i = min(i, 3)
+  print("{i} {max(i, 7)} {min(i, 2, 1)}")

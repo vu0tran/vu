@@ -7,6 +7,14 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## CI: a merge asks for the whole gate itself
+
+The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule
+once in the 6 hours it had been on main: nothing had run every suite on the last four merges, and the whole runs
+that merges did start were cancelled by the next merge. Now a merge that can affect any suite asks for a whole gate
+on main, in a run of its own that later merges don't stop. One runs and one waits, for the newest merge. The first
+smaller gate under the new rules passed on #263: 8 parts, 280 of 2,832 targeted tests.
+
 ## A busy thread still looks at its timers and connections
 
 A thread looked at its sockets, its timers and the wakes other threads sent only when no task on it was
@@ -59,6 +67,22 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## The direct backend takes most of the language
+
+`compiler/x64/direct` was made for vknip and refused much of what other programs use. The checker now hands
+it every instance it makes of generic functions, structs and interfaces, and what each call means, so methods,
+interfaces, generics, JSON, sets, optional numbers, closures and calls of C compile too.
+
+- Of the repository's own tests (`sweep.py tests`, on an M-series Mac) 2,086 of 2,295 are right, 209 refused and
+  none wrong. Before: 1,648 of 2,249 right, 599 refused, 2 wrong. (tests/modules, 46 programs, is new in it.)
+- **Found on the way**: variants of the same name in two modules were taken for one another, a silent wrong
+  result; `os.sleep()` in a par loop ran on; a function named `g` didn't assemble on ARM64.
+- The first sweep of the new parts found nine wrong programs: closures that give away part of what they were
+  given, var parameters of functions written in place, tuples taken apart, a program's own `==` inside lists,
+  chains a million values deep, a program's own C files. All are cases or tests that pass now.
+- Random programs (`fuzz.py`, `fuzz_texts.py`): 164 and 20 rounds of texts, no difference from vuc's builds.
+- Not run: x86-64 and ARM64 Linux by hand (CI does), and vknip's speed again.
 
 ## Big maps and big blocks: fewer waits on memory
 

@@ -1,0 +1,39 @@
+# Lists of bytes written and read, codes, hex, base64, texts made of bytes and the questions about characters.
+fn main():
+  var b: [Byte] = []
+  b.write("hé")
+  b.write_le(258, 2)
+  b.write_be(258, 4)
+  b.write_le(-2, 8)
+  b.write(bytes("xyz"))
+  var line = ""
+  for x in b: line += "{int(x)} "
+  print("{line} {b.len}")
+  print("{b.read_le(3, 2)} {b.read_be(5, 4)} {b.read_le(9, 8)} {b.read_be(9, 8)} {b.read_be(0, 1)}")
+  var head = b[0..3]
+  head.push('!')
+  let s = str(head)
+  print("{s} {to_json(s.codes())} {s.char_count()} {s.len} {s.hex()}")
+  let t = b.take_str()
+  print("{t.len} {b.len} {t.read_le(3, 2)} {t.read_be(5, 4)} {t.read_le(3, 1)} {t.read_be(9, 8)}")
+  b.write("again")
+  print("{str(b)} {t.len}")
+  var c = bytes("0123456789")
+  c.copy_within(0, 3, 4)
+  print(str(c))
+  c.copy_within(5, 2, 5)
+  print(str(c))
+  var ns = [1, 2, 3, 4]
+  ns.copy_within(0, 2, 2)
+  ns.copy_within(1, 0, 3)
+  print(to_json(ns))
+  print("{bytes("abc").len} {int(bytes("abc")[1])} {ord("a")} {ord("é")} {ord("😀")} {chr(128512)}")
+  print("{to_json("a😀é".codes())} {"".codes().len} {"a😀é".char_count()}")
+  print("{b64encode("hello?>")} {b64encode("")} {b64decode(b64encode("hello?>")) else "bad"} {b64decode("!!") else "bad"}")
+  print("{"\0é~".hex()} {(from_hex("007e41") else "bad").hex()} {from_hex("0g") else "bad"} {from_hex("abc") else "odd"}")
+  print("{"abc".is_alpha()} {"ab1".is_alpha()} {"123".is_digit()} {" \t".is_space()} {"a1".is_alnum()} {"AB".is_upper()} {"ab".is_lower()} {"".is_alpha()} {"É".is_upper()}")
+  print("[" + "ab".ljust(5) + "|" + "ab".rjust(5) + "|" + "ab".center(5) + "|" + "é".rjust(3, "*") + "]")
+  print("{"ab":<5}|{"ab":>5}|{"ab":^5}|{7:<4}|{7:>4}|{7:*^5}|{"abcdef":.3}|{"é":5}|{true:6}|{2.5:8}|{1234.5:.2e}|{3:<03}|")
+  print("{sha256("abc").hex()} {sha1("abc").hex()}")
+  print(hmac_sha256("key", "abc").hex())
+  print("{random_bytes(16).len} {random_bytes(0).len} {random_bytes(16) != random_bytes(16)}")

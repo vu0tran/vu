@@ -1,0 +1,45 @@
+# match on a number, a byte and a text: values, ranges, several to an arm.
+fn name(n: Int) -> Str:
+  match n:
+    0: return "zero"
+    1, 2: return "few"
+    3..=9: return "some"
+    -5: return "minus"
+    _: return "many"
+
+fn kind(c: Byte) -> Int:
+  match c:
+    'a'..='z': return 1
+    '0'..='9': return 2
+    ' ', ',': return 3
+    _: return 0
+
+fn say(s: Str) -> Int:
+  match s:
+    "a,b": return 1
+    "": return 2
+    "s:x", "i:1": return 3
+    "é": return 4
+    _: return s.len * 100
+
+fn main():
+  print("{name(0)} {name(1)} {name(2)} {name(3)} {name(9)} {name(10)} {name(-5)} {name(-1)}")
+  print("{kind('k')} {kind('7')} {kind(',')} {kind('!')} {kind('z')}")
+  print("{say("a,b")} {say("")} {say("s:x")} {say("i:1")} {say("é")} {say("abc")}")
+  var n = 0
+  var log = ""
+  while n < 6:
+    n += 1
+    match n:
+      2: continue
+      5: break
+      _: log += "{n}"
+  print("{log}")
+  match say("x" + "y") / 100:
+    2: print("two")
+    _: print("else")
+  match "q".upper():
+    "Q":
+      let z = "inner"
+      print(z)
+    _: print("no")
