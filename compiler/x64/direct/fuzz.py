@@ -121,6 +121,7 @@ fn ds(s: S) -> Str:
   for k, v in s.sm: o += " {k}={v}"
   return o + din(s.one) + dop(s.op)
 """
+EFFECTS = False
 FIELDS = {"Row": {"id": "Int", "n": "Int"},
           "In": {"k": "Int", "s": "Str", "ys": "[Int]", "rs": "[Row]"},
           "S": {"n": "Int", "m": "Int", "on": "Bool", "t": "Str", "xs": "[Int]", "rows": "[Row]",
@@ -297,7 +298,7 @@ class Gen:
         self.idx = old
         if not ps: return []
         p, v = r.choice(ps), f"{call}(&{j}, {self.value('Str' if call == 'sx' else 'Int')})"
-        if call == "sx" and r.random() < .4: v = '"{nx(&' + f"{j}, {self.int(0)})" + r.choice(["", ":>4", ":<5", ":03"]) + '}"'
+        if call == "sx" and r.random() < .4: v = '"{nx(&' + f"{j}, {self.int(0)})" + r.choice(["", ":>4", ":<5", ":03"] if EFFECTS else [""]) + '}"'
         if t == "Row": do = f"{p} = Row({v}, {j})"
         elif t == "[Int]": do = f"{p}.push({v})"
         else: do = f"{p} {r.choice(['=', '+='])} {v}" + (" & 1023" if t == "Int" and r.random() < .5 else "")
@@ -659,12 +660,13 @@ def main():
     ap.add_argument("--batches", type=int, default=5)
     ap.add_argument("--cases", type=int, default=30)
     ap.add_argument("--known", action="store_true")
-    ap.add_argument("--effects", action="store_true", help="the function in indexes prints: how often an index is computed counts too (off: vuc itself computes some twice)")
+    ap.add_argument("--effects", action="store_true", help="also what vuc itself computes twice or puts in two places: indexes that print, padded values that change the index (off until it doesn't)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--keep", default="/tmp/vu-fuzz")
     ap.add_argument("--arm64", action="store_true")
     a = ap.parse_args()
-    global ARM, TYPES
+    global ARM, TYPES, EFFECTS
+    EFFECTS = a.effects
     if a.effects: TYPES = TYPES.replace("  let z = k & 1\n", "  let z = k & 1\n  print(\"!{k}\")\n")
     ARM = ARM or a.arm64
     keep = Path(a.keep)
