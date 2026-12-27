@@ -24,6 +24,27 @@ of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`;
 functions, and one has functions with every name the backend compares with. A method that's added to the language
 fails it until it's told how that is called.
 
+## packaging/release.sh makes the seed's C again
+
+A dry run of the release before 0.5.0's tag stopped on both Linux machines: "compiler/vuc.vu doesn't make the seed's C". compiler/build.sh
+makes the seed with `VU_MEMO=off` and four kinds of parallel loops off, and the release script built the compiler without them. It sets
+the same now. Nobody had made a release since those came in, so nothing had shown it.
+
+## vu speedup: inputs that never finish, tuples of a fixed length
+
+Found by following vulang.org's own advice on a package from PyPI (`polyline`, `encode(coordinates, precision)`).
+
+- **An input could hang it.** The generated ints include huge ones, and `10 ** precision` with one never comes back: it's one
+  operation inside Python, which the time limit (a signal) couldn't stop. The original now runs in a child process, which is
+  killed at the input that takes too long; once such inputs have cost 15 seconds the ones after get far less time. `polyline.encode`: no
+  end before, 37 s now, with 58 of 3,000 inputs left out. When no input finishes, it says so instead of checking a port against nothing.
+- **`tuple[float, float]`** (any length, one type for all) is taken now, also as `typing.Tuple`. In Vu it's a list. A call
+  with a tuple of another length runs the original. A tuple of different types is refused with a message that says so.
+
+Attacked with `base ** n` and a function of two pairs. Found: a result of over 4,300 digits stopped the check (Python refuses
+to write one), and -0.0 came back from Vu as 0.0 wherever a result goes as JSON (lists in lists, dicts, optionals too; that was so before).
+Both are mended. `tests/run_speedup.sh` has all of it. `polyline.encode` itself isn't faster in Vu: its pairs go as JSON, and vu speedup leaves it alone.
+
 ## Extern calls in a loop moved out of its function
 
 `vu build` gave C that didn't compile ("use of undeclared identifier 'vu_inpar'") for a function with a loop like
@@ -8189,6 +8210,18 @@ passed (100). gcc 14 doesn't warn on the old C either, so the warnings' absence 
 Linux CI.
 
 ## Releases
+
+**0.5.0** (2026-12-27): the speed rounds since 0.4.0, and a checker that keeps up with an agent. Nothing that 0.4.0 accepted
+stopped compiling: 851 programs of its tests and examples check as before. **The language** gained if expressions
+(`a if c else b`), sets (`Set[Str]`), comprehensions and `not in`. **The standard library** gained `zstd` (in Vu alone),
+`vec`, `metrics`, `lines` and `scan`. **Speed:** fifteen applications took 0.70 to 0.74 of Rust's CPU time on three processors
+(they are the programs it was tuned on), and Vu is now ahead of C, C++, Rust and Go on four of the six classic benchmarks on an Intel Xeon. **Tools:**
+`vu check --server` checks a buffer again and again from one process, `vu build --report` says which optimizations a build
+used and where, `vu build --lib --glue` and `-o NAME.o` fit a library into another program's build, and an edit no longer
+compiles a whole program again. `vu speedup` takes `tuple[float, float]` and no longer hangs on inputs that Python never finishes.
+**A wrong answer mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word, and
+`groups[r.city].push(r)` could stop with "key not found". In the repository, not yet in `vu build`:
+a backend of Vu's own that needs no LLVM (`compiler/x64/direct`), which built a 30,000-line program in 4.5 s where Clang took 117.
 
 **0.4.0** (2026-12-01): rounds 31 to 34 and the speed rounds after them. Every web route says who may call it (`web.Anyone`,
 `web.SignedIn`, `web.Only`), or it doesn't compile; packages can't get a capability they weren't
