@@ -442,7 +442,7 @@ fn kill(var b:B,p:Str,inside:Bool):
     if gone: b.seen[i].key=""
 
 fn reads_only(n:Str)->Bool:
-  return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","write","send","recv","close"]
+  return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","write","send","recv","close"] or reads_more(n)
 
 # Drops what running e may change (before a loop: its body has run when it comes round again).
 fn kill_all(g:Info,var b:B,e:N):
@@ -2893,8 +2893,8 @@ fn invoke1(g:Info,var b:B,e:N):
       b.code += " test %rax,%rax\n jz {l}\n mov (%rax),%rax\n jmp {l}end\n{l}:\n mov {z},%rax\n{l}end:\n"
     elif n=="remove" and t.startswith("{{"): call(&b,"Vdxremove",[x,y,flag(t.startswith("{{Str:"))])
     elif n=="env": sret(&b,"vu_os_env",p)
-    elif n=="clock":
-      call(&b,"vu_os_clock",p)
+    elif n=="clock" or n=="time":
+      call(&b,"vu_os_"+n,p)
       b.code += " movq %xmm0,%rax\n"
     elif n=="sleep":
       b.code += " movq {y},%xmm0\n"
@@ -3787,7 +3787,9 @@ fn assign(g:Info,var b:B,e:N):
       b.stored=tmp(&b)
       b.code += " mov %rcx,{b.stored}\n"
     else:
-      if changes(rhs,root(lhs)): missed(&b,e,"{e.o} with what changes its place")
+      if changes(rhs,root(lhs)):
+        assign_after(g,&b,e)
+        return
       # (m[k] += x needs a k that's there)
       place(g,&b,lhs,false)
       let addr = save(&b)
@@ -6780,6 +6782,20 @@ fn more_calls(g:Info,var b:B,e:N,p:[Str])->Bool:
   else: return false
   return true
 
+# Methods that change nothing. ("write" and "copy_within" of lists do.)
+fn reads_more(n:Str)->Bool:
+  return n in ["sin","cos","tan","asin","acos","atan","sinh","cosh","tanh","exp","expm1","log","log1p","log2","log10","floor","ceil","trunc","atan2","pow","hypot","fmod","copysign","bits","bits32","codes","char_count","hex","normalize","is_alpha","is_digit","is_space","is_alnum","is_upper","is_lower","is_decimal","ljust","rjust","center","read_be","share","time","closed"]
+
+# place op= value, where working out the value changes what the place is in: the value first.
+fn assign_after(g:Info,var b:B,e:N):
+  let depth=b.locals.len
+  let t=typ(g,b,e.c[1])
+  var what=node("let","$r","","",e,[copy_path(e.c[1])])
+  what.ty=t+""
+  stmt(g,&b,what)
+  assign(g,&b,node("assign","",e.o,"",e,[copy_path(e.c[0]),node("name","$r","",t,e,[])]))
+  scope(&b,depth)
+
 # What the function f, a sort's key, gives.
 fn given_type(g:Info,b:B,f:N)->Str:
   if f.k=="lambda": return typ(g,b,f.c[1])
@@ -6834,6 +6850,22 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
       let len=save(&b)
       call(&b,"vu_read_int",[d,len,y,z,flag(n=="read_be"),line])
     else: return false
+    return true
+  if t.startswith("Chan[") and (n=="send" and p.len>2 or n=="recv" and p.len>1):
+    # (a time limit, in seconds)
+    var limit=1
+    for i in 1..e.c.len:
+      if e.c[i].n=="timeout": limit=i
+    let v=z+"" if limit==1 else y+""
+    let value=address(&b,v) if n=="send" else ""
+    if typ(g,b,e.c[limit].c[0])=="Float": b.code+=" movq {p[limit]},%xmm0\n"
+    else: b.code+=" mov {p[limit]},%rax\n cvtsi2sdq %rax,%xmm0\n"
+    if n=="send": throwing(&b,"vu_chan_send_t",[x,value,"$1"],"~void")
+    else: throwing(&b,"vu_chan_recv",[x,"$1"],"Int")
+    return true
+  if t.startswith("Shared[") and n=="share":
+    b.code+=" mov {x},%rax\n"
+    if t=="Shared[Str]": give_up(&b,"%rax")
     return true
   if t.startswith("{{") and t.endswith(": ~set}}") and n=="add":
     call(&b,"Vdxadd",[x,y,flag(t.startswith("{{Str:"))])
