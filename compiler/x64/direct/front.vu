@@ -203,6 +203,10 @@ fn settle_fn(var g: G, var f: Node, name: Str, var used: {Str: Bool}):
   for i in 0..f.kids[0].kids.len: f.kids[0].kids[i].ty = params[i].ty + ""
   for i in 0..f.kids.len: settle(&g, &f.kids[i], &used)
 
+fn implementers(g: G, iface: Str) -> [Str]:
+  return copy_strs(g.impl_types[iface]) if iface in g.impl_types else []
+fn arms_none(g: G, iface: Str) -> Bool: return implementers(g, iface).len == 0
+
 # The function that calls number i of an interface's functions for a value of any type: a match on the
 # value's variant.
 fn dispatch(var g: G, iface: Str, i: Int) -> Node:
@@ -212,7 +216,7 @@ fn dispatch(var g: G, iface: Str, i: Int) -> Node:
   let ret = f.ret + ""
   let self = named(&g, "name", f.params[0].name, at, iface, [])
   var arms = [self]
-  for t in copy_strs(g.impl_types[iface]):
+  for t in implementers(g, iface):
     let of = iface + "|" + t
     let target = g.impls[of][i] + ""
     var kids = [named(&g, "name", target, at, "", [])]
@@ -241,7 +245,17 @@ fn dispatch(var g: G, iface: Str, i: Int) -> Node:
     p.flag2 = f.params[j].is_own
     ps.push(p)
   let list = made_node(&g, "params", at, "", ps)
-  let block = made_node(&g, "block", at, "", [choose])
+  var body = [choose]
+  if arms_none(g, iface):
+    # (no type of this program implements it, so nothing ever calls this)
+    var words = made_node(&g, "text", at, "", [])
+    words.v = "no " + iface
+    let text = made_node(&g, "str", at, "Str", [words])
+    let arg = made_node(&g, "arg", at, "", [text])
+    let what = named(&g, "name", "panic", at, "", [])
+    let stop = made_node(&g, "call", at, "~void", [what, arg])
+    body = [made_node(&g, "exprstmt", at, "", [stop])]
+  let block = made_node(&g, "block", at, "", body)
   var out = named(&g, "fn", on_any(iface, i), at, "", [list, block])
   out.ret = ret
   out.flag = f.fails
@@ -295,11 +309,11 @@ fn settled(var g: G, own items: [Node]) -> [Node]:
     settle_fn(&g, &x, name, &used)
     out.push(x)
   var ifaces: [Str] = []
-  for name, _ in g.impl_types: ifaces.push(name + "")
+  for name, _ in g.ifaces: ifaces.push(name + "")
   for name in ifaces:
     let at = g.iface_line.get(name, 0)
     var kinds: [Node] = []
-    for t in copy_strs(g.impl_types[name]):
+    for t in implementers(g, name):
       let fs = fields_of(&g, ["value"], [t + ""], at)
       kinds.push(named(&g, "variant", as_variant(g, name, t), at, "", fs))
     out.push(named(&g, "enum", name, at, "", kinds))
