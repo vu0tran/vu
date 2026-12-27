@@ -10,22 +10,45 @@ cd "$(dirname "$0")/.." || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 export VU_STD="$PWD/std"
 fail=0
+# SHARD=I/N (CI's gate): the four checks (the fixed point; the compiler with its loops on threads; the seed
+# alone; the edge cases) dealt to the shards. The others start from the installed compiler, which writes
+# the seed, which the first check shows is what the source makes.
+sh=${SHARD:-1/1}; si=${sh%/*}; sn=${sh#*/}
+mine() { [ $((($1 - 1) % sn + 1)) = "$si" ]; }
+# (the parts of split builds in a folder of the shard's own: two shards on one machine build the same
+# program at once, and one removed the parts the other was about to link)
+[ "$sn" = 1 ] || export XDG_CACHE_HOME="$work/cache"
 cd compiler   # (built as build.sh does, so the #line paths in the C match the seed's)
 # (and with VU_PARMAP_OFF=pm,pr,pf,pp, as build.sh: the seed builds with a plain cc, no -DVU_PAR -pthread)
-VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build vuc.vu --debug -o "$work/s1" || exit 1
-VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" || exit 1
-# (the C of optimized builds compared, with no C compiler run for it (CC=true): a --debug build makes no
-# loop copies, so its C isn't an optimized build's)
-VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true "$work/s2" build vuc.vu -o "$work/s3" --emit-c "$work/3.c" || exit 1
-if cmp -s "$work/2.c" "$work/3.c"; then echo "ok   fixed point ($(wc -l <"$work/2.c") lines of C)"; else echo "FAIL no fixed point"; fail=1; fi
+if mine 1; then
+  VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build vuc.vu --debug -o "$work/s1" || exit 1
+  VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" || exit 1
+  # (the C of optimized builds compared, with no C compiler run for it (CC=true): a --debug build makes no
+  # loop copies, so its C isn't an optimized build's)
+  VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true "$work/s2" build vuc.vu -o "$work/s3" --emit-c "$work/3.c" || exit 1
+  if cmp -s "$work/2.c" "$work/3.c"; then echo "ok   fixed point ($(wc -l <"$work/2.c") lines of C)"; else echo "FAIL no fixed point"; fail=1; fi
+  if ./seed.sh check "$work/2.c" .; then echo "ok   compiler/vuc_seed.c is up to date"; else echo "FAIL compiler/vuc_seed.c is stale: run compiler/build.sh"; fail=1; fi
+else
+  VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true ./vuc build vuc.vu -o "$work/s3" --emit-c "$work/2.c" || exit 1
+  # (the installed compiler must be the seed's: shard 1 compares the seed with the source, not with it)
+  if ./seed.sh check "$work/2.c" .; then echo "ok   the installed compiler writes the seed"; else echo "FAIL the installed compiler doesn't write compiler/vuc_seed.c"; fail=1; fi
+  cp vuc "$work/s2"
+fi
 # the compiler built with its loops on threads (parallel maps, element loops, sums, searches) builds
 # the same compiler
-./vuc build vuc.vu -o "$work/sp" || exit 1
-if VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true timeout 600 "$work/sp" build vuc.vu -o "$work/s5" --emit-c "$work/5.c" >/dev/null 2>&1 && cmp -s "$work/3.c" "$work/5.c"; then echo "ok   the compiler with its loops on threads builds the same compiler"; else echo "FAIL the compiler with its loops on threads doesn't build the same compiler"; fail=1; fi
-if ./seed.sh check "$work/2.c" .; then echo "ok   compiler/vuc_seed.c is up to date"; else echo "FAIL compiler/vuc_seed.c is stale: run compiler/build.sh"; fail=1; fi
-${CC:-cc} -std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O1 vuc_seed.c -o "$work/seed" -lm
-VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true "$work/seed" build vuc.vu -o "$work/s4" --emit-c "$work/4.c" >/dev/null 2>&1
-if cmp -s "$work/2.c" "$work/4.c"; then echo "ok   the seed alone builds the same compiler"; else echo "FAIL the seed doesn't rebuild the compiler"; fail=1; fi
+if mine 2; then
+  ./vuc build vuc.vu -o "$work/sp" || exit 1
+  if VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true timeout 600 "$work/sp" build vuc.vu -o "$work/s5" --emit-c "$work/5.c" >/dev/null 2>&1 && cmp -s "$work/2.c" "$work/5.c"; then echo "ok   the compiler with its loops on threads builds the same compiler"; else echo "FAIL the compiler with its loops on threads doesn't build the same compiler"; fail=1; fi
+fi
+if mine 3; then
+  ${CC:-cc} -std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O1 vuc_seed.c -o "$work/seed" -lm
+  VU_MEMO=off VU_PARMAP_OFF=pm,pr,pf,pp CC=true "$work/seed" build vuc.vu -o "$work/s4" --emit-c "$work/4.c" >/dev/null 2>&1
+  if cmp -s "$work/2.c" "$work/4.c"; then echo "ok   the seed alone builds the same compiler"; else echo "FAIL the seed doesn't rebuild the compiler"; fail=1; fi
+fi
+if ! mine 4; then
+  [ $fail -eq 0 ] && echo "PASS" || echo "FAIL"
+  exit $fail
+fi
 pass=0; bad=0
 cd ../tests/selfhost
 # (and again with every file lexed and parsed in parts, split before every top-level fn and checked

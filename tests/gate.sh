@@ -72,7 +72,9 @@ export -f suite cpu; export out
 # the suites that check one program after another
 sharded=(run_differential.sh run_targeted.sh run_loops.sh run_tile.sh)
 # These additional suites run whole locally and accept shards in CI.
-shardable=("${sharded[@]}" run_split.sh run_arm64.sh)
+shardable=("${sharded[@]}" run_split.sh run_arm64.sh run_wasm.sh run_selfhost.sh run_ffi.sh)
+# (one that runs alone: its shards do too)
+shardable_alone=(run_mt.sh)
 together=(run_split.sh)
 for i in $(seq 1 "$shards"); do for s in "${sharded[@]}"; do together+=("$s@${i}of$shards"); done; done
 together+=(run_cli.sh run_selfhost.sh run_fmt.sh run_arm64.sh run_macos.sh run_json.sh
@@ -92,7 +94,8 @@ if [ -n "$GATE_SUITES" ]; then
     case " ${shardable[*]} " in *" ${s%@*} "*) continue ;; esac
     whole+=("$s")
   done
-  together=($(pick "${whole[@]}") $sh_units); alone=($(pick "${alone[@]}"))
+  al_units=$(for u in $GATE_SUITES; do for s in "${shardable_alone[@]}"; do case "$u" in ("$s@"*of*) echo "$u" ;; esac; done; done)
+  together=($(pick "${whole[@]}") $sh_units); alone=($(pick "${alone[@]}") $al_units)
   unknown=$(for u in $GATE_SUITES; do case " ${together[*]} ${alone[*]} " in (*" $u "*) ;; (*) echo "$u" ;; esac; done)
   [ -z "$unknown" ] || { echo "GATE FAILED: GATE_SUITES names no suite of the gate: $unknown"; exit 1; }
 fi
@@ -114,9 +117,10 @@ export VU_TARGETED_JOBS=${VU_TARGETED_JOBS:-$workers} VU_DIFF_JOBS=${VU_DIFF_JOB
 t_together=$SECONDS
 [ ${#together[@]} -gt 0 ] && printf '%s\n' "${together[@]}" | xargs -P "$jobs" -I{} bash -c 'suite {}'
 t_together=$((SECONDS - t_together))
+for s in ${alone[@]+"${alone[@]}"}; do suite "$s"; done
 # a sharded suite's report: its shards' lines, the counts added up, the worst exit status, the longest time
-for s in "${shardable[@]}"; do
-  units=(); for u in "${together[@]}"; do [ "${u%@*}" = "$s" ] && [ "$u" != "$s" ] && units+=("$u"); done
+for s in "${shardable[@]}" "${shardable_alone[@]}"; do
+  units=(); for u in ${together[@]+"${together[@]}"} ${alone[@]+"${alone[@]}"}; do [ "${u%@*}" = "$s" ] && [ "$u" != "$s" ] && units+=("$u"); done
   [ ${#units[@]} -gt 0 ] || continue
   rc=0; t=0; a=0; b=0; c=0
   for u in "${units[@]}"; do
@@ -124,6 +128,8 @@ for s in "${shardable[@]}"; do
     # Preserve skip evidence for GATE_NO_SKIPS even when counts are folded.
     if grep -a -q -E '^[0-9]+ passed.*skipped' "$f.log"; then echo "skipped: $u"; fi
     grep -a -v -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null
+    # (run_selfhost.sh has a verdict, not a count: PASS counts as one passed)
+    [ $s = run_selfhost.sh ] && { tail -1 "$f.log" 2>/dev/null | grep -qx PASS && echo "1 passed, 0 failed" || echo "0 passed, 1 failed"; } > "$f.count" && mv "$f.count" "$f.log"
     last=$(grep -a -E '^[0-9]+ (passed|identical)' "$f.log" 2>/dev/null | tail -1)
     set -- $(echo "$last" | grep -oE '[0-9]+' | tr '\n' ' ') 0 0 0
     a=$((a + $1)); b=$((b + $2)); c=$((c + $3))
@@ -132,10 +138,10 @@ for s in "${shardable[@]}"; do
     x=$(cat "$f.t" 2>/dev/null || echo 0); [ "$x" -gt "$t" ] && t=$x
   done > "$out/$s.log"
   if [ $s = run_differential.sh ]; then echo "$a identical across builds, $b different, $c with C warnings" >> "$out/$s.log"
+  elif [ $s = run_selfhost.sh ]; then [ $rc -eq 0 ] && [ $b -eq 0 ] && [ $a -gt 0 ] && echo PASS >> "$out/$s.log" || echo FAIL >> "$out/$s.log"
   else echo "$a passed, $b failed" >> "$out/$s.log"; fi
   echo $rc > "$out/$s.rc"; echo $t > "$out/$s.t"
 done
-for s in ${alone[@]+"${alone[@]}"}; do suite "$s"; done
 
 fail=0
 for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run_differential.sh run_debug.sh run_modules.sh \

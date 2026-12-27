@@ -7,6 +7,36 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## CI: the same files tested once, and shorter parts
+
+Where the gate's time went, from its runs of Dec 19-26: 18 of 22 merges to main ran the whole gate on
+files whose pull request's gate had just passed. Each held 16 of the 20 runners the account has at once,
+and in CI run 52034688851 half the jobs waited 12 minutes or more for one.
+
+- **A gate that has passed on these files isn't run again.** It leaves an artifact named by the git tree
+  it tested, and a later push to main or pull request on the same tree is done in its plan job
+  (`tests/gate_seen.py`). A pull request that ran only the suites its change can affect counts only when
+  a gate has passed on what it changed from. Only this repository's own branches' successful runs of
+  `gate.yml` count, and anything unexpected runs the gate. A run started by hand always runs.
+- **Main's stores are filled on a schedule.** Those second runs also filled the stores of built binaries
+  that pull requests start from. The whole gate now runs for that every two hours, if main's files have
+  changed since. A pull request opened between a change of the runtime and the next such run builds everything.
+- **The long suites that couldn't be cut take shards**: `run_wasm.sh`, `run_selfhost.sh`, `run_ffi.sh` and
+  `run_mt.sh` (one that runs alone, whose shards do too). By `gate_plan.py`, the longest of 32 parts goes
+  from 1018 s to 506 s.
+  `GATE_PARTS`, the repository variable, stays unset (16 parts) until the account runs more than 20 jobs at once.
+- **The split tests use the store for the programs they build whole.** They used none: the store's key
+  is the C and the C compiler's options, the same however a program is split, so a split build would have
+  been handed the whole one's binary. The split builds still use none. Fourteen programs took 20 s with
+  an empty store and 11 s with a full one, on two cores.
+- **The compiler is built once a run**, in the plan job, when no earlier run built it from the same seed.
+  Every part built it: 24 of run 52031505864's 301 job-minutes.
+
+Checked on a 16-core Graviton: the C-calls suite in 4 shards and the threads' in 3 make the checks of the
+whole suites, once each (206 and 158). Two self-host shards on one machine failed at first: they built the
+same program at once, and one removed the parts the other was linking; each now has a folder of its own.
+Not measured yet: a gate with these, and one of 32 parts.
+
 ## Carved slabs handed out while in use
 
 A program with par loops or tasks could write over its own memory, since carved memory is given back
