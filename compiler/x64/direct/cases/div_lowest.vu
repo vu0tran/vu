@@ -1,0 +1,8 @@
+# The lowest Int divided by -1 doesn't fit. Everything beside it does.
+fn main():
+  let low = -9223372036854775807 - args().len
+  let m = 0 - args().len
+  print("{(low + 1) / m} {low / (m - 1)} {low / (m + 2)} {(low + 1) % m} {7 / m}")
+  var x = low
+  x = x / m
+  print("not here {x}")
