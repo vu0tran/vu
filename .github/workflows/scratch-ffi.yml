@@ -1,0 +1,23 @@
+name: scratch-ffi
+on:
+  push:
+    branches: [scratch-macos-ffi]
+permissions:
+  contents: read
+jobs:
+  ffi:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: brew install coreutils libomp openssl@3 && echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: compiler/vuc
+          key: none
+          restore-keys: vuc-macos-15-
+      - run: ./vu version
+      - name: the split suite's check of programs calling C
+        run: |
+          sed -i '' 's/^blocks=.*/blocks="chk_ffi"/' tests/run_split.sh
+          ONLY='120*' tests/run_split.sh
