@@ -23,10 +23,19 @@ one() {
   want=$(sed -n '2s/^# expect: [a-z]* //p' "$f")
   args=$(sed -n '3s/^# args: //p' "$f")
   if [ "$kind" = compile ]; then
-    ms=$(timeout 120 $VU build "$f" --debug --time -o "$work/prog" 2>&1 | sed -n 's/^vu: front end \([0-9]*\).*/\1/p')
-    # (VU_COMPILE_SLACK: times the limit, where the compiler under test isn't optimized; tests/quick.py)
-    if [ -n "$ms" ] && [ "$ms" -le $((want * ${VU_COMPILE_SLACK:-1})) ]; then pass=$((pass+1)); echo "ok    $f"; why="front end took $ms ms"
-    else fail=$((fail+1)); echo "FAIL  $f"; why="front end took ${ms:-?} ms (limit $want)"; fi
+    # The best of up to three: a time over the limit is measured again, as a busy CI machine took 210 and
+    # 248 ms for what is the same number of instructions as before. A front end that got slow is slow each
+    # time. (VU_COMPILE_SLACK: times the limit, where the compiler under test isn't optimized; tests/quick.py)
+    limit=$((want * ${VU_COMPILE_SLACK:-1})); ms=""; took=""
+    for try in 1 2 3; do
+      t=$(timeout 120 $VU build "$f" --debug --time -o "$work/prog" 2>&1 | sed -n 's/^vu: front end \([0-9]*\).*/\1/p')
+      [ -n "$t" ] || { ms=""; break; }
+      took="$took${took:+, }$t"
+      if [ -z "$ms" ] || [ "$t" -lt "$ms" ]; then ms=$t; fi
+      [ "$ms" -gt "$limit" ] || break
+    done
+    if [ -n "$ms" ] && [ "$ms" -le "$limit" ]; then pass=$((pass+1)); echo "ok    $f"; why="front end took $took ms"
+    else fail=$((fail+1)); echo "FAIL  $f"; why="front end took ${took:-?} ms (limit $want)"; fi
     echo "      attack: $attack"; echo "      result: $why"; rm -rf "$work"; return
   fi
   # (180 s: a sanitizer build of a program using std/re takes 8-9 s on an M1 Max and passed 60 s on
