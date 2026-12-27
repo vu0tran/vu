@@ -1,0 +1,58 @@
+# attack: searches and counts in functions that are given the list of a struct (kp_lend): called with two fields of it, with a list in a variable, with another field by & in the same call, by themselves, and through another function; two lists swapped in between
+# expect: output 982360012 700
+type Row:
+  id: Int
+  name: Str
+  next: Int = 0
+
+type Book:
+  rows: [Row] = []
+  other: [Row] = []
+  first: Str = ""
+  looked: Int = 0
+
+fn find(rows: [Row], name: Str) -> Int:
+  for i, r in rows:
+    if r.name == name: return i
+  return -1
+
+fn counted(rows: [Row], name: Str, var looked: Int) -> Int:
+  looked += 1
+  return find(rows, name)
+
+fn chain(rows: [Row], id: Int, steps: Int) -> Int:
+  if steps == 0: return id
+  for r in rows:
+    if r.id == id: return chain(rows, r.next, steps - 1)
+  return -id
+
+fn high(rows: [Row], over: Int) -> Int:
+  var n = 0
+  for r in rows:
+    if r.next > over: n += 1
+  return n
+
+fn rename(var b: Book, i: Int, name: Str):
+  b.rows[i].name = name
+
+fn main():
+  var b = Book()
+  for i in 0..1600: b.rows.push(Row(i * 3, "n{i * 7 % 1600}", (i * 577 + 1) % 1600 * 3))
+  for i in 0..700: b.other.push(Row(i, "n{i}", i))
+  let few = [Row(5, "n5"), Row(6, "n8")]
+  var h = 0
+  for step in 0..700:
+    b.first = "n{step * 31 % 1650}"
+    h = (h * 31 + find(b.rows, b.first) + 2) % 1000000007
+    h = (h * 31 + find(b.other, b.first) + 2) % 1000000007
+    h = (h * 31 + find(few, "n{step % 9}") + 2) % 1000000007
+    h = (h * 31 + counted(b.rows, "n{step % 1601}", &b.looked) + 2) % 1000000007
+    h = (h * 31 + chain(b.rows, step * 3, step % 6) + 5000) % 1000000007
+    h = (h * 31 + high(b.rows, 4700)) % 1000000007
+    if step % 5 == 2: rename(&b, step * 13 % 1600, "n{step + 900}")
+    if step % 90 == 8 or step % 90 == 9:
+      var t: [Row] = []
+      swap(&t, &b.rows)
+      swap(&t, &b.other)
+      swap(&t, &b.rows)
+  print("{h} {b.looked}")
