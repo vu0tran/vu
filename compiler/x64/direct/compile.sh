@@ -22,7 +22,8 @@ if newer "$lib" "$root/compiler/rt $root/std $d/runtime.sh"; then sh "$d/runtime
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 "$d/front" "$d/support.vu" >"$w/support"
-"$d/front" "$src" >"$w/program"
+# (a list per field, front.vu's choice, can't be made of a list declared in a loop: as written then)
+"$d/front" "$src" >"$w/program" 2>/dev/null || VU_X64_SOA=0 "$d/front" "$src" >"$w/program"
 arch=
 case $(uname -m) in aarch64|arm64) arch=--arm64;; esac
 [ "$(uname)" != Darwin ] || arch=--macos

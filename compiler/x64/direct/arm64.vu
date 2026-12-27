@@ -84,8 +84,9 @@ fn constant(var l: L, r: Str, v: Int):
   var pieces = 0
   for i in 0..4:
     if (v >>> (16 * i)) & 65535 != (65535 if v < 0 else 0): pieces += 1
-  # (one load instead of three or four instructions; the assembler keeps the numbers behind the function)
-  if pieces > 2:
+  # (one load instead of three or four instructions; the assembler keeps the numbers behind the function.
+  # A Mac's puts them all behind the last one, too far away in a large program)
+  if pieces > 2 and not l.mac:
     put(&l, "ldr {r},={v}")
     l.pool = true
     return
