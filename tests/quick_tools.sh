@@ -15,6 +15,7 @@ pys=()
 for p in django stripe boto3 aiosmtpd websockets h2 hpack httpx ziglang wasmtime; do uses "$p" && pys+=("$p"); done
 uses moto && pys+=("moto[server]")
 uses botocore && pys+=(boto3)
+uses httpx && pys+=(h2)   # (which httpx needs for HTTP/2, and imports itself)
 if [ ${#pys[@]} -gt 0 ]; then
   echo "python: ${pys[*]}"
   python3 -m pip install -q --no-index --find-links "$wheels" "${pys[@]}" \
