@@ -4969,6 +4969,8 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     out.push(rt_memo())
   if g.uses_smap: out.push(rt_smap())
   if g.uses_tasks: out.push(rt_tasks())
+  # (scans kept between calls: c4e_keep.vu)
+  if g.kp_flds.len > 0: out.push(rt_kept())
   if g.memo_decls.len > 0 or g.memo_decls_t.len > 0:
     if g.memo == "train": out.push("#define VU_MEMO_TRAIN 1")
     out.push(rt_amemo())

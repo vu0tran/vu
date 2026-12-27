@@ -9531,235 +9531,6 @@ static __attribute__((noinline)) void vu_ixh_pop(vu_ixh *h) {
     }
     a[2 * j] = k; a[2 * j + 1] = i;
 }
-/* Scans kept between calls (c4e_keep.vu): what a loop over the whole of a list in a struct's field found
-   in each block of 64 elements, so that the next time it computes only the blocks stored into since.
-   The struct's hidden word for the list is 0 or twice the elements its scans have read (even), until
-   that has paid for a table, then the table's address plus 1. A table has a place for each scan of the list.
-   For each: a bit a block for "stored into since", one for "something passes the test", and for a sum
-   or a best value 8 bytes a block and 8 for each 64 blocks (up). So a scan that keeps values takes an
-   eighth of a byte an element, and one that only skips 1/256.
-   Blocks from nb on were never computed, or lie past a point the list was pushed to from.
-   A scan that finds more than a quarter of its blocks marked gives its table back and stays off while
-   scans read 64 times the length, twice that the next time, and so on: a list that changes all over
-   costs one more pass in 64, then in 128. */
-typedef struct {
-    uint64_t *mark, *some, *upok;
-    int64_t *val, *up;
-    int64_t nb, cap, rest, seen, redo, key[3];
-    uint64_t most;            /* no value kept is larger, sign aside */
-    uint32_t epoch, good;
-    uint8_t on, built, strikes;
-} vu_kp_site;
-/* live: some scan has blocks to mark. Not once every block is to be computed again anyway, so the stores
-   of a list that changes all over test one word */
-typedef struct { int64_t stores, len, n, live; vu_kp_site s[]; } vu_kp;
-#define VU_KP(w) ((vu_kp *)(uintptr_t)((w) & ~(int64_t)1))
-static inline int64_t vu_kp_add(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_add_overflow(a, b, &r); return r; }
-static inline int64_t vu_kp_sub(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_sub_overflow(a, b, &r); return r; }
-static inline int64_t vu_kp_mul(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_mul_overflow(a, b, &r); return r; }
-static void vu_kp_off(vu_kp_site *s) {
-    free(s->mark); free(s->val);
-    s->mark = s->some = s->upok = NULL; s->val = s->up = NULL;
-    s->nb = s->cap = 0; s->on = 0; s->built = 0; s->epoch++;
-}
-static __attribute__((noinline)) void vu_kp_drop(int64_t w) {
-    if (!(w & 1)) return;
-    vu_kp *k = VU_KP(w);
-    for (int i = 0; i < k->n; i++) vu_kp_off(&k->s[i]);
-    free(k);
-}
-static __attribute__((noinline)) void vu_kp_all(int64_t w) {
-    vu_kp *k = VU_KP(w);
-    k->stores = 0; k->live = 0;
-    for (int i = 0; i < k->n; i++) { k->s[i].nb = 0; k->s[i].most = 0; }
-}
-static __attribute__((noinline)) void vu_kp_from(int64_t w, int64_t len) {
-    vu_kp *k = VU_KP(w);
-    for (int i = 0; i < k->n; i++) if (k->s[i].nb > len >> 6) k->s[i].nb = len >> 6;
-}
-static inline void vu_kp_mark(vu_kp_site *s, int64_t b) {
-    if (b >= s->nb) return;
-    s->mark[b >> 6] |= (uint64_t)1 << (b & 63);
-    if (s->up) s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));
-}
-static __attribute__((noinline)) void vu_kp_at_(int64_t w, int64_t i) {
-    vu_kp *k = VU_KP(w);
-    /* (more stores than elements/16 since the last scan: it's as well to start over) */
-    if (++k->stores > (k->len >> 4) + 1024) { vu_kp_all(w); return; }
-    for (int j = 0; j < k->n; j++) vu_kp_mark(&k->s[j], i >> 6);
-}
-static inline void vu_kp_at(int64_t w, int64_t i) { if (VU_KP(w)->live) vu_kp_at_(w, i); }
-static __attribute__((noinline)) void vu_kp_range(int64_t w, int64_t a, int64_t b) {
-    vu_kp *k = VU_KP(w);
-    if (a < 0) a = 0;
-    if (a >= b) return;
-    for (int j = 0; j < k->n; j++) {
-        vu_kp_site *s = &k->s[j];
-        for (int64_t x = a >> 6; x <= (b - 1) >> 6 && x < s->nb; x++) vu_kp_mark(s, x);
-    }
-}
-#ifndef VU_ONE_THREAD
-/* (only the first thread that scans enough keeps anything: a loop on several threads may read the same
-   struct on all of them. The others go by nothing in the word, so they don't read it either; a store
-   is made by whoever holds the struct alone) */
-VU_G uintptr_t vu_kp_owner;
-VU_G VU_TL char vu_kp_me;
-static bool vu_kp_mine(void) {
-    uintptr_t me = (uintptr_t)&vu_kp_me, o = __atomic_load_n(&vu_kp_owner, __ATOMIC_ACQUIRE);
-    if (o == me) return true;
-    return !o && __atomic_compare_exchange_n(&vu_kp_owner, &o, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-}
-#endif
-static void vu_kp_room(vu_kp_site *s, int64_t nb, bool vals) {
-    int64_t c = s->cap ? s->cap : 64;
-    while (c < nb) c *= 2;
-    int64_t w = (c >> 6) + 1, u = (c >> 12) + 1, ow = (s->cap >> 6) + 1, ou = (s->cap >> 12) + 1;
-    uint64_t *m = (uint64_t *)calloc((size_t)(2 * w + u), 8);
-    int64_t *v = vals ? (int64_t *)calloc((size_t)(c + w), 8) : NULL;
-    if (!m || (vals && !v)) vu_oom();
-    if (s->cap) {
-        memcpy(m, s->mark, (size_t)ow * 8); memcpy(m + w, s->some, (size_t)ow * 8); memcpy(m + 2 * w, s->upok, (size_t)ou * 8);
-        if (vals) { memcpy(v, s->val, (size_t)s->cap * 8); memcpy(v + c, s->up, (size_t)ow * 8); }
-        free(s->mark); free(s->val);
-    }
-    s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = vals ? v + c : NULL; s->cap = c;
-}
-static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int sites, int vals, int64_t len, int64_t span, int64_t k0, int64_t k1, int64_t k2, uint32_t *epoch) {
-#ifndef VU_ONE_THREAD
-    if (!vu_kp_mine()) return false;
-#endif
-    if (!(*word & 1)) {
-        *word += 2 * span;
-        if (*word < 2 * (4 * len + 8192)) return false;
-        vu_kp *n = (vu_kp *)calloc(1, sizeof *n + (size_t)sites * sizeof(vu_kp_site));
-        if (!n) vu_oom();
-        n->n = sites;
-        for (int i = 0; i < sites; i++) if (i != site) n->s[i].rest = 2 * len;
-        *word = (int64_t)(uintptr_t)n | 1;
-    }
-    vu_kp *k = VU_KP(*word);
-    vu_kp_site *s = &k->s[site];
-    k->stores = 0; k->len = len;
-    if (!s->on) {
-        if ((s->rest -= span) > 0) return false;
-        s->on = 1;
-    } else if (s->built) {
-        if (s->redo * 4 > s->seen) {
-            s->rest = span > INT64_MAX >> 24 ? INT64_MAX : span * ((int64_t)64 << (s->strikes < 16 ? s->strikes : 16));
-            s->strikes++; s->good = 0;
-            vu_kp_off(s);
-            k->live = 0;
-            for (int i = 0; i < k->n; i++) k->live |= k->s[i].nb > 0;
-            return false;
-        }
-        if (++s->good == 256) { s->strikes = 0; s->good = 0; }
-    }
-    if (s->on && s->cap) s->built = 1;
-    if (s->key[0] != k0 || s->key[1] != k1 || s->key[2] != k2) { s->nb = 0; s->most = 0; s->epoch++; s->key[0] = k0; s->key[1] = k1; s->key[2] = k2; }
-    int64_t nb = len >> 6;
-    if (nb > s->cap) vu_kp_room(s, nb, vals);
-    for (int64_t b = s->nb; b < nb; ) {
-        if (!(b & 63) && b + 64 <= nb) { s->mark[b >> 6] = ~(uint64_t)0; b += 64; }
-        else { s->mark[b >> 6] |= (uint64_t)1 << (b & 63); b++; }
-    }
-    if (vals && s->nb < nb) for (int64_t b = s->nb >> 6; b <= (nb - 1) >> 6; b++) s->upok[b >> 6] &= ~((uint64_t)1 << (b & 63));
-    if (s->nb < nb) s->nb = nb;
-    s->seen = span >> 6; s->redo = 0; k->live = 1;
-    *epoch = s->epoch;
-    return true;
-}
-/* The table a scan began with, or NULL: its body may have replaced the struct, or run the scan again
-   with other values. The blocks left are then gone over as written. */
-static inline vu_kp_site *vu_kp_now(int64_t w, int site, uint32_t epoch) {
-    if (!(w & 1)) return NULL;
-    vu_kp_site *s = &VU_KP(w)->s[site];
-    return s->on && s->epoch == epoch ? s : NULL;
-}
-/* The first block from b on that may have something in it, or end */
-static int64_t vu_kp_next(int64_t w, int site, uint32_t epoch, int64_t b, int64_t end) {
-    vu_kp_site *s = vu_kp_now(w, site, epoch);
-    if (!s) return b;
-    while (b < end) {
-        if (b >= s->nb) return b;
-        uint64_t x = (s->mark[b >> 6] | s->some[b >> 6]) >> (b & 63);
-        if (x) { b += __builtin_ctzll(x); return b < end ? b : end; }
-        b = (b | 63) + 1;
-    }
-    return end;
-}
-static inline bool vu_kp_dirty(int64_t w, int site, uint32_t epoch, int64_t b) {
-    vu_kp_site *s = vu_kp_now(w, site, epoch);
-    return s && b < s->nb && (s->mark[b >> 6] >> (b & 63) & 1);
-}
-static inline void vu_kp_set(int64_t w, int site, int64_t b, bool some) {
-    vu_kp_site *s = &VU_KP(w)->s[site];
-    uint64_t m = (uint64_t)1 << (b & 63);
-    s->mark[b >> 6] &= ~m;
-    if (some) s->some[b >> 6] |= m; else s->some[b >> 6] &= ~m;
-    s->redo++;
-}
-/* The first marked block from b on, or end */
-static int64_t vu_kp_stale(int64_t w, int site, int64_t b, int64_t end) {
-    vu_kp_site *s = &VU_KP(w)->s[site];
-    while (b < end) {
-        uint64_t x = s->mark[b >> 6] >> (b & 63);
-        if (x) { b += __builtin_ctzll(x); return b < end ? b : end; }
-        b = (b | 63) + 1;
-    }
-    return end;
-}
-static inline void vu_kp_put(int64_t w, int site, int64_t b, int64_t v, uint64_t most) {
-    vu_kp_site *s = &VU_KP(w)->s[site];
-    s->val[b] = v;
-    if (most > s->most) s->most = most;
-    s->mark[b >> 6] &= ~((uint64_t)1 << (b & 63));
-    s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));
-    s->redo++;
-}
-/* Adds the sums of blocks b0..b1 and rest to *acc: false, and *acc as it was, unless the sum can't
-   overflow in any order (n values, none larger than the largest seen) */
-static bool vu_kp_sum(int64_t w, int site, int64_t b0, int64_t b1, int64_t n, uint64_t most, int64_t rest, int64_t *acc) {
-    vu_kp_site *s = &VU_KP(w)->s[site];
-    if (s->most > most) most = s->most;
-    const int64_t lim = (int64_t)1 << 62;
-    if (n > 0 && most > (uint64_t)(lim / n)) return false;
-    if (*acc > lim || *acc < -lim) return false;
-    int64_t t = rest;
-    for (int64_t b = b0; b < b1; ) {
-        if (!(b & 63) && b + 64 <= b1) {
-            int64_t g = b >> 6;
-            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {
-                int64_t u = 0;
-                for (int64_t i = b; i < b + 64; i++) u += s->val[i];
-                s->up[g] = u;
-                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);
-            }
-            t += s->up[g]; b += 64;
-        } else t += s->val[b++];
-    }
-    *acc += t;
-    return true;
-}
-/* The first block of b0..b1 with the greatest (or least) value */
-static int64_t vu_kp_best(int64_t w, int site, int64_t b0, int64_t b1, bool more) {
-    vu_kp_site *s = &VU_KP(w)->s[site];
-    int64_t at = b0, v = s->val[b0];
-    for (int64_t b = b0; b < b1; ) {
-        if (!(b & 63) && b + 64 <= b1) {
-            int64_t g = b >> 6;
-            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {
-                int64_t u = s->val[b];
-                for (int64_t i = b + 1; i < b + 64; i++) if (more ? s->val[i] > u : s->val[i] < u) u = s->val[i];
-                s->up[g] = u;
-                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);
-            }
-            if (!(more ? s->up[g] > v : s->up[g] < v)) { b += 64; continue; }
-            for (int64_t i = b; i < b + 64; i++) if (more ? s->val[i] > v : s->val[i] < v) { v = s->val[i]; at = i; }
-            b += 64;
-        } else { if (more ? s->val[b] > v : s->val[b] < v) { v = s->val[b]; at = b; } b++; }
-    }
-    return at;
-}
 /* Paths often share a leading directory or an extension. If even the byte
    buckets have scanned eight list lengths for longer queries, hash up to
    32 bytes of the next query's prefix or suffix. Keep the byte buckets for
@@ -13393,6 +13164,236 @@ static bool vu_parse_float_at(const vu_str *s, int64_t a, int64_t b, double *out
     return vu_parse_float(&view, out, err);
 }
 
+/* Scans kept between calls (c4e_keep.vu): what a loop over the whole of a list in a struct's field found
+   in each block of 64 elements, so that the next time it computes only the blocks stored into since.
+   The struct's hidden word for the list is 0 or twice the elements its scans have read (even), until
+   that has paid for a table, then the table's address plus 1. A table has a place for each scan of the list.
+   For each: a bit a block for "stored into since", one for "something passes the test", and for a sum
+   or a best value 8 bytes a block and 8 for each 64 blocks (up). So a scan that keeps values takes an
+   eighth of a byte an element, and one that only skips 1/256.
+   Blocks from nb on were never computed, or lie past a point the list was pushed to from.
+   A scan that finds more than a quarter of its blocks marked gives its table back and stays off while
+   scans read 64 times the length, twice that the next time, and so on: a list that changes all over
+   costs one more pass in 64, then in 128. */
+typedef struct {
+    uint64_t *mark, *some, *upok;
+    int64_t *val, *up;
+    int64_t nb, cap, rest, seen, redo, key[3];
+    uint64_t most;            /* no value kept is larger, sign aside */
+    uint32_t epoch, good;
+    uint8_t on, built, strikes;
+} vu_kp_site;
+/* live: some scan has blocks to mark. Not once every block is to be computed again anyway, so the stores
+   of a list that changes all over test one word */
+typedef struct { int64_t stores, len, n, live; vu_kp_site s[]; } vu_kp;
+#define VU_KP(w) ((vu_kp *)(uintptr_t)((w) & ~(int64_t)1))
+static inline int64_t vu_kp_add(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_add_overflow(a, b, &r); return r; }
+static inline int64_t vu_kp_sub(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_sub_overflow(a, b, &r); return r; }
+static inline int64_t vu_kp_mul(int64_t a, int64_t b, bool *bad) { int64_t r; *bad |= __builtin_mul_overflow(a, b, &r); return r; }
+static void vu_kp_off(vu_kp_site *s) {
+    free(s->mark); free(s->val);
+    s->mark = s->some = s->upok = NULL; s->val = s->up = NULL;
+    s->nb = s->cap = 0; s->on = 0; s->built = 0; s->epoch++;
+}
+static __attribute__((noinline)) void vu_kp_drop(int64_t w) {
+    if (!(w & 1)) return;
+    vu_kp *k = VU_KP(w);
+    for (int i = 0; i < k->n; i++) vu_kp_off(&k->s[i]);
+    free(k);
+}
+static __attribute__((noinline)) void vu_kp_all(int64_t w) {
+    vu_kp *k = VU_KP(w);
+    k->stores = 0; k->live = 0;
+    for (int i = 0; i < k->n; i++) { k->s[i].nb = 0; k->s[i].most = 0; }
+}
+static __attribute__((noinline)) void vu_kp_from(int64_t w, int64_t len) {
+    vu_kp *k = VU_KP(w);
+    for (int i = 0; i < k->n; i++) if (k->s[i].nb > len >> 6) k->s[i].nb = len >> 6;
+}
+static inline void vu_kp_mark(vu_kp_site *s, int64_t b) {
+    if (b >= s->nb) return;
+    s->mark[b >> 6] |= (uint64_t)1 << (b & 63);
+    if (s->up) s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));
+}
+static __attribute__((noinline)) void vu_kp_at_(int64_t w, int64_t i) {
+    vu_kp *k = VU_KP(w);
+    /* (more stores than elements/16 since the last scan: it's as well to start over) */
+    if (++k->stores > (k->len >> 4) + 1024) { vu_kp_all(w); return; }
+    for (int j = 0; j < k->n; j++) vu_kp_mark(&k->s[j], i >> 6);
+}
+static inline void vu_kp_at(int64_t w, int64_t i) { if (VU_KP(w)->live) vu_kp_at_(w, i); }
+static __attribute__((noinline)) void vu_kp_range(int64_t w, int64_t a, int64_t b) {
+    vu_kp *k = VU_KP(w);
+    if (a < 0) a = 0;
+    if (a >= b) return;
+    for (int j = 0; j < k->n; j++) {
+        vu_kp_site *s = &k->s[j];
+        for (int64_t x = a >> 6; x <= (b - 1) >> 6 && x < s->nb; x++) vu_kp_mark(s, x);
+    }
+}
+#ifndef VU_ONE_THREAD
+/* (only the first thread that scans enough keeps anything: a loop on several threads may read the same
+   struct on all of them. The others go by nothing in the word, so they don't read it either; a store
+   is made by whoever holds the struct alone) */
+VU_G uintptr_t vu_kp_owner;
+VU_G VU_TL char vu_kp_me;
+static bool vu_kp_mine(void) {
+    uintptr_t me = (uintptr_t)&vu_kp_me, o = __atomic_load_n(&vu_kp_owner, __ATOMIC_ACQUIRE);
+    if (o == me) return true;
+    return !o && __atomic_compare_exchange_n(&vu_kp_owner, &o, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#endif
+static void vu_kp_room(vu_kp_site *s, int64_t nb, bool vals) {
+    int64_t c = s->cap ? s->cap : 64;
+    while (c < nb) c *= 2;
+    int64_t w = (c >> 6) + 1, u = (c >> 12) + 1, ow = (s->cap >> 6) + 1, ou = (s->cap >> 12) + 1;
+    uint64_t *m = (uint64_t *)calloc((size_t)(2 * w + u), 8);
+    int64_t *v = vals ? (int64_t *)calloc((size_t)(c + w), 8) : NULL;
+    if (!m || (vals && !v)) vu_oom();
+    if (s->cap) {
+        memcpy(m, s->mark, (size_t)ow * 8); memcpy(m + w, s->some, (size_t)ow * 8); memcpy(m + 2 * w, s->upok, (size_t)ou * 8);
+        if (vals) { memcpy(v, s->val, (size_t)s->cap * 8); memcpy(v + c, s->up, (size_t)ow * 8); }
+        free(s->mark); free(s->val);
+    }
+    s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = vals ? v + c : NULL; s->cap = c;
+}
+static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int sites, int vals, int64_t len, int64_t span, int64_t k0, int64_t k1, int64_t k2, uint32_t *epoch) {
+#ifndef VU_ONE_THREAD
+    if (!vu_kp_mine()) return false;
+#endif
+    if (!(*word & 1)) {
+        *word += 2 * span;
+        if (*word < 2 * (4 * len + 8192)) return false;
+        vu_kp *n = (vu_kp *)calloc(1, sizeof *n + (size_t)sites * sizeof(vu_kp_site));
+        if (!n) vu_oom();
+        n->n = sites;
+        for (int i = 0; i < sites; i++) if (i != site) n->s[i].rest = 2 * len;
+        *word = (int64_t)(uintptr_t)n | 1;
+    }
+    vu_kp *k = VU_KP(*word);
+    vu_kp_site *s = &k->s[site];
+    k->stores = 0; k->len = len;
+    if (!s->on) {
+        if ((s->rest -= span) > 0) return false;
+        s->on = 1;
+    } else if (s->built) {
+        if (s->redo * 4 > s->seen) {
+            s->rest = span > INT64_MAX >> 24 ? INT64_MAX : span * ((int64_t)64 << (s->strikes < 16 ? s->strikes : 16));
+            s->strikes++; s->good = 0;
+            vu_kp_off(s);
+            k->live = 0;
+            for (int i = 0; i < k->n; i++) k->live |= k->s[i].nb > 0;
+            return false;
+        }
+        if (++s->good == 256) { s->strikes = 0; s->good = 0; }
+    }
+    if (s->on && s->cap) s->built = 1;
+    if (s->key[0] != k0 || s->key[1] != k1 || s->key[2] != k2) { s->nb = 0; s->most = 0; s->epoch++; s->key[0] = k0; s->key[1] = k1; s->key[2] = k2; }
+    int64_t nb = len >> 6;
+    if (nb > s->cap) vu_kp_room(s, nb, vals);
+    for (int64_t b = s->nb; b < nb; ) {
+        if (!(b & 63) && b + 64 <= nb) { s->mark[b >> 6] = ~(uint64_t)0; b += 64; }
+        else { s->mark[b >> 6] |= (uint64_t)1 << (b & 63); b++; }
+    }
+    if (vals && s->nb < nb) for (int64_t b = s->nb >> 6; b <= (nb - 1) >> 6; b++) s->upok[b >> 6] &= ~((uint64_t)1 << (b & 63));
+    if (s->nb < nb) s->nb = nb;
+    s->seen = span >> 6; s->redo = 0; k->live = 1;
+    *epoch = s->epoch;
+    return true;
+}
+/* The table a scan began with, or NULL: its body may have replaced the struct, or run the scan again
+   with other values. The blocks left are then gone over as written. */
+static inline vu_kp_site *vu_kp_now(int64_t w, int site, uint32_t epoch) {
+    if (!(w & 1)) return NULL;
+    vu_kp_site *s = &VU_KP(w)->s[site];
+    return s->on && s->epoch == epoch ? s : NULL;
+}
+/* The first block from b on that may have something in it, or end */
+static int64_t vu_kp_next(int64_t w, int site, uint32_t epoch, int64_t b, int64_t end) {
+    vu_kp_site *s = vu_kp_now(w, site, epoch);
+    if (!s) return b;
+    while (b < end) {
+        if (b >= s->nb) return b;
+        uint64_t x = (s->mark[b >> 6] | s->some[b >> 6]) >> (b & 63);
+        if (x) { b += __builtin_ctzll(x); return b < end ? b : end; }
+        b = (b | 63) + 1;
+    }
+    return end;
+}
+static inline bool vu_kp_dirty(int64_t w, int site, uint32_t epoch, int64_t b) {
+    vu_kp_site *s = vu_kp_now(w, site, epoch);
+    return s && b < s->nb && (s->mark[b >> 6] >> (b & 63) & 1);
+}
+static inline void vu_kp_set(int64_t w, int site, int64_t b, bool some) {
+    vu_kp_site *s = &VU_KP(w)->s[site];
+    uint64_t m = (uint64_t)1 << (b & 63);
+    s->mark[b >> 6] &= ~m;
+    if (some) s->some[b >> 6] |= m; else s->some[b >> 6] &= ~m;
+    s->redo++;
+}
+/* The first marked block from b on, or end */
+static int64_t vu_kp_stale(int64_t w, int site, int64_t b, int64_t end) {
+    vu_kp_site *s = &VU_KP(w)->s[site];
+    while (b < end) {
+        uint64_t x = s->mark[b >> 6] >> (b & 63);
+        if (x) { b += __builtin_ctzll(x); return b < end ? b : end; }
+        b = (b | 63) + 1;
+    }
+    return end;
+}
+static inline void vu_kp_put(int64_t w, int site, int64_t b, int64_t v, uint64_t most) {
+    vu_kp_site *s = &VU_KP(w)->s[site];
+    s->val[b] = v;
+    if (most > s->most) s->most = most;
+    s->mark[b >> 6] &= ~((uint64_t)1 << (b & 63));
+    s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));
+    s->redo++;
+}
+/* Adds the sums of blocks b0..b1 and rest to *acc: false, and *acc as it was, unless the sum can't
+   overflow in any order (n values, none larger than the largest seen) */
+static bool vu_kp_sum(int64_t w, int site, int64_t b0, int64_t b1, int64_t n, uint64_t most, int64_t rest, int64_t *acc) {
+    vu_kp_site *s = &VU_KP(w)->s[site];
+    if (s->most > most) most = s->most;
+    const int64_t lim = (int64_t)1 << 62;
+    if (n > 0 && most > (uint64_t)(lim / n)) return false;
+    if (*acc > lim || *acc < -lim) return false;
+    int64_t t = rest;
+    for (int64_t b = b0; b < b1; ) {
+        if (!(b & 63) && b + 64 <= b1) {
+            int64_t g = b >> 6;
+            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {
+                int64_t u = 0;
+                for (int64_t i = b; i < b + 64; i++) u += s->val[i];
+                s->up[g] = u;
+                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);
+            }
+            t += s->up[g]; b += 64;
+        } else t += s->val[b++];
+    }
+    *acc += t;
+    return true;
+}
+/* The first block of b0..b1 with the greatest (or least) value */
+static int64_t vu_kp_best(int64_t w, int site, int64_t b0, int64_t b1, bool more) {
+    vu_kp_site *s = &VU_KP(w)->s[site];
+    int64_t at = b0, v = s->val[b0];
+    for (int64_t b = b0; b < b1; ) {
+        if (!(b & 63) && b + 64 <= b1) {
+            int64_t g = b >> 6;
+            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {
+                int64_t u = s->val[b];
+                for (int64_t i = b + 1; i < b + 64; i++) if (more ? s->val[i] > u : s->val[i] < u) u = s->val[i];
+                s->up[g] = u;
+                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);
+            }
+            if (!(more ? s->up[g] > v : s->up[g] < v)) { b += 64; continue; }
+            for (int64_t i = b; i < b + 64; i++) if (more ? s->val[i] > v : s->val[i] < v) { v = s->val[i]; at = i; }
+            b += 64;
+        } else { if (more ? s->val[b] > v : s->val[b] < v) { v = s->val[b]; at = b; } b++; }
+    }
+    return at;
+}
+
 #define VU_JWORDS 1
 static inline const char *vu_intern_literal(const uint8_t *p, int64_t n) { switch (n*17 + p[0]*3 + p[n-1]) { case 386: if (n == 3 && !memcmp(p, "Int", 3)) return "Int"; if (n == 2 && !memcmp(p, "Os", 2)) return "Os"; break; case 411: if (n == 5 && !memcmp(p, "Float", 5)) return "Float"; break; case 374: if (n == 4 && !memcmp(p, "Bool", 4)) return "Bool"; break; case 367: if (n == 4 && !memcmp(p, "Byte", 4)) return "Byte"; break; case 414: if (n == 3 && !memcmp(p, "Str", 3)) return "Str"; break; case 416: if (n == 3 && !memcmp(p, "Set", 3)) return "Set"; break; case 426: if (n == 4 && !memcmp(p, "Void", 4)) return "Void"; break; case 189: if (n == 1 && !memcmp(p, "+", 1)) return "+"; break; case 197: if (n == 1 && !memcmp(p, "-", 1)) return "-"; if (n == 2 && !memcmp(p, "*%", 2)) return "*%"; break; case 185: if (n == 1 && !memcmp(p, "*", 1)) return "*"; break; case 205: if (n == 1 && !memcmp(p, "/", 1)) return "/"; break; case 165: if (n == 1 && !memcmp(p, "%", 1)) return "%"; break; case 442: if (n == 3 && !memcmp(p, "add", 3)) return "add"; if (n == 3 && !memcmp(p, "and", 3)) return "and"; break; case 494: if (n == 3 && !memcmp(p, "sub", 3)) return "sub"; if (n == 3 && !memcmp(p, "own", 3)) return "own"; if (n == 5 && !memcmp(p, "bytes", 5)) return "bytes"; break; case 484: if (n == 3 && !memcmp(p, "neg", 3)) return "neg"; if (n == 4 && !memcmp(p, "dlet", 4)) return "dlet"; if (n == 3 && !memcmp(p, "ord", 3)) return "ord"; break; case 486: if (n == 3 && !memcmp(p, "mul", 3)) return "mul"; if (n == 5 && !memcmp(p, "break", 5)) return "break"; if (n == 5 && !memcmp(p, "block", 5)) return "block"; if (n == 3 && !memcmp(p, "ifx", 3)) return "ifx"; break; case 469: if (n == 3 && !memcmp(p, "div", 3)) return "div"; break; case 450: if (n == 2 && !memcmp(p, "eq", 2)) return "eq"; if (n == 2 && !memcmp(p, "fn", 2)) return "fn"; break; case 187: if (n == 3 && !memcmp(p, "\"\"\"", 3)) return "\"\"\""; break; case 451: if (n == 2 && !memcmp(p, "if", 2)) return "if"; if (n == 6 && !memcmp(p, "Shared", 6)) return "Shared"; if (n == 3 && !memcmp(p, "arm", 3)) return "arm"; break; case 459: if (n == 2 && !memcmp(p, "in", 2)) return "in"; break; case 449: if (n == 2 && !memcmp(p, "by", 2)) return "by"; break; case 481: if (n == 2 && !memcmp(p, "or", 2)) return "or"; if (n == 1 && !memcmp(p, "t", 1)) return "t"; break; case 491: if (n == 3 && !memcmp(p, "let", 3)) return "let"; if (n == 5 && !memcmp(p, "field", 5)) return "field"; if (n == 3 && !memcmp(p, "lit", 3)) return "lit"; break; case 519: if (n == 3 && !memcmp(p, "var", 3)) return "var"; break; case 471: if (n == 3 && !memcmp(p, "for", 3)) return "for"; break; case 497: if (n == 3 && !memcmp(p, "not", 3)) return "not"; if (n == 5 && !memcmp(p, "codes", 5)) return "codes"; break; case 489: if (n == 3 && !memcmp(p, "nil", 3)) return "nil"; if (n == 4 && !memcmp(p, "gapp", 4)) return "gapp"; break; case 517: if (n == 4 && !memcmp(p, "type", 4)) return "type"; if (n == 4 && !memcmp(p, "true", 4)) return "true"; if (n == 1 && !memcmp(p, "}", 1)) return "}"; break; case 473: if (n == 4 && !memcmp(p, "elif", 4)) return "elif"; if (n == 4 && !memcmp(p, "call", 4)) return "call"; if (n == 1 && !memcmp(p, "r", 1)) return "r"; break; case 472: if (n == 4 && !memcmp(p, "else", 4)) return "else"; break; case 482: if (n == 4 && !memcmp(p, "fail", 4)) return "fail"; if (n == 3 && !memcmp(p, "int", 3)) return "int"; break; case 498: if (n == 5 && !memcmp(p, "const", 5)) return "const"; if (n == 3 && !memcmp(p, "max", 3)) return "max"; if (n == 5 && !memcmp(p, "count", 5)) return "count"; break; case 543: if (n == 5 && !memcmp(p, "while", 5)) return "while"; if (n == 8 && !memcmp(p, "endswith", 8)) return "endswith"; if (n == 5 && !memcmp(p, "write", 5)) return "write"; break; case 492: if (n == 5 && !memcmp(p, "false", 5)) return "false"; break; case 516: if (n == 5 && !memcmp(p, "match", 5)) return "match"; break; case 554: if (n == 6 && !memcmp(p, "return", 6)) return "return"; if (n == 4 && !memcmp(p, "~nil", 4)) return "~nil"; if (n == 10 && !memcmp(p, "parred__s0", 10)) return "parred__s0"; break; case 565: if (n == 6 && !memcmp(p, "throws", 6)) return "throws"; if (n == 8 && !memcmp(p, "is_lower", 8)) return "is_lower"; if (n == 8 && !memcmp(p, "is_upper", 8)) return "is_upper"; break; case 534: if (n == 8 && !memcmp(p, "continue", 8)) return "continue"; break; case 479: if (n == 2 && !memcmp(p, "op", 2)) return "op"; if (n == 4 && !memcmp(p, "char", 4)) return "char"; break; case 201: if (n == 1 && !memcmp(p, ".", 1)) return "."; break; case 499: if (n == 4 && !memcmp(p, "name", 4)) return "name"; break; case 501: if (n == 3 && !memcmp(p, "par", 3)) return "par"; if (n == 5 && !memcmp(p, "iface", 5)) return "iface"; if (n == 6 && !memcmp(p, "sha256", 6)) return "sha256"; break; case 604: if (n == 9 && !memcmp(p, "unordered", 9)) return "unordered"; break; case 344: if (n == 2 && !memcmp(p, "NL", 2)) return "NL"; break; case 405: if (n == 6 && !memcmp(p, "INDENT", 6)) return "INDENT"; break; case 390: if (n == 6 && !memcmp(p, "DEDENT", 6)) return "DEDENT"; break; case 249: if (n == 1 && !memcmp(p, ":", 1)) return ":"; break; case 397: if (n == 4 && !memcmp(p, "SKIP", 4)) return "SKIP"; if (n == 1 && !memcmp(p, "_", 1)) return "_"; break; case 328: if (n == 3 && !memcmp(p, "EOF", 3)) return "EOF"; break; case 474: if (n == 2 && !memcmp(p, "kw", 2)) return "kw"; if (n == 4 && !memcmp(p, "find", 4)) return "find"; if (n == 4 && !memcmp(p, "args", 4)) return "args"; break; case 530: if (n == 5 && !memcmp(p, "param", 5)) return "param"; break; case 379: if (n == 4 && !memcmp(p, "Chan", 4)) return "Chan"; if (n == 4 && !memcmp(p, "Conn", 4)) return "Conn"; break; case 510: if (n == 3 && !memcmp(p, "str", 3)) return "str"; break; case 528: if (n == 5 && !memcmp(p, "range", 5)) return "range"; break; case 475: if (n == 4 && !memcmp(p, "each", 4)) return "each"; if (n == 4 && !memcmp(p, "chan", 4)) return "chan"; break; case 508: if (n == 4 && !memcmp(p, "list", 4)) return "list"; if (n == 4 && !memcmp(p, "push", 4)) return "push"; if (n == 3 && !memcmp(p, "res", 3)) return "res"; break; case 563: if (n == 6 && !memcmp(p, "select", 6)) return "select"; if (n == 5 && !memcmp(p, "~void", 5)) return "~void"; if (n == 6 && !memcmp(p, "struct", 6)) return "struct"; break; case 522: if (n == 4 && !memcmp(p, "sarm", 4)) return "sarm"; if (n == 4 && !memcmp(p, "void", 4)) return "void"; break; case 520: if (n == 3 && !memcmp(p, "try", 3)) return "try"; if (n == 5 && !memcmp(p, "index", 5)) return "index"; if (n == 5 && !memcmp(p, "panic", 5)) return "panic"; break; case 269: if (n == 2 && !memcmp(p, "?.", 2)) return "?."; break; case 523: if (n == 6 && !memcmp(p, "lambda", 6)) return "lambda"; if (n == 5 && !memcmp(p, "lower", 5)) return "lower"; break; case 524: if (n == 6 && !memcmp(p, "fnstmt", 6)) return "fnstmt"; break; case 540: if (n == 5 && !memcmp(p, "spawn", 5)) return "spawn"; break; case 536: if (n == 6 && !memcmp(p, "orelse", 6)) return "orelse"; break; case 503: if (n == 6 && !memcmp(p, "assign", 6)) return "assign"; break; case 224: if (n == 2 && !memcmp(p, "+=", 2)) return "+="; break; case 230: if (n == 2 && !memcmp(p, "-=", 2)) return "-="; break; case 550: if (n == 6 && !memcmp(p, "parmap", 6)) return "parmap"; if (n == 5 && !memcmp(p, "upper", 5)) return "upper"; if (n == 19 && !memcmp(p, "9223372036854775808", 19)) return "9223372036854775808"; break; case 555: if (n == 8 && !memcmp(p, "exprstmt", 8)) return "exprstmt"; break; case 455: if (n == 3 && !memcmp(p, "bin", 3)) return "bin"; break; case 495: if (n == 2 && !memcmp(p, "un", 2)) return "un"; if (n == 3 && !memcmp(p, "ref", 3)) return "ref"; break; case 488: if (n == 3 && !memcmp(p, "min", 3)) return "min"; break; case 457: if (n == 3 && !memcmp(p, "abs", 3)) return "abs"; if (n == 1 && !memcmp(p, "n", 1)) return "n"; break; case 445: if (n == 3 && !memcmp(p, "arg", 3)) return "arg"; break; case 529: if (n == 4 && !memcmp(p, "sqrt", 4)) return "sqrt"; break; case 454: if (n == 3 && !memcmp(p, "fma", 3)) return "fma"; break; case 532: if (n == 4 && !memcmp(p, "text", 4)) return "text"; break; case 507: if (n == 5 && !memcmp(p, "float", 5)) return "float"; break; case 463: if (n == 4 && !memcmp(p, "byte", 4)) return "byte"; break; case 462: if (n == 3 && !memcmp(p, "chr", 3)) return "chr"; if (n == 4 && !memcmp(p, "sha1", 4)) return "sha1"; break; case 261: if (n == 1 && !memcmp(p, "=", 1)) return "="; break; case 485: if (n == 3 && !memcmp(p, "len", 3)) return "len"; if (n == 3 && !memcmp(p, "lfn", 3)) return "lfn"; break; case 542: if (n == 5 && !memcmp(p, "strip", 5)) return "strip"; break; case 538: if (n == 6 && !memcmp(p, "lstrip", 6)) return "lstrip"; break; case 556: if (n == 6 && !memcmp(p, "rstrip", 6)) return "rstrip"; break; case 546: if (n == 5 && !memcmp(p, "split", 5)) return "split"; break; case 527: if (n == 5 && !memcmp(p, "rfind", 5)) return "rfind"; break; case 619: if (n == 10 && !memcmp(p, "startswith", 10)) return "startswith"; break; case 562: if (n == 7 && !memcmp(p, "replace", 7)) return "replace"; if (n == 4 && !memcmp(p, "~set", 4)) return "~set"; break; case 483: if (n == 3 && !memcmp(p, "hex", 3)) return "hex"; break; case 496: if (n == 4 && !memcmp(p, "join", 4)) return "join"; if (n == 5 && !memcmp(p, "compr", 5)) return "compr"; break; case 583: if (n == 10 && !memcmp(p, "char_count", 10)) return "char_count"; if (n == 7 && !memcmp(p, "timeout", 7)) return "timeout"; break; case 560: if (n == 8 && !memcmp(p, "is_alnum", 8)) return "is_alnum"; break; case 548: if (n == 8 && !memcmp(p, "is_alpha", 8)) return "is_alpha"; break; case 593: if (n == 10 && !memcmp(p, "is_decimal", 10)) return "is_decimal"; break; case 567: if (n == 8 && !memcmp(p, "is_digit", 8)) return "is_digit"; break; case 552: if (n == 8 && !memcmp(p, "is_space", 8)) return "is_space"; break; case 476: if (n == 3 && !memcmp(p, "get", 3)) return "get"; break; case 504: if (n == 4 && !memcmp(p, "keys", 4)) return "keys"; break; case 571: if (n == 6 && !memcmp(p, "values", 6)) return "values"; break; case 250: if (n == 3 && !memcmp(p, "..=", 3)) return "..="; break; case 413: if (n == 1 && !memcmp(p, "c", 1)) return "c"; break; case 381: if (n == 1 && !memcmp(p, "[", 1)) return "["; break; case 177: if (n == 1 && !memcmp(p, "(", 1)) return "("; break; case 509: if (n == 1 && !memcmp(p, "{", 1)) return "{"; if (n == 6 && !memcmp(p, "assert", 6)) return "assert"; break; case 389: if (n == 1 && !memcmp(p, "]", 1)) return "]"; break; case 181: if (n == 1 && !memcmp(p, ")", 1)) return ")"; break; case 221: if (n == 2 && !memcmp(p, "*=", 2)) return "*="; break; case 236: if (n == 2 && !memcmp(p, "/=", 2)) return "/="; break; case 206: if (n == 2 && !memcmp(p, "%=", 2)) return "%="; if (n == 2 && !memcmp(p, "-%", 2)) return "-%"; break; case 209: if (n == 2 && !memcmp(p, "&=", 2)) return "&="; if (n == 1 && !memcmp(p, "0", 1)) return "0"; break; case 467: if (n == 2 && !memcmp(p, "|=", 2)) return "|="; break; case 377: if (n == 2 && !memcmp(p, "^=", 2)) return "^="; break; case 241: if (n == 3 && !memcmp(p, "+%=", 3)) return "+%="; break; case 247: if (n == 3 && !memcmp(p, "-%=", 3)) return "-%="; break; case 238: if (n == 3 && !memcmp(p, "*%=", 3)) return "*%="; break; case 315: if (n == 4 && !memcmp(p, ">>>=", 4)) return ">>>="; break; case 278: if (n == 2 && !memcmp(p, "==", 2)) return "=="; break; case 194: if (n == 2 && !memcmp(p, "!=", 2)) return "!="; break; case 257: if (n == 1 && !memcmp(p, "<", 1)) return "<"; break; case 265: if (n == 1 && !memcmp(p, ">", 1)) return ">"; break; case 275: if (n == 2 && !memcmp(p, "<=", 2)) return "<="; break; case 281: if (n == 2 && !memcmp(p, ">=", 2)) return ">="; break; case 274: if (n == 2 && !memcmp(p, "<<", 2)) return "<<"; break; case 282: if (n == 2 && !memcmp(p, ">>", 2)) return ">>"; break; case 299: if (n == 3 && !memcmp(p, ">>>", 3)) return ">>>"; break; case 200: if (n == 2 && !memcmp(p, "+%", 2)) return "+%"; break; case 169: if (n == 1 && !memcmp(p, "&", 1)) return "&"; break; case 569: if (n == 9 && !memcmp(p, "from_json", 9)) return "from_json"; break; case 298: if (n == 2 && !memcmp(p, "0x", 2)) return "0x"; break; case 266: if (n == 2 && !memcmp(p, "0X", 2)) return "0X"; break; case 385: if (n == 1 && !memcmp(p, "\\", 1)) return "\\"; break; case 173: if (n == 1 && !memcmp(p, "'", 1)) return "'"; break; case 153: if (n == 1 && !memcmp(p, "\"", 1)) return "\""; break; case 359: if (n == 2 && !memcmp(p, "Fs", 2)) return "Fs"; break; case 401: if (n == 3 && !memcmp(p, "Net", 3)) return "Net"; break; case 366: if (n == 3 && !memcmp(p, "Ffi", 3)) return "Ffi"; break; case 478: if (n == 8 && !memcmp(p, "Listener", 8)) return "Listener"; break; case 460: if (n == 3 && !memcmp(p, "cap", 3)) return "cap"; break; case 480: if (n == 4 && !memcmp(p, "enum", 4)) return "enum"; break; case 500: if (n == 3 && !memcmp(p, "opt", 3)) return "opt"; break; case 470: if (n == 4 && !memcmp(p, "bool", 4)) return "bool"; if (n == 3 && !memcmp(p, "ext", 3)) return "ext"; break; case 547: if (n == 6 && !memcmp(p, "shared", 6)) return "shared"; if (n == 6 && !memcmp(p, "sorted", 6)) return "sorted"; break; case 506: if (n == 4 && !memcmp(p, "memo", 4)) return "memo"; break; case 525: if (n == 4 && !memcmp(p, "smap", 4)) return "smap"; if (n == 4 && !memcmp(p, "swap", 4)) return "swap"; break; case 490: if (n == 3 && !memcmp(p, "map", 3)) return "map"; break; case 354: if (n == 5 && !memcmp(p, "Int32", 5)) return "Int32"; break; case 419: if (n == 4 && !memcmp(p, "Self", 4)) return "Self"; break; case 515: if (n == 5 && !memcmp(p, "named", 5)) return "named"; break; case 531: if (n == 5 && !memcmp(p, "share", 5)) return "share"; break; case 537: if (n == 5 && !memcmp(p, "print", 5)) return "print"; break; case 676: if (n == 15 && !memcmp(p, "float_from_bits", 15)) return "float_from_bits"; break; case 645: if (n == 17 && !memcmp(p, "float_from_bits32", 17)) return "float_from_bits32"; break; case 487: if (n == 4 && !memcmp(p, "exit", 4)) return "exit"; break; case 521: if (n == 6 && !memcmp(p, "eprint", 6)) return "eprint"; break; case 627: if (n == 10 && !memcmp(p, "shared_map", 10)) return "shared_map"; if (n == 11 && !memcmp(p, "parred__nch", 11)) return "parred__nch"; if (n == 11 && !memcmp(p, "parmap__nch", 11)) return "parmap__nch"; break; case 577: if (n == 7 && !memcmp(p, "to_json", 7)) return "to_json"; break; case 707: if (n == 15 && !memcmp(p, "unordered__tree", 15)) return "unordered__tree"; if (n == 15 && !memcmp(p, "parpipe__forget", 15)) return "parpipe__forget"; break; case 633: if (n == 11 && !memcmp(p, "spans__make", 11)) return "spans__make"; break; case 639: if (n == 11 && !memcmp(p, "spans__pack", 11)) return "spans__pack"; break; case 614: if (n == 9 && !memcmp(p, "spans__at", 9)) return "spans__at"; break; case 591: if (n == 8 && !memcmp(p, "spans__n", 8)) return "spans__n"; break; case 609: if (n == 9 && !memcmp(p, "spans__lo", 9)) return "spans__lo"; break; case 603: if (n == 9 && !memcmp(p, "spans__hi", 9)) return "spans__hi"; break; case 695: if (n == 14 && !memcmp(p, "parpipe__empty", 14)) return "parpipe__empty"; break; case 621: if (n == 11 && !memcmp(p, "parmap__lib", 11)) return "parmap__lib"; break; case 651: if (n == 12 && !memcmp(p, "parmap__solo", 12)) return "parmap__solo"; break; case 708: if (n == 16 && !memcmp(p, "parmap__splitend", 16)) return "parmap__splitend"; break; case 706: if (n == 15 && !memcmp(p, "parpipe__passes", 15)) return "parpipe__passes"; break; case 658: if (n == 13 && !memcmp(p, "parpipe__take", 13)) return "parpipe__take"; break; case 669: if (n == 13 && !memcmp(p, "parfind__deep", 13)) return "parfind__deep"; if (n == 13 && !memcmp(p, "parelem__snap", 13)) return "parelem__snap"; break; case 673: if (n == 13 && !memcmp(p, "parfind__past", 13)) return "parfind__past"; break; case 656: if (n == 12 && !memcmp(p, "parfind__hit", 12)) return "parfind__hit"; break; case 664: if (n == 13 && !memcmp(p, "parelem__back", 13)) return "parelem__back"; break; case 617: if (n == 10 && !memcmp(p, "parred__lo", 10)) return "parred__lo"; if (n == 10 && !memcmp(p, "parmap__go", 10)) return "parmap__go"; break; case 655: if (n == 12 && !memcmp(p, "parred__fits", 12)) return "parred__fits"; break; case 640: if (n == 12 && !memcmp(p, "parred__aadd", 12)) return "parred__aadd"; break; case 613: if (n == 10 && !memcmp(p, "parred__ok", 10)) return "parred__ok"; break; case 642: if (n == 11 && !memcmp(p, "parmap__now", 11)) return "parmap__now"; break; case 672: if (n == 13 && !memcmp(p, "parmap__parts", 13)) return "parmap__parts"; break; case 678: if (n == 13 && !memcmp(p, "parmap__empty", 13)) return "parmap__empty"; break; case 650: if (n == 12 && !memcmp(p, "parmap__join", 12)) return "parmap__join"; break; case 667: if (n == 13 && !memcmp(p, "parpipe__join", 13)) return "parpipe__join"; if (n == 13 && !memcmp(p, "parmap__wjoin", 13)) return "parmap__wjoin"; break; case 692: if (n == 15 && !memcmp(p, "parmap__presize", 15)) return "parmap__presize"; break; case 693: if (n == 14 && !memcmp(p, "parmap__window", 14)) return "parmap__window"; break; case 553: if (n == 11 && !memcmp(p, "hmac_sha256", 11)) return "hmac_sha256"; break; case 611: if (n == 13 && !memcmp(p, "pbkdf2_sha256", 13)) return "pbkdf2_sha256"; break; } return NULL; }
 /* JSON for to_json and from_json: string escaping for the encoder, and the decoder's scanner. The
@@ -16835,9 +16836,9 @@ VU_FN void fn_byte_span_calls(T_Node *restrict v_n, M3_StrInt *restrict v_candid
 VU_FN VU_CLONE int64_t fn_tree_leaves(T_G *restrict v_g, T_Node *restrict v_node, vu_str *restrict v_name);
 VU_FN vu_str fn_tree_rewrite(vu_str *restrict v_text, vu_str *restrict v_access, vu_str *restrict v_called, vu_str *restrict v_child);
 VU_FN VU_CLONE void fn_tree_entries(T_G *restrict v_g, L_S_Node *restrict v_items);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1617, bool _t1622, uint64_t _t1624, uint64_t _t1625);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_1(T_G *restrict v_g, L_Str v_vcs, int64_t _t1618, bool _t1623, uint64_t _t1625, uint64_t _t1626);
 VU_FN void fn_vu_par_build_c_1_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
-VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1633, bool _t1638, uint64_t _t1640, uint64_t _t1641);
+VU_FN VU_CLONE_NI void fn_vu_par_build_c_2(T_G *restrict v_g, L_Str v_vcs, int64_t _t1634, bool _t1639, uint64_t _t1641, uint64_t _t1642);
 VU_FN void fn_vu_par_build_c_2_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi);
 VU_FN VU_CLONE L_Str fn_build_c(T_G *restrict v_g, L_S_Node *restrict v_items, L_Str *restrict v_consts);
 VU_FN vu_str fn_dir_of(vu_str *restrict v_path);
@@ -17346,6 +17347,7 @@ VU_FN vu_str fn_rt_crypto(void);
 VU_FN vu_str fn_rt_tasks(void);
 VU_FN vu_str fn_rt_memo(void);
 VU_FN vu_str fn_rt_amemo(void);
+VU_FN vu_str fn_rt_kept(void);
 VU_FN vu_str fn_rt_smap(void);
 VU_FN vu_str fn_rt_json(void);
 VU_FN vu_str fn_rt_ffi(void);
@@ -180371,4 +180373,4 @@ VU_FN L_Str fn_cp_code(T_G *restrict v_g) {
     #line 16981 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1913817299 */
+#include "vuc_seed_tail.h" /* 928430420 */

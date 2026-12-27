@@ -25,7 +25,8 @@
 # A sum's blocks are used only when no order of its additions can overflow; Float sums aren't kept, as
 # their order counts.
 #
-# When it pays is found out as the program runs (vu_kp_begin in rt/runtime.c): nothing is allocated
+# When it pays is found out as the program runs (vu_kp_begin in rt/kept.c, which only a program with
+# a kept scan has in its C): nothing is allocated
 # until scans of a list have read about four times its length, and a scan that finds more than a
 # quarter of its blocks marked is turned off, for longer each time.
 
