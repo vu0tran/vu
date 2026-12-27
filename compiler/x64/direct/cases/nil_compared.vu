@@ -1,0 +1,29 @@
+# Optional lists, maps, structs and numbers compared with nil.
+type R:
+  a: Int
+  xs: [Float]?
+fn obj(s: Str) -> [Float]?:
+  if s == "": return nil
+  return [1.5, 2.0]
+fn has(s: Str) -> Bool: return obj(s) != nil
+fn txt(n: Int) -> Str?:
+  if n > 1: return "t{n}"
+  return nil
+fn rec(n: Int) -> R?:
+  if n > 1: return R(n, obj("" if n == 2 else "x"))
+  return nil
+fn num(n: Int) -> Int?:
+  if n > 1: return n - 2
+  return nil
+fn mp(n: Int) -> {Str: Int}?:
+  if n > 1: return {"a": n}
+  return nil
+fn main():
+  var o = ""
+  for n in 0..4:
+    o += "{txt(n) == nil} {rec(n) != nil} {num(n) == nil} {mp(n) != nil} "
+    if rec(n) != nil and num(n) != nil: o += "both "
+    if r = rec(n): o += "{r.xs == nil} "
+    let t = txt(n)
+    if t != nil: o += "T "
+  print("{has("")} {has("a")} {o}")
