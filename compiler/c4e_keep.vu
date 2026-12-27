@@ -1035,8 +1035,21 @@ fn kp_lendable(it: Node) -> [Int]:
     if p.flag or p.flag2 or p.op != "" or p.kids.len > 0 or not p.ty.startswith("["): continue
     # (another variable of its name inside would be replaced too)
     if kp_sets(it.kids[1], p.name) or kp_has(it.kids[1], ["lambda", "fnstmt", "spawn", "select"]): continue
-    if kp_scans_name(it.kids[1], p.name): out.push(i)
+    if kp_scans_name(it.kids[1], p.name) and kp_uses_ok(it.kids[1], p.name): out.push(i)
   return out
+
+# Every use of list name in e is one that a field can stand in for: gone over, its length, an element,
+# searched with in, or given to a function. (There's no way back once the program is rewritten.)
+fn kp_uses_ok(e: Node, name: Str) -> Bool:
+  if lix_is(e, name): return false
+  for i in 0..e.kids.len:
+    if lix_is(e.kids[i], name):
+      let fine = i == 0 and (e.k == "each" or e.k == "index" or (e.k == "field" and e.name == "len" and e.op == ""))
+      let asked = i == 1 and e.k == "bin" and e.op == "in"
+      if not (fine or asked): return false
+    elif e.k == "call" and i > 0 and e.kids[0].k == "name" and e.kids[i].k == "arg" and e.kids[i].kids.len == 1 and lix_is(e.kids[i].kids[0], name): continue
+    elif not kp_uses_ok(e.kids[i], name): return false
+  return true
 
 fn kp_scans_name(e: Node, name: Str) -> Bool:
   if kp_loopish(e):
