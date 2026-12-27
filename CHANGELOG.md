@@ -17,7 +17,7 @@ To the first finished build, against `git worktree add` (a busy Mac, best of a f
 10 MB against 18.1 s and 159 MB (3.6 s and 19 MB the first time), a Rust project 0.6 s and 0.8 MB against 6.2 s and 135 MB, C with CMake 0.5 s
 against 3.1 s, a Python venv 0.4 s against 3.0 s, a Go project 1.1 s against 1.0 s: that one is slower.
 
-`tree/tests/test.py` has 55 tests; most of them try to make it lose a byte somebody wrote (writers during the clone, kills in the middle, two
+`tree/tests/test.py` has 58 tests; most of them try to make it lose a byte somebody wrote (writers during the clone, kills in the middle, two
 at once, full disks). `done --yes` and `slim --yes` have run on throwaway repositories only.
 CI runs them on macOS and on Ubuntu with btrfs, XFS and ext4. The first Linux runs found that a folder which can't be read to its end was
 passed over there when a worktree was to be removed, and that `target/.env` counted as part of a package and came along.

@@ -107,18 +107,19 @@ fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
   let exists = branch != "" and said[2].ok
   if exists and w.start != "": fail "the branch {branch} exists already: leave --from out to use it as it is, or take another name"
   tick(os, &clock, "names")
-  # The claim: git itself makes sure that nobody else has the name, the branch or the folder.
+  # The claim: git itself makes sure that nobody else has the name, the branch or the folder. The branch comes first and
+  # only if there is none: then it is known to be this call's own, should the folder fail.
+  let fresh = branch != "" and not exists
+  if fresh: sys.git(ffi, source, ["update-ref", "--create-reflog", "-m", "branch: Created from {commit}", "refs/heads/" + branch, commit, ""])?
   var claim = ["worktree", "add", "--no-checkout", "--lock", "--reason", "tree: being made by {sys.own_pid(ffi)}"]
   if w.detach: claim.push("--detach")
-  elif not exists:
-    claim.push("--no-track")
-    claim.push("-b")
-    claim.push(branch + "")
   claim.push(at + "")
-  claim.push(branch + "" if exists else commit + "")
+  claim.push(branch + "" if branch != "" else commit + "")
   match sys.git(ffi, source, claim):
     ok(_): fine_so_far()
-    err(e): fail reason(e) + scarce(ffi, main)
+    err(e):
+      if fresh: sys.ask(ffi, source, ["branch", "-D", branch])   # (git refuses when a folder uses it)
+      fail reason(e) + scarce(ffi, main)
   tick(os, &clock, "git worktree add")
   let tmp = path.join(path.dir(at), ".tree-{sys.own_pid(ffi)}-" + path.base(at))
   match build(ffi, fs, os, r, w, source, at, tmp, "" if exists else commit, &clock):

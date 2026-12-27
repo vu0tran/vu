@@ -511,12 +511,14 @@ static int64_t free_bytes(const vu_str *at) {
     return statvfs(p, &s) ? 0 : (int64_t)s.f_bavail * (int64_t)s.f_frsize;
 }
 static int64_t own_pid(void) { return getpid(); }
+static void nap(int64_t ms) { usleep((useconds_t)(ms * 1000)); }
 /* A hook or an alias of git may have started us: its settings aren't meant for the other folders. And a look at a
    folder where somebody works must not take git's lock there. */
 static void own_git(void) {
     const char *gone[] = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"};
     for (size_t i = 0; i < sizeof gone / sizeof *gone; i++) unsetenv(gone[i]);
     setenv("GIT_OPTIONAL_LOCKS", "0", 1);
+    setenv("LANGUAGE", "en", 1);   // some of what git says is read; only its messages change, not a hook's locale
 }
 
 /* ---- commands ---- */

@@ -18,6 +18,7 @@ extern "disk.c":
   fn processes(ffi: Ffi, files: Bool) -> Str
   fn alive(ffi: Ffi, pid: Int) -> Bool
   fn own_pid(ffi: Ffi) -> Int
+  fn nap(ffi: Ffi, ms: Int)
   fn free_bytes(ffi: Ffi, at: Str) -> Int
   fn own_git(ffi: Ffi)
   fn run_command(ffi: Ffi, argv: Str, input: Str) -> Str throws
@@ -138,7 +139,16 @@ fn run(ffi: Ffi, argv: [Str]) -> Str throws:
   return run_command(ffi, list(argv), "")?
 
 fn git(ffi: Ffi, dir: Str, argv: [Str]) -> Str throws:
-  return run_command(ffi, list(["git", "-C", dir]) + list(argv), "")?
+  let all = list(["git", "-C", dir]) + list(argv)
+  # Another git worktree add writes its entry in several steps, and git gives up on one that is half there, before it has
+  # done anything itself. A moment later it is whole.
+  for _ in 0..40:
+    match run_command(ffi, all, ""):
+      ok(text): return text
+      err(e):
+        if "failed to read" not in e or "/worktrees/" not in e: fail e
+        nap(ffi, 25)
+  return run_command(ffi, all, "")?
 
 fn joined(a: [Str], b: [Str]) -> [Str]:
   var out = [x + "" for x in a]

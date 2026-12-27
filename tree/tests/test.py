@@ -760,6 +760,36 @@ def without_shared_blocks():
     at = TOP / test.now / 'at'; at.mkdir(); r = on_a_disk_that_cannot_share(at); assert "can't share blocks" in tree(r, 'ready', ok=False).stderr; same([n for n in os.listdir(r.parent) if 'ready' in n], [])
 
 
+@test
+def new_when_git_fails_halfway():
+    """git worktree add makes the branch first: when the folder then fails, this call's branch goes, and no other."""
+    r = repo(); git(r, 'branch', 'mine'); put(r / '.git/worktrees', 'in the way'); refs = git(r, 'show-ref'); before = state(r)
+    for a in (['fresh'], ['mine'], ['third', '--from', 'mine']): assert 'worktrees' in tree(r, 'new', *a, ok=False).stderr; same(git(r, 'show-ref'), refs, a)
+    same(state(r), before); same(os.listdir(r.parent), ['app']); os.unlink(r / '.git/worktrees'); clean(new(r, 'fresh')); clean(new(r, 'mine'))
+    refs = git(r, 'show-ref'); tree(r, 'new', 'fresh', '--at', str(r.parent / 'elsewhere'), ok=False); same(git(r, 'show-ref'), refs); assert not (r.parent / 'elsewhere').exists()
+
+
+@test
+def new_when_another_makes_the_branch_first():
+    """Between the look and git's own try somebody makes the same branch, at the same commit: it stays, in any language."""
+    r = repo(); real = shutil.which('git'); own = r.parent / 'bin'; put(own / 'git', f'''#!/bin/sh
+case "$*" in *"update-ref"*) {real} -C {r} branch raced;; esac
+exec {real} "$@"
+'''); os.chmod(own / 'git', 0o755)
+    for language in ({}, {'LC_ALL': 'de_DE.UTF-8', 'LANGUAGE': 'de'}):
+        tree(r, 'new', 'raced', ok=False, env={'PATH': f'{own}:{ENV["PATH"]}', **language}); assert git(r, 'rev-parse', '-q', '--verify', 'refs/heads/raced'), language
+        same(sorted(os.listdir(r.parent)), ['app', 'bin']); git(r, 'branch', '-D', 'raced')
+
+
+@test
+def new_beside_a_half_written_entry():
+    """Another git worktree add is in the middle of its entry: wait for it. One that stays like that is said, nothing is left."""
+    r = repo(); git(r, 'worktree', 'add', '-q', '-b', 'other', str(r.parent / 'other')); half = r / '.git/worktrees/other/commondir'; whole = half.read_text(); half.write_text('')
+    p = subprocess.Popen([TREE, 'new', 'late'], cwd=r, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); time.sleep(0.5); half.write_text(whole)
+    o, e = p.communicate(); same(p.returncode, 0, e); clean(r.parent / 'app-late'); half.write_text('')
+    tree(r, 'new', 'never', ok=False); half.write_text(whole); assert 'never' not in git(r, 'show-ref') + git(r, 'worktree', 'list'); same(sorted(os.listdir(r.parent)), ['app', 'app-late', 'other'])
+
+
 # ---- slow ones ----
 
 def made_disk(name, size, kind):
@@ -790,6 +820,7 @@ def full_disk():
             if o.returncode: break
             clean(at / f'app-n{i}')
         assert o.returncode, 'the disk never got full'; assert 'full' in o.stderr or 'space' in o.stderr or 'free on this disk' in o.stderr, o.stderr; assert not (at / f'app-n{i}').exists(); same(state(r), before); assert f'n{i}' not in git(r, 'branch'); nothing_left(at)
+        same(len(git(r, 'worktree', 'list').splitlines()), i + 1); same([n for n in os.listdir(r / '.git') if n.startswith('tree-')], []); assert f'app-n{i}' not in (os.listdir(r / '.git/worktrees') if (r / '.git/worktrees').exists() else [])
     finally: give_back(at)
 
 
