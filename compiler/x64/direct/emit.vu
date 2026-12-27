@@ -4877,6 +4877,12 @@ fn stmt1(g:Info,var b:B,e:N):
   elif k=="rewind":
     # (a text with storage of its own keeps it; one that was given away needs a new one)
     let slot=argval(g,&b,e.c[0])
+    if e.c[0].t!="Str":
+      call(&b,"Vdxemptied",[slot,"$0" if e.c[0].t.startswith("[") else "$1" if e.c[0].t.startswith("{{Str:") else "$2"])
+      let q=path(g,b,e.c[0],true)
+      kill(&b,q,false)
+      reload(&b,mirrored(b,e.c[0]))
+      return
     let new=newlabel(&b)
     let done=newlabel(&b)
     b.code+=" mov {slot},%rcx\n cmpq $0,16(%rcx)\n jle {new}\n movq $0,8(%rcx)\n{done}:\n"
@@ -7641,6 +7647,7 @@ fn simplify(var g:Info,own:Int):
       mapped(g,&e,&id)
       fanned(g,&e,&id)
       lined(g,&e,&id)
+      gathered(&e,&id)
     g.items[i]=e
   for i in own..g.items.len:
     if g.items[i].k!="fn": continue
@@ -7971,7 +7978,7 @@ fn reused(g:Info,var e:N,var id:Int):
         any=true
         let v=node("name",name,"",kind,x.c[at].c[j],[])
         var again=node("rewind","","","",x.c[at].c[j],[copy_path(v)])
-        if kind!="Str": again=node("exprstmt","","","",x.c[at].c[j],[node("call","","","~void",x,[node("field","truncate","","",x,[copy_path(v)]),node("arg","","","",x,[node("int","","","Int",x,[])])])])
+        if kind!="Str" and kind!="[Str]" and not kind.startswith("{{"): again=node("exprstmt","","","",x.c[at].c[j],[node("call","","","~void",x,[node("field","truncate","","",x,[copy_path(v)]),node("arg","","","",x,[node("int","","","Int",x,[])])])])
         x.c[at].c[j]=again
         for k in j+1..x.c[at].c.len: renamed(&x.c[at].c[k],old,name)
     out.push(x)
@@ -7988,7 +7995,11 @@ fn emptied(g:Info,body:N,j:Int)->Str:
     t=x.ty+"" if x.ty!="" else v.t+""
     if not t.startswith("[") or not t.endswith("]"): return ""
     let of=t[1..t.len-1]+""
-    if not one_word(of) and not (of in g.flat): return ""
+    if not one_word(of) and not (of in g.flat) and of!="Str": return ""
+  elif v.k=="map" and v.c.len==0 and v.o=="":
+    t=x.ty+"" if x.ty!="" else v.t+""
+    if not t.startswith("{{Str: ") and not t.startswith("{{Int: "): return ""
+    if not one_word(t[6..max(6,t.len-1)]): return ""
   if t=="" or x.ty.endswith("?"): return ""
   var grown=false
   for k in j+1..body.c.len:
@@ -8040,6 +8051,14 @@ fn piece_of(var e:N)->[N]:
   return [copy_path(s),copy_path(sep),copy_path(e.c[1])]
 
 fn one_piece(var e:N):
+  # s[a..b] == "text": compared where it is
+  if e.k=="bin" and (e.o=="==" or e.o=="!=") and istext(e.c[1]) and e.c[0].k=="slice" and e.c[0].c.len==3:
+    let c=copy_path(e.c[0])
+    if c.c[0].t=="Str" and (c.c[0].k=="name" or (c.c[0].k=="field" and c.c[0].c[0].k=="name")) and c.c[1].t=="Int" and c.c[2].t=="Int":
+      let is=support_call("dxcutis",[c.c[0],c.c[1],c.c[2],e.c[1]],"Bool",e)
+      let no=e.o=="!="
+      e=node("un","","not","Bool",e,[is]) if no else is
+      return
   if e.k=="bin" and (e.o=="==" or e.o=="!="):
     for i in 0..2:
       if not istext(e.c[1-i]): continue
@@ -8523,6 +8542,62 @@ fn looping(e:N,f:Str,ps:N,moves:[Bool])->N:
   var y=copy_path(e)
   y.c=kids
   return y
+
+# The lists, other than the one gone through, that e reads at element k whatever happens.
+fn reads_at(e:N,k:Str,var out:[N]):
+  if (e.k=="index" or e.k=="uindex") and e.c[1].k=="name" and e.c[1].n==k and e.c[0].t in ["[Int]","[Float]","[Bool]","[Byte]"]:
+    let l=copy_path(e.c[0])
+    if l.k=="name" or (l.k=="field" and l.c[0].k=="name"):
+      var known=false
+      for x in out:
+        if same_tree(x,l): known=true
+      if not known and out.len<2: out.push(l)
+    return
+  if e.k=="lambda" or e.k=="spawn": return
+  if e.k=="if" or (e.k=="bin" and (e.o=="and" or e.o=="or")): reads_at(e.c[0],k,&out)
+  else:
+    for x in e.c: reads_at(x,k,&out)
+
+# for k in ids: s += prices[k]: the elements of 32 turns on are fetched ahead, when prices is bigger than the
+# caches that are near. (gather in c4b_lanes.vu)
+fn gathered(var e:N,var id:Int):
+  for i in 0..e.c.len: gathered(&e.c[i],&id)
+  if e.k!="each" or e.a or e.m!="" or e.o!="" or e.look!="" or e.c[0].k!="name" or e.c[0].t!="[Int]" or e.c[1].k!="block": return
+  let ids=copy_path(e.c[0])
+  let body=copy_path(e.c[1])
+  if loops_in(body) or changes(body,ids.n) or body.c.len==0: return
+  var lists:[N]=[]
+  reads_at(body.c[0],e.n,&lists)
+  if lists.len==0: return
+  for l in lists:
+    if root(l)==ids.n or declares(body,root(l)) or replaced_whole(body,root(l)) or resized(body,root(l),true): return
+  id+=1
+  let j=node("name","$g{id}","","Int",e,[])
+  let far=node("name","$gf{id}","","Int",e,[])
+  let raw_ids=node("name","$gi{id}","","Int",e,[])
+  var l_ids=node("let",raw_ids.n,"","",e,[support_call("dxload",[node("raw","","","Int",e,[copy_path(ids)]),int_node(0,e)],"Int",e)])
+  l_ids.ty="Int"
+  var out:[N]=[l_ids]
+  var fetches:[N]=[]
+  let one=copy_path(lists[0])
+  for i in 0..lists.len:
+    let data=node("name","$gd{id}_{i}","","Int",e,[])
+    var l=node("let",data.n,"","",e,[support_call("dxload",[node("raw","","","Int",e,[copy_path(lists[i])]),int_node(0,e)],"Int",e)])
+    l.ty="Int"
+    out.push(l)
+    let next=support_call("dxload",[copy_path(raw_ids),node("bin","","+%","Int",e,[copy_path(j),int_node(32,e)])],"Int",e)
+    fetches.push(node("exprstmt","","","",e,[support_call("dxfetch",[node("bin","","+%","Int",e,[data,node("bin","","*%","Int",e,[next,int_node(8,e)])])],"~void",e)]))
+  # (as far as there's a 32nd turn on, and only for a big list)
+  var l_far=node("let",far.n,"","",e,[node("ifx","","","Int",e,[node("bin","",">","Bool",e,[node("field","len","","Int",e,[one]),int_node(131072,e)]),
+    node("bin","","-%","Int",e,[node("field","len","","Int",e,[copy_path(ids)]),int_node(32,e)]),int_node(0,e)])])
+  l_far.ty="Int"
+  out.push(l_far)
+  var item=node("let",e.n,"","",e,[node("uindex","","","Int",e,[copy_path(ids),copy_path(j)])])
+  item.ty="Int"
+  let ahead=node("if","","","",e,[node("bin","","<","Bool",e,[copy_path(j),copy_path(far)]),node("block","","","",e,fetches)])
+  out.push(node("range",j.n,"","",e,[int_node(0,e),node("field","len","","Int",e,[copy_path(ids)]),node("block","","","",e,[ahead,item,body])]))
+  let all=node("block","","","",e,out)
+  e=all
 
 # ---- loops along several lists of Floats
 

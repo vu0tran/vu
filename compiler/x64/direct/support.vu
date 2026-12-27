@@ -1668,3 +1668,49 @@ fn dxtook(c: Int):
     let way = 1 + dxload(c,4)
     dxstore(c,way,dxload(c,way) + (dxc_ap_now() - dxload(c,3)))
   dxstore(c,0,dxload(c,0)+1)
+
+# A list of texts (kind 0), or a map with keys that are texts (1) or numbers (2) and a word for each, as it was
+# made, but for its storage. A big map that has little in it gets new storage: clearing its slots would take longer.
+fn dxemptied(p,kind: Int):
+  let a = dxload(p,0)
+  if kind == 0:
+    for i in 0..dxload(p,1):
+      if dxload(a,i) != 0: dxdropstr(dxload(a,i))
+    dxstore(p,1,0)
+    return
+  let n = dxload(p,4)
+  let cap = dxload(p,2)
+  if kind == 1:
+    for i in 0..n:
+      if dxload(a,i*4+3) != 9151314442816847872: dxdropkey(dxload(a,i*4))
+  dxstore(p,1,0)
+  dxstore(p,4,0)
+  dxstore(p,5,0)
+  let slots = dxload(p,3)
+  if slots != 0:
+    if cap > 256 and n < cap >> 3:
+      dxfree(slots,cap*8)
+      dxfree(a,cap*32)
+      dxstore(p,0,0)
+      dxstore(p,2,0)
+      dxstore(p,3,0)
+      return
+    for i in 0..cap: dxstore(slots,i,0)
+
+# s[a..b] == x
+fn dxcutis(s,a,b,x: Int) -> Bool:
+  if a < 0 or b < a or b > dxload(s,1): dxfail()
+  let n = b - a
+  if n != dxload(x,1): return false
+  let p = dxload(s,0) + a
+  let q = dxload(x,0)
+  if n >= 8:
+    var i = 0
+    while i + 8 <= n:
+      if dxload(p+i,0) != dxload(q+i,0): return false
+      i += 8
+    return dxload(p+n-8,0) == dxload(q+n-8,0)
+  if n >= 4: return dxload4(p,0) == dxload4(q,0) and dxload4(p+n-4,0) == dxload4(q+n-4,0)
+  for i in 0..n:
+    if dxload1(p,i) != dxload1(q,i): return false
+  return true
