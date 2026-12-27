@@ -7459,7 +7459,7 @@ fn steady_int(g: G, s: VScan, name: Str) -> Str:
   if v >= 0:
     if g.vars[v].ty == "Int": return var_lv(g, v)
     return ""
-  if name in g.consts and g.consts[name] == "Int": return "C_" + name
+  if name in g.consts and g.consts[name] == "Int": return const_c(name)
   return ""
 
 fn mask_of(e: Node) -> Int:
@@ -7606,7 +7606,7 @@ fn list_len(g: G, key: Str) -> Str:
   let rk = row_key(key)
   if not rk.ok: return "(" + list_lv(g, key) + ").len"
   let bl = var_lv(g, lookup(g, rk.base))
-  var cv = "C_" + rk.name
+  var cv = const_c(rk.name)
   if lookup(g, rk.name) >= 0: cv = var_lv(g, lookup(g, rk.name))
   return "(((__int128)" + cv + " + ({rk.off}) >= 0 && (__int128)" + cv + " + ({rk.off}) < (__int128)(" + bl + ").len) ? (" + bl + ").data[" + row_ix(rk, cv) + "].len : 0)"
 

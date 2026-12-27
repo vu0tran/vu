@@ -79,6 +79,35 @@ On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. The
 bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
 that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
 
+## A small edit no longer compiles a whole program again
+
+- A split build compiles a program's functions in parts, after one shared header, and keeps each part.
+  An edit that changes the header compiles every part again, and small ones did:
+  - **An Int const's arithmetic** was in the header with its line (`#define C_LATER (vu_shl(1, 40,
+    VU_L(2984)))`), so a line added anywhere above such a const, a comment too, changed it. It is
+    written as its value now (`const_eval` in `c5_build.vu`). What stops the program where the const is
+    used (an overflow, a division by zero, a shift by 64) stays an operation, with its line, as before.
+  - **A small loop written out** (`unr_inline`) made a const for each new counter name and value, in the
+    header. Its uses hold the value itself (`const_c` in `c2_types.vu`).
+  - Such loops' renamed locals were numbered through the whole program: one more loop renamed those of
+    every function after it. They are numbered in each function by itself.
+- Parts compiled again after a small edit, for a program of 31 functions built in parts of a few lines
+  (`chk_edit_header` in `run_split.sh`), 168 parts in all:
+
+  | edit | before | after |
+  |---|---|---|
+  | a comment above a const | 168 | 1 |
+  | a small loop more in one function | 171 | 20 |
+
+  (Counts of parts, not times: the builds were not timed.) `tools/edit_cost.py` counts them for any program,
+  with a C compiler that compiles nothing. A program with no such const or loop gains nothing:
+  `ts/vtsc.vu` (69 parts, 170 with `--debug`) compiled 1 to 3 (3 to 8) after three small edits before and
+  after. Still every part: a closure with captures added or changed (its struct is in the header), a
+  function that starts or stops being cached (its table's type is). `vu_intern_literal`, a switch over the
+  program's text literals, is in the header of a program that reads JSON and changes with some new literals.
+- Tests `7111`-`7119`: values against Python's, limits, wrapping, consts of consts, seven panics naming
+  the const's line, and same-named loops in two functions.
+
 ## Compiler fixes: colliding node ids, narrow lists against threads, the cache cleaned under a build
 
 - **Two checkers gave the same ids.** The struct-of-arrays rewrite checks and generates the program a

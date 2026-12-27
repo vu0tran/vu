@@ -1930,6 +1930,15 @@ fn template_of(g: G, n: Str) -> Str:
   if n in g.inst_of: return g.inst_of[n].tmpl + ""
   return n + ""
 
+# The C of const name (not a list, map or struct): its macro in the header, C_NAME, but the value itself for
+# the counter of a loop written out (unr_inline's x__urk3 or x__urkm3), so a new such loop adds nothing to
+# the header, which every part of a split build compiles.
+fn const_c(name: Str) -> Str:
+  let i = name.find("__urk", 0)
+  if i < 0: return "C_" + name
+  if name[i + 5] == 'm': return "(-" + name[i + 6..name.len] + ")"
+  return "(" + name[i + 5..name.len] + ")"
+
 # "Int, [Str], {Str: Pair[A, B]}" -> its parts (commas inside brackets don't split).
 fn split_targs(s: Str) -> [Str]:
   var out: [Str] = []

@@ -58,7 +58,7 @@ export -f one; export VU RUNOPT SPLIT_LINES
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 allprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu)
 # (the blocks of checks after the programs: see chk_* below)
-blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt chk_busy"
+blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt chk_busy chk_edit_header"
 # by measured time when tests/shard_times has the suite's (shard.py: the programs and the blocks dealt
 # together, the blocks being most of shard 1's time before), else every Nth of each
 if [ "$sn" != 1 ] && picked=$(printf '%s\n' $allprogs $blocks | python3 shard.py run_split.sh "$si" "$sn" 2>/dev/null); then
@@ -333,6 +333,34 @@ rm -rf "$XDG_CACHE_HOME"/vu/parts/*
 : > "$bz/h3.go"; wait $p; rc=$?
 [ $ok -eq 0 ] && [ $rc -eq 0 ] && [ "$("$bz/d1")" = "22 2 8" ] && grep -q 'compiling again' "$bz/e3"
 check "a build whose objects are deleted makes them again" $? "ok=$ok rc=$rc $(head -c 400 "$bz/e3")"
+}
+
+# small edits that used to change the header every part compiles, and so compiled them all again
+chk_edit_header() {
+# 30 functions in parts of a few lines, using an Int const written as a sum. A line added above the const
+# (its operation held the line) and a small loop added to one function (each loop written out made consts
+# in the header, and renumbered the locals of those in every function after it): a few parts are compiled, not all
+local eh="$work/eh" i all n1 n2 o1 o2 o3; mkdir -p "$eh"
+{ echo '# first line'; echo 'const BASE = 1 << 10'; echo 'const STEP = BASE / 4 + 3'
+  for i in $(seq 30); do printf 'fn f%s(x: Int) -> Int:\n  var t = x\n  for a in 0..x %% 3 + 2:\n    for k in 0..3:\n      let u = k * STEP + a\n      t += u\n  return t %% 1000 + %s\n\n' $i $i; done
+  echo 'fn main():'; echo '  var t = 0'; for i in $(seq 30); do echo "  t += f$i(t)"; done; echo '  print("{t}")'; } > "$eh/m.vu"
+ehb() { VU_SPLIT=always VU_SPLIT_LINES=4 VU_SPLIT_HOT=off "$VU" build "$eh/m.vu" -o "$eh/m" 2> "$eh/err" && "$eh/m"; }
+# (the objects are named by what they are made from: those that weren't there are the parts compiled)
+objs() { ls "$XDG_CACHE_HOME"/vu/parts/*/ | grep '\.o$' | sort; }
+rm -rf "$XDG_CACHE_HOME/vu/parts"
+o1=$(ehb); objs > "$eh/l1"; all=$(grep -c . "$eh/l1")
+edit "$eh/m.vu" "# first line" "# first line
+# and one more"
+o2=$(ehb); objs > "$eh/l2"; n1=$(comm -13 "$eh/l1" "$eh/l2" | grep -c .)
+edit "$eh/m.vu" "  return t % 1000 + 2" "  for a in 0..3:
+    for j in 0..4:
+      let w = j * a
+      t += w
+  return t % 1000 + 2"
+o3=$(ehb); objs > "$eh/l3"; n2=$(comm -13 "$eh/l2" "$eh/l3" | grep -c .)
+echo "a line above a const: $n1 of $all parts compiled again; a small loop more: $n2"
+[ "$o1" = 12990 ] && [ "$o2" = "$o1" ] && [ "$o3" = 14889 ] && [ $all -ge 10 ] && [ $n1 -le $((all / 3)) ] && [ $n2 -le $((all / 3)) ]
+check "a line above a const, and a small loop more in one function, compile few parts again" $? "[$o1] [$o2] [$o3] $n1 and $n2 of $all parts $(head -c 300 "$eh/err")"
 }
 
 for b in $mine; do

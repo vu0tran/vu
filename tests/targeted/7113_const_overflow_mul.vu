@@ -1,0 +1,7 @@
+# attack: a const product one past the limit still overflows
+# expect: panic 7113_const_overflow_mul.vu:4
+const SIDE = 3037000500
+const OVER = SIDE * SIDE
+
+fn main():
+  print("{OVER}")

@@ -1,0 +1,34 @@
+# attack: loops written out are numbered in each function by itself: two functions with the same local and counter names, one called in the other's loop, nested loops, a shadowed name
+# expect: output 266896 98
+const K = 1 << 2
+
+fn inner(g: [[Int]], r: Int, c: Int) -> Int:
+  var t = 0
+  for n in 0..2:
+    for dr in 0..3:
+      let rr = (r + dr) % 5
+      for dc in 0..3:
+        let cc = (c + dc + n) % 5
+        t += g[rr][cc]
+  return t
+
+fn outer(g: [[Int]]) -> Int:
+  var t = 0
+  for n in 0..5:
+    for dr in 0..3:
+      let rr = (n + dr) % 5
+      for dc in 0..K - 1:
+        let cc = (n * dr + dc) % 5
+        t += g[rr][cc] * inner(g, rr, cc)
+    for dr in 0..3:
+      let rr = dr * 2 + n
+      t = t * 3 % 1000003 + rr
+  return t
+
+fn main():
+  var g: [[Int]] = []
+  for r in 0..5:
+    var row: [Int] = []
+    for c in 0..5: row.push((r * 7 + c * 3) % 11)
+    g.push(row)
+  print("{outer(g)} {inner(g, 4, 3)}")

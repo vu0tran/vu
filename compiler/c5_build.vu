@@ -2869,6 +2869,58 @@ fn has_call(e: Node) -> Bool:
     return has_call(e.kids[0])
   return false
 
+const INT_MAX = 9223372036854775807
+const INT_MIN = -9223372036854775807 - 1
+
+# The value of an Int const's expression: literals and Int consts before it (vals), and arithmetic on
+# them. nil for anything else, and for what stops the program where the const is used (an overflow, a
+# division by zero, a shift out of range): that stays an operation with its line. Written as its value
+# because the consts are in the header that every part of a split build compiles: with an operation's line
+# number there, a line added above a const compiled the whole program again.
+fn const_eval(e: Node, vals: {Str: Int}) -> Int?:
+  if e.k == "int":
+    if e.big: return nil
+    return e.ival
+  if e.k == "name":
+    if e.name in vals: return vals[e.name]
+    return nil
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    let x = const_eval(e.kids[0], vals) else return nil
+    if x == INT_MIN: return nil
+    return -x
+  if e.k != "bin" or e.kids.len != 2: return nil
+  let a = const_eval(e.kids[0], vals) else return nil
+  let b = const_eval(e.kids[1], vals) else return nil
+  let op = e.op
+  if op == "+" or op == "+%":
+    let r = a +% b
+    # (it overflowed when both have the other sign than the sum)
+    if op == "+" and ((a ^ r) & (b ^ r)) < 0: return nil
+    return r
+  if op == "-" or op == "-%":
+    let r = a -% b
+    if op == "-" and ((a ^ b) & (a ^ r)) < 0: return nil
+    return r
+  if op == "*%": return a *% b
+  if op == "*":
+    if a == 0 or b == 0: return 0
+    if a == INT_MIN or b == INT_MIN: return nil   # (left to the C compiler, right or not)
+    if abs(a) > INT_MAX / abs(b): return nil
+    return a * b
+  if op == "/" or op == "%":
+    if b == 0 or (b == -1 and a == INT_MIN): return nil
+    if op == "/": return a / b
+    return a % b
+  if op == "&": return a & b
+  if op == "|": return a | b
+  if op == "^": return a ^ b
+  if op == "<<" or op == ">>" or op == ">>>":
+    if b < 0 or b > 63: return nil
+    if op == "<<": return a << b
+    if op == ">>": return a >> b
+    return a >>> b
+  return nil
+
 fn gen_consts(var g: G, items: [Node]) -> [Str]:
   var out: [Str] = []
   g.scopes = []
@@ -2885,6 +2937,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if items[i].k == "const": by_name[items[i].name] = i
   var state: {Int: Int} = {}
   var order: [Int] = []
+  var vals: {Str: Int} = {}   # each Int const whose value is known here (const_eval)
   for i in 0..items.len:
     if items[i].k == "const": visit_const(&g, items, i, by_name, &state, &order)
   for oi in order:
@@ -2912,7 +2965,13 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     let ce = it.kids[0]
     if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
     if it.kids[0].k == "int" and not it.kids[0].big: g.const_int[it.name] = it.kids[0].ival
-    out.push("#define C_" + it.name + " (" + c.code + ")")
+    var code = c.code + ""
+    if c.ty == "Int" and (ce.k == "bin" or ce.k == "un" or ce.k == "name"):
+      if v = const_eval(ce, vals):
+        vals[it.name] = v
+        code = "(-INT64_C(9223372036854775807) - 1)" if v == INT_MIN else "INT64_C({v})"
+    elif c.ty == "Int" and ce.k == "int" and not ce.big: vals[it.name] = ce.ival
+    if it.name.find("__urk", 0) < 0: out.push("#define C_" + it.name + " (" + code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
   # evaluates its own copy)
   var dsn: [Str] = []
@@ -6914,7 +6973,7 @@ const UNR_NODES = 400
 
 type Unr:
   nid: Int                 # the next fresh node id (above every id in the program)
-  seq: Int                 # renamed passes so far
+  seq: Int                 # renamed passes so far in this function
   vals: {Str: Int}         # each const made -> its value
 
 fn unr_inline(var g: G, var items: [Node]):
@@ -6922,7 +6981,11 @@ fn unr_inline(var g: G, var items: [Node]):
   for it in items: top = max(top, unr_maxid(it))
   var u = Unr(top + 1, 0, {})
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: unr_walk(&u, &items[i].kids[1], false)
+    if items[i].k == "fn" and items[i].kids.len >= 2:
+      # (counted in each function by itself: counted through the program, a loop written out in one changed
+      # the names, and with them the C, of every function after it)
+      u.seq = 0
+      unr_walk(&u, &items[i].kids[1], false)
   let made = copy(u.vals)
   for name, v in made:
     var c = blank_node()

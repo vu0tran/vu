@@ -127,7 +127,7 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
       if t.sign != 1: return "!"
       let bv = lookup(g, t.name)
       if bv >= 0 and g.vars[bv].ty == "Int" and not g.vars[bv].bits and g.vars[bv].nlw == "": base = var_lv(g, bv)
-      elif bv < 0 and t.name in g.consts and g.consts[t.name] == "Int": base = "C_" + t.name
+      elif bv < 0 and t.name in g.consts and g.consts[t.name] == "Int": base = const_c(t.name)
       else: return "!"
       key = key + "@" + t.name
     var si = -1
@@ -338,7 +338,7 @@ fn scan_base(g: G, be: Node, ctr: Str) -> Str:
   if be.k == "name" and be.name != ctr:
     let v = lookup(g, be.name)
     if v >= 0 and g.vars[v].ty == "Int": return var_lv(g, v)
-    if v < 0 and be.name in g.consts and g.consts[be.name] == "Int": return "C_" + be.name
+    if v < 0 and be.name in g.consts and g.consts[be.name] == "Int": return const_c(be.name)
     return ""
   if be.k == "field" and be.name == "len" and be.kids.len == 1 and be.kids[0].k == "name":
     let v = lookup(g, be.kids[0].name)
