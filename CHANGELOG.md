@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## CI: a pull request runs less, the scheduled gate everything
+
+A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
+account's 20 runners, and any file under `compiler/` asked for all of it.
+
+- **The direct backend alone (`compiler/x64/`) runs no gate suite and no `ci` group**: none of them builds it.
+  `direct-arm.yml` tests it, on every pull request that touches it and now on Linux x86-64 too.
+- **A change to the compiler's Vu source** leaves `run_split.sh`, `run_differential.sh`, `run_mt.sh` and
+  `run_wasm.sh` to the scheduled run on main (`gate_plan.py --light`), and runs only the targeted tests whose C or
+  error it changes (`tools/changed_tests.py`). The runtime (`compiler/rt/`) keeps the last two. macOS runs only
+  `core` unless hand-written C, a shell script or a workflow changed. The plan for #261, tried by hand: 8 parts of
+  10 minutes for 16 of 14, 223 of 2,831 targeted tests.
+- **What this gives up**: a failure only those suites find shows after the merge, in the run that starts within two
+  hours of it. A smaller run leaves `gate-light-TREE`, never `gate-passed-TREE`, so that run always takes place, and
+  the next one doesn't stop it. `gh workflow run gate.yml --ref BRANCH` runs every suite before a merge.
+- Test 6749 took 15.3 s, near its 60 s limit on a busy runner (it timed out once): it makes the same texts 16
+  bytes at a time, 1.2 s. A `ci` job stops after 60 minutes: a macOS one was stuck for 99.
 ## Real programs as the measure (bench/apps)
 
 The small benchmarks said the optimizations of #252 and #258 made programs faster, and for joins, sorts and big

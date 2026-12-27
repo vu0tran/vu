@@ -1,9 +1,13 @@
-# The direct backend (compiler/x64/direct) on ARM64 (Linux and macOS) and x86-64 (Linux): its tests, then its speed next
-# to stock vuc's (clang-19) in the same job. Results are in the run's summary.
+# The direct backend (compiler/x64/direct) on Linux x86-64 and on real ARM64 hardware, Linux and macOS. It's all
+# that tests the backend: ci.yml and gate.yml run nothing for a change to it alone. For a pull request its
+# tests, random programs and vknip; on main and by hand also its speed next to stock vuc's (clang-19) in the
+# same job. Results are in the run's summary.
 name: direct-arm
 on:
+  pull_request:
+    paths: ['compiler/x64/direct/**', '.github/workflows/direct-arm.yml']
   push:
-    branches: [codex/vu-x64-direct-vknip]
+    branches: [main]
     paths: ['compiler/x64/direct/**', '.github/workflows/direct-arm.yml']
   workflow_dispatch:
 permissions:
@@ -16,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -48,7 +52,7 @@ jobs:
           VU_X64_TIME=1 sh $D/build.sh /tmp/v4 2>&1 | tee -a /tmp/vknip.txt
           python3 $D/dev.py vknip 2>&1 | tee -a /tmp/vknip.txt
       - name: Where vknip's time goes
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && github.event_name != 'pull_request'
         continue-on-error: true
         run: |
           sudo apt-get install -qy "linux-tools-$(uname -r)" >/dev/null
@@ -61,6 +65,7 @@ jobs:
             sudo perf report -i /tmp/p.data --stdio --no-children -s symbol 2>/dev/null | grep -v '^#' | grep . | head -45
           done
       - name: Other programs against LLVM
+        if: github.event_name != 'pull_request'
         run: set -o pipefail; python3 $D/dev.py bench 2>&1 | tee /tmp/bench.txt
       - name: Summary
         if: always()
