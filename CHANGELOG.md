@@ -24,6 +24,10 @@ in a pull request's gate, a program that passed as it's built now (`VU_SAME=1`, 
 - The split suite's long checks are a suite of their own (`run_split_checks.sh`), and the plan has a second
   load for the suites that skip.
 
+- `wasm_programs.py` stops a build by its processor time (300 s) and not the clock's: 1309 takes 77 s of it
+  alone, and passed 300 s on the clock beside the suites the new plan put it with. The limit now fails that
+  program and lets the others run; before, it ended the suite.
+
 Checked: `tests/same_c_test.sh` (the hash changes with the program, a flag, the parts, the CPU, the system,
 C glue and a header it includes). Between two real compilers (the kept scans' and main's), of 314 targeted
 tests: 241 with the same C had the same hash, all 8 whose C differed had another, and 65 have none (nearly
