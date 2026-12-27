@@ -1,5 +1,6 @@
 // Part of left.py: every block that a program takes, with who asked for it, until it's given back; what is left at
 // the end goes to $VU_LEFT, a line for each place: bytes, blocks, the smallest and the largest, the callers.
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,8 +8,16 @@
 #include <stdatomic.h>
 #include <dlfcn.h>
 #include <sys/mman.h>
+#ifdef __APPLE__
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#define NAME(f) "_" f
+static void text_of(uintptr_t *lo, uintptr_t *hi) { unsigned long z = 0; *lo = (uintptr_t)getsectiondata(&_mh_execute_header, "__TEXT", "__text", &z); *hi = *lo + z; }
+#else
+#define NAME(f) f
+extern char __executable_start[], etext[];
+static void text_of(uintptr_t *lo, uintptr_t *hi) { *lo = (uintptr_t)__executable_start; *hi = (uintptr_t)etext; }
+#endif
 enum { N = 1 << 24, S = 1 << 16, D = 12 };
 static struct { uintptr_t p; uint32_t size, site; } *t;   // (size: that and 1 more, 0 for a block given back)
 static struct { uintptr_t pc[D]; uint64_t bytes, n; uint32_t least, most; } site[S];
@@ -24,7 +33,7 @@ static void put(uintptr_t *sp, uintptr_t size, uintptr_t p, int c) {
   if (off || !p) return;
   lock();
   if (!t) {
-    unsigned long z = 0; lo = (uintptr_t)getsectiondata(&_mh_execute_header, "__TEXT", "__text", &z); hi = lo + z;
+    text_of(&lo, &hi);
     t = mmap(0, (size_t)N * sizeof *t, 3, MAP_PRIVATE | MAP_ANON, -1, 0); from_c = mmap(0, N, 3, MAP_PRIVATE | MAP_ANON, -1, 0);
   }
   uintptr_t pc[D] = {0}; int n = 0; uintptr_t fp = *(uintptr_t *)__builtin_frame_address(0); fp = *(uintptr_t *)fp ? *(uintptr_t *)fp : fp;
@@ -68,7 +77,7 @@ __attribute__((destructor)) static void end(void) {
   qsort(o, S, sizeof *o, more);
   for (int k = 0; k < S; k++) if (site[o[k]].n) {
     fprintf(f, "%llu %llu %u %u", (unsigned long long)site[o[k]].bytes, (unsigned long long)site[o[k]].n, site[o[k]].least, site[o[k]].most);
-    Dl_info d; for (int j = 0; j < D; j++) if (site[o[k]].pc[j] && dladdr((void *)site[o[k]].pc[j], &d) && d.dli_sname) fprintf(f, " %s+%lu", d.dli_sname, (unsigned long)(site[o[k]].pc[j] - (uintptr_t)d.dli_saddr));
+    Dl_info d; for (int j = 0; j < D; j++) if (site[o[k]].pc[j]) { if (dladdr((void *)site[o[k]].pc[j], &d) && d.dli_sname) fprintf(f, " %s+%lu", d.dli_sname, (unsigned long)(site[o[k]].pc[j] - (uintptr_t)d.dli_saddr)); else fprintf(f, " @%lx", (unsigned long)site[o[k]].pc[j]); }
     fprintf(f, "\n");
   }
   fclose(f);
@@ -77,7 +86,7 @@ __attribute__((destructor)) static void end(void) {
 #define BACK "ldp q0,q1,[sp,#160]\n ldp q2,q3,[sp,#192]\n ldp q4,q5,[sp,#224]\n ldp q6,q7,[sp,#256]\n ldp q16,q17,[sp,#288]\n ldp q18,q19,[sp,#320]\n ldp q20,q21,[sp,#352]\n ldp q22,q23,[sp,#384]\n ldp q24,q25,[sp,#416]\n ldp q26,q27,[sp,#448]\n ldp q28,q29,[sp,#480]\n ldp q30,q31,[sp,#512]\n ldr x10,[sp,#144]\n msr nzcv,x10\n ldp x0,x1,[sp]\n ldp x2,x3,[sp,#16]\n ldp x4,x5,[sp,#32]\n ldp x6,x7,[sp,#48]\n ldp x8,x9,[sp,#64]\n ldp x10,x11,[sp,#80]\n ldp x12,x13,[sp,#96]\n ldp x14,x15,[sp,#112]\n ldp x16,x17,[sp,#128]\n mov sp,x29\n ldp x29,x30,[sp],#16\n ret\n"
 // (what is called gives %rax, which is x9, back in x0: left_gave gives %rdi)
 #define BACK9 "ldr x9,[sp,#72]\n str x9,[sp]\n" BACK
-#define TOOK(name, c) __attribute__((naked)) void name(void) { __asm__(SAVE "mov x1,x0\n mov x2,x9\n add x0,x29,#16\n bl _" c "\n" BACK9); }
+#define TOOK(name, c) __attribute__((naked)) void name(void) { __asm__(SAVE "mov x1,x0\n mov x2,x9\n add x0,x29,#16\n bl " NAME(c) "\n" BACK9); }
 TOOK(left_took, "took_c") TOOK(left_tookc, "tookc_c") TOOK(left_tooktext, "tooktext_c")
-__attribute__((naked)) void left_gave(void) { __asm__(SAVE "bl _gave_c\n" BACK); }
-__attribute__((naked)) void left_moved(void) { __asm__(SAVE "mov x2,x1\n mov x1,x0\n mov x3,x9\n add x0,x29,#16\n bl _moved_c\n" BACK9); }
+__attribute__((naked)) void left_gave(void) { __asm__(SAVE "bl " NAME("gave_c") "\n" BACK); }
+__attribute__((naked)) void left_moved(void) { __asm__(SAVE "mov x2,x1\n mov x1,x0\n mov x3,x9\n add x0,x29,#16\n bl " NAME("moved_c") "\n" BACK9); }

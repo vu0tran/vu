@@ -4,14 +4,15 @@
 
 Each program is linked with left.c, which keeps an account of the allocator's blocks. A case may leave as much as
 cases/left.txt gives it (its name, bytes for each memory layout, and why), others USUAL bytes. Beyond that it's a
-leak: exit status 1. It runs where the backend makes its own object files: macOS on ARM64."""
-import collections, os, re, subprocess, sys, tempfile
+leak: exit status 1. On ARM64, macOS or Linux."""
+import bisect, collections, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import dev
 
 USUAL = 4096
-LIBS = ["-lz", "-framework", "Security", "-framework", "CoreFoundation"]
+LIBS = ["-lz", "-framework", "Security", "-framework", "CoreFoundation"] if dev.MAC else ["-lm", "-pthread"]
+CC = "cc" if dev.MAC else dev.CLANG   # (left.c has functions without a frame of their own)
 HELD = {"a text": "strclone strnew bytes str cat catint put putint view part piece header dup join chr lower upper replace repeat strip int float says hex",
         "a list": "push slice slicew own ownw reserve bytelist split chars list newlist fill extend copyw within",
         "a map": "store new rehash load add setop"}
@@ -64,12 +65,15 @@ def left(emit, count, src, soa, tmp):
     r = subprocess.run([dev.checker(), src], env=dict(dev.ENV, VU_X64_SOA=soa), capture_output=True)
     if r.returncode: return "front: " + r.stderr.decode()[:100]
     Path(str(exe) + ".tree").write_text(called(r.stdout.decode()))
-    r = subprocess.run([emit, dev.tree_of(dev.D / "support.vu"), str(exe) + ".tree", "--macos"], env=env, capture_output=True)
+    r = subprocess.run([emit, dev.tree_of(dev.D / "support.vu"), str(exe) + ".tree", "--macos" if dev.MAC else "--arm64"], env=env, capture_output=True)
     if r.returncode: return "refused: " + r.stderr.decode()[:100]
     Path(str(exe) + ".s").write_text(counted(r.stdout.decode()))
     own, libs = dev.glue_of(src)
-    subprocess.run([dev.lowering(), str(exe) + ".s", "--macos", "--object", str(exe) + ".o"], check=True)
-    subprocess.run(["cc", "-w", str(exe) + ".o", count, dev.runtime(True, own), *libs, *LIBS, "-o", exe], check=True)
+    if dev.MAC: subprocess.run([dev.lowering(), str(exe) + ".s", "--macos", "--object", str(exe) + ".o"], check=True)
+    else:
+        with open(str(exe) + ".arm.s", "w") as f: subprocess.run([dev.lowering(), str(exe) + ".s"], stdout=f, check=True)
+        subprocess.run(["as", str(exe) + ".arm.s", "-o", str(exe) + ".o"], check=True)
+    subprocess.run(["cc", "-w", *([] if dev.MAC else ["-no-pie", dev.WRAP]), str(exe) + ".o", count, dev.runtime(True, own), *libs, *LIBS, "-o", exe], check=True)
     with tempfile.TemporaryDirectory() as cwd:
         try: r = subprocess.run([exe, *ARGS], env=dict(env, VU_LEFT=str(exe) + ".left"), cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
         except subprocess.TimeoutExpired: return "over 120 s"
@@ -77,7 +81,17 @@ def left(emit, count, src, soa, tmp):
     if want.exists() and not want.read_text().startswith("stops") and "exit %d\n%s" % (r.returncode, r.stdout.decode(errors="replace")) != want.read_text(errors="replace"):
         return "WRONG with the count: exit %d %r" % (r.returncode, r.stdout[:60])
     if r.returncode: return "stops with %d: %s" % (r.returncode, r.stderr.decode(errors="replace")[-160:].strip())   # (nothing is let go then)
-    return [place(l) for l in Path(str(exe) + ".left").read_text().split("\n") if l and "vu_thread_guard" not in l]   # (the guard pages of a thread)
+    said = Path(str(exe) + ".left").read_text()
+    if not dev.MAC: said = named(said, exe)
+    return [place(l) for l in said.split("\n") if l and "vu_thread_guard" not in l]   # (the guard pages of a thread)
+
+def named(said, exe):
+    """Its addresses as names: Linux's loader knows only what a program exports."""
+    syms = sorted((int(w[0], 16), w[2]) for w in (l.split() for l in subprocess.run(["nm", exe], capture_output=True, text=True).stdout.split("\n")) if len(w) == 3 and w[1] in "tT" and w[2][0] != "$")
+    def name(m):
+        at = int(m[1], 16); i = bisect.bisect_right(syms, (at, "~")) - 1
+        return "%s+%d" % (syms[i][1], at - syms[i][0]) if i >= 0 else "?"
+    return re.sub(r"@([0-9a-f]+)", name, said)
 
 def main():
     global ARGS
@@ -95,7 +109,7 @@ def main():
     tmp = tempfile.TemporaryDirectory()
     if os.environ.get("KEEP"): tmp.cleanup(); tmp.name = os.environ["KEEP"]; os.makedirs(tmp.name, exist_ok=True)
     count = Path(tmp.name) / "left.o"
-    subprocess.run(["cc", "-O1", "-c", dev.D / "left.c", "-o", count], check=True)
+    subprocess.run([CC, "-O1", "-c", dev.D / "left.c", "-o", count], check=True)
     emit, _, _ = dev.emitter(True), dev.runtime(), dev.lowering()
     dev.tree_of(dev.D / "support.vu"); dev.checker()
     jobs = [(f, i) for f in files for i in (0, 1)]

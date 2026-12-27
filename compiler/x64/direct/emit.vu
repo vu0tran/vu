@@ -355,6 +355,8 @@ fn typ(g: Info,b: B,e: N) -> Str:
       if n=="connect" or n=="accept": return "Conn"
       if n=="listen": return "Listener"
     if n=="split": return "[Str]"
+    # (what's looped over: the checker reads it as it goes, and says nothing of a list)
+    if e.c[0].k=="field" and (n=="chars" or n=="codes") and typ(g,b,e.c[0].c[0])=="Str": return "[Str]" if n=="chars" else "[Int]"
     if n=="read" or n=="strip" or n=="str": return "Str"
     if e.c[0].k=="field" and n in ["replace","join","lower","upper","lstrip","rstrip"] and typ(g,b,e.c[0].c[0])=="Str": return "Str"
   return e.ty + ""
@@ -1310,7 +1312,9 @@ fn cat(g:Info,var b:B,p:Str,e:N):
   if e.k=="part":
     let x = argval(g,&b,e.c[0])
     let t = typ(g,b,e.c[0])
-    if styled(g,&b,p,e,x,t): return
+    if styled(g,&b,p,e,x,t):
+      if t=="Str": drop_temp(g,&b,e.c[0],x,false)
+      return
     # {x:04x}: n is the fill, m the width, o the conversion, prec the digits after the point
     if (e.o!="" and e.o!="x") or (e.n!="" and e.n!="0") or ((e.n!="" or e.m!="") and t!="Int" and t!="Float"): missed(&b,e,"format "+e.n+e.m+e.o)
     let width=int(e.m) else 0
@@ -2537,6 +2541,9 @@ fn fresh(g:Info,e:N)->Bool:
   if h.n in g.rec or h.n in g.variants or built(g,e,"copy") or built(g,e,"bytes") or built(g,e,"share") or built(g,e,"chan") or built(g,e,"shared_map") or built(g,e,"sorted"): return true
   return h.n in g.fun and g.items[g.fun[h.n]].o!="extern"
 
+# The methods that always give a text of their own.
+const new_texts = ["lower","upper","replace","join","hex","normalize","ljust","rjust","center"]
+
 fn fresh_text(g:Info,b:B,e:N)->Bool:
   if e.k=="str": return not istext(e)
   if e.k=="ifx" or e.k=="orelse": return joined_text(g,b,e)
@@ -2547,7 +2554,7 @@ fn fresh_text(g:Info,b:B,e:N)->Bool:
   if e.k!="call" or typ(g,b,e)!="Str": return false
   if runtime_text(g,b,e)==1 or got_text(g,b,e): return true
   let h=e.c[0]
-  if h.k=="field": return h.n in ["strip","lstrip","rstrip","lower","upper","replace","join"] or (h.n=="pop" and h.c[0].t.startswith("["))
+  if h.k=="field": return h.n in ["strip","lstrip","rstrip"] or h.n in new_texts or (h.n=="pop" and h.c[0].t.startswith("["))
   if built(g,e,"copy"): return true
   return h.n in g.fun and not fallible(g.items[g.fun[h.n]])
 
@@ -5133,6 +5140,7 @@ fn assign(g:Info,var b:B,e:N):
             let part=alloc(&b,3)
             cat(g,&b,part,rhs)
             call(&b,"dxcat",[slot,part])
+            if not b.leak: b.code+=" mov {part},%rdi\n call dxdropstr\n"
           else: cat_all(g,&b,slot,rhs)
           return
         if t=="Int" or t=="Float":
@@ -5212,6 +5220,7 @@ fn assign(g:Info,var b:B,e:N):
           let part=alloc(&b,3)
           cat(g,&b,part,rhs)
           call(&b,"dxcat",[x,part])
+          if not b.leak: b.code+=" mov {part},%rdi\n call dxdropstr\n"
         else: cat_all(g,&b,x,rhs)
       else:
         let y = argval(g,&b,rhs)
@@ -9039,6 +9048,7 @@ fn runtime_text(g:Info,b:B,e:N)->Int:
     return 0
   if h.k!="name" or h.n in g.fun or h.n in g.rec or h.n in g.variants or lookup(b,h.n)>=0: return 0
   if h.n in ["chr","to_json","b64encode","sha256","sha1","hmac_sha256","pbkdf2_sha256","random_bytes"]: return 1
+  if h.n=="str" and e.c.len==2: return 1 if typ(g,b,e.c[1].c[0])=="[Byte]" else 0
   return 2 if h.n=="b64decode" or h.n=="from_hex" else 0
 
 # Whether e, a choice or an else, gives a text that nothing else holds: one side makes it, and what the
@@ -9054,7 +9064,7 @@ fn makes_text(g:Info,b:B,e:N)->Bool:
   if e.k=="ifx" or e.k=="orelse": return joined_text(g,b,e)
   if e.k=="bin": return e.o=="+" and typ(g,b,e)=="Str"
   if e.k=="slice": return typ(g,b,e.c[0])=="Str"
-  if e.k=="call" and e.c[0].k=="field" and typ(g,b,e)=="Str": return e.c[0].n in ["lower","upper","replace","join"] and not e.c[0].t.startswith("<")
+  if e.k=="call" and e.c[0].k=="field" and typ(g,b,e)=="Str": return e.c[0].n in new_texts and not e.c[0].t.startswith("<")
   if runtime_text(g,b,e)>0: return runtime_text(g,b,e)==1
   return hands_text(g,b,e) and typ(g,b,e)=="Str" and not fallible(g.items[g.fun[e.c[0].n]])
 fn side_text(g:Info,b:B,e:N)->Bool:

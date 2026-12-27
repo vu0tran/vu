@@ -1,0 +1,15 @@
+# What a case may leave when it ends, for left.py: its name, bytes in each memory layout, and why it stays.
+# (a tenth over what was counted on ARM64 Linux on 2026-12-27; a case that isn't here may leave 4,096)
+bytes_in_loops 9000 9000 str(..) of a list of bytes, once a round
+channels_held 27000 27000 channels with values still in them, held by a task's answer
+closures_giving_parts 5200 5200 a text that a closure gives: it may be part of what was passed
+copies_owned 550000 550000 what from_json gives, in some uses
+deep_chains 93000000 93000000 main's own chains, a hundred thousand deep, which end with the process
+index_search 200000 200000 a text made for each search in main (24 bytes and its room)
+json_values 11100 11100 what from_json gives, in some uses
+lent_values 2120000 2120000 what m.get(k) gives a call that's also given m to change
+made_lists_move 4800 4800 main's own lists
+optional_texts 17600 17600 an optional text in one of its shapes
+runtime_texts 5800 5800 what from_hex gives, where it's used at once
+sets 5200 5200 sets written out, and a | b in some uses
+shared_maps 142000 142000 values that a task makes for a shared map
