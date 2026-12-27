@@ -2773,6 +2773,7 @@ fn invoke1(g:Info,var b:B,e:N):
       sret(&b,"vu_strip" if copy else "vu_strip_view",[x,y,flag(n!="rstrip"),flag(n!="lstrip")])
       if not copy: b.code+=" movq $0,16(%rax)\n"
     elif n=="read_stdin" and p.len==1: throwing(&b,"vu_os_read_stdin_all_now",p,"Str")
+    elif n=="read_stdin": throwing(&b,"vu_os_read_stdin_now",p,"Str")
     elif n=="upper": sret(&b,"vu_case",[x,"$1"])
     elif n=="lower": sret(&b,"vu_case",[x,"$0"])
     elif n=="get":
@@ -2815,6 +2816,7 @@ fn invoke1(g:Info,var b:B,e:N):
   if n=="swap": call(&b,"dxswap",p)
   elif n=="chan": call(&b,"vu_chan_new",[x,"$8","$0","$1"])
   elif n=="Ffi": b.code += " xor %eax,%eax\n"
+  elif n=="panic": b.code+=" mov {x},%rcx\n mov (%rcx),%rsi\n mov 8(%rcx),%rdx\n mov ${e.line % 1000000},%edi\n call vu_panic\n"
   elif n=="print" or n=="write" or n=="eprint":
     let f = "print_ln" if n=="print" else n+""
     b.code += " mov {x},%rax\n mov 8(%rax),%rsi\n mov (%rax),%rdi\n call vu_{f}\n"
@@ -3604,6 +3606,8 @@ fn closure(g:Info,var b:B,e:N):
 # Runtime thunks and the process-lifetime, per-thread bump allocator.
 # emit.vu writes GNU as syntax directly. The standard Vu runtime and the
 # program's handwritten FFI use the platform ABI.
+const WHY = "stopped: a number, an index or a key this program can't go on with (the direct backend doesn't say where; the usual build does)"
+
 fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(".section .tbss,\"awT\",@nobits")
   print(".balign 8")
@@ -4206,6 +4210,8 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(".Lnull:")
   for i in 0..variants: print(".quad {i},0")
   print(".Lnotext: .quad .Lnotext,0,0")
+  print(".Lwhy: .ascii \"{WHY}\"")
+  print(".balign 8")
   print(".Lstrlt: .quad dxstrlt")
   print(".Lintlt: .quad dxintlt")
   print(".Lfloatlt: .quad dxfloatlt")
@@ -4224,7 +4230,10 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(" jmp vu_start")
   print(".Lbounds:")
   print(" and $-16,%rsp")
-  print(" call abort")
+  print(" xor %edi,%edi")
+  print(" mov $.Lwhy,%rsi")
+  print(" mov ${WHY.len},%edx")
+  print(" call vu_panic")
   print("Vdxfail:")
   print(" jmp .Lbounds")
   print("Vdxload:")
