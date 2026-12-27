@@ -12,9 +12,9 @@ from pathlib import Path
 
 import dev
 
-def run(exe, cwd, limit=20):
+def run(exe, cwd, limit=20, args=()):
     env = {k: v for k, v in os.environ.items()}
-    try: r = subprocess.run([exe], capture_output=True, stdin=subprocess.DEVNULL, timeout=limit, cwd=cwd, env=env)
+    try: r = subprocess.run([exe, *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=limit, cwd=cwd, env=env)
     except subprocess.TimeoutExpired: return "timeout", b""
     return r.returncode, r.stdout
 
@@ -24,25 +24,27 @@ def tests(pattern):
     jobs = []
     for p in sorted((dev.ROOT / "tests/targeted").glob("*.vu")):
         if pattern and pattern not in p.name: continue
-        for line in p.read_text(errors="replace").split("\n")[:4]:
+        head = p.read_text(errors="replace").split("\n")[:4]
+        given = next((line[7:].split() for line in head if line.startswith("# args:")), [])
+        for line in head:
             m = re.match(r"# expect: (output|panic) ?(.*)", line)
-            if m: jobs.append((p, m[1], m[2]))
+            if m: jobs.append((p, m[1], m[2], given))
     tmp = tempfile.TemporaryDirectory()
     def one(job):
-        p, kind, text = job
+        p, kind, text, given = job
         exe = Path(tmp.name) / p.stem
         try: why = dev.build(emit, p, exe)
         except subprocess.CalledProcessError as e: return "WRONG", p.name, "doesn't assemble or link"
         except RuntimeError as e: return "refused", p.name, "front: " + str(e).split("\n")[0][-80:]
         if why: return "refused", p.name, why
-        with tempfile.TemporaryDirectory() as cwd: code, out = run(exe, cwd)
+        with tempfile.TemporaryDirectory() as cwd: code, out = run(exe, cwd, args=given)
         exe.unlink()
-        out = out.decode(errors="replace")
+        out = out.decode(errors="replace").replace("\0", "")   # (as the shell that runs them does)
         if kind == "panic":
             return ("right", p.name, "") if code not in (0, "timeout") else ("WRONG", p.name, "ran on, exit %s, instead of: %s" % (code, text[:70]))
         if code == 0 and out.rstrip("\n") == text.rstrip("\n"): return "right", p.name, ""
         return "WRONG", p.name, "exit %s, want %r got %r" % (code, text[:90], out[:90])
-    with ThreadPoolExecutor(len(dev.CORES)) as pool: rows = list(pool.map(one, jobs))
+    with ThreadPoolExecutor(int(os.environ.get("JOBS",0)) or len(dev.CORES)) as pool: rows = list(pool.map(one, jobs))
     n = collections.Counter(r[0] for r in rows)
     print("%d programs: %d right, %d refused, %d WRONG" % (len(rows), n["right"], n["refused"], n["WRONG"]))
     why = collections.Counter(re.sub(r"^\S+:\d+ ", "", r[2])[:60] for r in rows if r[0] == "refused")
