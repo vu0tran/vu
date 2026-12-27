@@ -348,7 +348,74 @@ fn dxfront(s: Int) -> Int:
 
 # The order of n texts: numbers of theirs, in new memory. keys: the texts. Sorted by their first 8 bytes, and by the
 # rest where those are the same.
+# The same where each text is there 16 times or more on average, or 0: the different ones are put in order, and each
+# text goes to its own.
+fn dxfewtexts(keys,n,f,back: Int) -> Int:
+  let most = min(n / 16,65536)
+  var room = 64
+  while room < 2*most: room *= 2
+  let shift = dxclz(room) + 1
+  let table = dxnew(room)
+  let which = dxnew(n)
+  let texts = dxnew(most)
+  let count = dxnew(most+1)
+  for j in 0..room: dxstore(table,j,0)
+  var many = 0
+  for i in 0..n:
+    let s = dxload(keys,i)
+    let len = dxload(s,1)
+    let p = dxload(s,0)
+    var h = len
+    if len >= 8: h = len ^ dxload(p,0) ^ (dxload(p+len-8,0) *% 31)
+    else:
+      for k in 0..len: h = h *% 257 +% dxload1(p,k)
+    var j = (h *% -7046029254386353131) >>> shift
+    var id = -1
+    while true:
+      let v = dxload(table,j)
+      if v == 0: break
+      let t = dxload(texts,v-1)
+      if dxload(t,1) == len and (dxload(t,0) == p or dxalike(dxload(t,0),p,len)):
+        id = v - 1
+        break
+      j = (j + 1) & (room - 1)
+    if id < 0:
+      if many == most:
+        many = 0
+        break
+      id = many
+      dxstore(texts,id,s)
+      dxstore(count,id,0)
+      many += 1
+      dxstore(table,j,many)
+    dxstore(count,id,dxload(count,id)+1)
+    dxstore(which,i,id)
+  var out = 0
+  if many > 0:
+    let order = dxtextorder(texts,many,f,back)
+    out = dxnew(2*n)
+    var from = 0
+    for j in 0..many:
+      let id = dxload(order,j)
+      let here = dxload(count,id)
+      dxstore(count,id,from)
+      from += here
+    for i in 0..n:
+      let id = dxload(which,i)
+      let at = dxload(count,id)
+      dxstore(out,at,i)
+      dxstore(count,id,at+1)
+    dxfree(order,many*16)
+  dxfree(table,room*8)
+  dxfree(which,n*8)
+  dxfree(texts,most*8)
+  dxfree(count,(most+1)*8)
+  return out
+
 fn dxtextorder(keys,n,f,back: Int) -> Int:
+  if n >= 512:
+    let few = dxfewtexts(keys,n,f,back)
+    if few != 0: return few
   var a = dxnew(2*n)
   for i in 0..n:
     let k = dxfront(dxload(keys,i))
@@ -452,6 +519,12 @@ fn dxsplit1(out,s,c: Int):
   dxpiece(out,from,end-from)
 
 fn dxmemchr(p,c,n: Int) -> Int: return 0
+
+fn dxmemmove(d,s,n: Int): return
+
+fn dxcase16(to,from,n,k: Int) -> Int: return 0
+
+fn dxpair16(p,stop,first,last,gap: Int) -> Int: return 0
 fn dxload1(p,i: Int) -> Int: return 0
 fn dxlanes(p,n,out: Int): return
 fn dxlanesless(p,n,out,c: Int): return
@@ -1691,6 +1764,16 @@ fn dxseektext(s,x,from: Int) -> Int:
   let last = dxload1(q,n-1) * 72340172838076673
   let low = 9187201950435737471
   var i = from
+  if len - i >= n + 31:
+    # (16 at a time as long as there's room behind for 16 more)
+    let stop = p + len - n - 15
+    while p + i <= stop:
+      let hit = dxpair16(p+i,stop,first,last,n-1)
+      if hit == 0:
+        i += (stop - p - i) / 16 * 16 + 16
+        break
+      if n == 2 or dxalike(hit+1,q+1,n-2): return hit - p
+      i = hit - p + 1
   while i + n + 7 <= len:
     let z = (dxload(p+i,0) ^ first) | (dxload(p+i+n-1,0) ^ last)
     var t = (((z & low) +% low) | z | low) ^ -1
@@ -1738,6 +1821,9 @@ fn dxsplitby(out,s,sep: Int):
 # n bytes from s to d, where there's room for 8 more behind them. They're part of a text from `start` to `end`: no
 # byte outside of it is read.
 fn dxblit(d,s,n,start,end: Int):
+  if n >= 48:
+    dxmemmove(d,s,n)
+    return
   var i = 0
   while i < n and s+i+8 <= end:
     dxstore(d+i,0,dxload(s+i,0))
@@ -2053,6 +2139,13 @@ fn dxcased(s,up: Int) -> Int:
   let top = -9187201950435737472
   let out = dxtext(n+16)
   let to = dxload(out,0)
+  if n >= 16:
+    if dxcase16(to,p,n,361700864190383365 if up == 1 else 2676586395008836901) != 0:
+      dxstore(out,1,0)
+      dxdropstr(out)
+      return 0
+    dxstore(out,1,n)
+    return out
   dxblit(to,p,n,p,p+n)
   var i = 0
   while i < n:

@@ -731,6 +731,10 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
     "movapd": put(&l, "mov {vreg(b, "v")}.16b,{vreg(a, "v")}.16b")
     "addpd", "subpd", "mulpd", "divpd": put(&l, "f{op[0..3]} {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
     "paddq", "psubq": put(&l, "{op[1..4]} {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
+    # bytes: 16 at a time
+    "paddb": put(&l, "add {vreg(b, "v")}.16b,{vreg(b, "v")}.16b,{vreg(a, "v")}.16b")
+    "pcmpeqb": put(&l, "cmeq {vreg(b, "v")}.16b,{vreg(b, "v")}.16b,{vreg(a, "v")}.16b")
+    "pcmpgtb": put(&l, "cmgt {vreg(b, "v")}.16b,{vreg(b, "v")}.16b,{vreg(a, "v")}.16b")
     "pand", "por", "pxor":
       let name = "and" if op == "pand" else "orr" if op == "por" else "eor"
       put(&l, "{name} {vreg(b, "v")}.16b,{vreg(b, "v")}.16b,{vreg(a, "v")}.16b")

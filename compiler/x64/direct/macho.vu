@@ -460,7 +460,11 @@ fn vectors(var o: Obj, s: Str, head: Int, how: Str, many: Int):
 # The instructions that have vectors: true if s was one.
 fn vectored(var o: Obj, s: Str, op: Str) -> Bool:
   match op:
-    "add": vectors(&o, s, 0x4ee08400, "2d", 3)
+    "add":
+      if s.endswith("b\n"): vectors(&o, s, 0x4e208400, "16b", 3)
+      else: vectors(&o, s, 0x4ee08400, "2d", 3)
+    "cmeq": vectors(&o, s, 0x6e208c00, "16b", 3)
+    "cmgt": vectors(&o, s, 0x4e203400, "16b", 3)
     "sub": vectors(&o, s, 0x6ee08400, "2d", 3)
     "fadd": vectors(&o, s, 0x4e60d400, "2d", 3)
     "fsub": vectors(&o, s, 0x4ee0d400, "2d", 3)
