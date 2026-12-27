@@ -16,7 +16,7 @@ two are GitHub's runners and older: Neoverse V3 at e65cfe78, before the round th
 | dev.py test, fuzz.py, check.py | all match | all match | all match |
 | vknip, pdf-lib, of LLVM | 88.6% (was 83.1%) | 84.3% (was 80.3%) | 84.9% |
 | vknip, 1,002 files, of LLVM | 113.2% (was 100.9%) | 105.4% (was 93.5%) | 103.6% |
-| cold vknip build | 2.9 s | 3.0 s | **8.4 to 8.8 s** |
+| cold vknip build | about 3.0 s (RESULTS.md) | 3.0 s | **8.4 to 8.8 s** |
 | 33 other programs, median of LLVM | 91% (was 46%) | 73% (was 43%) | 32% |
 | memory, geometric mean, of LLVM's | 1.5x | 1.6x | 2.6x |
 
@@ -143,6 +143,8 @@ Things that cost time to find:
 * A list a loop grows has its length and storage in slots as well (mirrored, reload in emit.vu). Whatever
   changes it by another way than push and pop through its own name must reload them, on every path out,
   and without touching %rax or %rdx: they may hold a call's result and whether it failed.
+* build.sh uses the emit and arm64 that front.sh built, dev.py its own: after an edit, build both before timing
+  a cold build. And run dev.py vknip on x86-64 as well as ARM64: an error in one can be silent in the other.
 * A prefetch of a null pointer isn't free: it walks the page table each time.
 * An empty text may have no address: copy 16 bytes at once only for 1 to 16.
 

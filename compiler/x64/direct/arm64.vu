@@ -637,7 +637,9 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       put(&l, "ldp x29,x30,[sp],#16")
     "ret": put(&l, "ret")
     "dxthread": entry(&l, a)
-    "call": call(&l, a)
+    "call":
+      if b != "": panic("arm64: call {a},{b}: a count that regalloc.vu should have taken out")
+      call(&l, a)
     "jmp": tail(&l, a)
     "lock":
       # xadd reg,name(%rip)

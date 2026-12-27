@@ -98,6 +98,7 @@ type B:
   inl: Bool = false   # the call just emitted was expanded, and dropped what it changed itself
   cold: Str = ""      # what's seldom run: it goes behind the function's code
   lams: [Lam] = []    # closures that are expanded where they're called
+  bare: Bool = false  # the code goes to the assembler as it is, not through regalloc.vu (scoped)
 
 fn newlabel(var b: B) -> Str:
   b.id += 1
@@ -155,7 +156,8 @@ fn call(var b: B, dest: Str, p: [Str]):
     i -= 1
     b.code += " pushq " + p[i] + "\n"
   for j in 0..i: b.code += " mov " + p[j] + "," + reg(j) + "\n"
-  b.code += " call {dest},{i}\n"
+  # (how many registers it reads is for regalloc.vu, which takes the number out again)
+  b.code += " call {dest}\n" if b.bare else " call {dest},{i}\n"
   # (a push takes 16 bytes on ARM64: arm64.vu)
   if extra > 0: b.code += " add ${extra * 16 if b.arm else (extra + 1) / 2 * 16},%rsp\n"
 
@@ -4619,6 +4621,7 @@ fn scoped(g: Info, f: N, spec: {Str: Str}, arm: Bool):
   if f.a or f.ret == "~void": panic("cannot scope {f.n}")
   var b = B()
   b.arm = arm
+  b.bare = true
   b.id = 900000000
   let params = f.c[0].c
   var slots: [Str] = []

@@ -11,7 +11,7 @@ The same kind of machine as below (c8g.xlarge, Graviton4), the same stock vuc an
 | programs at 90% or more | 9 | 17 or 18 |
 | vknip, pdf-lib (paired.py) | 86.9% | 88.6% |
 | vknip, 1,002 files | 108.2% | 113.2% |
-| cold vknip build | 2.9 s | 2.88 to 2.93 s (five) |
+| cold vknip build | 2.9 s | about 3.0 s (not timed there: see below) |
 | memory, geometric mean, of LLVM's | 1.6x | 1.5x |
 
 The median is the 17th of 33, and the programs around it are at 88 to 92%: a run may give 90 or 92. A single
@@ -41,7 +41,17 @@ that fuzz.py had missed, both in lists kept in registers: a list changed by a fu
 condition kept its old length, and loading it again after a call that can fail lost the failure. cases/lists_cond.vu
 has both, and fuzz_texts.py finds the first in 11 of 12 rounds with the fixes taken out.
 
-Not done: a Mac, Neoverse V3, the full gate. Integer overflow still isn't checked here.
+The cold build: build.sh runs the emitter that front.sh made, and the five builds timed on Graviton4 (2.88 to
+2.93 s) still had the one from before this round. Side by side on a 2-core x86-64 machine, writing vknip's ARM64
+code takes 1.04 s with this round's emitter and 0.96 s with the earlier one, and a whole x86-64 build 2.76 to
+2.89 s (five). Rebuild it (front.sh, or HANDOFF.md's one command) before timing.
+
+x86-64, merged with main at c2a92d4f: 86 of 86 match, vknip passes check.py, 84.7% on pdf-lib and 106.7% on 1,002
+files. vknip had not built there since the commit that put argument counts on calls: the scoped wrapper
+isn't read by regalloc.vu, which takes the counts out, and ARM64's lowering ignored them. It stops on one now.
+
+Not done: a Mac, Neoverse V3, the merged version on Graviton4, the full gate. Integer overflow still isn't checked
+here.
 
 ## ARM64, first round, 2026-12-26
 

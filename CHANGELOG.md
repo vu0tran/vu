@@ -11,7 +11,7 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
 
 `compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 the median of 33 programs other than vknip went
 from 70% to 91% of the LLVM build's speed (geometric mean 58% to 69%); vknip is at 88.6% on pdf-lib and builds cold
-in 2.9 s. Map lookups no longer guess which of two slots a key is in, lists that grow in a loop keep their
+in about 3 s. Map lookups no longer guess which of two slots a key is in, lists that grow in a loop keep their
 length in a register, int, float, strip and split no longer go through the C runtime, and closures
 passed to small functions are expanded there. Rays, stc and join stay far behind (11%, 16%, 2%).
 
