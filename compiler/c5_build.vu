@@ -4366,6 +4366,7 @@ fn pbuild(var g: G, items: [Node]) -> Int:
     # (each expression's type, which the struct-of-arrays pass reads when it runs: compile_source)
     if g.c_later:
       for id, x in w.ety: g.ety[id] = x + ""
+    for id, x in w.kp_ty: kp_note(&g, id, x)
     for id, x in w.split_views: g.split_views[id] = x
     for id, x in w.fj_first: g.fj_first[id] = x + ""
     for id, x in w.fj_second: g.fj_second[id] = x + ""
@@ -5051,7 +5052,10 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
       iface_structs(g, &out)
       ifaces_out = true
     if n in g.structs:
-      out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
+      var kw = ""
+      if n in g.kp_flds:
+        for f in g.kp_flds[n]: kw += " int64_t kp_" + f + ";"
+      out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + kw + " }};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
     else:
@@ -5256,6 +5260,8 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     var parts: [Str] = []
     for f in g.structs[n].fields:
       if not is_copy(g, f.ty): parts.push(drop_code(g, f.ty, "p->" + cf(f.name)))
+    if n in g.kp_flds:
+      for f in g.kp_flds[n]: parts.push("if (p->kp_" + f + " & 1) vu_kp_drop(p->kp_" + f + ");")
     out.push("static void drop_S_" + n + "(T_" + n + " *p) {{ " + join(parts, " ") + " }}")
   for n in owned_enums:
     let fs_all = g.enums[n].variants.len
@@ -8374,6 +8380,14 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
   if g.ety_on: g.ety_cands = soa_cand_lists(items)
+  if soa and check_report == "" and versions and not lean and os.env("VU_KEEP") != "off":
+    var knames: {Str: Bool} = {}
+    var kids: {Int: Bool} = {}
+    for it in items:
+      if it.k == "fn": kp_look(it, &knames, &kids)
+    g.kp_on = knames.len > 0
+    g.kp_names = knames
+    g.kp_ids = kids
   g.par_omp = par_omp
   g.pm_off = pm_off
   g.pm_offk = os.env("VU_PARMAP_OFF")
@@ -8407,7 +8421,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if auto_state.state != "": inc_files = inc_begin(fs, os, &g, items, auto_state, sk.hashes)
   if inc.focus != "" or inc.state != "": inc_files = inc_begin(fs, os, &g, items, inc, sk.hashes)
   # (the C is put together after the rewrite below, only if there is none: Round 18C)
-  g.c_later = soa and check_report == "" and g.ety_on
+  g.c_later = soa and check_report == "" and (g.ety_on or g.kp_on)
   var clines = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
   # every check above; the rewritten one is checked and generated again
@@ -8422,8 +8436,17 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     if soa_mode != "full" and soa_mode != "hotcold":
       for row, _ in g.lix_rows: targs.push(row + "")
     var items2: [Node] = []
-    if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
-    else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
+    # (scans kept between calls, c4e_keep.vu: a program gets one of the two rewrites, this one when it
+    # keeps any scan and no layout is forced)
+    var kflds: {Str: [Str]} = {}
+    if g.kp_on and soa_mode != "full" and soa_mode != "hotcold":
+      var kty: {Int: Str} = {}
+      swap(&kty, &g.kp_ty)
+      let knames = copy(g.kp_names)
+      items2 = kp_rewrite(g, items, kty, knames, &kflds)
+    let kept = items2.len > 0
+    if not kept and mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
+    elif not kept: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
@@ -8436,6 +8459,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       g2.pm_offk = g.pm_offk + ""
       g2.oc_off = g.oc_off
       g2.fr_off = g.fr_off
+      swap(&g2.kp_flds, &kflds)
       swap(&g2.pm_prev, &g.pm_pick)   # (each parallel map as the first pass picked it: s_parmap)
       if not versions:
         g2.vdepth = 1000

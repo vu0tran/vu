@@ -464,6 +464,13 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
+  # scans kept between calls (c4e_keep.vu): fields scanned by name and the nodes whose types the first
+  # pass keeps, those types, and, in the pass after the rewrite, each struct's fields with a word
+  kp_on: Bool = false
+  kp_names: {Str: Bool} = {}
+  kp_ids: {Int: Bool} = {}
+  kp_ty: {Int: Str} = {}
+  kp_flds: {Str: [Str]} = {}
   split_views: {Int: Bool} = {}
   lfl_n: Int = 0   # the drop-last flags lfl_inline made (lines__D0, ...)
   splb_n: Int = 0   # a function's split batches (spl_batch_core: splb__PL0, ...), counted from 0 in each function
