@@ -1,0 +1,14 @@
+# Functions whose names, as labels, could be taken for registers or for the backend's own.
+fn g(n: Int) -> Int: return n + 1
+fn x0(n: Int) -> Int: return g(n) * 2
+fn sp(n: Int) -> Int: return x0(n) - 1
+fn rax(n: Int) -> Int:
+  if n == 0: return 0
+  return g(rax(n - 1))
+fn lr(f: fn(Int) -> Int, n: Int) -> Int: return f(n)
+fn main():
+  print("{g(1)} {x0(2)} {sp(3)} {rax(5)} {lr(g, 6)}")
+  let c: Chan[Int] = chan(1)
+  spawn send(c, 7)
+  print("{c.recv() else 0}")
+fn send(own c: Chan[Int], n: Int): c.send(g(n))

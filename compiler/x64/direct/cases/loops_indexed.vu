@@ -1,0 +1,51 @@
+type V:
+  x: Int
+  y: Float
+fn total(xs: [Float]) -> Float:
+  var s = 0.0
+  for i, x in xs: s += x * float(i)
+  return s
+fn find(xs: [Str], w: Str) -> Int:
+  for i, x in xs:
+    if x == w: return i
+  return -1
+fn main():
+  var xs: [Float] = []
+  for i in 0..1000: xs.push(float(i) * 0.5)
+  print("{total(xs)} {find(["a", "b", "c"], "c")} {find([], "c")}")
+  let vs = [V(1, 0.5), V(2, 1.5), V(3, 2.5)]
+  var a = 0
+  var b = 0.0
+  for i, v in vs:
+    a += i * v.x
+    b += v.y
+  print("{a} {b}")
+  for i, v in vs:
+    for j, u in vs:
+      if j > i: break
+      a += i * j * u.x * v.x
+  print("{a}")
+  var grid = [[1, 2], [3, 4]]
+  for i, row in grid:
+    for j, c in row: a += c * (i + j)
+  print("{a}")
+  for i, c in "héy".codes(): a += i * int(c)
+  print("{a}")
+  let m = {"x": 1, "y": 2}
+  for k, v in m: a += v + k.len
+  print("{a}")
+  var fs: [fn() -> Int] = []
+  for i, r in grid: fs.push(own fn() => i * 10)
+  print("{fs[0]()} {fs[1]()}")
+  var bs = bytes("abc")
+  for i, x in bs: a += i * int(x)
+  for i, x in grid[1]: a += i * x
+  print("{a}")
+  var ws = ["b", "c", "a"]
+  for i, var w in ws: w += "{i}"
+  print(",".join(ws))
+  unordered for i in 0..xs.len: b += xs[i]
+  print("{b}")
+  var hi = 0.0
+  for i in 0..xs.len: hi = max(hi, xs[i])
+  print("{hi}")

@@ -1,0 +1,28 @@
+type G:
+  x: Int
+  s: Str
+  f: Float = 1.5
+  l: [Int]
+fn bump(var g: G) -> Int:
+  g.x += 1
+  return 10
+fn word(var g: G) -> Str:
+  g.l.push(3)
+  return "w{g.l.len}"
+fn main(os: Os):
+  var g = G(1, "a", 0.5, [1])
+  g.s += word(&g)
+  g.s += word(&g) + "-"
+  g.l[0] += bump(&g)
+  g.f += float(bump(&g))
+  g.f -= g.f.floor()
+  var p = 7.75
+  p -= p.floor()
+  print("{g.x} {g.s} {g.l[0]} {g.l.len} {g.f} {p}")
+  let t = os.time()
+  print("{t > 1700000000.0}")
+  let h = share("te" + "xt")
+  let k = h.share()
+  let w: Shared[fn(Int) -> Int] = share(own fn(n: Int) => n + 1)
+  let v = w.share()
+  print("{k.value} {h.value} {(v.value)(4)}")

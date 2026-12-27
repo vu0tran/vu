@@ -26,6 +26,23 @@ Checked: test 7396 (reordered, missing, repeated, escaped, long and empty names,
 field's, broken values, a type inside itself) gives what the decoder before gave; 400 generated documents, ten
 of them malformed, give what Python's json gives, with sanitizers too; `run_json.sh`, 109 of 109.
 
+## CI: a pull request runs less, the scheduled gate everything
+
+A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
+account's 20 runners, and any file under `compiler/` asked for all of it.
+
+- **The direct backend alone (`compiler/x64/`) runs no gate suite and no `ci` group**: none of them builds it.
+  `direct-arm.yml` tests it, on every pull request that touches it and now on Linux x86-64 too.
+- **A change to the compiler's Vu source** leaves `run_split.sh`, `run_differential.sh`, `run_mt.sh` and
+  `run_wasm.sh` to the scheduled run on main (`gate_plan.py --light`), and runs only the targeted tests whose C or
+  error it changes (`tools/changed_tests.py`). The runtime (`compiler/rt/`) keeps the last two. macOS runs only
+  `core` unless hand-written C, a shell script or a workflow changed. The plan for #261, tried by hand: 8 parts of
+  10 minutes for 16 of 14, 223 of 2,831 targeted tests.
+- **What this gives up**: a failure only those suites find shows after the merge, in the run that starts within two
+  hours of it. A smaller run leaves `gate-light-TREE`, never `gate-passed-TREE`, so that run always takes place, and
+  the next one doesn't stop it. `gh workflow run gate.yml --ref BRANCH` runs every suite before a merge.
+- Test 6749 took 15.3 s, near its 60 s limit on a busy runner (it timed out once): it makes the same texts 16
+  bytes at a time, 1.2 s. A `ci` job stops after 60 minutes: a macOS one was stuck for 99.
 ## Real programs as the measure (bench/apps)
 
 The small benchmarks said the optimizations of #252 and #258 made programs faster, and for joins, sorts and big
@@ -47,6 +64,22 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## The direct backend takes most of the language
+
+`compiler/x64/direct` was made for vknip and refused much of what other programs use. The checker now hands
+it every instance it makes of generic functions, structs and interfaces, and what each call means, so methods,
+interfaces, generics, JSON, sets, optional numbers, closures and calls of C compile too.
+
+- Of the repository's own tests (`sweep.py tests`, on an M-series Mac) 2,086 of 2,295 are right, 209 refused and
+  none wrong. Before: 1,648 of 2,249 right, 599 refused, 2 wrong. (tests/modules, 46 programs, is new in it.)
+- **Found on the way**: variants of the same name in two modules were taken for one another, a silent wrong
+  result; `os.sleep()` in a par loop ran on; a function named `g` didn't assemble on ARM64.
+- The first sweep of the new parts found nine wrong programs: closures that give away part of what they were
+  given, var parameters of functions written in place, tuples taken apart, a program's own `==` inside lists,
+  chains a million values deep, a program's own C files. All are cases or tests that pass now.
+- Random programs (`fuzz.py`, `fuzz_texts.py`): 164 and 20 rounds of texts, no difference from vuc's builds.
+- Not run: x86-64 and ARM64 Linux by hand (CI does), and vknip's speed again.
 
 ## Big maps and big blocks: fewer waits on memory
 
