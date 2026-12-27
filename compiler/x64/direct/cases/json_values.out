@@ -1,0 +1,27 @@
+exit 0
+{"id":1,"price":2,"tags":["x","é\"\n"],"kind":{"Sized":{"w":3,"name":null}},"note":null,"left":5,"per":{"k":1,"z":2},"ok":true,"b":97,"pair":[4,"p"],"s":[1,2]}
+ok {"id":1,"price":2,"tags":["x","é\"\n"],"kind":{"Sized":{"w":3,"name":null}},"note":null,"left":5,"per":{"k":1,"z":2},"ok":true,"b":97,"pair":[4,"p"],"s":[1,2]}
+fail missing field 'price' at byte 9
+fail id: expected a number at byte 6
+ok {"id":1,"price":2,"tags":["x","é\"\n"],"kind":{"Sized":{"w":3,"name":null}},"note":null,"left":5,"per":{"k":1,"z":2},"ok":true,"b":97,"pair":[4,"p"],"s":[1,2]}
+fail kind.Sized.w: expected a whole number at byte 61
+fail kind: expected one of: Sized at byte 57
+fail pair: expected an array of 2 elements at byte 145
+fail pair: expected an array of 2 elements at byte 149
+fail b: expected a number from 0 to 255 at byte 132
+fail extra data after the JSON value at byte 160
+fail expected an object at byte 0
+fail expected an object at byte 0
+ok 4 [1,null,0,-9223372036854775808]
+fail [1]: number too large for an Int at byte 4
+fail expected ',' or ']' at byte 5
+fail [1]: expected a number at byte 3
+[1,-0,1.5,1e+21,1e-07,100000] "a\\\t\u0000" {"a":[true,false]}
+{"a":3,"b":2} 2
+["Small",{"Sized":{"w":1,"name":"q"}},"Large"] 3
+expected one of: Small, Large (Sized is written as an object, like {"Sized": {...}}) at byte 0
+expected one of: Small, Large (Sized is written as an object, like {"Sized": {...}}) at byte 0
+expected a variant name at byte 2
+expected one of: Sized at byte 9
+expected one variant at byte 24
+expected a variant of Kind (Small, Large, Sized) at byte 0
