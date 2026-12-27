@@ -9,7 +9,7 @@ PY=${MAIL_PY:-python3}
 if ! $PY -c 'import aiosmtpd' 2>/dev/null; then echo "0 passed, 0 failed (skipped: no aiosmtpd)"; exit 0; fi
 work=$(mktemp -d)
 pass=0; fail=0
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build mail/main.vu $flags -o "$work/main" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build $flags"; cat "$work/err"; continue; fi
   if timeout 300 $PY -W ignore mail/server.py "$work/main" > "$work/res" 2>"$work/err"; then pass=$((pass+1)); echo "ok    $flags ($(tail -1 "$work/res"))"
   else fail=$((fail+1)); echo "FAIL  $flags"; tail -20 "$work/res"; grep -v 'auth_require_tls\|login_data' "$work/err" | tail -5; fi

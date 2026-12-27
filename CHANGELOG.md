@@ -40,8 +40,48 @@ Attack rounds: the first found the write methods, `.sift_up`, the loops over `.s
 indexes of one place were left to the C compiler's order. A fourth found nothing new for assignments. Still open:
 arguments of one call whose order C leaves open, or that a later argument changes (`m.get(i, next(&i))`).
 
-Checked: 561 targeted tests; the probes in quick and release builds; tests 7411 (50 forms, the order printed), 7412 (an index
+Checked: 568 targeted tests; 52 random programs for kept scans; the probes in quick and release builds; tests 7411 (50 forms, the order printed), 7412 (an index
 from a channel) and 7413 (34 forms) with sanitizers too; gcc 14 with the gate's flags reports nothing.
+
+## Extern calls in a loop moved out of its function
+
+`vu build` gave C that didn't compile ("use of undeclared identifier 'vu_inpar'") for a function with a loop like
+
+```
+for t in tabs:
+  if web(t.url):
+    let site = window_name(ffi, t.url)
+    names[t.id] = site + ""
+    if site not in shown: shown.push(site)
+```
+
+The compiler moves such a loop's general version, which seldom runs, into a function of its own. A function that
+calls C asks once, at its start, whether it runs inside a par loop, and the function made for the loop didn't
+ask. Now it does, and where no par loop can reach it the question is left out, as elsewhere.
+
+Tests: `tests/ffi/116_loop_moved_out`, which the compiler before this can't build, and `117_moved_loop_in_par`: the
+same function called from a par loop still stops the program with the message. One round; nothing else found.
+
+## Comprehensions over a list whose scans are kept
+
+`let ids = [r.id for r in s.rows if r.id > n]`, with no type written, was refused by `vu build` ("can't tell the
+type of this comprehension's elements") when `s.rows` is a list in a struct, though `vu check` took it: since
+scans are kept between calls, the comprehension's loop is one, and the checker, which reads the type from what
+that loop adds, didn't look inside. So was `s.rows = [Row(...) for r in s.rows if ...]`, and maps, sets and
+nested ones. It looks inside now, and past the marks that may stand before the loop.
+
+Two older faults beside it:
+
+- In `[i + r.id for i, r in s.rows]` the counter `i` was taken for an element when the type isn't written, which
+  refused the program (`vu check` too). It's an Int now.
+- A comprehension inside an expression, or making a map or a set, over a list the compiler stores split by field:
+  `vu build` refused it ("'for r in ...' needs a list"), as the rewrite passed over its loop.
+
+Attacked with tests 7424 and 7425 and with the generator of random programs for kept scans, which writes filtered
+comprehensions now (it hadn't: that is why it missed this). 120 of its programs compile, and 48 were run against
+the same program with nothing kept, 8 of them with ASan and UBSan: no difference. Rounds one to three found the
+two older faults and two mistakes in the mend itself (an element put together inside the filter's block; a list
+that is itself split by field); the last found nothing.
 
 ## Loops over maps with close Int keys
 
@@ -244,6 +284,38 @@ runtime with 1, 2 and 4 threads and passes on this one; ThreadSanitizer (gcc) fi
 on main before it: on a busy machine the pieces were all in the pipe before the reader ran (141 tries of 200 beside
 12 busy processes on 2 cores). The writer now waits until its first piece has been read: 200 of 200 pass there, and
 a reader that never pauses still fails.
+
+## CI: macOS's split builds and services once a day
+
+A merge ran 9 jobs on macOS, where the account has 5 runners. The three split jobs took 7 to 14 minutes each and
+the services job about 5, mostly on what Linux checks too. They now run daily (and by hand); a merge keeps `core` and the
+targeted tests. **What this gives up**: a failure only they find (three on arm64 Macs so far, none the
+compiler's fault) shows up to a day later.
+
+## CI: a quick tier for pull requests, aimed at five minutes
+
+In the runs of Dec 27 a pull request's checks took 20 to 126 minutes, for three reasons: waiting for one of the
+account's 20 runners (5 for macOS), up to 80 minutes; work the change couldn't affect; and parts that ran 28 to 36
+minutes though planned at 14.
+
+- **`tests/quick.py` plans a pull request.** Both compilers write the C of every program, and a targeted test, or a
+  suite that only builds the repository's programs, runs only if its C or errors changed. Of 2,821 targeted tests,
+  #267 changes 149 and #263 279. #250 and #252 change about 2,150: then up to a budget are chosen, two for each piece
+  of changed C that programs share, and the rest are left to the whole gate on main.
+- **Each program is built once**, with the sanitizers: release, `--san`, `--san-pool` and `--tsan` builds compile
+  the same C, and the C compiler is nearly all the time (12 tests: 62 s building, 1.5 s running).
+- **The compiler is bootstrapped with clang -O0**: 8 s for 127 on two cores, and it writes the same C.
+- **The fixed point is checked by writing the seed again** from the compiler the seed made, in seconds.
+- **ARM64 and macOS**: 2 jobs and 1 for a pull request, with the tests it affects; they ran all of them in 13.
+- **main's own runs leave room**: at most 5 parts of the whole gate and 3 jobs of ci.yml at once.
+- The direct backend's jobs no longer build the optimized compiler on a pull request, and build its programs side by side.
+
+**What this gives up**: `run_memo.sh`, and for a runtime change `run_mt.sh` and `run_wasm.sh`, now run only after the
+merge, as do release and pool builds, and most of the tests when most C changes. The whole gate on main takes longer.
+**Measured** (gate run 52148767857, before the last replanning): planning 19 s, 14 of 16 jobs passed in 1 to 6 minutes. The other
+two were a shard of `run_split.sh`, now left to main always, and macOS, which got no runner in 11 minutes and which the
+verdict no longer waits for. **Not measured**: a pull request that changes the C the compiler writes.
+`r22_13_chain_20000.vu` runs only in the whole gate: the unoptimized compiler runs out of stack on it.
 
 ## CI: a pull request runs less, the scheduled gate everything
 
@@ -856,25 +928,30 @@ block of its own from its key's insert to its removal (`map_outside`, `rt/map_ic
 moves 8 bytes a key, a value never moves, and it is copied into its block once. Nothing to write or
 turn on; the order, copies and borrowing are as they were.
 
-Measured on an M1 Max that other work was using (best of three by cycles; the same compiler with the
-values in the table, `VU_MAP_IN=100000`, against `VU_MAP_IN=1`), `V` a struct of Ints and one empty list.
-Outside / in the table:
+Measured with `bench/big_map_values.py` on an M1 Max that other work was using (the same compiler with the values
+outside, `VU_MAP_IN=1`, and in the table, `VU_MAP_IN=100000`), `V` a struct of Ints and one empty list. Outside /
+in the table, two runs of the script (the best of three and of five by cycles):
 
 | value | case | cycles | instructions | page faults |
 |---|---|---|---|---|
-| 288 bytes | 20,000 keys added, spread out | 0.55 | 0.58 | 2,121 / 5,869 |
-| 288 bytes | 20,000 keys looked up, 100 times | 0.81 | 0.76 | 707 / 1,251 |
-| 512 bytes | 20,000 keys added, spread out | 0.33 | 0.51 | 3,802 / 8,874 |
-| 512 bytes | 1,000 keys added, spread out | 0.37 | 0.46 | 574 / 1,653 |
-| 512 bytes | 1,000 keys looked up, 3,000 times | 0.96 | 0.88 | 312 / 411 |
-| 960 bytes | 20,000 keys added, spread out | 0.44 | 0.46 | 7,075 / 14,804 |
-| 512 bytes | **slower:** 5 keys added | 1.12 | 1.14 | 301 / 316 |
-| 512 bytes | **slower:** 1,000 keys added in increasing order | 1.14 | 1.32 | 759 / 495 |
-| 288 bytes | **slower:** 1,000 keys added in increasing order | 1.88 | 1.33 | 357 / 306 |
+| 288 bytes | 20,000 keys added, spread out | 0.54-0.98 | 0.67-0.74 | 1,913-3,001 / 3,827-3,915 |
+| 288 bytes | 20,000 keys looked up, 100 times | 0.58-0.64 | 0.75-0.76 | 707-708 / 1,250-1,251 |
+| 512 bytes | 20,000 keys added, spread out | 0.35-0.66 | 0.46-0.60 | 2,962-3,345 / 4,750-9,622 |
+| 512 bytes | 1,000 keys added, spread out | 0.46-0.66 | 0.47-0.49 | 678-715 / 1,164-1,364 |
+| 512 bytes | 1,000 keys looked up, 3,000 times | 0.75-0.77 | 0.87-0.89 | 312 / 408 |
+| 960 bytes | 20,000 keys added, spread out | 0.32-0.40 | 0.35-0.40 | 4,434-6,215 / 15,788-19,207 |
+| 512 bytes | **slower:** 5 keys added | 1.10-1.20 | 1.15-1.17 | 302-308 / 285-289 |
+| 512 bytes | **slower:** 1,000 keys added in increasing order | 0.89-1.16 | 1.12-1.17 | 375-649 / 586-795 |
+| 288 bytes | **slower:** 1,000 keys added in increasing order | 1.13-1.19 | 1.22-1.27 | 601-679 / 509-537 |
 
-System time was 0 to 20 ms a run, too coarse to compare. The limit is where the instructions of a
-growing table jump (from 256 bytes a copy is a call): below it, spread-out keys gained less than
-keys in order lost. The cycles of runs under 30 million vary by a fifth from run to run.
+**Corrected:** the programs behind the first table here were not kept, so nobody could repeat it. They are written
+again in that script, and these are its figures. By instructions, every case gains or loses as it did. The first
+table lay outside these ranges in 6 of the 9 cases for instructions, by 0.15 at most, and in 6 for cycles, by
+0.19 at most but for the last one, which had 1.88. Where much memory comes from the system the instructions
+vary from run to run too, with the page faults.
+
+The limit of 256 bytes was chosen because from there on a copy is a call, so the instructions of a growing table
+jump.
 
 Not changed: maps with Str keys keep big values in the table, and `let s = m[k]` still copies a
 struct of plain numbers.

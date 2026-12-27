@@ -26,7 +26,7 @@ transaction: 3,7, then not enough: -4
 fencing: stale done left 1, stale extend false, extend true, done left 0
 lost last attempt: true then true, 1 failed'
 pass=0; fail=0
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build jobs/main.vu $flags -o "$work/jobs" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build $flags"; cat "$work/err"; continue; fi
   got=$(timeout 300 "$work/jobs" "$port" 2>"$work/err"); rc=$?
   if [ "$got" = "$want" ] && [ $rc -eq 0 ] && ! grep -q 'ERROR\|runtime error' "$work/err"; then pass=$((pass+1)); echo "ok    jobs $flags"
@@ -34,7 +34,7 @@ for flags in "--release" "--san"; do
 done
 # std/migrate, in stages
 m="$work/mig"
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build jobs/migrations_test.vu $flags -o "$work/mig_bin" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build migrate $flags"; cat "$work/err"; continue; fi
   asp "psql -h $work/sock -p $port -U postgres -q -d appdb -c 'drop table if exists vu_migrations, mig_a, mig_b, mig_c, mig_d' >/dev/null 2>&1"
   rm -rf "$m"; mkdir "$m"

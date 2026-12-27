@@ -1,8 +1,8 @@
 #!/bin/sh
-# Bootstrap from the generated seed. VU_BOOTSTRAP_JOBS=1 keeps the single-file build.
+# Bootstrap from the generated seed. VU_BOOTSTRAP_OPT=-O0: in seconds, a slower compiler that writes the same C. VU_BOOTSTRAP_JOBS=1 keeps the single-file build.
 cd "$(dirname "$0")" || exit 1
 echo "vu: building the compiler from vuc_seed.c (once)" >&2
-flags="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O2"
+flags="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w ${VU_BOOTSTRAP_OPT:--O2}"
 work=$(mktemp -d ./bootstrap.XXXXXXXX) || exit 1
 trap 'rm -rf "$work"' EXIT
 jobs=${VU_BOOTSTRAP_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}

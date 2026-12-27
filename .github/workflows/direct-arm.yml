@@ -38,6 +38,11 @@ jobs:
           mkdir "$RUNNER_TEMP/pdf" && tar xzf "$RUNNER_TEMP/p.tgz" -C "$RUNNER_TEMP/pdf"
           echo "PDF_LIB=$RUNNER_TEMP/pdf/package" >> "$GITHUB_ENV"
           if [ "$(uname)" = Linux ]; then lscpu; else sysctl -n machdep.cpu.brand_string; cc --version; fi
+      # (the compiler was built from its seed in every job, 1.5 minutes of 4. A pull request's is built without
+      # optimization, in seconds: it writes the same C. main's, whose speed is measured here, as before)
+      - name: The compiler, quickly
+        if: github.event_name == 'pull_request'
+        run: sh tests/quick_compiler.sh
       - name: Build the front end and the backend
         run: ./vu check compiler/x64/direct/emit.vu && sh $D/front.sh
       - name: Tests
@@ -47,7 +52,7 @@ jobs:
       - name: vknip, cold builds and against LLVM
         run: |
           set -o pipefail
-          for i in 1 2 3; do s=$(python3 -c 'import time;print(time.time())'); sh $D/build.sh /tmp/v$i; python3 -c "import time;print('cold build %.2f s' % (time.time()-$s))"; done 2>&1 | tee /tmp/vknip.txt
+          for i in ${{ github.event_name == 'pull_request' && '1' || '1 2 3' }}; do s=$(python3 -c 'import time;print(time.time())'); sh $D/build.sh /tmp/v$i; python3 -c "import time;print('cold build %.2f s' % (time.time()-$s))"; done 2>&1 | tee /tmp/vknip.txt
           VU_X64_TIME=1 sh $D/build.sh /tmp/v4 2>&1 | tee -a /tmp/vknip.txt
           python3 $D/dev.py vknip 2>&1 | tee -a /tmp/vknip.txt
       - name: Where vknip's time goes
