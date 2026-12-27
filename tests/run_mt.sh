@@ -51,6 +51,9 @@ tests=()
 for f in $( (grep -l "^spawn \|  spawn \|unordered for" targeted/*.vu; ls targeted/*_par_nest_*.vu) | sort -u); do
   [ "$(sed -n '2s/^# expect: \([a-z]*\) .*/\1/p' "$f")" = output ] && tests+=("$f")
 done
+# SHARD=I/N (CI's gate): every Nth test from the Ith; the programs after them are shard 1's
+sh=${SHARD:-1/1}; si=${sh%/*}; sn=${sh#*/}
+if [ "$sn" != 1 ]; then tests=($(printf '%s\n' "${tests[@]}" | awk -v i="$si" -v n="$sn" '(NR - 1) % n + 1 == i')); fi
 i=0; for f in "${tests[@]}"; do i=$((i+1)); mkdir -p "$work/$i"; printf '%s\0%s\0' "$f" "$work/$i"; done |
   xargs -0 -n 2 -P "$ncpu" bash -c 'one_build "$0" "$1"'
 i=0; for f in "${tests[@]}"; do i=$((i+1)); printf '%s\0%s\0' "$f" "$work/$i"; done |
@@ -61,6 +64,7 @@ for f in "${tests[@]}"; do
   if [ -f "$work/$i/res" ]; then { read -r name; read -r rc; read -r detail; } < "$work/$i/res"; check "$name" "$rc" "$detail"
   else check "$(basename "$f" .vu)" 1 "the runner itself failed"; fi
 done
+if [ "$si" != 1 ]; then echo "$pass passed, $fail failed"; [ $fail -eq 0 ]; exit; fi
 $VU build mt/print_lines.vu -o "$work/p" >/dev/null 2>&1
 for i in 1 2 3; do
   r=$("$work/p" | python3 -c "

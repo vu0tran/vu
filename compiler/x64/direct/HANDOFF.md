@@ -2,6 +2,15 @@
 
 ## Start here
 
+**2026-12-27:** the figures below were measured without overflow checks, on programs the backend was tuned
+for. With the checks the 33 programs' median is 86%, and 142 others are at 47% (RESULTS.md, first section).
+Run `python3 sweep.py tests` after a change to the emitter (3 minutes on 2 cores; it takes several GB): one
+program is wrong there now, and a new one is a bug. `sh compile.sh FILE.vu -o OUT` builds any program.
+
+Next, by what they'd give: (1) the optimizations the LLVM path decides while it writes C, moved to a step
+both backends share (proven ranges first: `plan.always` in c4_stmt.vu holds, by node, the checks it proved
+needless); (2) the most frequent refusals `sweep.py` lists.
+
 The main targets are ARM64: Graviton and Macs (Apple silicon). vknip on pdf-lib is over its target, 80%
 of LLVM or more, on every machine measured, and the median of 33 other programs is 91% on Graviton4.
 **What's left: the Mac's cold build**, which was over its 7.5 s limit when last measured, and the

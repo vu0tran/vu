@@ -1,0 +1,32 @@
+# attack: a loop indexes a list a function lent out of a struct (a view, copied when the struct changes), and its body changes that struct, growing and overwriting the list the view points into: the header the loop held was a value where the copy needs the view's pointer, and the C didn't compile
+# expect: output 14 31 17 12 42 18 14 99
+type T:
+  a: [Int]
+  b: [Int]
+  flat: [Int]
+
+fn items(t: T, l: Int) -> [Int]:
+  if l < 0: return []
+  let start = t.a[l]
+  var out = t.flat[start..start + t.b[l]]
+  return out
+
+fn note(var t: T, x: Int) -> Int:
+  t.flat.push(x)
+  if x > 10: t.flat[0] = 99
+  return x + t.flat.len
+
+fn total(var t: T, l: Int, hints: [Int]) -> [Int]:
+  let vals = items(t, l)
+  var out: [Int] = []
+  for i in 0..vals.len:
+    var h = 0
+    if i < hints.len: h = hints[i]
+    out.push(note(&t, vals[i] + h))
+  return out
+
+fn main():
+  var t = T([0, 3], [3, 4], [5, 20, 7, 1, 30, 3, 4])
+  let a = total(&t, 0, [1, 2])
+  let b = total(&t, 1, [])
+  print("{a[0]} {a[1]} {a[2]} {b[0]} {b[1]} {b[3]} {t.flat.len} {t.flat[0]}")

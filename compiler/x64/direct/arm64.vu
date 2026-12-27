@@ -28,6 +28,7 @@ type L:
   n: Int = 0
   fails: Bool = false   # .Lf{nf}, the jump to .Lbounds, is wanted at the end of this stretch of code
   nf: Int = 0
+  pool: Bool = false    # numbers loaded from behind the code wait to be laid down
   mac: Bool = false
   tls: {Str: Int} = {}  # a thread variable's place in the block x28 points at
   size: Int = -1        # the block's size so far, while its section is read
@@ -79,6 +80,14 @@ fn num(s: Str) -> Int:
 fn constant(var l: L, r: Str, v: Int):
   if v >= 0 and v < 65536 or (v < 0 and v >= -65536):
     put(&l, "mov {r},#{v}")
+    return
+  var pieces = 0
+  for i in 0..4:
+    if (v >>> (16 * i)) & 65535 != (65535 if v < 0 else 0): pieces += 1
+  # (one load instead of three or four instructions; the assembler keeps the numbers behind the function)
+  if pieces > 2:
+    put(&l, "ldr {r},={v}")
+    l.pool = true
     return
   var first = true
   for i in 0..4:
@@ -319,9 +328,9 @@ fn cc(l: L, c: Str) -> Str:
     "ge": return "ge"
     "g": return "gt"
     "le": return "le"
-    "b": return "lo"
-    "be": return "ls"
-    # (after a comparison of floats, one with NaN is neither above nor below)
+    "b": return "lt" if l.flags == "fp" else "lo"
+    "be": return "le" if l.flags == "fp" else "ls"
+    # (after a comparison of floats, one with NaN isn't above, and counts as below)
     "a": return "gt" if l.flags == "fp" else "hi"
     "ae": return "ge" if l.flags == "fp" else "hs"
     "s": return "mi"
@@ -610,8 +619,11 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       elif op == "cmpb": size = 1
       compare(&l, a, b, size)
     "test":
-      let w = width(l, a)
-      if w == 8: put(&l, "tst {xreg(l, a)},{xreg(l, b)}")
+      let w = width(l, a) if is_reg(l, a) else width(l, b)
+      if a[0] == '$':
+        if not mask(num(a[1..a.len])): panic("arm64: test {a}")
+        put(&l, "tst {xreg(l, b)},#{a[1..a.len]}")
+      elif w == 8: put(&l, "tst {xreg(l, a)},{xreg(l, b)}")
       elif w == 4: put(&l, "tst {wreg(l, a)},{wreg(l, b)}")
       else: put(&l, "tst {wreg(l, a)},#255")
       l.flags = ""
@@ -668,6 +680,8 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       let at = address(&l, a, 8, "x14")
       put(&l, "prfm pldl1keep,{at}")
     "sqrtsd": put(&l, "fsqrt {xmm(b)},{xmm(a)}")
+    "negsd": put(&l, "fneg {xmm(b)},{xmm(a)}")
+    "abssd": put(&l, "fabs {xmm(b)},{xmm(a)}")
     "ucomisd":
       put(&l, "fcmp {xmm(b)},{xmm(a)}")
       l.flags = "fp"
@@ -683,10 +697,12 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
 
 # Where code can't run on: the jump to .Lbounds that branches so far go through.
 fn failures(var l: L):
-  if not l.fails: return
-  l.out.push(".Lf{l.nf}: b .Lbounds\n")
-  l.nf += 1
-  l.fails = false
+  if l.fails:
+    l.out.push(".Lf{l.nf}: b .Lbounds\n")
+    l.nf += 1
+    l.fails = false
+  if l.pool: l.out.push(".ltorg\n")
+  l.pool = false
 
 fn line(var l: L, s: Str):
   if s.len == 0: return
@@ -789,7 +805,55 @@ fn plain(s: Str, var base: Str) -> Int:
   base = s[1..c] + ""
   return num(s[c + 2..s.len - 1])
 
+# A register floats are kept in (regalloc.vu), not one of the two they're worked on in.
+fn kept_float(s: Str) -> Bool:
+  return s.len > 1 and s[0] == 'd' and s != "d0" and s != "d1"
+
+# fmov d0,A; fmov d1,B; fadd d0,d0,d1; fmov C,d0 -> fadd C,A,B. (The emitter fills d0 and d1 in front of
+# each operation, and reads d0 right after it, never later.)
+fn fuse_floats(var out: [Str]):
+  for i in 0..out.len:
+    if out[i].len < 8 or not (out[i].startswith(" f") or out[i].startswith(" scvtf ")) or out[i].startswith(" fmov "): continue
+    let sp = out[i].find(" ", 1)
+    let op = out[i][1..sp] + ""
+    var part: [Str] = []
+    for x in from(out[i], sp + 1).split(","): part.push(x + "")
+    var first = 1
+    if op == "fcmp": first = 0
+    elif not (op in ["fadd", "fsub", "fmul", "fdiv", "fsqrt", "fneg", "fabs", "fcvtzs", "scvtf"]): continue
+    for k in first..part.len:
+      if part[k] != "d0" and part[k] != "d1": continue
+      var j = i - 1
+      var steps = 0
+      while j >= 0 and steps < 4:
+        if out[j] != "":
+          steps += 1
+          if out[j].startswith(" fmov {part[k]},"):
+            let x = from(out[j], 6 + part[k].len + 1)
+            if kept_float(x):
+              # (x*x reads both: the other operand's own copy is found the same way)
+              var twice = false
+              for q in first..part.len:
+                if q != k and part[q] == part[k]: twice = true
+              if not twice:
+                part[k] = x + ""
+                out[j] = ""
+            break
+          if not out[j].startswith(" fmov d") and not out[j].startswith(" ldr d"): break
+          if out[j].startswith(" ldr {part[k]},"): break
+        j -= 1
+    if part[0] == "d0" and op != "fcmp":
+      let j = after(out, i)
+      if j < out.len and out[j].startswith(" fmov d") and out[j].endswith(",d0\n"):
+        let to = from(out[j], 6)
+        let q = after(out, j)
+        if kept_float(to[0..to.find(",")]) and (q >= out.len or out[q].find("d0") < 0 or out[q].startswith(" fmov d0,") or out[q].startswith(" ldr d0,")):
+          part[0] = to[0..to.find(",")] + ""
+          out[j] = ""
+    out[i] = " {op} {",".join(part)}\n"
+
 fn polish(var out: [Str]):
+  fuse_floats(&out)
   for i in 0..out.len:
     if out[i].len < 6 or out[i][0] != ' ': continue
     # (without the flags more of the processor's units can do it)

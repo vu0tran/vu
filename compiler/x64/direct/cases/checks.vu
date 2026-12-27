@@ -1,0 +1,25 @@
+# What fits exactly, next to the largest and smallest Int, and the sums the compiler proves can't overflow.
+type P:
+  k: Int32
+  n: Int
+fn sum(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+fn hash(n: Int) -> Int:
+  var h = 7
+  for i in 0..n: h = (h * 31 + i * i) % 1000000007
+  return h
+fn main():
+  let big = 9223372036854775807
+  let one = args().len
+  var x = big - one
+  x += 1
+  print("{x} {0 - x - 1} {(big - one) + one} {4611686018427387903 * (one + 1) + 1}")
+  print("{sum([big, -5, 5])} {hash(1000)} {1 << (62 + one - 1)} {-(0 - big)} {abs(0 - big)}")
+  let p = P(2147483646 + one, big)
+  print("{p.k} {p.n - big} {int(9.2e18)} {int(-9.2e18)}")
+  var b: Byte = 200
+  b += byte(55 * one)
+  print("{b} {byte(254 + one)}")
+  for i in big - 3..big: print("{i + 1}")

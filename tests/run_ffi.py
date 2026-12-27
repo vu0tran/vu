@@ -30,8 +30,29 @@ def run(args, cwd=None, env=None, timeout=300):
     return r.returncode, r.stdout.decode('utf-8', 'replace'), r.stderr.decode('utf-8', 'replace')
 
 
+def release_cases(cases, xenv={}):
+    """Those whose glue decides the x28 mode or carving, as release builds (see below)."""
+    for case in cases:
+        if not ('_x28_' in case or '_carve' in case):
+            continue
+        d = os.path.join(D, case)
+        head = open(os.path.join(d, 'main.vu')).read().split('\n')
+        kind, _, want = head[1].removeprefix('# expect: ').partition(' ')
+        if kind != 'output':
+            continue
+        exe = os.path.join(work, case + '_release')
+        rc, out, err = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=d)
+        if rc == 0:
+            rc, out, err = run([exe], cwd=d, env=xenv if case.startswith('52_') else None)
+        check(f'{case}: the same in a release build', rc == 0 and out.rstrip('\n') == want, f'exit {rc}, output [{out.rstrip()}], {err[:300]}')
+
+
 D = os.path.join(HERE, 'ffi')
-for case in sorted(os.listdir(D)):
+# SHARD=I/N (CI's gate): every Nth case from the Ith; the checks after the cases are shard 1's, and so
+# is 52, which they set up
+si, sn = (int(x) for x in (os.environ.get('SHARD') or '1/1').split('/'))
+mine = [c for i, c in enumerate(sorted(os.listdir(D))) if (i % sn == si - 1 and not c.startswith('52_')) or (si == 1 and c.startswith('52_'))]
+for case in mine:
     if case in ('glue', 'elf'):
         continue
     # libvips (vips/, the vuvips package) is tested only where it's installed
@@ -58,6 +79,11 @@ for case in sorted(os.listdir(D)):
         got = out.rstrip('\n')
         check(name, rc == 0 and got == want and 'ERROR' not in err and 'runtime error' not in err,
               f'exit {rc}, output [{got}], {err[:300]}')
+
+if si != 1:
+    release_cases(mine)
+    print(f'{passed} passed, {failed} failed')
+    sys.exit(1 if failed else 0)
 
 # The par-loop check is left out (VU_FFI_OFF) of a function no par loop can reach, and kept where one can.
 def ffi_marks(case):
@@ -126,19 +152,7 @@ if platform.system() == 'Darwin' and platform.machine() == 'arm64':
     rc, _, err = run(['cc', '-O1', '-dynamiclib', os.path.join(D, 'glue', 'vxforeign.c'), '-o', vxf])
     check('the stand-in for code compiled apart builds', rc == 0, err)
     xenv = {'DYLD_INSERT_LIBRARIES': vxf}
-for case in sorted(os.listdir(D)):
-    if not ('_x28_' in case or '_carve' in case):
-        continue
-    d = os.path.join(D, case)
-    head = open(os.path.join(d, 'main.vu')).read().split('\n')
-    kind, _, want = head[1].removeprefix('# expect: ').partition(' ')
-    if kind != 'output':
-        continue
-    exe = os.path.join(work, case + '_release')
-    rc, out, err = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=d)
-    if rc == 0:
-        rc, out, err = run([exe], cwd=d, env=xenv if case.startswith('52_') else None)
-    check(f'{case}: the same in a release build', rc == 0 and out.rstrip('\n') == want, f'exit {rc}, output [{out.rstrip()}], {err[:300]}')
+release_cases(mine, xenv)
 # The build cache (VU_CACHE) keeps programs that call C too, keyed by their C files as well: the
 # same build again is a copy, and an edit to the glue is built again.
 import shutil

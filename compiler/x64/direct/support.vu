@@ -54,6 +54,66 @@ fn dxownrec(q,n: Int) -> Int:
     dxstore(d,i,r)
   return q
 
+# Lists whose elements are w words each, in the list (emit.vu, g.flat).
+fn dxmove(p,to,w: Int):
+  let a = dxnew(to*w)
+  let n = dxload(p,1)*w
+  if n > 0: dxcopy(a,dxload(p,0),n)
+  dxfree(dxload(p,0),dxload(p,2)*8*w)
+  dxstore(p,0,a)
+  dxstore(p,2,to)
+
+fn dxgrow(p,w: Int):
+  let cap = dxload(p,2)
+  dxmove(p,4 if cap < 4 else cap*(4 if cap == 4 else 2),w)
+
+fn dxreservew(p,n,w: Int):
+  if n > dxload(p,2): dxmove(p,max(4,n),w)
+
+fn dxslicew(p,i,j,w: Int) -> Int:
+  if i < 0 or j < i or j > dxload(p,1): dxfail()
+  let q = dxnew(3)
+  dxstore(q,0,dxload(p,0)+8*i*w)
+  dxstore(q,1,j-i)
+  return q
+
+fn dxownw(q,w: Int) -> Int:
+  let n = dxload(q,1)
+  let d = dxnew(n*w)
+  if n > 0: dxcopy(d,dxload(q,0),n*w)
+  dxstore(q,0,d)
+  dxstore(q,2,n)
+  return q
+
+fn dxrepeatw(p,n0,w: Int) -> Int:
+  let n = max(0,n0)
+  let r = dxnew(3)
+  let m = dxload(p,1)
+  let d = dxnew(max(1,n*m*w))
+  for i in 0..n: dxcopy(d+8*i*m*w,dxload(p,0),m*w)
+  dxstore(r,0,d)
+  dxstore(r,1,n*m)
+  dxstore(r,2,max(1,n*m*w)/w)
+  return r
+
+# Sorted as pointers to the elements, then moved.
+fn dxsortw(p,f,w,back: Int):
+  let n = dxload(p,1)
+  if n < 2: return
+  let a = dxload(p,0)
+  let at = dxnew(3)
+  let ps = dxnew(n)
+  for i in 0..n: dxstore(ps,i,a+8*i*w)
+  dxstore(at,0,ps)
+  dxstore(at,1,n)
+  dxsort(at,f,back)
+  let to = dxnew(n*w)
+  for i in 0..n: dxcopy(to+8*i*w,dxload(ps,i),w)
+  dxcopy(a,to,n*w)
+  dxfree(to,n*w*8)
+  dxfree(ps,n*8)
+  dxfree(at,24)
+
 fn dxappend(p,q: Int):
   let n = dxload(p,1)
   let m = dxload(q,1)
@@ -68,7 +128,9 @@ fn dxjoin(sep,p: Int) -> Int:
     dxcat(s,dxload(dxload(p,0),i))
   return s
 
-# Ordered hash map: its layout is described at dxfind (emit.vu), which looks a key up. put: 1 copies a
+# Ordered hash map {entries, length, capacity, slots, end, first}: a removed key leaves its entry in
+# place, marked in its last word (0x7f in the top byte), until the map is next rebuilt; end counts
+# those too and first is the first entry that's left. Up to 8 keys, there are none. Its layout is described at dxfind (emit.vu), which looks a key up. put: 1 copies a
 # new Str key into one block with its header, 2 takes it as it is. dxfill stores a key's words in
 # its entry and gives the hash, dxrehash reads them back; dxload4 and dxstore4 are 32 bits wide.
 fn dxfind(p,key,strings: Int) -> Int: return 0
@@ -83,7 +145,7 @@ fn dxinthash(key: Int) -> Int:
   let x = key *% -7046029254386353131
   return x ^ (x >>> 32)
 
-# (cap entries, 2 * cap slots)
+# (cap entries, 2 * cap slots; a slot whose entry was removed is 1, which no key's slot is)
 fn dxslot(slots,cap,h,i: Int):
   let mask = cap*2-1
   var j = h*%2 & mask
@@ -98,33 +160,24 @@ fn dxentry(p,key0,strings,put: Int) -> Int:
   var cap = dxload(p,2)
   var slots = dxload(p,3)
   var a = dxload(p,0)
-  let n = dxload(p,1)
+  let n = dxload(p,4)
   if n >= cap:
-    let was = cap
+    # (a map that lost a quarter of its keys has room once they are out of the way)
     if cap == 0:
       cap = 8
       a = dxraw(256)
+      dxstore(p,0,a)
+      dxstore(p,2,cap)
     else:
-      cap = cap*4 if cap < 64 else cap*2
-      let old = slots
-      slots = dxnew(cap)
-      a = dxnew(cap*4)
-      if n > 0: dxcopy(a,dxload(p,0),n*4)
-      if strings != 0:
-        for i in 0..n:
-          if cap >= 65536 and i+16 < n: dxfetch(slots+8*(dxrehash(a+32*(i+16)) & (cap-1)))
-          dxslot(slots,cap,dxrehash(a+32*i),i)
-      else:
-        for i in 0..n: dxslot(slots,cap,dxinthash(dxload(a,i*4)),i)
-      dxfree(dxload(p,0),was*32)
-      if old != 0: dxfree(old,was*8)
-    dxstore(p,0,a)
-    dxstore(p,2,cap)
-    dxstore(p,3,slots)
+      if dxload(p,1) > cap-cap/4: cap = cap*4 if cap < 64 else cap*2
+      dxrebuild(p,cap,strings)
+      return dxentry(p,key,strings,2)
   let e = a+n*32
   dxstore(e,0,key)
   dxstore(e,1,0)
-  dxstore(p,1,n+1)
+  dxstore(p,1,dxload(p,1)+1)
+  dxstore(p,4,n+1)
+  if strings == 0: dxstore(e,3,0)
   if slots == 0:
     if strings != 0: dxwords(e,key)
     return e+8
@@ -134,7 +187,38 @@ fn dxentry(p,key0,strings,put: Int) -> Int:
   dxslot(slots,cap,h,n)
   return e+8
 
-fn dxsort(p,f: Int):
+# The map's entries in new memory with room for cap, the removed ones left out.
+fn dxrebuild(p,cap,strings: Int):
+  let was = dxload(p,2)
+  let old = dxload(p,3)
+  let from = dxload(p,0)
+  let end = dxload(p,4)
+  let slots = dxnew(cap)
+  let a = dxnew(cap*4)
+  var n = end
+  if dxload(p,1) == end: dxcopy(a,from,end*4)
+  else:
+    n = 0
+    for i in dxload(p,5)..end:
+      if dxload(from,i*4+3) != 9151314442816847872:
+        dxcopy(a+32*n,from+32*i,4)
+        n += 1
+  if strings != 0:
+    for i in 0..n:
+      if cap >= 65536 and i+16 < n: dxfetch(slots+8*(dxrehash(a+32*(i+16)) & (cap-1)))
+      dxslot(slots,cap,dxrehash(a+32*i),i)
+  else:
+    for i in 0..n: dxslot(slots,cap,dxinthash(dxload(a,i*4)),i)
+  dxfree(from,was*32)
+  if old != 0: dxfree(old,was*8)
+  dxstore(p,0,a)
+  dxstore(p,2,cap)
+  dxstore(p,3,slots)
+  dxstore(p,4,n)
+  dxstore(p,5,0)
+
+# (stable, also from the last to the first)
+fn dxsort(p,f,back: Int):
   let a = dxload(p,0)
   let n = dxload(p,1)
   if n < 2: return
@@ -148,7 +232,7 @@ fn dxsort(p,f: Int):
       var i = lo
       var j = mid
       for k in lo..hi:
-        if j < hi and (i >= mid or dxcmp(f,dxload(a,j),dxload(a,i))):
+        if j < hi and (i >= mid or (dxcmp(f,dxload(a,i),dxload(a,j)) if back != 0 else dxcmp(f,dxload(a,j),dxload(a,i)))):
           dxstore(buf,k,dxload(a,j))
           j += 1
         else:
@@ -164,12 +248,13 @@ fn main(): return
 # The number of zero bits under x's lowest one.
 fn dxctz(x: Int) -> Int: return 0
 
-fn dxpiece(out,at,n: Int):
+fn dxpiece(out,at,n: Int): return
+fn dxpieceslow(out,at,n: Int):
   let q = dxnew(3)
   dxstore(q,0,at)
   dxstore(q,1,n)
   let len = dxload(out,1)
-  if len >= dxload(out,2): dxreserve(out,len+1)
+  if len >= dxload(out,2): dxreserve(out,max(8,len+1))
   dxstore(dxload(out,0),len,q)
   dxstore(out,1,len+1)
 
@@ -220,7 +305,12 @@ fn dxstrip(s,sides,table,out: Int) -> Int:
 fn dxsplitws(out,s: Int):
   var i = dxload(s,0)
   let end = i + dxload(s,1)
+  # (variables, so that they're made once)
   let low = 9187201950435737471
+  let spaces = 2314885530818453536
+  let from9 = 8608480567731124087
+  let from14 = 8246779703540740722
+  let top = -9187201950435737472
   while i < end:
     let c = dxload1(i,0)
     if c == 32 or (c >= 9 and c <= 13):
@@ -231,10 +321,10 @@ fn dxsplitws(out,s: Int):
     var more = true
     while more and i + 8 <= end:
       let w = dxload(i,0)
-      let x = w ^ 2314885530818453536
+      let x = w ^ spaces
       let y = w & low
       let t = (((x & low) +% low) | x | low) ^ -1
-      let u = (y +% 8608480567731124087) & ((y +% 8246779703540740722) ^ -1) & (w ^ -1) & -9187201950435737472
+      let u = (y +% from9) & ((y +% from14) ^ -1) & (w ^ -1) & top
       if t | u != 0:
         i += dxctz(t | u) >>> 3
         more = false
@@ -270,25 +360,40 @@ fn dxfindbyte(s,c,from: Int) -> Int:
 fn dxhas(p,x,s: Int) -> Bool:
   for i in 0..dxload(p,1):
     let y = dxload(dxload(p,0),i)
-    if (dxequal(x,y) if s != 0 else x == y): return true
+    if s == 1:
+      if dxequal(x,y): return true
+    elif s == 0:
+      if x == y: return true
+    # numbers with a point: both zeros are one, a NaN is nothing's equal
+    elif (x == y and (x & 9223372036854775807) <= 9218868437227405312) or ((x | y) & 9223372036854775807) == 0: return true
   return false
 
 fn dxremove(p,x,s:Int) -> Bool:
-  let cell = dxentry(p,x,s,0)
+  let cell = dxfind(p,x,s)
   if cell == 0: return false
   let a = dxload(p,0)
-  let n = dxload(p,1)
-  let cap = dxload(p,2)
   let slots = dxload(p,3)
-  dxstore(p,1,0)
-  dxstore(p,2,0)
-  dxstore(p,3,0)
-  for i in 0..n:
-    if a+32*i+8 != cell:
-      let dest = dxentry(p,dxload(a,4*i),s,2)
-      dxstore(dest,0,dxload(a,4*i+1))
-  dxfree(a,cap*32)
-  if slots != 0: dxfree(slots,cap*8)
+  let end = dxload(p,4)
+  let at = cell-8
+  let n = (at-a) / 32
+  dxstore(p,1,dxload(p,1)-1)
+  if slots == 0:
+    # (up to 8: the ones after it move down)
+    for i in n*4..end*4-4: dxstore(a,i,dxload(a,i+4))
+    dxstore(p,4,end-1)
+    return true
+  let cap = dxload(p,2)
+  let mask = cap*2-1
+  let h = dxrehash(at) if s != 0 else dxinthash(dxload(at,0))
+  let mine = (((h >>> 32) | 2147483648) & (0-cap)) | n
+  var j = h*%2 & mask
+  while dxload4(slots,j) != mine: j = (j+1) & mask
+  dxstore4(slots,j,1)
+  dxstore(at,3,9151314442816847872)
+  # the first one that's left, so that taking the oldest key again and again stays cheap
+  var first = dxload(p,5)
+  while first < end and dxload(a,first*4+3) == 9151314442816847872: first += 1
+  dxstore(p,5,first)
   return true
 
 fn dxflat(p:Int) -> Int:
@@ -297,7 +402,8 @@ fn dxflat(p:Int) -> Int:
     dxcopy(a+24*i,dxload(dxload(p,0),i),3)
   return a
 
-fn dxrepeat(p,n:Int)->Int:
+fn dxrepeat(p,n0:Int)->Int:
+  let n=max(0,n0)
   let r=dxnew(3)
   dxreserve(r,n*dxload(p,1))
   for i in 0..n: dxappend(r,p)
@@ -316,7 +422,7 @@ fn dxencode(desc,v:Int)->Int:
       dxpush(items,dxencode(elem,dxload(dxload(v,0),i)))
     dxstore(node,1,items)
   elif tag==6:
-    let fields=dxnew(4)
+    let fields=dxnew(6)
     for i in 0..dxload(desc,1):
       let key=dxload(desc,2+i*2)
       let elem=dxload(desc,3+i*2)
@@ -399,14 +505,16 @@ fn dxdrop(d,p: Int):
         while i>0:
           i-=1
           dxdrop(e,dxload(a,i))
-    dxfree(a,cap*8)
+    dxfree(a,cap*8*dxload(d,2))
     dxfree(p,24)
     return
   if e!=0:
-    for i in 0..dxload(p,1): dxdrop(e,dxload(a,i*4+1))
+    for i in 0..dxload(p,4):
+      if dxload(a,i*4+3) != 9151314442816847872: dxdrop(e,dxload(a,i*4+1))
   if tag==5:
     # (a key's block is its own, unless a text shares it: see dxentry)
-    for i in 0..dxload(p,1): dxdropkey(dxload(a,i*4))
+    for i in 0..dxload(p,4):
+      if dxload(a,i*4+3) != 9151314442816847872: dxdropkey(dxload(a,i*4))
   dxfree(a,cap*32)
   if dxload(p,3) != 0: dxfree(dxload(p,3),cap*8)
-  dxfree(p,32)
+  dxfree(p,48)
