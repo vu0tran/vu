@@ -18,6 +18,7 @@ have been. No smaller program that shows it was found. No release had this: 0.4.
 `VU_CLONE` is now on from Clang 15. Checked with the compiler itself, checking `vuc.vu`, vknip, vlint and vgolint:
 Clang 14 crashed on all four at `-O3`, and is right on all four with this change; Clang 15 with its versions is right on
 all four at `-O3`, and 15, 16 and 18 on the first three at `-O1`. gcc, and Clang from 15, get the same C as before.
+
 ## Direct backend: a function named like a built-in method
 
 With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
