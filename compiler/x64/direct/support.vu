@@ -360,7 +360,12 @@ fn dxfindbyte(s,c,from: Int) -> Int:
 fn dxhas(p,x,s: Int) -> Bool:
   for i in 0..dxload(p,1):
     let y = dxload(dxload(p,0),i)
-    if (dxequal(x,y) if s != 0 else x == y): return true
+    if s == 1:
+      if dxequal(x,y): return true
+    elif s == 0:
+      if x == y: return true
+    # numbers with a point: both zeros are one, a NaN is nothing's equal
+    elif (x == y and (x & 9223372036854775807) <= 9218868437227405312) or ((x | y) & 9223372036854775807) == 0: return true
   return false
 
 fn dxremove(p,x,s:Int) -> Bool:
