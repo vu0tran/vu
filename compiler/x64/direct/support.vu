@@ -357,6 +357,20 @@ fn dxfindbyte(s,c,from: Int) -> Int:
     i += 1
   return -1
 
+# Where piece i of s.split(byte c) starts, and where the piece that starts at from ends.
+fn dxfrom(s,c,i: Int) -> Int:
+  if i < 0: dxfail()
+  var from = 0
+  for k in 0..i:
+    let at = dxfindbyte(s,c,from)
+    if at < 0: dxfail()
+    from = at+1
+  return from
+
+fn dxupto(s,c,from: Int) -> Int:
+  let at = dxfindbyte(s,c,from)
+  return dxload(s,1) if at < 0 else at
+
 fn dxhas(p,x,s: Int) -> Bool:
   for i in 0..dxload(p,1):
     let y = dxload(dxload(p,0),i)

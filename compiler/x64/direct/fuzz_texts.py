@@ -54,6 +54,10 @@ def program(r):
         out += ["  line += \" {s.find(%s)} {s.find(%s, %d)}\"" % (quoted(t), quoted(t), k)]
     out += ["  for w in s.split():", "    m[w] = m.get(w, 0) + 1", "    if w.len > %d: m[w[1..]] = w.len" % r.randint(1, 20)]
     out += ["  for w in s.split(%s): line += w + \"~\" + w" % quoted(r.choice([",", "a", "$"]))]
+    c = quoted(r.choice([",", "a", "$", " ", "0"]))   # (one piece, and how many, made without the list)
+    out += [f"  let pc = s.split({c}).len", f"  line += \"<{{pc}}{{s.split().len}}{{s.split({quoted(r.choice(['aa', ', ', '  ']))}).len}}>\""]
+    out += [f"  for q in 0..pc: line += s.split({c})[q] + \";\"", f"  if s.split({c})[pc - 1] == s.split({c})[0]: line += \"same\"",
+            f"  let last = s.split({c})[pc - 1]", "  line += last"]
     out += ["  print(line)", "", "fn main():", "  let texts = [%s]" % ", ".join(quoted(t) for t in texts)]
     out += ["  var m: {Str: Int} = {}", "  for t in texts: one(t, &m)", "  for k, v in m: write(\"{k}={v} \")", "  print(\"{m.len}\")"]
     # lists
