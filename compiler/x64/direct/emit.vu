@@ -1473,7 +1473,13 @@ fn is_place(b:B,e:N)->Bool:
   if e.k=="call":
     # (a closure may give part of what it was passed)
     let h=e.c[0]
-    if h.k=="name": return lookup(b,h.n)>=0
+    if h.k=="name":
+      let at=lookup(b,h.n)
+      if at<0: return false
+      if b.locals[at].lam<0: return true
+      # (one written out here: a text put together is new)
+      let gives=b.lams[b.locals[at].lam].body.c[1]
+      return not (gives.k=="bin" or (gives.k=="str" and not istext(gives)))
     return h.k!="field" or h.n=="get" or h.t.startswith("<")
   return e.k=="field" or e.k=="index"
 
@@ -2470,6 +2476,11 @@ fn escapes(g:Info,e:N,name:Str)->Bool:
         if a.k=="name" and a.n==name and i<=ps.c.len and not ps.c[i-1].b: continue
         if escapes(g,a,name): return true
       return false
+    # (a method of the language's own that only reads keeps nothing it's handed)
+    if h.k=="field" and reads_only(h.n) and h.n!="send" and not h.t.startswith("<"):
+      for i in 1..e.c.len:
+        if e.c[i].c[0].k!="name" and escapes(g,e.c[i].c[0],name): return true
+      return h.c[0].k!="name" and escapes(g,h.c[0],name)
   for i in 0..e.c.len:
     if i!=skip and escapes(g,e.c[i],name): return true
   return false
@@ -4711,7 +4722,8 @@ fn stmt1(g:Info,var b:B,e:N):
           if x.a and replaced(e.c[j],x.n): again=true
         if not again: continue
       # (var s: Str? = "a" may be nil later on)
-      let t=typ(g,b,x.c[0]) if not x.ty.endswith("?") else x.ty+""
+      let seen_as=typ(g,b,x.c[0])
+      let t=x.ty+"" if x.ty.endswith("?") or (seen_as.find("?")>=0 and x.ty!="") else seen_as+""
       let part=x.o=="take" and root(x.c[0]) in b.tuples
       if part and x.c[0].n==strint(x.num-1):
         # (all its parts are taken)
@@ -5155,6 +5167,7 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print("dxbinp: .quad 0")
   print("dxbins: .zero 1200")
   print("dxsbins: .zero 528")
+  print("dxmid: .zero 640")
   print("dxrbins: .zero 1200")
   print(".bss")
   # (a locked add across two cache lines stops every core)
@@ -5196,11 +5209,11 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(" add $7,%rdi")
   print(" jo .Lbounds")
   print(" and $-8,%rdi")
+  print(" cmp $1024,%rdi")
+  print(" ja 4f")
   print(" mov %fs:dxbinp@tpoff,%rdx")
   print(" test %rdx,%rdx")
   print(" jz 1f")
-  print(" cmp $1024,%rdi")
-  print(" ja 4f")
   print(" mov (%rdx,%rdi),%rax")
   print(" test %rax,%rax")
   print(" jnz 3f")
@@ -5242,18 +5255,28 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(" jne 33b")
   print("34:")
   print(" ret")
+  # (four sizes from one power of two to the next, so that what's freed fits what's asked for later)
   print("4:")
   print(" cmp $262144,%rdi")
   print(" ja 5f")
-  print(" lea -1(%rdi),%rcx")
-  print(" test %rcx,%rdi")
-  print(" jnz 1b")
-  print(" bsr %rdi,%rcx")
-  print(" mov 1024(%rdx,%rcx,8),%rax")
+  print(" lea -1(%rdi),%rsi")
+  print(" bsr %rsi,%rcx")
+  print(" mov %rcx,%r8")
+  print(" sub $2,%rcx")
+  print(" shr %cl,%rsi")
+  print(" lea 1(%rsi),%rdi")
+  print(" shl %cl,%rdi")
+  print(" shl $2,%r8")
+  print(" add %rsi,%r8")
+  print(" shl $3,%r8")
+  print(" mov %fs:0,%rcx")
+  print(" add %r8,%rcx")
+  print(" lea dxmid@tpoff(%rcx),%rcx")
+  print(" mov (%rcx),%rax")
   print(" test %rax,%rax")
   print(" jz 1b")
   print(" mov (%rax),%rsi")
-  print(" mov %rsi,1024(%rdx,%rcx,8)")
+  print(" mov %rsi,(%rcx)")
   print(" mov %rdi,%rdx")
   print(" mov %rax,%rdi")
   print(" xor %esi,%esi")
@@ -5489,13 +5512,20 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print("1:")
   print(" cmp $262144,%rsi")
   print(" ja 8f")
-  print(" lea -1(%rsi),%rcx")
-  print(" test %rcx,%rsi")
-  print(" jnz 9f")
+  print(" sub $1,%rsi")
   print(" bsr %rsi,%rcx")
-  print(" mov 1024(%rdx,%rcx,8),%rax")
+  print(" mov %rcx,%r8")
+  print(" sub $2,%rcx")
+  print(" shr %cl,%rsi")
+  print(" shl $2,%r8")
+  print(" add %rsi,%r8")
+  print(" shl $3,%r8")
+  print(" mov %fs:0,%rcx")
+  print(" add %r8,%rcx")
+  print(" lea dxmid@tpoff(%rcx),%rcx")
+  print(" mov (%rcx),%rax")
   print(" mov %rax,(%rdi)")
-  print(" mov %rdi,1024(%rdx,%rcx,8)")
+  print(" mov %rdi,(%rcx)")
   print("9:")
   print(" ret")
   print("8:")
@@ -8935,6 +8965,7 @@ fn say_names(e:N,var lets:{Str:N},var turns:{Str:Reach},var twice:{Str:Bool}):
 # Whether every use of the list `name` in e is one that `slimmed` can write, and what's put into it (into).
 fn slim_uses(e:N,name:Str,var into:[N])->Bool:
   if len_of(e,name): return true
+  if e.k=="ref" and root(e.c[0])==name: return false
   if pushes(e,name) and e.c[0].c[0].c[0].k=="name":
     into.push(copy_path(e.c[0].c[1].c[0]))
     return slim_uses(e.c[0].c[1].c[0],name,&into)
@@ -8958,13 +8989,13 @@ fn slim_uses(e:N,name:Str,var into:[N])->Bool:
 
 # The uses written with the list's three variables: where its numbers are, how many, and how many fit.
 # how: the way to read one; up: variables that are never negative.
-fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,up:{Str:Reach},var id:Int):
+fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,bools:Bool,up:{Str:Reach},var id:Int):
   if len_of(e,name):
     e=copy_path(n)
     return
   if pushes(e,name) and e.c[0].c[0].c[0].k=="name":
     var v=copy_path(e.c[0].c[1].c[0])
-    slimmed(&v,name,d,n,c,how,up,&id)
+    slimmed(&v,name,d,n,c,how,bools,up,&id)
     id+=1
     let x=node("name","$sv{id}","","Int",e,[])
     var l=node("let",x.n,"","",e,[v])
@@ -8982,8 +9013,8 @@ fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,up:{Str:Reach},var id:Int):
     let sure=e.c[0].c[1].k=="name" and up.get(e.c[0].c[1].n,Reach(-1,0)).lo>=0
     var i=copy_path(e.c[0].c[1])
     var v=copy_path(e.c[1])
-    slimmed(&i,name,d,n,c,how,up,&id)
-    slimmed(&v,name,d,n,c,how,up,&id)
+    slimmed(&i,name,d,n,c,how,bools,up,&id)
+    slimmed(&v,name,d,n,c,how,bools,up,&id)
     id+=1
     let at=node("name","$si{id}","","Int",e,[])
     let x=node("name","$sv{id}","","Int",e,[])
@@ -8997,25 +9028,25 @@ fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,up:{Str:Reach},var id:Int):
   if (e.k=="index" or e.k=="uindex") and e.c[0].k=="name" and e.c[0].n==name:
     let sure=e.c[1].k=="name" and up.get(e.c[1].n,Reach(-1,0)).lo>=0
     var i=copy_path(e.c[1])
-    slimmed(&i,name,d,n,c,how,up,&id)
+    slimmed(&i,name,d,n,c,how,bools,up,&id)
     if e.o=="u":
-      let read=support_call(how,[copy_path(d),i],"Int",e)
+      let read=support_call(how,[copy_path(d),i],"Bool" if bools else "Int",e)
       e=read
       return
     id+=1
     let at=node("name","$si{id}","","Int",e,[])
     var l_i=node("let",at.n,"","",e,[i])
     l_i.ty="Int"
-    let all=node("seq","","","Int",e,[l_i,inside_of(at,n,sure),support_call(how,[copy_path(d),at],"Int",e)])
+    let all=node("seq","","","Bool" if bools else "Int",e,[l_i,inside_of(at,n,sure),support_call(how,[copy_path(d),at],"Bool" if bools else "Int",e)])
     e=all
     return
   if e.k=="each" and e.c[0].k=="name" and e.c[0].n==name:
     var body=copy_path(e.c[1])
-    slimmed(&body,name,d,n,c,how,up,&id)
+    slimmed(&body,name,d,n,c,how,bools,up,&id)
     id+=1
     let j=node("name","$sj{id}","","Int",e,[])
-    var item=node("let",e.n,"","",e,[support_call(how,[copy_path(d),copy_path(j)],"Int",e)])
-    item.ty="Int"
+    var item=node("let",e.n,"","",e,[support_call(how,[copy_path(d),copy_path(j)],"Bool" if bools else "Int",e)])
+    item.ty="Bool" if bools else "Int"
     let all=node("range",j.n,"","",e,[int_node(0,e),copy_path(n),node("block","","","",e,[item,body])])
     e=all
     return
@@ -9023,12 +9054,12 @@ fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,up:{Str:Reach},var id:Int):
     var args=[copy_path(d),copy_path(n)]
     for i in 2..e.c.len:
       var a=copy_path(e.c[i].c[0])
-      slimmed(&a,name,d,n,c,how,up,&id)
+      slimmed(&a,name,d,n,c,how,bools,up,&id)
       args.push(a)
     let all=support_call(e.c[0].n+"4",args,"Int",e)
     e=all
     return
-  for i in 0..e.c.len: slimmed(&e.c[i],name,d,n,c,how,up,&id)
+  for i in 0..e.c.len: slimmed(&e.c[i],name,d,n,c,how,bools,up,&id)
 
 # The program stops unless at is one of n.
 fn inside_of(at,n:N,sure:Bool)->N:
@@ -9054,6 +9085,7 @@ fn slim(var f:N,var id:Int):
   # the lists it could be
   var names:[Str]=[]
   var puts:[[N]]=[]
+  var types:{Str:Str}={}
   for i in 0..f.c[1].c.len:
     let x=copy_path(f.c[1].c[i])
     if x.k!="let" or not x.a or x.o!="" or (x.n in twice and count_lets(f.c[1],x.n)>1): continue
@@ -9069,6 +9101,7 @@ fn slim(var f:N,var id:Int):
       if j>i and not slim_uses(f.c[1].c[j],x.n,&into): fine=false
     if not fine or into.len==0: continue
     names.push(x.n+"")
+    types[x.n]=t+""
     puts.push(into)
   # what their numbers can be: from nothing up, as they're made of each other's
   var lists:{Str:Reach}={}
@@ -9115,7 +9148,7 @@ fn slim(var f:N,var id:Int):
         out.push(l_c)
         out.push(l_d)
         continue
-      slimmed(&x,name,d,n,c,"dxload4" if r.lo>=0 else "dxload4s",turns,&id)
+      slimmed(&x,name,d,n,c,"dxload4" if r.lo>=0 else "dxload4s",types[name]=="[Bool]",turns,&id)
       out.push(x)
     f.c[1].c=out
     if not whole:
