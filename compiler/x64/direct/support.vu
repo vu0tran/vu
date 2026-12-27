@@ -548,20 +548,39 @@ fn dxclone(desc,v:Int)->Int:
     return r
   return v
 
-# Frees what a value of an owning type holds, following its table (emit.vu's droptable).
+# Frees what a value of an owning type holds, following its table (emit.vu's droptable). A long chain
+# of values doesn't fill the stack: past a depth what's left waits in a list.
 fn dxdrop(d,p: Int):
   if d==0 or p==0: return
+  var q=dxdropin(d,p,0,0)
+  if q==0: return
+  while dxload(q,1)>0:
+    let n=dxload(q,1)-2
+    dxstore(q,1,n)
+    q=dxdropin(dxload(dxload(q,0),n),dxload(dxload(q,0),n+1),0,q)
+  dxfree(dxload(q,0),dxload(q,2)*8)
+  dxfree(q,24)
+
+# q0, and what it gives back: the list of what waits, 0 while there's none.
+fn dxdropin(d,p,deep,q0: Int) -> Int:
+  var q=q0
+  if p==0: return q
   let tag=dxload(d,0)
   if tag==4:
     dxdropstr(p)
-    return
+    return q
+  if deep>300:
+    if q==0: q=dxnew(3)
+    dxpush(q,d)
+    dxpush(q,p)
+    return q
   if tag==3:
     let n=dxload(d,1)
     for i in 0..n:
       let f=dxload(d,2+i)
-      if f!=0: dxdrop(f,dxload(p,i))
+      if f!=0: q=dxdropin(f,dxload(p,i),deep+1,q)
     dxfree(p,n*8)
-    return
+    return q
   let e=dxload(d,1)
   let a=dxload(p,0)
   let cap=dxload(p,2)
@@ -574,13 +593,13 @@ fn dxdrop(d,p: Int):
         var i=dxload(p,1)
         while i>0:
           i-=1
-          dxdrop(e,dxload(a,i))
+          q=dxdropin(e,dxload(a,i),deep+1,q)
     dxfree(a,cap*8*dxload(d,2))
     dxfree(p,24)
-    return
+    return q
   if e!=0:
     for i in 0..dxload(p,4):
-      if dxload(a,i*4+3) != 9151314442816847872: dxdrop(e,dxload(a,i*4+1))
+      if dxload(a,i*4+3) != 9151314442816847872: q=dxdropin(e,dxload(a,i*4+1),deep+1,q)
   if tag==5:
     # (a key's block is its own, unless a text shares it: see dxentry)
     for i in 0..dxload(p,4):
@@ -588,6 +607,7 @@ fn dxdrop(d,p: Int):
   dxfree(a,cap*32)
   if dxload(p,3) != 0: dxfree(dxload(p,3),cap*8)
   dxfree(p,48)
+  return q
 
 # A [Byte]'s elements side by side, as C has them (a block of words that hold them, one more than enough),
 # and back into the list.
@@ -635,6 +655,7 @@ fn dxc_jobj_next(j,first,key: Int) -> Int: return 0
 fn dxc_jobj_key(j,first,key: Int) -> Int: return 0
 fn dxc_jdone(j,ok,err: Int) -> Bool: return false
 fn dxask(f,x: Int) -> Int: return 0   # the closure f's value for x
+fn dxsays(f,x,y: Int) -> Bool: return false   # and one of two
 
 # (a C int, whose upper half says nothing)
 fn dxsigned(x: Int) -> Int: return (x << 32) >> 32
@@ -642,6 +663,10 @@ fn dxsigned(x: Int) -> Int: return (x << 32) >> 32
 # Two values of the type table s describes (shapetable): whether they're equal, as == has it.
 fn dxsame(s,x,y: Int) -> Bool:
   let k = dxload(s,0)
+  if k == 6 or k == 10:
+    # (the program's own ==)
+    let own = dxload(s,0-1)
+    if own != 0: return dxsays(own,x,y)
   if k == 4: return dxequal(x,y)
   if k == 3: return dxnumkey(x) == dxnumkey(y) and dxnumkey(x) != -1
   if k == 5:

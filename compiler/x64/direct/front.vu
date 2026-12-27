@@ -383,6 +383,13 @@ fn main(fs: Fs, os: Os) throws:
     for it in items: searches(tables[0], it, &all)
     for id, x in all:
       if seen.get(id, 0) == 1: look[id] = x + ""
+  # What a linker needs of the program's own: its C files, and -l for each library, a line each.
+  let glue = os.env("VU_X64_GLUE")
+  if glue != "":
+    var lines = ""
+    for p in tables[0].ext_paths: lines += (p if p.startswith("/") else os.env("PWD") + "/" + p) + "\n"
+    for l in tables[0].links: lines += "-l" + l + "\n"
+    fs.write(glue, lines)?
   # (support.vu's own generic functions are called by the emitter, by name)
   if "dxload" not in tables[0].fns: items = settled(&tables[0], items)
   for it in items:

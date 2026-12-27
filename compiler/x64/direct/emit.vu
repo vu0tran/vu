@@ -84,6 +84,7 @@ type Index:
   deep: Int     # how many functions expanded here deep
 
 type B:
+  tuples: [Str] = []  # what `let (a, b) = f()` takes apart, made for it: its parts are a's and b's own
   code: Str = ""
   data: Str = ""
   aux: Str = ""
@@ -1341,7 +1342,11 @@ fn is_place(b:B,e:N)->Bool:
   if e.k=="ifx": return is_place(b,e.c[1]) or is_place(b,e.c[2])
   if e.k=="orelse": return is_place(b,e.c[0]) or (not e.a and is_place(b,e.c[1]))
   if e.k=="chain": return e.c[1].k=="field"
-  if e.k=="call": return e.c[0].k=="field" and e.c[0].n=="get"
+  if e.k=="call":
+    # (a closure may give part of what it was passed)
+    let h=e.c[0]
+    if h.k=="name": return lookup(b,h.n)>=0
+    return h.k!="field" or h.n=="get" or h.t.startswith("<")
   return e.k=="field" or e.k=="index"
 
 fn give_up(var b:B,reg:Str):
@@ -1403,7 +1408,7 @@ fn open_type(b:B,t:Str)->Bool: return t=="" or t in b.names
 fn made(g:Info,t:Str)->Bool: return t in g.rec or t in g.enums
 
 fn op_word(o:Str)->Str:
-  return "add" if o=="+" else "sub" if o=="-" else "mul" if o=="*" else "div" if o=="/" else "mod" if o=="%" else ""
+  return "add" if o=="+" else "sub" if o=="-" else "mul" if o=="*" else "div" if o=="/" else "mod" if o=="%" else "eq" if o=="==" else ""
 
 # The program's own operator for these types, or "".
 fn own_op(g:Info,o:Str,types:[Str])->Str:
@@ -1418,7 +1423,7 @@ fn own_op(g:Info,o:Str,types:[Str])->Str:
 
 # x + y and -x where one of them is of a type the program defines: a call of its operator.
 fn operate(g:Info,var b:B,e:N,o:Str)->Bool:
-  if op_word(o)=="": return false
+  if op_word(o)=="" or o=="==": return false
   let t=typ(g,b,e.c[0])
   let u=typ(g,b,e.c[1]) if e.c.len>1 else ""
   if not made(g,t) and not made(g,u): return false
@@ -2138,7 +2143,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1","dxpiece","dxask"] or n.startswith("dxc_")
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1","dxpiece","dxask","dxsays"] or n.startswith("dxc_")
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -2231,6 +2236,7 @@ fn drop_temp(g:Info,var b:B,e:N,slot:Str,keep:Bool):
 
 fn escapes(g:Info,e:N,name:Str)->Bool:
   if e.k=="name": return e.n==name
+  if e.k=="let" and e.o=="take" and root(e.c[0])==name: return true
   if e.k=="lambda" or e.k=="spawn": return uses(e,name)
   var skip=-1
   if (e.k=="field" or e.k=="index" or e.k=="ref" or e.k=="assign" or e.k=="each" or e.k=="slice") and e.c[0].k=="name": skip=0
@@ -2360,7 +2366,7 @@ fn melt(g:Info,var b:B,k:Int,p:[Str],l:Str,yes:Bool):
   for i in 0..b.lams[k].env.len:
     outer.push(Local(b.lams[k].env[i].name+"",b.lams[k].env[i].slot+"",b.lams[k].env[i].ty+"",b.lams[k].env[i].ref,false,"",b.lams[k].env[i].len+"",b.lams[k].env[i].data+"",strs(b.lams[k].env[i].parts),b.lams[k].env[i].own,b.lams[k].env[i].lam))
   let body=copy_path(b.lams[k].body)
-  for i in 0..body.c[0].c.len: outer.push(Local(body.c[0].c[i].n+"",p[i]+"",body.c[0].c[i].ty+"",false))
+  for i in 0..body.c[0].c.len: outer.push(Local(body.c[0].c[i].n+"",p[i]+"",body.c[0].c[i].ty+"",body.c[0].c[i].a))
   swap(&outer,&b.locals)
   var texts:[Str]=[]
   var dead:[Str]=[]
@@ -2578,6 +2584,13 @@ fn melt_call(g:Info,var b:B,e:N,l:Str,yes:Bool):
     let v=save(&b)
     q.push(v)
   melt(g,&b,b.locals[lookup(b,e.c[0].n)].lam,q,l,yes)
+  # (what it did to a var parameter)
+  for i in 1..e.c.len:
+    let a=e.c[i].c[0]
+    if a.k=="ref":
+      let what=path(g,b,a.c[0],true)
+      kill(&b,what,false)
+      reload(&b,mirrored(b,a.c[0]))
 
 # Whether values of type t have a method n of their own.
 fn built_in(t,n:Str)->Bool:
@@ -3522,13 +3535,19 @@ fn stmt1(g:Info,var b:B,e:N):
       # (what main holds outside its loops lives until the process ends)
       if x.k!="let" or b.leak or (b.func=="main" and b.deep==0 and b.br==""): continue
       let t=typ(g,b,x.c[0])
+      let part=x.o=="take" and root(x.c[0]) in b.tuples
+      if part and x.c[0].n==strint(x.num-1):
+        # (all its parts are taken)
+        let at=lookup(b,root(x.c[0]))
+        b.code+=" mov {b.locals[at].slot},%rdi\n mov ${x.num*8},%esi\n call Vdxfree\n"
+      if x.n.startswith("tup__") and fresh(g,x.c[0]) and b.locals[b.locals.len-1].slot.startswith("-"): b.tuples.push(x.n+"")
       if t=="Str":
         # (a view of something else is marked shared: only a new text, or a variable that may hold one)
-        if x.a or fresh_text(g,b,x.c[0]):
+        if x.a or part or fresh_text(g,b,x.c[0]):
           let at=b.locals.len-1
           b.locals[at].drop="Str"
         continue
-      if not owning(g,t) or t.find("?")>=0 or not fresh(g,x.c[0]): continue
+      if not owning(g,t) or t.find("?")>=0 or not (part or fresh(g,x.c[0])): continue
       var kept=false
       for j in i+1..e.c.len:
         if escapes(g,e.c[j],x.n):
@@ -3557,7 +3576,8 @@ fn stmt1(g:Info,var b:B,e:N):
     if grows: pass_text()
     elif e.a and t=="Str":
       # (a text just made is this variable's already)
-      if not fresh_text(g,b,e.c[0]): b.code += " mov %rax,%rdi\n call dxdup\n"
+      if not fresh_text(g,b,e.c[0]) and not (e.o=="take" and root(e.c[0]) in b.tuples): b.code += " mov %rax,%rdi\n call dxdup\n"
+    elif e.o=="take" and root(e.c[0]) in b.tuples: pass_text()
     elif t=="Str" or t=="Str?" or e.a or b.copied: keep_value(g,&b,e.c[0])
     # (let n = xs.len: the slot that is known under xs.len)
     let known=hit(b,path(g,b,e.c[0],false)) if not e.a and e.c[0].k=="field" and e.c[0].n=="len" else ""
@@ -5153,6 +5173,7 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(" mov %rdx,16(%rax)")
   print(" ret")
   print("Vdxask:")
+  print("Vdxsays:")
   print("Vdxcmp:")
   print(" mov %rdi,%r10")
   print(" mov %rsi,%rdi")
@@ -6648,7 +6669,7 @@ fn is_tuple(t:Str)->Bool: return t.len>5 and t[0]>='0' and t[0]<='9' and t.find(
 
 # 6, fields, whether it's a tuple, what's said when it isn't one, and for each field its name, its type's
 # table, what's said when it's missing, and the text before it in JSON.
-fn fields_table(g:Info,l:Str,fields:[N],tuple:Bool,var more:[Str])->Str:
+fn fields_table(g:Info,l,own:Str,fields:[N],tuple:Bool,var more:[Str])->Str:
   var words="6,{fields.len},{1 if tuple else 0},{l}tb"
   var texts=text_at(l+"t","expected an array of {fields.len} elements")
   for i in 0..fields.len:
@@ -6656,7 +6677,12 @@ fn fields_table(g:Info,l:Str,fields:[N],tuple:Bool,var more:[Str])->Str:
     more.push("="+f.ty)
     words+=",{l}n{i},{shapename(f.ty)},{l}m{i}b,{l}k{i}"
     texts+=text_at("{l}n{i}",f.n)+text_at("{l}m{i}","missing field '{f.n}'")+text_at("{l}k{i}","\"{f.n}\":")
-  return ".balign 8\n{l}: .quad {words}\n"+texts
+  return texts+".balign 8\n.quad {own}\n{l}: .quad {words}\n"
+
+# The closure of the program's own == for t, or 0: the word before the table of a type it defines.
+fn own_equal(g:Info,t:Str)->Str:
+  let f=own_op(g,"==",[t,t])
+  return "Clos"+f if f!="" else "0"
 
 fn shapetable(g:Info,t:Str,var more:[Str])->Str:
   let l=shapename(t)
@@ -6686,7 +6712,7 @@ fn shapetable(g:Info,t:Str,var more:[Str])->Str:
     let x=t[7..t.len-1]+""
     more.push("="+x)
     words="13,{shapename(x)}"
-  elif t in g.rec: return fields_table(g,l,g.items[g.rec[t]].c,is_tuple(t),&more)
+  elif t in g.rec: return fields_table(g,l,own_equal(g,t),g.items[g.rec[t]].c,is_tuple(t),&more)
   elif t in g.enums:
     let e=copy_path(g.items[g.enums[t]])
     var plain_ones:[Str]=[]
@@ -6707,8 +6733,8 @@ fn shapetable(g:Info,t:Str,var more:[Str])->Str:
     for i in 0..e.c.len:
       words+=",{l}x{i},{"{l}f{i}" if e.c[i].c.len>0 else "0"},{l}y{i},.Lnull+{16*i}"
       texts+=text_at("{l}x{i}",names[i])+text_at("{l}y{i}",bare_name(e.c[i].n,true))
-      if e.c[i].c.len>0: parts+=fields_table(g,"{l}f{i}",e.c[i].c,false,&more)
-    return ".balign 8\n{l}: .quad {words}\n"+texts+parts
+      if e.c[i].c.len>0: parts+=fields_table(g,"{l}f{i}","0",e.c[i].c,false,&more)
+    return ".balign 8\n.quad {own_equal(g,t)}\n{l}: .quad {words}\n"+texts+parts
   return ".balign 8\n{l}: .quad {words}\n"
 
 # Whether a table can be made for t: it says what every part of it is.
@@ -6731,6 +6757,8 @@ fn deep_equal(g:Info,var b:B,e:N)->Bool:
   let u=typ(g,b,e.c[1])
   if t=="" and e.o!="in": t=u+""
   if not tabled(t) or t.startswith("<") or not tabled(u): return false
+  # (two types of its own compared by the program's ==)
+  if e.o!="in" and t!=u and made(g,t) and made(g,u): return false
   let x=look_at(g,&b,e.c[0],e.c[1])
   let y=look_at(g,&b,e.c[1],e.c[1])
   let of=shape(&b,t)

@@ -1,5 +1,6 @@
 #!/bin/sh
-# The C runtime as one object, runtime.sh OUT.o, with every function callable by name.
+# The C runtime as one object, runtime.sh OUT.o [FILE.c...], with every function callable by name. The
+# files are a program's own (its extern blocks): they see the runtime.
 # VU_TARGET=macos (the default on a Mac) with VU_X64_CC builds it for ARM64 macOS.
 set -eu
 cd "$(dirname "$0")/../../.."
@@ -31,6 +32,11 @@ static void vu_par_guard(const vu_str *what, int64_t line) {
 static void vu_word_cat_float(vu_str *s, const double *p) { vu_str_cat_float(s, *p); }
 END
 parts="$parts -include $w/keep.h"
+out=$1
+shift
+for f in "$@"; do
+  case $f in */std/dir_glue.c|*/std/stdio_glue.c|*/knip/term_glue.c) ;; *) parts="$parts -include $f";; esac
+done
 # VU_RT_OPT: -Og builds about 1 s faster, -O2 about 2 s slower (see RESULTS.md)
 if [ "${VU_TARGET:-}" = macos ]; then
   # No objcopy and no --wrap there, so its assembly is edited: "used" keeps the static functions,
@@ -41,9 +47,9 @@ if [ "${VU_TARGET:-}" = macos ]; then
   awk '/^_v[a-z]*_[A-Za-z0-9_]*:/ {n = $1; sub(/:.*/, "", n); print "\t.globl\t" n}
        !/\.no_dead_strip/ {print}' "$w/base.s" |
     sed -E 's/([^A-Za-z0-9_$.])_(malloc|calloc|realloc|free)([^A-Za-z0-9_$]|$)/\1___wrap_\2\3/g' >"$w/lib.s"
-  ${VU_X64_CC:-cc} -c "$w/lib.s" -o "$1"
+  ${VU_X64_CC:-cc} -c "$w/lib.s" -o "$out"
   exit
 fi
 ${VU_X64_CROSS:-}gcc $defs ${VU_RT_OPT:--O1} -fkeep-static-functions -fkeep-inline-functions -ffunction-sections -fdata-sections -pthread $parts -c knip/term_glue.c -o "$w/base.o"
 ${VU_X64_CROSS:-}nm "$w/base.o" | awk '$2=="t" && $3!~/\./ {print $3}' >"$w/public"
-${VU_X64_CROSS:-}objcopy --globalize-symbols="$w/public" "$w/base.o" "$1"
+${VU_X64_CROSS:-}objcopy --globalize-symbols="$w/public" "$w/base.o" "$out"
