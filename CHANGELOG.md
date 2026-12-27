@@ -46,6 +46,22 @@ With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the tw
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
 
+## The direct backend takes most of the language
+
+`compiler/x64/direct` was made for vknip and refused much of what other programs use. The checker now hands
+it every instance it makes of generic functions, structs and interfaces, and what each call means, so methods,
+interfaces, generics, JSON, sets, optional numbers, closures and calls of C compile too.
+
+- Of the repository's own tests (`sweep.py tests`, on an M-series Mac) 2,086 of 2,295 are right, 209 refused and
+  none wrong. Before: 1,648 of 2,249 right, 599 refused, 2 wrong. (tests/modules, 46 programs, is new in it.)
+- **Found on the way**: variants of the same name in two modules were taken for one another, a silent wrong
+  result; `os.sleep()` in a par loop ran on; a function named `g` didn't assemble on ARM64.
+- The first sweep of the new parts found nine wrong programs: closures that give away part of what they were
+  given, var parameters of functions written in place, tuples taken apart, a program's own `==` inside lists,
+  chains a million values deep, a program's own C files. All are cases or tests that pass now.
+- Random programs (`fuzz.py`, `fuzz_texts.py`): 164 and 20 rounds of texts, no difference from vuc's builds.
+- Not run: x86-64 and ARM64 Linux by hand (CI does), and vknip's speed again.
+
 ## Big maps and big blocks: fewer waits on memory
 
 Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples were in one map lookup

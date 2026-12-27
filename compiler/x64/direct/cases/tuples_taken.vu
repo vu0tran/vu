@@ -1,0 +1,39 @@
+# let (a, b) = f(): the parts are the variables' own, and go when these do, once.
+fn mk(i: Int) -> ([Int], Str, {Str: Int}):
+  var xs: [Int] = []
+  for k in 0..i: xs.push(k)
+  var m: {Str: Int} = {}
+  m["k{i}"] = i
+  return xs, "s{i}s{i}", m
+fn two(i: Int) -> (Str, Int): return "t{i}", i * 2
+fn pass(p: (Str, Int)) -> (Str, Int):
+  let (a, b) = p
+  return a + "", b
+fn total(n: Int) -> Int:
+  var sum = 0
+  for i in 0..n:
+    let (xs, s, m) = mk(i)
+    let (_, t, _) = mk(i + 1)
+    var (u, v) = two(i)
+    u += "."
+    v += xs.len
+    sum += xs.len + s.len + m.len + t.len + u.len + v
+    if i % 3 == 0: continue
+    let (a, b) = pass(two(i))
+    sum += a.len + b
+    if sum > 1000000: return sum
+  return sum
+fn keepers(n: Int) -> [([Int], Str)]:
+  var keep: [([Int], Str)] = []
+  for i in 0..n:
+    let (a, b, _) = mk(i)
+    keep.push((a, b))
+  return keep
+fn main():
+  print("{total(200)}")
+  let keep = keepers(6)
+  for i in 0..20:
+    let ys = [100 + i, 7]
+    if ys.len != 2: print("?")
+  for k in keep: print("{k.0.len} {k.1} {k.0[k.0.len - 1] if k.0.len > 0 else -1}")
+  print("{total(300)}")

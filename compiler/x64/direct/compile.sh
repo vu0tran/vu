@@ -17,13 +17,21 @@ newer() { [ ! -e "$1" ] || [ -n "$(find $2 -newer "$1" 2>/dev/null | head -1)" ]
 [ -x "$d/front" ] && [ -x "$d/emit" ] && [ -x "$d/arm64" ] || (cd "$root" && sh "$d/front.sh") >&2
 if newer "$d/emit" "$d/emit.vu $d/regalloc.vu"; then "$root/vu" build "$d/emit.vu" -o "$d/emit" >&2; fi
 if newer "$d/arm64" "$d/arm64.vu"; then "$root/vu" build "$d/arm64.vu" -o "$d/arm64" >&2; fi
-lib="$d/runtime.o"
-if newer "$lib" "$root/compiler/rt $root/std $d/runtime.sh"; then sh "$d/runtime.sh" "$lib.new" && mv "$lib.new" "$lib"; fi
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 "$d/front" "$d/support.vu" >"$w/support"
 # (a list per field, front.vu's choice, can't be made of a list declared in a loop: as written then)
+export VU_X64_GLUE="$w/glue"
 "$d/front" "$src" >"$w/program" 2>/dev/null || VU_X64_SOA=0 "$d/front" "$src" >"$w/program"
+# (the program's own C, if it has any, is compiled with the runtime, and not kept)
+lib="$d/runtime.o"
+libs=$(grep '^-l' "$w/glue" || true)
+if grep -v '^-l' "$w/glue" >"$w/own"; then
+  lib="$w/runtime.o"
+  set --
+  while read -r f; do set -- "$@" "$f"; done <"$w/own"
+  sh "$d/runtime.sh" "$lib" "$@"
+elif newer "$lib" "$root/compiler/rt $root/std $d/runtime.sh"; then sh "$d/runtime.sh" "$lib.new" && mv "$lib.new" "$lib"; fi
 arch=
 case $(uname -m) in aarch64|arm64) arch=--arm64;; esac
 [ "$(uname)" != Darwin ] || arch=--macos
@@ -35,8 +43,10 @@ if [ -n "$arch" ]; then
 fi
 if [ "$arch" = --macos ]; then
   cc -c "$w/a.s" -o "$w/a.o"
-  cc -Wl,-dead_strip "$w/a.o" "$lib" -o "$out"
+  # shellcheck disable=SC2086
+  cc -Wl,-dead_strip "$w/a.o" "$lib" $libs -o "$out"
 else
   as "$w/a.s" -o "$w/a.o"
-  gcc -no-pie -Wl,--gc-sections,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free "$w/a.o" "$lib" -lm -pthread -o "$out"
+  # shellcheck disable=SC2086
+  gcc -no-pie -Wl,--gc-sections,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free "$w/a.o" "$lib" $libs -lm -pthread -o "$out"
 fi

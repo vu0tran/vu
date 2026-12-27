@@ -1,0 +1,72 @@
+type N:
+  v: Int? = nil
+  k: [Int?] = []
+  m: {Str: Int?} = {}
+type R:
+  One(n: Int?)
+  Two(f: Float?, s: Str?)
+fn g(n: Int?, d: Int = 3) -> Int: return n else d
+fn w(x: R) -> Str:
+  match x:
+    One(n): return "one {n else -1}"
+    Two(f, s): return "two {f else -1.0} {s else "none"}"
+fn pick(b: Bool, own x: Int?) -> Int?: return x if b else nil
+fn first(xs: [Int]) -> Int?:
+  for x in xs:
+    if x > 2: return x
+  return nil
+fn chain(own x: Int?) -> Int?:
+  let y = x else return nil
+  return y + 1
+fn put(var n: N, own x: Int?):
+  let again = copy(x)
+  let third = copy(x)
+  n.v = x
+  n.k.push(again)
+  n.m["a{n.k.len}"] = third
+fn gen(n: Int) -> Float?: return float(n) / 2.0 if n > 0 else nil
+fn yes(n: Int) -> Bool?:
+  if n == 0: return nil
+  return n > 0
+fn main():
+  print("{g(nil)} {g(4)} {g(0)} {g(first([1, 2, 3]))} {g(first([]), 9)}")
+  print("{w(One(nil))} {w(One(0))} {w(Two(nil, nil))} {w(Two(0.5, "s"))} {w(One(first([5])))}")
+  print("{pick(true, 3) else 0} {pick(false, 3) else 0} {pick(true, nil) else 7}")
+  print("{chain(4) else 0} {chain(nil) else 0} {chain(chain(1)) else 0}")
+  var n = N()
+  put(&n, 5)
+  put(&n, nil)
+  put(&n, first([8]))
+  put(&n, 6)
+  print("{n.v else -9} {to_json(n)}")
+  var o = copy(n)
+  o.k[0] = nil
+  o.v = nil
+  print("{o == n} {copy(n) == n} {to_json(o)}")
+  print("{gen(3) else 0.0} {gen(0) else -1.0} {yes(0) else true} {yes(-1) else true} {yes(1) else false}")
+  if v = first([7]): print("got {v}")
+  if v = first([1]): print("got {v}")
+  else: print("none")
+  if v = n.k[0]: print("has {v}")
+  if v = n.v: print("has {v}")
+  if v = n.k[1]: print("has {v}")
+  else: print("nil there")
+  var i: Int? = 0
+  var turns = 0
+  while i != nil:
+    turns += 1
+    i = nil if turns == 3 else turns
+  print("{turns}")
+  let a: Int? = 5 if turns == 3 else nil
+  var c = a
+  c = c else 0
+  print("{c else 1}")
+  let xs = [first([3]), nil, first([9])]
+  let again3: [Int?] = [3, nil, 9]
+  print("{to_json(xs)} {xs == again3} {3 in [1, 3]}")
+  let mm: {Int: Bool?} = {1: true, 2: nil, 3: false}
+  var line = ""
+  for k, v in mm: line += "{k}{v else true} "
+  print(line)
+  let lam = fn(q: Int?) => (q else 0) + 1
+  print("{lam(nil)} {lam(4)}")

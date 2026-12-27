@@ -1,0 +1,58 @@
+# JSON of every kind of value, and what's said when a text isn't one.
+type Kind:
+  Small
+  Large
+  Sized(w: Int, name: Str?)
+
+type Item:
+  id: Int
+  price: Float
+  tags: [Str] = []
+  kind: Kind
+  note: Str? = nil
+  left: Int? = nil
+  per: {Str: Int}
+  ok: Bool
+  b: Byte
+  pair: (Int, Str)
+  s: Set[Int]
+
+fn back(s: Str):
+  match from_json(s, Item):
+    ok(v): print("ok {to_json(v)}")
+    err(e): print("fail {e}")
+
+fn ints(s: Str):
+  match from_json(s, [Int?]):
+    ok(v): print("ok {v.len} {to_json(v)}")
+    err(e): print("fail {e}")
+
+fn main():
+  let a = Item(1, 2.0, ["x", "é\"\n"], Sized(3, nil), nil, 5, {"k": 1, "z": 2}, true, 'a', (4, "p"), {1, 2})
+  let t = to_json(a)
+  print(t)
+  back(t)
+  back("{{\"id\": 1}}")
+  back(t.replace("\"id\":1", "\"id\":\"1\""))
+  back(t.replace("\"id\":1", "\"id\":1,\"other\":[1,{{\"q\":null}}]"))
+  back(t.replace("\"w\":3", "\"w\":3.5"))
+  back(t.replace("{{\"Sized\"", "{{\"Seized\""))
+  back(t.replace("[4,\"p\"]", "[4]"))
+  back(t.replace("[4,\"p\"]", "[4,\"p\",5]"))
+  back(t.replace("\"b\":97", "\"b\":256"))
+  back(t + "x")
+  back("")
+  back("[1]")
+  ints("[1, null, 0, -9223372036854775808]")
+  ints("[1, 9223372036854775808]")
+  ints("[1, 2")
+  ints("[1,, 2]")
+  print("{to_json([1.0, -0.0, 1.5, 1e21, 1e-7, 100000.0])} {to_json("a\\\t\0")} {to_json({"a": [true, false]})}")
+  let m = from_json("{{\"a\": 1.5, \"b\": 2, \"a\": 3}}", {Str: Float}) else {}
+  print("{to_json(m)} {m.len}")
+  let ks = from_json("[\"Small\", {{\"Sized\": {{\"w\": 1, \"name\": \"q\"}}}}, \"Large\"]", [Kind]) else []
+  print("{to_json(ks)} {ks.len}")
+  for bad in ["\"Tiny\"", "\"Sized\"", "{{}}", "{{\"Small\": {{}}}}", "{{\"Sized\": {{\"w\": 1}}, \"x\": 1}}", "3"]:
+    match from_json(bad, Kind):
+      ok(v): print("ok {to_json(v)}")
+      err(e): print(e)

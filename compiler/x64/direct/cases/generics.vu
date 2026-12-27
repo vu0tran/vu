@@ -1,0 +1,81 @@
+# Generic structs, enums, functions and interfaces.
+type Pair[A, B]:
+  a: A
+  b: B
+type Maybe[T]:
+  Some(v: T)
+  None
+type Tree[T]:
+  item: T
+  kids: [Tree[T]]
+interface Store[T]:
+  fn put(var s: Self, own x: T)
+  fn at(s: Self, i: Int) -> T throws
+  fn size(s: Self) -> Int
+type Words:
+  xs: [Str]
+type Sum:
+  n: Int
+  times: Int
+impl Store[Str] for Words:
+  fn put(var s: Words, own x: Str): s.xs.push(x)
+  fn at(s: Words, i: Int) -> Str throws:
+    if i >= s.xs.len: fail "no {i}"
+    return s.xs[i] + ""
+  fn size(s: Words) -> Int: return s.xs.len
+impl Store[Int] for Sum:
+  fn put(var s: Sum, own x: Int):
+    s.n += x
+    s.times += 1
+  fn at(s: Sum, i: Int) -> Int throws: return s.n * i
+  fn size(s: Sum) -> Int: return s.times
+fn flip[A, B](p: Pair[A, B], own a: A, own b: B) -> Pair[B, A]:
+  let old = p
+  return Pair(b, a)
+fn or_else[T](m: Maybe[T], other: T) -> Int:
+  match m:
+    Some(_): return 1
+    None: return 0
+fn count[T](t: Tree[T]) -> Int:
+  var n = 1
+  for k in t.kids: n += count(k)
+  return n
+fn apply[A, B](xs: [A], f: fn(A) -> B) -> [B]:
+  var out: [B] = []
+  for x in xs: out.push(f(x))
+  return out
+fn sizes(a: Store[Str], b: Store[Int]) -> Int: return a.size() * 10 + b.size()
+fn grown[T: Store[Int]](var s: T) -> Int:
+  s.put(4)
+  return s.size()
+fn main():
+  let p = flip(Pair(1, "x"), 5, "y")
+  print("{p.a} {p.b + 1}")
+  let q = flip(Pair("m", [1, 2]), "k", [3])
+  print("{q.a[0]} {q.b}")
+  let nothing: Maybe[Int] = None
+  print("{or_else(Some(3), 4)} {or_else(nothing, 4)}")
+  var m: Maybe[Str] = None
+  m = Some("here")
+  match m:
+    Some(v): print(v)
+    None: print("none")
+  var n: Maybe[Pair[Int, Int]] = Some(Pair(4, 5))
+  match var n:
+    Some(v): v.b += v.a
+    None: print("none")
+  match n:
+    Some(v): print("{v.a} {v.b}")
+    None: print("none")
+  print("{count(Tree("a", [Tree("b", []), Tree("c", [Tree("d", [])])]))}")
+  let texts = apply([1, 2, 3], fn(x) => "{x}!")
+  print(",".join(texts))
+  var w = Words([])
+  w.put("one")
+  w.put("two")
+  var s = Sum(0, 0)
+  s.put(40)
+  print("{w.at(1) else "?"} {w.at(2) else "?"} {s.at(2) else 0} {grown(&s)} {sizes(w, s)}")
+  var stores: [Store[Int]] = [s]
+  stores[0].put(6)
+  print("{stores[0].size()} {stores[0].at(1) else 0}")
