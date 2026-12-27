@@ -24,8 +24,8 @@ which earlier figures were without: compare nothing with a figure from before th
 
 **Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on 2026-12-27, of 2,295 programs, 2,086 were right, 209
 were refused and none was compiled wrongly (ARM64 macOS). On x86-64, merged with
-the six optimizations of RESULTS.md, of 2,296: 2,084 right, 209 refused, 3 wrong: 1725 prints -nan for nan, 833
-rounds 4503599627370497.5 down, and 5847 is right on its own but takes 6 GB. A wrong one is
+the six optimizations of RESULTS.md, of 2,296: 2,084 right, 209 refused, 3 wrong: 1725 printed -nan for nan and 833
+rounded 4503599627370497.5 down (both mended since: cases/number_texts.vu), and 5847 is right on its own but takes 6 GB. A wrong one is
 a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine. design/hof2 runs out of memory
 (closures are never freed).
 
@@ -135,6 +135,12 @@ it instruction by instruction, the prelude too. Its header has the register map.
   (a struct result's address goes in x8). `polish` is the peephole pass over the ARM64 text.
 * macOS (runtime.sh, build.sh, dev.py): no --wrap or objcopy there, so runtime.sh edits the C
   runtime's assembly: static functions become visible, malloc's family is pointed at the prelude's.
+* A Mac's object file is written without the assembler: `arm64 IN.s --macos --object OUT.o`
+  ([macho.vu](macho.vu)) encodes the lines arm64.vu has made and writes the Mach-O file. What it doesn't know
+  it names and stops. Without --object: the text, as before, to read or to give to `cc -c`.
+* dev.py's VU_X64_OBJECT: `own` (the default on a Mac), `text`, or `both`: both ways, and every section of the
+  object files and of the linked programs compared, byte for byte. sweep.py counts a difference as wrong. Run it
+  that way after a change to macho.vu or a new instruction in emit.vu.
 
 What to try next. The figures are Graviton4's, of LLVM:
 
@@ -147,6 +153,10 @@ What to try next. The figures are Graviton4's, of LLVM:
 5. Vector loops: sum 33%, hof 49%. This backend has none.
 6. The rule wraps() in emit.vu ((i + 1) % n in for i in 0..n) took grid from 63% to 123%: the LLVM path
    may want it too.
+
+The checked tree (front.vu writes it, emit.vu's parse reads it) has a line for a node: how many children, its
+kind, line and number, then a letter and a value for each field that isn't empty (tree_line in front.vu lists
+them). `front` and `emit` must be of one version.
 
 Things that cost time to find:
 

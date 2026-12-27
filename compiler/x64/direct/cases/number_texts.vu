@@ -1,0 +1,9 @@
+# A NaN's sign isn't shown in any format, and a number written halfway between two others is the even one.
+fn less(x: Float) -> Float: return -x
+fn main():
+  let zero = 0.0
+  let a = zero / zero
+  let b = less(a)
+  print("{a} {b} {a:.2} {b:.2} {a:.2e} {b:.2e} {a:e} {b:e} {a:9.1e}| {b:9.1e}| {a:7.1}| {b:7.1}|")
+  let v = [4503599627370497.5, 4503599627370496.5, 9007199254740993.0, 0.1, 5.0e-324, 1.7976931348623157e308, 2.2250738585072014e-308, 1.0e23]
+  for x in v: print("{x} {x.bits()} {x:.3e}")

@@ -6,7 +6,7 @@ in Vu and emits C, which GCC or Clang compiles to a native executable.
 
 Programs keep every index and integer-overflow check, and plain `vu build` is the optimized
 build: the measurements in [Performance](#performance) use no hints in the source and no
-tuning flags. The current release is 0.4.0.
+tuning flags. The current release is 0.5.0.
 
 [Getting started](#getting-started) · [Language examples](#what-it-looks-like) ·
 [Standard library](#the-standard-library) · [Performance](#performance) ·

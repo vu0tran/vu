@@ -1,0 +1,108 @@
+# What a statement computes is computed once: the default of m.get(k, d), what .get is asked of, an index in +=.
+type Row:
+  id, n: Int
+type In:
+  k: Int
+  xs: [Int]
+  rs: [Row]
+  mp: {Int: Int}
+  o: Row?
+  s: Str
+  e: Ev
+  f: Float
+type Ev:
+  Num(v: Int)
+  No
+fn nx(k: Int) -> Int:
+  print("n{k}")
+  return k
+fn txt(k: Str) -> Str:
+  print("t{k}")
+  return k + ""
+fn mk(k: Int) -> In: return In(k, [k, k + 1, k + 2], [Row(k, 1), Row(k, 2)], {k: 1}, Row(k, 5), "s", Num(k), 0.5)
+fn rows(k: Int) -> [Row]:
+  print("rows{k}")
+  return [Row(k, 1), Row(k + 1, 2)]
+fn show(x: In) -> Str:
+  var s = "{x.k} {x.s} {x.f} {x.xs.len}"
+  for v in x.xs: s += " {v}"
+  for r in x.rs: s += " {r.id}:{r.n}"
+  for k, v in x.mp: s += " {k}={v}"
+  if r = x.o: s += " o{r.id}:{r.n}"
+  match x.e:
+    Num(v): s += " e{v}"
+    No: s += " no"
+  return s
+fn loud(k: Int) -> Int:
+  print("made {k}")
+  return k
+fn key(k: Str) -> Str:
+  print("key {k}")
+  return k + ""
+fn row(k: Int) -> Row:
+  print("row {k}")
+  return Row(k, k)
+fn some() -> {Int: Int}:
+  print("map")
+  return {1: 5}
+fn text(k: Int) -> Str: return "t{k}"
+fn gets():
+  let m = {1: 5}
+  let two = [1, 2]
+  print("{m.get(1, loud(7))} {m.get(2, loud(8))} {m.get(1, two[0])} {m.get(3, two[1])}")
+  let st = {"a": "x", "b": "y"}
+  print(st.get(key("a"), text(1)) + st.get(key("c"), text(2)) + st.get("b", text(3)) + st.get("d", "e{two[1]}"))
+  var r = {"a": Row(1, 1)}
+  var q = r.get(key("a"), row(2))
+  q.n = 9
+  var z = r.get(key("z"), row(3))
+  z.n = 8
+  print("{q.n} {z.n} {r["a"].n} {r.get("a", Row(4, 4)).n} {r.get("q", Row(4, 4)).n}")
+  let f = {"a": 1.5}
+  print("{f.get("a", 0.5 * float(two[1]))} {f.get("b", 0.5 * float(two[1]))} {f.get("c", 2.5)}")
+  var counts: {Int: Int} = {}
+  for i in 0..6: counts[i % 3] = counts.get(i % 3, two[1] * 10) + 1
+  for i in 0..6: counts[i % 4] = counts.get(i % 4, 0) + 1
+  for k, v in counts: print("{k} {v}")
+  var out = 0
+  for i in 0..4: out += m.get(i, m.get(i + 1, m.get(i - 1, 100)))
+  print("{out}")
+  print("{some().get(1, 7)} {some().get(1, loud(9))} {some().get(2, loud(10))}")
+fn main():
+  gets()
+  var ins = [mk(1), mk(2)]
+  let p = ins[nx(1)].rs.pop()
+  print("{p.n}")
+  ins[nx(0)].k += 4
+  ins[nx(1)].k -= ins[0].k
+  ins[0].rs[nx(1)].n *= 3
+  ins[1].mp[nx(2)] += 6
+  let q = ins[nx(0)].xs.pop()
+  print("{q}")
+  ins[nx(0)].f += 1.5
+  ins[nx(0)].mp[nx(7)] = nx(70)
+  if var r = ins[nx(0)].o: r.n += 1
+  match var ins[nx(1)].e:
+    Num(v): v += 1
+    No: print("no")
+  for r in ins[nx(1)].rs: print("r{r.n} ")
+  for var x in ins[nx(0)].xs: x += 1
+  for x in rows(3): print("{x.id} ")
+  let n = rows(4)[nx(1)].n + rows(5).len
+  print("{n}")
+  ins[nx(0)].xs.swap(nx(0), nx(1))
+  ins[nx(0)].xs.truncate(nx(2))
+  ins[nx(1)].xs = [nx(6)] * nx(3)
+  let w = ins[nx(0)].mp.get(nx(1), nx(2)) + ins[nx(0)].mp.get(nx(55), nx(2)) + ins[nx(0)].mp.get(1, 7)
+  ins[nx(0)].mp.remove(nx(1))
+  let sl = ins[nx(1)].xs[nx(1)..nx(3)]
+  print("{sl.len} {max(nx(3), nx(4))} {min(nx(3), nx(4))} {abs(-nx(6))}")
+  let c = txt("abc")[nx(0)..nx(2)] + txt(" q ").strip() + txt("a,b").split(",")[nx(1)] + txt("aXa").replace(txt("X"), txt("y"))
+  print(c)
+  var g = ins[nx(1)].xs[nx(0)] if nx(1) == 1 and nx(0) == 1 or nx(2) == 2 else nx(9)
+  g = min(max(nx(5), nx(1)), nx(3)) + g if nx(1) < nx(2) else 0
+  print("{g}")
+  for i in nx(0)..nx(2): print("i{i} ")
+  var h = 0
+  while h < nx(2): h += 1
+  for x in ins: print(show(x))

@@ -104,6 +104,27 @@ indexes of one place were left to the C compiler's order. A fourth found nothing
 Checked: 568 targeted tests; 52 random programs for kept scans; the probes in quick and release builds; tests 7411 (50 forms, the order printed), 7412 (an index
 from a channel) and 7413 (34 forms) with sanitizers too; gcc 14 with the gate's flags reports nothing.
 
+## packaging/release.sh makes the seed's C again
+
+A dry run of the release before 0.5.0's tag stopped on both Linux machines: "compiler/vuc.vu doesn't make the seed's C". compiler/build.sh
+makes the seed with `VU_MEMO=off` and four kinds of parallel loops off, and the release script built the compiler without them. It sets
+the same now. Nobody had made a release since those came in, so nothing had shown it.
+
+## vu speedup: inputs that never finish, tuples of a fixed length
+
+Found by following vulang.org's own advice on a package from PyPI (`polyline`, `encode(coordinates, precision)`).
+
+- **An input could hang it.** The generated ints include huge ones, and `10 ** precision` with one never comes back: it's one
+  operation inside Python, which the time limit (a signal) couldn't stop. The original now runs in a child process, which is
+  killed at the input that takes too long; once such inputs have cost 15 seconds the ones after get far less time. `polyline.encode`: no
+  end before, 37 s now, with 58 of 3,000 inputs left out. When no input finishes, it says so instead of checking a port against nothing.
+- **`tuple[float, float]`** (any length, one type for all) is taken now, also as `typing.Tuple`. In Vu it's a list. A call
+  with a tuple of another length runs the original. A tuple of different types is refused with a message that says so.
+
+Attacked with `base ** n` and a function of two pairs. Found: a result of over 4,300 digits stopped the check (Python refuses
+to write one), and -0.0 came back from Vu as 0.0 wherever a result goes as JSON (lists in lists, dicts, optionals too; that was so before).
+Both are mended. `tests/run_speedup.sh` has all of it. `polyline.encode` itself isn't faster in Vu: its pairs go as JSON, and vu speedup leaves it alone.
+
 ## Extern calls in a loop moved out of its function
 
 `vu build` gave C that didn't compile ("use of undeclared identifier 'vu_inpar'") for a function with a loop like
@@ -259,6 +280,7 @@ no list, a set asked only for its size is counted, and a loop that looks for one
 - Attack rounds: 580 random programs against stock vuc, none different. The first byte-skipping version was up to
   15 times slower on short fields; timing every length found it, and it was redone.
 - Not run: a Mac, the full gate. Details: `compiler/x64/direct/RESULTS.md`.
+
 ## from_json passes over fields a type doesn't have
 
 A service seldom uses every field its clients send. In the order benchmark's items two of six (`name`, `tags`) aren't
@@ -293,6 +315,13 @@ them) and enums of plain data are copied when they are stored. In seven places t
 The first four were silent: programs built with this backend before should be built again. Two were found by a large program, two by hand, three by `fuzz.py`, which now makes optional fields, values
 swapped out of them, both arms of a conditional, one struct stored in several places, repeated lists and enums:
 31 of its first 895 programs differed from vuc, none of the 1,351 after the mends.
+
+Three more, about what a statement computes: the default in `m.get(k, d)` was only computed when the key is
+missing, so what it printed or where it stops was lost; `f().get(k, d)` called `f` twice; and so did
+`xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
+
+And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
+was expanded, so a later change of the element changed `d`.
 
 ## CI: a merge asks for the whole gate itself
 
@@ -416,6 +445,18 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## The direct backend on a Mac: object files without the assembler
+
+Most of the time a large program took on a Mac went into the system's assembler. `arm64 --object` encodes the
+instructions itself and writes the Mach-O file (compiler/x64/direct/macho.vu). The text way stays, and is the
+check: with `VU_X64_OBJECT=both` each program is built both ways and every section compared.
+
+- A program of 59.6 MB of x86-64 assembly, on an M-series Mac: 1.0 s of processor time from that text to the
+  object file. Lowering it to ARM64 text and assembling that took 54 s.
+- The checked tree that front.vu hands to emit.vu holds only what a node has: 62 MB instead of 122 for the same
+  program, and the same assembly comes out of it.
+- `VU_X64_OBJECT=both sweep.py tests`: 2,139 programs built both ways, no section that differs and none wrong.
 
 ## copy() of a map with Int keys and Shared values
 
@@ -8254,6 +8295,18 @@ passed (100). gcc 14 doesn't warn on the old C either, so the warnings' absence 
 Linux CI.
 
 ## Releases
+
+**0.5.0** (2026-12-27): the speed rounds since 0.4.0, and a checker that keeps up with an agent. Nothing that 0.4.0 accepted
+stopped compiling: 851 programs of its tests and examples check as before. **The language** gained if expressions
+(`a if c else b`), sets (`Set[Str]`), comprehensions and `not in`. **The standard library** gained `zstd` (in Vu alone),
+`vec`, `metrics`, `lines` and `scan`. **Speed:** fifteen applications took 0.70 to 0.74 of Rust's CPU time on three processors
+(they are the programs it was tuned on), and Vu is now ahead of C, C++, Rust and Go on four of the six classic benchmarks on an Intel Xeon. **Tools:**
+`vu check --server` checks a buffer again and again from one process, `vu build --report` says which optimizations a build
+used and where, `vu build --lib --glue` and `-o NAME.o` fit a library into another program's build, and an edit no longer
+compiles a whole program again. `vu speedup` takes `tuple[float, float]` and no longer hangs on inputs that Python never finishes.
+**A wrong answer mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word, and
+`groups[r.city].push(r)` could stop with "key not found". In the repository, not yet in `vu build`:
+a backend of Vu's own that needs no LLVM (`compiler/x64/direct`), which built a 30,000-line program in 4.5 s where Clang took 117.
 
 **0.4.0** (2026-12-01): rounds 31 to 34 and the speed rounds after them. Every web route says who may call it (`web.Anyone`,
 `web.SignedIn`, `web.Only`), or it doesn't compile; packages can't get a capability they weren't

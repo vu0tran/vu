@@ -31,24 +31,16 @@ x=${VU_X64_CROSS:-}
   extract__analyze_tc:kw=keep,t=ast__new_ast,tm=out >"$w/app.s"
 at "emitted"
 if [ -n "$mac" ]; then
-  # (Apple's assembler is slow: in parts, side by side)
-  "${VU_X64_ARM64:-$d/arm64}" "$w/app.s" --macos --parts 4 "$w/part"
-  at "lowered to ARM64"
+  "${VU_X64_ARM64:-$d/arm64}" "$w/app.s" --macos --object "$w/app.o"
+  at "lowered to ARM64, an object file"
 elif [ -n "$arm" ]; then
   "${VU_X64_ARM64:-$d/arm64}" "$w/app.s" $mac >"$w/arm.s"
   mv "$w/arm.s" "$w/app.s"
   at "lowered to ARM64"
 fi
 if [ -n "$mac" ]; then
-  all=
-  for p in "$w"/part.*.s; do
-    cc -c "$p" -o "$p.o" &
-    all="$all $!"
-  done
-  for p in $all; do wait "$p"; done
-  at "assembled"
   wait "$lib"
-  cc -Wl,-dead_strip "$w"/part.*.o "$libo" -o "$out"
+  cc -Wl,-dead_strip "$w/app.o" "$libo" -o "$out"
   at "linked"
   exit
 fi
