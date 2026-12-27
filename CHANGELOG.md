@@ -7,6 +7,36 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Maps with close Int keys and a few far away stay an array
+
+One key far from the others (a sentinel, ids from another range) turned a map with close `Int` keys into a
+hash table for good, and a map given one early never became an array. Now far keys are kept beside the
+array, in a small table of their own and in the same order of insertion; one the array grows over moves into it. With more far keys
+than close ones (and more than 8) the map is hashed for good, as before.
+
+Millions of instructions / cycles, before and after (an `{Int: Int}` of 3,000 keys unless said, one run each on a loaded M-series Mac, so
+the cycles are rough):
+
+| | before | after |
+|---|---|---|
+| lookups of close keys, 1 key in 20 far | 554 / 109 | 177 / 45 |
+| building that map | 531 / 111 | 341 / 66 |
+| 20 close keys and one far: built, looked up | 1250 / 197 | 881 / 149 |
+| lookups of only the far keys | 565 / 91 | 491 / 146 |
+| all keys close: lookups | 231 / 41 | 232 / 50 |
+| all keys close: loops over the map | 316 / 53 | 330 / 60 |
+| all keys far apart | 713 / 151 | 713 / 153 |
+| 9 close keys, then 21 anywhere: built | 760 / 181 | 905 / 184 |
+
+So it costs a little where there is nothing to gain: a loop over such a map tests one bit more an entry, and
+finding a far key reads one more block.
+
+Attacked with a fuzzer against a map with text keys (`Int`, `Str`, big struct values and sets; far keys coming and
+going, at both ends of `Int`, grown over; removals, copies, updates in place), under ASan and UBSan, with a coverage
+report to see that every new line ran: the first round never compacted the order list, so the fuzzer got a
+sliding window of removals. It found no wrong answer; reading the code before the first run found two faults (a sample
+read uninitialised, a smallest key not updated). Test 7399.
+
 ## An optional Shared value is one pointer
 
 A `Shared[T]?` was a pointer to a node of its own holding the handle, so copying a struct with such

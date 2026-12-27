@@ -956,8 +956,9 @@ let squares = {1: 1, 2: 4, 3: 9}
   strings, far depends on how full the table is: random keys in a big map that's over half full
   probe a few hundred slots now and then, and that isn't taken for an attack.)
 - A map whose Int, Byte or Bool keys are dense (their range less than 4 times their count, from 8
-  keys) is kept as an array indexed by key instead of a hash table, until a key would make it
-  sparse; then it's hashed for good. While its keys have only ever been added in increasing
+  keys) is kept as an array indexed by key instead of a hash table, until too many keys would make
+  it sparse: a few far from the others (a sentinel, ids from another range) are kept beside the array, in
+  the same order; with more of those than of the others it's hashed for good. While its keys have only ever been added in increasing
   order (ids handed out in order, `for i in 0..n: m[i] = ...`), key order is insertion order, so it
   keeps just the values; the first key added before one it holds gives it back its keys and order
   list, for good. That changes speed and memory, never what the map does (order, `in`, `.get`,
