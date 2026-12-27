@@ -7,6 +7,38 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct backend copies what it must
+
+`compiler/x64/direct` only; stock vuc was right in all of these. Plain structs (numbers, Bools and structs of
+them) and enums of plain data are copied when they are stored. In seven places that went wrong:
+
+- `[r] * n` held the same struct n times. Overwriting one freed what the others still used.
+- `r if c else nil` (and the like, with a type `Row?`) gave `r` itself, not a copy.
+- `match var` on a copied enum changed the original too when its variant holds a struct.
+- An `own fn` closure held the struct it captured, not a copy.
+- `x.f = [v] * n` stopped the program when `f` is an optional list and nil.
+- `swap(&a, &b)` of two numbers that may be nil (`Int?`) stopped the program.
+- `var s: Str? = "a"` that is nil when its function ends stopped the program on macOS.
+
+The first four were silent: programs built with this backend before should be built again. Two were found by a large program, two by hand, three by `fuzz.py`, which now makes optional fields, values
+swapped out of them, both arms of a conditional, one struct stored in several places, repeated lists and enums:
+31 of its first 895 programs differed from vuc, none of the 1,351 after the mends.
+
+Three more, about what a statement computes: the default in `m.get(k, d)` was only computed when the key is
+missing, so what it printed or where it stops was lost; `f().get(k, d)` called `f` twice; and so did
+`xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
+
+And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
+was expanded, so a later change of the element changed `d`.
+
+## CI: a merge asks for the whole gate itself
+
+The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule
+once in the 6 hours it had been on main: nothing had run every suite on the last four merges, and the whole runs
+that merges did start were cancelled by the next merge. Now a merge that can affect any suite asks for a whole gate
+on main, in a run of its own that later merges don't stop. One runs and one waits, for the newest merge. The first
+smaller gate under the new rules passed on #263: 8 parts, 280 of 2,832 targeted tests.
+
 ## CI: a pull request runs less, the scheduled gate everything
 
 A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the

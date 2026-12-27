@@ -1,0 +1,33 @@
+# Optionals that are nil where a value was, or get one where none was.
+type B:
+  e: Str?
+  d: [Int]?
+  f: [Float]?
+  n: Int?
+fn label(b: B) -> Str:
+  let t = "x{b.e else "-"}"
+  var s: Str? = t + ""
+  s = nil
+  return s else "none"
+fn traded(var b: B):
+  var s: Str? = "a" + (b.e else "-")
+  swap(&s, &b.e)
+fn fill(var b: B, k: Int):
+  b.d = [k] * 2
+  b.f = [0.5] * k
+fn main():
+  var b = B(nil, nil, nil, nil)
+  print(label(b))
+  traded(&b)
+  print(b.e else "nil")
+  fill(&b, 3)
+  if x = b.d: print("{x.len} {x[1]}")
+  if x = b.f: print("{x.len} {x[2]}")
+  fill(&b, 1)
+  if x = b.d: print("{x.len} {x[1]}")
+  if x = b.f: print("{x.len}")
+  var k: Int? = 5 if b.n == nil else nil
+  swap(&k, &b.n)
+  print("{k else -1} {b.n else -1}")
+  swap(&k, &b.n)
+  print("{k else -1} {b.n else -1}")

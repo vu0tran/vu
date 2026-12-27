@@ -1,0 +1,47 @@
+# (r if c else nil) copies r.
+type Row:
+  id, n: Int
+type H:
+  r: Row?
+  k: Int
+fn some(p: Row, c: Bool) -> Row?: return p if c else nil
+fn two(p: Row?, q: Row, c: Bool) -> Int:
+  if x = p: return x.n + q.n
+  return 0
+fn bump(var r: Row) -> Int:
+  r.n += 1
+  return r.n
+fn main():
+  var r = Row(1, 1)
+  var o: Row? = r if r.n == 1 else nil
+  if var x = o: x = Row(8, 9)
+  print("{r.n} {o?.n else 0}")
+  var q = some(r, true)
+  if var x = q: x.n = 50
+  print("{r.n} {q?.n else 0} {some(r, false)?.n else -1}")
+  var h = H(nil, 1)
+  h.r = r if h.k == 1 else nil
+  if var x = h.r: x.n = 60
+  print("{r.n} {h.r?.n else 0}")
+  let k = r if h.k == 1 else nil
+  r.n = 70
+  print("{k?.n else 0} {r.n}")
+  var m = {1: Row(3, 3)}
+  var g = m[1] if 1 in m else nil
+  if var x = g: x.n = 4
+  print("{m[1].n} {g?.n else 0}")
+  let was = m[1] if 1 in m else nil
+  m[1].n = 5
+  print("{was?.n else 0} {m[1].n}")
+  var l: [Row?] = [r if h.k == 1 else nil, nil, r if h.k == 2 else nil]
+  l.push(r if h.k == 1 else nil)
+  if var x = l[0]: x.n = 6
+  print("{r.n} {l[0]?.n else 0} {l[1]?.n else 0} {l[2]?.n else 0} {l[3]?.n else 0}")
+  print("{two(r if h.k == 1 else nil, Row(1, bump(&r)), true)} {r.n}")
+  var hs = [H(r if h.k == 1 else nil, 2), H(some(r, true), 3)]
+  if var x = hs[0].r: x.n = 7
+  if var x = hs[1].r: x.n = 8
+  print("{r.n} {hs[0].r?.n else 0} {hs[1].r?.n else 0}")
+  o = r if h.k == 1 else nil
+  if var x = o: x.n = 9
+  print("{r.n} {o?.n else 0}")
