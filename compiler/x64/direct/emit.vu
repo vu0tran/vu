@@ -3027,7 +3027,7 @@ fn invoke1(g:Info,var b:B,e:N):
     let depth=b.locals.len
     let d=e.c[2].c[0]
     var m=copy_path(h.c[0])
-    if calls(m):
+    if calls(m) or (indexed(m) and impure(d)):
       # (the map is computed already, once)
       let name=newlabel(&b)
       b.locals.push(Local(name+"",p[0]+"",t+"",false))
@@ -4079,6 +4079,15 @@ fn stmt1(g:Info,var b:B,e:N):
       b.locals[at].shut=""
     if not is_place(b,e.c[0]): b.locals[at].mine=true
   elif k=="exprstmt" and e.c[0].k=="call" and e.c[0].c[0].k=="field" and e.c[0].c[0].n=="pop" and loose(g,b,e.c[0]): pop_flat(g,&b,e.c[0].c[0],width(g,typ(g,b,e.c[0].c[0].c[0])))
+  elif k=="exprstmt" and pushed_first(e.c[0]):
+    # (as value_first: what's pushed is computed before the list is looked for)
+    let of=e.c[0]
+    var put=copy_path(of.c[1])
+    put.c[0]=held_now(g,&b,of.c[1].c[0])
+    b.moves.push(put.c[0].n+"")
+    stmt1(g,&b,node("exprstmt","","","",e,[node("call",of.n,of.o,of.t,of,[copy_path(of.c[0]),put])]))
+    drop_from(&b,depth)
+    scope(&b,depth)
   elif k=="exprstmt":
     expr(g,&b,e.c[0])
     let t=net_typ(g,&b,e.c[0])
@@ -4185,6 +4194,18 @@ fn stmt1(g:Info,var b:B,e:N):
     call(&b,"vu_par_mark",[was])
   elif k=="while" or k=="range" or k=="each": loopstmt(g,&b,e)
   elif k=="match" or k=="select": arms(g,&b,e)
+  elif k=="assign" and value_first(g,&b,e):
+    var rhs=copy_path(e.c[1])
+    if calls(rhs):
+      let t=typ(g,b,rhs)
+      rhs=held_now(g,&b,rhs)
+      if e.o=="=": b.moves.push(rhs.n+"")
+      elif t=="Str" and not b.leak and fresh_text(g,b,e.c[1]): b.locals[b.locals.len-1].drop="Str"
+    let to=steady(g,&b,e.c[0])
+    if calls(to): missed(&b,e,"a call in the place of "+e.o)
+    else: stmt1(g,&b,node("assign","",e.o,"",e,[to,rhs]))
+    drop_from(&b,depth)
+    scope(&b,depth)
   elif k=="assign":
     var old=""
     let lhs=e.c[0]
@@ -4256,6 +4277,34 @@ fn in_place(e:N)->Bool:
   let rhs=e.c[1]
   return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
 
+# The value of e, computed now, as a variable nothing else names.
+fn held_now(g:Info,var b:B,e:N)->N:
+  let t=typ(g,b,e)
+  let name="$"+newlabel(&b)
+  var what=node("let",name,"","",e,[copy_path(e)])
+  what.ty=t+""
+  stmt(g,&b,what)
+  return node("name",name,"",t,e,[])
+
+fn indexed(e:N)->Bool:
+  if e.k=="index": return true
+  return e.c.len>0 and (e.k=="field" or e.k=="index") and indexed(e.c[0])
+
+fn pushed_first(e:N)->Bool:
+  if e.k!="call" or e.c.len!=2 or e.c[0].k!="field" or e.c[0].n!="push": return false
+  return indexed(e.c[0].c[0]) and impure(e.c[1].c[0])
+
+# Whether the statement place op= value needs its value before its place is looked for (that's vuc's order,
+# and it shows when the value changes what an index reads), and its place looked for once.
+fn value_first(g:Info,var b:B,e:N)->Bool:
+  let lhs=e.c[0]
+  if indexed(lhs) and impure(e.c[1]): return true
+  if e.o!="=": return calls(lhs)
+  # (else assign() goes by that order, but for the old value, which has to be let go)
+  if not calls(lhs) or b.leak or in_place(e): return false
+  if lhs.k=="index" and width(g,typ(g,b,lhs.c[0]))>0: return false
+  return owning(g,typ(g,b,lhs))
+
 # The place e with each index that calls something computed, once, into a variable nothing else names.
 fn steady(g:Info,var b:B,e:N)->N:
   var out=copy_path(e)
@@ -4270,13 +4319,6 @@ fn steady(g:Info,var b:B,e:N)->N:
   return out
 
 fn assign(g:Info,var b:B,e:N):
-    if e.o!="=" and calls(e.c[0]):
-      let depth=b.locals.len
-      let to=steady(g,&b,e.c[0])
-      if calls(to): missed(&b,e,"a call in the place of "+e.o)
-      else: assign(g,&b,node("assign","",e.o,"",e,[to,copy_path(e.c[1])]))
-      scope(&b,depth)
-      return
     let lhs = e.c[0]
     let rhs = e.c[1]
     let t = typ(g,b,lhs)
