@@ -1848,7 +1848,7 @@ vu speedup suggest.py:close_matches --prompt                  # what to give an 
 ```
 
 - The function needs type hints of `int`, `float`, `bool`, `str`, `bytes`, `list[T]`,
-  `dict[str, T]`, `tuple[T, ...]` and `T | None`, and must be pure (its result from its
+  `dict[str, T]`, `tuple[T, ...]`, `tuple[T, T]` (any length, one type) and `T | None`, and must be pure (its result from its
   arguments, which it leaves alone; a function that changes them is refused).
 - Inputs: thousands generated from the hints (edge cases, Unicode, ints past 64 bits, infinities
   and NaN), plus calls recorded from a script (`--record script.py ARGS`) or listed in a JSON file

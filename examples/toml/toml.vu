@@ -1,0 +1,476 @@
+# A TOML 1.0 decoder: TOML on standard input, the values with their types as JSON on standard output
+# (what toml-test asks of a decoder). Anything invalid: a message with its line, and exit 1.
+
+const SCALAR = 0
+const TABLE = 1
+const ARRAY = 2
+
+# how a table or an array came to be, which decides what may still be added to it
+const IMPLIED = 0    # [a.b] makes a
+const HEADER = 1     # [a]
+const DOTTED = 2     # a.b = 1 makes a
+const CLOSED = 3     # { } and [ ] written as a value
+const TABLES = 4     # [[a]]
+
+type Node:
+  kind: Int
+  made: Int
+  tag: Str
+  text: Str
+  keys: [Str]
+  kids: [Int]
+  at: {Str: Int}
+
+type Doc:
+  s: Str
+  i: Int
+  nodes: [Node]
+
+fn new_node(var d: Doc, kind: Int, made: Int, tag: Str, text: Str) -> Int:
+  d.nodes.push(Node(kind, made, tag, text, [], [], {}))
+  return d.nodes.len - 1
+
+fn child(d: Doc, t: Int, k: Str) -> Int:
+  return d.nodes[t].at.get(k, -1)
+
+fn attach(var d: Doc, t: Int, k: Str, n: Int):
+  d.nodes[t].keys.push(k)
+  d.nodes[t].kids.push(n)
+  d.nodes[t].at[k] = n
+
+# ---- reading characters (a NUL can't be in a valid document, so it stands for the end)
+
+fn look(d: Doc, ahead: Int) -> Byte:
+  if d.i + ahead < d.s.len: return d.s[d.i + ahead]
+  return 0
+
+fn wrong(d: Doc, what: Str) -> Str:
+  return "line {d.s[0..min(d.i, d.s.len)].count("\n") + 1}: {what}"
+
+fn is_num(b: Byte) -> Bool:
+  return b >= '0' and b <= '9'
+
+fn is_bare(b: Byte) -> Bool:
+  return is_num(b) or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or b == '-'
+
+fn is_control(b: Byte) -> Bool:
+  return (b < 32 and b != 9) or b == 127
+
+fn blanks(var d: Doc):
+  while look(d, 0) == ' ' or look(d, 0) == 9: d.i += 1
+
+fn newline(var d: Doc) -> Bool:
+  if look(d, 0) == 10:
+    d.i += 1
+    return true
+  if look(d, 0) == 13 and look(d, 1) == 10:
+    d.i += 2
+    return true
+  return false
+
+fn comment(var d: Doc) throws:
+  if look(d, 0) != '#': return
+  while d.i < d.s.len:
+    let b = look(d, 0)
+    if b == 10 or (b == 13 and look(d, 1) == 10): return
+    if is_control(b): fail wrong(d, "a control character in a comment")
+    d.i += 1
+
+fn line_end(var d: Doc) throws:
+  blanks(&d)
+  comment(&d)?
+  if d.i >= d.s.len: return
+  if not newline(&d): fail wrong(d, "something after the value")
+
+fn gaps(var d: Doc) throws:
+  while true:
+    blanks(&d)
+    comment(&d)?
+    if not newline(&d): return
+
+# ---- text
+
+fn put_char(var out: [Byte], c: Int):
+  if c < 0x80:
+    out.push(byte(c))
+  elif c < 0x800:
+    out.push(byte(0xC0 | (c >> 6)))
+    out.push(byte(0x80 | (c & 63)))
+  elif c < 0x10000:
+    out.push(byte(0xE0 | (c >> 12)))
+    out.push(byte(0x80 | ((c >> 6) & 63)))
+    out.push(byte(0x80 | (c & 63)))
+  else:
+    out.push(byte(0xF0 | (c >> 18)))
+    out.push(byte(0x80 | ((c >> 12) & 63)))
+    out.push(byte(0x80 | ((c >> 6) & 63)))
+    out.push(byte(0x80 | (c & 63)))
+
+fn hex_value(b: Byte) -> Int:
+  if is_num(b): return int(b) - 48
+  if b >= 'a' and b <= 'f': return int(b) - 87
+  if b >= 'A' and b <= 'F': return int(b) - 55
+  return -1
+
+# after the backslash
+fn escape(var d: Doc, var out: [Byte]) throws:
+  let b = look(d, 0)
+  d.i += 1
+  if b == 'b': out.push(8)
+  elif b == 't': out.push(9)
+  elif b == 'n': out.push(10)
+  elif b == 'f': out.push(12)
+  elif b == 'r': out.push(13)
+  elif b == '"': out.push('"')
+  elif b == '\\': out.push('\\')
+  elif b == 'u' or b == 'U':
+    var n = 8
+    if b == 'u': n = 4
+    var c = 0
+    for k in 0..n:
+      let h = hex_value(look(d, 0))
+      if h < 0: fail wrong(d, "a unicode escape needs {n} hexadecimal digits")
+      c = c * 16 + h
+      d.i += 1
+    if c > 0x10FFFF or (c >= 0xD800 and c <= 0xDFFF): fail wrong(d, "not a unicode character")
+    put_char(&out, c)
+  else: fail wrong(d, "an unknown escape")
+
+# a string in quotes q, at its first quote; long: whether three quotes may open it
+fn quoted(var d: Doc, long: Bool) -> Str throws:
+  let q = look(d, 0)
+  var out: [Byte] = []
+  if long and look(d, 1) == q and look(d, 2) == q:
+    d.i += 3
+    let first = newline(&d)      # one right after the quotes isn't part of the text
+    while true:
+      if d.i >= d.s.len: fail wrong(d, "a string that doesn't end")
+      let b = look(d, 0)
+      if b == q:
+        var n = 0
+        while look(d, 0) == q:
+          n += 1
+          d.i += 1
+        if n > 5: fail wrong(d, "too many quotes")
+        var kept = n
+        if n >= 3: kept = n - 3
+        for k in 0..kept: out.push(q)
+        if n >= 3: return str(out)
+      elif b == '\\' and q == '"':
+        d.i += 1
+        let back = d.i
+        blanks(&d)
+        if newline(&d):
+          while true:
+            blanks(&d)
+            if not newline(&d): break
+        else:
+          d.i = back
+          escape(&d, &out)?
+      elif b == 10:
+        out.push(b)
+        d.i += 1
+      elif b == 13 and look(d, 1) == 10:
+        out.push(13)
+        out.push(10)
+        d.i += 2
+      elif is_control(b): fail wrong(d, "a control character in a string")
+      else:
+        out.push(b)
+        d.i += 1
+  d.i += 1
+  while true:
+    if d.i >= d.s.len: fail wrong(d, "a string that doesn't end")
+    let b = look(d, 0)
+    if b == q:
+      d.i += 1
+      return str(out)
+    if b == '\\' and q == '"':
+      d.i += 1
+      escape(&d, &out)?
+    elif is_control(b): fail wrong(d, "a control character in a string")
+    else:
+      out.push(b)
+      d.i += 1
+
+fn key(var d: Doc) -> [Str] throws:
+  var parts: [Str] = []
+  while true:
+    blanks(&d)
+    let b = look(d, 0)
+    if b == '"' or b == '\'':
+      parts.push(quoted(&d, false)?)
+    else:
+      let from = d.i
+      while is_bare(look(d, 0)): d.i += 1
+      if d.i == from: fail wrong(d, "a key is missing")
+      parts.push(d.s[from..d.i] + "")
+    blanks(&d)
+    if look(d, 0) != '.': return parts
+    d.i += 1
+
+# ---- numbers, dates and times
+
+# digits with single underscores between them; whether t[a..b] is that
+fn digits(t: Str, a: Int, b: Int) -> Bool:
+  if a >= b: return false
+  for k in a..b:
+    if t[k] == '_':
+      if k == a or k + 1 == b or not is_num(t[k - 1]) or not is_num(t[k + 1]): return false
+    elif not is_num(t[k]): return false
+  return true
+
+fn based(d: Doc, t: Str, base: Int) -> Int throws:
+  var v = 0
+  if t.len < 3: fail wrong(d, "a number without digits")
+  for k in 2..t.len:
+    if t[k] == '_':
+      if k == 2 or k + 1 == t.len or t[k - 1] == '_': fail wrong(d, "an underscore that isn't between digits")
+      continue
+    let h = hex_value(t[k])
+    if h < 0 or h >= base: fail wrong(d, "not a digit of this base")
+    if v > (0x7FFFFFFFFFFFFFFF - h) / base: fail wrong(d, "a number over 64 bits")
+    v = v * base + h
+  return v
+
+fn number(var d: Doc, t: Str) -> Int throws:
+  if t.startswith("0x"): return new_node(&d, SCALAR, 0, "integer", "{based(d, t, 16)?}")
+  if t.startswith("0o"): return new_node(&d, SCALAR, 0, "integer", "{based(d, t, 8)?}")
+  if t.startswith("0b"): return new_node(&d, SCALAR, 0, "integer", "{based(d, t, 2)?}")
+  var sign = 0
+  if t[0] == '+' or t[0] == '-': sign = 1
+  let rest = t[sign..t.len]
+  if rest == "inf" or rest == "nan":
+    if t[0] == '-' and rest == "inf": return new_node(&d, SCALAR, 0, "float", "-inf")
+    return new_node(&d, SCALAR, 0, "float", rest + "")
+  var p = sign
+  while p < t.len and (is_num(t[p]) or t[p] == '_'): p += 1
+  if not digits(t, sign, p): fail wrong(d, "not a value: {t}")
+  if t[sign] == '0' and p - sign > 1: fail wrong(d, "a number that begins with 0")
+  let plain = t.replace("_", "")
+  var clean = plain + ""
+  if plain[0] == '+': clean = plain[1..plain.len] + ""
+  if p == t.len:
+    let v = int(clean) else fail wrong(d, "a number over 64 bits")
+    return new_node(&d, SCALAR, 0, "integer", "{v}")
+  if t[p] == '.':
+    let from = p + 1
+    p = from
+    while p < t.len and (is_num(t[p]) or t[p] == '_'): p += 1
+    if not digits(t, from, p): fail wrong(d, "a point needs digits on both sides")
+  if p < t.len and (t[p] == 'e' or t[p] == 'E'):
+    p += 1
+    if p < t.len and (t[p] == '+' or t[p] == '-'): p += 1
+    if not digits(t, p, t.len): fail wrong(d, "an exponent without digits")
+    p = t.len
+  if p != t.len: fail wrong(d, "not a value: {t}")
+  return new_node(&d, SCALAR, 0, "float", clean + "")
+
+# the n digits of t from a, as a number, or -1
+fn field(t: Str, a: Int, n: Int) -> Int:
+  if a + n > t.len: return -1
+  var v = 0
+  for k in a..a + n:
+    if not is_num(t[k]): return -1
+    v = v * 10 + int(t[k]) - 48
+  return v
+
+fn is_date(t: Str) -> Bool:
+  return t.len >= 10 and field(t, 0, 4) >= 0 and t[4] == '-'
+
+fn is_time(t: Str) -> Bool:
+  return t.len >= 3 and field(t, 0, 2) >= 0 and t[2] == ':'
+
+fn good_date(t: Str) -> Bool:
+  let y = field(t, 0, 4)
+  let m = field(t, 5, 2)
+  let day = field(t, 8, 2)
+  if y < 0 or m < 1 or m > 12 or day < 1 or t[4] != '-' or t[7] != '-': return false
+  let leap = (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+  if m == 2 and leap: return day <= 29
+  let days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  return day <= days[m - 1]
+
+# where a time that begins at a ends, or -1 when it isn't one
+fn time_end(t: Str, a: Int) -> Int:
+  let h = field(t, a, 2)
+  let m = field(t, a + 3, 2)
+  let s = field(t, a + 6, 2)
+  if h < 0 or h > 23 or m < 0 or m > 59 or s < 0 or s > 60: return -1
+  if t[a + 2] != ':' or t[a + 5] != ':': return -1
+  var p = a + 8
+  if p < t.len and t[p] == '.':
+    p += 1
+    let from = p
+    while p < t.len and is_num(t[p]): p += 1
+    if p == from: return -1
+  return p
+
+fn moment(var d: Doc, t: Str) -> Int throws:
+  if is_time(t):
+    if time_end(t, 0) != t.len: fail wrong(d, "not a time: {t}")
+    return new_node(&d, SCALAR, 0, "time-local", t)
+  if not good_date(t): fail wrong(d, "not a date: {t}")
+  if t.len == 10: return new_node(&d, SCALAR, 0, "date-local", t)
+  if t[10] != 'T' and t[10] != 't' and t[10] != ' ': fail wrong(d, "not a date: {t}")
+  let p = time_end(t, 11)
+  if p < 0: fail wrong(d, "not a time: {t}")
+  let text = t[0..10] + "T" + t[11..p]
+  if p == t.len: return new_node(&d, SCALAR, 0, "datetime-local", text)
+  if t[p] == 'Z' or t[p] == 'z':
+    if p + 1 != t.len: fail wrong(d, "not a time: {t}")
+    return new_node(&d, SCALAR, 0, "datetime", text + "Z")
+  let h = field(t, p + 1, 2)
+  let m = field(t, p + 4, 2)
+  if (t[p] != '+' and t[p] != '-') or p + 6 != t.len or h < 0 or h > 23 or m < 0 or m > 59 or t[p + 3] != ':':
+    fail wrong(d, "not an offset: {t}")
+  return new_node(&d, SCALAR, 0, "datetime", text + t[p..t.len])
+
+# ---- values
+
+fn word_end(b: Byte) -> Bool:
+  return b == 0 or b == ' ' or b == 9 or b == 10 or b == 13 or b == ',' or b == ']' or b == '}' or b == '#'
+
+fn value(var d: Doc) -> Int throws:
+  let b = look(d, 0)
+  if b == '"' or b == '\'':
+    let s = quoted(&d, true)?
+    return new_node(&d, SCALAR, 0, "string", s)
+  if b == '[': return array(&d)?
+  if b == '{': return inline_table(&d)?
+  let from = d.i
+  while not word_end(look(d, 0)): d.i += 1
+  if d.i == from: fail wrong(d, "a value is missing")
+  # a date, a space and a time are one value
+  if d.i - from == 10 and look(d, 0) == ' ' and is_num(look(d, 1)) and is_date(d.s[from..d.i]):
+    d.i += 1
+    while not word_end(look(d, 0)): d.i += 1
+  let t = d.s[from..d.i] + ""
+  if t == "true" or t == "false": return new_node(&d, SCALAR, 0, "bool", t)
+  if is_date(t) or is_time(t): return moment(&d, t)?
+  return number(&d, t)?
+
+fn array(var d: Doc) -> Int throws:
+  let me = new_node(&d, ARRAY, CLOSED, "", "")
+  d.i += 1
+  while true:
+    gaps(&d)?
+    if look(d, 0) == ']': break
+    let v = value(&d)?
+    d.nodes[me].kids.push(v)
+    gaps(&d)?
+    if look(d, 0) == ',': d.i += 1
+    elif look(d, 0) != ']': fail wrong(d, "an array needs , or ] here")
+  d.i += 1
+  return me
+
+fn inline_table(var d: Doc) -> Int throws:
+  let me = new_node(&d, TABLE, CLOSED, "", "")
+  d.i += 1
+  blanks(&d)
+  if look(d, 0) == '}':
+    d.i += 1
+    return me
+  while true:
+    pair(&d, me)?
+    blanks(&d)
+    let b = look(d, 0)
+    d.i += 1
+    if b == '}': return me
+    if b != ',': fail wrong(d, "an inline table needs , or }} here")
+
+# key = value, in table t
+fn pair(var d: Doc, t: Int) throws:
+  let ks = key(&d)?
+  if look(d, 0) != '=': fail wrong(d, "a key needs = after it")
+  d.i += 1
+  blanks(&d)
+  var here = t
+  for k in 0..ks.len - 1:
+    let c = child(d, here, ks[k])
+    if c < 0:
+      let n = new_node(&d, TABLE, DOTTED, "", "")
+      attach(&d, here, ks[k], n)
+      here = n
+    elif d.nodes[c].kind == TABLE and d.nodes[c].made == DOTTED: here = c
+    else: fail wrong(d, "{ks[k]} can't be added to")
+  let last = ks[ks.len - 1]
+  if child(d, here, last) >= 0: fail wrong(d, "{last} is defined twice")
+  let v = value(&d)?
+  attach(&d, here, last, v)
+
+# [a.b] or [[a.b]]: the table that the lines after it fill
+fn header(var d: Doc) -> Int throws:
+  let many = look(d, 1) == '['
+  d.i += 1
+  if many: d.i += 1
+  let ks = key(&d)?
+  if look(d, 0) != ']' or (many and look(d, 1) != ']'): fail wrong(d, "a header that doesn't end")
+  d.i += 1
+  if many: d.i += 1
+  var here = 0
+  for k in 0..ks.len - 1:
+    let c = child(d, here, ks[k])
+    if c < 0:
+      let n = new_node(&d, TABLE, IMPLIED, "", "")
+      attach(&d, here, ks[k], n)
+      here = n
+    elif d.nodes[c].kind == TABLE and d.nodes[c].made != CLOSED: here = c
+    elif d.nodes[c].kind == ARRAY and d.nodes[c].made == TABLES: here = d.nodes[c].kids[d.nodes[c].kids.len - 1]
+    else: fail wrong(d, "{ks[k]} can't be added to")
+  let last = ks[ks.len - 1]
+  let c = child(d, here, last)
+  if many:
+    var list = c
+    if c < 0:
+      list = new_node(&d, ARRAY, TABLES, "", "")
+      attach(&d, here, last, list)
+    elif d.nodes[c].made != TABLES: fail wrong(d, "{last} isn't an array of tables")
+    let n = new_node(&d, TABLE, HEADER, "", "")
+    d.nodes[list].kids.push(n)
+    return n
+  if c < 0:
+    let n = new_node(&d, TABLE, HEADER, "", "")
+    attach(&d, here, last, n)
+    return n
+  if d.nodes[c].kind != TABLE or d.nodes[c].made != IMPLIED: fail wrong(d, "{last} is defined twice")
+  d.nodes[c].made = HEADER
+  return c
+
+fn parse(own text: Str) -> Doc throws:
+  var d = Doc(text, 0, [])
+  if look(d, 0) == 0xEF and look(d, 1) == 0xBB and look(d, 2) == 0xBF: d.i = 3
+  if not d.s.is_utf8(): fail "not UTF-8"
+  if d.s.find("\0") >= 0: fail "a NUL in the document"
+  var here = new_node(&d, TABLE, HEADER, "", "")
+  while true:
+    gaps(&d)?
+    if d.i >= d.s.len: return d
+    if look(d, 0) == '[': here = header(&d)?
+    else: pair(&d, here)?
+    line_end(&d)?
+
+fn show(d: Doc, n: Int, var out: [Str]):
+  let kind = d.nodes[n].kind
+  if kind == SCALAR:
+    out.push("{{\"type\": \"{d.nodes[n].tag}\", \"value\": {to_json(d.nodes[n].text)}}}")
+    return
+  if kind == ARRAY: out.push("[")
+  else: out.push("{{")
+  for k in 0..d.nodes[n].kids.len:
+    if k > 0: out.push(", ")
+    if kind == TABLE: out.push(to_json(d.nodes[n].keys[k]) + ": ")
+    show(d, d.nodes[n].kids[k], &out)
+  if kind == ARRAY: out.push("]")
+  else: out.push("}}")
+
+fn main(os: Os) throws:
+  let text = os.read_stdin()?
+  match parse(text):
+    ok(d):
+      var out: [Str] = []
+      show(d, 0, &out)
+      print("".join(out))
+    err(e):
+      eprint(e)
+      exit(1)
