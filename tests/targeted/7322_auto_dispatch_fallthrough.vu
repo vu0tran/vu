@@ -1,0 +1,14 @@
+# attack: a matched branch changing the discriminator without leaving must reach the next guard
+# expect: output 3312220333
+fn route(s: Str) -> Int:
+  var name = s + ""
+  if name in ["one","two","three","four"]: name = "alpha"
+  if name in ["ab","cd","ef","gh"]: return 1
+  if name in ["AA","BB","CC","DD"]: return 2
+  if name in ["alpha","beta","gamma","delta"]: return 3
+  return 0
+
+fn main():
+  var result = ""
+  for s in ["one","two","ab","AA","CC","DD","foo","alpha","gamma","four"]: result += "{route(s)}"
+  print(result)

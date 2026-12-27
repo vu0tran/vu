@@ -1,0 +1,18 @@
+# attack: a small literal classifier as a callback and a direct call retains its symbol in split builds
+# expect: output 2320331011212032
+fn classify(word: Str) -> Int:
+  if word in ["fn", "if", "else", "while"]: return 1
+  if word in ["for", "as", "use", "is"]: return 2
+  if word in ["of", "then", "enum", "override"]: return 3
+  return 0
+
+fn apply(f: fn(Str) -> Int, s: Str) -> Int:
+  return f(s)
+
+fn main():
+  var text = ""
+  for word in ["use","enum","as","x","override","of","if","&&","else","fn","for","while","is","none","then","for"]:
+    let x = apply(classify, word)
+    if classify(word) != x: panic("different result")
+    text += "{x}"
+  print(text)

@@ -1,0 +1,36 @@
+# A tokenizer's inner loops: names, numbers and spaces told apart by byte tests in small helpers.
+fn in_name(c: Byte) -> Bool:
+  return ('a' <= c and c <= 'z') or ('A' <= c and c <= 'Z') or ('0' <= c and c <= '9') or c == '_'
+
+fn digit(c: Byte) -> Bool: return '0' <= c and c <= '9'
+
+fn name_end(s: Str, start: Int) -> Int:
+  var i = start
+  while i < s.len and in_name(s[i]): i += 1
+  return i
+
+fn main(fs: Fs):
+  let text = fs.read(arg(1, "SPEC.md")) else ""
+  var names = 0
+  var numbers = 0
+  var other = 0
+  var sum = 0
+  for pass in 0..arg(2, 1):
+    var i = 0
+    while i < text.len:
+      let c = text[i]
+      if digit(c):
+        var j = i
+        while j < text.len and digit(text[j]): j += 1
+        numbers += 1
+        sum += j - i
+        i = j
+      elif in_name(c):
+        let j = name_end(text, i)
+        names += 1
+        sum += (j - i) * 3
+        i = j
+      else:
+        other += 1
+        i += 1
+  print("{names} {numbers} {other} {sum}")

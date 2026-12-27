@@ -1,0 +1,54 @@
+# attack: chained replaces of single bytes in one pass, against the same calls one at a time (texts that hold a byte replaced later, empty texts, growing and shrinking, bytes that aren't ASCII, lengths around 16), and lower()/upper() compared on list elements
+# expect: output 0 214666398 5326
+const AMP = "&amp;"
+
+fn slow(s: Str) -> Str:
+  var r = s.replace("&", "&amp;")
+  r = r.replace("<", "&lt;")
+  r = r.replace(">", "")
+  return r
+
+fn mk(n: Int, seed: Int) -> Str:
+  let set = ["a", "&", "<", ">", "é", "b", "x", ";", "l", "\n", "\0", "Z"]
+  var s = ""
+  for i in 0..n:
+    let k = (seed * 31 + i * i * 7 + i * seed) % 12 if (i + seed) % 3 == 0 else i % 2 * 5
+    s += set[k]
+  return s
+
+fn check(s: Str, var bad: Int, var k: Int):
+  let a = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "")
+  if a != slow(s): bad += 1
+  if s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "").len != a.len: bad += 1
+  # (in this order the & of &lt; is replaced again)
+  let b = s.replace("<", "&lt;").replace("&", "&amp;")
+  var c = s.replace("<", "&lt;")
+  c = c.replace("&", "&amp;")
+  if b != c: bad += 1
+  let d = (s + "<").replace("a", "b").replace("<", AMP).replace("x", "yy")
+  var f = (s + "<").replace("a", "b")
+  f = f.replace("<", AMP)
+  f = f.replace("x", "yy")
+  if d != f: bad += 1
+  if s.replace("a", "").replace("b", "").replace("a", "c") != s.replace("b", "").replace("a", ""): bad += 1
+  k = (k * 31 + a.len * 7 + b.len * 3 + d.len) % 1000000007
+
+fn main():
+  var bad = 0
+  var k = 0
+  for n in 0..70:
+    for seed in 0..9: check(mk(n, seed), &bad, &k)
+  let names = ["Get", "GET", "get", "gET ", "École", "éCOLE", "K", "k", "", "straße", "STRASSE", "abcdefghI", "ABCDEFGHi", "ABCDEFGHj"]
+  var eq = 0
+  for i in 0..names.len:
+    for j in 0..names.len:
+      let x = names[i].lower()
+      let y = names[j].lower()
+      let z = names[j].upper()
+      if (names[i].lower() == names[j].lower()) != (x == y): bad += 1
+      if (names[i].lower() != names[j].upper()) != (x != z): bad += 1
+      if (names[i].upper() == names[j]) != (names[i].upper() + "" == names[j] + ""): bad += 1
+      if names[i].lower() == names[j].lower(): eq += 1
+    if names[i].lower() == "get": eq += 100
+    if i > 0 and names[i - 1].lower() == names[i].lower(): eq += 1000
+  print("{bad} {k} {eq}")

@@ -1,0 +1,21 @@
+# attack: a wrapped pure row producer, a conditional record key and a full traversal
+# expect: output 0 -1899617039974769198 7305317719254216937 5122798091731260224
+type Row:
+  k, v: Int
+
+fn make(i: Int, mode: Int) -> Row:
+  let v = i % 100 - 49
+  if mode == 0: return Row(i % 671, v)
+  return Row(i % 55001 * 549881, v)
+
+fn walk(n: Int, mode: Int) -> Int:
+  var rows: [Row] = []
+  for i in 0..n: rows.push(make(i, mode))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  var chk = sums.len
+  for k, v in sums: chk = chk *% 31 +% k +% v
+  return chk
+
+fn main():
+  print("{walk(0, 0)} {walk(333, 1)} {walk(70005, 0)} {walk(70005, 1)}")

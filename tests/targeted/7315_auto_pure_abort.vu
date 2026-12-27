@@ -1,0 +1,14 @@
+# attack: the first reachable call still panics on the original branch
+# expect: panic missing header
+fn key(x: Str) -> Str:
+  if x == "": panic("missing header")
+  return x.lower()
+
+fn test(x: Str) -> Int:
+  var n = 0
+  for i in 0..3:
+    if i == 1: n += key(x).len
+  return n
+
+fn main():
+  print("{test("")}")

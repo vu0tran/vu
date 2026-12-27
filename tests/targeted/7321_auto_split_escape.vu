@@ -1,0 +1,16 @@
+# attack: dynamic index, unbounded length and a slice of a split force full materialization while a later split is bounded
+# expect: output D,5,B|C|D|E,A;x,3,world|3,Hi;x,1,,kk;x,3,v|,x;x,1,,nope;x,2,,;x,1,,;
+fn inspect(s: Str, pos: Int) -> Str:
+  let p = s.split(":")
+  let q = s.split(":")
+  let r = s.split(":")
+  let t = s.split(":")
+  let last = p[pos] if pos < p.len else "x"
+  let first = t[0] if t.len >= 1 else "?"
+  let tail = r[1..r.len]
+  return "{last},{q.len},{"|".join(tail)},{first}"
+
+fn main():
+  var v = ""
+  for s in ["A:B:C:D:E","Hi:world:3","kk","x:v:","nope",":",""]: v += inspect(s, 3) + ";"
+  print(v)

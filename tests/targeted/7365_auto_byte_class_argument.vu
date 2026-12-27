@@ -1,0 +1,19 @@
+# attack: an argument with effects is evaluated once per call, even through a function value
+# expect: output 1678 256
+fn member(b: Byte) -> Bool:
+  return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102) or b == 0 or b == 127
+
+fn read(var counter: Int) -> Byte:
+  let x = byte(counter)
+  counter += 1
+  return x
+
+fn call(f: fn(Byte) -> Bool, var times: Int) -> Bool:
+  return f(read(&times))
+
+fn main():
+  var n = 0
+  var hits = 0
+  for i in 0..256:
+    if call(member, &n): hits += i + 1
+  print("{hits} {n}")

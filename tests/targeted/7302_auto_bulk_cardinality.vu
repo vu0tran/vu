@@ -1,0 +1,33 @@
+# attack: set used for length alone versus an ordered map with negative keys and high outliers
+# expect: output 0 63 64 5805 73906435036334668
+type Entry:
+  code: Int
+
+fn make(var count: Int) -> Entry:
+  let i = count
+  count += 1
+  if i % 3 == 0: return Entry(i % 67)
+  if i % 3 == 1: return Entry(-(i % 17001) - 1)
+  return Entry(9223372036854775807 - i % 71)
+
+fn distinct(n: Int) -> Int:
+  var count = 0
+  var rows: [Entry] = []
+  for i in 0..n: rows.push(make(&count))
+  var found: {Int: Bool} = {}
+  for r in rows: found[r.code] = true
+  return found.len
+
+fn ordered(n: Int) -> Int:
+  var count = 0
+  var rows: [Entry] = []
+  for i in 0..n: rows.push(make(&count))
+  var found: {Int: Bool} = {}
+  for r in rows: found[r.code] = true
+  var chk = 0
+  for k, v in found:
+    if v: chk = chk *% 31 +% k
+  return chk
+
+fn main():
+  print("{distinct(0)} {distinct(63)} {distinct(64)} {distinct(70007)} {ordered(70007)}")

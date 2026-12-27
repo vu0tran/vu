@@ -1,0 +1,15 @@
+# attack: find at 0 as a prefix test: empty and longer needles, either side, negated, a call as the text; character tests on ASCII, mixed and bad UTF-8
+# expect: output 101101101010010! 010101010010010 010!101010!010!010! 101101101010010! 010!101101010010! 010101010101010 010101010010010  0000000 0101001 0001010 1001010 0001010 0000010 0010000 0001100 0001010 1001100 0101001 0101001 1001000 1001000 0000010 00
+fn twice(s: Str) -> Str: return s + s
+fn main():
+  var out = ""
+  for s in ["GET /x", "x GET ", "", "GET", "GE", "éa", "aé"]:
+    for x in ["GET", "", "G", "é", "GET /x!"]:
+      out += "{s.find(x) == 0}{0 != s.find(x)}{twice(s).find(x) == 0}"
+      if s.find(x) != 0 and x.find(s) == 0: out += "!"
+    out += " "
+  for w in ["", "12", "1a", "é", "é1", "ab ", " \t", "AB1", "ab1", "Ǆ", "٣", "1٣", "Aé", "éA", "é "]:
+    out += " {w.is_alpha()}{w.is_digit()}{w.is_space()}{w.is_alnum()}{w.is_upper()}{w.is_lower()}{w.is_decimal()}"
+  let half = "é"[0..1] + ""
+  out += " {half.is_alpha()}{("a" + half).is_alnum()}"
+  print(out.replace("true", "1").replace("false", "0"))
