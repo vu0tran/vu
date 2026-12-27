@@ -23,7 +23,7 @@ done
 # (A function that's always inlined has no code of its own unless something takes its address. These are
 # called by name from outside, however the runtime declares them.)
 cat >"$w/keep.h" <<'END'
-void *const dxkeep[] = {(void *)vu_str_cat, (void *)vu_str_cmp, (void *)vu_jdec_Int, (void *)vu_jdec_Str, (void *)vu_jarr_next};
+void *const dxkeep[] = {(void *)vu_str_cat, (void *)vu_str_cmp, (void *)vu_str_cat_int, (void *)vu_jdec_Int, (void *)vu_jdec_Str, (void *)vu_jarr_next};
 /* (a Float by its address) */
 /* (par loops run on one thread here, but what the runtime forbids inside one stays forbidden) */
 static __thread int64_t vu_par_here;
