@@ -44,11 +44,15 @@ awk '/^  return coerce\(g, rv \+ "\.val", inner_of\(cr\.ty\), expect, e\.line\)$
 # What a loop's own test proves of its index (lt_facts), kept by node for front.vu. Its proofs of ranges
 # (rprove) aren't used: nearly all need a test before the loop, and the ones that don't took out none of
 # the 385 overflow checks in dev.py's 33 programs.
-awk '/^type G:$/{print; print "  fits: {Int: Int} = {}"; print "  split: Bool = false"; print "  to: {Int: Str} = {}"; print "  turn: {Int: Str} = {}"; print "  chain: {Int: Int} = {}"; n++; next} {print} END{if(n!=1) exit 1}' c2_types.vu >"$w/types"
+awk '/^type G:$/{print; print "  fits: {Int: Int} = {}"; print "  split: Bool = false"; print "  to: {Int: Str} = {}"; print "  turn: {Int: Str} = {}"; print "  chain: {Int: Int} = {}"; print "  once_at: {Int: Int} = {}"; print "  once_in: {Int: Str} = {}"; n++; next} {print} END{if(n!=1) exit 1}' c2_types.vu >"$w/types"
+# (pure calls a loop repeats, found where the LLVM path looks for them: once_calls in front.vu)
+awk '/ph = ph_enter\(&g, n, &decls\)$/{print "    if not n.is_par and not g.par_on: once_calls(&g, n)"; n++} {print} END{if(n!=1) exit 1}' "$w/stmt" >"$w/stmt.1"
+awk '/^    vf_prepare\(&g, items\)$/{c++} {print} /^  var consts = gen_consts\(&g, items\)$/{print "  if g.lean: ph_prepare(&g, items)"; c++}
+     END{if(c!=2) exit 1}' "$w/driver" >"$w/driver.1"
 awk '/^  var sig = ""$/{print "  let lt = lt_facts(g, node.kids[1], params)"; print "  for id, x in lt: g.fits[id] = x"; print; a++; next}
-     /^    for id, x in w.plain_idx: g.plain_idx\[id\] = x \+ ""$/{print; print "    for id, x in w.fits: g.fits[id] = x"; print "    for id, x in w.to: g.to[id] = x + \"\""; print "    for id, x in w.turn: g.turn[id] = x + \"\""; print "    for id, x in w.chain: g.chain[id] = x"; b++; next}
-     {print} END{if(a!=1||b!=1) exit 1}' "$w/driver" >"$w/driver.2"
-cat c1_front.vu "$w/types" "$w/expr" "$w/calls" "$w/stmt" c4[a-z]*.vu "$w/driver.2" c6_pkg.vu c7_fmt.vu c8_report.vu runtime_gen.vu "$d/front.vu" >"$w/front.vu"
+     /^    for id, x in w.plain_idx: g.plain_idx\[id\] = x \+ ""$/{print; print "    for id, x in w.fits: g.fits[id] = x"; print "    for id, x in w.to: g.to[id] = x + \"\""; print "    for id, x in w.turn: g.turn[id] = x + \"\""; print "    for id, x in w.chain: g.chain[id] = x"; print "    for id, x in w.once_at: g.once_at[id] = x"; print "    for id, x in w.once_in: g.once_in[id] = x + \"\""; b++; next}
+     {print} END{if(a!=1||b!=1) exit 1}' "$w/driver.1" >"$w/driver.2"
+cat c1_front.vu "$w/types" "$w/expr" "$w/calls" "$w/stmt.1" c4[a-z]*.vu "$w/driver.2" c6_pkg.vu c7_fmt.vu c8_report.vu runtime_gen.vu "$d/front.vu" >"$w/front.vu"
 VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build "$w/front.vu" -o "$d/front"
 ./vuc build "$d/emit.vu" -o "$d/emit"
 "$d/emit" --version
