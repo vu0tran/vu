@@ -1,0 +1,33 @@
+# attack: numeric state changes while a table element is lent, then writes to a real string owner, a literal table and a shadowed name
+# expect: output elm42 elm43 replacement ant! ant bee changed
+type State:
+  n: Int
+  offsets: [Int]
+
+const LABELS = ["ant", "bee", "owl"]
+
+fn next_name(var st: State, names: [Str]) -> Str:
+  let i = st.n
+  st.n += 1
+  return names[st.offsets[i]]
+
+fn label(i: Int) -> Str:
+  return LABELS[i]
+
+fn shadow(xs: [Str]) -> Str:
+  let LABELS = xs[0..xs.len]
+  return LABELS[0]
+
+fn main():
+  var st = State(0, [0, 1])
+  var names: [Str] = []
+  for n in 42..44: names.push("elm{n}")
+  let a = next_name(&st, names)
+  let b = next_name(&st, names)
+  st.offsets[0] = 1
+  names[0] = "replacement"
+  names[1] = "changed"
+  var s = label(0)
+  s += "!"
+  let tail = names[1..]
+  print("{a} {b} {names[0]} {s} {label(0)} {label(1)} {shadow(tail)}")

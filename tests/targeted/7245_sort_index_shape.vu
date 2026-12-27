@@ -1,0 +1,23 @@
+# attack: a field test different from the field returned, and Int32 keys must not be read as plain 64-bit field comparisons
+# expect: output 2110 2110 2105 4
+type Row:
+  a, b: Int
+  c: Int32
+
+fn other(x: Row, y: Row) -> Bool:
+  if x.a != y.a: return x.b < y.b
+  return x.b < y.b
+
+fn narrow(x: Row, y: Row) -> Bool:
+  return x.c < y.c
+
+fn main():
+  var rows: [Row] = []
+  var ix: [Int] = []
+  for i in 0..2111:
+    rows.push(Row(i, 2111 - i, i % 5 - 3))
+    ix.push(i)
+  ix.sort(by: fn(a, b) => other(rows[a], rows[b]))
+  let first = ix[0]
+  ix.sort(by: fn(a, b) => narrow(rows[a], rows[b]))
+  print("{first} {ix[0]} {ix[1]} {ix[2110]}")

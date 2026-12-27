@@ -1,0 +1,31 @@
+# attack: optional decode through a helper, retained string after input dies, duplicate and reordered fields, unknown keys, escapes, missing keys, bad separators, truncated values
+# expect: output one/2/1 one last/3/1 last b/4/1 b c/5/0 c é/7/0 é - - /0/0  0123456789abcdef/9/0 0123456789abcdef - - - - - - - - - - - -
+type Row:
+  a: Str
+  b: Int
+  c: Str?
+
+fn parse(txt: Str) -> Row?:
+  let row = from_json(txt, Row) else return nil
+  if row.b < 0: return nil
+  return row
+
+fn read(txt: Str) -> Str:
+  if r = parse(txt):
+    var n = 0
+    if c = r.c: n = c.len
+    return "{r.a}/{r.b}/{n}"
+  return "-"
+
+fn keep(txt: Str) -> Str:
+  if r = parse(txt): return r.a
+  return "-"
+
+fn main() throws:
+  var out: [Str] = []
+  let docs = ["7b2261223a226f6e65222c2262223a322c2263223a2278227d", "7b2261223a2273222c2262223a332c2263223a2279222c2261223a226c617374227d", "7b2261223a2262222c20226578747261223a5b315d2c2263223a225c5c222c2262223a347d", "7b2261223a2263222c225c7530303632223a357d", "7b2262223a372c2261223a22c3a9227d", "7b2261223a225c7532363361222c2262223a2d337d", "7b2261223a22222c2262223a307d", "7b2261223a2230313233343536373839616263646566222c2262223a397d", "7b2261223a2274222c2262223a312c7d", "7b2261223a226f6b222c2262223a", "7b2261223a227a222c2262223a322c2263223a22756e7465726d696e617465647d", "7b2261223a22626164222c2262223a30317d", "7b2261223a226d222c2263223a226d697373696e67227d", "7b2261223a2268222c2262223a322c2262223a226f6f7073227d"]
+  for h in docs:
+    let s = from_hex(h)?
+    out.push(read(s))
+    out.push(keep(s))
+  print(" ".join(out))

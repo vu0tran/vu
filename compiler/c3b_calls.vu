@@ -744,7 +744,12 @@ fn push(var g: G, e: Node) -> CT:
     err(g, e.line, "can only push to a list stored in a variable")
   if tkind(g, p.ty) != "list": err(g, e.line, tn(p.ty) + " has no .push")
   write_check(&g, p, e.line, false)
-  let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
+  let arg = e.kids[1].kids[0]
+  var code = value(&g, arg, inner_of(p.ty)).code
+  if p.is_name and g.vars[p.root].gather and not g.par_on and arg.k == "index" and arg.kids[0].k == "name" and code.startswith("vu_str_copy("):
+    let v = lookup(g, arg.kids[0].name)
+    if v >= 0 and g.vars[v].kind == "param" and g.vars[v].ty == "[Str]" and not g.vars[v].mutable:
+      code = "vu_str_lend(" + code[12..code.len]
   let tv = tmp(&g)
   if p.is_name and g.vars[p.root].nlw != "":
     # (an [Int] kept narrow: the push returns its width, which a value that doesn't fit changes)
@@ -1494,6 +1499,9 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     if g.par_on: ck = "vu_ffi_here("
     else: g.ffi_ck += 1
     return wrap(&g, pre, "(" + ck + g.extern_where[name] + "), fn_" + name + "(" + join(codes, ", ") + "))", post, ret)
+  if g.text_index.len > 0 and not g.spec and name in g.text_index:
+    let hit = text_index_call(g, e, g.text_index[name], codes)
+    if hit != "": return wrap(&g, pre, hit, post, ret)
   let ks = kspec(&g, name, params, codes, pre)
   if ks != "": return wrap(&g, pre, "fn_" + ks + "(" + join(codes, ", ") + ")", post, ret)
   if spawn_line == 0 and ret == "Str" and g.vr_ids.get(e.id, false) and g.vr_ok.get(name, false):
@@ -1527,6 +1535,31 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     g.os_hit = e.id
     return wrap(&g, pre, "fn_" + name + "__o(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + cn + "(" + join(codes, ", ") + ")", post, ret)
+
+# A name that still denotes the aggregate constant, not a local shadow.
+# Dispatch on byte length, then compare complete literals in source order.
+# The normal call's argument setup and teardown run once, including any
+# lifetime extension needed by a temporary search string.
+fn text_index_call(g: G, e: Node, j: Int, codes: [Str]) -> Str:
+  if e.kids.len != 3 or e.kids[j + 1].kids.len != 1 or codes.len != 2: return ""
+  let xs = e.kids[j + 1].kids[0]
+  if xs.k != "name" or xs.name not in g.agg_nodes: return ""
+  let v = lookup(g, xs.name)
+  if v < 0 or g.vars[v].kind != "const": return ""
+  let list = g.agg_nodes[xs.name]
+  if list.k != "list" or list.kids.len < 3 or list.kids.len > 48: return ""
+  var groups: {Int: Str} = {}
+  var bytes = 0
+  for i in 0..list.kids.len:
+    let x = list.kids[i]
+    if x.k != "str" or not all_text(x): return ""
+    let s = text_of(x)
+    bytes += s.len
+    if bytes > 1024: return ""
+    groups[s.len] = groups.get(s.len, "") + "if (vu_str_eq_lit(vu_key, " + cstr(s) + ", {s.len})) {{ vu_ix = {i}; break; }} "
+  var block = "({{ (void)(" + codes[j] + "); const vu_str *vu_key = " + codes[1 - j] + "; int64_t vu_ix = -1; switch (vu_key->len) {{ "
+  for n, tests in groups: block += "case {n}: " + tests + "break; "
+  return block + "}} vu_ix; }})"
 
 # The tail of a copy's name, from what it's made for (kspec, nl_spec, rp_plan's __nc copies): the same
 # whatever was generated before it, so that a copy added doesn't rename the others (a split build's parts
@@ -2358,6 +2391,37 @@ fn rank_comparison(g: G, et: Str, fe: Node) -> Bool:
     if f.ty != "Str" and not is_copy(g, f.ty): return false
   return rank_order(g, et, fe.kids[1], fe.kids[0].kids[0].name, fe.kids[0].kids[1].name)
 
+
+# ix.sort(by: fn(a, b) => before(rows[a], rows[b])). The closure and
+# comparator have been checked normally. A failed packing guard leaves
+# the index list unchanged, so the normal comparison sort can run.
+fn sort_index_call(g: G, p: Place, fe: Node, rev: Str) -> Str:
+  if g.sort_orders.len == 0 or not p.is_name or p.ty != "[Int]" or g.vars[p.root].nlw != "": return ""
+  if rev != "0" and rev != "true" and rev != "false" and rev != "1": return ""
+  if fe.k != "lambda" or fe.flag2 or fe.is_par or fe.kids[0].kids.len != 2: return ""
+  let c = fe.kids[1]
+  if c.k != "call" or c.kids.len != 3 or c.kids[0].k != "name": return ""
+  let fnm = c.kids[0].name
+  if fnm not in g.sort_orders or lookup(g, fnm) >= 0: return ""
+  if c.kids[1].kids.len != 1 or c.kids[2].kids.len != 1: return ""
+  let a = c.kids[1].kids[0]
+  let b = c.kids[2].kids[0]
+  if not bulk_at(a, fe.kids[0].kids[0].name) or not bulk_at(b, fe.kids[0].kids[1].name): return ""
+  if a.kids[0].name != b.kids[0].name: return ""
+  let v = lookup(g, a.kids[0].name)
+  let t = g.fns[fnm].params[0].ty
+  if v < 0 or g.vars[v].state != "no" or g.vars[v].ty != "[" + t + "]": return ""
+  let rows = "(" + var_lv(g, v) + ")"
+  let fields = g.sort_orders[fnm]
+  var desc = 0
+  var offsets: [Str] = []
+  for i in 0..fields.len:
+    let f = fields[i]
+    if f[0] == '>': desc = desc | (1 << i)
+    offsets.push("__builtin_offsetof(" + ct(g, t) + ", " + cf(f[1..f.len]) + ")")
+  let ix = "(" + p.code + ")"
+  return "if (!vu_sort_index_fields(" + ix + ".data, " + ix + ".len, " + rows + ".data, " + rows + ".len, sizeof(" + ct(g, t) + "), (const size_t[]){{" + join(offsets, ", ") + "}}, {fields.len}, {desc}, " + rev + ")) "
+
 # xs.sort(by: fn(a, b) -> Bool): sorted so that a comes before b where the function says so (stable:
 # elements it doesn't order keep their order), any element type; reverse: true as well.
 fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
@@ -2385,10 +2449,11 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   # (the sort is written out here, VU_SORT_BY in the runtime, so the comparison can be inlined)
   var deref = ""
   if by_value(g, et): deref = "*"
+  let guard = sort_index_call(g, p, fe, rev)
   var sort = "VU_SORT_BY("
   if p.is_name and e.id in g.sort_keep and g.sort_keep[e.id] <= 64 and rank_comparison(g, et, fe):
     sort = "VU_SORT_BY_PREFIX({g.sort_keep[e.id]}, "
-  return CT("({{ vu_fn " + fv + " = " + r.code + "; " + sort + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
+  return CT("({{ vu_fn " + fv + " = " + r.code + "; " + guard + sort + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
 # xs.sift_up(i, by: f) and xs.sift_down(i, by: f): the moves of a heap kept in xs (std/heap.vu), where
 # by says whether a goes before b. sift_up moves the element at i up while it goes before its parent;
@@ -3000,10 +3065,14 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   if e.id in g.bulk_json and tkind(g, t) == "list":
     let plan = g.bulk_json[e.id].split("|")
     let el = inner_of(t)
-    let schema = bulk_schema(g, el, plan[1])
+    let schema = bulk_schema(g, el, plan[1], plan[2])
     if schema != "":
-      rep_note(&g, "stream JSON into a checked integer sum")
-      code = "(VU_BULK_JSON(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
+      var op = "VU_BULK_JSON"
+      if plan[2] != "":
+        op = "VU_BULK_JSON_GROUP"
+        rep_note(&g, "stream JSON into checked sums by string key")
+      else: rep_note(&g, "stream JSON into a checked integer sum")
+      code = "(" + op + "(" + c + ", " + plan[0] + ", " + schema + ") ? (" + ct(g, rt) + "){{0}} : " + code + ")"
   return bw_end(&g, a, b, code, rt)
 
 # vu_jenc_T / vu_jdec_T for every type that to_json / from_json use, and vu_jchk_T for the types of
@@ -3173,6 +3242,48 @@ fn vlist_used(g: G, t: Str, fs: [Fld]) -> Str:
   if xs.len == 0: return "0"
   return join(xs, ", ")
 
+# Decode a compact record with one local cursor. Most fields can be
+# borrowed without allocation. Permit one list of simple values too, but
+# never a nested speculative list (a miss must cost at most a second scan).
+fn jcompact_item(g: G, t: Str) -> Bool:
+  if t == "Str" or t == "Int": return true
+  if t not in g.structs or is_tuple_name(t): return false
+  for f in g.structs[t].fields:
+    if f.ty != "Str" and f.ty != "Int": return false
+  return true
+
+fn jcompact(g: G, t: Str, fs: [Fld]) -> Str:
+  if fs.len == 0 or fs.len > 12: return ""
+  var body = "const uint8_t *p = j->p, *end = j->end; if (p == end || !j->views || j->depth >= VU_JSON_DEPTH) goto slow; "
+  var miss = "goto slow;"
+  var rollback = ""
+  var commit = ""
+  for i in 0..fs.len:
+    let f = fs[i].name
+    let ty = fs[i].ty
+    if not jused(g, t, f) or is_n32(g, t, f): return ""
+    let opt = ty == "Str?" and i + 1 == fs.len and i > 0 and not opt_inline(g, ty)
+    let key = ("{{" if i == 0 else ",") + "\"" + f + "\":" + ("\"" if ty == "Str" or opt else "")
+    # A missing trailing optional is nil. Don't allocate its box until
+    # we have checked the closing brace, including on explicit null.
+    if opt:
+      body += "vu_str tmp, *v{i} = NULL; if (end - p >= {key.len} && !memcmp(p, " + cstr(key) + ", {key.len})) {{ p += {key.len}; if (!vu_jflat_str(&p, end, &tmp)) " + miss + " v{i} = &tmp; }} "
+      commit = "if (v{i}) v{i} = vu_box_Str(tmp); "
+      continue
+    body += "if (end - p < {key.len} || memcmp(p, " + cstr(key) + ", {key.len})) " + miss + " p += {key.len}; "
+    if ty == "Str" or ty == "Int":
+      let read = "vu_jflat_str" if ty == "Str" else "vu_jflat_int"
+      body += ct(g, ty) + " v{i}; if (!" + read + "(&p, end, &v{i})) " + miss + " "
+    elif tkind(g, ty) == "list" and rollback == "" and jcompact_item(g, inner_of(ty)):
+      # Invoke the normal decoder at the normal depth. It cleans up and
+      # reports its own errors. If a later field doesn't fit, undo the
+      # one allocation we own, then let the general decoder handle it.
+      body += ct(g, ty) + " v{i} = {{0}}; const uint8_t *orig = j->p; j->depth++; j->p = p; if (!vu_jdec_" + mg(g, ty) + "(j, &v{i})) {{ vu_jpath(j, " + jlit(f) + ", 0); return false; }} p = j->p; j->depth--; "
+      miss = "goto rollback;"
+      rollback = "rollback: " + drop_code(g, ty, "v{i}") + " j->p = orig; "
+    else: return ""
+  return body + "if (p == end || *p != '}}') " + miss + " " + commit + "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}}; j->p = p + 1; return true; " + rollback + "slow: "
+
 fn jdec(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let c = ct(g, t)
@@ -3204,7 +3315,10 @@ fn jdec(g: G, t: Str) -> Str:
     return head + body + "return false; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
+    let body = jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
+    let probe = jcompact(g, t, fs)
+    if probe == "": return head + body
+    return "static bool vu_jother_" + m + "(vu_jp *j, " + c + " *out) {{ " + body + "\nstatic VU_AINL bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out) {{ " + probe + "return vu_jother_" + m + "(j, out); }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
@@ -3256,6 +3370,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
   var drops: [Str] = []
   var arms: [Str] = []
   var need: [Str] = []
+  var ordered: [Str] = []
   for i in 0..fs.len:
     let f = fs[i].name
     let ft = fs[i].ty
@@ -3278,6 +3393,12 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       if n32: call = "vu_jchk_I32(j)"
     var seen = ""
     if keep or not opt: seen = " s{i} = true;"
+    # Common prefix in declaration order. Compare the separator and the
+    # complete key before advancing. A different order or whitespace resumes
+    # dispatch at exactly this byte with all seen flags and owned values intact.
+    if sn != "" and not check and fs.len <= 16:
+      let key = ("" if i == 0 else ",") + "\"" + f + "\":"
+      ordered.push("if (j->end - j->p < {key.len} || memcmp(j->p, " + cstr(key) + ", {key.len})) goto scan; j->p += {key.len}; if (!" + call + ") {{ vu_jpath(j, " + jlit(f) + ", 0); goto fail; }}" + seen + " nx = {i + 1};")
     arms.push("case {i}: " + again + "if (!" + call + ") {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }}" + seen + " nx = {i + 1}; break;")
     if not opt: need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
   arms.push("default: if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
@@ -3306,7 +3427,9 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
       learn = " if (field >= 0) pred[nx] = (unsigned char)(field+1);"
     # (and a '}' right after the last value ends the object here, as vu_jobj_key would)
     dispatch = "int field = -1; int guess = " + guess + "; const uint8_t *p = j->p; if (p < j->end && *p == '}}') {{ j->p = p + 1; j->depth--; break; }} if (first || (p < j->end && *p == ',')) {{ if (!first) p++; if (p < j->end && *p <= ' ') {{ while (p < j->end && vu_jisws(*p)) p++; }} int64_t left = j->end - p; switch (guess) {{ " + join(paths, " ") + " }} }} if (field < 0) {{ " + fallback + learn + " }}"
-  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
+  var prefix = ""
+  if ordered.len > 0: prefix = join(ordered, " ") + " scan: "
+  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; " + prefix + "for (bool first = nx == 0;; first = false) {{ vu_str key = {{0}}; " + dispatch + " switch (field) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 # ---------------------------------------------------------------------------- from_json's strings as views
 # A string with no escapes can be a view of the text from_json reads (vu_jp.views: its bytes, not a
@@ -3322,6 +3445,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
 type Jz:
   taint: {Str: Str}   # names that may hold o's strings -> their type ("" when not known)
   ok, grew: Bool
+  ret: Str            # the name `return` may give back whole (jv_scan's functions), or ""
 
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}
@@ -3341,10 +3465,12 @@ fn jview_scan(var g: G, node: Node, params: [Param]):
     if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: continue
     let x = call.kids[1].kids[0].name
     if decls.get(x, 0) != 1: continue
-    var st = Jz({}, true, false)
+    var st = Jz({}, true, false, "")
     var src = ""   # how the text is held: a borrowed parameter, or a let made by a call
     for pa in params:
       if pa.name == x and not pa.is_own and not pa.is_var and pa.ty == "Str": src = "param"
+    # (o may be returned whole when every call of the function keeps the text past the result: jv_scan)
+    if src == "param" and node.name in g.jv_fns: st.ret = c.name + ""
     if src == "":
       if not jz_fresh_let(node.kids[1], x): continue
       st.taint[x] = "Str"   # (the text itself mustn't be moved or stored while o lives)
@@ -3537,6 +3663,7 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
     for i in 0..n.kids.len:
       jz(g, n.kids[i], safe or (i > 0 and k != "orelse"), &st)
     return
+  if k == "return" and st.ret != "" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == st.ret: return
   if k == "return" or k == "fail" or k == "list" or k == "map" or k == "pair":
     jz_kids(g, n, false, &st)
     return
@@ -3602,6 +3729,203 @@ fn jz_call(g: G, n: Node, var st: Jz):
     for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
     return
   if jz_mentions(n, st): st.ok = false
+
+# ---------------------------------------------------------------------------- from_json's views through a call
+# A function f whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str parameter x,
+# where T is a struct, f returns T or T?, and o leaves only by `return o` (jview_scan's rules otherwise),
+# makes views too when every call of f keeps its argument past the result: each mention of f's name is
+# the call in `let r = f(a)` (with ? or else, or neither) or `if r = f(a):` (r not var), in a function
+# of f's module, with a a name made as jview_scan's texts are (a borrowed Str parameter, a let made by a
+# call) or a for loop's variable (not var, over a name or a name's split or lines: what the loop reads
+# can't change while it runs, and r, declared in the loop, ends with each pass), and r (and a, but for
+# a parameter) pass jview_scan's rules in that function. Any other mention (a function value, a method
+# or another module's call, a closure, a task) keeps copies. bench/pipeline's parse_line: its order
+# lines' strings no longer copied, 20.39G -> 19.1G instructions.
+const JV_HOLDER = 4611686018427387903   # (g.jview's key in a function holding such a value: no node's id)
+
+fn jv_scan(var g: G, items: [Node]):
+  g.jv_fns = {}
+  g.jv_callers = {}
+  var cand: {Str: Int} = {}    # function -> the index of its text parameter
+  var short: {Str: Str} = {}   # a candidate's name without its module's prefix -> the candidate
+  var dup: {Str: Bool} = {}    # (short names two candidates have: neither is taken)
+  for ii in 0..items.len:
+    let it = items[ii]
+    # (an interface's implementation is called by the interface function's name: never a candidate)
+    if it.k != "fn" or it.op != "" or it.kids.len < 2 or it.name == "main" or impl_mark(it.name) >= 0: continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or it.name in g.fn_inst or g.fns[it.name].item != ii: continue
+    if it.name in g.pre_of and not g.pre[g.pre_of[it.name]].jz: continue   # (no let reads from_json: pre_scan)
+    let xi = jv_callee(&g, it)
+    if xi < 0: continue
+    cand[it.name] = xi
+    let sn = it.name[module_prefix(it.name).len..it.name.len]
+    if sn in short: dup[sn] = true
+    short[sn] = it.name + ""
+  if cand.len == 0: return
+  var bad: {Str: Bool} = {}
+  var callers: {Str: [Str]} = {}
+  for ii in 0..items.len:
+    let it = items[ii]
+    var refs: {Str: Int} = {}
+    jv_refs(it, short, &refs)
+    if refs.len == 0: continue
+    var safe: {Str: Int} = {}
+    if it.k == "fn" and it.op != "extern" and it.kids.len >= 2 and it.name in g.fns and not (it.name in g.gfn_nodes) and not (it.name in g.fn_inst) and g.fns[it.name].item == ii:
+      jv_sites(&g, it, cand, &safe)
+    for sn, n in refs:
+      let f = short[sn]
+      if safe.get(f, 0) != n: bad[f] = true
+      elif not (f in callers): callers[f] = [it.name + ""]
+      else: callers[f].push(it.name + "")
+  for f, xi in cand:
+    let sn = f[module_prefix(f).len..f.len]
+    if f in bad or sn in dup: continue
+    g.jv_fns[f] = true
+    if f in callers:
+      for c in callers[f]: g.jv_callers[c] = true
+
+# The index of the parameter f's from_json reads when f is one jv_scan may take, else -1.
+fn jv_callee(var g: G, it: Node) -> Int:
+  var cands: [Node] = []
+  jz_lets(it.kids[1], &cands)
+  if cands.len != 1: return -1
+  let c = cands[0]
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: return -1
+  let call = c.kids[0].kids[0]
+  if not (call.k == "call" and call.kids.len == 3 and call.kids[0].k == "name" and call.kids[0].name == "from_json"): return -1
+  if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: return -1
+  let x = call.kids[1].kids[0].name
+  if decls.get(x, 0) != 1: return -1
+  var xi = -1
+  for i in 0..params.len:
+    let pa = params[i]
+    if pa.name == x and not pa.is_own and not pa.is_var and not pa.is_const and pa.ty == "Str": xi = i
+  if xi < 0 or not jv_returns(it.kids[1], c.name): return -1
+  let t = resolve(&g, call.kids[2].kids[0].ty, call.kids[2].kids[0].line)
+  let ret = g.fns[it.name].ret + ""
+  if tkind(g, t) != "struct" or (ret != t and ret != t + "?"): return -1
+  var st = Jz({}, true, false, c.name + "")
+  st.taint[c.name] = t
+  var rounds = 0
+  st.grew = true
+  while st.grew and st.ok and rounds < 20:
+    st.grew = false
+    rounds += 1
+    jz(g, it.kids[1], true, &st)
+  if st.ok and not st.grew: return xi
+  return -1
+
+# whether n has a `return name` (outside closures and nested functions)
+fn jv_returns(n: Node, name: Str) -> Bool:
+  if n.k == "lambda" or n.k == "fnstmt": return false
+  if n.k == "return" and n.kids.len == 1 and n.kids[0].k == "name" and n.kids[0].name == name: return true
+  for c in n.kids:
+    if jv_returns(c, name): return true
+  return false
+
+# how many times n names each of the short names (as a name, or a field or method: m.f, x.f())
+fn jv_refs(n: Node, short: {Str: Str}, var refs: {Str: Int}):
+  if (n.k == "name" or n.k == "field") and n.name in short: refs[n.name] = refs.get(n.name, 0) + 1
+  for c in n.kids: jv_refs(c, short, &refs)
+
+# The calls of jv_scan's candidates in function it that keep their argument past the result, counted
+# by candidate into safe.
+fn jv_sites(var g: G, it: Node, cand: {Str: Int}, var safe: {Str: Int}):
+  let params = copy_params(g.fns[it.name].params)
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(it.kids[1], &decls)
+  # (how each name is held where it's named: "held" for a let made by a call or a for loop's variable as
+  # jv_scan takes them, "param" for a borrowed Str parameter named nowhere else, "no" for anything else)
+  var env: {Str: Str} = {}
+  for pa in params:
+    if not pa.is_own and not pa.is_var and pa.ty == "Str" and decls.get(pa.name, 0) == 1: env[pa.name] = "param"
+    else: env[pa.name] = "no"
+  var sites: [Node] = []
+  var srcs: [Str] = []
+  jv_site_nodes(g, it.kids[1], module_prefix(it.name), cand, &env, &sites, &srcs)
+  for si in 0..sites.len:
+    let s = sites[si]
+    let src = srcs[si]
+    let wrapped = s.kids[0].k == "try" or s.kids[0].k == "orelse"
+    let call = copy_node(s.kids[0].kids[0]) if wrapped else copy_node(s.kids[0])
+    let f = module_prefix(it.name) + call.kids[0].name
+    let x = call.kids[cand[f] + 1].kids[0].name
+    let ret = g.fns[f].ret + ""
+    var t = ret + ""
+    if s.k == "if" or wrapped:
+      if tkind(g, ret) == "opt": t = inner_of(ret)
+      elif s.k == "if": continue
+    # (names are tainted wherever they're declared: another r or a in the function is only held to
+    # the same rules)
+    var st = Jz({}, true, false, "")
+    st.taint[s.name] = t
+    if src != "param": st.taint[x] = "Str"   # (the text mustn't be moved or stored while r lives)
+    var rounds = 0
+    st.grew = true
+    while st.grew and st.ok and rounds < 20:
+      st.grew = false
+      rounds += 1
+      jz(g, it.kids[1], true, &st)
+    if st.ok and not st.grew: safe[f] = safe.get(f, 0) + 1
+
+# The calls of jv_scan's candidates (pre: the module's prefix) as `let r = f(a)` (with ? or else, or
+# neither; r not var) or `if r = f(a):` (one binding, no conditions), outside closures and nested
+# functions, whose argument a (f's text) is a name held as jv_sites takes it (env: how the names in
+# scope are held, as jv_sites says), with how it's held.
+fn jv_site_nodes(g: G, n: Node, pre: Str, cand: {Str: Int}, var env: {Str: Str}, var out: [Node], var srcs: [Str]):
+  let k = n.k
+  if k == "lambda" or k == "fnstmt": return
+  var e = blank_node()
+  if k == "let" and not n.flag and n.kids.len == 1 and n.name != "":
+    let w = n.kids[0]
+    if w.k == "call": e = copy_node(w)
+    elif (w.k == "try" or w.k == "orelse") and w.kids.len > 0 and w.kids[0].k == "call": e = copy_node(w.kids[0])
+  if k == "if" and n.flag2 and not n.flag and n.op != "while" and n.name != "" and n.kids.len >= 2 and n.kids[0].k == "call": e = copy_node(n.kids[0])
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and pre + e.kids[0].name in cand:
+    let f = pre + e.kids[0].name
+    var plain = e.kids.len == g.fns[f].params.len + 1
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.k != "arg" or a.name != "" or a.op == "default" or a.kids.len != 1: plain = false
+    if plain and e.kids[cand[f] + 1].kids[0].k == "name":
+      let how = env.get(e.kids[cand[f] + 1].kids[0].name, "no")
+      if how != "no":
+        out.push(copy_node(n))
+        srcs.push(how + "")
+  if k == "block":
+    var inner = copy(env)
+    for c in n.kids:
+      jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+      if c.k == "let" and c.name != "":
+        inner[c.name] = "held" if not c.flag and c.kids.len == 1 and jz_made(c.kids[0]) else "no"
+    return
+  if (k == "each" or k == "range" or (k == "if" and n.flag2) or k == "arm" or k == "sarm") and n.kids.len > 0:
+    # (the names these bind, taken as bound in all their kids)
+    var inner = copy(env)
+    if n.name != "": inner[n.name] = "held" if k == "each" and jv_each_ok(n) else "no"
+    if n.name2 != "": inner[n.name2] = "no"
+    for nm in n.names: inner[nm] = "no"
+    for c in n.kids: jv_site_nodes(g, c, pre, cand, &inner, &out, &srcs)
+    return
+  for c in n.kids: jv_site_nodes(g, c, pre, cand, &env, &out, &srcs)
+
+# whether a for loop's variable holds its text as jv_scan takes it: not var, alone, over a name or a
+# name's split or lines, or a slice of one (as the parallel forms of a loop read their chunk: pm_loop)
+fn jv_each_ok(n: Node) -> Bool:
+  if n.flag or n.name2 != "": return false
+  return jv_iter_ok(n.kids[0])
+
+fn jv_iter_ok(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "slice" and e.kids.len >= 1: return jv_iter_ok(e.kids[0])
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name":
+    return e.kids[0].name == "split" or e.kids[0].name == "lines"
+  return false
 
 # ============================================================================ structural == and copy(x)
 # a == b on lists, maps, sets, optionals, structs, tuples and enums compares what they hold: lists

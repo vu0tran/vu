@@ -1,0 +1,32 @@
+# attack: end anchors with repeated separators, capture priority, optional jumps, Unicode and final newlines (Python re.ASCII byte offsets)
+# expect: output 4-10:5:8:8:10 - 4-8:5:7:7:8 3-8:5:8 0-6:1:4:4:6+ 0-4:1:2:2:4+ 2-4:-1:-1:-1:-1:3:4 1-4:2:3:3:4 0-5:2:4:4:5+ 0-4:1:3:3:4+ 0-2:1:2 5-11:6:10:10:11 - 3-4:4:4:4:4 0-6:1:4:4:6+ - 3-127:4:125:125:127
+import re
+
+fn show(r: re.Regex, s: Str) -> Str:
+  var a = "-"
+  if m = re.search(r, s):
+    a = "{m.start}-{m.end}"
+    for v in m.groups: a += ":{v}"
+  if f = re.fullmatch(r, s): a += "+"
+  return a
+
+fn main() throws:
+  var out: [Str] = []
+  out.push(show(re.compile(from_hex("2c28612b2928622b2924")?)?, from_hex("2c6162622c6161616262")?))
+  out.push(show(re.compile(from_hex("2c28612b2928622b2924")?)?, from_hex("2c6162622c6161616278")?))
+  out.push(show(re.compile(from_hex("2c28612b2928622b2924")?)?, from_hex("2c612c622c6161620a")?))
+  out.push(show(re.compile(from_hex("3a3a285b612d7a5d2b295c5a")?)?, from_hex("3a3a783a3a78797a")?))
+  out.push(show(re.compile(from_hex("2c28612a2c3f2928622b2924")?)?, from_hex("2c61612c6262")?))
+  out.push(show(re.compile(from_hex("2c28612a7c2c2928622b2924")?)?, from_hex("2c2c6262")?))
+  out.push(show(re.compile(from_hex("2c28612b2928622b29247c2c286329")?)?, from_hex("78782c632c6161616262")?))
+  out.push(show(re.compile(from_hex("2c28612a2928622b247c6329")?)?, from_hex("782c61632c616262")?))
+  out.push(show(re.compile(from_hex("282c61292b28622924")?)?, from_hex("2c612c6162")?))
+  out.push(show(re.compile(from_hex("2c282e2a2928622924")?)?, from_hex("2c2c2c62")?))
+  out.push(show(re.compile(from_hex("0a282e2a2924")?)?, from_hex("0a610a")?))
+  out.push(show(re.compile(from_hex("2c28c3a92b2928622924")?)?, from_hex("c3a92cc3a92cc3a9c3a962")?))
+  out.push(show(re.compile(from_hex("2c28612b2928622b2924")?)?, from_hex("61616262")?))
+  out.push(show(re.compile(from_hex("2c28612a29282924")?)?, from_hex("2c2c612c")?))
+  out.push(show(re.compile(from_hex("2c28612b2928622b2924")?)?, from_hex("2c6161616262")?))
+  out.push(show(re.compile(from_hex("2c28612b2928622b2924")?)?, from_hex("2c6161616262620a0a")?))
+  out.push(show(re.compile(from_hex("2c28612b2928622b2924")?)?, from_hex("2c61612c616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616262")?))
+  print(" ".join(out))

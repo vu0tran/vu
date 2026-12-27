@@ -1,0 +1,26 @@
+# attack: the first equal literal wins despite repeated lengths, a duplicate, empty and zero bytes, non-ASCII text and a long prefix. Temporary keys are evaluated once.
+# expect: output 0/0 1/1 5/5 6/6 -1/-1 2/2 9/9 -1/-1 7/7 8/8 -1/-1 -1/-1 -1/-1 13
+const NAMES: [Str] = ["", "a", "é", "b", "a", "a\0b", "a\0c", "abcdefghijklmnopqrs", "abcdefghijklmnopqrt", "𐋀"]
+
+fn locate(xs: [Str], key: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == key: return i
+  return -1
+
+fn seek(key: Str, xs: [Str]) -> Int:
+  for i in 0..xs.len:
+    if key == xs[i]: return i
+  return -1
+
+fn get_key(var visits: Int, s: Str) -> Str:
+  visits += 1
+  return s + ""
+
+fn main():
+  var visits = 0
+  var out = ""
+  for s in ["", "a", "a\0b", "a\0c", "a\0d", "é", "𐋀", "ab", "abcdefghijklmnopqrs", "abcdefghijklmnopqrt", "abcdefghijklmnopqru", "?", "zebra"]:
+    let a = locate(NAMES, get_key(&visits, s))
+    let b = seek(s, NAMES)
+    out += "{a}/{b} "
+  print(out + "{visits}")

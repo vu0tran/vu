@@ -1,0 +1,10 @@
+# attack: moving a constant-bound loop into its caller must preserve checked arithmetic
+# expect: panic integer overflow
+fn scan(s: Str, a: Int, b: Int) -> Int:
+  var n = 0
+  for i in a..b:
+    n = n * 256 + int(s[i])
+  return n
+
+fn main():
+  print("{scan("123456789", 0, 9)}")

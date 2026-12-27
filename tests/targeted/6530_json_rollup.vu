@@ -1,0 +1,46 @@
+# attack: stream grouped and scalar sums, preserve order, fall back atomically on late errors and overflow
+# expect: output b=-1,=4,a=7/10 b=20,=4,a=7/31 b=-1,=4,a=7/10 /0 X X X X X X
+type Item:
+  k, x: Str
+  n: Int
+
+fn groups(s: Str) -> {Str: Int} throws:
+  let rows = from_json(s, [Item])?
+  var totals: {Str: Int} = {}
+  for r in rows:
+    totals[r.k] = totals.get(r.k, 0) + r.n
+  return totals
+
+fn sum_of(s: Str) -> Int throws:
+  let rows = from_json(s, [Item])?
+  var total = 0
+  for r in rows: total += r.n
+  return total
+
+fn run(s: Str) -> Str:
+  let total = sum_of(s) else -100
+  let m = groups(s) else return ("X" if total == -100 else "wrong")
+  var out: [Str] = []
+  for k, n in m: out.push("{k}={n}")
+  return "{",".join(out)}/{total}"
+
+fn main():
+  let b = "{{\"k\": \"b\", \"x\": \"a\\\"b\", \"n\": 2}}"
+  let rest = "{{\"k\":\"\",\"x\":\"ab\",\"n\":4}},{{\"k\":\"b\",\"x\":\"λ\",\"n\":-3}},{{\"k\":\"a\",\"x\":\"end\",\"n\":7}}"
+  let plain = "[{b}, {rest}]"
+  var out: [Str] = []
+  out.push(run(" \r\n[{b},\t{rest}] "))
+  out.push(run("[{b},{rest},{{\"n\":21,\"x\":\"other\",\"k\":\"b\"}}]"))
+  out.push(run(plain.replace("\"b\"", "\"\\u0062\"")))
+  out.push(run("[]"))
+  out.push(run("[{b},{rest},]"))
+  out.push(run(plain + " !"))
+  out.push(run(plain.replace("a\\\"b", "a\\qb")))
+  out.push(run(plain.replace(": 2", ": 02")))
+  out.push(run(plain.replace("\":", "\"\0:")))
+  # A late syntax error takes priority over an earlier sum overflow.
+  let large = "{{\"k\":\"b\",\"x\":\"\",\"n\":999999999999999999}},"
+  var invalid = "["
+  for i in 0..10: invalid += large
+  out.push(run(invalid + "!]"))
+  print(" ".join(out))

@@ -1,0 +1,215 @@
+# attack: results of a function returning from_json's value that must stay copies because a call doesn't keep the text past them: pushed to an outer list, returned, kept in an outer variable or a struct, captured by a closure, the function used as a value, its text a var changed after the call, moved to an own parameter, a slice, or a name held one way in one block and another way in the next; each text freed before the result is read
+# expect: output c0-a-name-long-enough-to-allocate,c1-a-name-long-enough-to-allocate|f2-a-name-long-enough-to-allocate|l4-a-name-long-enough-to-allocate|h5-a-name-long-enough-to-allocate|k6-a-name-long-enough-to-allocate|v7-a-name-long-enough-to-allocate|v8-a-name-long-enough-to-allocate x|e9-a-name-long-enough-to-allocate 53|s10-a-name-long-enough-to-allocate|b11-a-name-long-enough-to-allocate b12-a-name-long-enough-to-allocate|t13-a-name-long-enough-to-allocate|w14-a-name-long-enough-to-allocate|12
+type Rec:
+  name: Str
+  n: Int
+
+type Holder:
+  rec: Rec
+
+fn p_collect(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_first(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_last_of(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_held(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_closure(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_changed(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_changed_in_loop(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_moved(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_sliced(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_two_blocks(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_spawned(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn p_value(line: Str) -> Rec?:
+  let r = from_json(line, Rec) else return nil
+  return r
+
+fn doc(p: Str, i: Int) -> Str:
+  return "{{\"name\": \"{p}{i}-a-name-long-enough-to-allocate\", \"n\": {i}}}"
+
+fn junk():
+  var xs: [Str] = []
+  for i in 0..64: xs.push(doc("junk-junk-junk-", i))
+
+fn collect() -> [Rec]:
+  var texts: [Str] = []
+  for i in 0..2: texts.push(doc("c", i))
+  var out: [Rec] = []
+  for t in texts:
+    let r = p_collect(t) else continue
+    out.push(r)
+  return out
+
+fn first(texts: [Str]) -> Rec?:
+  for t in texts:
+    let r = p_first(t) else continue
+    return r
+  return nil
+
+fn last_of(texts: [Str]) -> Str:
+  var keep = Rec("none", 0)
+  for t in texts:
+    let r = p_last_of(t) else continue
+    keep = r
+  return keep.name
+
+fn held(i: Int) -> Holder?:
+  let t = doc("h", i)
+  let r = p_held(t) else return nil
+  return Holder(r)
+
+fn closure(i: Int) -> fn() -> Str:
+  let t = doc("k", i)
+  let r = p_closure(t) else return fn() => "?"
+  return own fn() => r.name
+
+fn changed(i: Int) -> Str:
+  var t = doc("v", i)
+  let r = p_changed(t) else return "?"
+  t = "x"
+  junk()
+  return r.name + ""
+
+fn changed_in_loop(i: Int) -> Str:
+  var out = ""
+  var t = doc("v", i)
+  for k in 0..1:
+    if r = p_changed_in_loop(t):
+      t = "x"
+      junk()
+      out = r.name + " " + t
+  return out
+
+fn eat(own s: Str) -> Int:
+  return s.len
+
+fn moved(i: Int) -> Str:
+  let t = doc("e", i)
+  if r = p_moved(t):
+    let n = eat(t)
+    junk()
+    return r.name + " {n}"
+  return "?"
+
+fn sliced(i: Int) -> Str:
+  let big = " " + doc("s", i)
+  let t = big[1..big.len]
+  if r = p_sliced(t): return r.name + ""
+  return "?"
+
+fn two_blocks(i: Int) -> Str:
+  var out = ""
+  if i > 0:
+    let t = doc("b", i)
+    if r = p_two_blocks(t): out += r.name
+  if i > 0:
+    var t = doc("b", i + 1)
+    let r = p_two_blocks(t) else return "?"
+    t = ""
+    junk()
+    out += " " + r.name
+  return out
+
+fn send_back(own r: Rec, own out: Chan[Rec]):
+  out.send(r)
+
+fn spawned(i: Int) -> Str:
+  let out: Chan[Rec] = chan(1)
+  if i > 0:
+    let t = doc("t", i)
+    let r = p_spawned(t) else return "?"
+    spawn send_back(r, out)
+  junk()
+  let got = out.recv() else return "?"
+  return got.name
+
+fn via_value(i: Int) -> Str:
+  let f = p_value
+  let t = doc("w", i)
+  let r = f(t) else return "?"
+  return r.name + ""
+
+# a call of each that would make views by itself: only the call above keeps them copies
+fn safe_calls() -> Int:
+  var total = 0
+  let t_collect = doc("z", 1)
+  if r = p_collect(t_collect): total += r.n
+  let t_first = doc("z", 1)
+  if r = p_first(t_first): total += r.n
+  let t_last_of = doc("z", 1)
+  if r = p_last_of(t_last_of): total += r.n
+  let t_held = doc("z", 1)
+  if r = p_held(t_held): total += r.n
+  let t_closure = doc("z", 1)
+  if r = p_closure(t_closure): total += r.n
+  let t_changed = doc("z", 1)
+  if r = p_changed(t_changed): total += r.n
+  let t_changed_in_loop = doc("z", 1)
+  if r = p_changed_in_loop(t_changed_in_loop): total += r.n
+  let t_moved = doc("z", 1)
+  if r = p_moved(t_moved): total += r.n
+  let t_sliced = doc("z", 1)
+  if r = p_sliced(t_sliced): total += r.n
+  let t_two_blocks = doc("z", 1)
+  if r = p_two_blocks(t_two_blocks): total += r.n
+  let t_spawned = doc("z", 1)
+  if r = p_spawned(t_spawned): total += r.n
+  let t_value = doc("z", 1)
+  if r = p_value(t_value): total += r.n
+  return total
+
+fn main():
+  var parts: [Str] = []
+  let cs = collect()
+  junk()
+  parts.push(cs[0].name + "," + cs[1].name)
+  let f = first([doc("f", 2), doc("f", 3)]) else return
+  junk()
+  parts.push(f.name)
+  parts.push(last_of([doc("l", 4)]))
+  let h = held(5) else return
+  junk()
+  parts.push(h.rec.name)
+  let k = closure(6)
+  junk()
+  parts.push(k())
+  parts.push(changed(7))
+  parts.push(changed_in_loop(8))
+  parts.push(moved(9))
+  parts.push(sliced(10))
+  parts.push(two_blocks(11))
+  parts.push(spawned(13))
+  parts.push(via_value(14))
+  parts.push("{safe_calls()}")
+  print("|".join(parts))

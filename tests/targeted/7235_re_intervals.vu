@@ -1,0 +1,27 @@
+# attack: first bad lane, borrow, partial last word, gap in a class, NUL, DEL, Unicode and fallback
+# expect: output YYYNNYNYYYNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN
+import re
+
+fn test(pat: Str, text: Str) -> Str:
+  let r = re.compile(pat) else return "!"
+  if m = re.fullmatch(r, text): return "Y"
+  return "N"
+
+fn main() throws:
+  var s = ""
+  s += test(from_hex("5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d")?, from_hex("41317a395a386737")?)
+  s += test(from_hex("5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d")?, from_hex("41317a395a38673741317a395a386737")?)
+  s += test(from_hex("5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b612d7a5d")?, from_hex("41317a395a38673766")?)
+  s += test(from_hex("5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d")?, from_hex("41317a395a38673741317a395a38673a")?)
+  s += test(from_hex("5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d5b412d5a5d5b302d395d5b612d7a5d5b302d395d")?, from_hex("41317a395a386737c389317a395a386737")?)
+  s += test(from_hex("5b612d62782d7a5d7b387d")?, from_hex("6161616161616161")?)
+  s += test(from_hex("5b612d62782d7a5d7b387d")?, from_hex("6363636363636363")?)
+  s += test(from_hex("5b612d7a5d7b387d5c62")?, from_hex("6162636465666768")?)
+  s += test(from_hex("5b302d395d7b387d7c6162636465666768")?, from_hex("6162636465666768")?)
+  s += test(from_hex("5b5c7830302d5c7837665d7b387d")?, from_hex("007801611e7a7f21")?)
+  let pat = "[A-Z][0-9][a-z][0-9][A-Z][0-9][a-z][0-9]"
+  let word = "A1z9Z8g7"
+  for i in 0..8:
+    for b in [47, 58, 64, 91, 96, 123, 127]:
+      s += test(pat, word[..i] + chr(b) + word[i + 1..])
+  print(s)

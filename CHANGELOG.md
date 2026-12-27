@@ -907,6 +907,86 @@ round passed 51 programs, including automatic workers with a wide operand, retai
 word views, mutable indices, cancellation after overflow and a last-pass bounds failure.
 Both rounds used ASan and UBSan on macOS. GCC 14 accepted the generated C for new tests
 6880 through 6889 with the differential audit flags.
+## from_json's strings as views through a function that returns the value (pipeline -1.2G)
+
+from_json already decoded a string with no escapes as a view of its text (no copy, nothing to free)
+when the function calling it could prove the text outlives the value (jview_scan). A function that
+only decodes and returns, as bench/pipeline's `parse_line(line) -> JOrder?` does, never qualified:
+its result leaves by `return`. Now the proof crosses the call (jv_scan in c3b_calls.vu, before the
+build queue): a function whose one `let o = from_json(x, T)` (with ? or else) reads a borrowed Str
+parameter x, where T is a struct, the function returns T or T?, and o leaves only by `return o`,
+makes views when every mention of its name in the program is a call that keeps its argument past the
+result: `let r = f(a)` (with ? or else, or neither) or `if r = f(a):`, r not var, in a function of the
+same module, where a is a borrowed Str parameter, a let made by a call, or a for loop's variable over
+a name, a name's split or lines, or a slice of one (the parallel forms of a loop read a chunk that
+way), and r and a pass jview_scan's rules in that function (nothing that may hold r's strings is
+stored, returned, moved, captured or sent). Which binding a names is resolved by scope, so a name
+declared in several blocks (bench/pipeline's `line`) is fine. Any other mention (a function value, a
+method call, another module's call, a call in a closure, a recursive `return f(...)`) keeps copies
+everywhere. A function holding such a result keeps jview's other rule too: its strings are never
+moved instead of copied (JV_HOLDER in g.jview).
+
+bench/pipeline at 1M orders, VU_THREADS=1, against the comb of #235, #236 and #228 (133379a24) built
+the same way (best of 3 on a busy machine, same checksum): 20.40G -> 19.21G instructions (-5.9%),
+peak memory the same (639 MB). Its 1M order lines each had five strings and every item's sku copied
+out of the text and freed again. bench/workloads, bench/mem, examples and the other programs using
+from_json in bench (rows, http servers, lib/json, next, rtscan, railway): the same C as before. Building
+the pipeline (C generation only): 0.738G -> 0.753G instructions; the compiler generating its own C:
+the same (8.35G, no function qualifies).
+
+Profiled first (stage cut-offs of a scratch copy, instructions each): generate 3.48G, parse and
+validate 9.0G (of which from_json and its frees 4.2G, the sku regex 0.73G, the address regex 0.82G),
+group 0.36G, rank 0.84G, stats 0.32G, text 2.72G, rules 3.66G. Setting views by hand in the emitted
+C gave the same 1.25G before the compiler did it.
+
+**Attack rounds.** Round 1, tests 7223-7225: views through the split loop, a list loop, a let made by
+a call and a borrowed parameter, fields copied out before the text is freed; a failing function read
+with ? and with else, a plain let of a non-optional result, a split loop whose body replaces the text
+after the call (still clean under ASan: the loop splits the text as it was), two calls on one text;
+and 7224: one function per escape (result pushed to an outer list, returned, kept in an outer var or a
+struct, captured by an own closure, sent to a task, the function used as a value, its text a var
+changed after the call, moved to an own parameter, a slice, a name held one way in one block and as
+a var in the next), each with a safe call beside it, so each escape alone must keep its function's
+copies (checked: without the escapes all twelve make views). Found: nothing wrong, but two misses,
+both fixed: calls in a loop's parallel forms (each over a slice of the iterable) weren't recognized,
+and a result or text name declared twice in the function turned it off. Round 2, test 7226: a var
+parameter, a map's keys, a call in a closure, a recursive function returning its own call on a local
+text (views there would dangle: it keeps copies), a text in the second parameter, a while loop whose
+text is a var: nothing. Round 3, test 7227: an interface function implemented for Str (called by the
+interface's name, through an interface value, and through a generic bound), whose implementation's
+name is never written at a call: it kept copies already, and implementations are now excluded by name
+so that never depends on how they're listed. With the check that every mention is a safe call turned off, 7224 and 7226
+fail under ASan (heap-use-after-free), so they do test it.
+## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
+
+A project embedding Vu in a macOS app (a browser's document library, 8,000 lines of CSS and layout
+code among others, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
+shared library nobody used (22 s), and then a C adapter that included the C compiled all of it again
+(21 s). Libraries were always one C file; now they're built in parts as programs are, and:
+
+- `--glue FILE.c` compiles the adapter as a piece of the library's part 0, where every type and
+  function of the generated C can be used, without the whole C going through the compiler with it.
+- `-o NAME.o` gives one object (the parts joined by `ld -r`, hidden names made local) for another
+  program's link.
+- `--c-only` writes the C and the header and runs no C compiler.
+
+That library, M-series Mac, 10 cores: 43 s -> 9.5 s from nothing, 1.8 s for the first edit of a
+function, 0.5 s for the next ones, 0.5 s with nothing changed, 5-7 s for an edit to the glue
+(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A parse, style and layout benchmark on it:
+3.82G -> 3.55G instructions (7% fewer), the same output; the browser's document, CSSOM, canvas and
+collection tests and its 1,973 HTML parsing cases pass with both. The object is bigger (each part has its
+own copies of small functions): linked with `-dead_strip`, 2.28 MB against 2.26 MB.
+
+Attack rounds:
+1. The first real build: the glue's own functions were hidden with everything else (made visible), and
+   the runtime's variables with no value stayed visible, as common symbols (`-fno-common`).
+2. An edit to a header the glue includes by `<...>`, through a macro, or with a comment in the directive
+   left the old object in the parts' cache and in VU_CACHE. The keys now hold the hash of the
+   preprocessed glue, not a scan of its text.
+3. A Vu function called only from a header two levels down, or by a name pasted together in a macro,
+   didn't compile in a split build. The functions the glue calls are now read from the same
+   preprocessed text.
+
 ## Const lists folded where read; list growth compiled in each part (pipeline -0.49G split, -0.23G whole)
 
 bench/pipeline built in parts (its default: over 12,000 lines of C) ran 0.41G instructions more than
@@ -1019,6 +1099,313 @@ changed by a callee given &xs, its holder replaced), in loops whose next pass ch
 early return, through a wrapper, two list parameters of which one is lent, a par loop picking from a
 shared list (TSan clean), and a var counter beside a lent Str, slice or field. Round 1: nothing
 (outputs from Python, ASan/UBSan clean); round 2: nothing.
+
+## Fewer instructions in the order pipeline
+
+(Merged with a main that had grown some of the same passes: its template functions, sized
+interpolations, constant lists in every part and `from_json` views through a parse function are the ones
+kept, and this section's own pass for the last is dropped. The figures below are from before that merge.)
+
+After the merge, on GitHub's ARM64 Linux runner with `VU_THREADS=1` (user instructions, three runs, every
+checksum right; before: main with #249):
+
+| Program | Before | After | Rust |
+|---|---:|---:|---:|
+| bench/pipeline, 1M orders | 19.46 G, 4.04-4.28 s | 12.11 G, 2.37-2.40 s | 25.46 G, 3.47-3.59 s |
+| bench/audio, 3 minutes | 5.93 G, 0.94 s | 4.03 G, 0.61 s | not measured |
+
+The 15 programs of bench/field didn't change: every instruction count within 0.3%, geometric mean +0.0%. Their
+wall times there went from -14.7% (transit) to +5.3% (dispatch), geometric mean -1.2%, with the same
+instructions; why wasn't looked into. These passes serve programs built like the two above.
+
+`bench/pipeline/run.sh 1000000 3` on an Apple M1 Max with the default
+optimized build. The harness reports the lowest instruction count and
+wall time of three runs independently, plus the last run's peak memory.
+
+| Implementation | Retired instructions | Wall time | Peak |
+|---|---:|---:|---:|
+| Vu | 12.81 G | 1.81 s | 664 MB |
+| Rust | 26.87 G | 2.95 s | 797 MB |
+
+The first version of Vu ran this job in 45.4 G instructions. Earlier rounds
+reached 19.73 G and 16.35 G. All ten stage digests matched the Rust reference
+for 1,000 and 1,000,000 orders, with final checksums `337da67ffae0a033` and
+`129e86930f1b427f`. Both implementations and the driver are unchanged since
+the benchmark landed. These measurements apply to this workload and machine.
+
+**Borrowed text.** An argument whose type cannot contain a string cannot
+invalidate a string borrowed from a different argument. The compiler now
+uses the same type test when finding owners and recording their field paths.
+This removed 108 repeated ownership tests in a single function that advances
+a numeric generator. A read from a constant list of literal strings has
+static bytes. Parts of a split build share one header and backing array.
+The compiler retains the known length and data pointer for local checks.
+A short interpolated argument to a borrowed parameter can use a 128-byte
+buffer under the existing stack budget.
+
+**Tree traversal.** A recursive walk can pass the address of an immutable
+row to the branch that needs it, after the tag read checks the index. It
+keeps the index parameter when the branch also uses the index itself.
+Inlining one more short arm at the outer call lets its children go through
+the normal checked entry. This bounds the generated code size.
+
+**Formatting and lists.** For up to two eligible pure formatting functions,
+a thread can keep 1,024 short results apiece, keyed by the complete Int
+argument. Each entry owns up to 16 bytes. The initial sample disables
+lookup after 3,072 misses in the first 4,095 calls. A long result uses the
+ordinary append. Small list reservations can take their first or second
+buffer size directly from the allocator. The speculative size limit stays
+in place. The string comparator can decide on the first unequal byte.
+
+**JSON and regexes.** The compact decoder now accepts one list of simple
+elements and an optional final string. A later mismatch releases the
+temporary list and restores the original position before ordinary parsing.
+On little-endian AArch64, the plain-string probe can inspect 16 bytes
+within the input at once. A bounded table for short end-anchored regexes
+combines byte tests and capture writes. A failed prediction starts over
+with clean captures. An eight-byte pattern made entirely of ASCII intervals
+can accept or reject an ASCII word directly.
+
+**Validation.** The first round caught a split-build linkage error in the
+new recursive entry. Using the compiler's existing function naming convention
+fixed it. A trial that combined integer reservations increased instructions
+and was discarded. GCC 14 warned that the inlined 16-byte channel copy
+could be emitted for a known eight-byte object in the deep-drop test.
+An object-size check rules out that wider shortcut at those sites.
+
+The next round passed 65 targeted programs with both allocators and
+109 JSON checks. A separate comparison with the previous decoder agreed
+on 12,500 records including malformed input, escapes, duplicate keys,
+truncations and numeric limits. An additional 7,000 suffix cases agreed
+with Python, along with the standard regex suites. Local sanitizer runs
+on macOS did not check for leaks. Linux CI covers those.
+
+The first Linux gate detected more than one definition of an immutable
+list header in the split build of vgolint. The compiler now emits one
+shared definition. A first attempt with a macro collided with parameters
+of parallel loops, so the address keeps its own typed declaration. The
+unchanged vgolint check and the new parallel literal-table regression
+passed locally with the revised compiler. The latter passed in single-file
+and split builds and under sanitizers. GCC 14 reported no warnings.
+
+The independent audio renderer in [#230](https://github.com/vu0tran/vu/pull/230)
+used a median 3.9247 G instructions over five runs. Rust used 5.0378 G.
+All 34,560,044 WAV bytes agreed across block sizes 511 and 512.
+
+## Faster short strings, tree walks and numeric loops
+
+The default compiler on the Apple M1 Max, running the frozen million-order
+pipeline. These are the best instruction count and wall time from three runs.
+The machine was busy, so use the instruction counts for comparisons.
+
+| Build | Instructions | Wall | Peak |
+|---|---:|---:|---:|
+| Previous Vu build | 19.73 G | 3.26 s | 659 MB |
+| Vu | 16.35 G | 1.80 s | 664 MB |
+| Rust | 26.88 G | 2.89 s | 794 MB |
+
+All ten stage digests matched the Rust reference at both 1,000 and 1,000,000
+orders. The full checksums remain `337da67ffae0a033` and `129e86930f1b427f`.
+Neither implementation nor the driver changed.
+
+Before the flat JSON change, Vu measured 16.62 G. A separate instrumented
+run of that build put generation at about 4.43 G, parsing and validation at
+5.18 G, text at 2.23 G and rules at 3.38 G.
+
+**Strings and JSON.** A local string used only for building and reading text
+can start in 128 bytes of stack space and grow onto the heap. The compiler
+charges this against the function's stack budget. A local list gathering
+names from an immutable string list parameter can borrow bytes until the end
+of the block when none escape. A first-index search in a small constant string
+list can dispatch by length, still comparing all the bytes in source order.
+Small formatting functions and common typed JSON reads inline at the caller.
+A decoder allowed to borrow its input can try reading a flat object of up
+to six Str or Int fields with a local cursor. Only a complete match advances
+the real cursor. Escapes, unknown or repeated fields, unusual spacing and
+long or negative numbers use the regular decoder at the original position.
+Sized interpolations now sum lengths in a wide integer and check the range
+before reserving space.
+
+**Regular expressions.** For an end-anchored pattern with a leading separator
+that cannot occur again inside the match, short searches start at the last
+separator. For a straight run of ASCII ranges, a full match can compare eight
+bytes against eight lower and upper bounds at once. A failed check still goes
+through the general matcher, including for Unicode and alternative paths.
+
+**Trees and sorting.** A recursive traversal of a list of nodes with several
+simple leaf returns can handle them inline, passing the already checked tag to
+a separate function for the remaining cases. Large index lists ordered by a
+pure comparison of up to four Int fields can use a stable radix sort. The
+observed ranges must fit in 64 bits. A bad index, wider keys or a monotone
+prefix keep the comparison sort. The radix path uses 32 bytes of temporary
+storage per index, up from about four for comparison sorting.
+
+**Numeric loops.** Small scalar state records can stay in locals throughout
+a loop. With several invariant mode tests, the compiler can choose a loop
+copy before iterating. Calls that may expose the state or early returns keep
+the ordinary path. On the independent three-minute audio renderer (8,640,000
+frames, blocks of 511), median instructions over five runs fell from 5.57 G
+to 3.9258 G. Rust used 5.0380 G. All 34,560,044 WAV bytes matched Rust with
+a different block size (512).
+
+**Checks.** The first round passed 48 targeted programs with both allocators.
+GCC 14 reported a possible zero-size write in an interpolated regex error
+message. The checked wide sum above made the minimum reservation explicit.
+The second round found no further issues in the 48 programs. GCC 14
+compiled the 16 new cases without warnings. The regex suites and another
+seed agreed with Python on all 11,415 checks. The 109 JSON checks passed
+with both allocators. Local sanitizers on macOS ran with leak detection off.
+Leak checking remains part of the Linux gate.
+
+With the flat object probe, a third round passed all 49 targeted programs
+and 109 JSON checks. Outputs on 14,000 generated inputs matched the prior
+decoder in release builds and under sanitizers with both allocators. The
+inputs included truncated values, invalid delimiters, escapes and signed
+integer limits. GCC 14 compiled the added test and the full pipeline
+without warnings.
+
+## Automatic optimizations for a million orders
+
+The unmodified `bench/pipeline/run.sh 1000000 3` on an Apple M1 Max, best of three,
+using the default compiler and the Rust release build. The score counts retired
+instructions. Wall time on this busy machine is less reliable.
+
+| Build | Instructions | Wall | Peak |
+|---|---:|---:|---:|
+| Vu | 19.73 G | 3.26 s | 659 MB |
+| Rust | 26.90 G | 4.00 s | 794 MB |
+
+The ten stage digests agree at both sizes. The checksums are `337da67ffae0a033`
+at 1,000 orders and `129e86930f1b427f` at a million. Neither implementation changed.
+
+The first stage measurements put 28.01 G of the original 45.4 G in parsing and
+validation. Running a general regex engine for each short identifier and revisiting
+the same text to recover captures dominated that cost. The first round below brought
+the whole run to about 27.5 G. Single runs during integration show where the rest went.
+These are cumulative builds and include some variation between runs.
+
+| Build | Instructions |
+|---|---:|
+| First round plus held list headers and lent slices | 27.16 G |
+| Add direct formatting and reuse of map entries for field keys | 23.49 G |
+| Add ASCII full matches and a bounded first path for captures | 22.12 G |
+| Add ordered object prefixes and a short string decoder | 21.04 G |
+| Add byte loop hints and borrow strings through optional decoders | 19.97 G |
+| Separate the general number and string paths from common cases | 19.79 G |
+
+**String and map work.** The string changes are detailed below. A membership
+test and read using the same field path as a key can share a map probe.
+Changes to the key's root or the map invalidate the saved entry.
+
+**Regular expressions.** For a full match without groups, the masks of consecutive
+consuming instructions can prove success in one pass. Other matches still use the
+normal engine. For a short search with captures, try the first candidate in
+priority order. Skip a preferred branch only if its first one or two required
+characters cannot match. If this attempt fails, restart at that candidate with
+the original bounded backtracker and fresh captures. An extra table of possible
+positions for each byte and explicit eight-byte blocks in the matcher both failed
+to improve the score and were discarded.
+
+**Typed JSON.** For small structs, compare a complete separator, key and colon
+at once. Resume general dispatch at the first difference, retaining the previous
+fields and duplicate checks. Short plain strings may use one in-bounds block
+copy. An optional decoder that reads a borrowed string, checks the result and
+returns it can also lend its input to a read-only caller. The compiler checks the
+whole successful arm for escaping uses, including names bound from the result.
+Calls that retain a field or use a temporary still get the owning decoder.
+
+**Byte loops.** A rolling accumulator over a string or byte list can request eight
+iterations per loop test. A small scalar scan with a short constant interval at
+a call site can be inlined. Both keep the original indexing, order and overflow
+checks. No compiler options are needed.
+
+**Validation.** Round one covered byte folds with short tails, checked arithmetic,
+field mutations, duplicate keys, truncated strings and regex priority. GCC 14
+warned that converting a negative length to size_t could exceed the maximum
+object size in the existing short substring copy. Its early return now makes
+the positive range explicit. Round two added nested JSON fields, storage through
+an alias after the input dies, and calls on temporaries. The generated C uses
+the lending copy only for the read-only arm. The GCC audit was clean on rerun.
+All 36 selected tests passed, including 6824–6825, 6860–6871 and 6910–6916.
+The regex suites passed 6,914 checks against Python, plus 5,702 with fresh seeds.
+The JSON suite passed 109 checks locally with ASan and UBSan. Apple's sanitizer
+lacks leak detection and the alternative LLVM leak checker stalled. Linux CI
+covers LeakSanitizer.
+
+## The pipeline benchmark: building strings (generate and text stages)
+
+The two stages that build text, measured on a scratch copy of `bench/pipeline/vu/pipeline.vu` that exits
+after a given stage (1M orders, instructions retired, best of 2, load average 20-60; the program itself
+unchanged): **generate 6.81G -> 5.48G, text 4.77G -> 2.74G** (Rust: 7.04G and 6.73G), the whole run
+**27.54G -> 24.05G**, against main with the first pipeline round (std/re, from_json). Checksums are the
+same at N=1000 and N=1M. Four changes, each a commit of its own:
+
+| change | generate | text | whole run |
+|---|---|---|---|
+| before (main + the first round) | 6.81G | 4.77G | 27.54G |
+| template functions append into the caller's string | 6.72G | 3.83G | 26.43G |
+| zero-padded Ints written in place | 6.10G | 3.15G | 25.17G |
+| interpolations measured, then written once | 5.63G | 3.17G | 24.61G |
+| Ints of 0 to 9999 written inline | 5.48G | 2.74G | 24.05G |
+
+(The first row of the change table after "before" was measured on main before the merge of the first
+round and then again after it: 6.71G/3.77G and 6.72G/3.83G.)
+
+**Where they went.** Cut-down copies of `gen_order` (returning early at each step) put a million orders
+at about 6.2 k instructions each: 2.1 k drawing the body (25 or so random numbers, picks, two lists), 1.0 k
+the timestamp, 0.7 k the address, 0.9 k the items, 1.1 k the JSON line. An invoice cost about 5 k:
+`money` (nine calls an invoice) made, copied and freed a string each time (1.2 k an invoice), `date`
+another, and every `{n:02}` went through a buffer, `memset` and `memcpy` (45 instructions more than
+`{n}`).
+
+**Template functions.** A function returning Str whose every return is a string literal (one at least
+interpolated) and whose body has no loop, closure, nested function or task (`money(c) ->
+"{c / 100}.{c % 100:02}"`, `date(d)`) gets a copy `fn_f__tf(vu_str *vu_out, ...)` whose returns append
+their pieces to the caller's string (`tf_prepare`, `gen_tf_copies`, `s_return` under `tf_on`). A call of
+it that is a piece of an interpolation, of `s += ...`, `s += f(x)` or `s += a + f(x) + ...` calls the
+copy (`tf_piece`: the call's own C made as usual, then renamed; any other form of the call, such as a
+constant call cached once, appends the string it returns and frees it). Invoices (micro copy, 740k):
+4.27G -> 3.28G.
+
+**Zero-padded Ints.** `vu_str_cat_intw` is inlined with the compiler's constant width: a value of at
+most W digits (W up to 8) zero-padded to W is W digits written from the end, two at a time from a table;
+anything else goes to the general writer. Three `{x:02}` a line, 10M lines: 2.58G -> 1.14G.
+
+**Interpolations measured first.** `let s = "..."` of text, Strs and Ints (at most a width), up to 64
+pieces: each value taken in order (a Str borrowed as before, an Int into a temporary), the lengths
+summed (`vu_ilen`, `vu_ilenw`), one allocation at that size (or the let's spare buffer), then every piece
+put with no check of room (`str_build_sized`). Before, the pieces went into a 128-byte stack buffer, each
+behind a check, then were copied out; a 270-byte JSON line spilled to the heap and grew there. That line,
+a million times: 0.62G -> 0.47G.
+
+**Small Ints inline.** `vu_str_cat_int`, `vu_ilen` and `vu_str_put_int` write 0 to 9999 inline (the length
+by three compares, two digit pairs), the rest through `vu_ndigits` and `vu_utoa` as before. Three
+`s += "{k}"` of one digit in a function: 314 -> 104 instructions a call.
+
+**Other programs** (base: main with the first round; best of 3; outputs compared): bench/llm (10),
+bench/workloads (14) and bench/mem (13) are within 1% except wl_lru -13.1%, wl_hof -4.5%, wl_csvroll
+-3.3%, wl_sortrecs -3.0%, llm_topo -1.2%, llm_roman -1.1%. wl_par_tasks and wl_tasks_skew moved +5% and
++4% with all threads, but their own runs vary by 30% (idle task threads spinning); with `VU_THREADS=1`
+they are +0.02% and +0.02%.
+
+**Attack rounds.** Tests 6860-6871. Round 1 (template functions: nested and recursive templates,
+`var` and `own` parameters, a local shadowing the function, a panic part way through the caller's
+string, calls from a par loop under ThreadSanitizer): nothing found. Round 2 (padded and aligned Str
+pieces inside templates, match and if-expression bodies, a const, the function passed as a value):
+nothing found. Round 3 (padded Ints at every width edge 1-9 and 12, negative and extreme values,
+spilling a stack buffer mid-number; measured interpolations: side effects in order through `var`
+parameters and a Str call that changes what a later Int reads, a string made from itself, spare-buffer
+reuse, the first of two failing pieces reporting, temporaries freed, 300-byte lines): nothing found.
+Round 4 (Ints at the 0-9999 edges, appended, measured and padded): nothing found. Expected values came
+from Python, and the outputs were also compared with the compiler before these changes.
+
+**What didn't pay or wasn't done.** A bigger stack buffer for long interpolations was the first idea; the
+measured form makes it unneeded. `s += "..."` still reserves before each piece (measuring it would save
+a compare or two a piece). A template call in `a + f(x)` outside an append, or in an interpolation that
+also has pieces of other kinds, still goes the old way for the other pieces. The FNV loops (0.93G of the
+text stage) and the random-number arithmetic of the body (about 0.6 k instructions an order) were left
+alone: per-byte loops belong to another round. Instruments' CPU Profiler gave unsymbolicated addresses
+here, so the breakdown above came from cut-down copies and instruction counts, not a profile.
 
 ## The pipeline benchmark: the rules and sort stages (held list headers, lent slices)
 
@@ -2026,6 +2413,31 @@ First numbers (M1 Max, load average ~50, best of 2): **Vu 45.4G instructions, 5.
 Also: run_targeted.sh's build timeout goes from 60 s to 180 s. A sanitizer build of a program using std/re takes
 8–9 s here (12 runs each of 1053 and 6435, no outliers). It passed 60 s on busy CI machines twice (#213 and
 #224), where it was reported as a compiler hang.
+
+## Streaming JSON totals by service
+
+An ordinary `from_json` followed by an integer sum can now initialize the
+accumulator between the decode and loop. An empty string-to-integer map
+there can collect totals by a field in the same pass. The fast path
+accepts JSON whitespace and checks escaped strings in unused fields.
+It copies each distinct key into the map. Overflow or a spelling outside
+the fast path discards partial results before trying the ordinary decoder.
+
+On one M1 Max, [the batch HTTP benchmark](bench/rollup) went from 26,212
+to 35,861 verified responses per two seconds (+36.8%, six alternating
+pairs against 873bb2eb6). Each request had 1,000 events. The file benchmark
+also checks results against Python. Grouping 300,000 compact events and
+returning the top 20 took 11.05 ms, down from 18.66 ms. Streaming C++ with
+simdjson took 16.19 ms. See the benchmark for repeated measurements and limits.
+
+The first round found a compiler panic when registering the scalar temporary
+as a composite type. Only the map needs registration. The next round covered
+field order, skipped escapes, an empty key, a late syntax error after overflow,
+overflow on valid input, mismatched grouping keys and a second reader. It
+found no further issue. Generated C checks verify both activation and refusal.
+A further comparison of 3,000 generated documents, truncations and edits
+matched the ordinary decoder in default, sanitizer and pool sanitizer builds.
+GCC 14 reported no warnings on the generated comparison program.
 
 ## Carved buffers and the x28 register decided on the glue as compiled
 

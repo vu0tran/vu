@@ -1,0 +1,15 @@
+# attack: a byte range with constant and variable bounds, empty and reversed ranges, and an early return before the upper bound runs past the end
+# expect: output 6257 40 0 0 -1 6578
+fn decimal(s: Str, start: Int, end: Int) -> Int:
+  var n = 0
+  for i in start..end:
+    let c = s[i]
+    if c < '0' or c > '9': return -1
+    n = n * 10 + (int(c) - 48)
+  return n
+
+fn main():
+  let s = "6257-040"
+  var total = 0
+  for i in 0..4: total += decimal(s, i, 4)
+  print("{decimal(s, 0, 4)} {decimal(s, 5, 8)} {decimal(s, 8, 8)} {decimal(s, 7, 1)} {decimal(s, 1, 20)} {total}")

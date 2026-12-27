@@ -1,0 +1,21 @@
+# attack: recursive arm returns early, nested branch reads two fields, bad child behind short-circuit, negative leaves
+# expect: output 0 0 945 0 34 34 34 -34
+type Row:
+  tag, l, r: Int
+
+fn solve(t: [Row], ix: Int, x: Int) -> Int:
+  let k = t[ix].tag
+  if k == 0: return t[ix].l
+  if k == 1: return x
+  if k == 2: return 1 if solve(t, t[ix].l, x) != 0 and solve(t, t[ix].r, x) != 0 else 0
+  if k == 3: return solve(t, t[ix].l, x) + solve(t, t[ix].r, x)
+  return -solve(t, t[ix].l, x)
+
+fn main():
+  let t = [Row(0, 0, -1), Row(1, 1, -1), Row(0, 27, -1), Row(2, 0, -1), Row(2, 1, 2), Row(3, 4, 1), Row(3, 3, 4), Row(4, 6, -1)]
+  var outputs: [Str] = []
+  for ix in 0..t.len:
+    var total = 0
+    for x in -17..18: total += solve(t, ix, x)
+    outputs.push("{total}")
+  print(" ".join(outputs))

@@ -1,0 +1,27 @@
+# attack: borrowed elements from a parameter, replacement, slice, escaping list and mutable source
+# expect: output 3:xdz:aB:B XDz aB XDz new
+fn names(table: [Str], ids: [Int]) -> Str:
+  var xs: [Str] = []
+  for i in ids: xs.push(table[i])
+  xs[0] = xs[0].lower()
+  xs[2] = xs[1][1..]
+  return "{xs.len}:{xs[0]}:{xs[1]}:{xs[2]}"
+
+fn escape(table: [Str]) -> [Str]:
+  var xs: [Str] = []
+  xs.push(table[1])
+  xs.push(table[0])
+  return xs
+
+fn update(var table: [Str]) -> Str:
+  var xs: [Str] = []
+  xs.push(table[1])
+  table[1] = "new"
+  return "{xs[0]}"
+
+fn main() throws:
+  var table = [from_hex("6142")?, from_hex("58447a")?]
+  let old = escape(table)
+  let read = names(table, [1, 0, 1])
+  let orig = update(&table)
+  print("{read} {old[0]} {old[1]} {orig} {table[1]}")

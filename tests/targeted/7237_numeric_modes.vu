@@ -1,0 +1,32 @@
+# attack: read-only coefficients and mutable scalar state across all invariant branches and the default, including an empty range, continue and break
+# expect: output 56 201 5055 21012 0 29592 0
+type Coeff:
+  scale, bias, shift: Float
+
+type Filter:
+  level, total: Float
+  ticks: Int
+
+fn apply(mode: Int, c: Coeff, var f: Filter, var out: [Float], n: Int):
+  for i in 0..n:
+    f.ticks += 1
+    if i == 3: continue
+    if i == 7: break
+    let inc = c.bias if mode == 5 else c.shift
+    if mode == 0:
+      f.level += c.scale
+    else:
+      f.level += inc
+      if mode >= 1 and mode <= 3: f.level += c.shift
+    f.total += abs(f.level)
+    out[i] += f.total * c.scale
+  f.level += 1.0
+
+fn main():
+  let c = Coeff(2.0, -3.0, 4.0)
+  var f = Filter(1.0, 0.0, 0)
+  var out = [0.0] * 10
+  for mode in 0..7:
+    apply(mode, c, &f, &out, 0)
+    apply(mode, c, &f, &out, 10)
+  print("{f.ticks} {int(f.level)} {int(f.total)} {int(out[0])} {int(out[3])} {int(out[6])} {int(out[8])}")

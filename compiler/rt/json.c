@@ -157,22 +157,7 @@ static bool vu_jnum(vu_jp *j, const uint8_t **a, bool *whole) {
     j->p = p;
     return true;
 }
-static bool vu_jdec_Int(vu_jp *j, int64_t *out) {
-    /* Common positive integers need one pass. Leave the cursor on
-       the token for the general scanner on fractions, exponents and long
-       values so their range checks and diagnostic offsets stay identical. */
-    vu_jws(j);
-    const uint8_t *p = j->p, *end = j->end;
-    if (p < end && *p >= '1' && *p <= '9') {
-        int64_t small = *p++ - '0';
-        while (p < end && *p >= '0' && *p <= '9' && p - j->p < 18)
-            small = small * 10 + (*p++ - '0');
-        if (p == end || *p == ',' || *p == '}' || *p == ']' || vu_jisws(*p)) {
-            *out = small;
-            j->p = p;
-            return true;
-        }
-    }
+static __attribute__((noinline)) bool vu_jdec_int_slow(vu_jp *j, int64_t *out) {
     const uint8_t *a;
     bool whole;
     if (!vu_jnum(j, &a, &whole)) return false;
@@ -191,6 +176,68 @@ static bool vu_jdec_Int(vu_jp *j, int64_t *out) {
     }
     *out = neg ? (int64_t)(0 - v) : (int64_t)v;
     return true;
+}
+/* A flat object's speculative decoder checks the delimiter itself. Leave
+   the parser and output untouched until the whole object is recognized.
+   At most 18 digits fit unconditionally. A nineteenth fails the following
+   delimiter check and is parsed with the usual signed range checks. */
+static VU_AINL bool vu_jflat_int(const uint8_t **cursor, const uint8_t *end, int64_t *out) {
+    const uint8_t *p = *cursor;
+    if (p == end || (unsigned)*p - '0' > 9) return false;
+    int64_t n = *p++ - '0';
+    if (n) {
+        const uint8_t *a = p;
+        while (p < end && (unsigned)*p - '0' < 10 && p - a < 17)
+            n = n * 10 + (*p++ - '0');
+    }
+    *cursor = p;
+    *out = n;
+    return true;
+}
+/* Opening quote included in the field prefix. No allocation is needed
+   even when a later field forces the entire probe to be discarded. */
+static VU_AINL bool vu_jflat_str(const uint8_t **cursor, const uint8_t *end, vu_str *out) {
+    const uint8_t *p = *cursor, *q = p;
+#if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* A vector load only when it is entirely in the document. Check
+       halves separately so a short field needs one scalar test. */
+    typedef uint8_t vu_bytes16 __attribute__((vector_size(16)));
+    while (end - q >= 16) {
+        vu_bytes16 x;
+        memcpy(&x, q, 16);
+        vu_bytes16 special = ((x - 32) >= 96) | (x == 34) | (x == 92);
+        uint64_t mask;
+        memcpy(&mask, &special, 8);
+        if (mask) { q += __builtin_ctzll(mask) >> 3; goto found; }
+        memcpy(&mask, (const uint8_t *)&special + 8, 8);
+        if (mask) { q += 8 + (__builtin_ctzll(mask) >> 3); goto found; }
+        q += 16;
+    }
+    q = vu_jplain(q, end);
+found:
+#else
+    q = vu_jplain(q, end);
+#endif
+    if (q == end || *q != '"') return false;
+    *out = q == p ? (vu_str){0} : (vu_str){(uint8_t *)p, q - p, -1};
+    *cursor = q + 1;
+    return true;
+}
+
+static VU_AINL bool vu_jdec_Int(vu_jp *j, int64_t *out) {
+    /* Common positive integers need one pass. Leave the cursor on
+       the token for the general scanner on fractions, exponents and long
+       values so their range checks and diagnostic offsets stay identical. */
+    vu_jws(j);
+    const uint8_t *p = j->p, *end = j->end;
+    int64_t small;
+    if (vu_jflat_int(&p, end, &small) &&
+        (p == end || *p == ',' || *p == '}' || *p == ']' || vu_jisws(*p))) {
+        *out = small;
+        j->p = p;
+        return true;
+    }
+    return vu_jdec_int_slow(j, out);
 }
 static bool vu_jdec_Byte(vu_jp *j, uint8_t *out) {
     const uint8_t *a = j->p;
@@ -237,7 +284,7 @@ static void vu_jutf8(vu_str *o, int cp) {
     vu_str_cat_bytes(o, b, n);
 }
 /* A string (the opening quote is next): escapes decoded, UTF-8 checked. */
-static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
+static __attribute__((noinline)) bool vu_jdec_str_slow(vu_jp *j, vu_str *out) {
     vu_jws(j);
     if (j->p >= j->end || *j->p != '"') return vu_jfail(j, "expected a string");
     const uint8_t *p = ++j->p, *e = j->end;
@@ -300,6 +347,33 @@ static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
         vu_jutf8(&s, cp);
     }
 }
+/* Most keys and values are single runs of printable ASCII. A short copy
+   may read a whole block only when it is still within this input. */
+static VU_AINL bool vu_jdec_Str(vu_jp *j, vu_str *out) {
+    const uint8_t *p = j->p, *end = j->end;
+    if (p < end && *p++ == '"') {
+        const uint8_t *q = vu_jplain(p, end);
+        if (q < end && *q == '"') {
+            int64_t n = q - p;
+            j->p = q + 1;
+            if (!n) { *out = (vu_str){0}; return true; }
+            if (j->views) { *out = (vu_str){(uint8_t *)p, n, -1}; return true; }
+#ifdef VU_JWORDS
+            if (n <= 32) {
+                const char *word = vu_intern_literal(p, n);
+                if (word) { *out = vu_str_lit(word, n); return true; }
+            }
+#endif
+            if (n <= 16 && end - p >= 16) {
+                uint8_t *dst = vu_spop16();
+                if (dst) { memcpy(dst, p, 16); *out = (vu_str){dst, n, 16}; return true; }
+            }
+            *out = vu_str_dup_g(&(vu_str){(uint8_t *)p, n, -1});
+            return true;
+        }
+    }
+    return vu_jdec_str_slow(j, out);
+}
 /* Checks a string as vu_jdec_Str reads it (the same errors at the same bytes), keeping nothing: for
    values the program never reads (a field it has no use for, an unknown key). */
 static bool vu_jchk_Str(vu_jp *j) {
@@ -349,7 +423,8 @@ static bool vu_jarr_begin(vu_jp *j) {
     j->p++;
     return vu_jdeeper(j);
 }
-static int vu_jarr_next(vu_jp *j, bool first) {
+static VU_AINL int vu_jarr_next(vu_jp *j, bool first) {
+    if (!first && j->p < j->end && *j->p == ',') { j->p++; return 1; }
     vu_jws(j);
     if (j->p < j->end && *j->p == ']') { j->p++; j->depth--; return 0; }
     if (!first) {
@@ -487,38 +562,89 @@ static inline __attribute__((always_inline)) bool vu_bulk_int(const uint8_t **cu
     return true;
 }
 
+static inline const uint8_t *vu_bulk_ws(const uint8_t *p, const uint8_t *end) {
+    while (p < end && *p <= 32 && vu_jisws(*p)) ++p;
+    return p;
+}
+
+/* The compact spelling is one constant-width comparison. A field token
+   includes its leading '{' or ',' and trailing colon. Never skip inside a key. */
 static inline __attribute__((always_inline)) bool vu_bulk_token(const uint8_t **cursor, const uint8_t *end, const char *key, size_t len) {
-    if ((size_t)(end - *cursor) < len || memcmp(*cursor, key, len)) return false;
-    *cursor += len;
+    const uint8_t *p = *cursor;
+    if ((size_t)(end - p) >= len && !memcmp(p, key, len)) {
+        p += len;
+    } else {
+        p = vu_bulk_ws(p, end);
+        if (p == end || *p++ != (uint8_t)key[0]) return false;
+        if (len > 1) {
+            p = vu_bulk_ws(p, end);
+            if ((size_t)(end - p) < len - 2 || memcmp(p, key + 1, len - 2)) return false;
+            p = vu_bulk_ws(p + len - 2, end);
+            if (p == end || *p++ != ':') return false;
+        }
+    }
+    *cursor = len == 1 ? p : vu_bulk_ws(p, end);
     return true;
 }
 
-static inline __attribute__((always_inline)) bool vu_bulk_ascii(const uint8_t **cursor, const uint8_t *end) {
+/* A nontrivial unused string can still be validated without decoding
+   the rest of the array. Escaped grouping keys need the full decoder. */
+static __attribute__((noinline)) bool vu_bulk_check_str(const uint8_t **cursor, const uint8_t *end) {
+    vu_jp j = {.s = *cursor, .p = *cursor, .end = end};
+    bool ok = vu_jchk_Str(&j);
+    if (ok) *cursor = j.p;
+    drop_Str(&j.err);
+    return ok;
+}
+
+static inline __attribute__((always_inline)) bool vu_bulk_str(const uint8_t **cursor, const uint8_t *end, vu_str *key) {
     const uint8_t *p = *cursor;
     if (p == end || *p++ != '"') return false;
-    while (p < end && *p != '"') {
-        if (*p < 32 || *p >= 128 || *p == '\\') return false;
-        ++p;
-    }
-    if (p == end) return false;
+    const uint8_t *start = p;
+    p = vu_jplain(p, end);
+    if (p == end || *p != '"') return !key && vu_bulk_check_str(cursor, end);
+    if (key) *key = (vu_str){(uint8_t *)start, p - start, -1};
     *cursor = p + 1;
     return true;
 }
 
-/* ROW contains one checked read per field, in declaration order. */
-#define VU_BULK_JSON(TEXT, OUT, ROW) ({ \
+/* ROW and STEP only update private state. On overflow or a parse miss
+   discard it all before retrying, so a later parse error still wins. */
+#define VU_BULK_READ(TEXT, ROW, STEP) do { \
     vu_str vu_src = (TEXT); \
-    bool vu_ok = false; \
-    if (vu_src.len >= 32 && vu_src.data[0] == '[') { \
-        const uint8_t *vu_p = vu_src.data + 1, *vu_json_end = vu_src.data + vu_src.len; \
-        int64_t vu_sum = (OUT), vu_v = 0; \
-        while ((ROW) && vu_p < vu_json_end && !__builtin_add_overflow(vu_sum, vu_v, &vu_sum)) { \
-            if (*vu_p == ']') { \
-                if (vu_p + 1 == vu_json_end) { (OUT) = vu_sum; vu_ok = true; } \
-                break; \
-            } \
-            if (*vu_p++ != ',') break; \
-        } \
+    if (vu_src.len < 32) break; \
+    const uint8_t *vu_json_end = vu_src.data + vu_src.len; \
+    const uint8_t *vu_p = vu_bulk_ws(vu_src.data, vu_json_end); \
+    if (vu_p == vu_json_end || *vu_p++ != '[') break; \
+    int64_t vu_v = 0; \
+    for (;;) { \
+        vu_p = vu_bulk_ws(vu_p, vu_json_end); \
+        if (!(ROW)) break; \
+        vu_p = vu_bulk_ws(vu_p, vu_json_end); \
+        if (vu_p == vu_json_end) break; \
+        STEP; \
+        if (*vu_p == ']') { vu_ok = vu_bulk_ws(vu_p + 1, vu_json_end) == vu_json_end; break; } \
+        if (*vu_p++ != ',') break; \
     } \
+} while (0)
+
+#define VU_BULK_JSON(TEXT, OUT, ROW) ({ \
+    bool vu_ok = false; \
+    int64_t vu_sum = (OUT); \
+    VU_BULK_READ(TEXT, ROW, if (__builtin_add_overflow(vu_sum, vu_v, &vu_sum)) break); \
+    if (vu_ok) (OUT) = vu_sum; \
+    vu_ok; \
+})
+
+/* The map copies each distinct key on insertion, in first-seen order. */
+#define VU_BULK_JSON_GROUP(TEXT, OUT, ROW) ({ \
+    bool vu_ok = false; \
+    vu_str vu_key = {0}; \
+    M3_StrInt vu_groups = {0}; \
+    VU_BULK_READ(TEXT, ROW, { \
+        int64_t *vu_slot = vu_mslot_M3_StrInt(&vu_groups, &vu_key, 0, false); \
+        if (__builtin_add_overflow(*vu_slot, vu_v, vu_slot)) break; \
+    }); \
+    if (vu_ok) (OUT) = vu_groups; else drop_M3_StrInt(&vu_groups); \
     vu_ok; \
 })

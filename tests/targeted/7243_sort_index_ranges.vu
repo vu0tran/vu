@@ -1,0 +1,35 @@
+# attack: signed field order with a descending part, duplicate indexes and stable ties in both directions. Exercise constant keys, span exactly 64, overflow into 65 bits and small ranges.
+# expect: output 66355678 794502535 989611933 880023719 763268700 97654672
+type Row:
+  group, score, year: Int
+
+fn before(a: Row, b: Row) -> Bool:
+  if a.group != b.group: return a.group < b.group
+  if a.score != b.score: return a.score > b.score
+  return a.year < b.year
+
+fn trial(mode: Int, n: Int) -> Int:
+  var rows: [Row] = []
+  var ix: [Int] = []
+  for i in 0..503:
+    var group = 0
+    var score = 3
+    var year = 5
+    if mode == 1:
+      group = i % 4 - 2
+      score = i % 9 - 6
+      year = i * 7 % 5
+    if mode >= 2:
+      score = (-9223372036854775807 - 1) if i % 3 == 0 else 9223372036854775807
+      if mode == 3: group = i % 2
+    rows.push(Row(group, score, year))
+  for i in 0..n: ix.push((i * 309 + 23) % rows.len)
+  ix.sort(by: fn(a, b) => before(rows[a], rows[b]))
+  var h = 0
+  for i in ix: h = (h * 131 + i) % 1000000007
+  ix.sort(by: fn(a, b) => before(rows[a], rows[b]), reverse: true)
+  for i in ix: h = (h * 131 + i) % 1000000007
+  return h
+
+fn main():
+  print("{trial(0, 3001)} {trial(1, 2047)} {trial(1, 2048)} {trial(1, 10001)} {trial(2, 3001)} {trial(3, 4001)}")

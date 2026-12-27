@@ -1,0 +1,17 @@
+# attack: pure integer format template, same slot collisions, negative and zero keys, oversize output, writes at nonzero offsets, cache cutoff
+# expect: output 49600 X0001/008X0001/008X-001/006X0000/007X1024/1031X0000/007X0008/015X1032/1039X0008/015X123456789/123456796X0008/015X123456789/123456796X0008/015 54807
+fn second(n: Int) -> Int:
+  return n + 7
+
+fn describe(n: Int) -> Str:
+  let m = second(n)
+  return "{n:04}/{m:03}"
+
+fn main():
+  var a = ""
+  for i in 0..6200: a += describe(i % 101)
+  var b = ""
+  for n in [1, 1, -1, 0, 1024, 0, 8, 1032, 8, 123456789, 8, 123456789, 8]: b += "X{describe(n)}"
+  var c = ""
+  for n in 0..6200: c += describe(n)
+  print("{a.len} {b} {c.len}")
