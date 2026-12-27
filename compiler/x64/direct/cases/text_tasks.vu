@@ -1,0 +1,28 @@
+# Tasks that take and drop the same texts at once: each is freed with its last place, and not before.
+type Data:
+  names: [Str]
+  one: Str
+fn worker(d: Shared[Data], k: Int, n: Int) -> Int:
+  var h = 0
+  var mine: [Str] = []
+  for r in 0..n:
+    mine.push(d.value.one)
+    mine.push(d.value.names[r % 2])
+    if mine.len > 6:
+      h = (h * 31 + mine[k % 7].len + int(mine[r % 7][0])) % 1000003
+      mine.truncate(0)
+  return h
+fn job(own d: Shared[Data], own out: Chan[Int], k: Int, n: Int):
+  out.send(worker(d, k, n))
+fn main():
+  var total = 0
+  for round in 0..60:
+    let d = share(Data(["name {i} of round {round}" for i in 0..2], "the one text of {round}"))
+    let out: Chan[Int] = chan(8)
+    for k in 0..8: spawn job(d.share(), out.share(), k, 20000)
+    for k in 0..8: total = (total + (out.recv() else 7)) % 1000003
+    var other: [Str] = []
+    for i in 0..40: other.push("another text {i}")
+    total = (total + d.value.names[round % 2].len + int(d.value.one[0]) + d.value.one.len + int(other[round % 40][3])) % 1000003
+    total = (total * 3 + int(d.value.one[d.value.one.len - 1]) + int(d.value.names[1][0])) % 1000003
+  print("{total}")

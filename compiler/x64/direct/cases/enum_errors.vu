@@ -1,0 +1,60 @@
+# What a function fails with, a value of an enum: named in an arm, passed on, thrown away by else, made
+# into a message, and what a call gave to the ok arm.
+type Bad:
+  Missing(name: Str)
+  Wrong(names: [Str], at: Int)
+  Other
+type Item:
+  name: Str
+  tags: [Str]
+fn load(i: Int) -> Item throws Bad:
+  if i % 4 == 1: fail Missing("item{i}")
+  if i % 4 == 2: fail Wrong(["a{i}", "b"], i)
+  if i % 4 == 3: fail Other
+  return Item("ok{i}", ["t{i}"])
+fn names(i: Int) -> [Str] throws Bad:
+  let x = load(i)?
+  return [x.name, x.tags[0]]
+fn told(b: Bad) -> Str:
+  match b:
+    Missing(name): return "missing " + name
+    Wrong(names, at): return ",".join(names) + "@{at}"
+    Other: return "other"
+fn again(i: Int) -> Int throws Bad:
+  match names(i):
+    ok(xs): return xs.len
+    err(e): fail e
+fn plain(i: Int) -> Int throws:
+  let xs = names(i)?
+  return xs.len
+fn kept(i: Int, var all: [Bad]) -> Bool:
+  match load(i):
+    ok(x): return x.name.len > 0
+    err(e): all.push(e)
+  return false
+fn main():
+  var s = ""
+  for i in 0..9:
+    match names(i):
+      ok(xs): s += xs[1] + " "
+      err(e): s += told(e) + " "
+    match again(i):
+      ok(n): s += "{n};"
+      err(e): s += told(e) + ";"
+  print(s)
+  s = ""
+  for i in 0..5:
+    match plain(i):
+      ok(n): s += "{n};"
+      err(e): s += e + ";"
+  print(s)
+  var all: [Bad] = []
+  var n = 0
+  for i in 0..40:
+    if kept(i, &all): n += 1
+    let xs = names(i) else []
+    n += xs.len
+    n += again(i) else 100
+  s = ""
+  for x in all: s += told(x) + " "
+  print("{n} {all.len} {s.len}")

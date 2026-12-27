@@ -1,0 +1,48 @@
+# What m.get(k) gives a call stays readable when that call replaces it or takes the map away.
+type H:
+  m: {Str: Str}
+  s: Str
+  mm: {Str: {Str: Str}}
+fn big(i: Int) -> Str:
+  return "value-{i}-long-enough-to-be-on-the-heap"
+fn a1(var h: H, s: Str) -> Str:
+  h.m["a"] = big(77)
+  h.s = big(78)
+  h.mm = {}
+  let k = big(80) + big(81)
+  return s + "/" + h.m["a"] + "{k.len}"
+fn a2(s: Str, var h: H) -> Str:
+  h.m["a"] = big(77)
+  h.s = big(78)
+  h.mm = {}
+  let k = big(80) + big(81)
+  return s + "/" + h.m["a"] + "{k.len}"
+fn a3(s: Str, var m: {Str: Str}) -> Str:
+  m["a"] = big(77)
+  m.remove("b")
+  let k = big(80) + big(81)
+  return s + "/" + m["a"] + "{k.len}"
+fn mk() -> H: return H({"a": big(1), "b": big(4)}, big(2), {"o": {"i": big(5)}})
+fn main():
+  var h = mk()
+  print(a1(&h, h.m.get("a", "")))
+  h = mk()
+  print(a2(h.m.get("a", ""), &h))
+  h = mk()
+  print(h.a1(h.m.get("a", "")))
+  h = mk()
+  print(a2(h.m.get("zz", h.m.get("a", "")), &h))
+  h = mk()
+  print(a2(h.m.get("a", "") if h.s.len > 3 else "no", &h))
+  h = mk()
+  let x = h.m.get("a", "")
+  print(a2(x, &h) + x)
+  h = mk()
+  print(a2(h.m.get("a", "").strip(), &h))
+  var m: {Str: Str} = {"a": big(8), "b": big(9)}
+  print(a3(m.get("b", ""), &m))
+  var n = 0
+  for i in 0..20000:
+    m["a"] = big(i)
+    n += a3(m.get("a", ""), &m).len
+  print("{n}")

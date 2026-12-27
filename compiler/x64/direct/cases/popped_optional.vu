@@ -1,0 +1,22 @@
+# An optional taken off a list's end has moved on: the place it leaves holds nothing to free.
+type In:
+  k: Int
+  s: Str
+  ys: [Int] = []
+fn main():
+  var t: [In?] = []
+  var kept: [In] = []
+  var n = 0
+  for i in 0..400:
+    t.push(In(i, "row {i}", [i, i + 1]) if i % 3 != 0 else nil)
+    if t.len > 4:
+      let last = t.pop()
+      if x = last:
+        n += x.ys[1]
+        kept.push(copy(x))
+      if i % 2 == 0: t.truncate(t.len - 1)
+    if i % 7 == 0: t.push(nil)
+    while t.len > 9:
+      if y = t.pop(): n += y.s.len
+  for x in kept: n = (n * 31 + x.k + x.ys.len + x.s.len) % 1000003
+  print("{n} {kept.len} {t.len}")

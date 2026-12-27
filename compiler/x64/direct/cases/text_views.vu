@@ -1,0 +1,36 @@
+# A slice has a header of its own; the text it looks into stays while the slice is kept.
+type Cur:
+  at: Int
+  plain: Bool
+type Tok:
+  kind: Str
+  data: Str
+fn chars(var c: Cur, s: Str, a: Int, z: Int) -> Str:
+  if z <= a: return ""
+  if c.at < 0: return chars(&c, s, a + 1, z)
+  let v = s[a..z]
+  if c.plain: return v + ""
+  return v.replace("a", "b")
+fn word(var c: Cur, s: Str) -> Tok:
+  let e = min(s.len, c.at + 3)
+  let k = s[c.at..e]
+  let from = c.at
+  c.at = e
+  if from > 100: return word(&c, s)
+  let w = k.strip()
+  return Tok(w, chars(&c, s, from, e))
+fn main():
+  var n = 0
+  var keep: [Str] = []
+  for i in 0..100000:
+    var c = Cur(0, i % 2 == 0)
+    let s = "ab c{i}da"
+    while c.at < s.len:
+      let t = word(&c, s)
+      n += t.data.len * 3 + t.kind.len
+      let part = t.data[0..t.data.len / 2]
+      if keep.len < 9: keep.push(part + "")
+      let last = s[s.len - 1..s.len]
+      keep[i % keep.len] = last
+      n += keep[(i + 1) % keep.len].len
+  print("{n} {keep.len} {keep[2]}")

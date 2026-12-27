@@ -1,0 +1,108 @@
+# Enums whose values have one owner: made, moved, replaced, matched where they're made, copied, kept in
+# lists, maps, fields and optionals, and freed with what holds them.
+type Tree:
+  Leaf(v: Int)
+  Node(kids: [Tree], name: Str)
+  Empty
+type Token:
+  Word(text: Str)
+  Many(parts: [Str], n: Int)
+  Table(of: {Str: Int})
+  Point(p: Pair)
+  End
+type Pair:
+  a, b: Int
+type Holder:
+  t: Token
+  o: Token?
+  k: Int
+fn grow(d: Int) -> Tree:
+  if d == 0: return Leaf(d + 1)
+  if d == 5: return Empty
+  return Node([grow(d - 1), grow(d - 1)], "n{d}")
+fn total(t: Tree) -> Int:
+  match t:
+    Leaf(v): return v
+    Node(kids, name):
+      var n = name.len
+      for x in kids: n += total(x)
+      return n
+    Empty: return 0
+fn token(i: Int) -> Token:
+  if i % 5 == 0: return Word("w{i}")
+  if i % 5 == 1: return Many(["a{i}", "b{i}"], i)
+  if i % 5 == 2: return Table({"k{i}": i})
+  if i % 5 == 3: return Point(Pair(i, i + 1))
+  return End
+fn say(t: Token) -> Str:
+  match t:
+    Word(text): return text
+    Many(parts, n): return ",".join(parts) + "{n}"
+    Table(of):
+      var s = ""
+      for k, v in of: s += "{k}={v}"
+      return s
+    Point(p): return "{p.a}/{p.b}"
+    End: return "."
+fn word(i: Int) -> Str:
+  match token(i):
+    Word(text): return text
+    Many(parts, _): return parts[1]
+    Table(_): return "table"
+    _: return "other"
+fn first(i: Int) -> [Str]:
+  match token(i):
+    Many(parts, _): return copy(parts)
+    Word(text): return [text, text + "!"]
+    _: return []
+fn eat(own t: Token) -> Int: return say(t).len
+fn pass_on(own t: Token) -> Token: return t
+fn main():
+  var n = 0
+  for i in 0..300:
+    n += total(grow(i % 5))
+    n += say(token(i)).len + word(i).len + first(i).len + eat(token(i))
+    var t = End
+    for j in 0..4: t = token(i + j)
+    n += say(pass_on(t)).len
+    let u = token(i)
+    let c = copy(u)
+    n += say(u).len + say(c).len
+  print("{n}")
+  var xs: [Token] = []
+  for i in 0..12: xs.push(token(i))
+  xs[3] = Word("three")
+  xs[4] = token(6)
+  xs.truncate(10)
+  let last = xs.pop()
+  var s = say(last)
+  for x in xs: s += " " + say(x)
+  print(s)
+  var m: {Str: Token} = {}
+  for i in 0..40: m["k{i % 7}"] = token(i)
+  m.remove("k3")
+  s = ""
+  for k, v in m: s += k + say(v) + " "
+  print(s)
+  var h = Holder(token(0), nil, 1)
+  for i in 0..20:
+    h.t = token(i)
+    h.o = token(i + 1) if i % 3 == 0 else nil
+  h.o = Many(["x"], 7)
+  s = say(h.t)
+  if o = h.o: s += say(o)
+  let hs = [Holder(token(i), token(i + 2), i) for i in 0..5]
+  for x in hs:
+    s += say(x.t)
+    if o = x.o: s += say(o)
+  print(s)
+  for i in 0..10:
+    match token(i):
+      Word(text):
+        if i == 5: break
+        s = text + "-"
+      Many(parts, k):
+        if k == 1: continue
+        s += parts[0]
+      _: s += "+"
+  print(s)

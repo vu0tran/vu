@@ -1,0 +1,45 @@
+# Closures that only borrow: made for a call, or named and called in the block, over and over; and own
+# ones, that are kept.
+type Rule:
+  name: Str
+  test: fn(Int) -> Bool
+fn apply(xs: [Int], f: fn(Int) -> Int) -> [Int]:
+  var out: [Int] = []
+  for x in xs: out.push(f(x))
+  return out
+fn twice(f: fn(Int) -> Int, x: Int) -> Int: return f(f(x))
+fn fold(xs: [Int], from: Int, f: fn(Int, Int) -> Int) -> Int:
+  var a = from
+  for x in xs: a = f(a, x)
+  return a
+fn first(xs: [Str], f: fn(Str) -> Bool) -> Str?:
+  for x in xs:
+    if f(x): return x
+  return nil
+fn above(n: Int) -> fn(Int) -> Bool: return own fn(x: Int) => x > n
+fn main():
+  let xs = [i for i in 0..9]
+  let names = ["n{i}" for i in 0..9]
+  var total = 0
+  var s = ""
+  for i in 0..100:
+    let word = "n{i % 10}"
+    let add = fn(x: Int) => x + i + word.len
+    total += add(1) + add(2)
+    total += fold(apply(xs, fn(x) => x * i), i, fn(a, x) => (a + x) % 1000)
+    total += twice(fn(x) => twice(fn(y) => y + i, x) * 2, 3)
+    if x = first(names, fn(t) => t == word): total += x.len
+    if i % 25 == 0:
+      var ys = [x for x in xs]
+      ys.sort(key: fn(x) => (x * (i + 3)) % 7)
+      for y in ys: s += "{y}"
+      s += " "
+  print("{total} {s}")
+  var rules: [Rule] = []
+  for i in 0..5: rules.push(Rule("r{i}", above(i)))
+  var n = 0
+  for r in rules:
+    for x in xs:
+      let test = r.test
+      if test(x): n += 1
+  print("{n}")

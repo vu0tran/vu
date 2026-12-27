@@ -1,0 +1,120 @@
+# What an optional holds goes with its owner, once, and never while something else holds it.
+type Leaf:
+  name: Str = ""
+  marks: [Int] = []
+type Doc:
+  title: Str? = nil
+  nodes: [Int] = []
+  leaf: Leaf? = nil
+  words: [Str]? = nil
+  table: {Str: Leaf}? = nil
+  size: Int? = nil
+type Slot:
+  dom: Doc? = nil
+  spare: Doc? = nil
+type Link:
+  value: Int = 0
+  label: Str = ""
+  next: Link? = nil
+
+fn make(n: Int) -> Doc:
+  var d = Doc("doc {n}")
+  for i in 0..n: d.nodes.push(i * 3)
+  d.leaf = Leaf("leaf {n}", [n, n + 1])
+  d.words = ["w{n}", "x{n}"]
+  d.table = {"a{n}": Leaf("in {n}", [n])}
+  d.size = n
+  return d
+fn sum(d: Doc) -> Int:
+  var s = d.nodes.len
+  for x in d.nodes: s += x
+  if l = d.leaf: s += l.name.len + l.marks[1]
+  if w = d.words: s += w[0].len + w[1].len
+  if t = d.table:
+    for k, v in t: s += k.len + v.marks[0]
+  if t = d.title: s += t.len
+  return s + (d.size else 0)
+fn maybe(n: Int) -> Doc?:
+  if n % 3 == 0: return nil
+  return make(n)
+fn give(var s: Slot) -> Doc?:
+  var out: Doc? = nil
+  swap(&out, &s.dom)
+  return out
+fn keep(own d: Doc, var list: [Doc]): list.push(d)
+fn chain(n: Int) -> Link?:
+  var head: Link? = nil
+  for i in 0..n: head = Link(i, "l{i}", head)
+  return head
+fn length(l: Link?) -> Int:
+  if x = l: return 1 + x.label.len + length(x.next)
+  return 0
+
+fn main():
+  var slots: [Slot] = [Slot() for _ in 0..4]
+  var total = 0
+  var kept: [Doc] = []
+  # replaced, emptied, and filled again
+  for i in 0..60:
+    let k = i % 4
+    slots[k].dom = make(i % 9 + 1)
+    if d = slots[k].dom: total += sum(d)
+    if i % 5 == 0: slots[k].dom = nil
+    slots[k].spare = maybe(i)
+    if d = slots[k].spare: total += sum(d)
+  # a copy lives on when what it was made from goes
+  for i in 0..20:
+    var s = Slot(make(i + 1))
+    let t = copy(s)
+    s.dom = nil
+    s.dom = make(2)
+    if d = t.dom: total += sum(d)
+    if d = s.dom: total += sum(d)
+    slots[i % 4] = t
+  for s in slots:
+    if d = s.dom: total += sum(d)
+  # a text of one is stored somewhere else
+  var names: [Str] = []
+  for i in 0..12:
+    var d = make(i + 1)
+    if t = d.title: names.push(t)
+    if l = d.leaf: names.push(l.name)
+    d.title = "other {i}"
+    if t = d.title: names.push(t)
+    d.title = nil
+    d.leaf = nil
+    if i % 2 == 0: slots[0].dom = d
+  total += ",".join(names).len
+  # swapped out, and moved
+  for i in 0..10:
+    slots[1].dom = make(i + 2)
+    let out = give(&slots[1])
+    if d = out: total += sum(d)
+    total += 1 if slots[1].dom == nil else 100
+    keep(make(i), &kept)
+  for d in kept: total += sum(d)
+  # changed in place
+  for i in 0..10:
+    if var d = slots[0].dom:
+      d.nodes.push(i)
+      d.leaf = Leaf("new {i}", [i, i])
+      if var l = d.leaf: l.marks.push(i)
+      total += sum(d)
+  # a list of them, shortened and replaced
+  var list: [Doc?] = []
+  for i in 0..30: list.push(maybe(i))
+  for i in 0..30:
+    if i % 2 == 0: list[i] = nil
+    elif i % 7 == 0: list[i] = make(i)
+  while list.len > 12:
+    let last = list.pop()
+    if d = last: total += 7
+  for x in list:
+    if d = x: total += sum(d)
+  var map: {Int: Slot} = {}
+  for i in 0..30: map[i % 7] = Slot(make(i))
+  for _, s in map:
+    if d = s.dom: total += sum(d)
+  map.remove(3)
+  total += length(chain(50))
+  print("{total} {names[3]} {names[4]} {kept[3].nodes.len} {map.len}")

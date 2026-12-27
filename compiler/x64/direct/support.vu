@@ -164,6 +164,10 @@ fn dxrehash(e: Int) -> Int: return 0
 fn dxload4(p,i: Int) -> Int: return 0
 fn dxfetch(p: Int): return              # brings p's line into the cache
 fn dxraw(bytes: Int) -> Int: return 0   # dxsmall, not cleared
+fn dxhandle(p,n: Int) -> Int: return 0  # n more handles to a shared value
+fn dxtwin(s: Int) -> Int: return s
+fn dxpart(s,at,n: Int) -> Int: return s  # the n bytes at `at`, which are in the text s, as a view
+fn dxhandles(p,n: Int) -> Int: return 0 # the same, and how many there are now
 fn dxwords(e,key: Int): return          # dxfill without the hash
 fn dxstore4(p,i,x: Int): return
 fn dxinthash(key: Int) -> Int:
@@ -321,6 +325,7 @@ fn dxstrip(s,sides,table,out: Int) -> Int:
     while a < b and dxload1(table,dxload1(p,a)) != 0: a += 1
   if sides & 2 != 0:
     while b > a and dxload1(table,dxload1(p,b-1)) != 0: b -= 1
+  if out == 0: return dxpart(s,p+a,b-a)
   dxstore(out,0,p+a)
   dxstore(out,1,b-a)
   return out
@@ -664,6 +669,42 @@ fn dxdrop(d,p: Int):
   dxfree(dxload(q,0),dxload(q,2)*8)
   dxfree(q,24)
 
+# Another value like p, of plain structs and enums of them only, which its table d describes.
+fn dxanother(d,p: Int) -> Int:
+  if p==0: return 0
+  let tag=dxload(d,0)
+  var of=d+8
+  var first=0
+  if tag==7:
+    # (one without fields isn't a block)
+    of=dxload(d,2+dxload(p,0))
+    if of==0: return p
+    first=1
+  elif tag!=3: return p
+  let n=dxload(of,0)
+  let r=dxnew(max(1,n+first))
+  if first==1: dxstore(r,0,dxload(p,0))
+  for i in 0..n:
+    let f=dxload(of,1+i)
+    let x=dxload(p,i+first)
+    if f==0: dxstore(r,i+first,x)
+    else: dxstore(r,i+first,dxanother(f,x))
+  return r
+
+# One handle less to a channel (map: 0) or a shared map, which the C runtime frees with the last. of: the
+# table of what a channel carries, 0 when that's nothing to free.
+fn dxc_chan_release(cell: Int): return
+fn dxc_chan_left(c,cell: Int) -> Bool: return false
+fn dxc_smap_release(cell: Int): return
+fn dxrelease(p,map,of: Int):
+  let cell=dxnew(1)
+  if map==0 and of!=0:
+    while dxc_chan_left(p,cell): dxdrop(of,dxload(cell,0))
+  dxstore(cell,0,p)
+  if map==0: dxc_chan_release(cell)
+  else: dxc_smap_release(cell)
+  dxfree(cell,8)
+
 # q0, and what it gives back: the list of what waits, 0 while there's none.
 fn dxdropin(d,p,deep,q0: Int) -> Int:
   var q=q0
@@ -684,19 +725,53 @@ fn dxdropin(d,p,deep,q0: Int) -> Int:
       if f!=0: q=dxdropin(f,dxload(p,i),deep+1,q)
     dxfree(p,n*8)
     return q
+  if tag==8:
+    # (a function: what its environment says. A constant one says nothing)
+    let of=dxload(p,1)
+    if of==0: return q
+    for i in 0..dxload(of,1): q=dxdropin(dxload(of,3+2*i),dxload(p,dxload(of,2+2*i)),deep+1,q)
+    dxfree(p,dxload(of,0))
+    return q
+  if tag==7:
+    # (an enum: its variant's number, then its fields. One without fields isn't a block)
+    let of=dxload(d,2+dxload(p,0))
+    if of==0: return q
+    let n=dxload(of,0)
+    for i in 0..n:
+      let f=dxload(of,1+i)
+      if f!=0: q=dxdropin(f,dxload(p,1+i),deep+1,q)
+    dxfree(p,n*8+8)
+    return q
+  if tag==9:
+    dxrelease(p,dxload(d,1),dxload(d,2))
+    return q
+  if tag==6:
+    if dxhandles(p,0-1)>0: return q
+    # (the last one: what it holds goes as it would by itself)
+    let size=dxload(d,1)
+    let h=dxnew(size/8)
+    dxcopy(h,p,size/8)
+    dxfree(p-8,size+8)
+    return dxdropin(dxload(d,2),h,deep+1,q)
   let e=dxload(d,1)
   let a=dxload(p,0)
   let cap=dxload(p,2)
   if tag==1:
     if e!=0:
       if dxload(e,0)==4:
-        for i in 0..dxload(p,1): dxdropstr(dxload(a,i))
+        for i in 0..dxload(p,1):
+          # (nil in a list of Str?)
+          let t=dxload(a,i)
+          if t!=0: dxdropstr(t)
       else:
         # (backwards: the blocks are then given out again in the order they lie in memory)
         var i=dxload(p,1)
         while i>0:
           i-=1
           q=dxdropin(e,dxload(a,i),deep+1,q)
+        # (structs that were cut off and stayed for the next ones)
+        if dxload(e,0)==3:
+          for j in dxload(p,1)..cap: q=dxdropin(e,dxload(a,j),deep+1,q)
     dxfree(a,cap*8*dxload(d,2))
     dxfree(p,24)
     return q
@@ -819,9 +894,7 @@ fn dxamong(s,p,x,w: Int) -> Bool:
 # A copy of x all the way down. A text is shared until one of the two changes, as when it's stored.
 fn dxdup(s,x: Int) -> Int:
   let k = dxload(s,0)
-  if k == 4:
-    dxstore(x,2,-1)
-    return x
+  if k == 4: return dxtwin(x)
   if k == 5:
     let r = dxnew(3)
     let n = dxload(x,1)
@@ -843,6 +916,8 @@ fn dxdup(s,x: Int) -> Int:
     let r = dxnew(max(1,n))
     for i in 0..n: dxstore(r,i,dxdup(dxload(s,5+4*i),dxload(x,i)))
     return r
+  if k == 13 and dxload(s,2) != 0:
+    return dxhandle(x,1)
   if k == 9: return x if x == 0 or dxload(s,2) != 0 else dxdup(dxload(s,1),x)
   if k == 10:
     let t = dxload(x,0)
@@ -1302,3 +1377,24 @@ fn dxmessage(s,x: Int) -> Int:
     else: dxputs(o,3026478,3,c)
   dxputs(o,41,1,c)
   return o
+
+# The elements a list loses when it's cut to n: freed, d is the list's table.
+fn dxshed(d,p,n: Int):
+  let e=dxload(d,1)
+  if e==0 or n<0: return
+  let a=dxload(p,0)
+  var i=dxload(p,1)
+  while i>n:
+    i-=1
+    let x=dxload(a,i)
+    dxstore(a,i,0)
+    if dxload(e,0)==4: dxdropstr(x)
+    else: dxdrop(e,x)
+
+# What share(x) gives: x's own n words behind the number of handles; fresh: x's block goes.
+fn dxshare(x,n,fresh: Int) -> Int:
+  let r=dxnew(n+1)
+  dxstore(r,0,1)
+  dxcopy(r+8,x,n)
+  if fresh!=0: dxfree(x,n*8)
+  return r+8

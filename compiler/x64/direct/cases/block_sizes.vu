@@ -1,0 +1,20 @@
+# Large blocks are handed out again, also where the next one is a little smaller or larger.
+fn filled(n: Int, k: Int) -> [Int]:
+  var xs = [k] * n
+  for i in 0..n: xs[i] += i
+  return xs
+fn main():
+  var s = 0
+  var keep: [[Int]] = []
+  for r in 0..6000:
+    let n = 100 + r * 7919 % 33000
+    let xs = filled(n, r)
+    s = (s * 31 + xs[n - 1] + xs[n / 2] + xs[0] + xs.len) % 1000003
+    var ys: [Int] = []
+    ys.reserve(n / 3 + 5)
+    for i in 0..n / 3: ys.push(i * r)
+    if keep.len < 40: keep.push(ys)
+    else: keep[r % 40] = ys
+    if r % 50 == 0:
+      for k in keep: s = (s * 7 + k.len + k[k.len / 2] + k[k.len - 1]) % 1000003
+  print("{s}")

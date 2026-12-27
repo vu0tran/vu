@@ -30,6 +30,8 @@ type In:
   s: Str
   ys: [Int]
   rs: [Row]
+  nx: In? = nil
+  tag: Str? = nil
 type Ev:
   Zero
   Num(v: Int)
@@ -54,6 +56,11 @@ type S:
   sm: {Str: Int}
   one: In
   op: Op
+  oin: In?
+  orow: Row?
+  oxs: [Int]?
+  ost: Str?
+  ops: [In?]
 
 fn ix(k: Int) -> Int:
   let z = k & 1
@@ -74,7 +81,19 @@ fn mkev(k: Int) -> Ev:
 fn mkop(k: Int) -> Op:
   return Op(mkin(k) if k & 1 == 0 else nil, Row(k, 2) if k & 2 == 0 else nil, k if k & 4 == 0 else nil, [k, 2, 5] if k & 3 != 1 else nil, "o{k}" if k & 5 != 0 else nil, mkev(k), [mkev(k + 1), Num(4), mkev(k)])
 fn mkin(k: Int) -> In:
-  return In(k, "s{k}", [k, k + 1, 3], [Row(k, 1), Row(2, k), Row(k + 3, 4)])
+  var x = In(k, "s{k}", [k, k + 1, 3], [Row(k, 1), Row(2, k), Row(k + 3, 4)])
+  if k > 2 and k % 3 == 0:
+    x.nx = mkin(k / 3)
+    x.tag = "g{k}"
+  return x
+fn opin(k: Int) -> In?: return nil if k % 4 == 1 else mkin(k)
+fn oprow(k: Int) -> Row?: return nil if k % 4 == 2 else Row(k, 9)
+fn opxs(k: Int) -> [Int]?: return nil if k % 4 == 3 else [k, 2, 7]
+fn opst(k: Int) -> Str?: return nil if k % 4 == 0 else "o{k}"
+fn takein(var o: In?) -> In?:
+  var x: In? = nil
+  swap(&o, &x)
+  return x
 fn mkmp(k: Int) -> {Int: Int}:
   var m: {Int: Int} = {}
   for i in 0..k & 7: m[i * k] = i
@@ -87,7 +106,7 @@ fn mksm(k: Int) -> {Str: Int}:
 fn mk(k: Int) -> S:
   var ins: [In] = []
   for i in 0..3: ins.push(mkin(k + i))
-  return S(k, k * 3 & 15, k & 1 == 0, "t{k}", [4, k, 9, 1], [Row(k, k + 1), Row(5, 6), Row(7, k)], ins, mkmp(k), mksm(k), mkin(k + 7), mkop(k))
+  return S(k, k * 3 & 15, k & 1 == 0, "t{k}", [4, k, 9, 1], [Row(k, k + 1), Row(5, 6), Row(7, k)], ins, mkmp(k), mksm(k), mkin(k + 7), mkop(k), opin(k), oprow(k), opxs(k), opst(k), [opin(k), opin(k + 1), opin(k + 2)])
 fn dlist(xs: [Int]) -> Str:
   var o = "["
   for x in xs: o += "{x} "
@@ -97,7 +116,10 @@ fn drows(xs: [Row]) -> Str:
   for x in xs: o += "{x.id}:{x.n} "
   return o + ">"
 fn din(x: In) -> Str:
-  return "({x.k} {x.s} " + dlist(x.ys) + drows(x.rs) + ")"
+  var o = "({x.k} {x.s} " + dlist(x.ys) + drows(x.rs)
+  if t = x.tag: o += t
+  if n = x.nx: o += din(n)
+  return o + ")"
 fn dv(v: Ev) -> Str:
   match v:
     Zero: return "z"
@@ -119,14 +141,22 @@ fn ds(s: S) -> Str:
   for x in s.ins: o += din(x)
   for k, v in s.mp: o += " {k}={v}"
   for k, v in s.sm: o += " {k}={v}"
+  if x = s.oin: o += "?" + din(x)
+  if x = s.orow: o += "?{x.id}:{x.n}"
+  if x = s.oxs: o += "?" + dlist(x)
+  if x = s.ost: o += "?" + x
+  for y in s.ops:
+    if x = y: o += "," + din(x)
   return o + din(s.one) + dop(s.op)
 """
 EFFECTS = False
 FIELDS = {"Row": {"id": "Int", "n": "Int"},
-          "In": {"k": "Int", "s": "Str", "ys": "[Int]", "rs": "[Row]"},
+          "In": {"k": "Int", "s": "Str", "ys": "[Int]", "rs": "[Row]", "nx": "In?", "tag": "Str?"},
           "S": {"n": "Int", "m": "Int", "on": "Bool", "t": "Str", "xs": "[Int]", "rows": "[Row]",
-                "ins": "[In]", "mp": "{Int: Int}", "sm": "{Str: Int}", "one": "In", "op": "Op"},
+                "ins": "[In]", "mp": "{Int: Int}", "sm": "{Str: Int}", "one": "In", "op": "Op",
+                "oin": "In?", "orow": "Row?", "oxs": "[Int]?", "ost": "Str?", "ops": "[In?]"},
           "Op": {"a": "In?", "b": "Row?", "c": "Int?", "d": "[Int]?", "e": "Str?", "v": "Ev", "vs": "[Ev]"}}
+OPT = {"In?": "opin", "Row?": "oprow", "[Int]?": "opxs", "Str?": "opst"}
 DUMP = {"S": "ds", "In": "din", "[Int]": "dlist", "[Row]": "drows"}
 
 
@@ -152,7 +182,7 @@ class Gen:
             if d == 0: return
             if ty in FIELDS:
                 for f, ft in FIELDS[ty].items(): walk(f"{text}.{f}", ft, w, d - 1)
-            elif ty.startswith("["):
+            elif ty.startswith("[") and ty.endswith("]"):
                 walk(f"{text}[{self.index(text)}]", ty[1:-1], w, d - 1)
         for name, ty, w in self.vars: walk(name, ty, w, depth)
         return out
@@ -253,6 +283,14 @@ class Gen:
         return f"Row({self.int(1)}, {self.int(1)})"
 
     def value(self, t):
+        if t in OPT:
+            k = self.r.random()
+            if k < .25: return "nil"
+            if k < .5: return self.value(t[:-1])
+            if k < .7 and self.place(t): return f"copy({self.place(t)})"
+            return f"{OPT[t]}(({self.int(1)}) & 31)"
+        if t == "In" and self.r.random() < .2 and self.place("In"): return f"copy({self.place('In')})"
+        if t == "[In?]": return f"[{self.value('In?')}, opin(({self.int(1)}) & 31)]"
         if t == "Int": return self.int()
         if t == "Bool": return self.bool()
         if t == "Str": return self.ownstr()
@@ -387,6 +425,9 @@ class Gen:
         k = r.random()
         def add(s): out.append(pad + s)
         if r.random() < .14: return self.shared(ind)
+        if r.random() < .22:
+            self.optional(add, out, ind, d)
+            return out
         if k < .13: add(self.mix(self.int()))
         elif k < .25:
             t = r.choice(["Int", "Int", "Int", "Bool", "Str", "Row", "[Int]", "In", "[Row]", "Ev", "Op", "[Ev]"])
@@ -498,6 +539,51 @@ class Gen:
             else: add(f"if {self.bool(1)}: return {self.value(self.cur.ret) if self.cur.ret else ''}".rstrip())
         return out
 
+    # what an optional holds: replaced, emptied, looked at, changed in place, swapped, copied
+    def optional(self, add, out, ind, d):
+        r = self.r
+        t = r.choice(["In?", "In?", "In?", "Row?", "[Int]?", "Str?"])
+        k = r.random()
+        if k < .3:
+            p = self.place(t, True)
+            if p: add(f"{p} = {self.value(t)}")
+        elif k < .65 and d > 0:
+            w = r.random() < .5 and t != "Str?"
+            p = self.place(t, w)
+            if not p: return
+            v, save = self.new("e"), list(self.vars)
+            add(f"if {'var ' if w else ''}{v} = {p}:")
+            self.vars.append((v, t[:-1], w))
+            out += self.block(ind + 1, d - 1)
+            self.vars = save
+        elif k < .73:
+            a, b = self.place(t, True), self.place(t, True)
+            if a and b and re.split(r"[.\[]", a)[0] != re.split(r"[.\[]", b)[0]: add(f"swap(&{a}, &{b})")
+        elif k < .82:
+            v, p = self.new("y"), self.place("In?", True)
+            if p and r.random() < .5: add(f"var {v} = takein(&{p})")
+            else: add(f"var {v}: {t} = {self.value(t)}")
+            self.vars.append((v, "In?" if "takein" in out[-1] else t, True))
+        elif k < .94:
+            p = self.place("[In?]", True)
+            if not p: return
+            o = r.random()
+            if o < .4: add(f"if {p}.len < 20: {p}.push({self.value('In?')})")
+            elif o < .55: add(f"if {p}.len > 2: {p}.truncate({p}.len - 1)")
+            elif o < .7: add(f"{p}.swap(0, {p}.len - 1)")
+            elif o < .8: add(f"{p} = {self.value('[In?]')}")
+            else:
+                v, w = self.new("o"), self.new("e")
+                add(f"if {p}.len > 2:")
+                add(f"  let {v} = {p}.pop()")
+                add(f"  if {w} = {v}: {self.mix(w + '.k')}")
+        else:
+            # taken out of a variable of its own
+            v, w = self.new("y"), self.new("w")
+            add(f"let {v} = {self.value('In?')}")
+            add(f"var {w} = {v} else mkin({r.randint(0, 9)})")
+            self.vars.append((w, "In", True))
+
     # often reads the same places right before and after a statement: what was loaded before must
     # not be used again if the statement changed it
     def around(self, ind, d):
@@ -532,6 +618,10 @@ class Gen:
         ("var p0: [In]", None, False, ["p0.swap(0, 1)", "p0[0].k = p0[1].k + 1"]),
         ("p0: [Int], p1: Int", "Int", False, ["for x in p0:", "  if x == p1: return 1", "return 0"]),
         ("p0: [Row], p1: Int", "Int", False, ["for i in 0..p0.len:", "  if p0[i].id == p1: return i", "return -1"]),
+        ("var p0: S, p1: Int", None, False, ["p0.oin = opin(p1 & 15)", "if var x = p0.oin: x.nx = mkin(3)"]),
+        ("var p0: S", "Int", False, ["swap(&p0.oin, &p0.one.nx)", "if x = p0.oin: return x.k", "return 0"]),
+        ("var p0: In", "Int", False, ["let x = takein(&p0.nx)", "if y = x: return y.ys[0]", "return 5"]),
+        ("own p0: In, var p1: S", None, False, ["p1.ops.push(p0)", "p1.oin = nil"]),
         ("p0: Int, p1: Row", "Int", True, ["if p0 > p1.n: fail \"e\"", "return p1.id"]),
         ("var p0: [Int], p1: Int", "Int", True, ["p0[0] = p1", "if p1 > 6: fail \"e\"", "return p0[1]"]),
         ("own p0: In, p1: Int", "Int", False, ["p0.k += p1", "return p0.k"]),

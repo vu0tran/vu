@@ -1,0 +1,283 @@
+# Texts that come through an optional, a call that may fail, a choice, a match: each has as many places as hold it.
+type Bad:
+  No(s: Str)
+type Q:
+  one: Str? = nil
+  n: Int = 0
+fn of(k: Int, s: Str) -> Str?:
+  if k % 5 == 0: return nil
+  return s + " {k}"
+fn two(k: Int, s: Str) -> (Str, Str):
+  let text = s + " two {k}"
+  return (text[1..text.len] + "" if k % 3 != 0 else "", s)
+fn risk(k: Int) -> Str throws Bad:
+  if k % 7 == 0: fail No("no {k}")
+  return "it is {k}"
+fn a1(k: Int, s: Str) -> Int:
+  var t = 0
+  var text: Str? = nil
+  if k > 3: text = of(k, s)
+  if v = text: t += v.len
+  return t
+fn a2(k: Int, s: Str) -> Int:
+  var t = 0
+  let text = of(k, s)
+  if v = text: t += v.len
+  return t
+fn a3(k: Int, s: Str) -> Int:
+  var t = 0
+  if v = of(k, s): t += v.len
+  return t
+fn a5(k: Int, s: Str) -> Int:
+  var t = 0
+  let (x, y) = two(k, s)
+  t += x.len + y.len
+  return t
+fn a6(k: Int, s: Str) -> Int:
+  var t = 0
+  t += (of(k, s) else "none").len
+  return t
+fn a7(k: Int, s: Str) -> Int:
+  var t = 0
+  let w = of(k, s) else "none"
+  t += w.len
+  return t
+fn a8(k: Int, s: Str) -> Int:
+  var t = 0
+  t += (risk(k) else "bad").len
+  return t
+fn a9(k: Int, s: Str) -> Int:
+  var t = 0
+  let w = risk(k) else "bad"
+  t += w.len
+  return t
+fn a10(k: Int, s: Str) -> Int:
+  var t = 0
+  var q = Q()
+  q.one = of(k, s)
+  if v = q.one: t += v.len
+  return t
+fn a12(k: Int, s: Str) -> Int:
+  var t = 0
+  let w = s if k % 2 == 0 else "x{k}"
+  t += w.len
+  return t
+fn a13(k: Int, s: Str) -> Int:
+  var t = 0
+  var w = s if k % 2 == 0 else "x{k}"
+  w += "y"
+  t += w.len
+  return t
+fn a14(k: Int, s: Str) -> Int:
+  var t = 0
+  match risk(k):
+    ok(v): t += v.len
+    err(e): t += 1
+  return t
+fn a15(k: Int, s: Str) -> Int:
+  var t = 0
+  let ws = [of(k, s), nil, s + "a"]
+  for x in ws:
+    if v = x: t += v.len
+  return t
+fn a18(k: Int, s: Str) -> Int:
+  var t = 0
+  let m = {"b{k}": k}
+  for q, v in m: t += q.len + v
+  return t
+fn a19(k: Int, s: Str) -> Int:
+  var t = 0
+  var m = ""
+  match risk(k):
+    ok(v): m = v
+    err(e): m = "none"
+  t += m.len
+  m = "x{k}"
+  t += m.len
+  return t
+fn a20(k: Int, s: Str) -> Int:
+  var t = 0
+  var q = Q()
+  match risk(k):
+    ok(v): q.one = v
+    err(e): q.n = 1
+  if w = q.one: t += w.len
+  return t
+fn a21(k: Int, s: Str) -> Int:
+  var t = 0
+  var ws: [Str] = []
+  if v = of(k, s): ws.push(v)
+  if v = of(k + 1, s): ws.push(v)
+  for w in ws: t += w.len
+  return t
+fn a22(k: Int, s: Str) -> Int:
+  var t = 0
+  var q = Q()
+  if v = of(k, s): q.one = v
+  q = Q(q.one else "none", 3)
+  if v = q.one: t += v.len
+  let r = Q(of(k, s) else s, 1)
+  if v = r.one: t += v.len
+  return t
+fn a23(k: Int, s: Str) -> Int:
+  var t = 0
+  var ws: [Str?] = [nil]
+  ws[0] = of(k, s)
+  if v = ws[0]: t += v.len
+  ws[0] = nil
+  ws.push(of(k, s))
+  let o = ws.pop()
+  if v = o: t += v.len
+  t += ws.len
+  return t
+fn a24(k: Int, s: Str) -> Int:
+  var t = 0
+  let o = of(k, s)
+  let p = o
+  var r = of(k, s)
+  if v = r: t += v.len
+  r = of(k + 1, s)
+  if v = p: t += v.len
+  if v = r: t += v.len
+  r = p
+  if v = r: t += v.len
+  return t
+fn a25(k: Int, s: Str) -> Int:
+  var t = 0
+  let w = (of(k, s) else s)
+  let z = s if k % 3 == 0 else w + "a" if k % 3 == 1 else "c"
+  t += w.len + z.len
+  return t
+fn a26(k: Int, s: Str) -> Int:
+  var t = 0
+  var m: {Str: Str?} = {"a{k}": of(k, s), "b": nil}
+  let key = "a{k}"
+  if key in m:
+    if v = m[key]: t += v.len
+  m["b"] = of(k + 1, s)
+  m["b"] = nil
+  t += m.len
+  return t
+fn a27(k: Int, s: Str) -> Int:
+  var t = 0
+  let o: Str? = s
+  if v = o: t += v.len
+  let c = of(k, s) if k % 2 == 0 else o
+  if v = c: t += v.len
+  return t
+fn a28(k: Int, s: Str) -> Int:
+  var t = 0
+  for i in 0..3:
+    let o = of(k + i, s)
+    if o == nil: continue
+    if v = o:
+      if i == 1: break
+      t += v.len
+  return t
+fn a29(k: Int, s: Str) -> Int:
+  var t = 0
+  var o: Str? = nil
+  for i in 0..3:
+    if v = o: t += v.len
+    o = of(k + i, s)
+  if v = o: t += v.len
+  return t
+fn a30(k: Int, s: Str) -> Int:
+  var t = 0
+  let f = [Q(of(k, s), 1), Q(nil, 2)]
+  for q in f:
+    if v = q.one: t += v.len * q.n
+  return t
+fn a31(k: Int, s: Str) -> Int:
+  var t = 0
+  if v = of(k, s):
+    if k % 3 == 0: return v.len
+    t += 1
+  t += 1
+  return t
+fn a32(k: Int, s: Str) -> Int:
+  var t = 0
+  var o = of(k, s)
+  if v = o: t += v.len
+  o = nil
+  if o == nil: t += 1
+  o = s
+  if v = o: t += v.len
+  return t
+fn a33(k: Int, s: Str) -> Int:
+  var t = 0
+  let l = ["a{k}", "b{k}"]
+  let m = {l[0]: 1, "c" + l[1]: 2}
+  for a, b in m: t += a.len * b
+  t += l[0].len
+  return t
+fn a43(k: Int, s: Str) -> Int:
+  var t = 0
+  var m: {Str: Str} = {"a{k}": s + "x"}
+  let key = "a{k}"
+  if key in m: t += m[key].len
+  t += m.len
+  return t
+fn main():
+  let s = "some text of its own"
+  var h1 = 0
+  for k in 0..500: h1 = (h1 * 31 + a1(k, s)) % 1000003
+  var h2 = 0
+  for k in 0..500: h2 = (h2 * 31 + a2(k, s)) % 1000003
+  var h3 = 0
+  for k in 0..500: h3 = (h3 * 31 + a3(k, s)) % 1000003
+  var h5 = 0
+  for k in 0..500: h5 = (h5 * 31 + a5(k, s)) % 1000003
+  var h6 = 0
+  for k in 0..500: h6 = (h6 * 31 + a6(k, s)) % 1000003
+  var h7 = 0
+  for k in 0..500: h7 = (h7 * 31 + a7(k, s)) % 1000003
+  var h8 = 0
+  for k in 0..500: h8 = (h8 * 31 + a8(k, s)) % 1000003
+  var h9 = 0
+  for k in 0..500: h9 = (h9 * 31 + a9(k, s)) % 1000003
+  var h10 = 0
+  for k in 0..500: h10 = (h10 * 31 + a10(k, s)) % 1000003
+  var h12 = 0
+  for k in 0..500: h12 = (h12 * 31 + a12(k, s)) % 1000003
+  var h13 = 0
+  for k in 0..500: h13 = (h13 * 31 + a13(k, s)) % 1000003
+  var h14 = 0
+  for k in 0..500: h14 = (h14 * 31 + a14(k, s)) % 1000003
+  var h15 = 0
+  for k in 0..500: h15 = (h15 * 31 + a15(k, s)) % 1000003
+  var h18 = 0
+  for k in 0..500: h18 = (h18 * 31 + a18(k, s)) % 1000003
+  var h19 = 0
+  for k in 0..500: h19 = (h19 * 31 + a19(k, s)) % 1000003
+  var h20 = 0
+  for k in 0..500: h20 = (h20 * 31 + a20(k, s)) % 1000003
+  var h21 = 0
+  for k in 0..500: h21 = (h21 * 31 + a21(k, s)) % 1000003
+  var h22 = 0
+  for k in 0..500: h22 = (h22 * 31 + a22(k, s)) % 1000003
+  var h23 = 0
+  for k in 0..500: h23 = (h23 * 31 + a23(k, s)) % 1000003
+  var h24 = 0
+  for k in 0..500: h24 = (h24 * 31 + a24(k, s)) % 1000003
+  var h25 = 0
+  for k in 0..500: h25 = (h25 * 31 + a25(k, s)) % 1000003
+  var h26 = 0
+  for k in 0..500: h26 = (h26 * 31 + a26(k, s)) % 1000003
+  var h27 = 0
+  for k in 0..500: h27 = (h27 * 31 + a27(k, s)) % 1000003
+  var h28 = 0
+  for k in 0..500: h28 = (h28 * 31 + a28(k, s)) % 1000003
+  var h29 = 0
+  for k in 0..500: h29 = (h29 * 31 + a29(k, s)) % 1000003
+  var h30 = 0
+  for k in 0..500: h30 = (h30 * 31 + a30(k, s)) % 1000003
+  var h31 = 0
+  for k in 0..500: h31 = (h31 * 31 + a31(k, s)) % 1000003
+  var h32 = 0
+  for k in 0..500: h32 = (h32 * 31 + a32(k, s)) % 1000003
+  var h33 = 0
+  for k in 0..500: h33 = (h33 * 31 + a33(k, s)) % 1000003
+  var h43 = 0
+  for k in 0..500: h43 = (h43 * 31 + a43(k, s)) % 1000003
+  print("{h1} {h2} {h3} {h5} {h6} {h7} {h8} {h9} {h10} {h12} {h13} {h14} {h15} {h18} {h19} {h20} {h21} {h22} {h23} {h24} {h25} {h26} {h27} {h28} {h29} {h30} {h31} {h32} {h33} {h43}")

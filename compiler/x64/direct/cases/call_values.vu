@@ -1,0 +1,32 @@
+type Vm:
+  sum: Int = 0
+type Row:
+  k: Int
+  s: Str
+fn plain(var vm: Vm, i: Int, own args: [Int]) -> Int:
+  if vm.sum < 0: return plain(&vm, i, args)
+  return i + args.len
+fn lent(var vm: Vm, i: Int, args: [Int], rows: [Row], m: {Int: Str}) -> Int:
+  if vm.sum < 0: return lent(&vm, i, args, rows, m)
+  vm.sum += rows.len
+  return i + args.len + (rows[0].s.len if rows.len > 0 else 0) + m.len
+fn first[T](xs: [T]) -> Int:
+  if xs.len == 77: return first(xs)
+  return xs.len
+fn risky(var vm: Vm, i: Int, args: [Int]) -> Int throws:
+  if i % 2 == 0: fail "no"
+  if vm.sum < 0: return risky(&vm, i, args)?
+  return args[0]
+fn twice(var vm: Vm, i: Int) -> Int throws:
+  let l = [i, i + 1]
+  return risky(&vm, i, l)? + risky(&vm, i, [i, 3])?
+fn main():
+  var vm = Vm()
+  for i in 0..3000:
+    let l = [i]
+    vm.sum += plain(&vm, i, [i]) % 3 + plain(&vm, i, l) % 3
+    vm.sum += lent(&vm, i, [i, i], [Row(i, "r{i}")], {i: "x{i}"}) % 5 + lent(&vm, i, [], [], {}) % 3
+    vm.sum += first(["a{i}", "b"]) + first([i, 1, 2])
+    vm.sum += (twice(&vm, i) else 2) % 7
+    vm.sum = vm.sum % 1000003
+  print("{vm.sum}")

@@ -1,0 +1,28 @@
+# Shared values given to tasks and to closures that own: each has a handle of its own, and the value goes
+# with the last one, wherever that is.
+type D:
+  name: Str
+  xs: [Int]
+fn work(own d: Shared[D], i: Int, own out: Chan[Int]): out.send(d.value.xs[i % 3] + d.value.name.len)
+fn pass_on(own d: Shared[D], i: Int, own out: Chan[Int]):
+  let e = d.share()
+  spawn work(e, i, out)
+  spawn work(d, i + 1, out)
+fn reader(own d: Shared[D]) -> fn(Int) -> Int: return own fn(i: Int) => d.value.xs[i % 3]
+fn main() throws:
+  let out: Chan[Int] = chan(64)
+  var total = 0
+  for r in 0..200:
+    let d = share(D("name {r}", [r, r + 1, r + 2]))
+    spawn work(d.share(), r, out)
+    let e = d.share()
+    spawn work(e, r + 1, out)
+    pass_on(d.share(), r, out)
+    let f = reader(d.share())
+    total += f(r) + d.value.name.len
+    for i in 0..4: total += out.recv()?
+  print("{total}")
+  let long = share(D("long", [1, 2, 3]))
+  for r in 0..5: spawn work(long.share(), r, out)
+  for i in 0..5: total += out.recv()?
+  print("{total} {long.value.name}")

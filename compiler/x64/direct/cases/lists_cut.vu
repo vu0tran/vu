@@ -1,0 +1,53 @@
+type Pos:
+  line, col: Int
+type Rec:
+  kind: Int
+  pos: Pos
+type Row:
+  k: Int
+  w: Int
+type Named:
+  s: Str
+  xs: [Int]
+fn make(k: Int) -> [Int]: return [k, k + 1]
+fn named(k: Int) -> Named:
+  if k == -1: return named(k + 1)
+  return Named("n{k}", make(k))
+fn main():
+  var recs: [Rec] = []
+  var rows: [Row] = []
+  var names: [Named] = []
+  var deep: [[Int]] = []
+  var sum = 0
+  for i in 0..20000:
+    # cut off, and filled again: made in place, and moved in
+    recs.push(Rec(i, Pos(i, 1)))
+    let r = Rec(i + 1, Pos(2, i))
+    recs.push(r)
+    var row = Row(i, 2)
+    row.w += i
+    rows.push(row)
+    rows.push(Row(3, i))
+    names.push(named(i))
+    deep.push(make(i))
+    if i % 3 == 0:
+      let last = recs.pop()
+      sum += last.pos.col
+      rows.pop()
+      names.pop()
+    if recs.len > 9: recs.truncate(i % 5)
+    if rows.len > 7: rows.truncate(2)
+    if names.len > 5: names.truncate(1)
+    if deep.len > 6: deep.truncate(i % 3)
+    named(i)
+    make(i)
+    if i % 1000 == 0:
+      for x in recs: sum += x.kind + x.pos.line
+      for x in rows: sum += x.k * x.w % 7
+      for x in names: sum += x.s.len + x.xs[1]
+      for x in deep: sum += x[0]
+      let c = copy(recs)
+      sum += c.len
+      recs = c
+    sum = sum % 1000003
+  print("{sum} {recs.len} {rows.len} {names.len} {deep.len}")

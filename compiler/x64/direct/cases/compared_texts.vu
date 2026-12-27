@@ -1,0 +1,54 @@
+# Texts made only to be compared, in every kind of comparison, and parts of keys.
+fn low(s: Str) -> Str: return s.lower()
+fn pick(s: Str, k: Int) -> Str: return s if k % 2 == 0 else "Fixed"
+fn go(s: Str, n: Int) -> Int:
+  var c = 0
+  let ws = ["alpha", "beta-long-enough-for-the-heap", "gamma"]
+  let m = {"alpha": 1, "gamma": 2}
+  for i in 0..n:
+    let w = s[i % 40..i % 40 + 5 + i % 3]
+    if w.lower() == "alpha": c += 1
+    if w.upper() != "ALPHA": c += 2
+    if w.lower() == s: c += 3
+    if s != w.upper(): c += 4
+    if w.lower() == w.upper(): c += 5
+    if w.lower() in ["alpha", "beta", "x"]: c += 6
+    if not (w.lower() in ["alpha", "beta"]): c += 7
+    if low(w) in ws: c += 8
+    if low(w) in m: c += 9
+    if w.replace("a", "b") in s: c += 10
+    if "l" in w.replace("a", "bbb"): c += 11
+    if w.upper() < w.lower(): c += 12
+    let q = w.strip() == w + "" or w.lower() > "b"
+    if q: c += 13
+    if pick(w, i) == "Fixed": c += 14
+    if pick(s, i) == s: c += 15
+    if w + "x" == "Alphax": c += 16
+    if w[0..2].lower() == "al" and w.strip() != "Alpha": c += 17
+    while (w + "{c % 3}").strip() == "zz": c += 1
+    c %= 1000003
+  return c
+fn all():
+  print("{go("Alpha beta GAMMA delta Epsilon zeta Eta theta iota", arg(1, 200000))}")
+fn keysof(n: Int, k: Int) -> [Str]:
+  var t: {Str: Int} = {}
+  for i in 0..n: t["key {i * k}"] = i
+  var r: [Str] = []
+  for q in t:
+    if k % 3 == 0: r.push(q)
+    elif k % 3 == 1: r.push(q[1..q.len])
+    else: r.push(q.strip("k"))
+  return r
+fn compared(s: Str, k: Int) -> Int:
+  var t = 0
+  if s.upper() == s.lower(): t += 1
+  if s.strip() == "none" or "a{k}" == s + "": t += 2
+  if s.lower() in ["none", "z1!", "s1"]: t += 4
+  if s.replace("1", "7") in s: t += 8
+  if not (s.lower() != s): t += 16
+  return t
+fn main():
+  all()
+  for k in 0..6: print("{k} " + ",".join(keysof(4, k)))
+  for s in ["none", "z1!", "S1", " none ", "a5", "a1", "", "Z1!", "123"]:
+    print("{s} {compared(s, 5)} {compared(s + "", 1)}")
