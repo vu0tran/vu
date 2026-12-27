@@ -1,0 +1,17 @@
+fn main():
+  var out: [Str] = []
+  var s = ""
+  s += "ab{1}"
+  out.push(s)
+  s += "cd"
+  print(",".join(out) + s)
+  var t = s
+  t += "x"
+  print("{s} {t}")
+  let q = s + ""
+  s += "zz"
+  print("{q} {s}")
+  var m: {Str: Int} = {}
+  m[s] = 1
+  s += "k"
+  print("{s in m}")

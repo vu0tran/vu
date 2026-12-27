@@ -1,0 +1,57 @@
+# Locals changed where they are: through &, by op=, and texts that start short and grow.
+fn bump(var x: Int, n: Int) -> Int:
+  x = x * 3 + n
+  return x % 100
+
+fn both(var a: Int, var f: Float, b: Int) -> Bool:
+  a += b
+  f = f * 1.5 + float(a)
+  return a > b
+
+fn twice(var x: Int, y: Int) -> Int:
+  x += y
+  x += y
+  return x
+
+fn grow(n: Int) -> Str:
+  var s = "ab"
+  var t = ""
+  let first = s
+  for i in 0..n:
+    s += "x{i}"
+    t += s[0..1] + t[0..min(t.len, 3)]
+  return "{first}|{s}|{t}"
+
+fn main():
+  var a = 1
+  var f = 0.5
+  var log = ""
+  for i in 0..6:
+    let r = bump(&a, i) + bump(&a, a % 7)
+    let ok = both(&a, &f, i)
+    let keep = a
+    log += "{r} {a} {ok} {keep - twice(&a, i)} "
+    a = a % 1000
+  print("{log}{f}")
+  print(grow(0) + grow(1) + grow(9))
+  var p = 7
+  p *= 3
+  p -= 1
+  p = p ^ 5
+  var q = 2.0
+  q *= 1.25
+  q += 0.5
+  q -= float(p)
+  print("{p} {q}")
+  var s = "seed"
+  s += s
+  s += s[1..3] + s
+  var big = ""
+  for i in 0..400: big += "0123456789"
+  let before = big
+  big += "end"
+  print("{s} {big.len} {before.len} {big[big.len - 5..big.len]}")
+  var xs = [1, 2, 3]
+  xs[xs[0]] = xs[2]
+  xs[0] = xs[1] + xs.len
+  print("{xs[0]} {xs[1]} {xs[2]}")

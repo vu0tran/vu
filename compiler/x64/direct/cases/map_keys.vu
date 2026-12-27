@@ -1,0 +1,41 @@
+# Text keys of 0 to 40 bytes that differ in one byte each, through growth, lookups that miss, and
+# removal; and Int keys.
+fn key(n: Int, at: Int, c: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += chr(97 + (c if i == at else i % 7))
+  return s
+
+fn main():
+  var m: {Str: Int} = {}
+  for n in 0..41:
+    for at in 0..max(1, n):
+      for c in 0..3:
+        let k = key(n, at, c + 10)
+        m[k] = m.get(k, 0) + n * 1000 + at * 10 + c
+  print("{m.len}")
+  var sum = 0
+  var miss = 0
+  for n in 0..42:
+    for at in 0..max(1, n):
+      for c in 0..5:
+        let k = key(n, at, c + 10)
+        if k in m: sum += m[k]
+        else: miss += 1
+  print("{sum} {miss}")
+  var small: {Str: Int} = {}
+  for n in 0..18: small[key(n, 0, 3)] = n
+  for n in 0..18:
+    if n % 3 == 0: small.remove(key(n, 0, 3))
+  var left = ""
+  for k, v in small: left += "{k}={v} "
+  print(left)
+  small["ab\0"] = 1
+  small["ab"] = 2
+  small["ab\0\0"] = 3
+  print("{small["ab\0"]} {small["ab"]} {small["ab\0\0"]} {small.len}")
+  var ints: {Int: Int} = {}
+  for i in 0..5000: ints[(i - 2500) * 4294967296] = i
+  for i in 0..5000: ints[i * 3] = ints.get(i * 3, 0) + 1
+  var t = 0
+  for k, v in ints: t = t *% 31 +% (k ^ v)
+  print("{ints.len} {t} {ints.get(7, -1)}")

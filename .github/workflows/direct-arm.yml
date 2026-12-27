@@ -1,0 +1,67 @@
+# The direct backend (compiler/x64/direct) on real ARM64 hardware, Linux and macOS: its tests, then its speed next
+# to stock vuc's (clang-19) in the same job. Results are in the run's summary.
+name: direct-arm
+on:
+  push:
+    branches: [codex/vu-x64-direct-vknip]
+    paths: ['compiler/x64/direct/**', '.github/workflows/direct-arm.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: direct-arm-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      D: compiler/x64/direct
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tools and pdf-lib
+        run: |
+          if [ "$(uname)" = Linux ]; then
+            sudo apt-get update -q
+            sudo apt-get install -qy clang-19
+          fi
+          curl -sSfo "$RUNNER_TEMP/p.tgz" https://registry.npmjs.org/pdf-lib/-/pdf-lib-1.17.1.tgz
+          echo "a7cc1eaf12e41e612a7be581162a63b18118aefc01e90f6a1f35347b1f324a1c  $RUNNER_TEMP/p.tgz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/pdf" && tar xzf "$RUNNER_TEMP/p.tgz" -C "$RUNNER_TEMP/pdf"
+          echo "PDF_LIB=$RUNNER_TEMP/pdf/package" >> "$GITHUB_ENV"
+          if [ "$(uname)" = Linux ]; then lscpu; else sysctl -n machdep.cpu.brand_string; cc --version; fi
+      - name: Build the front end and the backend
+        run: ./vu check compiler/x64/direct/emit.vu && sh $D/front.sh
+      - name: Tests
+        run: VERBOSE=1 python3 $D/dev.py test
+      - name: Random programs
+        run: set -o pipefail; python3 $D/fuzz.py --seed ${{ github.run_number }}000 --batches 8 --cases 25 --known | tail -3
+      - name: vknip, cold builds and against LLVM
+        run: |
+          set -o pipefail
+          for i in 1 2 3; do s=$(python3 -c 'import time;print(time.time())'); sh $D/build.sh /tmp/v$i; python3 -c "import time;print('cold build %.2f s' % (time.time()-$s))"; done 2>&1 | tee /tmp/vknip.txt
+          VU_X64_TIME=1 sh $D/build.sh /tmp/v4 2>&1 | tee -a /tmp/vknip.txt
+          python3 $D/dev.py vknip 2>&1 | tee -a /tmp/vknip.txt
+      - name: Where vknip's time goes
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          sudo apt-get install -qy "linux-tools-$(uname -r)" >/dev/null
+          cd "$PDF_LIB"
+          export VKNIP_COMPAT=6.44 VU_REQUIRE_UPSTREAM=0
+          for b in ~/.cache/vu-x64/vknip-llvm-* ~/.cache/vu-x64/vknip-native; do
+            # shellcheck disable=SC2016
+            sudo -E perf record -q -F 4000 -o /tmp/p.data -- sh -c 'for i in $(seq 60); do "$0" --reporter json >/dev/null; done' "$b" 2>/dev/null || true
+            echo "== $b"
+            sudo perf report -i /tmp/p.data --stdio --no-children -s symbol 2>/dev/null | grep -v '^#' | grep . | head -45
+          done
+      - name: Other programs against LLVM
+        run: set -o pipefail; python3 $D/dev.py bench 2>&1 | tee /tmp/bench.txt
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; echo '${{ matrix.os }}'; cat /tmp/vknip.txt /tmp/bench.txt || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,14 @@
+type P:
+  a, b: Int
+fn main():
+  var ps: [P] = []
+  for i in 0..5: ps.push(P(i, i))
+  var y = ps[1]
+  y.a = 77
+  print("{ps[1].a}")
+  var qs = ps[0..2]
+  qs[0].a = 55
+  print("{ps[0].a}")
+  ps[0] = ps[4]
+  ps[4].a = 9
+  print("{ps[0].a}")

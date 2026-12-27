@@ -1,0 +1,22 @@
+type T:
+  v: Int
+  kids: [T]
+type U:
+  l, r: Str?
+  n: Int?
+fn dep(t: T) -> Int:
+  var m = 0
+  for k in t.kids: m = max(m, dep(k))
+  return m + 1
+fn opt(i: Int) -> Int?:
+  if i > 2: return nil
+  return i
+fn main():
+  let u = U("a", nil, 3)
+  if x = u.l: print(x)
+  if x = u.r: print(x)
+  else: print("none")
+  if x = u.n: print("{x}")
+  print("{opt(1) else 9} {opt(3) else 9}")
+  if x = opt(0): print("zero {x}")
+  if u.r == nil: print("isnil")
