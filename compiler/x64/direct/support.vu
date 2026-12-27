@@ -605,3 +605,572 @@ fn dxpack(p: Int) -> Int:
 fn dxunpack(p,a: Int):
   let to=dxload(p,0)
   for i in 0..dxload(p,1): dxstore(to,i,dxload1(a,i))
+
+# ---- the rest of the language: what the block at the end of emit.vu calls
+
+# Functions of the C runtime, for these only: dxc_NAME is vu_NAME (emit.vu's c_call).
+fn dxc_str_cat_bytes(s,p,n: Int): return
+fn dxc_str_cat_int(s,x: Int): return
+fn dxc_word_cat_float(s,p: Int): return
+fn dxc_utf8_next(p,n,cp: Int) -> Int: return 0
+fn dxc_jenc_Str(o,p: Int): return
+fn dxc_jenc_Int(o,p: Int): return
+fn dxc_jenc_Bool(o,p: Int): return
+fn dxc_jenc_Float(o,p: Int): return
+fn dxc_jfail(j,what: Int) -> Bool: return false
+fn dxc_jpath(j,name,n,index: Int): return
+fn dxc_jws(j: Int): return
+fn dxc_jnull(j: Int) -> Bool: return false
+fn dxc_jskip(j: Int) -> Bool: return false
+fn dxc_jdec_Bool(j,at: Int) -> Bool: return false
+fn dxc_jdec_Int(j,at: Int) -> Bool: return false
+fn dxc_jdec_I32(j,at: Int) -> Bool: return false
+fn dxc_jdec_Byte(j,at: Int) -> Bool: return false
+fn dxc_jdec_Float(j,at: Int) -> Bool: return false
+fn dxc_jdec_Str(j,at: Int) -> Bool: return false
+fn dxc_jarr_begin(j: Int) -> Bool: return false
+fn dxc_jarr_next(j,first: Int) -> Int: return 0
+fn dxc_jobj_begin(j: Int) -> Bool: return false
+fn dxc_jobj_next(j,first,key: Int) -> Int: return 0
+fn dxc_jobj_key(j,first,key: Int) -> Int: return 0
+fn dxc_jdone(j,ok,err: Int) -> Bool: return false
+fn dxask(f,x: Int) -> Int: return 0   # the closure f's value for x
+
+# (a C int, whose upper half says nothing)
+fn dxsigned(x: Int) -> Int: return (x << 32) >> 32
+
+# Two values of the type table s describes (shapetable): whether they're equal, as == has it.
+fn dxsame(s,x,y: Int) -> Bool:
+  let k = dxload(s,0)
+  if k == 4: return dxequal(x,y)
+  if k == 3: return dxnumkey(x) == dxnumkey(y) and dxnumkey(x) != -1
+  if k == 5:
+    let n = dxload(x,1)
+    if n != dxload(y,1): return false
+    let of = dxload(s,1)
+    let w = dxload(s,2)
+    let p = dxload(x,0)
+    let q = dxload(y,0)
+    for i in 0..n:
+      if w > 0:
+        if not dxsame(of,p+8*i*w,q+8*i*w): return false
+      elif not dxsame(of,dxload(p,i),dxload(q,i)): return false
+    return true
+  if k == 6:
+    for i in 0..dxload(s,1):
+      if not dxsame(dxload(s,5+4*i),dxload(x,i),dxload(y,i)): return false
+    return true
+  if k == 9:
+    if x == 0 or y == 0: return x == y
+    if dxload(s,2) != 0: return dxsame(dxload(s,1),x ^ 9220195348737973799,y ^ 9220195348737973799)
+    return dxsame(dxload(s,1),x,y)
+  if k == 10:
+    let t = dxload(x,0)
+    if t != dxload(y,0): return false
+    let of = dxload(s,8+4*t)
+    return of == 0 or dxsame(of,x+8,y+8)
+  if k == 13: return dxsame(dxload(s,1),x,y)
+  if k == 11 or k == 12:
+    if dxload(x,1) != dxload(y,1): return false
+    let a = dxload(x,0)
+    for i in dxload(x,5)..dxload(x,4):
+      if dxload(a,i*4+3) == 9151314442816847872: continue
+      let there = dxfind(y,dxload(a,i*4),dxload(s,1))
+      if there == 0: return false
+      if k == 11 and not dxsame(dxload(s,3),dxload(a,i*4+1),dxload(there,0)): return false
+    return true
+  return x == y
+
+# x in list p, of elements of type s that take w words of it (0: one that holds the value)
+fn dxamong(s,p,x,w: Int) -> Bool:
+  let a = dxload(p,0)
+  for i in 0..dxload(p,1):
+    if dxsame(s,x,a+8*i*w if w > 0 else dxload(a,i)): return true
+  return false
+
+# A copy of x all the way down. A text is shared until one of the two changes, as when it's stored.
+fn dxdup(s,x: Int) -> Int:
+  let k = dxload(s,0)
+  if k == 4:
+    dxstore(x,2,-1)
+    return x
+  if k == 5:
+    let r = dxnew(3)
+    let n = dxload(x,1)
+    if n == 0: return r
+    let of = dxload(s,1)
+    let w = max(1,dxload(s,2))
+    let from = dxload(x,0)
+    let d = dxnew(n*w)
+    let e = dxload(of,0)
+    if dxload(s,2) > 0 or e < 4 or e == 7 or e == 8: dxcopy(d,from,n*w)
+    else:
+      for i in 0..n: dxstore(d,i,dxdup(of,dxload(from,i)))
+    dxstore(r,0,d)
+    dxstore(r,1,n)
+    dxstore(r,2,n)
+    return r
+  if k == 6:
+    let n = dxload(s,1)
+    let r = dxnew(max(1,n))
+    for i in 0..n: dxstore(r,i,dxdup(dxload(s,5+4*i),dxload(x,i)))
+    return r
+  if k == 9: return x if x == 0 or dxload(s,2) != 0 else dxdup(dxload(s,1),x)
+  if k == 10:
+    let t = dxload(x,0)
+    let of = dxload(s,8+4*t)
+    if of == 0: return x
+    let n = dxload(of,1)
+    let r = dxnew(1+n)
+    dxstore(r,0,t)
+    for i in 0..n: dxstore(r,1+i,dxdup(dxload(of,5+4*i),dxload(x,1+i)))
+    return r
+  if k == 11 or k == 12:
+    let r = dxnew(6)
+    let a = dxload(x,0)
+    for i in dxload(x,5)..dxload(x,4):
+      if dxload(a,i*4+3) == 9151314442816847872: continue
+      let v = dxload(a,i*4+1)
+      let to = dxdup(dxload(s,3),v) if k == 11 else v
+      dxstore(dxentry(r,dxload(a,i*4),dxload(s,1),1),0,to)
+    return r
+  return x
+
+# ---- sets: maps whose values say nothing
+
+fn dxadd(p,x,strings: Int) -> Bool:
+  let n = dxload(p,1)
+  dxstore(dxentry(p,x,strings,1),0,1)
+  return dxload(p,1) != n
+
+# kind: 0 for |, 1 for &, 2 for -, 3 for ^. into: x itself changes.
+fn dxsetop(x,y,strings,kind,into: Int) -> Int:
+  let r = dxnew(6)
+  let a = dxload(x,0)
+  for i in dxload(x,5)..dxload(x,4):
+    if dxload(a,i*4+3) == 9151314442816847872: continue
+    let key = dxload(a,i*4)
+    if kind == 0 or (dxfind(y,key,strings) != 0) == (kind == 1): dxstore(dxentry(r,key,strings,1),0,1)
+  if kind == 0 or kind == 3:
+    let c = dxload(y,0)
+    for i in dxload(y,5)..dxload(y,4):
+      if dxload(c,i*4+3) == 9151314442816847872: continue
+      let key = dxload(c,i*4)
+      if kind == 0 or dxfind(x,key,strings) == 0: dxstore(dxentry(r,key,strings,1),0,1)
+  if into != 0:
+    dxcopy(x,r,6)
+    return x
+  return r
+
+# ---- lists
+
+# The place of the smallest element of p (most: the largest), the first of them, by the order f: its word.
+fn dxpick(p,f,most: Int) -> Int:
+  let n = dxload(p,1)
+  if n == 0: dxfail()
+  let a = dxload(p,0)
+  var best = dxload(a,0)
+  for i in 1..n:
+    let x = dxload(a,i)
+    if (dxcmp(f,best,x) if most != 0 else dxcmp(f,x,best)): best = x
+  return best
+
+# Sorts p by what the closure gives for each element, asked once. Stable, also from last to first.
+fn dxsortkey(p,closure,f,back,w0: Int):
+  let n = dxload(p,1)
+  let w = max(1,w0)
+  let a = dxload(p,0)
+  let keys = dxnew(n)
+  for i in 0..n: dxstore(keys,i,dxask(closure,a+8*i*w if w0 > 0 else dxload(a,i)))
+  var at = dxnew(n)
+  var to = dxnew(n)
+  for i in 0..n: dxstore(at,i,i)
+  var span = 1
+  while span < n:
+    var lo = 0
+    while lo < n:
+      let mid = min(lo+span,n)
+      let hi = min(mid+span,n)
+      var i = lo
+      var j = mid
+      for k in lo..hi:
+        var second = j < hi
+        if second and i < mid:
+          let x = dxload(keys,dxload(at,i))
+          let y = dxload(keys,dxload(at,j))
+          second = dxcmp(f,x,y) if back != 0 else dxcmp(f,y,x)
+        if second:
+          dxstore(to,k,dxload(at,j))
+          j += 1
+        else:
+          dxstore(to,k,dxload(at,i))
+          i += 1
+      lo = hi
+    let was = at
+    at = to
+    to = was
+    span *= 2
+  let d = dxnew(n*w)
+  for i in 0..n: dxcopy(d+8*i*w,a+8*dxload(at,i)*w,w)
+  if n > 0: dxcopy(a,d,n*w)
+  dxfree(d,n*w*8)
+  dxfree(at,n*8)
+  dxfree(to,n*8)
+  dxfree(keys,n*8)
+
+# A heap's moves, as the runtime's: down goes to the bottom along the children that go first, then back up.
+fn dxsift(p,i0,f,w0,down: Int):
+  let n = dxload(p,1)
+  if i0 < 0 or i0 >= n: dxfail()
+  let w = max(1,w0)
+  let a = dxload(p,0)
+  let x = dxnew(w)
+  dxcopy(x,a+8*i0*w,w)
+  let mine = x if w0 > 0 else dxload(x,0)
+  var i = i0
+  var top = 0
+  if down != 0:
+    top = i0
+    var c = 2*i+1
+    while c < n:
+      if c < n-1:
+        let l = a+8*c*w if w0 > 0 else dxload(a,c)
+        let r = a+8*(c+1)*w if w0 > 0 else dxload(a,c+1)
+        if dxcmp(f,r,l): c += 1
+      dxcopy(a+8*i*w,a+8*c*w,w)
+      i = c
+      c = 2*i+1
+  while i > top:
+    let up = (i-1) >> 1
+    if not dxcmp(f,mine,a+8*up*w if w0 > 0 else dxload(a,up)): break
+    dxcopy(a+8*i*w,a+8*up*w,w)
+    i = up
+  dxcopy(a+8*i*w,x,w)
+  dxfree(x,w*8)
+
+# n elements from `from` on go to `to` on, as memmove. s: the table of a struct the elements point to, or 0.
+fn dxwithin(p,to,from,n,w,s: Int):
+  let len = dxload(p,1)
+  if n < 0 or to < 0 or from < 0 or to > len-n or from > len-n: dxfail()
+  if n == 0: return
+  let a = dxload(p,0)
+  let d = dxnew(n*w)
+  for i in 0..n*w: dxstore(d,i,dxdup(s,dxload(a,from*w+i)) if s != 0 else dxload(a,from*w+i))
+  dxcopy(a+8*to*w,d,n*w)
+  dxfree(d,n*w*8)
+
+# ---- lists of bytes: a word for each
+
+fn dxbytelist(s: Int) -> Int:
+  let r = dxnew(3)
+  dxwritebytes(r,s,1)
+  return r
+
+fn dxwritebytes(p,x,text: Int):
+  let m = dxload(x,1)
+  if m == 0: return
+  let n = dxload(p,1)
+  dxreserve(p,n+m)
+  let from = dxload(x,0)
+  let to = dxload(p,0)+8*n
+  if text != 0:
+    for i in 0..m: dxstore(to,i,dxload1(from,i))
+  else: dxcopy(to,from,m)
+  dxstore(p,1,n+m)
+
+fn dxreadlist(p,at,n,big: Int) -> Int:
+  if n < 1 or n > 8 or at < 0 or at > dxload(p,1)-n: dxfail()
+  let a = dxload(p,0)
+  var x = 0
+  for i in 0..n: x = (x << 8) | dxload(a,at+i if big != 0 else at+n-1-i)
+  return x
+
+fn dxwriteint(p,x,n,big: Int):
+  if n < 1 or n > 8: dxfail()
+  let len = dxload(p,1)
+  dxreserve(p,len+n)
+  let a = dxload(p,0)
+  for i in 0..n: dxstore(a,len+i,(x >>> (8*(n-1-i if big != 0 else i))) & 255)
+  dxstore(p,1,len+n)
+
+# The code point of each character of text s; U+FFFD for bytes that aren't one.
+fn dxcodes(s: Int) -> Int:
+  let r = dxnew(3)
+  let p = dxload(s,0)
+  let n = dxload(s,1)
+  let cell = dxnew(1)
+  var i = 0
+  while i < n:
+    let c = dxload1(p,i)
+    if c < 128:
+      dxpush(r,c)
+      i += 1
+    else:
+      i += dxc_utf8_next(p+i,n-i,cell)
+      let x = dxsigned(dxload(cell,0))
+      dxpush(r,65533 if x < 0 else x)
+  dxfree(cell,8)
+  return r
+
+# ---- JSON, with the runtime's readers and writers of the parts
+
+fn dxputs(o,bytes,n,c: Int):
+  dxstore(c,0,bytes)
+  dxc_str_cat_bytes(o,c,n)
+
+fn dxtojson(s,x: Int) -> Int:
+  let o = dxnew(3)
+  let c = dxnew(1)
+  dxenc(o,s,x,c)
+  dxfree(c,8)
+  return o
+
+# x written to the text o. c: a word to pass a value's address with
+fn dxenc(o,s,x,c: Int):
+  let k = dxload(s,0)
+  if k == 4: dxc_jenc_Str(o,x)
+  elif k == 1 or k == 2 or k == 3 or k == 7 or k == 8:
+    dxstore(c,0,x)
+    if k == 1: dxc_jenc_Bool(o,c)
+    elif k == 3: dxc_jenc_Float(o,c)
+    else: dxc_jenc_Int(o,c)
+  elif k == 5:
+    let of = dxload(s,1)
+    let w = dxload(s,2)
+    dxputs(o,91,1,c)
+    for i in 0..dxload(x,1):
+      if i > 0: dxputs(o,44,1,c)
+      dxenc(o,of,dxload(x,0)+8*i*w if w > 0 else dxload(dxload(x,0),i),c)
+    dxputs(o,93,1,c)
+  elif k == 6:
+    let tuple = dxload(s,2) != 0
+    dxputs(o,91 if tuple else 123,1,c)
+    for i in 0..dxload(s,1):
+      if i > 0: dxputs(o,44,1,c)
+      if not tuple: dxcat(o,dxload(s,7+4*i))
+      dxenc(o,dxload(s,5+4*i),dxload(x,i),c)
+    dxputs(o,93 if tuple else 125,1,c)
+  elif k == 9:
+    if x == 0: dxputs(o,1819047278,4,c)
+    else: dxenc(o,dxload(s,1),x ^ 9220195348737973799 if dxload(s,2) != 0 else x,c)
+  elif k == 10:
+    let t = dxload(x,0)
+    let of = dxload(s,8+4*t)
+    if of == 0: dxc_jenc_Str(o,dxload(s,7+4*t))
+    else:
+      dxputs(o,123,1,c)
+      dxc_jenc_Str(o,dxload(s,7+4*t))
+      dxputs(o,58,1,c)
+      dxenc(o,of,x+8,c)
+      dxputs(o,125,1,c)
+  elif k == 11 or k == 12:
+    let a = dxload(x,0)
+    var n = 0
+    dxputs(o,123 if k == 11 else 91,1,c)
+    for i in dxload(x,5)..dxload(x,4):
+      if dxload(a,i*4+3) == 9151314442816847872: continue
+      if n > 0: dxputs(o,44,1,c)
+      n += 1
+      dxenc(o,dxload(s,2),dxload(a,i*4),c)
+      if k == 11:
+        dxputs(o,58,1,c)
+        dxenc(o,dxload(s,3),dxload(a,i*4+1),c)
+    dxputs(o,125 if k == 11 else 93,1,c)
+
+# [the value, 0] or [0, the message]
+fn dxfromjson(s,text: Int) -> Int:
+  let j = dxnew(11)
+  dxstore(j,0,dxload(text,0))
+  dxstore(j,1,dxload(text,0))
+  dxstore(j,2,dxload(text,0)+dxload(text,1))
+  let r = dxnew(2)
+  let e = dxnew(3)
+  let ok = dxdec(j,s,r)
+  if not dxc_jdone(j,1 if ok else 0,e):
+    dxstore(r,0,0)
+    dxstore(r,1,e)
+  dxfree(j,88)
+  return r
+
+# Reads a value of the type of table s where the parser j is; its word goes to `at`.
+fn dxdec(j,s,at: Int) -> Bool:
+  let k = dxload(s,0)
+  dxstore(at,0,0)
+  if k == 1: return dxc_jdec_Bool(j,at)
+  if k == 2: return dxc_jdec_Int(j,at)
+  if k == 3: return dxc_jdec_Float(j,at)
+  if k == 7: return dxc_jdec_Byte(j,at)
+  if k == 8: return dxc_jdec_I32(j,at)
+  if k == 4:
+    let q = dxnew(3)
+    if not dxc_jdec_Str(j,q): return false
+    dxstore(at,0,q)
+    return true
+  if k == 9:
+    if dxc_jnull(j): return true
+    if not dxdec(j,dxload(s,1),at): return false
+    if dxload(s,2) != 0:
+      if dxload(at,0) == 9220195348737973799: dxfail()
+      dxstore(at,0,dxload(at,0) ^ 9220195348737973799)
+    return true
+  if k == 5 or k == 12: return dxdeclist(j,s,at)
+  if k == 11: return dxdecmap(j,s,at)
+  if k == 10: return dxdecenum(j,s,at)
+  if k != 6: dxfail()
+  let p = dxnew(max(1,dxload(s,1)))
+  dxstore(at,0,p)
+  if dxload(s,2) == 0: return dxdecfields(j,s,p)
+  dxc_jws(j)
+  if dxload(j,1) >= dxload(j,2) or dxload1(dxload(j,1),0) != 91: return dxc_jfail(j,dxload(s,3))
+  if not dxc_jarr_begin(j): return false
+  for i in 0..dxload(s,1):
+    let r = dxsigned(dxc_jarr_next(j,1 if i == 0 else 0))
+    if r == 0: return dxc_jfail(j,dxload(s,3))
+    if r < 0: return false
+    if not dxdec(j,dxload(s,5+4*i),p+8*i):
+      dxc_jpath(j,0,0,i)
+      return false
+  let r = dxsigned(dxc_jarr_next(j,0))
+  if r > 0: return dxc_jfail(j,dxload(s,3))
+  return r == 0
+
+# A list, or a set from one.
+fn dxdeclist(j,s,at: Int) -> Bool:
+  let set = dxload(s,0) == 12
+  let p = dxnew(6 if set else 3)
+  let of = dxload(s,2 if set else 1)
+  let w = 0 if set else dxload(s,2)
+  if not dxc_jarr_begin(j): return false
+  let c = dxnew(1)
+  var i = 0
+  while true:
+    let r = dxsigned(dxc_jarr_next(j,1 if i == 0 else 0))
+    if r == 0: break
+    if r < 0: return false
+    if not dxdec(j,of,c):
+      dxc_jpath(j,0,0,i)
+      return false
+    let x = dxload(c,0)
+    if set: dxstore(dxentry(p,x,dxload(s,1),1),0,1)
+    elif w > 0:
+      let n = dxload(p,1)
+      if n >= dxload(p,2): dxgrow(p,w)
+      dxcopy(dxload(p,0)+8*n*w,x,w)
+      dxstore(p,1,n+1)
+      dxfree(x,8*w)
+    else: dxpush(p,x)
+    i += 1
+  dxfree(c,8)
+  dxstore(at,0,p)
+  return true
+
+fn dxdecmap(j,s,at: Int) -> Bool:
+  let p = dxnew(6)
+  if not dxc_jobj_begin(j): return false
+  let c = dxnew(1)
+  var first = 1
+  while true:
+    let key = dxnew(3)
+    let r = dxsigned(dxc_jobj_next(j,first,key))
+    if r == 0: break
+    if r < 0: return false
+    first = 0
+    if not dxdec(j,dxload(s,3),c):
+      dxc_jpath(j,dxload(key,0),dxload(key,1),0)
+      return false
+    dxstore(dxentry(p,key,1,1),0,dxload(c,0))
+  dxfree(c,8)
+  dxstore(at,0,p)
+  return true
+
+# An object's fields, by the table s, into the words from p on.
+fn dxdecfields(j,s,p: Int) -> Bool:
+  if not dxc_jobj_begin(j): return false
+  let n = dxload(s,1)
+  let seen = dxnew(max(1,n))
+  var next = 0
+  var first = 1
+  while true:
+    let key = dxnew(3)
+    let r = dxsigned(dxc_jobj_key(j,first,key))
+    if r == 0: break
+    if r < 0: return false
+    first = 0
+    var f = -1
+    if next < n and dxequal(key,dxload(s,4+4*next)): f = next
+    else:
+      for i in 0..n:
+        if f < 0 and dxequal(key,dxload(s,4+4*i)): f = i
+    dxdropstr(key)
+    if f < 0:
+      if not dxc_jskip(j): return false
+    else:
+      if not dxdec(j,dxload(s,5+4*f),p+8*f):
+        dxc_jpath(j,dxload(dxload(s,4+4*f),0),dxload(dxload(s,4+4*f),1),0)
+        return false
+      dxstore(seen,f,1)
+      next = f+1
+  for i in 0..n:
+    if dxload(seen,i) == 0 and dxload(dxload(s,5+4*i),0) != 9: return dxc_jfail(j,dxload(s,6+4*i))
+  dxfree(seen,8*max(1,n))
+  return true
+
+# A variant without fields is its name; one with, an object of its name and theirs.
+fn dxdecenum(j,s,at: Int) -> Bool:
+  let n = dxload(s,1)
+  dxc_jws(j)
+  let a = dxload(j,1)
+  let more = a < dxload(j,2)
+  let c = dxload1(a,0) if more else 0
+  let key = dxnew(3)
+  if c == 34:
+    if not dxc_jdec_Str(j,key): return false
+    for t in 0..n:
+      if dxload(s,8+4*t) == 0 and dxequal(key,dxload(s,7+4*t)):
+        dxstore(at,0,dxload(s,10+4*t))
+        return true
+    dxstore(j,1,a)
+    return dxc_jfail(j,dxload(s,2))
+  if c != 123: return dxc_jfail(j,dxload(s,3))
+  if not dxc_jobj_begin(j): return false
+  let r = dxsigned(dxc_jobj_key(j,1,key))
+  if r == 0: return dxc_jfail(j,dxload(s,5))
+  if r < 0: return false
+  for t in 0..n:
+    let of = dxload(s,8+4*t)
+    if of == 0 or not dxequal(key,dxload(s,7+4*t)): continue
+    let v = dxnew(1+dxload(of,1))
+    dxstore(v,0,t)
+    if not dxdecfields(j,of,v+8):
+      dxc_jpath(j,dxload(dxload(s,7+4*t),0),dxload(dxload(s,7+4*t),1),0)
+      return false
+    let after = dxnew(3)
+    let e = dxsigned(dxc_jobj_key(j,0,after))
+    if e > 0: return dxc_jfail(j,dxload(s,6))
+    if e < 0: return false
+    dxstore(at,0,v)
+    return true
+  return dxc_jfail(j,dxload(s,4))
+
+# What an error of an enum's type says where only a message is passed on: its variant, and the fields that
+# are texts, numbers or Bools.
+fn dxmessage(s,x: Int) -> Int:
+  let o = dxnew(3)
+  let c = dxnew(1)
+  let t = dxload(x,0)
+  let of = dxload(s,8+4*t)
+  dxcat(o,dxload(s,9+4*t))
+  if of == 0: return o
+  for i in 0..dxload(of,1):
+    if i > 0: dxputs(o,8236,2,c)
+    else: dxputs(o,40,1,c)
+    let k = dxload(dxload(of,5+4*i),0)
+    let v = dxload(x,1+i)
+    dxstore(c,0,v)
+    if k == 4: dxcat(o,v)
+    elif k == 2 or k == 7: dxc_str_cat_int(o,v)
+    elif k == 3: dxc_word_cat_float(o,c)
+    elif k == 1: dxc_jenc_Bool(o,c)
+    else: dxputs(o,3026478,3,c)
+  dxputs(o,41,1,c)
+  return o
