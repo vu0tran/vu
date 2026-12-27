@@ -18,6 +18,16 @@ done
 cat >"$w/keep.h" <<'END'
 void *const dxkeep[] = {(void *)vu_str_cat, (void *)vu_str_cmp, (void *)vu_jdec_Int, (void *)vu_jdec_Str, (void *)vu_jarr_next};
 /* (a Float by its address) */
+/* (par loops run on one thread here, but what the runtime forbids inside one stays forbidden) */
+static __thread int64_t vu_par_here;
+static int64_t vu_par_mark(int64_t on) { int64_t was = vu_par_here; vu_par_here = on; return was; }
+static void vu_par_guard(const vu_str *what, int64_t line) {
+    if (!vu_par_here) return;
+    char m[300];
+    int n = snprintf(m, sizeof m, "%.*s can't be %s inside a par loop", (int)(what->len < 200 ? what->len : 200), (const char *)what->data,
+                     what->data[what->len - 1] == 'h' ? "called" : "used");
+    vu_panic(line, m, n);
+}
 static void vu_word_cat_float(vu_str *s, const double *p) { vu_str_cat_float(s, *p); }
 END
 parts="$parts -include $w/keep.h"

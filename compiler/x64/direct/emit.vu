@@ -39,6 +39,7 @@ type Info:
   unused: {Str: Bool} = {}   # generic functions only their copies are called of
   sizes: {Str: Int} = {}     # how many fields a variant has
   keep: {Str: Bool} = {}
+  guarded: Bool = false      # there's a par loop that calls something: what a task or C does checks where it is
   scratch: {Str: Bool} = {}  # functions a scoped one reaches: their garbage goes with the region
   limit: Int = 40
   fields: {Str: Int} = {}
@@ -2791,7 +2792,7 @@ fn invoke1(g:Info,var b:B,e:N):
           p.push(v)
           at.push(-1)
       if whole: expand(g,&b,f,p,e,at)
-      else: call(&b,"V"+f.n,p)
+      else: call(&b,label_of(f.n),p)
       let inl=b.inl
       drop_args(g,&b,e,p,at,g.fun[n])
       b.inl=inl
@@ -2906,6 +2907,7 @@ fn invoke1(g:Info,var b:B,e:N):
       call(&b,"vu_os_"+n,p)
       b.code += " movq %xmm0,%rax\n"
     elif n=="sleep":
+      guard(g,&b,"os.sleep()",e.line)
       b.code += " movq {y},%xmm0\n"
       call(&b,"vu_task_sleep",[x,"$1"])
     elif n=="run" or n=="output":
@@ -2928,9 +2930,14 @@ fn invoke1(g:Info,var b:B,e:N):
     elif (n=="send" and p.len>2) or (n=="recv" and p.len>1): missed(&b,h,"timeout")
     elif n=="send":
       let a = address(&b,y)
+      guard(g,&b,"send() on a channel",e.line)
       call(&b,"vu_chan_send",[x,a,"$1"])
-    elif n=="recv": throwing(&b,"vu_chan_recv",[x,"$0"],"Int")
-    elif n=="close": call(&b,"vu_chan_close",[x,"$1"])
+    elif n=="recv":
+      guard(g,&b,"recv() on a channel",e.line)
+      throwing(&b,"vu_chan_recv",[x,"$0"],"Int")
+    elif n=="close":
+      guard(g,&b,"close() on a channel",e.line)
+      call(&b,"vu_chan_close",[x,"$1"])
     else: missed(&b,h,"method "+t)
     return
   if more_calls(g,&b,e,p): return
@@ -3165,7 +3172,7 @@ fn loop1(g:Info,var b:B,e:N):
   var hunting=Hunt()
   b.br = end+""
   b.cont = step+""
-  if (e.k=="range" and e.o!="") or (e.k=="each" and e.o!="" and e.o!="droplast"): missed(&b,e,"loop "+e.o)
+  if (e.k=="range" and e.o!="" and e.o!="par") or (e.k=="each" and e.o!="" and e.o!="droplast"): missed(&b,e,"loop "+e.o)
   if e.k=="while":
     enter_loop(g,&b,e)
     b.code += "{begin}:\n"
@@ -3635,6 +3642,11 @@ fn stmt1(g:Info,var b:B,e:N):
       forget(&b,sure)
       b.code += "{end}:\n"
     else: b.code += "{no}:\n"
+  elif k=="range" and e.o=="par" and g.guarded and calls(e):
+    call(&b,"vu_par_mark",["$1"])
+    let was=save(&b)
+    loopstmt(g,&b,e)
+    call(&b,"vu_par_mark",[was])
   elif k=="while" or k=="range" or k=="each": loopstmt(g,&b,e)
   elif k=="match" or k=="select": arms(g,&b,e)
   elif k=="assign":
@@ -3890,6 +3902,7 @@ fn closure(g:Info,var b:B,e:N):
   if task and b.arm: b.aux += ".text\n{label}t:\n dxthread {label}\n"
   for key,v in sub.errors: b.errors[key]=v
   for key,v in sub.drops: b.drops[key]=v
+  if task: guard(g,&b,"spawn",e.line)
   if task: call(&b,"vu_task_spawn",["$"+label+("t" if b.arm else ""),out,"$1"])
   else: b.code += " mov {out},%rax\n"
 
@@ -5869,6 +5882,9 @@ fn all_types(var g:Info,e:N):
   if e.ret.find("__G")>=0: generic_types(&g,e.ret)
   for x in e.c: all_types(&g,x)
 
+# A function's label. (Vg is a register's name to an ARM64 assembler)
+fn label_of(name:Str)->Str: return "Vg_" if name=="g" else "V"+name
+
 fn loadtree(var g:Info,src:Str,support:Bool):
   var pos=0
   while pos<src.len:
@@ -6080,7 +6096,26 @@ fn flatten(var g:Info,own:Int,lists:Bool):
 # A call of a function written in C, by the machine's rules: numbers, Bools, pointers and handles in the
 # registers for them, Floats in theirs, a list as its elements' address and its length, and what's left
 # on the stack. What it returns or throws is what the program's own functions leave: %rax, and %rdx.
+# Whether e has a call in it, or a par loop with one.
+fn calls(e:N)->Bool:
+  if e.k=="call": return true
+  for x in e.c:
+    if calls(x): return true
+  return false
+fn par_calls(e:N)->Bool:
+  if e.k=="range" and e.o=="par" and calls(e): return true
+  for x in e.c:
+    if par_calls(x): return true
+  return false
+
+# What only a task can do, and C, stop the program inside a par loop.
+fn guard(g:Info,var b:B,what:Str,line:Int):
+  if not g.guarded: return
+  let text=literal(&b,what)
+  call(&b,"vu_par_guard",[text,"${line%1000000}"])
+
 fn foreign_call(g:Info,var b:B,f:N,p:[Str],e:N):
+  guard(g,&b,(f.n[f.n.rfind("__")+2..f.n.len] if f.n.find("__")>=0 else f.n)+"() is C code, which",e.line)
   var words:[Str]=[]      # what goes to the integer registers and the stack behind them
   var kinds=""            # and of each: b, one byte wide, or i
   var floats:[Str]=[]
@@ -6190,6 +6225,8 @@ fn main(fs:Fs) throws:
   loadtree(&g,fs.read(av[1])?,true)
   let own=g.items.len
   loadtree(&g,fs.read(av[2])?,false)
+  for i in own..g.items.len:
+    if par_calls(g.items[i]): g.guarded=true
   var made_of=false
   for x in g.items:
     if (x.k=="type" or x.k=="enum") and x.ns!="": made_of=true
@@ -6251,12 +6288,12 @@ fn main(fs:Fs) throws:
       swap(&b.lits,&lits)
       errors+=b.errors.len
       if b.unsure: unsure=true
-      b.data+=".balign 8\nClos{f.n}: .quad V{f.n}\n"
+      b.data+=".balign 8\nClos{f.n}: .quad {label_of(f.n)}\n"
       var suffix="_slow" if f.n=="dxpush" or f.n=="dxrepeat" else ""
       if f.n in scopes:
         suffix="_body"
         scoped(g,f,scopes[f.n],arm)
-      let j=job(b,"V"+f.n+suffix)
+      let j=job(b,label_of(f.n)+suffix)
       jobs.push(j)
     if unsure and g.flat.len>0:
       g.flat={}
@@ -6881,6 +6918,7 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
     let value=address(&b,v) if n=="send" else ""
     if typ(g,b,e.c[limit].c[0])=="Float": b.code+=" movq {p[limit]},%xmm0\n"
     else: b.code+=" mov {p[limit]},%rax\n cvtsi2sdq %rax,%xmm0\n"
+    guard(g,&b,n+"() on a channel",e.line)
     if n=="send": throwing(&b,"vu_chan_send_t",[x,value,"$1"],"~void")
     else: throwing(&b,"vu_chan_recv",[x,"$1"],"Int")
     return true
