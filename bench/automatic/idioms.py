@@ -36,6 +36,7 @@ I = {
 "concat_eq":('for s in lines:\n  if s == "GET" + " /x": t += 1','for s in lines:\n  if s == "GET /x": t += 1'),
 "map_twice":('var m: {Str: Int} = {}\nfor s in lines:\n  if s in m: m[s] = m[s] + 1\n  else: m[s] = 1\nt += m.len','var m: {Str: Int} = {}\nfor s in lines: m[s] = m.get(s, 0) + 1\nt += m.len'),
 "map_only_count":('var m: {Int: Int} = {}\nfor x in nums: m[x % 5000] = m.get(x % 5000, 0) + 1\nvar best = 0\nfor k, v in m: best = max(best, v)\nt += best','var m = [0] * 5000\nfor x in nums: m[x % 5000] += 1\nt += max(m)'),
+"map_max_keep":('var m: {Int: Int} = {}\nfor x in nums: m[x % 5000] = max(m.get(x % 5000, 0), x)\nfor k, v in m: t += v % 10','var m = [0] * 5000\nfor x in nums:\n  let k = x % 5000\n  if x > m[k]: m[k] = x\nfor v in m: t += v % 10'),
 "str_digits":('for x in nums: t += "{x}".len','for x in nums:\n  var y = x\n  t += 1\n  while y > 9:\n    y = y / 10\n    t += 1'),
 "int_str":('for x in nums: t += (int("{x}") else 0)','for x in nums: t += x'),
 "any_flag":('for k in 0..200:\n  var found = false\n  for x in nums:\n    if x == nums[k]: found = true\n  if found: t += 1','for k in 0..200:\n  for x in nums:\n    if x == nums[k]:\n      t += 1\n      break'),

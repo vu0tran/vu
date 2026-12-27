@@ -16260,7 +16260,9 @@ VU_FN bool fn_s_assign(T_G *restrict v_g, T_Node *restrict v_n);
 VU_FN bool fn_nl_move(T_G *restrict v_g, T_Node *restrict v_n, int64_t v_xv, int64_t v_yv);
 VU_FN bool fn_nl_assign(T_G *restrict v_g, T_Node *restrict v_n, T_Place *restrict v_p);
 VU_FN vu_str fn_n32_wrap(T_G *restrict v_g, T_Place *restrict v_p, vu_str *restrict v_code, int64_t v_line);
-VU_FN bool fn_counter_update(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_val);
+VU_FN bool fn_counter_update(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_key, vu_str *restrict v_val);
+VU_FN T_Node fn_counter_sum(T_G *restrict v_g, T_Node *restrict v_e, vu_str *restrict v_val);
+VU_FN bool fn_same_calc(T_Node *restrict v_a, T_Node *restrict v_b);
 VU_FN bool fn_same_key(T_Node *restrict v_a, T_Node *restrict v_b);
 VU_FN bool fn_plain_operand(T_Node *restrict v_e, vu_str *restrict v_map_name);
 VU_FN bool fn_map_insert(T_G *restrict v_g, T_Node *restrict v_n, vu_str *restrict v_mt);
@@ -180265,4 +180267,4 @@ VU_FN VU_CLONE void fn_jz(T_G *restrict v_g, T_Node *restrict v_n, bool v_safe, 
     #line 16558 "vuc.vu"
     drop_Str(&_t1);
 }
-#include "vuc_seed_tail.h" /* 693993960 */
+#include "vuc_seed_tail.h" /* 2854623252 */

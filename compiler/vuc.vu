@@ -22870,24 +22870,44 @@ fn n32_wrap(var g: G, p: Place, code: Str, line: Int) -> Str:
   return "vu_i32(" + code + ", {lnc(line)}, " + cstr(p.n32) + ")"
 
 # Is n `m[k] = m.get(k, d) + x` (or `- x`) on a map variable of Int or Float values, with the same
-# key both times (a variable, text, a literal, or a list element or field of those) and d and x
-# literals or variables? (map_insert does it with one lookup.)
-fn counter_update(var g: G, n: Node, val: Str) -> Bool:
+# key both times (a variable, text, a literal, or a list element or field of those; for an Int key also
+# arithmetic of them, x % 100) and d and x literals or variables? Or, for Int values,
+# `m[k] = max(m.get(k, d), x)` (or min)? (map_insert does it with one lookup.)
+fn counter_update(var g: G, n: Node, key: Str, val: Str) -> Bool:
   if val != "Int" and val != "Float": return false
-  let rhs = n.kids[1]
-  if rhs.k != "bin" or (rhs.op != "+" and rhs.op != "-"): return false
+  let rhs = counter_sum(g, n.kids[1], val)
+  if rhs.k != "bin" or (rhs.op != "+" and rhs.op != "-" and rhs.op != "max" and rhs.op != "min"): return false
   let call = rhs.kids[0]
   if call.k != "call" or call.kids.len != 3 or call.kids[1].flag or call.kids[2].flag: return false
   let f = call.kids[0]
   if f.k != "field" or f.name != "get": return false
   let target = n.kids[0]
   if target.kids[0].k != "name" or f.kids[0].k != "name" or f.kids[0].name != target.kids[0].name: return false
-  if not same_key(call.kids[1].kids[0], target.kids[1]): return false
+  if not same_key(call.kids[1].kids[0], target.kids[1]) and not (key == "Int" and same_calc(call.kids[1].kids[0], target.kids[1])): return false
   # (the default and the amount are computed before the lookup either way; an amount that names the map
   # could see it change)
   let mn = target.kids[0].name
   let x = rhs.kids[1]
   return plain_operand(call.kids[2].kids[0], mn) and (plain_operand(x, mn) or (not mentions_name(x, mn) and not has_try(x) and not has_orelse(x) and not effects(&g, x)))
+
+# max(m.get(k, d), x) and min(...) as a bin node of op max or min over the two (the built-ins, on Int
+# values); any other e as it is
+fn counter_sum(g: G, e: Node, val: Str) -> Node:
+  if val != "Int" or e.k != "call" or e.kids.len != 3 or e.kids[0].k != "name": return copy_node(e)
+  let f = e.kids[0].name
+  if (f != "max" and f != "min") or f in g.fns or lookup(g, f) >= 0 or e.kids[1].flag or e.kids[2].flag: return copy_node(e)
+  var b = copy_node(e)
+  b.k = "bin"
+  b.op = f + ""
+  b.kids = [copy_node(e.kids[1].kids[0]), copy_node(e.kids[2].kids[0])]
+  return b
+
+# same_key, or the same arithmetic of such operands (Int keys: computed twice, it gives the same key,
+# or stops the program the first time)
+fn same_calc(a: Node, b: Node) -> Bool:
+  if a.k != "bin" or b.k != "bin": return same_key(a, b)
+  if a.op != b.op or a.kids.len != 2 or b.kids.len != 2 or a.op in ["and", "or", "in", "==", "!=", "<", "<=", ">", ">="]: return false
+  return same_calc(a.kids[0], b.kids[0]) and same_calc(a.kids[1], b.kids[1])
 
 fn same_key(a: Node, b: Node) -> Bool:
   if a.k == "name" and b.k == "name": return a.name == b.name
@@ -22912,9 +22932,9 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   let ke = target.kids[1]
   let key = map_key(mt)
   let val = map_val(mt)
-  if counter_update(&g, n, val):
+  if counter_update(&g, n, key, val):
     # m[k] = m.get(k, d) + x: one lookup, which adds k with d when it's missing, then the sum in place
-    let rhs = n.kids[1]
+    let rhs = counter_sum(g, n.kids[1], val)
     let d = value(&g, rhs.kids[0].kids[2].kids[0], val)
     let kr = key_ref(&g, ke, key, n.line)
     let x = value(&g, rhs.kids[1], val)
@@ -22924,7 +22944,8 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
     let xv = tmp(&g)
     let kv = tmp(&g)
     var upd = "*" + pv + " " + rhs.op + " " + xv
-    if val == "Int": upd = int_call(&g, int_op(rhs.op), "*" + pv, xv, n.line)
+    if rhs.op == "max" or rhs.op == "min": upd = xv + (" > " if rhs.op == "max" else " < ") + "*" + pv + " ? " + xv + " : *" + pv
+    elif val == "Int": upd = int_call(&g, int_op(rhs.op), "*" + pv, xv, n.line)
     # (the key first, as m.get(k, d) reads it before the amount: a key that can't be read stops the
     # program before the amount is computed)
     emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; __typeof__(" + kr + ") " + kv + " = " + kr + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = " + mfn(g, "mslot", mt, ke) + "&" + mp.code + ", " + kv + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
