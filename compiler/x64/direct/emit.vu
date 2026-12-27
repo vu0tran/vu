@@ -3075,7 +3075,12 @@ fn invoke1(g:Info,var b:B,e:N):
       if not cuts(g,b,e.c[1].c[0]): b.done=x+""
     elif n=="float": b.code += " mov {x},%rax\n cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
     elif a=="Float":
-      if not b.trusted: b.code+=" mov {x},%rcx\n shr $52,%rcx\n and $2047,%rcx\n cmp $1086,%rcx\n jae .Lbounds\n"
+      if not b.trusted:
+        # (of what is that large only the lowest Int itself is one)
+        let far=newlabel(&b)
+        let back=newlabel(&b)
+        b.code+=" mov {x},%rcx\n shr $52,%rcx\n and $2047,%rcx\n cmp $1086,%rcx\n jae {far}\n{back}:\n"
+        aside(&b,far," mov {x},%rax\n movabs $-4332462841530417152,%rcx\n cmp %rcx,%rax\n jne .Lbounds\n",back)
       b.code += " movq {x},%xmm0\n cvttsd2siq %xmm0,%rax\n"
     elif n=="byte": b.code += " mov {x},%rax\n cmp $255,%rax\n ja .Lbounds\n"
     else: b.code += " mov {x},%rax\n"
