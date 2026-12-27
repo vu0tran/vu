@@ -1,0 +1,44 @@
+# attack: buffers carved by one thread are dropped, their slabs taken by another thread's walk and carved for a new size, of which each slab keeps as many in use as would fit in what was left of it at its first size (what the first thread's walk took for free buffers, handing the slab out again under the strings in it)
+# expect: output 0 215775943
+fn sum(s: Str) -> Int:
+  var k = s.len
+  for i in 0..s.len / 61: k = (k * 31 + int(s[i * 61])) % 1000000007
+  return k
+
+fn main():
+  var big = ""
+  for i in 0..6000: big += "{i * 7919 % 100003},"
+  var bad = 0
+  var total = 0
+  var want: [Int] = []
+  for r in 0..24:
+    var a: [[Str]] = []
+    for i in 0..64: a.push([])
+    par for i in 0..64:
+      for j in 0..20: a[i].push(big[(i + j)..(i + j + 14000)] + "")
+    for i in 0..64: total = (total + sum(a[i][r % 20])) % 1000000007
+    a = []
+    var b: [[Str]] = []
+    for i in 0..64: b.push([])
+    par for i in 0..64:
+      for j in 0..155: b[i].push(big[(i * 31 + j + r)..(i * 31 + j + r + 2000)] + "")
+    for i in 0..64:
+      for j in 0..155:
+        if j % 31 < 3:
+          let s = b[i][j] + ""
+          want.push(sum(s))
+        else: b[i][j] = ""
+    var c: [[Str]] = []
+    for i in 0..64: c.push([])
+    par for i in 0..64:
+      for j in 0..60: c[i].push(big[(i * 7 + j)..(i * 7 + j + 5000)] + "")
+    for i in 0..64: total = (total + sum(c[i][r % 60])) % 1000000007
+    var w = 0
+    for i in 0..64:
+      for j in 0..155:
+        if j % 31 < 3:
+          if sum(b[i][j]) != want[w]: bad += 1
+          total = (total + want[w]) % 1000000007
+          w += 1
+    want = []
+  print("{bad} {total}")
