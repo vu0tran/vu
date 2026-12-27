@@ -5206,7 +5206,7 @@ fn closure(g:Info,var b:B,e:N):
 # program's handwritten FFI use the platform ABI.
 const WHY = "stopped: a number, an index or a key this program can't go on with (the direct backend doesn't say where; the usual build does)"
 
-fn prelude(arm:Bool,mac:Bool,variants:Int):
+fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
   print(".section .tbss,\"awT\",@nobits")
   print(".balign 8")
   print("dxptr: .quad 0")
@@ -5958,9 +5958,26 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(" add $8,%rsp")
   print(" mov .Largc(%rip),%edi")
   print(" mov .Largv(%rip),%rsi")
-  print(" mov $Vmain,%edx")
+  print(" mov ${"Vdxmain" if throws_out else "Vmain"},%edx")
   print(" mov $.Lfiles,%ecx")
   print(" jmp vu_start")
+  # (an error that nothing caught: what it says, and 1)
+  if throws_out:
+    print("Vdxmain:")
+    print(" sub $8,%rsp")
+    print(" call Vmain")
+    print(" test %rdx,%rdx")
+    print(" jz 1f")
+    print(" mov (%rdx),%rdi")
+    print(" mov 8(%rdx),%rsi")
+    print(" call vu_uncaught")
+    print(" jmp 2f")
+    print("1:")
+    print(" xor %eax,%eax")
+    print("2:")
+    print(" mov %eax,%edi")
+    print(" add $8,%rsp")
+    print(" ret")
   print(".Lbounds:")
   print(" and $-16,%rsp")
   print(" xor %edi,%edi")
@@ -7680,7 +7697,9 @@ fn main(fs:Fs) throws:
       all_types(&g,e)
   var variants=1
   for name,i in g.variants: variants=max(variants,i+1)
-  prelude(arm,mac,variants)
+  var main_fails=false
+  if "main" in g.fun: main_fails=fallible(g.items[g.fun["main"]])
+  prelude(arm,mac,variants,main_fails)
   var scopes: {Str: {Str: Str}} = {}
   for i in 3..av.len:
     let parts = av[i].split(":")
@@ -7724,6 +7743,7 @@ fn main(fs:Fs) throws:
         for x in f.ns.split(","): b.names.push(x+"")
       b.status=fallible(f)
       b.fails=f.m+"" if f.n!="main" else ""
+      if f.n=="main" and f.m!="" and f.m!="Str": missed(&b,f.c[1],"main that throws "+f.m)
       b.both=f.a and f.ret.endswith("?")
       b.ret=f.ret+""
       params(&b,f.c[0])
