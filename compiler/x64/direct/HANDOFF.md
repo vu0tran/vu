@@ -20,7 +20,7 @@ runner: the Mac hasn't been timed since. All with overflow and range checks on.
 | the other benchmarks (sweep.py bench), median | 73% | not run |
 | the same, geometric mean | 59% | not run |
 
-**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on x86-64, of 2,321 programs, 2,104 were right,
+**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on x86-64, of 2,334 programs, 2,117 were right,
 217 were refused and none was compiled wrongly. A wrong one is a bug, a refused one isn't. Use JOBS=2 on a small machine. The
 sweep doesn't use regions (`--scoped`, vknip's build does): after a change to the allocator run vknip on a real project
 (`PDF_LIB=... dev.py vknip`, which compares the reports).

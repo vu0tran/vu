@@ -7979,6 +7979,36 @@ fn held_value(var v:N,var out:[N],var id:Int):
   out.push(node("let","$i{id}","","",v,[copy_path(v)]))
   v=node("name","$i{id}","",v.t,v,[])
 
+# x and its fields and elements, with each index in a variable made before it.
+fn indexes_held(var e:N,var out:[N],var id:Int):
+  if e.k!="field" and e.k!="index": return
+  indexes_held(&e.c[0],&out,&id)
+  if e.k=="index" and e.c[1].k!="int": held_value(&e.c[1],&out,&id)
+
+# x.f(a, b) of a method the language has: x, a and b in the order they're written. That can be told where a later
+# one changes a variable that an earlier one reads: then what's before it gets variables, in a `seq`.
+fn as_written(var e:N,var id:Int):
+  for i in 0..e.c.len: as_written(&e.c[i],&id)
+  if e.k!="call" or e.c.len<2 or e.c[0].k!="field" or e.c[0].m!="" or e.c[0].t.startswith("<"): return
+  if not reads_only(e.c[0].n) and e.c[0].n!="remove": return
+  let t=e.c[0].c[0].t+""
+  if t!="Str" and not t.startswith("{{"): return
+  var last=0   # (0 is x)
+  for j in 1..e.c.len:
+    if shifts_place(e.c[j].c[0],e.c[0].c[0]): last=j
+    for i in 1..j:
+      if shifts_place(e.c[j].c[0],e.c[i].c[0]): last=j
+  if last==0: return
+  var out:[N]=[]
+  if t!="Str": indexes_held(&e.c[0].c[0],&out,&id)
+  elif not istext(e.c[0].c[0]): held_value(&e.c[0].c[0],&out,&id)
+  for i in 1..last:
+    let k=e.c[i].c[0].k+""
+    if k!="int" and k!="lambda" and k!="ref" and not istext(e.c[i].c[0]): held_value(&e.c[i].c[0],&out,&id)
+  if out.len==0: return
+  out.push(copy_path(e))
+  e=node("seq","","",e.t,e,out)
+
 # The statements below find a place first, or look at what it holds before they compute what goes there. Where
 # that can be told, the value and the indexes get variables of their own, in the order the language has.
 fn in_order(g:Info,var e:N,var id:Int):
@@ -8010,6 +8040,7 @@ fn simplify(var g:Info,own:Int):
     if g.items[i].o=="extern": continue
     var e=copy_path(g.items[i])
     in_order(g,&e,&id)
+    as_written(&e,&id)
     simpler(g,&e,&id)
     if e.k=="fn":
       topped(g,&e,&id)

@@ -69,6 +69,22 @@ variables first, 142 of them with sanitizers too; 27 more are refused at compile
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
+## The direct backend: the value first, then its place; arguments in the order written
+
+The two rules above, followed by `compiler/x64/direct` too. `xs[i].s += text(&i)`, `.push` and the `.write` methods found their place
+before the value had run, and `m.get(i, next(&i))` and the Str methods read what a later argument had changed. **Two were memory
+bugs, older than the rules**: `xs[i].s = text(&i)` freed the text of the element at the old `i` and stored into the one at the new
+(test 7413 ended with a segmentation fault), and an index that runs a function ran twice, once for what's freed. And `"{f():>4}"` ran `f` twice.
+
+The order is settled in the function's tree before anything else looks at it (`in_order` and `as_written` in emit.vu): what must
+come first gets a variable, only where the difference can be told. Of 273 programs of bench/, 5 get other code.
+
+- Also: `m[k] = m.get(k, d) + v` in a program with a `get` of its own was refused since the entry on method names below (13 tests),
+  and four programs with `timeout` in a `select` stopped the compiler with a panic; they're refused with a message now.
+- Checks: 7411 to 7414, and `cases/value_then_place.vu`, `args_as_written.vu` and `padded_once.vu` against stock vuc; 185 of 185 tests on
+  x86-64 and as ARM64 under qemu; `sweep.py tests`, of 2,334 programs 2,117 right, 217 refused, none wrong; three fuzzers,
+  none different. Not run: Graviton since these changes.
+
 ## Direct backend: a function named like a built-in method
 
 With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
@@ -308,8 +324,7 @@ geometric mean 82% (83 and 78%). vknip: 87.9% on pdf-lib, 106% on 1,002 files, c
 than twice what LLVM's builds do.
 
 - Slower: mem/recs, 88% to 47%. It frees its memory now (210 to 79 MB, LLVM's build 60), and that costs time.
-- Found on the way, both older than this: an error that left main was silent (exit code and all), and `line.split(",")` had the
-  type of the program's own `split` when it had one.
+- Found on the way, older than this: an error that left main was silent (exit code and all).
 - One mistake got past the tests, the sweep and the fuzzers: vknip crashed on pdf-lib, and the timing showed it as 8 times faster
   than LLVM's. A region's freed blocks went to the lists of the whole program. paired.py now compares the reports before it times
   anything.
