@@ -7711,6 +7711,12 @@ fn simplify(var g:Info,own:Int):
 
 # ---- a list made in one loop only to be read in another
 
+# An element that's known to be there: its index isn't tested.
+fn there(e:N)->N:
+  var x=copy_path(e)
+  x.o="u"
+  return x
+
 # How running e may end: 0 always the same way, 1 it may stop the program (or go on for ever), 2 it does
 # something else that can be seen, or nobody here knows.
 fn ending(g:Info,e:N,deep:Int)->Int:
@@ -7723,7 +7729,8 @@ fn ending(g:Info,e:N,deep:Int)->Int:
     if e.k=="list" and e.o!="": return 2
     if e.k=="range" and e.o!="": worst=1
     if e.k=="part": worst=1
-  elif e.k=="while" or e.k=="index" or e.k=="slice": worst=1
+  elif e.k=="index": worst=0 if e.o=="u" else 1
+  elif e.k=="while" or e.k=="slice": worst=1
   elif e.k=="un":
     if e.o=="-" and e.c[0].k!="int" and e.t!="Float": worst=1
   elif e.k=="bin":
@@ -8368,7 +8375,7 @@ fn sided(var g:Info,var e:N,var id:Int):
   let st=node("name","$s{id}","","Int",e,[])
   let t0=node("name","$t0{id}","","Int",e,[])
   let state=node("bin","","+%","Int",e,[copy_path(all),node("bin","","*%","Int",e,[copy_path(j),int_node(words*8,e)])])
-  var item=node("let",e.n,"","",e,[node("uindex","","","Int",e,[copy_path(qs),node("bin","","+%","Int",e,[copy_path(at),copy_path(j)])])])
+  var item=node("let",e.n,"","",e,[there(node("index","","","Int",e,[copy_path(qs),node("bin","","+%","Int",e,[copy_path(at),copy_path(j)])]))])
   item.ty="Int"
   var where=node("let",st.n,"","",e,[state])
   where.ty="Int"
@@ -8466,7 +8473,7 @@ fn blocked(g:Info,var e:N,var id:Int):
   let j=node("name","$bj{id}","","Int",e,[])
   let res=node("name","$bres{id}","","[{ret}]",e,[])
   let here=node("bin","","+%","Int",e,[copy_path(at),copy_path(j)])
-  var item=node("let",e.n,"","",e,[node("uindex","","",of,e,[copy_path(e.c[0]),copy_path(here)]) if e.k=="each" else copy_path(here)])
+  var item=node("let",e.n,"","",e,[there(node("index","","",of,e,[copy_path(e.c[0]),copy_path(here)])) if e.k=="each" else copy_path(here)])
   item.ty=of+""
   let cell=node("index","","",ret,e,[copy_path(res),copy_path(j)])
   let set=node("assign","","=","",e,[copy_path(cell),copy_path(call)])
@@ -8655,7 +8662,7 @@ fn gathered(var e:N,var id:Int):
     node("bin","","-%","Int",e,[node("field","len","","Int",e,[copy_path(ids)]),int_node(32,e)]),int_node(0,e)])])
   l_far.ty="Int"
   out.push(l_far)
-  var item=node("let",e.n,"","",e,[node("uindex","","","Int",e,[copy_path(ids),copy_path(j)])])
+  var item=node("let",e.n,"","",e,[there(node("index","","","Int",e,[copy_path(ids),copy_path(j)]))])
   item.ty="Int"
   let ahead=node("if","","","",e,[node("bin","","<","Bool",e,[copy_path(j),copy_path(far)]),node("block","","","",e,fetches)])
   out.push(node("range",j.n,"","",e,[int_node(0,e),node("field","len","","Int",e,[copy_path(ids)]),node("block","","","",e,[ahead,item,body])]))
@@ -8983,7 +8990,7 @@ fn slimmed(var e:N,name:Str,d,n,c:N,how:Str,up:{Str:Reach},var id:Int):
     let sure=e.c[1].k=="name" and up.get(e.c[1].n,Reach(-1,0)).lo>=0
     var i=copy_path(e.c[1])
     slimmed(&i,name,d,n,c,how,up,&id)
-    if e.k=="uindex":
+    if e.o=="u":
       let read=support_call(how,[copy_path(d),i],"Int",e)
       e=read
       return
@@ -9186,7 +9193,7 @@ fn lined(g:Info,var e:N,var id:Int):
     if s.k!="assign" or not (s.o in ["","=","+=","-=","*=","/="]) or s.c.len!=2 or (s.c[0].k!="index" and s.c[0].k!="uindex"): return
     if not along(s.c[0],e.n,&lists,&names) or not along(s.c[1],e.n,&lists,&names): return
     if s.c[1].k!="bin": return
-    if s.c[0].k=="uindex": fields=true
+    if s.c[0].o=="u": fields=true
   for l in lists:
     if l.k=="field": fields=true
   if not fields: return
@@ -9270,7 +9277,7 @@ fn mapped(g:Info,var e:N,var id:Int):
     var made_list=copy_path(e.c[i-1])
     made_list.ty=t+""
     made_list.c=[node("bin","","*",t,x,[node("list","","",t,x,[zero]),copy_path(many)])]
-    var mine=node("let",x.n,"","",x,[node("bin","","+%","Int",x,[copy_path(from),copy_path(turn)]) if x.k=="range" else node("uindex","","",x.c[0].t[1..x.c[0].t.len-1],x,[copy_path(x.c[0]),copy_path(turn)])])
+    var mine=node("let",x.n,"","",x,[node("bin","","+%","Int",x,[copy_path(from),copy_path(turn)]) if x.k=="range" else there(node("index","","",x.c[0].t[1..x.c[0].t.len-1],x,[copy_path(x.c[0]),copy_path(turn)]))])
     mine.ty="Int" if x.k=="range" else x.c[0].t[1..x.c[0].t.len-1]+""
     let set=node("assign","","=","",x,[node("index","","",of,x,[node("name",name,"",t,x,[]),copy_path(turn)]),v])
     let body=node("block","","","",x,[mine,set])
@@ -9621,9 +9628,9 @@ fn support_call(name:Str,args:[N],t:Str,e:N)->N:
 
 fn simpler(g:Info,var e:N,var id:Int):
   one_piece(&e)
-  same_letters(&e,&id)
   looked_into(g,&e,&id)
   for i in 0..e.c.len: simpler(g,&e.c[i],&id)
+  same_letters(&e,&id)
   if e.k=="match" and by_value(e): e=value_match(e,&id)
   elif e.k=="exprstmt" and built(g,e.c[0],"assert"): e=assertion(e)
   elif e.k=="setlit":
