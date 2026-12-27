@@ -4597,7 +4597,7 @@ fn split_prefix(b: Node, i: Int) -> Int:
 fn split_let(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
   let recv = e.kids[0].kids[0]
-  let b = place(&g, recv)
+  var b = place(&g, recv)
   read_check(g, b, n.line)
   var sep = "NULL"
   if e.kids.len == 2:
@@ -4609,6 +4609,8 @@ fn split_let(var g: G, n: Node) -> Bool:
     emit(&g, "vu_str " + sname + " = " + s.code + ";")
     order_push(&g, sv)
     sep = "&" + sname
+  let pre = hold_place(&g, recv, &b)
+  if pre != "": emit(&g, pre.strip())
   let lt = reg(&g, "[Str]")
   let how = g.split_ends.get(n.id, 0)
   if how == 1:
@@ -4843,6 +4845,28 @@ fn aug_written(var g: G, n: Node) -> Node:
   a.kids.push(b)
   return a
 
+# s += v for the Str at place p: v's pieces put into it one by one where they can be (pieces), or v made
+# whole and then appended
+fn str_append(var g: G, n: Node, p: Place, pieces: Bool) -> Bool:
+  let rhs = n.kids[1]
+  if pieces and rhs.k == "slice" and probe_type(&g, rhs.kids[0]) == "Str":
+    let b = bw_begin(&g, rhs.kids[0], "")
+    pure_index(&g, rhs.kids[1])
+    pure_index(&g, rhs.kids[2])
+    let lo = value(&g, rhs.kids[1], "Int")
+    let hi = value(&g, rhs.kids[2], "Int")
+    let hc = lt_hi(&g, rhs, b.code, hi.code)
+    let lc = lt_lo(&g, rhs, lo.code, hi.code)
+    let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lc + ", " + hc + ", {lnc(n.line)})", "~void")
+    emit(&g, r.code + ";")
+    return false
+  if pieces and append_fused(&g, n, p.code): return false
+  let b = bw_begin(&g, rhs, "")
+  if b.ty != "Str": err(g, n.line, "can only append a Str to a string; to add a " + tn(b.ty) + " x, write s += \"{{x}}\"")
+  let r = bw_end(&g, rhs, b, "vu_str_cat(&" + p.code + ", &" + b.code + ")", "~void")
+  emit(&g, r.code + ";")
+  return false
+
 fn s_assign(var g: G, n: Node) -> Bool:
   if n.ret == "=":
     # (written x = x + e or x = x - e: aug_form in c1_front.vu. An Int's or a Float's sum is the +=
@@ -4919,7 +4943,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
       g.vars[p.root].state = "no"
       g.vars[p.root].moved_line = 0
       return false
-  let p = place(&g, target)
+  var p = place(&g, target)
   if not p.ok:
     if target.k == "index" and probe_type(&g, target.kids[0]) == "Str":
       err(g, n.line, "strings can't be changed in place; build a new one, or use a [Byte] list")
@@ -4971,22 +4995,15 @@ fn s_assign(var g: G, n: Node) -> Bool:
     return false
   if p.ty == "Str":
     if n.op != "+=": err(g, n.line, "strings support '+=' (append), not '" + n.op + "'")
-    if rhs.k == "slice" and probe_type(&g, rhs.kids[0]) == "Str":
-      let b = bw_begin(&g, rhs.kids[0], "")
-      pure_index(&g, rhs.kids[1])
-      pure_index(&g, rhs.kids[2])
-      let lo = value(&g, rhs.kids[1], "Int")
-      let hi = value(&g, rhs.kids[2], "Int")
-      let hc = lt_hi(&g, rhs, b.code, hi.code)
-      let lc = lt_lo(&g, rhs, lo.code, hi.code)
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lc + ", " + hc + ", {lnc(n.line)})", "~void")
-      emit(&g, r.code + ";")
-      return false
-    if append_fused(&g, n, p.code): return false
-    let b = bw_begin(&g, rhs, "")
-    if b.ty != "Str": err(g, n.line, "can only append a Str to a string; to add a " + tn(b.ty) + " x, write s += \"{{x}}\"")
-    let r = bw_end(&g, rhs, b, "vu_str_cat(&" + p.code + ", &" + b.code + ")", "~void")
-    emit(&g, r.code + ";")
+    # (xs[f()].s += v, where v runs a function too, or xs[i].s += v(&i): v made first, as for every
+    # assignment, then the place found once)
+    if not p.is_name and (moves_place(&g, target, rhs) or runs_code(&g, target) and runs_code(&g, rhs)): return str_append(&g, n, p, false)
+    let pre = hold_place(&g, target, &p)
+    if pre == "": return str_append(&g, n, p, true)
+    open(&g, "{{")
+    emit(&g, pre.strip())
+    str_append(&g, n, p, true)
+    close(&g)
     return false
   if is_set(p.ty): return set_assign(&g, n, p)
   if p.ty != "Int" and p.ty != "Float" and p.ty != "Byte":
@@ -5239,6 +5256,17 @@ fn set_assign(var g: G, n: Node, p: Place) -> Bool:
   if op != "|" and op != "&" and op != "-" and op != "^": err(g, n.line, "sets have '|=', '&=', '-=' and '^=', not '" + n.op + "'")
   let rhs = n.kids[1]
   if (op == "&" or op == "^") or mentions_name(rhs, root_name_node(n.kids[0])):
+    if not p.is_name and (runs_code(&g, n.kids[0]) or moves_place(&g, n.kids[0], rhs)):
+      # (the place held first: written s = s & t, its index would run twice)
+      let b = bw_begin(&g, rhs, p.ty)
+      if b.ty != p.ty: err(g, n.line, "'" + n.op + "' combines two sets of the same type; this is " + tn(p.ty) + " " + n.op + " " + tn(b.ty))
+      var h = copy_place(p)
+      let pre = hold_place(&g, n.kids[0], &h)
+      let nv = tmp(&g)
+      let set = ct(g, p.ty) + " " + nv + " = " + set_op_code(&g, op, p.ty, h.code, b.code, n.line) + "; drop_" + mg(g, p.ty) + "(&" + h.code + "); " + h.code + " = " + nv
+      let r = bw_end(&g, rhs, b, "({{ " + pre + set + "; }})", "~void")
+      emit(&g, r.code + ";")
+      return false
     var m = copy_node(n)
     m.op = "="
     var b = synth_node(&g, "bin", n.line)
@@ -14703,7 +14731,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   push_scope(&g, false)
   var rc = ""
   var root = -1
-  let rp = place(&g, recv)
+  var rp = place(&g, recv)
   let rroot = root_name_node(recv)
   if rp.ok and rroot != "" and not mentions_name(n.kids[1], rroot):
     read_check(g, rp, n.line)
@@ -14727,6 +14755,12 @@ fn each_split(var g: G, n: Node) -> Bool:
     emit(&g, "vu_str " + sname + " = " + s.code + ";")
     order_push(&g, sv)
     sep = "&" + sname
+  # (for w in xs[f()].s.split(): f() once, not for each piece)
+  if root >= 0:
+    let pre = hold_place(&g, recv, &rp)
+    if pre != "":
+      emit(&g, pre.strip())
+      rc = rp.code + ""
   let pos = tmp(&g)
   let wsit = sep == "NULL" and call.kids[0].name == "split"
   var parse = 0

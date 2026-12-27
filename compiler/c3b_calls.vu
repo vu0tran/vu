@@ -611,10 +611,12 @@ fn copy_within_call(var g: G, e: Node) -> CT:
 # size classes, so it needs buffers of its own).
 fn take_str_call(var g: G, e: Node) -> CT:
   if nargs_of(e) != 0: err(g, e.line, ".take_str() takes no arguments")
-  let p = place(&g, e.kids[0].kids[0])
+  var p = place(&g, e.kids[0].kids[0])
   if not p.ok or p.ty != "[Byte]": err(g, e.line, ".take_str() works on a [Byte] list stored in a variable")
   write_check(&g, p, e.line, false)
-  return CT("vu_take_str(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap)", "Str")
+  let pre = hold_place(&g, e.kids[0].kids[0], &p)
+  let code = "vu_take_str(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap)"
+  return CT(code if pre == "" else "({{ " + pre + code + "; }})", "Str")
 
 # s.read_le(at, n), s.read_be(at, n): bytes at..at+n of a Str or [Byte] (1 <= n <= 8) as an Int, least or
 # most significant byte first (8 bytes give all 64 bits, so the Int may be negative), after one check.
@@ -636,7 +638,7 @@ fn read_int_call(var g: G, e: Node, which: Str) -> CT:
 # or most significant first, after one check for room (the writes read_le and read_be read back).
 fn write_int_call(var g: G, e: Node, which: Str) -> CT:
   if nargs_of(e) != 2 or any_named(e): err(g, e.line, "." + which + " takes two Ints: " + which + "(v, n) appends the low n bytes (1 to 8) of v")
-  let p = place(&g, e.kids[0].kids[0])
+  var p = place(&g, e.kids[0].kids[0])
   if not p.ok or p.ty != "[Byte]": err(g, e.line, "." + which + "(v, n) appends to a [Byte] list stored in a variable")
   write_check(&g, p, e.line, false)
   let v = value(&g, e.kids[1].kids[0], "Int")
@@ -644,18 +646,27 @@ fn write_int_call(var g: G, e: Node, which: Str) -> CT:
   if v.ty != "Int" or n.ty != "Int": err(g, e.line, "." + which + " takes Ints")
   var big = "0"
   if which == "write_be": big = "1"
+  # (the values first, then the list's address: xs[f()].bs.write_le(v, n))
+  let recv = e.kids[0].kids[0]
+  let pre = hold_place(&g, recv, &p)
+  if pre != "" or moves_place(&g, recv, e.kids[1].kids[0]) or moves_place(&g, recv, e.kids[2].kids[0]):
+    let a = tmp(&g)
+    let b = tmp(&g)
+    return CT("({{ int64_t " + a + " = " + v.code + ", " + b + " = " + n.code + "; " + pre + "vu_write_int(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap, " + a + ", " + b + ", " + big + ", {lnc(e.line)}); }})", "~void")
   return CT("vu_write_int(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap, " + v.code + ", " + n.code + ", " + big + ", {lnc(e.line)})", "~void")
 
 # bs.write(x): appends the bytes of a Str or a [Byte] list to a [Byte] list, as one copy.
 fn write_bytes_call(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or any_named(e): err(g, e.line, ".write(x) takes one Str or [Byte]: the bytes to append")
-  let p = place(&g, e.kids[0].kids[0])
+  var p = place(&g, e.kids[0].kids[0])
   if not p.ok: err(g, e.line, ".write(x) appends to a [Byte] list stored in a variable")
   let src = e.kids[1].kids[0]
   let b = bw_begin(&g, src, "")
   if b.ty != "Str" and b.ty != "[Byte]": err(g, e.line, ".write(x) appends a Str or a [Byte] list, not " + tn(b.ty))
   write_check(&g, p, e.line, false)
-  let call = "vu_write_bytes(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap, (" + b.code + ").data, (" + b.code + ").len)"
+  let pre = hold_place(&g, e.kids[0].kids[0], &p)
+  var call = "vu_write_bytes(&" + p.code + ".data, &" + p.code + ".len, &" + p.code + ".cap, (" + b.code + ").data, (" + b.code + ").len)"
+  if pre != "": call = "({{ " + pre + call + "; }})"
   return bw_end(&g, src, b, call, "~void")
 
 # xs.truncate(n): keeps the first n elements (0 <= n <= xs.len), freeing the rest.
@@ -818,6 +829,16 @@ fn mutated_roots(var g: G, e: Node, var out: {Int: Bool}):
     let v = lookup(g, target)
     if v >= 0: out[v] = true
   for k in e.kids: mutated_roots(&g, k, &out)
+
+# Whether evaluating e may change a variable the place names, so that looking for the place before e's value
+# finds another one: xs[i].s += text(&i). A statement computes its value first, then finds the place.
+fn moves_place(var g: G, place: Node, e: Node) -> Bool:
+  if place.k == "name" or not runs_code(&g, e): return false
+  var roots: {Int: Bool} = {}
+  mutated_roots(&g, e, &roots)
+  for v in roots:
+    if mentions_name(place, g.vars[v].name): return true
+  return false
 
 fn base_of(g: G, v: Int) -> Int:
   if g.vars[v].base >= 0: return g.vars[v].base
@@ -2408,8 +2429,14 @@ fn reverse_arg(var g: G, e: Node, is_sorted: Bool) -> Str:
 
 # xs.sort() and xs.sort(reverse: true): sort the list in place (stable).
 fn sort_method(var g: G, e: Node) -> CT:
-  let p = place(&g, e.kids[0].kids[0])
+  var p = place(&g, e.kids[0].kids[0])
   if not p.ok or tkind(g, p.ty) != "list": err(g, e.line, ".sort() works on a list stored in a variable; sorted(xs) returns a sorted copy of any list")
+  let pre = hold_place(&g, e.kids[0].kids[0], &p)
+  let r = sort_code(&g, e, p)
+  if pre == "": return r
+  return CT("({{ " + pre + r.code + "; }})", "~void")
+
+fn sort_code(var g: G, e: Node, p: Place) -> CT:
   var by_at = -1
   var key_at = -1
   for i in 1..e.kids.len:
@@ -2535,7 +2562,7 @@ fn sift_method(var g: G, e: Node, up: Bool) -> CT:
   if up: nm = "sift_up"
   if nargs_of(e) != 2 or e.kids[1].flag or not e.kids[2].flag or e.kids[2].name != "by":
     err(g, e.line, "." + nm + "(i, by: f) takes an index and by: fn(a, b) -> Bool (whether a goes before b)")
-  let p = place(&g, e.kids[0].kids[0])
+  var p = place(&g, e.kids[0].kids[0])
   if not p.ok or tkind(g, p.ty) != "list": err(g, e.line, "." + nm + "() works on a list stored in a variable")
   write_check(&g, p, e.line, false)
   pure_index(&g, e.kids[1].kids[0])
@@ -2557,7 +2584,8 @@ fn sift_method(var g: G, e: Node, up: Bool) -> CT:
   if by_value(g, et): deref = "*"
   var mac = "VU_SIFT_DOWN"
   if up: mac = "VU_SIFT_UP"
-  return CT("({{ int64_t " + ix + " = " + iv.code + "; vu_fn " + fv + " = " + r.code + "; " + mac + "(" + ct(g, et) + ", &" + p.code + ", " + ix + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ", {lnc(e.line)});" + drop + " }})", "~void")
+  let pre = hold_place(&g, e.kids[0].kids[0], &p)
+  return CT("({{ int64_t " + ix + " = " + iv.code + "; vu_fn " + fv + " = " + r.code + "; " + pre + mac + "(" + ct(g, et) + ", &" + p.code + ", " + ix + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ", {lnc(e.line)});" + drop + " }})", "~void")
 
 # xs.sort(key: fn(x) => x.age): sorted by what the function gives for each element (an Int, Float,
 # Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed once for

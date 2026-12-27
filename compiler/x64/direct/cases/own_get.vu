@@ -1,0 +1,22 @@
+# m[k] = m.get(k, d) + x, which the checker does in one step, in a program with a function get of its own.
+type T:
+  n: Int
+fn get(var m: {Str: Int}, k: Str) -> Int:
+  m[k] = m.get(k, 0) + 5
+  return m[k]
+fn find(t: T, k: Int) -> Int: return t.n + k
+fn add[K](xs: [K], var m: {K: Int}):
+  for x in xs: m[x] = m.get(x, 1) + 1
+fn main():
+  var m = {"x": 1, "yy": 2}
+  var f = {1: 0.5}
+  for i in 0..4:
+    m["x"] = m.get("x", 0) - i
+    m["z"] = max(m.get("z", i), 2)
+    f[i] = f.get(i, 0.25) + 1.5
+    let g = get(&m, "yy")
+    m["yy"] = g + m.get("yy", 0)
+  add(["x", "q"], &m)
+  var n: {Int: Int} = {}
+  add([3, 3, 4], &n)
+  print("{m["x"]} {m["yy"]} {m["z"]} {m["q"]} {f[1]} {f[3]} {n[3]} {n[4]} {T(2).find(3)}")
