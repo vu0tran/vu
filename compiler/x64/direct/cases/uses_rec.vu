@@ -1,0 +1,405 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn rec_mk(i: Int) -> R: return R(i, i + 1)
+fn rec_may(i: Int) -> R?:
+  if i % 5 == 4: return nil
+  return rec_mk(i)
+fn rec_err(i: Int) -> R throws Bad:
+  if i % 5 == 4: fail Odd(i)
+  return rec_mk(i)
+fn rec_both(i: Int) -> R? throws Bad:
+  if i % 5 == 4: fail Even
+  if i % 5 == 3: return nil
+  return rec_mk(i)
+fn rec_see(v: R) -> Int: return v.a
+fn rec_take(own v: R) -> Int: return v.a
+fn rec_seemay(v: R?) -> Int:
+  if w = v: return w.a
+  return 0
+type Hrec:
+  v: R
+  n: Int
+fn rec_held(i: Int) -> Hrec: return Hrec(rec_mk(i), i)
+fn rec_let(i: Int) -> Int:
+  if i > 900: return rec_let(i - 1)
+  let v = rec_mk(i)
+  return v.a
+
+fn rec_var(i: Int) -> Int:
+  if i > 900: return rec_var(i - 1)
+  var v = rec_mk(i)
+  v = rec_mk(i + 1)
+  if i % 2 == 0: v = rec_mk(i + 2)
+  return v.a
+
+fn rec_seen(i: Int) -> Int:
+  if i > 900: return rec_seen(i - 1)
+  return rec_see(rec_mk(i))
+
+fn rec_taken(i: Int) -> Int:
+  if i > 900: return rec_taken(i - 1)
+  return rec_take(rec_mk(i))
+
+fn rec_stmt(i: Int) -> Int:
+  if i > 900: return rec_stmt(i - 1)
+  rec_mk(i)
+  return 1
+
+fn rec_under(i: Int) -> Int:
+  if i > 900: return rec_under(i - 1)
+  let _ = rec_mk(i)
+  return 1
+
+fn rec_maysee(i: Int) -> Int:
+  if i > 900: return rec_maysee(i - 1)
+  return rec_seemay(rec_may(i))
+
+fn rec_maysee2(i: Int) -> Int:
+  if i > 900: return rec_maysee2(i - 1)
+  return rec_seemay(rec_mk(i))
+
+fn rec_isnil(i: Int) -> Int:
+  if i > 900: return rec_isnil(i - 1)
+  return 1 if rec_may(i) == nil else 2
+
+fn rec_notnil(i: Int) -> Int:
+  if i > 900: return rec_notnil(i - 1)
+  if rec_may(i) != nil: return 3
+  return 1
+
+fn rec_nilor(i: Int) -> Int:
+  if i > 900: return rec_nilor(i - 1)
+  let z = rec_may(i) == nil or i > 40
+  return 3 if z else 4
+
+fn rec_ifv(i: Int) -> Int:
+  if i > 900: return rec_ifv(i - 1)
+  if v = rec_may(i): return v.a
+  return 0
+
+fn rec_ifvand(i: Int) -> Int:
+  if i > 900: return rec_ifvand(i - 1)
+  if v = rec_may(i) and v.a > 6: return v.a
+  return 0
+
+fn rec_elifv(i: Int) -> Int:
+  if i > 900: return rec_elifv(i - 1)
+  if i > 60: return 1
+  elif v = rec_may(i): return v.a
+  else: return 0
+
+fn rec_letmay(i: Int) -> Int:
+  if i > 900: return rec_letmay(i - 1)
+  let v = rec_may(i)
+  if v == nil: return 0
+  if w = v: return w.a
+  return 1
+
+fn rec_elsev(i: Int) -> Int:
+  if i > 900: return rec_elsev(i - 1)
+  let v = rec_may(i) else rec_mk(3)
+  return v.a
+
+fn rec_elsesee(i: Int) -> Int:
+  if i > 900: return rec_elsesee(i - 1)
+  return rec_see(rec_may(i) else rec_mk(3))
+
+fn rec_tryv(i: Int) -> Int throws Bad:
+  if i > 900: return rec_tryv(i - 1)?
+  let v = rec_err(i)?
+  return v.a
+
+fn rec_trysee(i: Int) -> Int throws Bad:
+  if i > 900: return rec_trysee(i - 1)?
+  return rec_see(rec_err(i)?)
+
+fn rec_trystmt(i: Int) -> Int throws Bad:
+  if i > 900: return rec_trystmt(i - 1)?
+  rec_err(i)?
+  return 1
+
+fn rec_tryelse(i: Int) -> Int:
+  if i > 900: return rec_tryelse(i - 1)
+  let v = rec_err(i) else rec_mk(2)
+  return v.a
+
+fn rec_tryelsesee(i: Int) -> Int:
+  if i > 900: return rec_tryelsesee(i - 1)
+  return rec_see(rec_err(i) else rec_mk(2))
+
+fn rec_bothif(i: Int) -> Int throws Bad:
+  if i > 900: return rec_bothif(i - 1)?
+  if v = rec_both(i)?: return v.a
+  return 0
+
+fn rec_bothifand(i: Int) -> Int throws Bad:
+  if i > 900: return rec_bothifand(i - 1)?
+  if v = rec_both(i)? and i % 2 == 0: return v.a
+  return 0
+
+fn rec_bothnil(i: Int) -> Int throws Bad:
+  if i > 900: return rec_bothnil(i - 1)?
+  return 1 if rec_both(i)? == nil else 2
+
+fn rec_bothlet(i: Int) -> Int throws Bad:
+  if i > 900: return rec_bothlet(i - 1)?
+  let v = rec_both(i)?
+  if w = v: return w.a
+  return 1
+
+fn rec_bothelse(i: Int) -> Int:
+  if i > 900: return rec_bothelse(i - 1)
+  let v = rec_both(i) else nil
+  if w = v: return w.a
+  return 1
+
+fn rec_ifx(i: Int) -> Int:
+  if i > 900: return rec_ifx(i - 1)
+  let v = rec_mk(i) if i % 2 == 0 else rec_mk(i + 1)
+  return v.a
+
+fn rec_ifxsee(i: Int) -> Int:
+  if i > 900: return rec_ifxsee(i - 1)
+  return rec_see(rec_mk(i) if i % 2 == 0 else rec_mk(i + 1))
+
+fn rec_early(i: Int) -> Int:
+  if i > 900: return rec_early(i - 1)
+  let v = rec_mk(i)
+  if i % 2 == 0: return 1
+  let w = rec_mk(i)
+  if i % 3 == 0: return w.a
+  return v.a
+
+fn rec_loop(i: Int) -> Int:
+  if i > 900: return rec_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = rec_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += v.a
+  return n
+
+fn rec_failing(i: Int) -> Int throws Bad:
+  if i > 900: return rec_failing(i - 1)?
+  let v = rec_mk(i)
+  if i % 2 == 0: fail Odd(v.a)
+  return v.a
+
+fn rec_inheld(i: Int) -> Int:
+  if i > 900: return rec_inheld(i - 1)
+  let h = rec_held(i)
+  return h.v.a + h.n
+
+fn rec_heldn(i: Int) -> Int:
+  if i > 900: return rec_heldn(i - 1)
+  return rec_held(i).n
+
+fn rec_heldset(i: Int) -> Int:
+  if i > 900: return rec_heldset(i - 1)
+  var h = rec_held(i)
+  h.v = rec_mk(i + 1)
+  if i % 2 == 0: h = rec_held(2)
+  return h.v.a
+
+fn rec_push(i: Int) -> Int:
+  if i > 900: return rec_push(i - 1)
+  var xs: [R] = []
+  xs.push(rec_mk(i))
+  xs.push(rec_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn rec_popped(i: Int) -> Int:
+  if i > 900: return rec_popped(i - 1)
+  var xs = [rec_mk(i), rec_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return v.a + xs.len
+
+fn rec_setitem(i: Int) -> Int:
+  if i > 900: return rec_setitem(i - 1)
+  var xs = [rec_mk(i), rec_mk(2)]
+  xs[0] = rec_mk(5)
+  xs.swap(0, 1)
+  return xs[0].a
+
+fn rec_foreach(i: Int) -> Int:
+  if i > 900: return rec_foreach(i - 1)
+  var n = 0
+  for v in [rec_mk(i), rec_mk(2)]: n += v.a
+  return n
+
+fn rec_mapset(i: Int) -> Int:
+  if i > 900: return rec_mapset(i - 1)
+  var m: {Int: R} = {}
+  m[i] = rec_mk(i)
+  m[i] = rec_mk(i + 1)
+  m[3] = rec_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn rec_mapget(i: Int) -> Int:
+  if i > 900: return rec_mapget(i - 1)
+  var m: {Int: R} = {}
+  m[i] = rec_mk(i)
+  return m[i].a + (1 if i in m else 0)
+
+fn rec_tuple(i: Int) -> Int:
+  if i > 900: return rec_tuple(i - 1)
+  let (v, w) = (rec_mk(i), rec_mk(2))
+  return v.a + w.a
+
+fn rec_field(i: Int) -> Int:
+  if i > 900: return rec_field(i - 1)
+  let v = rec_held(i).v
+  return v.a
+
+fn rec_optfield(i: Int) -> Int:
+  if i > 900: return rec_optfield(i - 1)
+  var o: R? = nil
+  o = rec_mk(i)
+  if i % 2 == 0: o = nil
+  if i % 3 == 0: o = rec_may(i)
+  if w = o: return w.a
+  return 0
+
+fn rec_copy(i: Int) -> Int:
+  if i > 900: return rec_copy(i - 1)
+  let v = rec_mk(i)
+  var w = copy(v)
+  return w.a + v.a
+
+fn rec_copytmp(i: Int) -> Int:
+  if i > 900: return rec_copytmp(i - 1)
+  return rec_see(copy(rec_mk(i)))
+
+fn rec_closure(i: Int) -> Int:
+  if i > 900: return rec_closure(i - 1)
+  let v = rec_mk(i)
+  let g = own fn(x: Int) => x + v.a
+  return g(1)
+
+fn rec_eq(i: Int) -> Int:
+  if i > 900: return rec_eq(i - 1)
+  let z = rec_mk(i) == rec_mk(2)
+  if rec_mk(i) != rec_mk(i): return 9
+  return 1 if z else 0
+
+fn rec_eqv(i: Int) -> Int:
+  if i > 900: return rec_eqv(i - 1)
+  let v = rec_mk(2)
+  return 1 if v == rec_mk(i) else 0
+
+fn rec_inlist(i: Int) -> Int:
+  if i > 900: return rec_inlist(i - 1)
+  let v = rec_mk(i)
+  return 1 if v in [rec_mk(1), rec_mk(2)] else 0
+
+fn rec_getlit(i: Int) -> Int:
+  if i > 900: return rec_getlit(i - 1)
+  var m: {Int: R} = {}
+  m[2] = rec_mk(i)
+  let v = m.get(i % 4, R(i, 3))
+  var w = m.get(i % 3, rec_mk(5))
+  w.a += 1
+  return v.a + w.a + m.get(2, R(1, 1)).b + m.get(1, v).a
+
+fn rec_getkept(i: Int) -> Int:
+  if i > 900: return rec_getkept(i - 1)
+  var m: {Int: R} = {}
+  m[2] = rec_mk(i)
+  var xs: [R] = []
+  xs.push(m.get(i % 4, R(i, 3)))
+  xs.push(m.get(2, xs[0]))
+  m[3] = m.get(2, R(1, 1))
+  return xs[0].a + xs[1].b + m[3].a
+
+fn rec_direct(i: Int) -> Int:
+  if i > 900: return rec_direct(i - 1)
+  return rec_mk(i).a
+
+fn rec_inrecs(i: Int) -> Int:
+  if i > 900: return rec_inrecs(i - 1)
+  let xs = [R(i, 1), rec_mk(i)]
+  return 1 if rec_mk(i) in xs else 0
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += rec_let(i)
+    n += rec_var(i)
+    n += rec_seen(i)
+    n += rec_taken(i)
+    n += rec_stmt(i)
+    n += rec_under(i)
+    n += rec_maysee(i)
+    n += rec_maysee2(i)
+    n += rec_isnil(i)
+    n += rec_notnil(i)
+    n += rec_nilor(i)
+    n += rec_ifv(i)
+    n += rec_ifvand(i)
+    n += rec_elifv(i)
+    n += rec_letmay(i)
+    n += rec_elsev(i)
+    n += rec_elsesee(i)
+    n += (rec_tryv(i) else 1)
+    n += (rec_trysee(i) else 1)
+    n += (rec_trystmt(i) else 1)
+    n += rec_tryelse(i)
+    n += rec_tryelsesee(i)
+    n += (rec_bothif(i) else 1)
+    n += (rec_bothifand(i) else 1)
+    n += (rec_bothnil(i) else 1)
+    n += (rec_bothlet(i) else 1)
+    n += rec_bothelse(i)
+    n += rec_ifx(i)
+    n += rec_ifxsee(i)
+    n += rec_early(i)
+    n += rec_loop(i)
+    n += (rec_failing(i) else 1)
+    n += rec_inheld(i)
+    n += rec_heldn(i)
+    n += rec_heldset(i)
+    n += rec_push(i)
+    n += rec_popped(i)
+    n += rec_setitem(i)
+    n += rec_foreach(i)
+    n += rec_mapset(i)
+    n += rec_mapget(i)
+    n += rec_tuple(i)
+    n += rec_field(i)
+    n += rec_optfield(i)
+    n += rec_copy(i)
+    n += rec_copytmp(i)
+    n += rec_closure(i)
+    n += rec_eq(i)
+    n += rec_eqv(i)
+    n += rec_inlist(i)
+    n += rec_getlit(i)
+    n += rec_getkept(i)
+    n += rec_direct(i)
+    n += rec_inrecs(i)
+  print("{n}")

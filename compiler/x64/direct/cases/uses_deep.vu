@@ -1,0 +1,378 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn deep_mk(i: Int) -> D: return D("n{i}", [i, 2], R(i, 3))
+fn deep_may(i: Int) -> D?:
+  if i % 5 == 4: return nil
+  return deep_mk(i)
+fn deep_err(i: Int) -> D throws Bad:
+  if i % 5 == 4: fail Odd(i)
+  return deep_mk(i)
+fn deep_both(i: Int) -> D? throws Bad:
+  if i % 5 == 4: fail Even
+  if i % 5 == 3: return nil
+  return deep_mk(i)
+fn deep_see(v: D) -> Int: return v.xs.len + v.s.len + v.r.b
+fn deep_take(own v: D) -> Int: return v.xs.len + v.s.len + v.r.b
+fn deep_seemay(v: D?) -> Int:
+  if w = v: return w.xs.len + w.s.len + w.r.b
+  return 0
+type Hdeep:
+  v: D
+  n: Int
+fn deep_held(i: Int) -> Hdeep: return Hdeep(deep_mk(i), i)
+fn deep_let(i: Int) -> Int:
+  if i > 900: return deep_let(i - 1)
+  let v = deep_mk(i)
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_var(i: Int) -> Int:
+  if i > 900: return deep_var(i - 1)
+  var v = deep_mk(i)
+  v = deep_mk(i + 1)
+  if i % 2 == 0: v = deep_mk(i + 2)
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_seen(i: Int) -> Int:
+  if i > 900: return deep_seen(i - 1)
+  return deep_see(deep_mk(i))
+
+fn deep_taken(i: Int) -> Int:
+  if i > 900: return deep_taken(i - 1)
+  return deep_take(deep_mk(i))
+
+fn deep_stmt(i: Int) -> Int:
+  if i > 900: return deep_stmt(i - 1)
+  deep_mk(i)
+  return 1
+
+fn deep_under(i: Int) -> Int:
+  if i > 900: return deep_under(i - 1)
+  let _ = deep_mk(i)
+  return 1
+
+fn deep_maysee(i: Int) -> Int:
+  if i > 900: return deep_maysee(i - 1)
+  return deep_seemay(deep_may(i))
+
+fn deep_maysee2(i: Int) -> Int:
+  if i > 900: return deep_maysee2(i - 1)
+  return deep_seemay(deep_mk(i))
+
+fn deep_isnil(i: Int) -> Int:
+  if i > 900: return deep_isnil(i - 1)
+  return 1 if deep_may(i) == nil else 2
+
+fn deep_notnil(i: Int) -> Int:
+  if i > 900: return deep_notnil(i - 1)
+  if deep_may(i) != nil: return 3
+  return 1
+
+fn deep_nilor(i: Int) -> Int:
+  if i > 900: return deep_nilor(i - 1)
+  let z = deep_may(i) == nil or i > 40
+  return 3 if z else 4
+
+fn deep_ifv(i: Int) -> Int:
+  if i > 900: return deep_ifv(i - 1)
+  if v = deep_may(i): return v.xs.len + v.s.len + v.r.b
+  return 0
+
+fn deep_ifvand(i: Int) -> Int:
+  if i > 900: return deep_ifvand(i - 1)
+  if v = deep_may(i) and v.xs.len + v.s.len + v.r.b > 6: return v.xs.len + v.s.len + v.r.b
+  return 0
+
+fn deep_elifv(i: Int) -> Int:
+  if i > 900: return deep_elifv(i - 1)
+  if i > 60: return 1
+  elif v = deep_may(i): return v.xs.len + v.s.len + v.r.b
+  else: return 0
+
+fn deep_letmay(i: Int) -> Int:
+  if i > 900: return deep_letmay(i - 1)
+  let v = deep_may(i)
+  if v == nil: return 0
+  if w = v: return w.xs.len + w.s.len + w.r.b
+  return 1
+
+fn deep_elsev(i: Int) -> Int:
+  if i > 900: return deep_elsev(i - 1)
+  let v = deep_may(i) else deep_mk(3)
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_elsesee(i: Int) -> Int:
+  if i > 900: return deep_elsesee(i - 1)
+  return deep_see(deep_may(i) else deep_mk(3))
+
+fn deep_tryv(i: Int) -> Int throws Bad:
+  if i > 900: return deep_tryv(i - 1)?
+  let v = deep_err(i)?
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_trysee(i: Int) -> Int throws Bad:
+  if i > 900: return deep_trysee(i - 1)?
+  return deep_see(deep_err(i)?)
+
+fn deep_trystmt(i: Int) -> Int throws Bad:
+  if i > 900: return deep_trystmt(i - 1)?
+  deep_err(i)?
+  return 1
+
+fn deep_tryelse(i: Int) -> Int:
+  if i > 900: return deep_tryelse(i - 1)
+  let v = deep_err(i) else deep_mk(2)
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_tryelsesee(i: Int) -> Int:
+  if i > 900: return deep_tryelsesee(i - 1)
+  return deep_see(deep_err(i) else deep_mk(2))
+
+fn deep_bothif(i: Int) -> Int throws Bad:
+  if i > 900: return deep_bothif(i - 1)?
+  if v = deep_both(i)?: return v.xs.len + v.s.len + v.r.b
+  return 0
+
+fn deep_bothifand(i: Int) -> Int throws Bad:
+  if i > 900: return deep_bothifand(i - 1)?
+  if v = deep_both(i)? and i % 2 == 0: return v.xs.len + v.s.len + v.r.b
+  return 0
+
+fn deep_bothnil(i: Int) -> Int throws Bad:
+  if i > 900: return deep_bothnil(i - 1)?
+  return 1 if deep_both(i)? == nil else 2
+
+fn deep_bothlet(i: Int) -> Int throws Bad:
+  if i > 900: return deep_bothlet(i - 1)?
+  let v = deep_both(i)?
+  if w = v: return w.xs.len + w.s.len + w.r.b
+  return 1
+
+fn deep_bothelse(i: Int) -> Int:
+  if i > 900: return deep_bothelse(i - 1)
+  let v = deep_both(i) else nil
+  if w = v: return w.xs.len + w.s.len + w.r.b
+  return 1
+
+fn deep_ifx(i: Int) -> Int:
+  if i > 900: return deep_ifx(i - 1)
+  let v = deep_mk(i) if i % 2 == 0 else deep_mk(i + 1)
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_ifxsee(i: Int) -> Int:
+  if i > 900: return deep_ifxsee(i - 1)
+  return deep_see(deep_mk(i) if i % 2 == 0 else deep_mk(i + 1))
+
+fn deep_early(i: Int) -> Int:
+  if i > 900: return deep_early(i - 1)
+  let v = deep_mk(i)
+  if i % 2 == 0: return 1
+  let w = deep_mk(i)
+  if i % 3 == 0: return w.xs.len + w.s.len + w.r.b
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_loop(i: Int) -> Int:
+  if i > 900: return deep_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = deep_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += v.xs.len + v.s.len + v.r.b
+  return n
+
+fn deep_failing(i: Int) -> Int throws Bad:
+  if i > 900: return deep_failing(i - 1)?
+  let v = deep_mk(i)
+  if i % 2 == 0: fail Odd(v.xs.len + v.s.len + v.r.b)
+  return v.xs.len + v.s.len + v.r.b
+
+fn deep_inheld(i: Int) -> Int:
+  if i > 900: return deep_inheld(i - 1)
+  let h = deep_held(i)
+  return h.v.xs.len + h.v.s.len + h.v.r.b + h.n
+
+fn deep_heldn(i: Int) -> Int:
+  if i > 900: return deep_heldn(i - 1)
+  return deep_held(i).n
+
+fn deep_heldset(i: Int) -> Int:
+  if i > 900: return deep_heldset(i - 1)
+  var h = deep_held(i)
+  h.v = deep_mk(i + 1)
+  if i % 2 == 0: h = deep_held(2)
+  return h.v.xs.len + h.v.s.len + h.v.r.b
+
+fn deep_push(i: Int) -> Int:
+  if i > 900: return deep_push(i - 1)
+  var xs: [D] = []
+  xs.push(deep_mk(i))
+  xs.push(deep_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn deep_popped(i: Int) -> Int:
+  if i > 900: return deep_popped(i - 1)
+  var xs = [deep_mk(i), deep_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return v.xs.len + v.s.len + v.r.b + xs.len
+
+fn deep_setitem(i: Int) -> Int:
+  if i > 900: return deep_setitem(i - 1)
+  var xs = [deep_mk(i), deep_mk(2)]
+  xs[0] = deep_mk(5)
+  xs.swap(0, 1)
+  return xs[0].xs.len + xs[0].s.len + xs[0].r.b
+
+fn deep_foreach(i: Int) -> Int:
+  if i > 900: return deep_foreach(i - 1)
+  var n = 0
+  for v in [deep_mk(i), deep_mk(2)]: n += v.xs.len + v.s.len + v.r.b
+  return n
+
+fn deep_mapset(i: Int) -> Int:
+  if i > 900: return deep_mapset(i - 1)
+  var m: {Int: D} = {}
+  m[i] = deep_mk(i)
+  m[i] = deep_mk(i + 1)
+  m[3] = deep_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn deep_mapget(i: Int) -> Int:
+  if i > 900: return deep_mapget(i - 1)
+  var m: {Int: D} = {}
+  m[i] = deep_mk(i)
+  return m[i].xs.len + m[i].s.len + m[i].r.b + (1 if i in m else 0)
+
+fn deep_tuple(i: Int) -> Int:
+  if i > 900: return deep_tuple(i - 1)
+  let (v, w) = (deep_mk(i), deep_mk(2))
+  return v.xs.len + v.s.len + v.r.b + w.xs.len + w.s.len + w.r.b
+
+fn deep_optfield(i: Int) -> Int:
+  if i > 900: return deep_optfield(i - 1)
+  var o: D? = nil
+  o = deep_mk(i)
+  if i % 2 == 0: o = nil
+  if i % 3 == 0: o = deep_may(i)
+  if w = o: return w.xs.len + w.s.len + w.r.b
+  return 0
+
+fn deep_copy(i: Int) -> Int:
+  if i > 900: return deep_copy(i - 1)
+  let v = deep_mk(i)
+  var w = copy(v)
+  return w.xs.len + w.s.len + w.r.b + v.xs.len + v.s.len + v.r.b
+
+fn deep_copytmp(i: Int) -> Int:
+  if i > 900: return deep_copytmp(i - 1)
+  return deep_see(copy(deep_mk(i)))
+
+fn deep_closure(i: Int) -> Int:
+  if i > 900: return deep_closure(i - 1)
+  let v = deep_mk(i)
+  let g = own fn(x: Int) => x + v.xs.len + v.s.len + v.r.b
+  return g(1)
+
+fn deep_eq(i: Int) -> Int:
+  if i > 900: return deep_eq(i - 1)
+  let z = deep_mk(i) == deep_mk(2)
+  if deep_mk(i) != deep_mk(i): return 9
+  return 1 if z else 0
+
+fn deep_eqv(i: Int) -> Int:
+  if i > 900: return deep_eqv(i - 1)
+  let v = deep_mk(2)
+  return 1 if v == deep_mk(i) else 0
+
+fn deep_inlist(i: Int) -> Int:
+  if i > 900: return deep_inlist(i - 1)
+  let v = deep_mk(i)
+  return 1 if v in [deep_mk(1), deep_mk(2)] else 0
+
+fn deep_setpart(i: Int) -> Int:
+  if i > 900: return deep_setpart(i - 1)
+  var d = deep_mk(i)
+  d.s = "x{i}"
+  d.xs = [1, i]
+  d.r = R(i, i)
+  d.xs.push(4)
+  d.s += "y"
+  return d.s.len + d.xs.len
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += deep_let(i)
+    n += deep_var(i)
+    n += deep_seen(i)
+    n += deep_taken(i)
+    n += deep_stmt(i)
+    n += deep_under(i)
+    n += deep_maysee(i)
+    n += deep_maysee2(i)
+    n += deep_isnil(i)
+    n += deep_notnil(i)
+    n += deep_nilor(i)
+    n += deep_ifv(i)
+    n += deep_ifvand(i)
+    n += deep_elifv(i)
+    n += deep_letmay(i)
+    n += deep_elsev(i)
+    n += deep_elsesee(i)
+    n += (deep_tryv(i) else 1)
+    n += (deep_trysee(i) else 1)
+    n += (deep_trystmt(i) else 1)
+    n += deep_tryelse(i)
+    n += deep_tryelsesee(i)
+    n += (deep_bothif(i) else 1)
+    n += (deep_bothifand(i) else 1)
+    n += (deep_bothnil(i) else 1)
+    n += (deep_bothlet(i) else 1)
+    n += deep_bothelse(i)
+    n += deep_ifx(i)
+    n += deep_ifxsee(i)
+    n += deep_early(i)
+    n += deep_loop(i)
+    n += (deep_failing(i) else 1)
+    n += deep_inheld(i)
+    n += deep_heldn(i)
+    n += deep_heldset(i)
+    n += deep_push(i)
+    n += deep_popped(i)
+    n += deep_setitem(i)
+    n += deep_foreach(i)
+    n += deep_mapset(i)
+    n += deep_mapget(i)
+    n += deep_tuple(i)
+    n += deep_optfield(i)
+    n += deep_copy(i)
+    n += deep_copytmp(i)
+    n += deep_closure(i)
+    n += deep_eq(i)
+    n += deep_eqv(i)
+    n += deep_inlist(i)
+    n += deep_setpart(i)
+  print("{n}")

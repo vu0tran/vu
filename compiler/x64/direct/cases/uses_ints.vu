@@ -1,0 +1,464 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn ints_mk(i: Int) -> [Int]: return [i, 2, 3]
+fn ints_may(i: Int) -> [Int]?:
+  if i % 5 == 4: return nil
+  return ints_mk(i)
+fn ints_err(i: Int) -> [Int] throws Bad:
+  if i % 5 == 4: fail Odd(i)
+  return ints_mk(i)
+fn ints_both(i: Int) -> [Int]? throws Bad:
+  if i % 5 == 4: fail Even
+  if i % 5 == 3: return nil
+  return ints_mk(i)
+fn ints_see(v: [Int]) -> Int: return v.len + v[0]
+fn ints_take(own v: [Int]) -> Int: return v.len + v[0]
+fn ints_seemay(v: [Int]?) -> Int:
+  if w = v: return w.len + w[0]
+  return 0
+type Hints:
+  v: [Int]
+  n: Int
+fn ints_held(i: Int) -> Hints: return Hints(ints_mk(i), i)
+fn ints_let(i: Int) -> Int:
+  if i > 900: return ints_let(i - 1)
+  let v = ints_mk(i)
+  return v.len + v[0]
+
+fn ints_var(i: Int) -> Int:
+  if i > 900: return ints_var(i - 1)
+  var v = ints_mk(i)
+  v = ints_mk(i + 1)
+  if i % 2 == 0: v = ints_mk(i + 2)
+  return v.len + v[0]
+
+fn ints_seen(i: Int) -> Int:
+  if i > 900: return ints_seen(i - 1)
+  return ints_see(ints_mk(i))
+
+fn ints_taken(i: Int) -> Int:
+  if i > 900: return ints_taken(i - 1)
+  return ints_take(ints_mk(i))
+
+fn ints_stmt(i: Int) -> Int:
+  if i > 900: return ints_stmt(i - 1)
+  ints_mk(i)
+  return 1
+
+fn ints_under(i: Int) -> Int:
+  if i > 900: return ints_under(i - 1)
+  let _ = ints_mk(i)
+  return 1
+
+fn ints_maysee(i: Int) -> Int:
+  if i > 900: return ints_maysee(i - 1)
+  return ints_seemay(ints_may(i))
+
+fn ints_maysee2(i: Int) -> Int:
+  if i > 900: return ints_maysee2(i - 1)
+  return ints_seemay(ints_mk(i))
+
+fn ints_isnil(i: Int) -> Int:
+  if i > 900: return ints_isnil(i - 1)
+  return 1 if ints_may(i) == nil else 2
+
+fn ints_notnil(i: Int) -> Int:
+  if i > 900: return ints_notnil(i - 1)
+  if ints_may(i) != nil: return 3
+  return 1
+
+fn ints_nilor(i: Int) -> Int:
+  if i > 900: return ints_nilor(i - 1)
+  let z = ints_may(i) == nil or i > 40
+  return 3 if z else 4
+
+fn ints_ifv(i: Int) -> Int:
+  if i > 900: return ints_ifv(i - 1)
+  if v = ints_may(i): return v.len + v[0]
+  return 0
+
+fn ints_ifvand(i: Int) -> Int:
+  if i > 900: return ints_ifvand(i - 1)
+  if v = ints_may(i) and v.len + v[0] > 6: return v.len + v[0]
+  return 0
+
+fn ints_elifv(i: Int) -> Int:
+  if i > 900: return ints_elifv(i - 1)
+  if i > 60: return 1
+  elif v = ints_may(i): return v.len + v[0]
+  else: return 0
+
+fn ints_letmay(i: Int) -> Int:
+  if i > 900: return ints_letmay(i - 1)
+  let v = ints_may(i)
+  if v == nil: return 0
+  if w = v: return w.len + w[0]
+  return 1
+
+fn ints_elsev(i: Int) -> Int:
+  if i > 900: return ints_elsev(i - 1)
+  let v = ints_may(i) else ints_mk(3)
+  return v.len + v[0]
+
+fn ints_elsesee(i: Int) -> Int:
+  if i > 900: return ints_elsesee(i - 1)
+  return ints_see(ints_may(i) else ints_mk(3))
+
+fn ints_tryv(i: Int) -> Int throws Bad:
+  if i > 900: return ints_tryv(i - 1)?
+  let v = ints_err(i)?
+  return v.len + v[0]
+
+fn ints_trysee(i: Int) -> Int throws Bad:
+  if i > 900: return ints_trysee(i - 1)?
+  return ints_see(ints_err(i)?)
+
+fn ints_trystmt(i: Int) -> Int throws Bad:
+  if i > 900: return ints_trystmt(i - 1)?
+  ints_err(i)?
+  return 1
+
+fn ints_tryelse(i: Int) -> Int:
+  if i > 900: return ints_tryelse(i - 1)
+  let v = ints_err(i) else ints_mk(2)
+  return v.len + v[0]
+
+fn ints_tryelsesee(i: Int) -> Int:
+  if i > 900: return ints_tryelsesee(i - 1)
+  return ints_see(ints_err(i) else ints_mk(2))
+
+fn ints_bothif(i: Int) -> Int throws Bad:
+  if i > 900: return ints_bothif(i - 1)?
+  if v = ints_both(i)?: return v.len + v[0]
+  return 0
+
+fn ints_bothifand(i: Int) -> Int throws Bad:
+  if i > 900: return ints_bothifand(i - 1)?
+  if v = ints_both(i)? and i % 2 == 0: return v.len + v[0]
+  return 0
+
+fn ints_bothnil(i: Int) -> Int throws Bad:
+  if i > 900: return ints_bothnil(i - 1)?
+  return 1 if ints_both(i)? == nil else 2
+
+fn ints_bothlet(i: Int) -> Int throws Bad:
+  if i > 900: return ints_bothlet(i - 1)?
+  let v = ints_both(i)?
+  if w = v: return w.len + w[0]
+  return 1
+
+fn ints_bothelse(i: Int) -> Int:
+  if i > 900: return ints_bothelse(i - 1)
+  let v = ints_both(i) else nil
+  if w = v: return w.len + w[0]
+  return 1
+
+fn ints_ifx(i: Int) -> Int:
+  if i > 900: return ints_ifx(i - 1)
+  let v = ints_mk(i) if i % 2 == 0 else ints_mk(i + 1)
+  return v.len + v[0]
+
+fn ints_ifxsee(i: Int) -> Int:
+  if i > 900: return ints_ifxsee(i - 1)
+  return ints_see(ints_mk(i) if i % 2 == 0 else ints_mk(i + 1))
+
+fn ints_early(i: Int) -> Int:
+  if i > 900: return ints_early(i - 1)
+  let v = ints_mk(i)
+  if i % 2 == 0: return 1
+  let w = ints_mk(i)
+  if i % 3 == 0: return w.len + w[0]
+  return v.len + v[0]
+
+fn ints_loop(i: Int) -> Int:
+  if i > 900: return ints_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = ints_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += v.len + v[0]
+  return n
+
+fn ints_failing(i: Int) -> Int throws Bad:
+  if i > 900: return ints_failing(i - 1)?
+  let v = ints_mk(i)
+  if i % 2 == 0: fail Odd(v.len + v[0])
+  return v.len + v[0]
+
+fn ints_inheld(i: Int) -> Int:
+  if i > 900: return ints_inheld(i - 1)
+  let h = ints_held(i)
+  return h.v.len + h.v[0] + h.n
+
+fn ints_heldn(i: Int) -> Int:
+  if i > 900: return ints_heldn(i - 1)
+  return ints_held(i).n
+
+fn ints_heldset(i: Int) -> Int:
+  if i > 900: return ints_heldset(i - 1)
+  var h = ints_held(i)
+  h.v = ints_mk(i + 1)
+  if i % 2 == 0: h = ints_held(2)
+  return h.v.len + h.v[0]
+
+fn ints_push(i: Int) -> Int:
+  if i > 900: return ints_push(i - 1)
+  var xs: [[Int]] = []
+  xs.push(ints_mk(i))
+  xs.push(ints_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn ints_popped(i: Int) -> Int:
+  if i > 900: return ints_popped(i - 1)
+  var xs = [ints_mk(i), ints_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return v.len + v[0] + xs.len
+
+fn ints_setitem(i: Int) -> Int:
+  if i > 900: return ints_setitem(i - 1)
+  var xs = [ints_mk(i), ints_mk(2)]
+  xs[0] = ints_mk(5)
+  xs.swap(0, 1)
+  return xs[0].len + xs[0][0]
+
+fn ints_foreach(i: Int) -> Int:
+  if i > 900: return ints_foreach(i - 1)
+  var n = 0
+  for v in [ints_mk(i), ints_mk(2)]: n += v.len + v[0]
+  return n
+
+fn ints_mapset(i: Int) -> Int:
+  if i > 900: return ints_mapset(i - 1)
+  var m: {Int: [Int]} = {}
+  m[i] = ints_mk(i)
+  m[i] = ints_mk(i + 1)
+  m[3] = ints_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn ints_mapget(i: Int) -> Int:
+  if i > 900: return ints_mapget(i - 1)
+  var m: {Int: [Int]} = {}
+  m[i] = ints_mk(i)
+  return m[i].len + m[i][0] + (1 if i in m else 0)
+
+fn ints_tuple(i: Int) -> Int:
+  if i > 900: return ints_tuple(i - 1)
+  let (v, w) = (ints_mk(i), ints_mk(2))
+  return v.len + v[0] + w.len + w[0]
+
+fn ints_optfield(i: Int) -> Int:
+  if i > 900: return ints_optfield(i - 1)
+  var o: [Int]? = nil
+  o = ints_mk(i)
+  if i % 2 == 0: o = nil
+  if i % 3 == 0: o = ints_may(i)
+  if w = o: return w.len + w[0]
+  return 0
+
+fn ints_copy(i: Int) -> Int:
+  if i > 900: return ints_copy(i - 1)
+  let v = ints_mk(i)
+  var w = copy(v)
+  return w.len + w[0] + v.len + v[0]
+
+fn ints_copytmp(i: Int) -> Int:
+  if i > 900: return ints_copytmp(i - 1)
+  return ints_see(copy(ints_mk(i)))
+
+fn ints_closure(i: Int) -> Int:
+  if i > 900: return ints_closure(i - 1)
+  let v = ints_mk(i)
+  let g = own fn(x: Int) => x + v.len + v[0]
+  return g(1)
+
+fn ints_eq(i: Int) -> Int:
+  if i > 900: return ints_eq(i - 1)
+  let z = ints_mk(i) == ints_mk(2)
+  if ints_mk(i) != ints_mk(i): return 9
+  return 1 if z else 0
+
+fn ints_eqv(i: Int) -> Int:
+  if i > 900: return ints_eqv(i - 1)
+  let v = ints_mk(2)
+  return 1 if v == ints_mk(i) else 0
+
+fn ints_inlist(i: Int) -> Int:
+  if i > 900: return ints_inlist(i - 1)
+  let v = ints_mk(i)
+  return 1 if v in [ints_mk(1), ints_mk(2)] else 0
+
+fn ints_lenof(i: Int) -> Int:
+  if i > 900: return ints_lenof(i - 1)
+  return ints_mk(i).len
+
+fn ints_slicelet(i: Int) -> Int:
+  if i > 900: return ints_slicelet(i - 1)
+  let xs = ints_mk(i)
+  let v = xs[0..1]
+  return v.len
+
+fn ints_slicevar(i: Int) -> Int:
+  if i > 900: return ints_slicevar(i - 1)
+  let xs = ints_mk(i)
+  var v = xs[0..1]
+  v.push(ints_mk(3)[0])
+  return v.len
+
+fn ints_sliceeach(i: Int) -> Int:
+  if i > 900: return ints_sliceeach(i - 1)
+  let xs = ints_mk(i)
+  var n = 0
+  for x in xs[0..1]: n += 1
+  return n
+
+fn ints_eachof(i: Int) -> Int:
+  if i > 900: return ints_eachof(i - 1)
+  var n = 0
+  for x in ints_mk(i): n += 1
+  return n
+
+fn ints_eachbreak(i: Int) -> Int:
+  if i > 900: return ints_eachbreak(i - 1)
+  for x in ints_mk(i):
+    if i % 2 == 0: break
+    return 5
+  return 1
+
+fn ints_eachidx(i: Int) -> Int:
+  if i > 900: return ints_eachidx(i - 1)
+  var n = 0
+  for j, x in ints_mk(i): n += j
+  return n
+
+fn ints_index(i: Int) -> Int:
+  if i > 900: return ints_index(i - 1)
+  let x = ints_mk(i)[0]
+  return 1 if x == ints_mk(2)[0] else 0
+
+fn ints_inof(i: Int) -> Int:
+  if i > 900: return ints_inof(i - 1)
+  return 1 if ints_mk(2)[0] in ints_mk(i) else 0
+
+fn ints_times(i: Int) -> Int:
+  if i > 900: return ints_times(i - 1)
+  let v = [ints_mk(i)[0]] * 3
+  return v.len
+
+fn ints_comp(i: Int) -> Int:
+  if i > 900: return ints_comp(i - 1)
+  let v = [x for x in ints_mk(i)]
+  return v.len
+
+fn ints_comp2(i: Int) -> Int:
+  if i > 900: return ints_comp2(i - 1)
+  let v = [i for x in ints_mk(i) if i % 2 == 0]
+  return v.len
+
+fn ints_inlit(i: Int) -> Int:
+  if i > 900: return ints_inlit(i - 1)
+  return 1 if i in [3, 7, 9] else 2
+
+fn ints_inlitor(i: Int) -> Int:
+  if i > 900: return ints_inlitor(i - 1)
+  return 1 if i > 90 or i in [3, 7, i + 1] else 2
+
+fn ints_sorted(i: Int) -> Int:
+  if i > 900: return ints_sorted(i - 1)
+  var v = ints_mk(i)
+  v.sort()
+  let w = v[0..2]
+  return w[0] + max(ints_mk(i)[0], 2)
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += ints_let(i)
+    n += ints_var(i)
+    n += ints_seen(i)
+    n += ints_taken(i)
+    n += ints_stmt(i)
+    n += ints_under(i)
+    n += ints_maysee(i)
+    n += ints_maysee2(i)
+    n += ints_isnil(i)
+    n += ints_notnil(i)
+    n += ints_nilor(i)
+    n += ints_ifv(i)
+    n += ints_ifvand(i)
+    n += ints_elifv(i)
+    n += ints_letmay(i)
+    n += ints_elsev(i)
+    n += ints_elsesee(i)
+    n += (ints_tryv(i) else 1)
+    n += (ints_trysee(i) else 1)
+    n += (ints_trystmt(i) else 1)
+    n += ints_tryelse(i)
+    n += ints_tryelsesee(i)
+    n += (ints_bothif(i) else 1)
+    n += (ints_bothifand(i) else 1)
+    n += (ints_bothnil(i) else 1)
+    n += (ints_bothlet(i) else 1)
+    n += ints_bothelse(i)
+    n += ints_ifx(i)
+    n += ints_ifxsee(i)
+    n += ints_early(i)
+    n += ints_loop(i)
+    n += (ints_failing(i) else 1)
+    n += ints_inheld(i)
+    n += ints_heldn(i)
+    n += ints_heldset(i)
+    n += ints_push(i)
+    n += ints_popped(i)
+    n += ints_setitem(i)
+    n += ints_foreach(i)
+    n += ints_mapset(i)
+    n += ints_mapget(i)
+    n += ints_tuple(i)
+    n += ints_optfield(i)
+    n += ints_copy(i)
+    n += ints_copytmp(i)
+    n += ints_closure(i)
+    n += ints_eq(i)
+    n += ints_eqv(i)
+    n += ints_inlist(i)
+    n += ints_lenof(i)
+    n += ints_slicelet(i)
+    n += ints_slicevar(i)
+    n += ints_sliceeach(i)
+    n += ints_eachof(i)
+    n += ints_eachbreak(i)
+    n += ints_eachidx(i)
+    n += ints_index(i)
+    n += ints_inof(i)
+    n += ints_times(i)
+    n += ints_comp(i)
+    n += ints_comp2(i)
+    n += ints_inlit(i)
+    n += ints_inlitor(i)
+    n += ints_sorted(i)
+  print("{n}")

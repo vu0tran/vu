@@ -1,0 +1,396 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn imap_mk(i: Int) -> {Int: Str}: return {i: "v{i}", 7: "w"}
+fn imap_may(i: Int) -> {Int: Str}?:
+  if i % 5 == 4: return nil
+  return imap_mk(i)
+fn imap_err(i: Int) -> {Int: Str} throws Bad:
+  if i % 5 == 4: fail Odd(i)
+  return imap_mk(i)
+fn imap_both(i: Int) -> {Int: Str}? throws Bad:
+  if i % 5 == 4: fail Even
+  if i % 5 == 3: return nil
+  return imap_mk(i)
+fn imap_see(v: {Int: Str}) -> Int: return v.len
+fn imap_take(own v: {Int: Str}) -> Int: return v.len
+fn imap_seemay(v: {Int: Str}?) -> Int:
+  if w = v: return w.len
+  return 0
+type Himap:
+  v: {Int: Str}
+  n: Int
+fn imap_held(i: Int) -> Himap: return Himap(imap_mk(i), i)
+fn imap_let(i: Int) -> Int:
+  if i > 900: return imap_let(i - 1)
+  let v = imap_mk(i)
+  return v.len
+
+fn imap_var(i: Int) -> Int:
+  if i > 900: return imap_var(i - 1)
+  var v = imap_mk(i)
+  v = imap_mk(i + 1)
+  if i % 2 == 0: v = imap_mk(i + 2)
+  return v.len
+
+fn imap_seen(i: Int) -> Int:
+  if i > 900: return imap_seen(i - 1)
+  return imap_see(imap_mk(i))
+
+fn imap_taken(i: Int) -> Int:
+  if i > 900: return imap_taken(i - 1)
+  return imap_take(imap_mk(i))
+
+fn imap_stmt(i: Int) -> Int:
+  if i > 900: return imap_stmt(i - 1)
+  imap_mk(i)
+  return 1
+
+fn imap_under(i: Int) -> Int:
+  if i > 900: return imap_under(i - 1)
+  let _ = imap_mk(i)
+  return 1
+
+fn imap_maysee(i: Int) -> Int:
+  if i > 900: return imap_maysee(i - 1)
+  return imap_seemay(imap_may(i))
+
+fn imap_maysee2(i: Int) -> Int:
+  if i > 900: return imap_maysee2(i - 1)
+  return imap_seemay(imap_mk(i))
+
+fn imap_isnil(i: Int) -> Int:
+  if i > 900: return imap_isnil(i - 1)
+  return 1 if imap_may(i) == nil else 2
+
+fn imap_notnil(i: Int) -> Int:
+  if i > 900: return imap_notnil(i - 1)
+  if imap_may(i) != nil: return 3
+  return 1
+
+fn imap_nilor(i: Int) -> Int:
+  if i > 900: return imap_nilor(i - 1)
+  let z = imap_may(i) == nil or i > 40
+  return 3 if z else 4
+
+fn imap_ifv(i: Int) -> Int:
+  if i > 900: return imap_ifv(i - 1)
+  if v = imap_may(i): return v.len
+  return 0
+
+fn imap_ifvand(i: Int) -> Int:
+  if i > 900: return imap_ifvand(i - 1)
+  if v = imap_may(i) and v.len > 6: return v.len
+  return 0
+
+fn imap_elifv(i: Int) -> Int:
+  if i > 900: return imap_elifv(i - 1)
+  if i > 60: return 1
+  elif v = imap_may(i): return v.len
+  else: return 0
+
+fn imap_letmay(i: Int) -> Int:
+  if i > 900: return imap_letmay(i - 1)
+  let v = imap_may(i)
+  if v == nil: return 0
+  if w = v: return w.len
+  return 1
+
+fn imap_elsev(i: Int) -> Int:
+  if i > 900: return imap_elsev(i - 1)
+  let v = imap_may(i) else imap_mk(3)
+  return v.len
+
+fn imap_elsesee(i: Int) -> Int:
+  if i > 900: return imap_elsesee(i - 1)
+  return imap_see(imap_may(i) else imap_mk(3))
+
+fn imap_tryv(i: Int) -> Int throws Bad:
+  if i > 900: return imap_tryv(i - 1)?
+  let v = imap_err(i)?
+  return v.len
+
+fn imap_trysee(i: Int) -> Int throws Bad:
+  if i > 900: return imap_trysee(i - 1)?
+  return imap_see(imap_err(i)?)
+
+fn imap_trystmt(i: Int) -> Int throws Bad:
+  if i > 900: return imap_trystmt(i - 1)?
+  imap_err(i)?
+  return 1
+
+fn imap_tryelse(i: Int) -> Int:
+  if i > 900: return imap_tryelse(i - 1)
+  let v = imap_err(i) else imap_mk(2)
+  return v.len
+
+fn imap_tryelsesee(i: Int) -> Int:
+  if i > 900: return imap_tryelsesee(i - 1)
+  return imap_see(imap_err(i) else imap_mk(2))
+
+fn imap_bothif(i: Int) -> Int throws Bad:
+  if i > 900: return imap_bothif(i - 1)?
+  if v = imap_both(i)?: return v.len
+  return 0
+
+fn imap_bothifand(i: Int) -> Int throws Bad:
+  if i > 900: return imap_bothifand(i - 1)?
+  if v = imap_both(i)? and i % 2 == 0: return v.len
+  return 0
+
+fn imap_bothnil(i: Int) -> Int throws Bad:
+  if i > 900: return imap_bothnil(i - 1)?
+  return 1 if imap_both(i)? == nil else 2
+
+fn imap_bothlet(i: Int) -> Int throws Bad:
+  if i > 900: return imap_bothlet(i - 1)?
+  let v = imap_both(i)?
+  if w = v: return w.len
+  return 1
+
+fn imap_bothelse(i: Int) -> Int:
+  if i > 900: return imap_bothelse(i - 1)
+  let v = imap_both(i) else nil
+  if w = v: return w.len
+  return 1
+
+fn imap_ifx(i: Int) -> Int:
+  if i > 900: return imap_ifx(i - 1)
+  let v = imap_mk(i) if i % 2 == 0 else imap_mk(i + 1)
+  return v.len
+
+fn imap_ifxsee(i: Int) -> Int:
+  if i > 900: return imap_ifxsee(i - 1)
+  return imap_see(imap_mk(i) if i % 2 == 0 else imap_mk(i + 1))
+
+fn imap_early(i: Int) -> Int:
+  if i > 900: return imap_early(i - 1)
+  let v = imap_mk(i)
+  if i % 2 == 0: return 1
+  let w = imap_mk(i)
+  if i % 3 == 0: return w.len
+  return v.len
+
+fn imap_loop(i: Int) -> Int:
+  if i > 900: return imap_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = imap_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += v.len
+  return n
+
+fn imap_failing(i: Int) -> Int throws Bad:
+  if i > 900: return imap_failing(i - 1)?
+  let v = imap_mk(i)
+  if i % 2 == 0: fail Odd(v.len)
+  return v.len
+
+fn imap_inheld(i: Int) -> Int:
+  if i > 900: return imap_inheld(i - 1)
+  let h = imap_held(i)
+  return h.v.len + h.n
+
+fn imap_heldn(i: Int) -> Int:
+  if i > 900: return imap_heldn(i - 1)
+  return imap_held(i).n
+
+fn imap_heldset(i: Int) -> Int:
+  if i > 900: return imap_heldset(i - 1)
+  var h = imap_held(i)
+  h.v = imap_mk(i + 1)
+  if i % 2 == 0: h = imap_held(2)
+  return h.v.len
+
+fn imap_push(i: Int) -> Int:
+  if i > 900: return imap_push(i - 1)
+  var xs: [{Int: Str}] = []
+  xs.push(imap_mk(i))
+  xs.push(imap_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn imap_popped(i: Int) -> Int:
+  if i > 900: return imap_popped(i - 1)
+  var xs = [imap_mk(i), imap_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return v.len + xs.len
+
+fn imap_setitem(i: Int) -> Int:
+  if i > 900: return imap_setitem(i - 1)
+  var xs = [imap_mk(i), imap_mk(2)]
+  xs[0] = imap_mk(5)
+  xs.swap(0, 1)
+  return xs[0].len
+
+fn imap_foreach(i: Int) -> Int:
+  if i > 900: return imap_foreach(i - 1)
+  var n = 0
+  for v in [imap_mk(i), imap_mk(2)]: n += v.len
+  return n
+
+fn imap_mapset(i: Int) -> Int:
+  if i > 900: return imap_mapset(i - 1)
+  var m: {Int: {Int: Str}} = {}
+  m[i] = imap_mk(i)
+  m[i] = imap_mk(i + 1)
+  m[3] = imap_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn imap_mapget(i: Int) -> Int:
+  if i > 900: return imap_mapget(i - 1)
+  var m: {Int: {Int: Str}} = {}
+  m[i] = imap_mk(i)
+  return m[i].len + (1 if i in m else 0)
+
+fn imap_tuple(i: Int) -> Int:
+  if i > 900: return imap_tuple(i - 1)
+  let (v, w) = (imap_mk(i), imap_mk(2))
+  return v.len + w.len
+
+fn imap_optfield(i: Int) -> Int:
+  if i > 900: return imap_optfield(i - 1)
+  var o: {Int: Str}? = nil
+  o = imap_mk(i)
+  if i % 2 == 0: o = nil
+  if i % 3 == 0: o = imap_may(i)
+  if w = o: return w.len
+  return 0
+
+fn imap_copy(i: Int) -> Int:
+  if i > 900: return imap_copy(i - 1)
+  let v = imap_mk(i)
+  var w = copy(v)
+  return w.len + v.len
+
+fn imap_copytmp(i: Int) -> Int:
+  if i > 900: return imap_copytmp(i - 1)
+  return imap_see(copy(imap_mk(i)))
+
+fn imap_closure(i: Int) -> Int:
+  if i > 900: return imap_closure(i - 1)
+  let v = imap_mk(i)
+  let g = own fn(x: Int) => x + v.len
+  return g(1)
+
+fn imap_eq(i: Int) -> Int:
+  if i > 900: return imap_eq(i - 1)
+  let z = imap_mk(i) == imap_mk(2)
+  if imap_mk(i) != imap_mk(i): return 9
+  return 1 if z else 0
+
+fn imap_eqv(i: Int) -> Int:
+  if i > 900: return imap_eqv(i - 1)
+  let v = imap_mk(2)
+  return 1 if v == imap_mk(i) else 0
+
+fn imap_inlist(i: Int) -> Int:
+  if i > 900: return imap_inlist(i - 1)
+  let v = imap_mk(i)
+  return 1 if v in [imap_mk(1), imap_mk(2)] else 0
+
+fn imap_lenof(i: Int) -> Int:
+  if i > 900: return imap_lenof(i - 1)
+  return imap_mk(i).len
+
+fn imap_getof(i: Int) -> Int:
+  if i > 900: return imap_getof(i - 1)
+  return imap_mk(i).get(7, "none{i}").len
+
+fn imap_eachkey(i: Int) -> Int:
+  if i > 900: return imap_eachkey(i - 1)
+  var n = 0
+  for a in imap_mk(i): n += 1
+  return n
+
+fn imap_eachof(i: Int) -> Int:
+  if i > 900: return imap_eachof(i - 1)
+  var n = 0
+  for a, b in imap_mk(i): n += 1
+  return n
+
+fn imap_inof(i: Int) -> Int:
+  if i > 900: return imap_inof(i - 1)
+  return 1 if 7 in imap_mk(i) else 0
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += imap_let(i)
+    n += imap_var(i)
+    n += imap_seen(i)
+    n += imap_taken(i)
+    n += imap_stmt(i)
+    n += imap_under(i)
+    n += imap_maysee(i)
+    n += imap_maysee2(i)
+    n += imap_isnil(i)
+    n += imap_notnil(i)
+    n += imap_nilor(i)
+    n += imap_ifv(i)
+    n += imap_ifvand(i)
+    n += imap_elifv(i)
+    n += imap_letmay(i)
+    n += imap_elsev(i)
+    n += imap_elsesee(i)
+    n += (imap_tryv(i) else 1)
+    n += (imap_trysee(i) else 1)
+    n += (imap_trystmt(i) else 1)
+    n += imap_tryelse(i)
+    n += imap_tryelsesee(i)
+    n += (imap_bothif(i) else 1)
+    n += (imap_bothifand(i) else 1)
+    n += (imap_bothnil(i) else 1)
+    n += (imap_bothlet(i) else 1)
+    n += imap_bothelse(i)
+    n += imap_ifx(i)
+    n += imap_ifxsee(i)
+    n += imap_early(i)
+    n += imap_loop(i)
+    n += (imap_failing(i) else 1)
+    n += imap_inheld(i)
+    n += imap_heldn(i)
+    n += imap_heldset(i)
+    n += imap_push(i)
+    n += imap_popped(i)
+    n += imap_setitem(i)
+    n += imap_foreach(i)
+    n += imap_mapset(i)
+    n += imap_mapget(i)
+    n += imap_tuple(i)
+    n += imap_optfield(i)
+    n += imap_copy(i)
+    n += imap_copytmp(i)
+    n += imap_closure(i)
+    n += imap_eq(i)
+    n += imap_eqv(i)
+    n += imap_inlist(i)
+    n += imap_lenof(i)
+    n += imap_getof(i)
+    n += imap_eachkey(i)
+    n += imap_eachof(i)
+    n += imap_inof(i)
+  print("{n}")

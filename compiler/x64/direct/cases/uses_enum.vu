@@ -1,0 +1,380 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn enum_mk(i: Int) -> E: return (A(i, "t{i}") if i % 3 != 0 else B([i, 1]))
+fn enum_may(i: Int) -> E?:
+  if i % 5 == 4: return nil
+  return enum_mk(i)
+fn enum_err(i: Int) -> E throws Bad:
+  if i % 5 == 4: fail Odd(i)
+  return enum_mk(i)
+fn enum_both(i: Int) -> E? throws Bad:
+  if i % 5 == 4: fail Even
+  if i % 5 == 3: return nil
+  return enum_mk(i)
+fn enum_see(v: E) -> Int: return size(v)
+fn enum_take(own v: E) -> Int: return size(v)
+fn enum_seemay(v: E?) -> Int:
+  if w = v: return size(w)
+  return 0
+type Henum:
+  v: E
+  n: Int
+fn enum_held(i: Int) -> Henum: return Henum(enum_mk(i), i)
+fn enum_let(i: Int) -> Int:
+  if i > 900: return enum_let(i - 1)
+  let v = enum_mk(i)
+  return size(v)
+
+fn enum_var(i: Int) -> Int:
+  if i > 900: return enum_var(i - 1)
+  var v = enum_mk(i)
+  v = enum_mk(i + 1)
+  if i % 2 == 0: v = enum_mk(i + 2)
+  return size(v)
+
+fn enum_seen(i: Int) -> Int:
+  if i > 900: return enum_seen(i - 1)
+  return enum_see(enum_mk(i))
+
+fn enum_taken(i: Int) -> Int:
+  if i > 900: return enum_taken(i - 1)
+  return enum_take(enum_mk(i))
+
+fn enum_stmt(i: Int) -> Int:
+  if i > 900: return enum_stmt(i - 1)
+  enum_mk(i)
+  return 1
+
+fn enum_under(i: Int) -> Int:
+  if i > 900: return enum_under(i - 1)
+  let _ = enum_mk(i)
+  return 1
+
+fn enum_maysee(i: Int) -> Int:
+  if i > 900: return enum_maysee(i - 1)
+  return enum_seemay(enum_may(i))
+
+fn enum_maysee2(i: Int) -> Int:
+  if i > 900: return enum_maysee2(i - 1)
+  return enum_seemay(enum_mk(i))
+
+fn enum_isnil(i: Int) -> Int:
+  if i > 900: return enum_isnil(i - 1)
+  return 1 if enum_may(i) == nil else 2
+
+fn enum_notnil(i: Int) -> Int:
+  if i > 900: return enum_notnil(i - 1)
+  if enum_may(i) != nil: return 3
+  return 1
+
+fn enum_nilor(i: Int) -> Int:
+  if i > 900: return enum_nilor(i - 1)
+  let z = enum_may(i) == nil or i > 40
+  return 3 if z else 4
+
+fn enum_ifv(i: Int) -> Int:
+  if i > 900: return enum_ifv(i - 1)
+  if v = enum_may(i): return size(v)
+  return 0
+
+fn enum_ifvand(i: Int) -> Int:
+  if i > 900: return enum_ifvand(i - 1)
+  if v = enum_may(i) and size(v) > 6: return size(v)
+  return 0
+
+fn enum_elifv(i: Int) -> Int:
+  if i > 900: return enum_elifv(i - 1)
+  if i > 60: return 1
+  elif v = enum_may(i): return size(v)
+  else: return 0
+
+fn enum_letmay(i: Int) -> Int:
+  if i > 900: return enum_letmay(i - 1)
+  let v = enum_may(i)
+  if v == nil: return 0
+  if w = v: return size(w)
+  return 1
+
+fn enum_elsev(i: Int) -> Int:
+  if i > 900: return enum_elsev(i - 1)
+  let v = enum_may(i) else enum_mk(3)
+  return size(v)
+
+fn enum_elsesee(i: Int) -> Int:
+  if i > 900: return enum_elsesee(i - 1)
+  return enum_see(enum_may(i) else enum_mk(3))
+
+fn enum_tryv(i: Int) -> Int throws Bad:
+  if i > 900: return enum_tryv(i - 1)?
+  let v = enum_err(i)?
+  return size(v)
+
+fn enum_trysee(i: Int) -> Int throws Bad:
+  if i > 900: return enum_trysee(i - 1)?
+  return enum_see(enum_err(i)?)
+
+fn enum_trystmt(i: Int) -> Int throws Bad:
+  if i > 900: return enum_trystmt(i - 1)?
+  enum_err(i)?
+  return 1
+
+fn enum_tryelse(i: Int) -> Int:
+  if i > 900: return enum_tryelse(i - 1)
+  let v = enum_err(i) else enum_mk(2)
+  return size(v)
+
+fn enum_tryelsesee(i: Int) -> Int:
+  if i > 900: return enum_tryelsesee(i - 1)
+  return enum_see(enum_err(i) else enum_mk(2))
+
+fn enum_bothif(i: Int) -> Int throws Bad:
+  if i > 900: return enum_bothif(i - 1)?
+  if v = enum_both(i)?: return size(v)
+  return 0
+
+fn enum_bothifand(i: Int) -> Int throws Bad:
+  if i > 900: return enum_bothifand(i - 1)?
+  if v = enum_both(i)? and i % 2 == 0: return size(v)
+  return 0
+
+fn enum_bothnil(i: Int) -> Int throws Bad:
+  if i > 900: return enum_bothnil(i - 1)?
+  return 1 if enum_both(i)? == nil else 2
+
+fn enum_bothlet(i: Int) -> Int throws Bad:
+  if i > 900: return enum_bothlet(i - 1)?
+  let v = enum_both(i)?
+  if w = v: return size(w)
+  return 1
+
+fn enum_bothelse(i: Int) -> Int:
+  if i > 900: return enum_bothelse(i - 1)
+  let v = enum_both(i) else nil
+  if w = v: return size(w)
+  return 1
+
+fn enum_ifx(i: Int) -> Int:
+  if i > 900: return enum_ifx(i - 1)
+  let v = enum_mk(i) if i % 2 == 0 else enum_mk(i + 1)
+  return size(v)
+
+fn enum_ifxsee(i: Int) -> Int:
+  if i > 900: return enum_ifxsee(i - 1)
+  return enum_see(enum_mk(i) if i % 2 == 0 else enum_mk(i + 1))
+
+fn enum_early(i: Int) -> Int:
+  if i > 900: return enum_early(i - 1)
+  let v = enum_mk(i)
+  if i % 2 == 0: return 1
+  let w = enum_mk(i)
+  if i % 3 == 0: return size(w)
+  return size(v)
+
+fn enum_loop(i: Int) -> Int:
+  if i > 900: return enum_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = enum_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += size(v)
+  return n
+
+fn enum_failing(i: Int) -> Int throws Bad:
+  if i > 900: return enum_failing(i - 1)?
+  let v = enum_mk(i)
+  if i % 2 == 0: fail Odd(size(v))
+  return size(v)
+
+fn enum_inheld(i: Int) -> Int:
+  if i > 900: return enum_inheld(i - 1)
+  let h = enum_held(i)
+  return size(h.v) + h.n
+
+fn enum_heldn(i: Int) -> Int:
+  if i > 900: return enum_heldn(i - 1)
+  return enum_held(i).n
+
+fn enum_heldset(i: Int) -> Int:
+  if i > 900: return enum_heldset(i - 1)
+  var h = enum_held(i)
+  h.v = enum_mk(i + 1)
+  if i % 2 == 0: h = enum_held(2)
+  return size(h.v)
+
+fn enum_push(i: Int) -> Int:
+  if i > 900: return enum_push(i - 1)
+  var xs: [E] = []
+  xs.push(enum_mk(i))
+  xs.push(enum_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn enum_popped(i: Int) -> Int:
+  if i > 900: return enum_popped(i - 1)
+  var xs = [enum_mk(i), enum_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return size(v) + xs.len
+
+fn enum_setitem(i: Int) -> Int:
+  if i > 900: return enum_setitem(i - 1)
+  var xs = [enum_mk(i), enum_mk(2)]
+  xs[0] = enum_mk(5)
+  xs.swap(0, 1)
+  return size(xs[0])
+
+fn enum_foreach(i: Int) -> Int:
+  if i > 900: return enum_foreach(i - 1)
+  var n = 0
+  for v in [enum_mk(i), enum_mk(2)]: n += size(v)
+  return n
+
+fn enum_mapset(i: Int) -> Int:
+  if i > 900: return enum_mapset(i - 1)
+  var m: {Int: E} = {}
+  m[i] = enum_mk(i)
+  m[i] = enum_mk(i + 1)
+  m[3] = enum_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn enum_mapget(i: Int) -> Int:
+  if i > 900: return enum_mapget(i - 1)
+  var m: {Int: E} = {}
+  m[i] = enum_mk(i)
+  return size(m[i]) + (1 if i in m else 0)
+
+fn enum_tuple(i: Int) -> Int:
+  if i > 900: return enum_tuple(i - 1)
+  let (v, w) = (enum_mk(i), enum_mk(2))
+  return size(v) + size(w)
+
+fn enum_optfield(i: Int) -> Int:
+  if i > 900: return enum_optfield(i - 1)
+  var o: E? = nil
+  o = enum_mk(i)
+  if i % 2 == 0: o = nil
+  if i % 3 == 0: o = enum_may(i)
+  if w = o: return size(w)
+  return 0
+
+fn enum_copy(i: Int) -> Int:
+  if i > 900: return enum_copy(i - 1)
+  let v = enum_mk(i)
+  var w = copy(v)
+  return size(w) + size(v)
+
+fn enum_copytmp(i: Int) -> Int:
+  if i > 900: return enum_copytmp(i - 1)
+  return enum_see(copy(enum_mk(i)))
+
+fn enum_closure(i: Int) -> Int:
+  if i > 900: return enum_closure(i - 1)
+  let v = enum_mk(i)
+  let g = own fn(x: Int) => x + size(v)
+  return g(1)
+
+fn enum_eq(i: Int) -> Int:
+  if i > 900: return enum_eq(i - 1)
+  let z = enum_mk(i) == enum_mk(2)
+  if enum_mk(i) != enum_mk(i): return 9
+  return 1 if z else 0
+
+fn enum_eqv(i: Int) -> Int:
+  if i > 900: return enum_eqv(i - 1)
+  let v = enum_mk(2)
+  return 1 if v == enum_mk(i) else 0
+
+fn enum_inlist(i: Int) -> Int:
+  if i > 900: return enum_inlist(i - 1)
+  let v = enum_mk(i)
+  return 1 if v in [enum_mk(1), enum_mk(2)] else 0
+
+fn enum_match(i: Int) -> Int:
+  if i > 900: return enum_match(i - 1)
+  match enum_mk(i):
+    A(n, s): return n + s.len
+    B(xs): return xs.len
+    C: return 0
+
+fn enum_matcherr(i: Int) -> Int:
+  if i > 900: return enum_matcherr(i - 1)
+  return size(enum_mk(i))
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += enum_let(i)
+    n += enum_var(i)
+    n += enum_seen(i)
+    n += enum_taken(i)
+    n += enum_stmt(i)
+    n += enum_under(i)
+    n += enum_maysee(i)
+    n += enum_maysee2(i)
+    n += enum_isnil(i)
+    n += enum_notnil(i)
+    n += enum_nilor(i)
+    n += enum_ifv(i)
+    n += enum_ifvand(i)
+    n += enum_elifv(i)
+    n += enum_letmay(i)
+    n += enum_elsev(i)
+    n += enum_elsesee(i)
+    n += (enum_tryv(i) else 1)
+    n += (enum_trysee(i) else 1)
+    n += (enum_trystmt(i) else 1)
+    n += enum_tryelse(i)
+    n += enum_tryelsesee(i)
+    n += (enum_bothif(i) else 1)
+    n += (enum_bothifand(i) else 1)
+    n += (enum_bothnil(i) else 1)
+    n += (enum_bothlet(i) else 1)
+    n += enum_bothelse(i)
+    n += enum_ifx(i)
+    n += enum_ifxsee(i)
+    n += enum_early(i)
+    n += enum_loop(i)
+    n += (enum_failing(i) else 1)
+    n += enum_inheld(i)
+    n += enum_heldn(i)
+    n += enum_heldset(i)
+    n += enum_push(i)
+    n += enum_popped(i)
+    n += enum_setitem(i)
+    n += enum_foreach(i)
+    n += enum_mapset(i)
+    n += enum_mapget(i)
+    n += enum_tuple(i)
+    n += enum_optfield(i)
+    n += enum_copy(i)
+    n += enum_copytmp(i)
+    n += enum_closure(i)
+    n += enum_eq(i)
+    n += enum_eqv(i)
+    n += enum_inlist(i)
+    n += enum_match(i)
+    n += enum_matcherr(i)
+  print("{n}")

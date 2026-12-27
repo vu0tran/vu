@@ -1,0 +1,41 @@
+# Texts made from lists of bytes, by take_str and by str: kept in a field, in a list and in a map, replaced, joined, cut, given to a call, returned.
+# Each is let go whole, so that the program stays small however many rounds it makes.
+type Held:
+  text: Str = ""
+  all: [Str] = []
+
+fn made(i: Int, size: Int) -> Str:
+  var out: [Byte] = []
+  for j in 0..size: out.push(byte(97 + (i + j) % 26))
+  return out.take_str()
+
+fn plain(i: Int, size: Int) -> Str:
+  var out: [Byte] = []
+  for j in 0..size: out.push(byte(65 + (i * 7 + j) % 26))
+  return str(out)
+
+fn seen(s: Str) -> Int:
+  if s.len == 0: return 0
+  return s.len + ord(s[0..1])
+
+fn main():
+  var held = Held()
+  var by_name: {Str: Int} = {}
+  var n = 0
+  for i in 0..20000:
+    held.text = made(i, 300)
+    let again = held.text + "x"
+    n += again.len
+    let size = i % 41
+    n += seen(made(i, size)) + seen(plain(i, size))
+    held.all.push(plain(i, 100 + size))
+    if held.all.len == 8:
+      for t in held.all: n += seen(t[3..20])
+      held.all = []
+    var long = made(i, 24)
+    long += plain(i, 17)
+    long += "."
+    n += long.len
+    by_name[made(i, 3)] = i
+    by_name[plain(i, 2)] = seen(long)
+  print("{n} {held.text[0..5]} {held.all.len} {by_name.len} {by_name["abc"]}")

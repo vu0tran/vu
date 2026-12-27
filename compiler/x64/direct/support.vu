@@ -278,6 +278,7 @@ fn main(): return
 fn dxctz(x: Int) -> Int: return 0
 
 fn dxpiece(out,at,n: Int): return
+fn dxpin(out,at,n,root: Int): return
 fn dxpieceslow(out,at,n: Int):
   let q = dxnew(3)
   dxstore(q,0,at)
@@ -289,7 +290,7 @@ fn dxpieceslow(out,at,n: Int):
 
 # The pieces of the text s between bytes c, as views, pushed to out: 8 bytes at a time. In t a byte's
 # top bit is set where the byte is c.
-fn dxsplit1(out,s,c: Int):
+fn dxsplit1(out,s,c,root: Int):
   let p = dxload(s,0)
   let end = p + dxload(s,1)
   let every = c * 72340172838076673
@@ -301,17 +302,17 @@ fn dxsplit1(out,s,c: Int):
     var t = (((x & low) +% low) | x | low) ^ -1
     while t != 0:
       let at = i + (dxctz(t) >>> 3)
-      dxpiece(out,from,at-from)
+      dxpin(out,from,at-from,root)
       from = at + 1
       t = t & (t -% 1)
     i += 8
   # (the last 7 or fewer: no read past the text's end)
   while i < end:
     if (dxload4(i & -4,0) >>> ((i & 3) * 8)) & 255 == c:
-      dxpiece(out,from,i-from)
+      dxpin(out,from,i-from,root)
       from = i + 1
     i += 1
-  dxpiece(out,from,end-from)
+  dxpin(out,from,end-from,root)
 
 fn dxmemchr(p,c,n: Int) -> Int: return 0
 fn dxload1(p,i: Int) -> Int: return 0
@@ -332,7 +333,7 @@ fn dxstrip(s,sides,table,out: Int) -> Int:
 
 # The words of the text s, as views, pushed to out. A word's end is looked for 8 bytes at a time: in t
 # a byte's top bit is set where the byte is a space or one of 9 to 13.
-fn dxsplitws(out,s: Int):
+fn dxsplitws(out,s,root: Int):
   var i = dxload(s,0)
   let end = i + dxload(s,1)
   # (variables, so that they're made once)
@@ -363,7 +364,7 @@ fn dxsplitws(out,s: Int):
       let d = dxload1(i,0)
       if d == 32 or (d >= 9 and d <= 13): more = false
       else: i += 1
-    dxpiece(out,from,i-from)
+    dxpin(out,from,i-from,root)
 
 # s.find(byte c, from): 8 bytes at a time as in dxsplit1, for the first 128
 fn dxfindbyte(s,c,from: Int) -> Int:
@@ -556,6 +557,7 @@ fn dxremove(p,x,s:Int) -> Bool:
   let n = (at-a) / 32
   dxstore(p,1,dxload(p,1)-1)
   if slots == 0:
+    if s != 0: dxdropkey(dxload(at,0))
     # (up to 8: the ones after it move down)
     for i in n*4..end*4-4: dxstore(a,i,dxload(a,i+4))
     dxstore(p,4,end-1)
@@ -567,6 +569,7 @@ fn dxremove(p,x,s:Int) -> Bool:
   var j = h*%2 & mask
   while dxload4(slots,j) != mine: j = (j+1) & mask
   dxstore4(slots,j,1)
+  if s != 0: dxdropkey(dxload(at,0))
   dxstore(at,3,9151314442816847872)
   # the first one that's left, so that taking the oldest key again and again stays cheap
   var first = dxload(p,5)
@@ -1296,7 +1299,9 @@ fn dxdecfields(j,s,p: Int) -> Bool:
   while true:
     let key = dxnew(3)
     let r = dxsigned(dxc_jobj_key(j,first,key))
-    if r == 0: break
+    if r == 0:
+      dxfree(key,24)
+      break
     if r < 0: return false
     first = 0
     var f = -1

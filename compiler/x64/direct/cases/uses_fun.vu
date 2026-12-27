@@ -1,0 +1,184 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn add(i: Int) -> fn(Int) -> Int: return own fn(x: Int) => x + i
+
+fn fun_mk(i: Int) -> fn(Int) -> Int: return add(i)
+fn fun_see(v: fn(Int) -> Int) -> Int: return v(2)
+fn fun_take(own v: fn(Int) -> Int) -> Int: return v(2)
+type Hfun:
+  v: fn(Int) -> Int
+  n: Int
+fn fun_held(i: Int) -> Hfun: return Hfun(fun_mk(i), i)
+fn fun_let(i: Int) -> Int:
+  if i > 900: return fun_let(i - 1)
+  let v = fun_mk(i)
+  return v(2)
+
+fn fun_var(i: Int) -> Int:
+  if i > 900: return fun_var(i - 1)
+  var v = fun_mk(i)
+  v = fun_mk(i + 1)
+  if i % 2 == 0: v = fun_mk(i + 2)
+  return v(2)
+
+fn fun_seen(i: Int) -> Int:
+  if i > 900: return fun_seen(i - 1)
+  return fun_see(fun_mk(i))
+
+fn fun_taken(i: Int) -> Int:
+  if i > 900: return fun_taken(i - 1)
+  return fun_take(fun_mk(i))
+
+fn fun_stmt(i: Int) -> Int:
+  if i > 900: return fun_stmt(i - 1)
+  fun_mk(i)
+  return 1
+
+fn fun_under(i: Int) -> Int:
+  if i > 900: return fun_under(i - 1)
+  let _ = fun_mk(i)
+  return 1
+
+fn fun_ifx(i: Int) -> Int:
+  if i > 900: return fun_ifx(i - 1)
+  let v = fun_mk(i) if i % 2 == 0 else fun_mk(i + 1)
+  return v(2)
+
+fn fun_ifxsee(i: Int) -> Int:
+  if i > 900: return fun_ifxsee(i - 1)
+  return fun_see(fun_mk(i) if i % 2 == 0 else fun_mk(i + 1))
+
+fn fun_early(i: Int) -> Int:
+  if i > 900: return fun_early(i - 1)
+  let v = fun_mk(i)
+  if i % 2 == 0: return 1
+  let w = fun_mk(i)
+  if i % 3 == 0: return w(2)
+  return v(2)
+
+fn fun_loop(i: Int) -> Int:
+  if i > 900: return fun_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = fun_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += v(2)
+  return n
+
+fn fun_failing(i: Int) -> Int throws Bad:
+  if i > 900: return fun_failing(i - 1)?
+  let v = fun_mk(i)
+  if i % 2 == 0: fail Odd(v(2))
+  return v(2)
+
+fn fun_inheld(i: Int) -> Int:
+  if i > 900: return fun_inheld(i - 1)
+  let h = fun_held(i)
+  return h.v(2) + h.n
+
+fn fun_heldn(i: Int) -> Int:
+  if i > 900: return fun_heldn(i - 1)
+  return fun_held(i).n
+
+fn fun_heldset(i: Int) -> Int:
+  if i > 900: return fun_heldset(i - 1)
+  var h = fun_held(i)
+  h.v = fun_mk(i + 1)
+  if i % 2 == 0: h = fun_held(2)
+  return h.v(2)
+
+fn fun_push(i: Int) -> Int:
+  if i > 900: return fun_push(i - 1)
+  var xs: [fn(Int) -> Int] = []
+  xs.push(fun_mk(i))
+  xs.push(fun_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn fun_popped(i: Int) -> Int:
+  if i > 900: return fun_popped(i - 1)
+  var xs = [fun_mk(i), fun_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return v(2) + xs.len
+
+fn fun_setitem(i: Int) -> Int:
+  if i > 900: return fun_setitem(i - 1)
+  var xs = [fun_mk(i), fun_mk(2)]
+  xs[0] = fun_mk(5)
+  xs.swap(0, 1)
+  return xs[0](2)
+
+fn fun_foreach(i: Int) -> Int:
+  if i > 900: return fun_foreach(i - 1)
+  var n = 0
+  for v in [fun_mk(i), fun_mk(2)]: n += v(2)
+  return n
+
+fn fun_mapset(i: Int) -> Int:
+  if i > 900: return fun_mapset(i - 1)
+  var m: {Int: fn(Int) -> Int} = {}
+  m[i] = fun_mk(i)
+  m[i] = fun_mk(i + 1)
+  m[3] = fun_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn fun_mapget(i: Int) -> Int:
+  if i > 900: return fun_mapget(i - 1)
+  var m: {Int: fn(Int) -> Int} = {}
+  m[i] = fun_mk(i)
+  return m[i](2) + (1 if i in m else 0)
+
+fn fun_tuple(i: Int) -> Int:
+  if i > 900: return fun_tuple(i - 1)
+  let (v, w) = (fun_mk(i), fun_mk(2))
+  return v(2) + w(2)
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += fun_let(i)
+    n += fun_var(i)
+    n += fun_seen(i)
+    n += fun_taken(i)
+    n += fun_stmt(i)
+    n += fun_under(i)
+    n += fun_ifx(i)
+    n += fun_ifxsee(i)
+    n += fun_early(i)
+    n += fun_loop(i)
+    n += (fun_failing(i) else 1)
+    n += fun_inheld(i)
+    n += fun_heldn(i)
+    n += fun_heldset(i)
+    n += fun_push(i)
+    n += fun_popped(i)
+    n += fun_setitem(i)
+    n += fun_foreach(i)
+    n += fun_mapset(i)
+    n += fun_mapget(i)
+    n += fun_tuple(i)
+  print("{n}")
