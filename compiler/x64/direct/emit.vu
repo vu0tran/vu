@@ -2230,7 +2230,7 @@ fn leave(var b:B)->Str:
     if x.deep==b.deep: own.push(x.at+"")
   var left:[Hunt]=[]
   for x in b.hunts:
-    if x.deep==b.deep and b.index[x.k].deep<b.deep: left.push(Hunt(x.k,x.kind,x.w,x.at,"",x.i+"",x.deep))
+    if x.deep==b.deep and b.index[x.k].deep<b.deep: left.push(Hunt(x.k,x.kind,x.w,x.at,"",x.i+"",x.deep,x.wide+""))
   if (own.len>0 and not b.leak) or left.len>0:
     # (the indexes of the loops it leaves, and what the searches it ends have cost)
     let value=save(&b)
@@ -2986,11 +2986,11 @@ fn steady(x:N)->Bool: return x.k=="name" or x.k=="field" and x.c.len==1 and x.c[
 fn key_kind(t:Str)->Int: return 0 if t=="Int" else 1 if t=="Str" else 2 if t=="Float" else -1
 
 # After a search that looked at %rax elements: the index, when searches have cost enough to pay for it.
-fn searched(var b:B,k:Int,w:Int,at:Int,kind:Int):
+fn searched(var b:B,k:Int,w:Int,at:Int,kind:Int,wide:Str=""):
   let build=newlabel(&b)
   let back=newlabel(&b)
   let code=" add %rax,{b.index[k].work}\n mov {b.index[k].work},%rax\n cmp {b.index[k].limit},%rax\n jg {build}\n{back}:\n"
-  let made=" mov {b.index[k].list},%rdi\n mov ${w},%rsi\n mov ${at},%rdx\n mov ${kind},%rcx\n call Vdxindex,4\n mov %rax,{b.index[k].at}\n"
+  let made=" mov {b.index[k].list},%rdi\n mov ${w},%rsi\n mov ${at},%rdx\n mov {"$"+strint(kind) if wide=="" else wide},%rcx\n call Vdxindex,4\n mov %rax,{b.index[k].at}\n"
   b.code+=code
   aside(&b,build,made,back)
 
@@ -3016,6 +3016,7 @@ type Hunt:
   next: Str = ""     # the slot of the places' chain, when the loop goes on after a match
   i: Str = ""        # the loop's counter
   deep: Int = 0
+  wide: Str = ""     # texts by their first or last bytes: the slot of kind with how many
 
 # Loop e over list (a slot), from place i to n: starts at the first match when there's an index.
 fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
@@ -3027,9 +3028,15 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
   let body=e.c[e.c.len-1]
   let pair=part.len==6
   let test=copy_path(body.c[val(part[0])].c[0])
+  let edge=part.len==5
   let side=val(part[1])
   var x=copy_path(test)
-  if pair: x=copy_path(test.c[0].c[side])
+  if edge:
+    if test.k!="call" or test.c.len!=2: return h
+    x=copy_path(test.c[1])
+    if x.k=="arg" and x.c.len==1: x=copy_path(test.c[1].c[0])
+    if x.k!="name": return h
+  elif pair: x=copy_path(test.c[0].c[side])
   else: x=copy_path(test.c[side])
   let t=typ(g,b,xs)
   if not t.startswith("["): return h
@@ -3041,7 +3048,9 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
     kt=g.items[g.rec[kt]].c[h.at].ty+""
   h.kind=key_kind(kt)
   if h.kind<0 or typ(g,b,x)!=kt: return h
-  if part[2]=="1" and (changes(body,root(x)) or replaced(body,e.n)): return h
+  let chain=part[2]=="1" or edge
+  if edge and h.kind!=1: return h
+  if chain and (changes(body,root(x)) or replaced(body,e.n)): return h
   var also:[N]=[]
   if pair:
     # (both values are read before the first test: only names and their fields, which can't fail)
@@ -3055,13 +3064,20 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
     h.at+=to*65536
     h.kind=3
     also.push(copy_path(y))
-  h.k=index_for(&b,list,part[3]+("&"+part[5] if pair else ""))
+  h.k=index_for(&b,list,part[3]+("&"+part[5] if pair else " "+part[4] if edge else ""))
   if h.k<0: return h
   let plain=newlabel(&b)
   let at=b.index[h.k].at+""
-  if part[2]=="1":
+  if chain:
     h.next=tmp(&b)
     b.code+=" movq $0,{h.next}\n"
+  if edge:
+    # (an index made after this search goes by as many bytes as this key has, 32 at most)
+    h.wide=tmp(&b)
+    let most=newlabel(&b)
+    let some=newlabel(&b)
+    let now=argval(g,&b,x)
+    b.code+=" mov {now},%rcx\n mov 8(%rcx),%rax\n cmp $32,%rax\n jle {most}\n mov $32,%rax\n{most}:\n cmp $0,%rax\n jne {some}\n mov $1,%rax\n{some}:\n shl $3,%rax\n add ${4 if part[4]=="startswith" else 5},%rax\n mov %rax,{h.wide}\n"
   b.code+=" cmpq $0,{at}\n je {plain}\n cmpq $0,{n}\n je {plain}\n"
   let known=b.seen.len
   var key=argval(g,&b,x)
@@ -3069,14 +3085,17 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
     let more=argval(g,&b,also[0])
     b.code+=" mov {key},%rax\n movabs $6364136223846793005,%rcx\n imul %rcx,%rax\n mov {more},%rcx\n add %rcx,%rax\n"
     key=save(&b)
-  call(&b,"Vdxwhere",[at,key,"$"+strint(h.kind)])
+  if edge:
+    call(&b,"Vdxwhereedge",[at,key])
+    b.code+=" cmp $0,%rax\n jl {plain}\n"
+  else: call(&b,"Vdxwhere",[at,key,"$"+strint(h.kind)])
   b.code+=" mov %rax,{i}\n"
   if h.next!="": b.code+=" mov {at},%rcx\n mov 8(%rcx),%rax\n mov %rax,{h.next}\n"
   forget(&b,known)
   b.code+="{plain}:\n"
   h.i=i+""
   h.deep=b.deep
-  b.hunts.push(Hunt(h.k,h.kind,h.w,h.at,"",i+"",b.deep))
+  b.hunts.push(Hunt(h.k,h.kind,h.w,h.at,"",i+"",b.deep,h.wide+""))
   return h
 
 # The step of such a loop: to the next match.
@@ -3089,7 +3108,7 @@ fn hunt_end(var b:B,h:Hunt):
   if h.k<0: return
   let done=newlabel(&b)
   b.code+=" cmpq $0,{b.index[h.k].at}\n jne {done}\n mov {h.i},%rax\n"
-  searched(&b,h.k,h.w,h.at,h.kind)
+  searched(&b,h.k,h.w,h.at,h.kind,h.wide)
   b.code+="{done}:\n"
 
 fn loopstmt(g:Info,var b:B,e:N):
@@ -3109,7 +3128,7 @@ fn loopstmt(g:Info,var b:B,e:N):
         if x.list==slot: mine=true
       if mine: continue
       # (as the C runtime's vu_lix: a scan of 24 times the list, 6 for texts, pays for the index)
-      for k in 0..(2 if of in g.rec else 1):
+      for k in 0..(2 if of in g.rec or of=="Str" else 1):
         let x=Index(slot+"",tmp(&b),tmp(&b),tmp(&b),"?",b.deep)
         let few=newlabel(&b)
         let all=newlabel(&b)

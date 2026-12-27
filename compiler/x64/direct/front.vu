@@ -47,7 +47,7 @@ fn searches(g: G, n: Node, var look: {Int: Str}):
       var lp = copy_node(n)
       if n.k == "each" and lix_each_match(n).ok: lp = lix_each_range(n, -1)
       let m = lix_index_match(lp)
-      if m.ok and m.edge == "":
+      if m.ok:
         let own = n.kids[n.kids.len - 1]
         let body = lp.kids[2]
         var test = copy_node(body.kids[body.kids.len - 1].kids[0])
@@ -56,6 +56,7 @@ fn searches(g: G, n: Node, var look: {Int: Str}):
           also = " {0 if test.kids[1].kids[0].id == m.second[0].id else 1} " + m.column2
           test = copy_node(test.kids[0])
         let side = 0 if test.kids[0].id == m.x.id else 1
+        if m.edge != "": also = " " + m.edge
         shape = "{own.kids.len - 1} {side} {1 if m.many else 0} " + m.column + also
     if names.len > 0 or shape != "": look[n.id] = join(names, ",") + "|" + shape
   for kid in n.kids: searches(g, kid, &look)
