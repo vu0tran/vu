@@ -7,6 +7,12 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## packaging/release.sh makes the seed's C again
+
+A dry run of the release before 0.5.0's tag stopped on both Linux machines: "compiler/vuc.vu doesn't make the seed's C". compiler/build.sh
+makes the seed with `VU_MEMO=off` and four kinds of parallel loops off, and the release script built the compiler without them. It sets
+the same now. Nobody had made a release since those came in, so nothing had shown it.
+
 ## vu speedup: inputs that never finish, tuples of a fixed length
 
 Found by following vulang.org's own advice on a package from PyPI (`polyline`, `encode(coordinates, precision)`).
