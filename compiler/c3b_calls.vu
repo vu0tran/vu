@@ -939,6 +939,45 @@ fn rgn_root(g: G, t: Str, lv: Str) -> Str:
   if tkind(g, t) == "opt": return lv + ""
   return "&" + lv
 
+# Whether arguments i and j of call e are different fields of one struct variable (&shop.shelf and shop.ledger),
+# so that changing one can't touch the other: both are the same variable's plain fields, or fields of
+# those, and the paths part at some step (shop.shelf and shop.shelf.rows don't). Structs hold their fields in
+# place, so the two are separate memory, as two variables are. Anything else (an index, a map's key, an
+# optional, .value of a Shared, a closure's captures, the function value called: -1) isn't apart.
+fn args_apart(g: G, e: Node, i: Int, j: Int) -> Bool:
+  if i < 0 or j < 0 or i == j: return false
+  let a = plain_fields(g, e.kids[i + 1].kids[0])
+  let b = plain_fields(g, e.kids[j + 1].kids[0])
+  if a.len < 2 or b.len < 2 or a[0] != b[0]: return false
+  for k in 1..min(a.len, b.len):
+    if a[k] != b[k]: return true
+  return false
+
+# The variable and the fields place e (or &e) names, ["shop", "shelf", "rows"], when every step is a field
+# of a struct; else [].
+fn plain_fields(g: G, e: Node) -> [Str]:
+  var out: [Str] = []
+  if e.k == "ref" and e.kids.len == 1: pf_walk(g, e.kids[0], &out)
+  else: pf_walk(g, e, &out)
+  return out
+
+# (plain_fields: adds e's steps to out and gives e's type; "" with out emptied when a step is no plain field)
+fn pf_walk(g: G, e: Node, var out: [Str]) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    out.push(e.name + "")
+    return g.vars[v].ty + ""
+  if e.k == "field" and e.op == "" and e.kids.len == 1:
+    let t = pf_walk(g, e.kids[0], &out)
+    if t != "" and tkind(g, t) == "struct":
+      let ft = struct_field(g, t, e.name)
+      if ft != "":
+        out.push(e.name + "")
+        return ft
+  out.truncate(0)
+  return ""
+
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
   # consume(items, items.len) works); to keep that order in C, such calls evaluate every argument
@@ -1242,10 +1281,10 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
     if vr_moved(g, roots): pre[vr_at[q]] = pre[vr_at[q]].replace(vr_mark(a), vr_plain(a))
   for i in 0..root_v.len:
     if root_mut[i]:
-      var count = 0
-      for r in root_v:
-        if r == root_v[i]: count += 1
-      if count > 1:
+      var clash = false
+      for q in 0..root_v.len:
+        if q != i and root_v[q] == root_v[i] and not args_apart(g, e, ref_arg[i], ref_arg[q]): clash = true
+      if clash:
         err(g, root_line[i], "'" + g.vars[root_v[i]].name + "' is passed with '&' and also in another argument of the same call; a 'var' argument needs exclusive access (x.f() passes &x when f changes its first parameter)")
   # An argument passed by reference points into its variable while the remaining arguments are
   # evaluated, so none of them may change that variable (e.g. show(xs[0], grow(&xs))).
@@ -1256,7 +1295,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
     if g.vars[v].state != "no":
       err(g, aline, "'" + g.vars[v].name + "' is borrowed by one argument of this call and moved by another")
     for j in 1..e.kids.len:
-      if j != ref_arg[i] + 1:
+      # (&p.a beside p.b: a field path has no expression in it that could change anything else)
+      if j != ref_arg[i] + 1 and not (e.kids[j].kids[0].k == "ref" and args_apart(g, e, ref_arg[i], j - 1)):
         var roots: {Int: Bool} = {}
         mutated_roots(&g, e.kids[j].kids[0], &roots)
         if v in roots:

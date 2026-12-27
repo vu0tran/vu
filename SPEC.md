@@ -308,8 +308,14 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   A `Str` variable that is used again (later, elsewhere in the same statement, or in a `while`
   condition, which runs again) is copied instead of moved. The move happens after the other arguments are evaluated, so
   `consume(items, items.len)` works; borrowing the same variable in another argument is an
-  error. `own` is only special before a parameter name. `swap(&a, &b)` exchanges two owned
+  error (except different fields of a struct: see the next point). `own` is only special before a parameter name. `swap(&a, &b)` exchanges two owned
   values of the same type without copying either.
+- **Two fields in one call.** What `&` marks can't be reached through another argument of the same
+  call. Different fields of one struct can't meet, so `restock(&shop.shelf, shop.ledger)` and
+  `trade(&shop.shelf, &shop.ledger)` are fine, as are fields of fields (`&d.p.a, d.q.a`) and a
+  tuple's elements. `f(&shop.shelf, shop.shelf.rows)` and `f(&shop, shop.ledger)` are errors: one
+  holds the other. So is any path with an index, a map's key or a Shared's `.value` beside a `&` of
+  the same variable, and `swap(&p.a, &p.b)`.
 - **Const parameters.** A `Str` parameter declared `const` takes only text written into the
   program: a string literal (without `{...}`), literals joined with `+`, or the caller's own
   `const` parameter. Text built at run time doesn't compile there, so an API can make injection
@@ -620,7 +626,7 @@ xs.largest(fn(a, b) => a > b)   # generic functions infer from the receiver
   values have only their built-in methods.
 - The receiver is passed exactly as the first argument would be: borrowed, `&x` for a `var`
   parameter (so it must be a variable, field or list element, and every rule about `&` applies:
-  not while it's borrowed, not twice in one call, not inside an index), or moved for `own`.
+  not while it's borrowed, not twice in one call unless as different fields, not inside an index), or moved for `own`.
   A failing method is handled like any failing call (`x.f()?`, `else`, `match`).
 
 ## Operators
