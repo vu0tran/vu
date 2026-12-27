@@ -19,6 +19,44 @@ no list, a set asked only for its size is counted, and a loop that looks for one
 - Attack rounds: 580 random programs against stock vuc, none different. The first byte-skipping version was up to
   15 times slower on short fields; timing every length found it, and it was redone.
 - Not run: a Mac, the full gate. Details: `compiler/x64/direct/RESULTS.md`.
+## CI: a pull request runs less, the scheduled gate everything
+
+A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
+account's 20 runners, and any file under `compiler/` asked for all of it.
+
+- **The direct backend alone (`compiler/x64/`) runs no gate suite and no `ci` group**: none of them builds it.
+  `direct-arm.yml` tests it, on every pull request that touches it and now on Linux x86-64 too.
+- **A change to the compiler's Vu source** leaves `run_split.sh`, `run_differential.sh`, `run_mt.sh` and
+  `run_wasm.sh` to the scheduled run on main (`gate_plan.py --light`), and runs only the targeted tests whose C or
+  error it changes (`tools/changed_tests.py`). The runtime (`compiler/rt/`) keeps the last two. macOS runs only
+  `core` unless hand-written C, a shell script or a workflow changed. The plan for #261, tried by hand: 8 parts of
+  10 minutes for 16 of 14, 223 of 2,831 targeted tests.
+- **What this gives up**: a failure only those suites find shows after the merge, in the run that starts within two
+  hours of it. A smaller run leaves `gate-light-TREE`, never `gate-passed-TREE`, so that run always takes place, and
+  the next one doesn't stop it. `gh workflow run gate.yml --ref BRANCH` runs every suite before a merge.
+- Test 6749 took 15.3 s, near its 60 s limit on a busy runner (it timed out once): it makes the same texts 16
+  bytes at a time, 1.2 s. A `ci` job stops after 60 minutes: a macOS one was stuck for 99.
+## Real programs as the measure (bench/apps)
+
+The small benchmarks said the optimizations of #252 and #258 made programs faster, and for joins, sorts and big
+maps they do. `bench/apps/apps.py` asks the same of real programs: the HTTP servers, the Redis server, jq,
+shellcheck and grep, each built by two compilers from the same source and put under the same load, taking turns.
+Running one compiler under two names shows its error: within 0.6% but for grep (4%) and one hello server (1.2%).
+
+Before #252 against #258 on Graviton4, processor time, 9 rounds: jq 12% less, on three filters; grep 10% less, of
+which its own error is 4%; Redis, shellcheck and the servers' usual ways within 1%, but **the server that parses
+JSON into a tree 3.9% more**. Both causes, found by putting the old C of one function at a time into the new:
+
+- A loop comparing two texts (`while j < name.len and lower(buf[i + j]) == name[j]`) had a wide scan since #252,
+  whose bound was computed before the loop. As the inner loop of a search it nearly always stops at its first
+  byte, so the arithmetic cost more than the passes: 2.4% of a request. The bound is now computed at the
+  third pass. Test 7395: every length to 70, offset and stopping place, against a Python model.
+- #258's test for a big block, written out in `vu_salloc` and the buffers' grow functions, which are inlined wherever strings are
+  made: 1.8%. It's in two functions of its own now, with the call of malloc or realloc.
+
+With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
+filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
+error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
 
 ## Big maps and big blocks: fewer waits on memory
 
