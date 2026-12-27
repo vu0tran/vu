@@ -243,7 +243,7 @@ class Gen:
             if p: return self.r.choice([p, p, f"{p}[0..min(2, {p}.len)]", p + ' + ""'])
         k = self.r.random()
         if k < .3: return self.r.choice(['""', '"a"', '"b"', '"s1"'])
-        return '"' + "{" + self.int(0) + "}" + self.r.choice(["", "x", "-{" + (self.place("Str") or "1") + "}"]) + '"'
+        return '"' + "{" + self.int(0) + self.r.choice(["", "", "", ":>5", ":<4", ":04", ":^6"]) + "}" + self.r.choice(["", "x", "-{" + (self.place("Str") or "1") + "}"]) + '"'
 
     def row(self):
         if self.known and self.r.random() < .4:
@@ -297,6 +297,7 @@ class Gen:
         self.idx = old
         if not ps: return []
         p, v = r.choice(ps), f"{call}(&{j}, {self.value('Str' if call == 'sx' else 'Int')})"
+        if call == "sx" and r.random() < .4: v = '"{nx(&' + f"{j}, {self.int(0)})" + r.choice(["", ":>4", ":<5", ":03"]) + '}"'
         if t == "Row": do = f"{p} = Row({v}, {j})"
         elif t == "[Int]": do = f"{p}.push({v})"
         else: do = f"{p} {r.choice(['=', '+='])} {v}" + (" & 1023" if t == "Int" and r.random() < .5 else "")
