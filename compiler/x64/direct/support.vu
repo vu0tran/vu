@@ -357,6 +357,44 @@ fn dxfindbyte(s,c,from: Int) -> Int:
     i += 1
   return -1
 
+# The cache of a function that calls itself (memoized in emit.vu), for one call from outside: {entries, calls,
+# hits, the block to free}, 8192 entries of three keys, the result and 1. It's made at the 64th call and given
+# up when fewer than one call in 16 finds its result. dxmemofind: 0 when there is none, the entry the keys go to,
+# or that plus 1 when it holds their result.
+fn dxmemofind(c,x,y,z: Int) -> Int:
+  let calls = dxload(c,1)+1
+  dxstore(c,1,calls)
+  let a = dxload(c,0)
+  if a == 0:
+    if calls == 64:
+      let made = dxnew(40960)
+      dxstore(c,0,made)
+      dxstore(c,3,made)
+    return 0
+  if calls & 16383 == 0 and dxload(c,2) * 16 < calls:
+    dxstore(c,0,0)
+    return 0
+  var h = (x *% 6364136223846793005 +% y) *% 6364136223846793005 +% z
+  h = (h ^ (h >>> 32)) *% 6364136223846793005
+  let e = a + ((h >>> 45) & 8191) * 40
+  if dxload(e,4) == 1 and dxload(e,0) == x and dxload(e,1) == y and dxload(e,2) == z:
+    dxstore(c,2,dxload(c,2)+1)
+    return e+1
+  return e
+
+fn dxmemoput(e,x,y,z,r: Int):
+  dxstore(e,0,x)
+  dxstore(e,1,y)
+  dxstore(e,2,z)
+  dxstore(e,3,r)
+  dxstore(e,4,1)
+
+fn dxmemonew() -> Int: return dxnew(4)
+
+fn dxmemofree(c: Int):
+  if dxload(c,3) != 0: dxfree(dxload(c,3),327680)
+  dxfree(c,32)
+
 # Field at of the n structs that a points to, side by side.
 fn dxgather(a,n,at: Int) -> Int:
   let out = dxnew(n)

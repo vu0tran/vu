@@ -205,6 +205,8 @@ fn classify(var v: Vars, var x: Ins):
 
 fn pass_(): return
 
+fn val_of(s: Str) -> Int: return int(s[1..s.len]) else 0
+
 # How many arguments the prelude's functions read, for the calls emit.vu writes without a count.
 fn arity(name: Str) -> Int:
   if name in ["dxsmall", "dxstrnew", "dxdup", "dxmutable", "dxdropstr", "Vdxstrclone", "Vdxown"]: return 1
@@ -1024,9 +1026,14 @@ fn floats_of(code: [Ins], v: Vars, depth: [Int], taken: {Str: Bool}) -> [Bool]:
 
 fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var code: [Ins] = []
+  var blocks_at: {Str: Int} = {}
   for line in text.split("\n"):
     var x = parse_line(line)
     if x.op == "ret" and not status: x.a = "$1"
+    if x.op == "frame":
+      # (frame $words,slot: the slot is the first of that many words side by side)
+      blocks_at[x.b] = val_of(x.a)
+      continue
     if not x.dead: code.push(x)
   var v = Vars()
   for i in 0..code.len:
@@ -1173,8 +1180,9 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var nslots = 0
   for i in NREG..nv:
     if v.names[i - NREG] in taken:
-      place[i] = nslots
-      nslots += 1
+      # (words above the first are at higher addresses, so nearer to rbp)
+      nslots += blocks_at.get(v.names[i - NREG], 1)
+      place[i] = nslots - 1
   let shared = nslots
   var mark: [Int] = []
   for x in spilled:

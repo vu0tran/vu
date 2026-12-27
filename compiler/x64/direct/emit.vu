@@ -110,6 +110,12 @@ type Once:
   known, value: Str
   each: Bool     # the value is for one pass
 
+# A byte counted in a text that a loop only appends to: how much of the text was seen, and the count. Slots.
+type Tally:
+  name: Str
+  byte: Int
+  seen, count: Str
+
 type B:
   tuples: [Str] = []  # what `let (a, b) = f()` takes apart, made for it: its parts are a's and b's own
   code: Str = ""
@@ -136,6 +142,7 @@ type B:
   index: [Index] = []   # of the loops around this code
   hunts: [Hunt] = []    # the searches among those loops
   from: Str = ""        # the slot with where the piece being cut out starts (onepiece)
+  tally: [Tally] = []   # the counts kept from pass to pass (tallies)
   once: [Once] = []     # the pure calls they repeat
   fresh: [Str] = []     # of those, what the loop about to be written must forget at the start of each pass
   leak: Bool = false  # drops nothing (see Info.scratch)
@@ -583,7 +590,12 @@ fn element(g:Info,var b:B,e:N):
     let data=hit2(b,key+".*",key+".rowdata")
     expr(g,&b,e.c[1])
     let at=path(g,b,e.c[1],false)
-    if e.o!="u" and (at=="" or not (key+"|"+at in b.safe)): b.code+=" cmp {b.locals[m].len if len=="" else len},%rax\n jae .Lbounds\n"
+    var sure=e.o=="u" or (at!="" and key+"|"+at in b.safe)
+    if b.locals[m].len.startswith("$"):
+      # (a list in the frame, framed: as long as it was made)
+      let sp=span_of(g,b,e.c[1],false)
+      if sp.lo>=0 and sp.hi<val(b.locals[m].len[1..b.locals[m].len.len]): sure=true
+    if not sure: b.code+=" cmp {b.locals[m].len if len=="" else len},%rax\n jae .Lbounds\n"
     b.code+=" mov {b.locals[m].data if data=="" else data},%rcx\n"
     return
   let ready=key!="" and hit2(b,key+".len",key+".row")!="" and hit2(b,key+".*",key+".rowdata")!="" and not impure(e.c[1])
@@ -2621,6 +2633,16 @@ fn refs(g:Info,var b:B,e:N):
       reload(&b,mirrored(b,e.c[i].c[0].c[0]))
 
 fn invoke(g:Info,var b:B,e:N):
+  if b.tally.len>0 and byte_counted(e)>=0:
+    let byte=byte_counted(e)
+    for k in 0..b.tally.len:
+      if b.tally[k].name!=e.c[0].c[0].n or b.tally[k].byte!=byte: continue
+      let x=Tally("",0,b.tally[k].seen+"",b.tally[k].count+"")
+      let str=argval(g,&b,e.c[0].c[0])
+      let some=newlabel(&b)
+      let len=tmp(&b)
+      b.code+=" mov {str},%rcx\n mov 8(%rcx),%rax\n mov %rax,{len}\n cmp {x.seen},%rax\n je {some}\n mov (%rcx),%rdi\n add {x.seen},%rdi\n mov %rax,%rsi\n sub {x.seen},%rsi\n mov ${byte},%edx\n call vu_count_byte,3\n add %rax,{x.count}\n mov {len},%rax\n mov %rax,{x.seen}\n{some}:\n mov {x.count},%rax\n"
+      return
   if e.look.startswith("@"):
     # (a call this loop repeats: the first one leaves its value for the others)
     let id=val(e.look[1..e.look.len])
@@ -2961,8 +2983,15 @@ fn invoke1(g:Info,var b:B,e:N):
         else: missed(&b,h,"sort "+e.c[i].n)
       if cmp=="":
         if not (t in ["[Str]","[Float]","[Int]","[Byte]","[Bool]"]): missed(&b,h,"sort of "+t)
-        cmp = "$.Lstrlt" if t=="[Str]" else "$.Lfloatlt" if t=="[Float]" else "$.Lintlt"
-      call(&b,"Vdxsort",[x,cmp,back])
+        cmp = "$.Lstrlt" if t=="[Str]" else ""
+      if cmp=="":
+        # (numbers: the runtime's radix sort. Bytes and Bools have a word each here too)
+        b.code+=" mov {x},%rcx\n mov (%rcx),%rax\n"
+        let data=save(&b)
+        b.code+=" mov {x},%rcx\n mov 8(%rcx),%rax\n"
+        let len=save(&b)
+        call(&b,"vu_sort_f64" if t=="[Float]" else "vu_sort_i64",[data,len,back])
+      else: call(&b,"Vdxsort",[x,cmp,back])
     elif n=="swap":
       b.code += " mov {x},%rax\n mov {y},%rcx\n mov {z},%rdx\n cmp 8(%rax),%rcx\n jae .Lbounds\n cmp 8(%rax),%rdx\n jae .Lbounds\n mov (%rax),%rax\n lea (%rax,%rcx,8),%rdi\n lea (%rax,%rdx,8),%rsi\n call dxswap\n"
     elif n=="split" or n=="chars":
@@ -3312,7 +3341,10 @@ fn loopstmt(g:Info,var b:B,e:N):
       if y.each: fresh.push(y.known+"")
       b.once.push(y)
   b.fresh=fresh
+  let had_tally=b.tally.len
+  tallies(&b,e)
   loop1(g,&b,e)
+  while b.tally.len>had_tally: b.tally.pop()
   while b.once.len>calls: b.once.pop()
   while b.index.len>had:
     let x=b.index.pop()
@@ -3460,6 +3492,38 @@ fn while_skips(g:Info,var b:B,e:N,begin,end:Str):
   let stop=skip_stop(&b,slot,"")
   b.code+="{begin}:\n"
   skip_to(g,&b,test,slot,stop,n,"")
+
+# The byte that e, `s.count("x")`, counts in a variable's text; -1 if e is anything else.
+fn byte_counted(e:N)->Int:
+  if e.k!="call" or e.c.len!=2 or e.c[0].k!="field" or e.c[0].n!="count" or e.c[0].c[0].k!="name": return -1
+  if e.c[1].k!="arg" or not istext(e.c[1].c[0]): return -1
+  let t=textbytes(e.c[1].c[0])
+  return int(t[0]) if t.len==1 else -1
+
+# for i in a..b: .. s += x .. n += s.count(",") ..: only what was appended is counted. As delta_enter in
+# c4_stmt.vu: the count is the whole right side of a statement of the body, and the only other statements that
+# mention s append to it.
+fn tallies(var b:B,e:N):
+  if e.k!="range" or b.trusted or e.o!="" or e.c[2].k!="block": return
+  let body=copy_path(e.c[2])
+  for st in body.c:
+    if (st.k!="assign" and st.k!="let") or st.c.len==0: continue
+    let byte=byte_counted(st.c[st.c.len-1])
+    if byte<0: continue
+    let name=st.c[st.c.len-1].c[0].c[0].n+""
+    let at=lookup(b,name)
+    if name==e.n or at<0 or b.locals[at].ref or b.locals[at].ty!="Str": continue
+    var appends=false
+    var ok=count_uses(st,name)==1 and st.n!=name
+    for x in body.c:
+      if x.id==st.id or count_uses(x,name)==0: continue
+      if x.k=="assign" and x.o=="+=" and x.c[0].k=="name" and x.c[0].n==name and count_uses(x.c[1],name)==0: appends=true
+      else: ok=false
+    if not ok or not appends: continue
+    let t=Tally(name,byte,tmp(&b),tmp(&b))
+    b.code+=" movq $0,{t.seen}\n movq $0,{t.count}\n"
+    b.tally.push(t)
+    return
 
 fn loop1(g:Info,var b:B,e:N):
   var again:[Str]=[]
@@ -3834,6 +3898,56 @@ fn distinct(g:Info,var b:B,e:N,i:Int)->Bool:
   kill(&b,path(g,b,to.c[0],true),false)
   return true
 
+# Whether e uses the list called name only through its elements and length: nothing keeps it, changes how long
+# it is or hands it on. structs: its elements are structs, of which only fields are read and written.
+fn by_items(e:N,name:Str,structs:Bool)->Bool:
+  if (e.k=="lambda" or e.k=="spawn" or e.o=="par") and uses(e,name): return false
+  if e.k=="field" and e.n=="len" and e.c[0].k=="name" and e.c[0].n==name: return true
+  if structs and e.k=="field" and e.c[0].k=="index" and e.c[0].c[0].k=="name" and e.c[0].c[0].n==name: return by_items(e.c[0].c[1],name,structs)
+  if not structs and e.k=="index" and e.c[0].k=="name" and e.c[0].n==name: return by_items(e.c[1],name,structs)
+  if not structs and e.k=="each" and e.o=="" and e.n!=name and e.c[0].k=="name" and e.c[0].n==name: return by_items(e.c[1],name,structs)
+  if (e.k=="name" or e.k=="let" or e.k=="each" or e.k=="range" or e.k=="lets") and e.n==name: return false
+  if e.k!="field" and e.k!="name" and e.n==name: return false
+  for x in e.c:
+    if not by_items(x,name,structs): return false
+  return true
+
+# let w = [x] * 8, statement i of block e, when w never leaves the block: it's in the function's frame, its length
+# is a constant and nothing is allocated. (64 words at most)
+fn framed(g:Info,var b:B,e:N,i:Int)->Bool:
+  let x=e.c[i]
+  if b.trusted or x.k!="let" or x.o!="" or x.c.len!=1 or x.c[0].k!="bin" or x.c[0].o!="*": return false
+  let of=x.c[0].c[0]
+  let many=x.c[0].c[1]
+  if of.k!="list" or of.c.len!=1 or many.k!="int" or many.num<1 or many.num>64: return false
+  let t=typ(g,b,x.c[0])
+  let w=width(g,t)
+  let words=many.num*max(w,1)
+  if words>64 or (w==0 and not (t in ["[Int]","[Float]","[Bool]","[Byte]"])): return false
+  if w>0 and (of.c[0].k!="call" or of.c[0].c.len!=w+1 or not plain(g,t[1..t.len-1])): return false
+  if w>0:
+    for j in 1..w+1:
+      if of.c[0].c[j].k!="arg" or of.c[0].c[j].n!="": return false
+  for j in i+1..e.c.len:
+    if not by_items(e.c[j],x.n,w>0): return false
+  var vs:[Str]=[]
+  if w==0: vs.push(argval(g,&b,of.c[0]))
+  else:
+    for j in 1..w+1: vs.push(argval(g,&b,of.c[0].c[j].c[0]))
+  let frame=tmp(&b)
+  let head=tmp(&b)
+  let data=tmp(&b)
+  b.code+=" frame ${words+3},{frame}\n lea {frame},%rax\n mov %rax,{head}\n lea 24(%rax),%rcx\n mov %rcx,{data}\n mov %rcx,(%rax)\n movq ${many.num},8(%rax)\n movq ${many.num},16(%rax)\n"
+  for k in 0..vs.len:
+    b.code+=" mov {vs[k]},%rcx\n mov {data},%rdx\n"
+    for j in 0..many.num: b.code+=" mov %rcx,{8*(j*max(w,1)+k)}(%rdx)\n"
+  kill(&b,x.n,true)
+  var l=Local(x.n+"",head+"",t+"",false)
+  l.len="${many.num}"
+  l.data=data+""
+  b.locals.push(l)
+  return true
+
 fn stmt1(g:Info,var b:B,e:N):
   let k = e.k
   let depth = b.locals.len
@@ -3856,6 +3970,7 @@ fn stmt1(g:Info,var b:B,e:N):
           if name in outer or made.get(name,e.c.len)<=i: dead.push(name+"")
         swap(&b.dead,&dead)
       if (x.k=="each" or x.k=="range") and distinct(g,&b,e,i): continue
+      if framed(g,&b,e,i): continue
       if x.k=="let" and not x.a and x.c[0].k=="list":
         var taken=false
         for j in i+1..e.c.len:
@@ -6733,11 +6848,137 @@ fn main(fs:Fs) throws:
 # knows already becomes that. (A `seq` is made here: a call after lets of the arguments it's given.)
 fn simplify(var g:Info,own:Int):
   var id=0
+  let last=g.items.len
+  for i in own..last: memoized(&g,i)
   for i in own..g.items.len:
     if g.items[i].o=="extern": continue
     var e=copy_path(g.items[i])
     simpler(g,&e,&id)
     g.items[i]=e
+
+# Whether everything in e is plain arithmetic on names that `mine` doesn't hold back, reading elements and
+# lengths, and calls of f itself: what it gives depends on f's arguments alone. calls: those of f; many: one is
+# in a loop, so that it can be made several times.
+fn repeats(e:N,f:Str,params:{Str:Int},loop:Bool,var calls:[N],var many:Bool)->Bool:
+  if not (e.k in ["block","let","assign","if","while","range","return","break","continue","bin","un","name","int","bool","char","index","field","call","arg","ifexp","exprstmt","pass"]): return false
+  if e.k=="field" and e.n!="len": return false
+  if e.k=="range" and e.o!="": return false
+  if (e.k=="let" or e.k=="range") and e.n in params: return false
+  if e.k=="assign" and (e.c[0].k!="name" or e.c[0].n in params): return false
+  if e.k=="call":
+    if e.c[0].k!="name": return false
+    let h=e.c[0].n
+    if h!=f and h!="min" and h!="max" and h!="abs": return false
+    for i in 1..e.c.len:
+      if e.c[i].k!="arg" or e.c[i].n!="": return false
+      if not repeats(e.c[i],f,params,loop,&calls,&many): return false
+    if h==f:
+      calls.push(copy_path(e))
+      if loop: many=true
+    return true
+  for x in e.c:
+    if not repeats(x,f,params,loop or e.k=="while" or e.k=="range",&calls,&many): return false
+  return true
+
+fn recall(e:N,f,to:Str)->N:
+  var kids:[N]=[]
+  for x in e.c: kids.push(recall(x,f,to))
+  if e.k=="call" and e.c[0].k=="name" and e.c[0].n==f:
+    kids[0].n=to+""
+    kids.push(node("arg","","","",e,[node("name","memo__","","Int",e,[])]))
+  var x=copy_path(e)
+  x.c=kids
+  return x
+
+# A pure function that calls itself in several places with nearly the same numbers (fib(n - 1) + fib(n - 2), an
+# edit distance) meets the same arguments again and again: f becomes f__b, its body, which calls f__m, which
+# looks in a cache first, and f makes that cache and calls f__m. Texts and lists that are passed on as they are
+# aren't part of the key: the cache lasts for one call from outside. (as memo_auto and memo_inv_find in
+# c5_build.vu, for fewer functions)
+fn memoized(var g:Info,at:Int):
+  let f=copy_path(g.items[at])
+  if f.k!="fn" or f.o!="" or f.ns!="" or f.a or f.b or f.m!="" or f.n=="main" or not (f.ret in ["Int","Bool","Byte"]) or f.c.len!=2: return
+  let ps=f.c[0].c.len
+  if ps<1 or ps>5 or g.fun.get(f.n,-1)!=at or f.n in g.keep: return
+  var params:{Str:Int}={}
+  for i in 0..ps:
+    let p=f.c[0].c[i]
+    if p.a or p.b: return
+    params[p.n]=i
+  var calls:[N]=[]
+  var many=false
+  if not repeats(f.c[1],f.n,params,false,&calls,&many): return
+  if calls.len<(1 if many else 2): return
+  var keys:[Int]=[]
+  for i in 0..ps:
+    var same=true
+    for c in calls:
+      if c.c.len!=ps+1: return
+      let a=c.c[i+1].c[0]
+      if a.k!="name" or a.n!=f.c[0].c[i].n: same=false
+    if same: continue
+    if f.c[0].c[i].ty!="Int": return
+    keys.push(i)
+    # (n, n - 1, n - k: the steps that lead to the same place by several ways. Not a range cut in halves)
+    for c in calls:
+      let a=c.c[i+1].c[0]
+      let step=a.k=="bin" and (a.o=="+" or a.o=="-") and a.c[0].k=="name" and (a.c[1].k=="name" or a.c[1].k=="int")
+      if not step and a.k!="name" and a.k!="int": return
+  if keys.len<1 or keys.len>3: return
+  # what the three functions pass on
+  var pass_on:[N]=[]
+  for p in f.c[0].c: pass_on.push(node("arg","","","",f,[node("name",p.n,"",p.ty,f,[])]))
+  let memo=node("name","memo__","","Int",f,[])
+  var key:[N]=[]
+  for k in 0..3: key.push(node("name",f.c[0].c[keys[k]].n,"","Int",f,[]) if k<keys.len else node("int","","","Int",f,[]))
+  var params2=copy_path(f.c[0])
+  var p2=node("param","memo__","","",f,[])
+  p2.ty="Int"
+  params2.c.push(p2)
+  var body=copy_path(f)
+  body.n=f.n+"__b"
+  body.c=[copy_path(params2),recall(f.c[1],f.n,f.n+"__m")]
+  # f__m: let e = dxmemofind(memo__, keys); if e & 1 == 1: return dxload(e, 3) ...
+  let found=support_call("dxmemofind",[copy_path(memo),copy_path(key[0]),copy_path(key[1]),copy_path(key[2])],"Int",f)
+  let e=node("name","memo_e__","","Int",f,[])
+  let r=node("name","memo_r__","",f.ret,f,[])
+  var three=node("int","","","Int",f,[])
+  three.num=3
+  var one=node("int","","","Int",f,[])
+  one.num=1
+  let zero=node("int","","","Int",f,[])
+  let hit=node("bin","","==","Bool",f,[node("bin","","&","Int",f,[copy_path(e),copy_path(one)]),copy_path(one)])
+  let give=node("return","","","",f,[support_call("dxload",[node("bin","","-%","Int",f,[copy_path(e),copy_path(one)]),copy_path(three)],f.ret,f)])
+  var args_b:[N]=[node("name",f.n+"__b","","",f,[])]
+  for x in pass_on: args_b.push(copy_path(x))
+  args_b.push(node("arg","","","",f,[copy_path(memo)]))
+  var look=copy_path(f)
+  look.n=f.n+"__m"
+  let some=node("bin","","!=","Bool",f,[copy_path(e),copy_path(zero)])
+  let put=node("exprstmt","","","",f,[support_call("dxmemoput",[copy_path(e),copy_path(key[0]),copy_path(key[1]),copy_path(key[2]),copy_path(r)],"~void",f)])
+  look.c=[copy_path(params2),node("block","","","",f,[node("let","memo_e__","","",f,[found]),
+    node("if","","","",f,[hit,node("block","","","",f,[give])]),
+    node("let","memo_r__","","",f,[node("call","","",f.ret,f,args_b)]),
+    node("if","","","",f,[some,node("block","","","",f,[put])]),
+    node("return","","","",f,[copy_path(r)])])]
+  var args_m:[N]=[node("name",f.n+"__m","","",f,[])]
+  for x in pass_on: args_m.push(copy_path(x))
+  args_m.push(node("arg","","","",f,[copy_path(memo)]))
+  var outer=copy_path(f)
+  outer.c[1]=node("block","","","",f,[node("let","memo__","","",f,[support_call("dxmemonew",[],"Int",f)]),
+    node("let","memo_r__","","",f,[node("call","","",f.ret,f,args_m)]),
+    node("exprstmt","","","",f,[support_call("dxmemofree",[copy_path(memo)],"~void",f)]),
+    node("return","","","",f,[copy_path(r)])])
+  g.items[at]=outer
+  g.fun[look.n]=g.items.len
+  g.items.push(look)
+  g.fun[body.n]=g.items.len
+  g.items.push(body)
+
+fn support_call(name:Str,args:[N],t:Str,e:N)->N:
+  var kids:[N]=[node("name",name,"","",e,[])]
+  for a in args: kids.push(node("arg","","","",e,[copy_path(a)]))
+  return node("call","","",t,e,kids)
 
 fn simpler(g:Info,var e:N,var id:Int):
   for i in 0..e.c.len: simpler(g,&e.c[i],&id)
