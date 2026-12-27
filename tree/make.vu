@@ -118,7 +118,7 @@ fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
   claim.push(branch + "" if exists else commit + "")
   match sys.git(ffi, source, claim):
     ok(_): fine_so_far()
-    err(e): fail sys.first_line(e.replace("Preparing worktree", "").replace("fatal: ", ""))
+    err(e): fail reason(e)
   tick(os, &clock, "git worktree add")
   let tmp = path.join(path.dir(at), ".tree-{sys.own_pid(ffi)}-" + path.base(at))
   match build(ffi, fs, os, r, w, source, at, tmp, "" if exists else commit, &clock):
@@ -136,6 +136,13 @@ fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
       sys.ask(ffi, source, ["worktree", "remove", "--force", at])
       if branch != "" and not exists: sys.ask(ffi, source, ["update-ref", "-d", "refs/heads/" + branch, commit])
       fail e + " (nothing was left behind)"
+
+# Of all that git said, the line that says why it failed.
+fn reason(said: Str) -> Str:
+  for start in ["fatal: ", "error: "]:
+    for line in said.split("\n"):
+      if line.startswith(start): return line[start.len..]
+  return sys.first_line(said)
 
 fn source_of(ffi: Ffi, r: repo.Repo, w: Want) -> Str throws:
   if w.like != "":

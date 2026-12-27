@@ -27,7 +27,7 @@ jobs:
         if: matrix.disk
         run: |
           which mkfs.btrfs mkfs.xfs || { sudo apt-get update; sudo apt-get install -y btrfs-progs xfsprogs; }
-          for d in big:8G small:320M; do
+          for d in big:40G small:320M; do   # (they take only what is written)
             truncate -s "${d#*:}" "$RUNNER_TEMP/${d%:*}.img"
             mkfs.${{ matrix.disk }} "$RUNNER_TEMP/${d%:*}.img"
             sudo mkdir "/mnt/${d%:*}"

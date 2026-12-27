@@ -61,9 +61,12 @@ fn secret_asks() -> [Str]:
   for x in SECRET_ENDS: out.push("*" + x)
   return out
 
+# Whether it lies in an installed package or its output. What lies right in the top of such a folder is no part of a
+# package: target/.env is somebody's.
 fn in_packages(p: Str) -> Bool:
-  for part in p.split("/"):
-    if part in PACKAGES: return true
+  let parts = p.split("/")
+  for i, part in parts:
+    if i + 2 < parts.len and part in PACKAGES: return true
   return false
 
 # Folders only tools write, whatever the language.

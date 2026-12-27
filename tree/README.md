@@ -29,9 +29,11 @@ times: about 0.3 KB a file on APFS. Times are kept, so the first build does what
 
 - **Tracked files** as the commit has them. Unsaved changes in the source folder stay there, always.
 - **Ignored files** (node_modules, target, build, .venv ...) as clones.
-- **Not** files that git neither knows nor ignores: they are somebody's unsaved work. They are named in the output.
+- **Not** files that git neither knows nor ignores: they are somebody's unsaved work. They are named in the output, a
+  whole folder of them once: nothing in it is looked at, however large it is.
 - **Not** what may hold secrets (.env, *.pem, *.key, credentials.json ...), unless you say `--secrets`. Keys inside
-  installed packages are test data and do come along. This goes by names: a secret in a file called data.json is not
+  installed packages are test data and do come along, unless they lie right in the top folder (target/.env is yours).
+  This goes by names: a secret in a file called data.json is not
   recognized.
 - **Not** other worktrees inside the folder, nor checkouts of other repositories that point elsewhere: used from a
   second place, git would change the first one's index. Submodules stay empty, as with `git worktree add`.
@@ -103,7 +105,9 @@ rights and time stay; never in a folder where a process works), and what builds 
   ever and the rest is left out, or copied whole with `--copy`.
 - The clone isn't one moment in time. If an install runs in the source meanwhile, wait for it.
 - git 2.36 or later. The hook post-checkout isn't run. Windows isn't supported.
-- Linux has been written for but not tried.
+- On Linux files are cloned one at a time, so the first `tree new` is slower than on a Mac: 100,000 files took 4.2 s on
+  btrfs and 9 to 12 s on XFS (disk images on a CI machine). With a prepared clone it is 0.3 s on both. Tried on Ubuntu
+  24.04 only, by the tests in CI (btrfs, XFS, ext4); nobody has worked with it there yet.
 
 ## Building and testing
 

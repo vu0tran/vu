@@ -181,11 +181,12 @@ def new_other_commit():
 @test
 @clones
 def new_secrets():
-    r = repo(ignore='.env\n.env.*\nconfig/\nnode_modules/\n*.pem\n')
-    for n in ('.env', '.env.local', 'my.pem', 'config/.env', 'config/plain.txt', 'node_modules/tls/test.pem'): put(r / n, 'KEY=1')
+    r = repo(ignore='.env\n.env.*\nconfig/\nnode_modules/\ntarget/\n*.pem\n')
+    for n in ('.env', '.env.local', 'my.pem', 'config/.env', 'config/plain.txt', 'node_modules/tls/test.pem', 'target/.env', 'target/debug/out/test.pem'): put(r / n, 'KEY=1')
     o = tree(r, 'new', 'one'); w = r.parent / 'app-one'
     for n in ('.env', '.env.local', 'my.pem', 'config/.env'): assert not (w / n).exists() and n in o.stderr, n
     for n in ('config/plain.txt', 'node_modules/tls/test.pem'): assert (w / n).exists(), n
+    assert not (w / 'target/.env').exists() and 'target/.env' in o.stderr and (w / 'target/debug/out/test.pem').exists()
     w = new(r, 'two', '--secrets')
     for n in ('.env', '.env.local', 'my.pem', 'config/.env'): assert (w / n).exists(), n
     put(r / '.treeconfig', 'bring .env\n'); git(r, 'add', '-A'); git(r, 'commit', '-qm', 'c'); w = new(r, 'three'); assert (w / '.env').exists() and not (w / '.env.local').exists()
@@ -678,7 +679,7 @@ def done_deep_and_wide():
         for i in range(24): os.mkdir('n' * 200); os.chdir('n' * 200)  # longer than any system's paths
         Path('notes.txt').write_text('mine')
     finally: os.chdir(o)
-    out = tree(r, 'done', 'one', '--yes', ok=None); deep = subprocess.run('cd target; for i in $(seq 24); do cd n*; done; cat notes.txt', shell=True, cwd=w, capture_output=True, text=True).stdout if w.exists() else ''
+    out = tree(r, 'done', 'one', '--yes', ok=None); deep = subprocess.run([sys.executable, '-c', 'import os\nfor i in range(24): os.chdir("n" * 200)\nprint(open("notes.txt").read(), end="")'], cwd=w / 'target', capture_output=True, text=True).stdout if w.exists() else ''
     assert out.returncode and deep == 'mine' and "can't be read" in out.stdout, out.stdout + out.stderr
     subprocess.run(['rm', '-rf', 'target'], cwd=w); goes(r, 'one')
 
@@ -821,7 +822,7 @@ def main():
             import traceback
             failed += 1; print(f'FAILED  {t.__name__}: {traceback.format_exc(limit=-3)}', flush=True)
     print(f'{len(todo) - failed} of {len(todo)} passed')
-    for d, dirs, names in os.walk(TOP): [os.chmod(os.path.join(d, x), 0o700) for x in dirs if not os.path.islink(os.path.join(d, x))]
+    for d, dirs, names in os.walk(TOP): len(d) < 900 and [os.chmod(os.path.join(d, x), 0o700) for x in dirs if not os.path.islink(os.path.join(d, x))]
     if not failed: shutil.rmtree(TOP, ignore_errors=True)
     else: print(f'what they left is in {TOP}')
     sys.exit(bool(failed))
