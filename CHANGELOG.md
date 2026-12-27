@@ -79,6 +79,21 @@ On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. The
 bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
 that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
 
+## Compiler fix: colliding node ids
+
+- **Two checkers gave the same ids.** The struct-of-arrays rewrite checks and generates the program a
+  second time, and what it generates from keeps nodes, and ids, of the first time: a generic function
+  used with a split struct becomes an ordinary function with its instance's body. The second checker
+  numbered the nodes it makes from -1 again, so a generic instance's nodes could have the ids of that
+  body's, and whatever is kept by id (a type, a call's instance, where a list lives) was read for the
+  wrong node. A program failed to compile with an error at a line that moved with every
+  edit; `vu check` and debug builds, which don't rewrite, passed.
+- **It could be silent too**: of two functions of one shape, the second returned a list kept on the
+  stack for the first (`0 0 0` for `7 2 3`, `tests/targeted/7055`). `7054` is the first error in
+  20 lines.
+- The rewrite's own nodes had ranges (-2^40 and -2^41 down) that the parallel build's parts also use.
+  Now one count goes on through both checkers and the rewrite, always down.
+
 ## CI: what a run spent that wasn't tests
 
 A pull request that changed the compiler waited 38 minutes for CI when nothing went wrong (gate run

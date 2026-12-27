@@ -8415,19 +8415,25 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
-    var mono = soa_mono(g, items, &targs)
+    # (the rewritten program keeps the nodes, and so the ids, of this one, with the instances' bodies
+    # among them (soa_mono): the nodes made from here on, by the rewrite and by the second checker g2,
+    # get ids below every id g gave. Two nodes with one id are taken for each other wherever something
+    # is kept by id (a type, a call's instance, whether a list may live on the stack))
+    var low = g.synth
+    var mono = soa_mono(g, items, &targs, &low)
     # Splitting a record into parallel arrays would turn indexed queries back
     # into scans. Exclude only types with an emitted field lookup, after
     # specialization, and still honor forced layouts for comparisons.
     if soa_mode != "full" and soa_mode != "hotcold":
       for row, _ in g.lix_rows: targs.push(row + "")
     var items2: [Node] = []
-    if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
-    else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
+    if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode, &low)
+    else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode, &low)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
       var g2 = new_gen(ctx, &files2)
+      g2.synth = low
       g2.file_caps = copy_strs(g.file_caps)
       g2.rep_on = explain
       g2.workload_off = g.workload_off
@@ -8496,7 +8502,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
-    let mono = soa_mono(g, items, &targs)
+    var low = g.synth
+    let mono = soa_mono(g, items, &targs, &low)
     for row, _ in g.lix_rows: targs.push(row + "")
     if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
     else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
@@ -8535,7 +8542,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
 # name of its own (count_if_soa), and every call the first pass resolved to it calling that. targs
 # loses those instances' type arguments (they no longer rule the struct out). [] when there are none,
 # or when a call to one is in code that isn't an item (another instance's body): then nothing changes.
-fn soa_mono(g: G, items: [Node], var targs: [Str]) -> [Node]:
+# low: the smallest id so far, before and after.
+fn soa_mono(g: G, items: [Node], var targs: [Str], var low: Int) -> [Node]:
   var plain: [Str] = []
   var taken: {Str: Bool} = {}
   for it in items:
@@ -8572,7 +8580,7 @@ fn soa_mono(g: G, items: [Node], var targs: [Str]) -> [Node]:
     let ps = g.gfn_nodes[g.fn_inst[inst].tmpl].kids[0].kids
     if ps.len > 0 and ps[0].flag: firstvar[inst] = true
   var seen: {Int: Bool} = {}
-  for i in 0..out.len: soa_rewire(&out[i], g.gcache, rename, firstvar, &seen)
+  for i in 0..out.len: soa_rewire(&out[i], g.gcache, rename, firstvar, &seen, &low)
   for id, inst in g.gcache:
     if inst in rename and not (id in seen): return []
   var keep: [Str] = []
@@ -8611,7 +8619,7 @@ fn subst_words(t: Str, tps: [Str], args: [Str]) -> Str:
 
 # Calls the first pass resolved to a renamed instance call it by its new name.
 # (x.f(args), a method call, becomes f(x, args), or f(&x, args) when f's first parameter is var.)
-fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {Str: Bool}, var seen: {Int: Bool}):
+fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {Str: Bool}, var seen: {Int: Bool}, var low: Int):
   if n.k == "call" and n.id in gcache and n.kids.len > 0:
     let inst = gcache[n.id] + ""
     if inst in rename:
@@ -8624,15 +8632,16 @@ fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {St
         callee.k = "name"
         callee.name = rename[inst] + ""
         callee.kids = []
-        callee.id = -(1 << 41) - n.id * 4 - 1   # (new nodes get ids of their own: caches go by id)
+        low -= 3   # (new nodes get ids of their own: caches go by id)
+        callee.id = low
         var a0 = copy_node(n.kids[0])
         a0.k = "arg"
         a0.name = ""
         a0.kids = []
-        a0.id = -(1 << 41) - n.id * 4 - 2
+        a0.id = low + 1
         if inst in firstvar:
           var r = copy_node(recv)
-          r.id = -(1 << 41) - n.id * 4 - 3
+          r.id = low + 2
           r.k = "ref"
           r.op = "&"
           r.kids = [recv]
@@ -8642,7 +8651,7 @@ fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {St
         for i in 1..n.kids.len: kids.push(copy_node(n.kids[i]))
         n.kids = kids
         seen[n.id] = true
-  for i in 0..n.kids.len: soa_rewire(&n.kids[i], gcache, rename, firstvar, &seen)
+  for i in 0..n.kids.len: soa_rewire(&n.kids[i], gcache, rename, firstvar, &seen, &low)
 
 # Every generic instance's type arguments (the struct-of-arrays rewrite leaves out structs in them).
 fn inst_args(g: G) -> [Str]:
