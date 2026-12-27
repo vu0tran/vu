@@ -1,7 +1,7 @@
 """Plans CI's gate (.github/workflows/gate.yml): which suites a change needs, and how to split them into
 PARTS jobs of about the same length.
 
-  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--skip SUITE,...] [--json]
+  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--skip SUITE,...] [--json | --scope]
 
 Which suites (test-impact selection, conservative: anything it can't place runs everything):
   - documentation (*.md, LICENSE, NOTICE, docs/, attic/): no suite;
@@ -16,6 +16,7 @@ is busy: its processor seconds over the cores, or its own seconds if the gate ru
 must run alone, so it takes about  max(the loads added up, the largest floor) + the alone ones' seconds.
 A suite that can be sharded (SHARD=I/N) is cut into shards of about half a part; then, longest first,
 each unit goes to the part that would take least with it.
+--scope prints "all" when every suite (but the skipped) is needed, else "part" (gate_seen.py).
 Prints a summary, or with --json the matrix for GitHub Actions ({"include": [{"part", "suites"}...]}).
 """
 import json, math, os, re, subprocess, sys
@@ -111,12 +112,13 @@ def plan(selected, parts, t, alone=()):
     for s in selected:
         load, maxsh, fixed, floor = t.get(s, unknown)
         # (half a part each: with shards as long as a part, one that ran long made its part the last)
-        k = min(maxsh, max(1, math.ceil((load - fixed) / (target / 2)))) if maxsh > 1 else 1
+        # (a suite that takes long however idle its runner, its floor, is cut by that)
+        k = min(maxsh, max(1, math.ceil(max(load - fixed, 0 if fixed else floor) / (target / 2)))) if maxsh > 1 else 1
         if k == 1:
             units.append((load, floor, s in alone, s))
         else:
             for i in range(1, k + 1):
-                units.append(((load - fixed) / k + (fixed if i == 1 else 0), floor / k, False, f"{s}@{i}of{k}"))
+                units.append(((load - fixed) / k + (fixed if i == 1 else 0), floor / k, s in alone, f"{s}@{i}of{k}"))
     units.sort(key=lambda u: (-max(u[0], u[1]), u[3]))
     n = min(parts, len(units)) or 1
     bins = [{"load": 0.0, "floor": 0.0, "alone": 0.0, "units": []} for _ in range(n)]
@@ -162,6 +164,10 @@ def main():
     if "--skip" in a:
         # (suites run elsewhere: CI's gate leaves out run_arm64.sh, which ci.yml's ARM64 jobs cover)
         selected = set(selected) - set(a[a.index("--skip") + 1].split(","))
+    if "--scope" in a:
+        skip = set(a[a.index("--skip") + 1].split(",")) if "--skip" in a else set()
+        print("all" if set(selected) == set(suites) - skip else "part")
+        return
     bins = plan(sorted(selected), parts, t, alone_suites())
     if "--json" in a:
         inc = [{"part": i + 1, "suites": " ".join(b[1]), "est": int(b[0])} for i, b in enumerate(bins)]
