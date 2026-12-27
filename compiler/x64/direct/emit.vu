@@ -8,26 +8,57 @@ type N:
   fits: Bool = false   # the checker proved that the result fits in an Int
   look: Str = ""       # a loop that searches, or is a search of, a list (searches in front.vu)
 
-# Checked tree fields are emitted in exactly this order by front.vu.
+# A field of a node's line in the checked tree, which front.vu writes (tree_line there says what's what).
 fn dec(s: Str) -> Str:
-  if s.len == 0: return ""
-  return from_hex(s) else panic("bad hex")
+  if s.len == 0 or s[0] != '%': return s + ""
+  return from_hex(s[1..s.len]) else panic("bad hex")
 
 fn val(s: Str) -> Int:
   return int(s) else panic(s)
 
+# The bytes from i up to the next space or end of line; i is moved behind that.
+fn piece(src: Str, var i: Int) -> Str:
+  let from = i
+  while src[i] > ' ': i += 1
+  i += 1
+  return src[from..i - 1]
+
 fn parse(src: Str, var pos: Int) -> N:
-  let end = src.find("\n", pos)
-  let p = src[pos..end].split(" ")
-  pos = end + 1
-  var kids: [N] = []
-  let count = val(p[0])
+  let count = val(piece(src, &pos))
+  var n = N(piece(src, &pos) + "","","","","","","","","",val(piece(src, &pos)),0,0,-1,false,false,false,[])
+  n.id = val(piece(src, &pos))
+  var sure = false
+  while src[pos - 1] == ' ':
+    let c = src[pos]
+    pos += 1
+    let s = piece(src, &pos)
+    match c:
+      'n': n.n = dec(s)
+      'm': n.m = dec(s)
+      'o': n.o = dec(s)
+      'v': n.v = dec(s)
+      't': n.ty = dec(s)
+      'r': n.ret = dec(s)
+      'y': n.t = dec(s)
+      's': n.ns = dec(s)
+      'i': n.num = val(s)
+      'p': n.prec = val(s)
+      'B': n.big = true
+      'F': n.a = true
+      'G': n.b = true
+      'u':
+        n.fits = s == "1"
+        sure = s == "2"
+      'l': n.look = dec(s)
+      _: panic("a node's field {c}")
+  # (uindex: an element the front end knows is there. It's an index whose bounds aren't tested)
+  if n.k == "uindex" or (n.k == "index" and sure):
+    n.k = "index"
+    n.o = "u"
   for i in 0..count:
     let child = parse(src, &pos)
-    kids.push(child)
-  # (uindex: an element the front end knows is there. It's an index whose bounds aren't tested)
-  let sure = p[1] == "uindex" or (p[1] == "index" and p[17] == "2")
-  return N("index" if sure else p[1] + "",dec(p[4]),dec(p[5]),"u" if sure else dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids,p[17]=="1",dec(p[18]))
+    n.c.push(child)
+  return n
 
 type Info:
   items: [N] = []
@@ -6397,7 +6428,7 @@ fn by_value(e:N)->Bool:
 
 fn arm_values(a:N)->[Str]:
   var out:[Str]=[]
-  for x in a.ns.split(","): out.push(x+"" if x.find(":")>=0 else dec(x))
+  for x in a.ns.split(","): out.push(x+"" if x.find(":")>=0 else dec("%"+x))
   return out
 
 fn number(v,t:Str,e:N)->N:

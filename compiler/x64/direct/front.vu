@@ -30,17 +30,48 @@ fn searches(g: G, n: Node, var look: {Int: Str}):
     if names.len > 0 or shape != "": look[n.id] = join(names, ",") + "|" + shape
   for kid in n.kids: searches(g, kid, &look)
 
-# Output the checked tree in pre-order. The last number says what's proven of a node: 1, its result fits
-# in an Int; 2, its index is in range. After it, what searches found. Text fields are hex-encoded so any
-# byte string including newlines can be represented without quoting.
+# Output the checked tree in pre-order, a line for each node: how many nodes under it follow, its kind,
+# line and number, and then what it has of the rest, each behind a letter. (parse in emit.vu reads them.)
+#   n m o v   name, name2, op, v       t r   the type written there, a function's result
+#   y         the type the checker found   s   names, with commas between them
+#   i p       ival, prec                 B F G   big, flag, flag2
+#   u         what's proven: 1, its result fits in an Int; 2, its index is in range
+#   l         what searches found
 fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, var buf: Str):
-  let t = types.get(n.id, "")
-  # (the values an arm matches may have commas of their own: each in hex)
-  var names: [Str] = []
-  for x in n.names: names.push(x.hex() if n.op == "lit" else x + "")
-  let op = "par" if n.is_par and n.k == "range" else n.op + ""
-  buf += "{n.kids.len} {n.k} {n.line} {n.id} {n.name.hex()} {n.name2.hex()} {op.hex()} {n.v.hex()} {n.ty.hex()} {n.ret.hex()} {n.ival} {n.prec} {n.big} {n.flag} {n.flag2} {t.hex()} " + ",".join(names).hex() + " {sure.get(n.id, 0)} " + look.get(n.id, "").hex() + "\n"
+  buf += "{n.kids.len} {n.k} {n.line} {n.id}"
+  text(&buf, " n", n.name)
+  text(&buf, " m", n.name2)
+  if n.is_par and n.k == "range": buf += " opar"
+  else: text(&buf, " o", n.op)
+  text(&buf, " v", n.v)
+  text(&buf, " t", n.ty)
+  text(&buf, " r", n.ret)
+  text(&buf, " y", types.get(n.id, ""))
+  if n.names.len > 0:
+    # (the values an arm matches may have commas of their own: each in hex)
+    var names: [Str] = []
+    for x in n.names: names.push(x.hex() if n.op == "lit" else x + "")
+    text(&buf, " s", ",".join(names))
+  if n.ival != 0: buf += " i{n.ival}"
+  if n.prec != -1: buf += " p{n.prec}"
+  if n.big: buf += " B"
+  if n.flag: buf += " F"
+  if n.flag2: buf += " G"
+  let proven = sure.get(n.id, 0)
+  if proven != 0: buf += " u{proven}"
+  text(&buf, " l", look.get(n.id, ""))
+  buf += "\n"
   for kid in n.kids: tree_line(kid, types, sure, look, &buf)
+
+# A text as it is; in hex behind a % when it has a space, an end of a line or a % in it.
+fn text(var buf: Str, letter: Str, s: Str):
+  if s.len == 0: return
+  buf += letter
+  for i in 0..s.len:
+    if s[i] <= ' ' or s[i] == '%':
+      buf += "%" + s.hex()
+      return
+  buf += s
 
 fn check(fs: Fs, os: Os, ctx: Ctx, src: Str, split: Bool, how: Str, var items: [Node], var tables: [G]):
   var par_used = false
