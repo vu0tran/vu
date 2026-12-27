@@ -1,0 +1,63 @@
+# attack: filtered comprehensions over a list in a struct, with no type written: assigned to the field they read, in a let and a var, with an index, over a range, as maps and sets, nested, and one whose value changes a kept list (their loops become scans kept between calls, and the checker reads the type from the loop)
+# expect: output 876789823 1487 1487
+type Row:
+  a: Int
+  b: Str
+  on: Bool = true
+
+type Box:
+  rows: [Row] = []
+  other: [Row] = []
+  n: Int = 0
+
+type Shelf:
+  boxes: [Box] = []
+
+fn bump(var s: Box) -> Int:
+  s.n += 1
+  s.rows[s.n % s.rows.len].a += 1
+  return s.n
+
+fn without(var s: Box, i: Int):
+  if s.rows.len > 0: s.rows = [Row(r.a, r.b, r.on) for r in s.rows if r.a != i or not r.on]
+
+fn ids(s: Box, over: Int) -> Int:
+  let k = [r.a for r in s.rows if r.a > over]
+  var m = [r.b + "!" for r in s.rows if r.a == over]
+  m.push("end")
+  let whole = [r.a * 2 for r in s.rows]
+  let at = [i for i in 0..s.rows.len if s.rows[i].a > over]
+  let both = [i + r.a for i, r in s.rows if r.a > over and r.on]
+  return k.len * 7 + m.len + whole.len + at.len * 3 + both.len
+
+fn keyed(s: Box, over: Int) -> Int:
+  let d = {r.a: r.b + "" for r in s.rows if r.a > over}
+  let e = {r.a % 10 for r in s.rows if r.a > over}
+  let t = {i: s.rows[i].a for i in 0..s.rows.len if s.rows[i].a > over}
+  var sum = 0
+  for _, v in t: sum += v
+  return d.len * 100 + e.len * 10 + sum
+
+fn nested(s: Shelf, over: Int) -> Int:
+  let p = [r.a + q for q in 0..2 for r in s.boxes[q].rows if r.a > over]
+  let u = [[r.a for r in x.rows if r.a > over] for x in s.boxes]
+  let w = [r.a for x in s.boxes if x.n >= 0 for r in x.other if r.a > over]
+  var sum = p.len + w.len
+  for x in u: sum += x.len * 5
+  return sum
+
+fn main():
+  var s = Shelf([Box(), Box()])
+  for i in 0..3000:
+    s.boxes[i % 2].rows.push(Row(i, "r{i}", i % 3 != 0))
+    if i % 4 == 0: s.boxes[i % 2].other.push(Row(i, "o"))
+  var h = 0
+  for step in 0..40:
+    without(&s.boxes[step % 2], step * 37)
+    h = (h * 31 + ids(s.boxes[0], 2900 - step)) % 1000000007
+    h = (h * 31 + keyed(s.boxes[1], 2950 - step)) % 1000000007
+    h = (h * 31 + nested(s, 2900 + step)) % 1000000007
+    let got = [bump(&s.boxes[1]) for i in 0..3]
+    h = (h * 31 + got[2]) % 1000000007
+    s.boxes[0].rows[step].a = 2990 + step
+  print("{h} {s.boxes[0].rows.len} {s.boxes[1].rows.len}")
