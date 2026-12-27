@@ -110,6 +110,14 @@ alike. Nothing in the language changes.
   are compile errors, as before. No fault found in the first round but one waste: the stack check above was
   made for every last drop. Tests 7396-7398, 7403, 7404.
 
+## CI: a merge asks for the whole gate itself
+
+The round below left everything a pull request doesn't run to a schedule, and GitHub hadn't started that schedule
+once in the 6 hours it had been on main: nothing had run every suite on the last four merges, and the whole runs
+that merges did start were cancelled by the next merge. Now a merge that can affect any suite asks for a whole gate
+on main, in a run of its own that later merges don't stop. One runs and one waits, for the newest merge. The first
+smaller gate under the new rules passed on #263: 8 parts, 280 of 2,832 targeted tests.
+
 ## CI: a pull request runs less, the scheduled gate everything
 
 A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
