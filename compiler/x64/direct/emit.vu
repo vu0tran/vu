@@ -241,8 +241,8 @@ fn typ(g: Info,b: B,e: N) -> Str:
     let n = e.c[0].n
     if e.c[0].k=="name" and lookup(b,n)>=0:
       let f=b.locals[lookup(b,n)].ty+""
-      if f.startswith("<("):
-        let of=fn_types(f)
+      if f.startswith("<(") or f.startswith("<!("):
+        let of=fn_types("<("+f[f.find("(")+1..f.len])
         return of[of.len-1]+""
     if n in g.fun: return g.items[g.fun[n]].ret + ""
     if e.c[0].k=="field" and (n=="get" or n=="pop"):
@@ -1330,6 +1330,7 @@ fn is_place(b:B,e:N)->Bool:
   if e.k=="name": return lookup(b,e.n)>=0 and b.locals[lookup(b,e.n)].parts.len==0
   if e.k=="ifx": return is_place(b,e.c[1]) or is_place(b,e.c[2])
   if e.k=="orelse": return is_place(b,e.c[0]) or (not e.a and is_place(b,e.c[1]))
+  if e.k=="chain": return e.c[1].k=="field"
   if e.k=="call": return e.c[0].k=="field" and e.c[0].n=="get"
   return e.k=="field" or e.k=="index"
 
@@ -1779,7 +1780,35 @@ fn expr(g:Info,var b:B,e:N):
   elif k=="wrap":
     expr(g,&b,e.c[0])
     b.code+=" xor %edx,%edx\n"
+  elif k=="chain":
+    # (x?.f: what x holds in a variable for e.c[1], or nil)
+    let l=newlabel(&b)
+    let sure=b.seen.len
+    let depth=b.locals.len
+    # (what changes it gets it where it is)
+    let at=e.a and stored(b,e.c[0]) and not vague(typ(g,b,e.c[0]))
+    if at:
+      place(g,&b,e.c[0],false)
+      b.code+=" mov (%rax),%rcx\n xor %edx,%edx\n test %rcx,%rcx\n sete %dl\n"
+    else: optional(g,&b,e.c[0])
+    b.code+=" test %rdx,%rdx\n jnz {l}\n"
+    let slot=bind(&b,e.n,inside(g,b,e.c[0]),at)
+    if e.t=="~void":
+      expr(g,&b,e.c[1])
+      b.code+=" xor %edx,%edx\n"
+    else: optional(g,&b,e.c[1])
+    scope(&b,depth)
+    forget(&b,sure)
+    b.code+="{l}:\n"
+    if at:
+      let p=path(g,b,e.c[0],true)
+      kill(&b,p,true)
   else: missed(&b,e,"expr")
+
+# The type of what the optional e holds.
+fn inside(g:Info,b:B,e:N)->Str:
+  let t=typ(g,b,e)
+  return t[0..t.len-1]+"" if t.endswith("?") else t+""
 
 
 # Choices worked out without a branch to guess wrong: both values are ready, or made of what is.
@@ -2399,6 +2428,8 @@ fn expand(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int]):
   b.status=fallible(f)
   let fails=b.fails+""
   b.fails=f.m+""
+  let both=b.both
+  b.both=false
   b.out=newlabel(&b)
   b.deep+=1
   own_params(g,&b,f)
@@ -2418,6 +2449,7 @@ fn expand(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int]):
   b.code+="{b.out}:\n"
   b.status=status
   b.fails=fails+""
+  b.both=both
   forget(&b,sure)
   b.deep-=1
   b.out=out
@@ -6380,11 +6412,18 @@ fn acts(e:N)->Bool:
   return false
 
 # Arguments given by name, and those left out before them, in the parameters' order. They're computed in
-# the order written: into variables first where that isn't the same.
+# the order written: into variables first where that isn't the same. (The front end puts a function's in
+# order itself, with the place each was written at in num.)
 fn order_args(g:Info,var e:N,var id:Int):
   var named=false
+  var moved=false
   for i in 1..e.c.len:
-    if e.c[i].k=="arg" and e.c[i].n!="": named=true
+    if e.c[i].k!="arg": continue
+    if e.c[i].n!="": named=true
+    if e.c[i].num>0: moved=true
+  if moved and not named:
+    settle(&e,&id)
+    return
   let variant=e.c[0].k=="name" and e.c[0].n in g.variants and not (e.c[0].n in g.fun) and not (e.c[0].n in g.rec) and e.c[0].t==""
   if not named and not variant: return
   var skip=0
@@ -6394,7 +6433,6 @@ fn order_args(g:Info,var e:N,var id:Int):
   for x in ps: given.push(0)
   var next=skip
   var last= -1
-  var sorted=true
   for i in 1..e.c.len:
     if e.c[i].k!="arg" or e.c[i].c[0].k=="typearg": return
     var j=next
@@ -6404,33 +6442,39 @@ fn order_args(g:Info,var e:N,var id:Int):
         if ps[k].n==e.c[i].n: j=k
     else: next+=1
     if j<0 or j>=ps.len: return
-    if j<last: sorted=false
+    if j<last: moved=true
     last=max(last,j)
     given[j]=i
   if variant: last=ps.len-1
-  var lets:[N]=[]
-  var busy=false
-  if not sorted:
-    for i in 1..e.c.len:
-      if acts(e.c[i].c[0]): busy=true
-  var args1:[N]=[copy_path(e.c[0])]
-  for i in 1..e.c.len: args1.push(copy_path(e.c[i].c[0]))
-  if busy:
-    for i in 1..args1.len:
-      let k=args1[i].k+""
-      if k=="ref" or k=="lambda" or k=="int" or k=="bool" or k=="nil" or k=="float" or k=="char" or istext(args1[i]): continue
-      id+=1
-      let name="$a{id}"
-      let t="Str" if k=="str" else args1[i].t+""
-      let what=copy_path(args1[i])
-      lets.push(node("let",name,"","",e,[what]))
-      args1[i]=node("name",name,"",t,e,[])
   var kids=[copy_path(e.c[0])]
   for j in skip..last+1:
-    if given[j]>0: kids.push(node("arg","","","",e,[copy_path(args1[given[j]])]))
+    if given[j]>0:
+      var x=node("arg","","","",e,[copy_path(e.c[given[j]].c[0])])
+      if moved: x.num=given[j]
+      kids.push(x)
     elif ps[j].c.len>0: kids.push(node("arg","","","",e,[copy_path(ps[j].c[0])]))
     else: return
   e.c=kids
+  if moved: settle(&e,&id)
+
+# The call e, whose arguments' num says when each was written: their values first, where it matters.
+fn settle(var e:N,var id:Int):
+  var busy=false
+  for i in 1..e.c.len:
+    if acts(e.c[i].c[0]): busy=true
+  if not busy: return
+  var lets:[N]=[]
+  for turn in 1..e.c.len+1:
+    for i in 1..e.c.len:
+      if e.c[i].num!=turn: continue
+      let k=e.c[i].c[0].k+""
+      if k=="ref" or k=="lambda" or k=="int" or k=="bool" or k=="nil" or k=="float" or k=="char" or istext(e.c[i].c[0]): continue
+      id+=1
+      let name="$a{id}"
+      let t="Str" if k=="str" else e.c[i].c[0].t+""
+      let what=copy_path(e.c[i].c[0])
+      lets.push(node("let",name,"","",e,[what]))
+      e.c[i].c=[node("name",name,"",t,e,[])]
   if lets.len==0: return
   let t=e.t+""
   lets.push(copy_path(e))
