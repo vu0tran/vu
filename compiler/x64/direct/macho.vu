@@ -1,0 +1,933 @@
+# An object file from arm64.vu's lines, without an assembler: object(lines) gives the bytes of a Mach-O
+# file for ARM64. It knows the instructions, operands and directives that arm64.vu and the prelude write
+# and nothing else: anything it isn't sure of stops the program ("macho: ..."), and the way through text
+# and the system's assembler is still there (arm64 without --object). The bits are what the assembler
+# chooses, too: dev.py object compares the two, program by program.
+#
+# Labels are numbered as they are first seen. A jump inside the code is filled in here; a name in
+# another section, or of C's, is left to the linker, as the nearest named label before it (one that
+# doesn't start with .L) and the distance from that.
+
+const TEXT = 0
+const DATA = 1
+const BSS = 2      # the thread variables' place, all zero
+const VARS = 3     # and what the system finds it by
+
+# What a use of a label asks for: the first six are filled in here when the label is in the code.
+const B26 = 1
+const B19 = 2
+const PAGE = 3
+const OFF_ADD = 4
+const OFF_LOAD8 = 5
+const OFF_LOAD4 = 6
+const OFF_LOAD2 = 7
+const OFF_LOAD1 = 8
+const TLV_PAGE = 9
+const TLV_OFF = 10
+const QUAD = 11
+
+type Obj:
+  code: [Int] = []         # the instructions, each a word
+  data: [Byte] = []
+  vars: [Byte] = []
+  bss: Int = 0
+  align: [Int] = [4,1,1,1]
+  sect: Int = 0
+  ids: {Str: Int} = {}     # a label's name -> its number
+  names: [Str] = []
+  where: [Int] = []        # its section, -1 when it isn't defined here
+  off: [Int] = []
+  atom: [Int] = []         # the named label it's counted from
+  seen: [Bool] = []        # the linker is to know it
+  last: [Int] = [-1,-1,-1,-1]
+  use_at: [Int] = []       # the uses: section and place (a word's number in the code), what's asked, of which label
+  use_in: [Int] = []
+  use_kind: [Int] = []
+  use_of: [Int] = []
+  use_plus: [Int] = []
+  counts: {Str: Int} = {}  # how often a numeric label has been defined
+
+fn label(var o: Obj, s: Str) -> Int:
+  let id = o.ids.get(s, -1)
+  if id >= 0: return id
+  let n = o.names.len
+  o.ids[s] = n
+  o.names.push(s + "")
+  o.where.push(-1)
+  o.off.push(0)
+  o.atom.push(-1)
+  o.seen.push(false)
+  return n
+
+fn here(o: Obj) -> Int:
+  return o.code.len * 4 if o.sect == TEXT else o.data.len if o.sect == DATA else o.bss if o.sect == BSS else o.vars.len
+
+fn local(s: Str) -> Bool: return s.startswith(".L") or (s[0] >= '0' and s[0] <= '9')
+
+fn define(var o: Obj, name: Str):
+  var id = 0
+  if name[0] >= '0' and name[0] <= '9':
+    let n = o.counts.get(name, 0) + 1
+    o.counts[name] = n
+    id = label(&o, "{name}#{n}")
+  else: id = label(&o, name)
+  if o.where[id] >= 0: panic("macho: {name} is defined twice")
+  o.where[id] = o.sect
+  o.off[id] = here(o)
+  if not local(name): o.last[o.sect] = id
+  o.atom[id] = o.last[o.sect]
+
+fn uses(var o: Obj, name: Str, kind: Int, at: Int):
+  var plus = 0
+  var id = 0
+  let c = name[0]
+  if c >= '0' and c <= '9':
+    let d = name[0..name.len - 1]
+    let n = o.counts.get(d, 0)
+    if name[name.len - 1] == 'b': id = label(&o, "{d}#{n}")
+    elif name[name.len - 1] == 'f': id = label(&o, "{d}#{n + 1}")
+    else: panic("macho: label {name}")
+  else:
+    let p = name.rfind("+")
+    if p > 0:
+      plus = int(name[p + 1..name.len]) else panic("macho: label {name}")
+      id = label(&o, name[0..p])
+    else: id = label(&o, name)
+  o.use_at.push(at)
+  o.use_in.push(o.sect)
+  o.use_kind.push(kind)
+  o.use_of.push(id)
+  o.use_plus.push(plus)
+
+# ---- operands
+
+fn bad(s: Str) -> Int:
+  panic("macho: can't encode{s}")
+  return 0
+
+# A register at i, and i moved behind it and a comma: its number, +32 for w, +64 for d, +96 for sp.
+fn reg(s: Str, var i: Int) -> Int:
+  let c = s[i]
+  if c == 's' and s[i + 1] == 'p':
+    i += 2
+    if s[i] == ',': i += 1
+    return 96 + 31
+  if c != 'x' and c != 'w' and c != 'd': return bad(s)
+  let kind = 0 if c == 'x' else 32 if c == 'w' else 64
+  i += 1
+  var n = 0
+  if c != 'd' and s[i] == 'z' and s[i + 1] == 'r':
+    n = 31
+    i += 2
+  else:
+    if s[i] < '0' or s[i] > '9': return bad(s)
+    n = int(s[i]) - 48
+    i += 1
+    if s[i] >= '0' and s[i] <= '9':
+      n = n * 10 + int(s[i]) - 48
+      i += 1
+    if n > 31 or (n == 31 and kind != 64): return bad(s)
+  if s[i] == ',': i += 1
+  return kind + n
+
+fn xr(s: Str, var i: Int) -> Int:
+  let r = reg(s, &i)
+  return r if r < 32 else bad(s)
+
+fn wr(s: Str, var i: Int) -> Int:
+  let r = reg(s, &i)
+  return r - 32 if r >= 32 and r < 64 else bad(s)
+
+fn dr(s: Str, var i: Int) -> Int:
+  let r = reg(s, &i)
+  return r - 64 if r >= 64 and r < 96 else bad(s)
+
+# "#-12" or "#0x7f" at i, and i moved behind it and a comma.
+fn imm(s: Str, var i: Int) -> Int:
+  if s[i] != '#': return bad(s)
+  i += 1
+  let minus = s[i] == '-'
+  if minus: i += 1
+  var v = 0
+  let from = i
+  if s[i] == '0' and s[i + 1] == 'x':
+    i += 2
+    while true:
+      let c = s[i]
+      let d = int(c) - 48 if c >= '0' and c <= '9' else int(c) - 87 if c >= 'a' and c <= 'f' else -1
+      if d < 0: break
+      v = (v << 4) | d
+      i += 1
+  else:
+    while s[i] >= '0' and s[i] <= '9':
+      v = v *% 10 +% (int(s[i]) - 48)
+      i += 1
+  if i == from or i - from > 19: return bad(s)
+  if s[i] == ',': i += 1
+  return 0 -% v if minus else v
+
+fn done(s: Str, i: Int):
+  if s[i] != '\n' or i != s.len - 1: bad(s)
+
+# The rest of the line from i on, a label's name.
+fn rest(s: Str, i: Int) -> Str: return s[i..s.len - 1] + ""
+
+# A number an and, orr or eor can hold: N, immr and imms in their places, or -1.
+fn bits_of(v0: Int, wide: Bool) -> Int:
+  var v = v0 + 0
+  if not wide:
+    if v < 0 or v > 4294967295: return -1
+    v = v | (v << 32)
+  if v == 0 or v == -1: return -1
+  var size = 64
+  while size > 2:
+    let half = size / 2
+    let m = (1 << half) -% 1
+    if v & m != (v >>> half) & m: break
+    size = half
+  let all = -1 if size == 64 else (1 << size) -% 1
+  let x = v & all
+  var ones = 0
+  for k in 0..size: ones += (x >>> k) & 1
+  let run = (1 << ones) -% 1
+  for r in 0..size:
+    let turned = run if r == 0 else ((run >>> r) | (run << (size - r))) & all
+    if turned == x: return ((1 if size == 64 else 0) << 22) | (r << 16) | (((63 & ((2 * size - 1) ^ -1)) | (ones - 1)) << 10)
+  return -1
+
+fn condition(s: Str, at: Int) -> Int:
+  let a = s[at]
+  let b = s[at + 1]
+  if a == 'e' and b == 'q': return 0
+  if a == 'n' and b == 'e': return 1
+  if (a == 'h' and b == 's') or (a == 'c' and b == 's'): return 2
+  if (a == 'l' and b == 'o') or (a == 'c' and b == 'c'): return 3
+  if a == 'm' and b == 'i': return 4
+  if a == 'p' and b == 'l': return 5
+  if a == 'v' and b == 's': return 6
+  if a == 'v' and b == 'c': return 7
+  if a == 'h' and b == 'i': return 8
+  if a == 'l' and b == 's': return 9
+  if a == 'g' and b == 'e': return 10
+  if a == 'l' and b == 't': return 11
+  if a == 'g' and b == 't': return 12
+  if a == 'l' and b == 'e': return 13
+  return bad(s)
+
+# "lsl #3" at i, behind a register: the shift's kind and length in an instruction's places. 0 for none.
+fn shifted(s: Str, i: Int, most: Int) -> Int:
+  if i == s.len - 1: return 0
+  let k = 0 if s[i..i + 4] == "lsl " else 1 if s[i..i + 4] == "lsr " else 2 if s[i..i + 4] == "asr " else -1
+  if k < 0: return bad(s)
+  var j = i + 4
+  let n = imm(s, &j)
+  done(s, j)
+  if n < 0 or n > most: return bad(s)
+  return (k << 22) | (n << 10)
+
+# ---- instructions
+
+# add and its family: rd, rn and what's third at i. head has the size, the operation and whether it sets flags.
+fn sums(var o: Obj, s: Str, i0: Int, head: Int, rd: Int, rn: Int, wide: Bool):
+  var i = i0 + 0
+  let c = s[i]
+  if c == '#':
+    var v = imm(s, &i)
+    done(s, i)
+    # (a negative number is the other operation's)
+    var h = head + 0
+    if v < 0:
+      v = -v
+      h = h ^ (1 << 30)
+    if v < 4096: o.code.push(h | (0x11 << 24) | (v << 10) | ((rn & 31) << 5) | (rd & 31))
+    elif v & 4095 == 0 and v < 4096 * 4096: o.code.push(h | (0x11 << 24) | (1 << 22) | ((v >>> 12) << 10) | ((rn & 31) << 5) | (rd & 31))
+    else: bad(s)
+    return
+  if s.endswith("@PAGEOFF\n"):
+    uses(&o, s[i..s.len - 9], OFF_ADD, o.code.len)
+    o.code.push(head | (0x11 << 24) | ((rn & 31) << 5) | (rd & 31))
+    return
+  let m = reg(s, &i)
+  if m >= 96 or (m >= 32) == wide or m >= 64: bad(s)
+  if rd >= 96 or rn >= 96:
+    # (sp and a register: the form that extends it)
+    done(s, i)
+    if not wide: bad(s)
+    o.code.push(head | (0x0b << 24) | (1 << 21) | ((m & 31) << 16) | (3 << 13) | ((rn & 31) << 5) | (rd & 31))
+    return
+  o.code.push(head | (0x0b << 24) | ((m & 31) << 16) | shifted(s, i, 63 if wide else 31) | ((rn & 31) << 5) | (rd & 31))
+
+fn sum(var o: Obj, s: Str, i0: Int, head: Int):
+  var i = i0 + 0
+  let rd = reg(s, &i)
+  let rn = reg(s, &i)
+  let wide = rd < 32 or rd >= 96
+  if wide != (rn < 32 or rn >= 96) or (rd >= 64 and rd < 96) or (rn >= 64 and rn < 96): bad(s)
+  if rd >= 96 and head & (1 << 29) != 0: bad(s)
+  sums(&o, s, i, head | ((1 if wide else 0) << 31), rd, rn, wide)
+
+# cmp and cmn: no result. neg and negs: from zero.
+fn compare(var o: Obj, s: Str, i0: Int, head: Int):
+  var i = i0 + 0
+  let rn = reg(s, &i)
+  if rn >= 64 and rn < 96: bad(s)
+  let wide = rn < 32 or rn >= 96
+  sums(&o, s, i, head | ((1 if wide else 0) << 31), 31, rn, wide)
+
+fn negate(var o: Obj, s: Str, i0: Int, head: Int):
+  var i = i0 + 0
+  let rd = reg(s, &i)
+  if rd >= 64 or s[i] == '#': bad(s)
+  sums(&o, s, i, head | ((1 if rd < 32 else 0) << 31), rd, 31, rd < 32)
+
+# and and its family. what: the operation's two bits, negated: the third operand's bits turned over.
+fn logic(var o: Obj, s: Str, i0: Int, what: Int, negated: Bool, test: Bool):
+  var i = i0 + 0
+  let rd = 31 if test else reg(s, &i)
+  let rn = reg(s, &i)
+  if rn >= 64 or rd >= 64: bad(s)
+  let wide = rn < 32
+  if not test and (rd < 32) != wide: bad(s)
+  let head = ((1 if wide else 0) << 31) | (what << 29) | ((rn & 31) << 5) | (rd & 31)
+  if s[i] == '#':
+    let v = imm(s, &i)
+    done(s, i)
+    let bits = bits_of(v, wide)
+    # (register 31 is sp here as a result, but for ands)
+    if bits < 0 or negated or (rd & 31 == 31 and what != 3): bad(s)
+    o.code.push(head | (0x12 << 24) | bits)
+    return
+  let m = reg(s, &i)
+  if m >= 64 or (m < 32) != wide: bad(s)
+  o.code.push(head | (0x0a << 24) | ((1 if negated else 0) << 21) | ((m & 31) << 16) | shifted(s, i, 63 if wide else 31))
+
+# lsl, lsr and asr, by a number or a register. kind: 0, 1, 2
+fn shifts(var o: Obj, s: Str, i0: Int, kind: Int):
+  var i = i0 + 0
+  let rd = reg(s, &i)
+  let rn = reg(s, &i)
+  if rd >= 64 or rn >= 64 or (rd < 32) != (rn < 32): bad(s)
+  let wide = rd < 32
+  let size = 64 if wide else 32
+  let regs = ((rn & 31) << 5) | (rd & 31)
+  if s[i] == '#':
+    let n = imm(s, &i)
+    done(s, i)
+    if n < 0 or n >= size: bad(s)
+    let head = (0xd3400000 if wide else 0x53000000) ^ ((1 << 30) if kind == 2 else 0)
+    if kind == 0: o.code.push(head | (((size - n) % size) << 16) | ((size - 1 - n) << 10) | regs)
+    else: o.code.push(head | (n << 16) | ((size - 1) << 10) | regs)
+    return
+  let m = reg(s, &i)
+  done(s, i)
+  if m >= 64 or (m < 32) != wide: bad(s)
+  o.code.push((0x9ac02000 if wide else 0x1ac02000) | ((m & 31) << 16) | (kind << 10) | regs)
+
+fn moves(var o: Obj, s: Str):
+  var i = 5
+  let rd = reg(s, &i)
+  if s[i] == '#':
+    let v = imm(s, &i)
+    done(s, i)
+    if rd >= 32: bad(s)
+    if v >= 0 and v < 65536: o.code.push(0xd2800000 | (v << 5) | rd)
+    elif v < 0 and v >= -65536: o.code.push(0x92800000 | ((v ^ -1) << 5) | rd)
+    else: bad(s)
+    return
+  let rn = reg(s, &i)
+  done(s, i)
+  if rd >= 96 or rn >= 96:
+    if (rd >= 32 and rd < 96) or (rn >= 32 and rn < 96): bad(s)
+    # (31 is sp in this form, never zero)
+    if (rd == 31) or (rn == 31): bad(s)
+    o.code.push(0x91000000 | ((rn & 31) << 5) | (rd & 31))
+  elif rd < 32 and rn < 32: o.code.push(0xaa0003e0 | (rn << 16) | rd)
+  elif rd >= 32 and rd < 64 and rn >= 32 and rn < 64: o.code.push(0x2a0003e0 | ((rn & 31) << 16) | (rd & 31))
+  else: bad(s)
+
+# movz, movn, movk
+fn wides(var o: Obj, s: Str, head: Int):
+  var i = 6
+  let rd = xr(s, &i)
+  let v = imm(s, &i)
+  if v < 0 or v > 65535 or s[i..i + 4] != "lsl ": bad(s)
+  i += 4
+  let by_ = imm(s, &i)
+  done(s, i)
+  if by_ != 0 and by_ != 16 and by_ != 32 and by_ != 48: bad(s)
+  o.code.push(head | ((by_ / 16) << 21) | (v << 5) | rd)
+
+# A load or store of 1 << size bytes at i; head has the size, the kind of register and the direction.
+fn memory(var o: Obj, s: Str, i0: Int, head: Int, size: Int, rt: Int):
+  var i = i0 + 0
+  if s[i] != '[': bad(s)
+  i += 1
+  let b = reg(s, &i)
+  if b >= 32 and b < 96: bad(s)
+  let regs = ((b & 31) << 5) | rt
+  if s[i - 1] == ',':
+    if s[i] == '#':
+      let v = imm(s, &i)
+      if s[i] != ']': bad(s)
+      i += 1
+      if s[i] == '!':
+        done(s, i + 1)
+        if v < -256 or v > 255: bad(s)
+        o.code.push(head | ((v & 511) << 12) | (3 << 10) | regs)
+        return
+      done(s, i)
+      if v >= 0 and v & ((1 << size) - 1) == 0 and v >>> size < 4096: o.code.push(head | (1 << 24) | ((v >>> size) << 10) | regs)
+      elif v >= -256 and v < 256: o.code.push(head | ((v & 511) << 12) | regs)
+      else: bad(s)
+      return
+    if s.endswith("@PAGEOFF]\n"):
+      uses(&o, s[i..s.len - 10], OFF_LOAD8 + 3 - size, o.code.len)
+      o.code.push(head | (1 << 24) | regs)
+      return
+    if s.endswith("@TLVPPAGEOFF]\n"):
+      if size != 3: bad(s)
+      uses(&o, s[i..s.len - 14], TLV_OFF, o.code.len)
+      o.code.push(head | (1 << 24) | regs)
+      return
+    let m = xr(s, &i)
+    var scaled = 0
+    if s[i] != ']':
+      if s[i..i + 4] != "lsl ": bad(s)
+      i += 4
+      let n = imm(s, &i)
+      if n != size or size == 0: bad(s)
+      scaled = 1
+    if s[i] != ']': bad(s)
+    done(s, i + 1)
+    o.code.push(head | (1 << 21) | (m << 16) | (3 << 13) | (scaled << 12) | (2 << 10) | regs)
+    return
+  if s[i] != ']': bad(s)
+  i += 1
+  if s[i] == ',':
+    i += 1
+    let v = imm(s, &i)
+    done(s, i)
+    if v < -256 or v > 255: bad(s)
+    o.code.push(head | ((v & 511) << 12) | (1 << 10) | regs)
+    return
+  done(s, i)
+  o.code.push(head | (1 << 24) | regs)
+
+fn moved(var o: Obj, s: Str, load: Bool):
+  var i = 5
+  let r = reg(s, &i)
+  let dir = (1 << 22) if load else 0
+  if r < 32: memory(&o, s, i, 0xf8000000 | dir, 3, r)
+  elif r < 64: memory(&o, s, i, 0xb8000000 | dir, 2, r & 31)
+  elif r < 96: memory(&o, s, i, 0xfc000000 | dir, 3, r & 31)
+  else: bad(s)
+
+fn narrow(var o: Obj, s: Str, load: Bool, size: Int):
+  var i = 6
+  let r = wr(s, &i)
+  memory(&o, s, i, (size << 30) | 0x38000000 | ((1 << 22) if load else 0), size, r)
+
+fn pair(var o: Obj, s: Str, load: Bool):
+  var i = 5
+  let a = xr(s, &i)
+  let b = xr(s, &i)
+  if s[i] != '[': bad(s)
+  i += 1
+  let n = reg(s, &i)
+  if n >= 32 and n < 96: bad(s)
+  var v = 0
+  var way = 2
+  if s[i] == '#':
+    v = imm(s, &i)
+    if s[i] != ']': bad(s)
+    i += 1
+    if s[i] == '!':
+      way = 3
+      i += 1
+  else:
+    if s[i] != ']': bad(s)
+    i += 1
+    if s[i] == ',':
+      i += 1
+      v = imm(s, &i)
+      way = 1
+  done(s, i)
+  if v < -512 or v > 504 or v % 8 != 0: bad(s)
+  o.code.push(0xa8000000 | (way << 23) | ((1 << 22) if load else 0) | (((v / 8) & 127) << 15) | (b << 10) | ((n & 31) << 5) | a)
+
+fn three(var o: Obj, s: Str, head: Int):
+  var i = s.find(" ", 1) + 1
+  let d = xr(s, &i)
+  let n = xr(s, &i)
+  let m = xr(s, &i)
+  done(s, i)
+  o.code.push(head | (m << 16) | (n << 5) | d)
+
+fn two(var o: Obj, s: Str, head: Int):
+  var i = s.find(" ", 1) + 1
+  let d = xr(s, &i)
+  let n = xr(s, &i)
+  done(s, i)
+  o.code.push(head | (n << 5) | d)
+
+fn floats(var o: Obj, s: Str, head: Int, many: Int):
+  var i = s.find(" ", 1) + 1
+  let d = dr(s, &i)
+  let n = dr(s, &i)
+  let m = dr(s, &i) if many == 3 else 0
+  done(s, i)
+  o.code.push(head | (m << 16) | (n << 5) | d)
+
+fn choose(var o: Obj, s: Str, i0: Int, head: Int):
+  var i = i0 + 0
+  let d = xr(s, &i)
+  let n = xr(s, &i)
+  let m = xr(s, &i)
+  done(s, i + 2)
+  o.code.push(head | (m << 16) | (condition(s, i) << 12) | (n << 5) | d)
+
+fn tested(var o: Obj, s: Str, i0: Int, head: Int):
+  var i = i0 + 0
+  let r = reg(s, &i)
+  if r >= 64: bad(s)
+  uses(&o, s[i..s.len - 1], B19, o.code.len)
+  o.code.push(head | ((1 if r < 32 else 0) << 31) | (r & 31))
+
+# One line that starts with a space.
+fn instruction(var o: Obj, s: Str):
+  let at = o.code.len
+  let end = s.find(" ", 1)
+  if end < 0:
+    if s != " ret\n": bad(s)
+    o.code.push(0xd65f03c0)
+    return
+  match s[1..end]:
+    "mov": moves(&o, s)
+    "ldr": moved(&o, s, true)
+    "str": moved(&o, s, false)
+    "bl":
+      uses(&o, s[4..s.len - 1], B26, at)
+      o.code.push(0x94000000)
+    "b":
+      uses(&o, s[3..s.len - 1], B26, at)
+      o.code.push(0x14000000)
+    "ldp": pair(&o, s, true)
+    "stp": pair(&o, s, false)
+    "cmp": compare(&o, s, 5, 3 << 29)
+    "cmn": compare(&o, s, 5, 1 << 29)
+    "add": sum(&o, s, 5, 0)
+    "sub": sum(&o, s, 5, 1 << 30)
+    "adds": sum(&o, s, 6, 1 << 29)
+    "subs": sum(&o, s, 6, 3 << 29)
+    "neg": negate(&o, s, 5, 1 << 30)
+    "negs": negate(&o, s, 6, 3 << 29)
+    "adrp":
+      var i = 6
+      let d = xr(s, &i)
+      if s.endswith("@PAGE\n"): uses(&o, s[i..s.len - 6], PAGE, at)
+      elif s.endswith("@TLVPPAGE\n"): uses(&o, s[i..s.len - 10], TLV_PAGE, at)
+      else: bad(s)
+      o.code.push(0x90000000 | d)
+    "movz": wides(&o, s, 0xd2800000)
+    "movn": wides(&o, s, 0x92800000)
+    "movk": wides(&o, s, 0xf2800000)
+    "cbz": tested(&o, s, 5, 0x34000000)
+    "cbnz": tested(&o, s, 6, 0x35000000)
+    "and": logic(&o, s, 5, 0, false, false)
+    "orr": logic(&o, s, 5, 1, false, false)
+    "eor": logic(&o, s, 5, 2, false, false)
+    "ands": logic(&o, s, 6, 3, false, false)
+    "tst": logic(&o, s, 5, 3, false, true)
+    "bic": logic(&o, s, 5, 0, true, false)
+    "lsl": shifts(&o, s, 5, 0)
+    "lsr": shifts(&o, s, 5, 1)
+    "asr": shifts(&o, s, 5, 2)
+    "ldrb": narrow(&o, s, true, 0)
+    "strb": narrow(&o, s, false, 0)
+    "ldrh": narrow(&o, s, true, 1)
+    "strh": narrow(&o, s, false, 1)
+    "mul": three(&o, s, 0x9b007c00)
+    "smulh": three(&o, s, 0x9b407c00)
+    "umulh": three(&o, s, 0x9bc07c00)
+    "sdiv": three(&o, s, 0x9ac00c00)
+    "msub":
+      var i = 6
+      let d = xr(s, &i)
+      let n = xr(s, &i)
+      let m = xr(s, &i)
+      let a = xr(s, &i)
+      done(s, i)
+      o.code.push(0x9b008000 | (m << 16) | (a << 10) | (n << 5) | d)
+    "rbit": two(&o, s, 0xdac00000)
+    "clz": two(&o, s, 0xdac01000)
+    "csel": choose(&o, s, 6, 0x9a800000)
+    "csneg": choose(&o, s, 7, 0xda800400)
+    "cset":
+      var i = 6
+      let d = wr(s, &i)
+      done(s, i + 2)
+      o.code.push(0x1a9f07e0 | ((condition(s, i) ^ 1) << 12) | d)
+    "fmov":
+      var i = 6
+      let d = reg(s, &i)
+      let n = reg(s, &i)
+      done(s, i)
+      if d >= 64 and d < 96 and n >= 64 and n < 96: o.code.push(0x1e604000 | ((n - 64) << 5) | (d - 64))
+      elif d < 32 and n >= 64 and n < 96: o.code.push(0x9e660000 | ((n - 64) << 5) | d)
+      elif d >= 64 and d < 96 and n < 32: o.code.push(0x9e670000 | (n << 5) | (d - 64))
+      else: bad(s)
+    "fadd": floats(&o, s, 0x1e602800, 3)
+    "fsub": floats(&o, s, 0x1e603800, 3)
+    "fmul": floats(&o, s, 0x1e600800, 3)
+    "fdiv": floats(&o, s, 0x1e601800, 3)
+    "fneg": floats(&o, s, 0x1e614000, 2)
+    "fabs": floats(&o, s, 0x1e60c000, 2)
+    "fsqrt": floats(&o, s, 0x1e61c000, 2)
+    "fcmp":
+      var i = 6
+      let n = dr(s, &i)
+      let m = dr(s, &i)
+      done(s, i)
+      o.code.push(0x1e602000 | (m << 16) | (n << 5))
+    "scvtf":
+      var i = 7
+      let d = dr(s, &i)
+      let n = xr(s, &i)
+      done(s, i)
+      o.code.push(0x9e620000 | (n << 5) | d)
+    "fcvtzs":
+      var i = 8
+      let d = xr(s, &i)
+      let n = dr(s, &i)
+      done(s, i)
+      o.code.push(0x9e780000 | (n << 5) | d)
+    "br", "blr":
+      var i = end + 1
+      let n = xr(s, &i)
+      done(s, i)
+      o.code.push((0xd61f0000 if end == 3 else 0xd63f0000) | (n << 5))
+    "prfm":
+      if not s.startswith(" prfm pldl1keep,"): bad(s)
+      memory(&o, s, 16, 0xf8800000, 3, 0)
+    "ldaxr":
+      var i = 7
+      let t = xr(s, &i)
+      if s[i] != '[': bad(s)
+      i += 1
+      let n = xr(s, &i)
+      if s[i] != ']': bad(s)
+      done(s, i + 1)
+      o.code.push(0xc85ffc00 | (n << 5) | t)
+    "stlxr":
+      var i = 7
+      let w = wr(s, &i)
+      let t = xr(s, &i)
+      if s[i] != '[': bad(s)
+      i += 1
+      let n = xr(s, &i)
+      if s[i] != ']': bad(s)
+      done(s, i + 1)
+      o.code.push(0xc800fc00 | (w << 16) | (n << 5) | t)
+    _:
+      if end != 5 or s[1] != 'b' or s[2] != '.': bad(s)
+      uses(&o, s[6..s.len - 1], B19, at)
+      o.code.push(0x54000000 | condition(s, 3))
+
+# ---- directives
+
+fn aligned(var o: Obj, n: Int):
+  if n > o.align[o.sect]: o.align[o.sect] = n
+  if o.sect == TEXT:
+    while o.code.len * 4 % n != 0: o.code.push(0xd503201f)
+  elif o.sect == DATA:
+    while o.data.len % n != 0: o.data.push(0)
+  else: panic("macho: .balign in section {o.sect}")
+
+fn bytes_to(var o: Obj, v: Int, n: Int):
+  if o.sect == DATA: o.data.write_le(v, n)
+  elif o.sect == VARS: o.vars.write_le(v, n)
+  else: panic("macho: data in section {o.sect}")
+
+fn escaped(var o: Obj, s: Str):
+  if s.len < 2 or s[0] != '"' or s[s.len - 1] != '"': panic("macho: text {s}")
+  var i = 1
+  while i < s.len - 1:
+    if s[i] == '\\' or s[i] == '"': panic("macho: text {s}")
+    bytes_to(&o, int(s[i]), 1)
+    i += 1
+
+fn number(s: Str) -> Int: return int(s) else panic("macho: number {s}")
+
+fn is_number(s: Str) -> Bool: return s.len > 0 and ((s[0] >= '0' and s[0] <= '9') or s[0] == '-')
+
+# s: a line without its end.
+fn directive(var o: Obj, s: Str):
+  let sp = s.find(" ")
+  let what = s if sp < 0 else s[0..sp]
+  let args = "" if sp < 0 else s[sp + 1..s.len]
+  match what:
+    ".quad":
+      for x in args.split(","):
+        if is_number(x): bytes_to(&o, number(x), 8)
+        else:
+          uses(&o, x, QUAD, here(o))
+          bytes_to(&o, 0, 8)
+    ".byte":
+      if o.sect != DATA: panic("macho: data in section {o.sect}")
+      var v = 0
+      var digits = 0
+      for i in 0..args.len:
+        let c = args[i]
+        if c == ',':
+          if digits == 0 or v > 255: panic("macho: {s}")
+          o.data.push(byte(v))
+          v = 0
+          digits = 0
+        elif c >= '0' and c <= '9' and digits < 4:
+          v = v * 10 + int(c) - 48
+          digits += 1
+        else: panic("macho: {s}")
+      if digits == 0 or v > 255: panic("macho: {s}")
+      o.data.push(byte(v))
+    ".double":
+      for x in args.split(","):
+        let f = float(x) else panic("macho: {s}")
+        bytes_to(&o, f.bits(), 8)
+    ".zero":
+      let n = number(args)
+      if o.sect != DATA: panic("macho: data in section {o.sect}")
+      for i in 0..n: o.data.push(0)
+    ".balign": aligned(&o, number(args))
+    ".p2align": aligned(&o, 1 << number(args))
+    ".text": o.sect = TEXT
+    ".data": o.sect = DATA
+    ".globl":
+      let id = label(&o, args)
+      o.seen[id] = true
+    ".ascii": escaped(&o, args)
+    ".asciz":
+      escaped(&o, args)
+      bytes_to(&o, 0, 1)
+    ".tbss":
+      let part = args.split(",")
+      if part.len != 3: panic("macho: {s}")
+      let was = o.sect
+      o.sect = BSS
+      let n = 1 << number(part[2])
+      if n > o.align[BSS]: o.align[BSS] = n
+      define(&o, part[0])
+      o.bss += number(part[1])
+      o.sect = was
+    ".section":
+      if args != "__DATA,__thread_vars,thread_local_variables": panic("macho: {s}")
+      o.sect = VARS
+    _: panic("macho: {s}")
+
+fn one(var o: Obj, s: Str):
+  if s.len == 0: return
+  if s[0] == ' ':
+    if o.sect != TEXT: panic("macho: code in section {o.sect}")
+    instruction(&o, s)
+    return
+  # a label, a label and a directive or an instruction, or a directive
+  let colon = s.find(":")
+  let space = s.find(" ")
+  if colon > 0 and (space < 0 or colon < space):
+    define(&o, s[0..colon])
+    if colon == s.len - 2: return
+    let more = s[colon + 2..s.len - 1]
+    if more[0] == '.': directive(&o, more)
+    else: one(&o, " " + more + "\n")
+  else: directive(&o, s[0..s.len - 1])
+
+# ---- the file
+
+type Reloc:
+  at, of, kind, plus: Int   # the place in its section, a symbol's number or the distance (kind 10)
+
+fn relocation(var to: [Byte], at: Int, symbol: Int, kind: Int):
+  # (kind: the linker's number; what's counted from the instruction's own page or place: 2, 3 and 8)
+  to.write_le(at, 4)
+  let from_here = 1 if kind == 2 or kind == 3 or kind == 8 else 0
+  let size = 3 if kind == 0 else 2
+  to.write_le((symbol & 0xffffff) | (from_here << 24) | (size << 25) | ((0 if kind == 10 else 1) << 27) | (kind << 28), 4)
+
+fn name16(var to: [Byte], s: Str):
+  to.write(s)
+  for i in s.len..16: to.push(0)
+
+fn padded(n: Int, a: Int) -> Int: return (n + a - 1) / a * a
+
+fn power(n: Int) -> Int:
+  var p = 0
+  while (1 << p) < n: p += 1
+  return p
+
+fn object(lines: [Str]) -> [Byte]:
+  var o = Obj()
+  o.code.reserve(lines.len)
+  var repeat = -1
+  var from = 0
+  var used = 0
+  for line in lines:
+    # (most are one line; a few hold several)
+    if line.len == 0: continue
+    if line.find("\n") == line.len - 1:
+      # .rept N: what's laid down before .endr, N times (plain data only)
+      let r = line.find(".rept ")
+      if r >= 0 and line[0] != ' ':
+        if r > 0: define(&o, line[0..line.find(":")])
+        repeat = number(line[r + 6..line.len - 1])
+        from = o.data.len
+        used = o.use_at.len
+        if o.sect != DATA: panic("macho: .rept in section {o.sect}")
+      elif line == ".endr\n":
+        let n = o.data.len - from
+        let last = o.use_at.len
+        for k in 1..repeat:
+          for i in 0..n: o.data.push(o.data[from + i])
+          for u in used..last:
+            o.use_at.push(o.use_at[u] + k * n)
+            o.use_in.push(o.use_in[u])
+            o.use_kind.push(o.use_kind[u])
+            o.use_of.push(o.use_of[u])
+            o.use_plus.push(o.use_plus[u])
+        repeat = -1
+      else: one(&o, line)
+    else:
+      if line[line.len - 1] != '\n': panic("macho: a line without an end: {line}")
+      for part in line[0..line.len - 1].split("\n"): one(&o, part + "\n")
+  return file_of(&o)
+
+fn file_of(var o: Obj) -> [Byte]:
+  # The symbols: first those only this file sees, then the others, then what's missing.
+  var number_of: [Int] = []
+  var order: [Int] = []
+  for i in 0..o.names.len: number_of.push(-1)
+  for i in 0..o.names.len:
+    if o.where[i] >= 0 and not o.seen[i] and not local(o.names[i]): order.push(i)
+  let locals = order.len
+  for i in 0..o.names.len:
+    if o.where[i] >= 0 and o.seen[i]: order.push(i)
+  let outside = order.len - locals
+  for i in 0..o.names.len:
+    if o.where[i] < 0:
+      if local(o.names[i]): panic("macho: {o.names[i]} isn't defined")
+      order.push(i)
+  for i in 0..order.len: number_of[order[i]] = i
+  # The uses: a jump or a call inside the code is filled in, the rest is the linker's.
+  var relocs: [[Reloc]] = [[],[],[],[]]
+  for u in 0..o.use_at.len:
+    let id = o.use_of[u]
+    let kind = o.use_kind[u]
+    let at = o.use_at[u]
+    let from = o.use_in[u]
+    if kind <= B19 and o.where[id] == TEXT:
+      let d = o.off[id] / 4 - at + o.use_plus[u] / 4
+      if kind == B26:
+        if d < -33554432 or d >= 33554432: panic("macho: {o.names[id]} is too far away")
+        o.code[at] = o.code[at] | (d & 0x3ffffff)
+      else:
+        if d < -262144 or d >= 262144: panic("macho: {o.names[id]} is too far away")
+        o.code[at] = o.code[at] | ((d & 0x7ffff) << 5)
+      continue
+    if kind == B19: panic("macho: a conditional jump out of the file, to {o.names[id]}")
+    var to = id + 0
+    var plus = o.use_plus[u] + 0
+    if o.where[id] >= 0 and local(o.names[id]):
+      to = o.atom[id] + 0
+      if to < 0: panic("macho: no name before {o.names[id]}")
+      plus += o.off[id] - o.off[to]
+    let sym = number_of[to]
+    if kind == QUAD:
+      # (the distance stands where the address will)
+      for k in 0..8:
+        let b = byte((plus >>> (8 * k)) & 255)
+        if from == DATA: o.data[at + k] = b
+        else: o.vars[at + k] = b
+      relocs[from].push(Reloc(at, sym, 0, 0))
+      continue
+    if from != TEXT or plus < 0 or plus >= 8388608 or (plus > 0 and kind >= TLV_PAGE): panic("macho: {o.names[id]} is too far from {o.names[to]}")
+    let k = 2 if kind == B26 else 3 if kind == PAGE else 8 if kind == TLV_PAGE else 9 if kind == TLV_OFF else 4
+    relocs[from].push(Reloc(at * 4, sym, k, plus))
+  # Where everything lies.
+  let sizes = [o.code.len * 4, o.data.len, o.bss, o.vars.len]
+  var addr: [Int] = []
+  var place: [Int] = []
+  var a = 0
+  # (what takes no room in the file comes last, whatever its number)
+  for i in 0..4: addr.push(0)
+  for i in [TEXT, DATA, VARS, BSS]:
+    a = padded(a, o.align[i])
+    addr[i] = a
+    a += sizes[i]
+  let head = 32 + 72 + 4 * 80 + 24 + 24 + 80
+  let start = padded(head, 64)
+  let filled = addr[VARS] + sizes[VARS]
+  var at = start + padded(filled, 8)
+  for i in 0..4: place.push(0)
+  for i in 0..4:
+    place[i] = at
+    for r in relocs[i]: at += 16 if r.plus > 0 else 8
+  let symbols = at
+  let texts = symbols + 16 * order.len
+  var strings: [Byte] = [0]
+  var table: [Byte] = []
+  table.reserve(16 * order.len)
+  for i in 0..order.len:
+    let id = order[i]
+    table.write_le(strings.len, 4)
+    let w = o.where[id]
+    table.push(byte((1 if w < 0 else 14) | (0 if i < locals or w < 0 else 1)))
+    table.push(byte(w + 1))
+    table.write_le(0, 2)
+    table.write_le(addr[w] + o.off[id] if w >= 0 else 0, 8)
+    strings.write(o.names[id])
+    strings.push(0)
+  while strings.len % 8 != 0: strings.push(0)
+  var out: [Byte] = []
+  out.reserve(texts + strings.len)
+  for x in [0xfeedfacf, 0x0100000c, 0, 1, 4, 72 + 4 * 80 + 24 + 24 + 80, 0, 0]: out.write_le(x, 4)
+  # LC_SEGMENT_64, one for all sections
+  out.write_le(0x19, 4)
+  out.write_le(72 + 4 * 80, 4)
+  name16(&out, "")
+  out.write_le(0, 8)
+  out.write_le(a, 8)
+  out.write_le(start, 8)
+  out.write_le(filled, 8)
+  for x in [7, 7, 4, 0]: out.write_le(x, 4)
+  let names = ["__text", "__data", "__thread_bss", "__thread_vars"]
+  let flags = [0x80000400, 0, 0x12, 0x13]
+  for i in 0..4:
+    name16(&out, names[i])
+    name16(&out, "__TEXT" if i == TEXT else "__DATA")
+    out.write_le(addr[i], 8)
+    out.write_le(sizes[i], 8)
+    var count = 0
+    for r in relocs[i]: count += 2 if r.plus > 0 else 1
+    for x in [0 if i == BSS else start + addr[i], power(o.align[i]), place[i] if count > 0 else 0, count, flags[i], 0, 0, 0]: out.write_le(x, 4)
+  # LC_BUILD_VERSION: macOS 11, the first on ARM64
+  for x in [0x32, 24, 1, 11 << 16, 0, 0]: out.write_le(x, 4)
+  # LC_SYMTAB and LC_DYSYMTAB
+  for x in [2, 24, symbols, order.len, texts, strings.len]: out.write_le(x, 4)
+  for x in [0xb, 80, 0, locals, locals, outside, locals + outside, order.len - locals - outside]: out.write_le(x, 4)
+  for i in 0..12: out.write_le(0, 4)
+  if out.len != head: panic("macho: a head of {out.len} bytes")
+  while out.len < start: out.push(0)
+  for w in o.code: out.write_le(w, 4)
+  while out.len < start + addr[DATA]: out.push(0)
+  out.write(o.data)
+  while out.len < start + addr[VARS]: out.push(0)
+  out.write(o.vars)
+  while out.len < start + padded(filled, 8): out.push(0)
+  for i in 0..4:
+    if out.len != place[i]: panic("macho: section {i}'s list is at {out.len}")
+    # (from the end to the start, as assemblers write them)
+    for j in 0..relocs[i].len:
+      let r = relocs[i][relocs[i].len - 1 - j]
+      if r.plus > 0: relocation(&out, r.at, r.plus, 10)
+      relocation(&out, r.at, r.of, r.kind)
+  out.write(table)
+  out.write(strings)
+  return out

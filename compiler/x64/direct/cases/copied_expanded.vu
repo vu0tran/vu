@@ -1,0 +1,34 @@
+type Place:
+  line, col: Int
+type Node:
+  kind: Int
+  pos: Place
+  a: Int
+type Tree:
+  nodes: [Node] = []
+  items: [Int] = []
+type Parser:
+  tree: Tree
+  seen: Int = 0
+fn item(t: Tree, list: Int, i: Int) -> Int:
+  let at = list + i
+  return t.items[at]
+fn change(var p: Parser, k: Int) -> Int:
+  if p.seen > 1000: return change(&p, k)
+  p.tree.nodes[k % p.tree.nodes.len].pos.line += 5
+  p.seen += 1
+  return p.seen
+fn main():
+  var p = Parser(Tree())
+  for i in 0..6:
+    p.tree.nodes.push(Node(i, Place(i * 2, i), i * 3))
+    p.tree.items.push(5 - i)
+  var sum = 0
+  for round in 0..5:
+    for i in 0..6:
+      let d = p.tree.nodes[item(p.tree, 0, i)]
+      sum += change(&p, item(p.tree, 0, i))
+      sum = sum * 3 % 1000003 + d.pos.line + d.a
+  var o = "{sum}"
+  for n in p.tree.nodes: o += " {n.kind}:{n.pos.line}:{n.a}"
+  print(o)

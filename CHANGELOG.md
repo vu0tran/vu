@@ -162,6 +162,7 @@ no list, a set asked only for its size is counted, and a loop that looks for one
 - Attack rounds: 580 random programs against stock vuc, none different. The first byte-skipping version was up to
   15 times slower on short fields; timing every length found it, and it was redone.
 - Not run: a Mac, the full gate. Details: `compiler/x64/direct/RESULTS.md`.
+
 ## from_json passes over fields a type doesn't have
 
 A service seldom uses every field its clients send. In the order benchmark's items two of six (`name`, `tags`) aren't
@@ -196,6 +197,13 @@ them) and enums of plain data are copied when they are stored. In seven places t
 The first four were silent: programs built with this backend before should be built again. Two were found by a large program, two by hand, three by `fuzz.py`, which now makes optional fields, values
 swapped out of them, both arms of a conditional, one struct stored in several places, repeated lists and enums:
 31 of its first 895 programs differed from vuc, none of the 1,351 after the mends.
+
+Three more, about what a statement computes: the default in `m.get(k, d)` was only computed when the key is
+missing, so what it printed or where it stops was lost; `f().get(k, d)` called `f` twice; and so did
+`xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
+
+And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
+was expanded, so a later change of the element changed `d`.
 
 ## CI: a merge asks for the whole gate itself
 
@@ -319,6 +327,18 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## The direct backend on a Mac: object files without the assembler
+
+Most of the time a large program took on a Mac went into the system's assembler. `arm64 --object` encodes the
+instructions itself and writes the Mach-O file (compiler/x64/direct/macho.vu). The text way stays, and is the
+check: with `VU_X64_OBJECT=both` each program is built both ways and every section compared.
+
+- A program of 59.6 MB of x86-64 assembly, on an M-series Mac: 1.0 s of processor time from that text to the
+  object file. Lowering it to ARM64 text and assembling that took 54 s.
+- The checked tree that front.vu hands to emit.vu holds only what a node has: 62 MB instead of 122 for the same
+  program, and the same assembly comes out of it.
+- `VU_X64_OBJECT=both sweep.py tests`: 2,139 programs built both ways, no section that differs and none wrong.
 
 ## copy() of a map with Int keys and Shared values
 

@@ -55,6 +55,13 @@ type S:
   one: In
   op: Op
 
+fn ix(k: Int) -> Int:
+  let z = k & 1
+  return z
+fn up(k: Int) -> Int:
+  var z = k & 255
+  z += 1
+  return z
 fn mkev(k: Int) -> Ev:
   if k & 3 == 0: return Zero if k & 4 == 0 else At(Row(k, 1), k)
   return Num(k) if k & 3 == 1 else Pair(k, k + 1)
@@ -154,6 +161,8 @@ class Gen:
         k = self.r.random()
         if full and k < .7: return self.r.choice(full)
         if self.idx and k < .75: return self.r.choice(self.idx)
+        c = [n for n, t, w in self.vars if t == "Int"]
+        if c and k < .82: return f"ix({self.r.choice(c)})"
         if k < .97: return str(self.r.choice([0, 0, 1]))
         if k < .98: return "2"
         c = [n for n, t, w in self.vars if t == "Int"]
@@ -267,8 +276,8 @@ class Gen:
     def look(self, pad, o, t, change):
         x, out = self.new("x"), []
         read = {"In?": f"{x}.k + {x}.ys.len + {x}.rs[1].n", "Row?": f"{x}.id - {x}.n", "Int?": x, "[Int]?": f"{x}[0] + {x}.len", "Str?": f"{x}.len"}[t]
-        write = {"In?": [f"{x}.k += 1", f"{x}.ys = [7] * 3", f"{x}.rs[0].n = 6", f"{x}.rs = [Row(2, 3)] * 2"], "Row?": [f"{x}.n += 1", f"{x} = Row(8, 9)"],
-                 "Int?": [f"{x} += 1"], "[Int]?": [f"{x}[1] += 2", f"{x}.push(3)", f"{x} = [6] * 2"], "Str?": [f'{x} += "q"']}[t]
+        write = {"In?": [f"{x}.k += 1", f"{x}.k = up({x}.k)", f"{x}.ys = [7] * 3", f"{x}.rs[0].n = 6", f"{x}.rs = [Row(2, 3)] * 2"], "Row?": [f"{x}.n += 1", f"{x} = Row(8, 9)"],
+                 "Int?": [f"{x} += 1", f"{x} = up({x})", f"{x} += up({x})", f"{x} = {self.int(1)}"], "[Int]?": [f"{x}[1] += 2", f"{x}.push(3)", f"{x} = [6] * 2"], "Str?": [f'{x} += "q"']}[t]
         out.append(f"{pad}if {'var ' if change else ''}{x} = {o}:")
         if change: out.append(f"{pad}  {self.r.choice(write)}")
         return out + [f"{pad}  {self.mix(read)}"]
@@ -297,6 +306,12 @@ class Gen:
         if k < .62:
             q, v = self.place(r.choice(["Int?", "Str?"])), self.new("w")
             return [f"{pad}let {v} = {q} else {self.value('Str' if q.endswith('.e') else 'Int')}", f"{pad}{self.mix(v + ('.len' if q.endswith('.e') else ''))}"] if q else []
+        if k < .67:             # a closure's own copy
+            v, f, d, n = self.new("w"), self.new("f"), self.new("d"), self.place("Int")
+            out = [f"{pad}var {v} = {self.row()}", f"{pad}let {f} = own fn({d}: Int) => {v}.n * 10 + {v}.id + {d}"]
+            self.vars.append((v, "Row", True))
+            out.append(f"{pad}{v}.n += 1" if r.random() < .5 else f"{pad}{v} = {self.row()}")
+            return out + [f"{pad}{self.mix(f'{f}({n or 1}) + {v}.n')}"]
         if k < .8:              # one arm or the other, changed afterwards
             t = r.choice(["Row", "Row", "Row", "Ev", "Str", "[Int]", "In"])
             v = self.new("w")
@@ -571,7 +586,7 @@ class Gen:
 
 
 def front(path):
-    return subprocess.run([D / "front", path], env=ENV, capture_output=True, timeout=30)
+    return subprocess.run([D / "front", path], env=ENV, capture_output=True, timeout=1800)
 
 def repair(lines, tmp, prefix):
     """Replaces statements the checker rejects, one at a time. None when that doesn't work."""
@@ -652,7 +667,7 @@ def main():
                 print(f"batch {a.seed + batch}: not emitted: {err[:400]}")
                 continue
             r = subprocess.run([ROOT / "compiler/vuc", "build", "--debug", prog, "-o", tmp / "ref"], env=ENV,
-                               capture_output=True, timeout=300)
+                               capture_output=True, timeout=1800)
             if r.returncode: sys.exit("reference build failed: " + (r.stdout + r.stderr).decode()[:500])
             for c, src in cases.items():
                 x, y = run(tmp / "native", c, ARM and not dev.ARM), run(tmp / "ref", c)
