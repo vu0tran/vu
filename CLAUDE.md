@@ -38,6 +38,11 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
    runtime change. Nothing CPU-heavy runs while it does: it already uses every core, and several
    checks measure time and fail on a starved machine.
 
+CI on a pull request runs less than the gate: a change to the compiler's source skips `run_split.sh`,
+`run_differential.sh`, `run_mt.sh` and `run_wasm.sh`, and runs only the targeted tests whose C it changes. Main
+runs everything within two hours of a merge. For a risky change, run it all first:
+`gh workflow run gate.yml --ref BRANCH`.
+
 Batching branches: `tools/combine.sh [--prs 12,14] NEW BRANCH...` merges several pushed
 branches into one new branch (worktree `../vu-NEW`, off `origin/main`) with one rebuild, so the
 batch costs one CI run. CHANGELOG conflicts keep both sides, the generated files take ours and are

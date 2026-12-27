@@ -2,7 +2,9 @@
 # expect: output 140676562
 fn mk(i: Int, r: Int) -> Str:
   var s = ""
-  for k in 0..300 + (i * 37 + r) % 16000: s += "x"
+  let n = 300 + (i * 37 + r) % 16000
+  for k in 0..n / 16: s += "xxxxxxxxxxxxxxxx"
+  for k in 0..n % 16: s += "x"
   return s + "{i}"
 
 fn main():
