@@ -21,6 +21,28 @@ Found by a load test of an in-memory server, whose 99th percentile was 0.2 ms in
 the next. Test 7405 (a sleep, a receive's timeout and a connection beside 64 busy pairs) fails on the old
 runtime with 1, 2 and 4 threads and passes on this one; ThreadSanitizer (gcc) finds nothing in it.
 
+## Real programs as the measure (bench/apps)
+
+The small benchmarks said the optimizations of #252 and #258 made programs faster, and for joins, sorts and big
+maps they do. `bench/apps/apps.py` asks the same of real programs: the HTTP servers, the Redis server, jq,
+shellcheck and grep, each built by two compilers from the same source and put under the same load, taking turns.
+Running one compiler under two names shows its error: within 0.6% but for grep (4%) and one hello server (1.2%).
+
+Before #252 against #258 on Graviton4, processor time, 9 rounds: jq 12% less, on three filters; grep 10% less, of
+which its own error is 4%; Redis, shellcheck and the servers' usual ways within 1%, but **the server that parses
+JSON into a tree 3.9% more**. Both causes, found by putting the old C of one function at a time into the new:
+
+- A loop comparing two texts (`while j < name.len and lower(buf[i + j]) == name[j]`) had a wide scan since #252,
+  whose bound was computed before the loop. As the inner loop of a search it nearly always stops at its first
+  byte, so the arithmetic cost more than the passes: 2.4% of a request. The bound is now computed at the
+  third pass. Test 7395: every length to 70, offset and stopping place, against a Python model.
+- #258's test for a big block, written out in `vu_salloc` and the buffers' grow functions, which are inlined wherever strings are
+  made: 1.8%. It's in two functions of its own now, with the call of malloc or realloc.
+
+With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
+filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
+error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
 ## Big maps and big blocks: fewer waits on memory
 
 Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples were in one map lookup

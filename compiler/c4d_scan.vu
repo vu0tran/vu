@@ -52,6 +52,7 @@ type ScanPlan:
   sbase: [Str] = []      # each seq's base in C: "" or an Int variable or const v, read as s[i + v + k] (a span at v)
   prefix: Bool = false   # a membership test whose first mismatch exits the while loop
   cols: Str = ""         # a candidate table testing the first load directly
+  late: Str = ""         # what computes limv once the loop has made two passes ("": computed before the loop)
 
 fn no_scan() -> ScanPlan:
   return ScanPlan(false, "", [], [], [], [], [], [], [], [], "", "", [], "", {})
@@ -512,7 +513,16 @@ fn scan_hoist(var g: G, n: Node, var p: ScanPlan):
   for x in names:
     if x in s.changed or x in s.inc or x in s.dec or x in s.decl or x in s.refd or x in wr: return
   let v = tmp(&g)
-  emit(&g, "int64_t " + v + " = " + scan_lim(p) + ";")
+  # A loop comparing two texts (s[i + j] == name[j]) nearly always stops at its first byte or two, and is
+  # nearly always the inner loop of a search, so the bound's arithmetic before it costs more than its passes
+  # (bench/http's content_length: 2.4% of a request). Its bound is computed at the third pass, and
+  # until then allows no block. (A loop reading one text skips runs, which are usually longer.)
+  if p.seqs.len >= 2:
+    let c = tmp(&g)
+    emit(&g, "int64_t " + v + " = -((int64_t)1 << 62);")
+    emit(&g, "int " + c + " = 0;")
+    p.late = "if (" + c + " < 3 && ++" + c + " == 3) " + v + " = " + scan_lim(p) + ";"
+  else: emit(&g, "int64_t " + v + " = " + scan_lim(p) + ";")
   p.limv = v
 
 fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
@@ -532,6 +542,7 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   one = replace_all(one, "(vu_b16)", "")
   one = replace_all(one, "(~", "(!")
   var out: [Str] = []
+  if p.late != "": out.push(p.late + "")
   out.push("{{ /* the passes that only step " + p.ctr + ", skipped 16 at a time */")
   out.push("    int64_t vu_si = " + ctr + ", vu_lim = " + lim + ";")
   out.push("    if (vu_si >= {0 - kmin} && vu_si <= vu_lim" + low + ") {{")
