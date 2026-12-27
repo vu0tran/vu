@@ -20,8 +20,8 @@ key is another each time.
 `x in s.names` on a list of Str or Int in a struct goes through the same bits (`VU_KEEP_IN=off`).
 
 A function that is given the list (`find(b.rows, name)`) can't reach what is kept beside it in the struct.
-Such a call of a function that scans a list parameter it only reads now goes to a copy of it that takes the
-struct (`kp_lend`, `VU_KEEP_LEND=off`); this goes for every kind of kept scan.
+Such a call of a function that scans a list parameter it only reads, or gives it on to one that does, now
+goes to a copy of it that takes the struct (`kp_lend`, `VU_KEEP_LEND=off`); this goes for every kind of kept scan.
 
 Also in kept scans: a loop whose body changes a variable of its test by a method call (`k.bump()`) isn't
 kept now, as with `bump(&k)` before.

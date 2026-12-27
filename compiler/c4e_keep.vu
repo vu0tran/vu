@@ -38,7 +38,7 @@
 # alone in the whole program.
 #
 # A function given the list (fn find(rows: [Row], name: Str), called find(b.rows, name)) can't reach the
-# word in the struct. Such a call, of a function that scans a parameter it only reads, calls a copy of
+# word in the struct. Such a call, of a function that scans a parameter it only reads (or gives it on to one), calls a copy of
 # it that takes the struct in the list's place and reads the field (kp_lend). The other calls, and what
 # the function does, stay as they were.
 #
@@ -1027,7 +1027,8 @@ fn kp_breaks(var k: Kp, var b: Node, sv: Str):
 # ---- lists given to functions
 
 # The parameters of function it that are lists it only reads and scans over their whole length
-fn kp_lendable(it: Node) -> [Int]:
+# (or gives on, as a whole, to a function that does: given holds what's known of those)
+fn kp_lendable(it: Node, given: {Str: [Int]}) -> [Int]:
   var out: [Int] = []
   if not kp_item(it) or it.names.len > 0 or it.name.startswith("__op__"): return out
   for i in 0..it.kids[0].kids.len:
@@ -1035,7 +1036,7 @@ fn kp_lendable(it: Node) -> [Int]:
     if p.flag or p.flag2 or p.op != "" or p.kids.len > 0 or not p.ty.startswith("["): continue
     # (another variable of its name inside would be replaced too)
     if kp_sets(it.kids[1], p.name) or kp_has(it.kids[1], ["lambda", "fnstmt", "spawn", "select"]): continue
-    if kp_scans_name(it.kids[1], p.name) and kp_uses_ok(it.kids[1], p.name): out.push(i)
+    if (kp_scans_name(it.kids[1], p.name) or kp_gives(it.kids[1], p.name, given)) and kp_uses_ok(it.kids[1], p.name): out.push(i)
   return out
 
 # Every use of list name in e is one that a field can stand in for: gone over, its length, an element,
@@ -1050,6 +1051,16 @@ fn kp_uses_ok(e: Node, name: Str) -> Bool:
     elif e.k == "call" and i > 0 and e.kids[0].k == "name" and e.kids[i].k == "arg" and e.kids[i].kids.len == 1 and lix_is(e.kids[i].kids[0], name): continue
     elif not kp_uses_ok(e.kids[i], name): return false
   return true
+
+fn kp_gives(e: Node, name: Str, given: {Str: [Int]}) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in given:
+    for i in given[e.kids[0].name]:
+      if i + 1 >= e.kids.len: continue
+      let a = copy_node(e.kids[i + 1])
+      if a.k == "arg" and a.name == "" and a.kids.len == 1 and lix_is(a.kids[0], name): return true
+  for c in e.kids:
+    if kp_gives(c, name, given): return true
+  return false
 
 fn kp_scans_name(e: Node, name: Str) -> Bool:
   if kp_loopish(e):
@@ -1079,15 +1090,17 @@ fn kp_as_field(e: Node, name: Str) -> Node:
 # The functions kp_lend may copy, by name, with those parameters. (A name two items have isn't one.)
 fn kp_lenders(items: [Node]) -> {Str: [Int]}:
   var out: {Str: [Int]} = {}
-  var seen: {Str: Bool} = {}
+  var times: {Str: Int} = {}
   for it in items:
-    if it.k != "fn": continue
-    if it.name in seen:
-      if it.name in out: out.remove(it.name)
-      continue
-    seen[it.name] = true
-    let ps = kp_lendable(it)
-    if ps.len > 0: out[it.name] = ps
+    if it.k == "fn": times[it.name] = times.get(it.name, 0) + 1
+  # (until no function more gives its list on)
+  var before = -1
+  while out.len != before:
+    before = out.len
+    for it in items:
+      if it.k != "fn" or it.name in out or times.get(it.name, 0) != 1: continue
+      let ps = kp_lendable(it, out)
+      if ps.len > 0: out[it.name] = ps
   return out
 
 # (the first pass keeps the types of the fields such calls pass, and of the names those scans test)
@@ -1098,7 +1111,8 @@ fn kp_look_lent(items: [Node], var names: {Str: Bool}, var ids: {Int: Bool}):
   for it in items:
     if kp_item(it): kp_look_calls(it.kids[1], fs, &names, &used)
   for it in items:
-    if it.k != "fn" or not (it.name in used): continue
+    # (all of them: one may be reached only through another)
+    if it.k != "fn" or used.len == 0 or not (it.name in fs): continue
     for i in fs[it.name]:
       let nm = it.kids[0].kids[i].name + ""
       let b = kp_as_field(it.kids[1], nm)
