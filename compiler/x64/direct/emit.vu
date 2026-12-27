@@ -2614,7 +2614,7 @@ fn invoke1(g:Info,var b:B,e:N):
   elif not method and lookup(b,n)>=0 and b.locals[lookup(b,n)].lam>=0:
     melt_call(g,&b,e,"",false)
     return
-  elif method or lookup(b,n)>=0:
+  elif method or h.k!="name" or lookup(b,n)>=0:
     indirect = true
     dest = argval(g,&b,h)
   if method and n in ["push","pop","swap","sort","reserve"] and t.startswith("[") and width_of(g,&b,h.c[0])>0:

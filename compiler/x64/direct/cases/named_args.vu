@@ -1,0 +1,38 @@
+# Arguments by name: left out, in another order, and computed in the order they're written.
+type Box:
+  w: Int = 1
+  h: Int = 2
+  label: Str = "none"
+
+type Shape:
+  Dot
+  Circle(r: Float, name: Str)
+  Rect(w: Int, h: Int)
+
+fn say(s: Str, n: Int) -> Int:
+  print(s)
+  return n
+
+fn mix(a: Int, b: Int = 10, c: Int = 100, d: Str = "d") -> Str: return "{a} {b} {c} {d}"
+
+fn grow(var b: Box, per: Int = 1, times: Int = 1) -> Int:
+  b.w += per * times
+  return b.w
+
+fn main():
+  print("{mix(1)} {mix(1, 2)} {mix(1, c: 3)} {mix(d: "x", a: 5)} {mix(c: 7, b: 8, a: 9)}")
+  print("{mix(c: say("c", 3), a: say("a", 1), b: say("b", 2))}")
+  let b = Box(label: "z", w: 5)
+  print("{b.w} {b.h} {b.label}")
+  let c = Box(h: say("h", 4), w: say("w", 3))
+  print("{c.w} {c.h} {c.label}")
+  var d = Box()
+  print("{grow(&d, times: 3)} {grow(&d, times: 2, per: 10)} {d.w}")
+  match Circle(name: "n{1}", r: 2.5):
+    Circle(r, name): print("{r} {name}")
+    _: print("?")
+  match Rect(h: say("rh", 1), w: say("rw", 2)):
+    Rect(w, h): print("{w} {h}")
+    _: print("?")
+  var xs = [3, 1, 2]
+  print("{mix(b: xs.pop(), a: xs.len)}")
