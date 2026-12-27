@@ -1,0 +1,33 @@
+# attack: literal limits in both orders, exact counts, a needle with effects, empty, overlapping and Unicode matches
+# expect: output 658806 30
+fn next(s: Str, var calls: Int) -> Str:
+  calls += 1
+  return s + ""
+
+fn score(s: Str, part: Str, var calls: Int) -> Int:
+  var flags = 0
+  if s.count(next(part, &calls)) != 0: flags += 1
+  if s.count(part) > 0: flags += 2
+  if s.count(part) >= 1: flags += 4
+  if 0 != s.count(part): flags += 8
+  if 0 < s.count(part): flags += 16
+  if 1 <= s.count(part): flags += 32
+  if s.count(part) == 0: flags += 64
+  if s.count(part) <= 0: flags += 128
+  if s.count(part) < 1: flags += 256
+  if 0 == s.count(part): flags += 512
+  if 0 >= s.count(part): flags += 1024
+  if 1 > s.count(part): flags += 2048
+  if s.count(part) == 1: flags += 4096
+  if s.count(part) != 1: flags += 8192
+  if 1 < s.count(part): flags += 16384
+  if s.count(part) >= 2: flags += 32768
+  return flags
+
+fn main():
+  var calls = 0
+  var sum = 0
+  for s in ["", "ab", "abababa", "é中🙂", "xyzzzy"]:
+    for part in ["", "a", "aba", "z", "中", "no"]:
+      sum += score(s, part, &calls)
+  print("{sum} {calls}")

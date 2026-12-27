@@ -1,0 +1,12 @@
+# attack: a varying loop variable or a reassigned argument prevents reusing a search result
+# expect: output A/3 XX/0 B/8 SS/10 İ/13 UNKNOWN/-1 END
+fn labels(text: Str, words: [Str]) -> Str:
+  var out = ""
+  var token = ""
+  for word in words:
+    token = word
+    out += "{word.upper()}/{text.find(token)} "
+  return out + "END"
+
+fn main():
+  print(labels("xx-a-xx-b-ß-İ",["a","xx","b","ß","İ","unknown"]))

@@ -1,0 +1,47 @@
+# attack: sorts read only near their ends against the whole sort: sizes around the cutoffs, equal and extreme values, orders that keep improving, both directions, an empty and a truncated list
+# expect: output 0 388125
+fn sum(xs: [Int], lo: Int, hi: Int) -> Int:
+  var s = 7
+  for i in 0..lo: s = s *% 31 +% xs[i]
+  for i in 0..hi: s = s *% 31 +% xs[xs.len - 1 - i]
+  return s
+fn make(n: Int, kind: Int) -> [Int]:
+  var xs: [Int] = []
+  var z = n + kind
+  for i in 0..n:
+    z = (z * 1103515245 + 12345) % 2147483648
+    if kind == 0: xs.push(z - 1000000000)
+    elif kind == 1: xs.push(i)
+    elif kind == 2: xs.push(n - i)
+    elif kind == 3: xs.push(z / 65536 % 3)
+    elif z % 50 == 0: xs.push(9223372036854775807 - z % 3)
+    else: xs.push(-9223372036854775807 - 1 + z % 7)
+  return xs
+fn main():
+  var bad = 0
+  var t = 0
+  for n in [1, 2, 11, 12, 63, 64, 65, 127, 128, 129, 1000, 1023, 5000, 70000]:
+    for kind in 0..5:
+      let xs = make(n, kind)
+      let up = sorted(xs)
+      let down = sorted(xs, reverse: true)
+      let full = sum(up, 1, 1)
+      let fulld = sum(down, 1, 1)
+      let a = sorted(xs)
+      if (7 *% 31 +% a[0]) *% 31 +% a[a.len - 1] != full: bad += 1
+      let b = sorted(xs, reverse: true)
+      if (7 *% 31 +% b[0]) *% 31 +% b[b.len - 1] != fulld: bad += 1
+      if n >= 64:
+        let c = sorted(xs)
+        if c[0] != up[0] or c[3] != up[3] or c[c.len - 2] != up[n - 2] or c[c.len - 5] != up[n - 5]: bad += 1
+        var d = copy(xs)
+        d.sort(reverse: true)
+        var s = 7
+        for i in 0..40: s = s *% 31 +% d[i]
+        if s != sum(down, 40, 0): bad += 1
+        var e = copy(xs)
+        e.sort()
+        e.truncate(9)
+        if sum(e, 9, 0) != sum(up, 9, 0) or e.len != 9: bad += 1
+      t += n
+  print("{bad} {t}")

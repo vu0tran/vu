@@ -1,0 +1,18 @@
+# attack: stable ties on early and late pages, full length, partial last page and skipped overflowing offset
+# expect: output 130300 215725 1642825 973050 1465500 279202 70000 70000
+type Row:
+  value, index: Int
+
+fn page(offset: Int, active: Bool) -> Int:
+  var rows: [Row] = []
+  for i in 0..70000: rows.push(Row((i * 31) % 201, i))
+  rows.sort(key: fn(row) => row.value)
+  var value = rows.len
+  if active:
+    for i in offset..min(offset + 25, rows.len): value += rows[i].index
+  return value
+
+fn main():
+  var answer = ""
+  for pos in [0, 17, 301, 3999, 4097, 69997, 70002]: answer += "{page(pos, true)} "
+  print(answer + "{page(9223372036854775807, false)}")

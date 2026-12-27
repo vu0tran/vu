@@ -1,0 +1,24 @@
+# attack: predict indented keys across reordering, shared prefixes, duplicate keys and escapes
+# expect: output 1.2.A,3.4.B,6.5.C,-9.8.D,11.10.é,12.13.F
+type Row:
+  id: Int
+  id2: Int
+  label: Str
+
+fn read_row(text: Str) -> Str:
+  let r = from_json(text, Row) else return "?"
+  return "{r.id}.{r.id2}.{r.label}"
+
+fn main():
+  let docs = [
+    "{{\"id\":1,\"id2\":2,\"label\":\"A\"}}",
+    "{{\r\n        \"id\":3,\n        \"id2\":4,\t \"label\":\"B\"}}",
+    "{{ \"id2\":5,\n    \"unknown\":[{{\"id2\":7}}],\t \"id\":6,\r \t\"label\":\"C\" }}",
+    "{{ \"id\":7,    \"id2\":8,    \"label\":\"D\",        \"id\":-9}}",
+    "{{\r\t \"label\":\"é\",  \"id2\" : 10, \"\\u0069d\":11}}",
+    "{{\"id\":12,        \"id22\":100,   \"id2\":13,   \"label\":\"F\"}}"]
+  var out = ""
+  for text in docs:
+    if out != "": out += ","
+    out += read_row(text)
+  print(out)

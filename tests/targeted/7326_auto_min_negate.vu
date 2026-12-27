@@ -1,0 +1,5 @@
+# attack: negating the smallest representable Int still traps
+# expect: panic integer overflow
+fn main():
+  let bottom = -9223372036854775807 - 1
+  print("{-bottom}")

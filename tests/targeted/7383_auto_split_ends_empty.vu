@@ -1,0 +1,10 @@
+# attack: a split read only for its count still refuses an empty separator
+# expect: panic split() separator can't be empty
+fn count(s: Str, sep: Str) -> Int:
+  let p = s.split(sep)
+  return p.len
+fn main():
+  var sep = "a"
+  print("{count("abc", sep)}")
+  sep = sep.replace("a", "")
+  print("{count("abc", sep)}")

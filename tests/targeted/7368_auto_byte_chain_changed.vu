@@ -1,0 +1,20 @@
+# attack: do not substitute a different argument or a shadowed byte constant
+# expect: output 500 623
+const LIMIT: Byte = 'z'
+
+fn last(x: Byte) -> Bool:
+  return x == LIMIT
+
+fn changed(y: Byte) -> Bool:
+  return last('a') or y == 'a' or y == 'b' or y == 'c' or y == 'd' or y == 'e'
+
+fn named(LIMIT: Byte) -> Bool:
+  return last(LIMIT) or LIMIT == 'a' or LIMIT == 'b' or LIMIT == 'c' or LIMIT == 'd' or LIMIT == 'e'
+
+fn main():
+  var first = 0
+  var second = 0
+  for k in 0..256:
+    if changed(byte(k)): first += k + 1
+    if named(byte(k)): second += k + 1
+  print("{first} {second}")
