@@ -5863,12 +5863,19 @@ fn all_types(var g:Info,e:N):
 fn loadtree(var g:Info,src:Str,support:Bool):
   var pos=0
   while pos<src.len:
-    let e=parse(src,&pos)
+    var e=parse(src,&pos)
     if support and e.n=="main": continue
     let i=g.items.len
     if not support and e.n in g.fun: panic("duplicate or reserved native name {e.n}")
     if e.k=="fn":
       g.fun[e.n]=i
+      # (its label would be Vg, to an ARM64 assembler a register's name)
+      if e.n=="g":
+        g.fun["g__f"]=i
+        e.n="g__fn"
+        g.fun[e.n]=i
+        g.items.push(e)
+        continue
       # (front.vu's name for it where it's called as a method: no variable has that)
       g.fun[e.n+"__f"]=i
     elif e.k=="type":
