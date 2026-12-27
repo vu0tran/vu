@@ -1320,6 +1320,7 @@ fn is_place(b:B,e:N)->Bool:
   if e.k=="name": return lookup(b,e.n)>=0 and b.locals[lookup(b,e.n)].parts.len==0
   if e.k=="ifx": return is_place(b,e.c[1]) or is_place(b,e.c[2])
   if e.k=="orelse": return is_place(b,e.c[0]) or (not e.a and is_place(b,e.c[1]))
+  if e.k=="chain": return e.c[1].k=="field"
   if e.k=="call": return e.c[0].k=="field" and e.c[0].n=="get"
   return e.k=="field" or e.k=="index"
 
@@ -1749,7 +1750,35 @@ fn expr(g:Info,var b:B,e:N):
     forget(&b,sure)
     b.code += "{end}:\n"
   elif k=="lambda": closure(g,&b,e)
+  elif k=="chain":
+    # (x?.f: what x holds in a variable for e.c[1], or nil)
+    let l=newlabel(&b)
+    let sure=b.seen.len
+    let depth=b.locals.len
+    # (what changes it gets it where it is)
+    let at=e.a and stored(b,e.c[0]) and not vague(typ(g,b,e.c[0]))
+    if at:
+      place(g,&b,e.c[0],false)
+      b.code+=" mov (%rax),%rcx\n xor %edx,%edx\n test %rcx,%rcx\n sete %dl\n"
+    else: optional(g,&b,e.c[0])
+    b.code+=" test %rdx,%rdx\n jnz {l}\n"
+    let slot=bind(&b,e.n,inside(g,b,e.c[0]),at)
+    if e.t=="~void":
+      expr(g,&b,e.c[1])
+      b.code+=" xor %edx,%edx\n"
+    else: optional(g,&b,e.c[1])
+    scope(&b,depth)
+    forget(&b,sure)
+    b.code+="{l}:\n"
+    if at:
+      let p=path(g,b,e.c[0],true)
+      kill(&b,p,true)
   else: missed(&b,e,"expr")
+
+# The type of what the optional e holds.
+fn inside(g:Info,b:B,e:N)->Str:
+  let t=typ(g,b,e)
+  return t[0..t.len-1]+"" if t.endswith("?") else t+""
 
 
 # Choices worked out without a branch to guess wrong: both values are ready, or made of what is.

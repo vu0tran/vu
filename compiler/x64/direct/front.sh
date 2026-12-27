@@ -18,12 +18,14 @@ awk '/^    swap\(&ety, &g.ety\)$/ && !n++ {print; print "    for key, v in ety: 
 # What the checker finds out of a call and a value, kept by node for front.vu: the function a call means
 # (g.to; "@NAME" is one of an interface's, on a value of the interface's type), and an expression that's
 # turned into another type where it stands (g.turn, "FROM>TO"): a struct into an interface's value, a
-# number into an optional.
+# number into an optional. g.chain: for x?.f, the node of f on what x holds, and its type (g.ety).
 awk '/^fn ety_put\(/{print;print "  g.ety[e.id] = t + \"\"";skip=1;next} /^fn place\(/{skip=0} skip{next}
      /^fn coerce\(/{print "fn turned(var g: G, e: Node, t: Str, want: Str):"; print "  if want == \"\" or t == want or t == \"~nil\": g.turn.remove(e.id)"; print "  else: g.turn[e.id] = t + \">\" + want"; print ""}
      /^  return coerce\(g, code, r\.ty, expect, e\.line\)$/{print "  turned(&g, e, r.ty, expect)"; a++}
      /^  # through the interface value.s table$/{print "  g.to[e.id] = \"@\" + n"; b++}
-     {print} END{if(a!=1||b!=1) exit 1}' c3_expr.vu >"$w/expr"
+     /^    rt = oc_result\(g, ft\)$/{print "    g.chain[e.id] = fx.id"; print "    g.ety[fx.id] = ft + \"\""; c++}
+     /^    rt = oc_result\(g, cr\.ty\)$/{print "    g.chain[e.id] = c.id"; print "    g.ety[c.id] = cr.ty + \"\""; c++}
+     {print} END{if(a!=1||b!=1||c!=2) exit 1}' c3_expr.vu >"$w/expr"
 awk '/^fn call_user_or_spawn\(/{print; print "  g.to[e.id] = name + \"\""; a++; next}
      /^            c = box_iface\(g, mc, r\.ty, pt\)$/{print "            turned(&g, a, r.ty, pt)"; b++}
      /^          let co = coerce\(g, r\.code, r\.ty, pt, a\.line\)$/{print "          turned(&g, a, r.ty, pt)"; b++}
@@ -36,9 +38,9 @@ awk '/^  return coerce\(g, rv \+ "\.val", inner_of\(cr\.ty\), expect, e\.line\)$
 # What a loop's own test proves of its index (lt_facts), kept by node for front.vu. Its proofs of ranges
 # (rprove) aren't used: nearly all need a test before the loop, and the ones that don't took out none of
 # the 385 overflow checks in dev.py's 33 programs.
-awk '/^type G:$/{print; print "  fits: {Int: Int} = {}"; print "  split: Bool = false"; print "  to: {Int: Str} = {}"; print "  turn: {Int: Str} = {}"; n++; next} {print} END{if(n!=1) exit 1}' c2_types.vu >"$w/types"
+awk '/^type G:$/{print; print "  fits: {Int: Int} = {}"; print "  split: Bool = false"; print "  to: {Int: Str} = {}"; print "  turn: {Int: Str} = {}"; print "  chain: {Int: Int} = {}"; n++; next} {print} END{if(n!=1) exit 1}' c2_types.vu >"$w/types"
 awk '/^  var sig = ""$/{print "  let lt = lt_facts(g, node.kids[1], params)"; print "  for id, x in lt: g.fits[id] = x"; print; a++; next}
-     /^    for id, x in w.plain_idx: g.plain_idx\[id\] = x \+ ""$/{print; print "    for id, x in w.fits: g.fits[id] = x"; print "    for id, x in w.to: g.to[id] = x + \"\""; print "    for id, x in w.turn: g.turn[id] = x + \"\""; b++; next}
+     /^    for id, x in w.plain_idx: g.plain_idx\[id\] = x \+ ""$/{print; print "    for id, x in w.fits: g.fits[id] = x"; print "    for id, x in w.to: g.to[id] = x + \"\""; print "    for id, x in w.turn: g.turn[id] = x + \"\""; print "    for id, x in w.chain: g.chain[id] = x"; b++; next}
      {print} END{if(a!=1||b!=1) exit 1}' "$w/driver" >"$w/driver.2"
 cat c1_front.vu "$w/types" "$w/expr" "$w/calls" "$w/stmt" c4[a-z]*.vu "$w/driver.2" c6_pkg.vu c7_fmt.vu c8_report.vu runtime_gen.vu "$d/front.vu" >"$w/front.vu"
 VU_PARMAP_OFF=pm,pr,pf,pp ./vuc build "$w/front.vu" -o "$d/front"

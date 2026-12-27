@@ -76,6 +76,8 @@ fn type_of(var g: G, t: Str, line: Int) -> Str:
 fn settle(var g: G, var e: Node, var used: {Str: Bool}):
   if e.k == "let" or e.k == "param" or e.k == "typearg": e.ty = type_of(&g, e.ty, e.line)
   if e.k == "lambda": e.ret = type_of(&g, e.ret, e.line)
+  if e.id in g.chain: unchain(&g, &e)
+  if e.k == "match": choices(g, &e)
   for i in 0..e.kids.len: settle(&g, &e.kids[i], &used)
   if e.k == "call" and e.id in g.to: meant(&g, &e, &used)
   elif e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.gtype_nodes:
@@ -96,6 +98,47 @@ fn settle(var g: G, var e: Node, var used: {Str: Bool}):
       elif want.endswith("?") and is_scalar(from) and from == inner:
         let line = e.line
         e = made_node(&g, "wrap", line, want, [copy_node(e)])
+
+# x?.f and x?.f(y): "chain" with x, and the field or the call on a variable that holds what's in x. nil when
+# x is.
+fn unchain(var g: G, var e: Node):
+  let id = g.chain[e.id]
+  let line = e.line
+  var whole = copy_node(e)
+  whole.id = id
+  let call = e.k == "call"
+  var f = copy_node(e.kids[0]) if call else copy_node(e)
+  let x = copy_node(f.kids[0].kids[0])
+  let of = g.ety.get(x.id, "?")
+  let name = "x__{e.id}"
+  f.op = ""
+  f.kids = [named(&g, "name", name, line, of[0..of.len - 1] + "", [])]
+  if call: whole.kids[0] = f
+  else:
+    whole = f
+    whole.id = id
+  let t = g.ety.get(id, "")
+  let result = t + "" if t == "~void" or t.endswith("?") else t + "?"
+  let to = g.to.get(id, "")
+  var changes = to in g.fns and g.fns[to].params.len > 0 and g.fns[to].params[0].is_var
+  if to.startswith("@"):
+    let one = to[1..to.len] + ""
+    changes = g.ifns[one].params[0].is_var
+  e = named(&g, "chain", name, line, result, [x, whole])
+  e.flag = changes
+
+# A match's arms with their variants' whole names: two modules may each have a variant of that name.
+fn choices(g: G, var e: Node):
+  var t = g.ety.get(e.kids[0].id, "")
+  if t not in g.enums: return
+  for i in 1..e.kids.len:
+    let name = e.kids[i].name + ""
+    if e.kids[i].k != "arm" or name == "_": continue
+    let bare = name[name.rfind(".") + 1..name.len] + ""
+    var found = ""
+    for v in g.enums[t].variants:
+      if v.name == name or v.name == bare or (found == "" and v.name.endswith("__" + bare)): found = v.name + ""
+    if found != "": e.kids[i].name = found
 
 fn meant(var g: G, var e: Node, var used: {Str: Bool}):
   let to = g.to[e.id] + ""
