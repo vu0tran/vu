@@ -1,6 +1,49 @@
 # Results
 
-## ARM64, 2026-12-26
+## ARM64, second round: the other programs, 2026-12-26
+
+The same kind of machine as below (c8g.xlarge, Graviton4), the same stock vuc and clang-19, commit e2983393.
+
+| | Start | End |
+|---|---:|---:|
+| 33 other programs (dev.py bench, twice), median of LLVM | 70% | 91% |
+| the same, geometric mean | 58% | 69% |
+| programs at 90% or more | 9 | 17 or 18 |
+| vknip, pdf-lib (paired.py) | 86.9% | 88.6% |
+| vknip, 1,002 files | 108.2% | 113.2% |
+| cold vknip build | 2.9 s | 2.88 to 2.93 s (five) |
+| memory, geometric mean, of LLVM's | 1.6x | 1.5x |
+
+The median is the 17th of 33, and the programs around it are at 88 to 92%: a run may give 90 or 92. A single
+short program moves by several points between runs (join: 85 to 97%).
+
+| Change | Program: before, after |
+|---|---|
+| A map looks at a pair of slots without a branch, in a third fewer instructions | bigrams 84, 101; interleave/small 69, 93 |
+| Up to 8 keys need no slots, and a loop over a list fetches ahead in a big map | template 72, 82; wc 69, 96; dict 80, 98 |
+| A list that a loop pushes to keeps its length and storage in registers | vm 54, 117 |
+| int, float, strip and split written for this backend, no heap cells for their results | parse_strip 67, 153; workloads/wordfreq 66, 81; csvroll 72, 78 |
+| A search for one byte 8 bytes at a time; slices as keys without a header | template 83, 94 |
+| 1 if c else 0 is c | life 85, 94 |
+| Lists grow from 4 to 16, and are dropped backwards | recs 87, 97 |
+| `while i < n and s[i]`: one comparison, one branch; loops aligned | tokens 90, 96; vm 117, 138 |
+| Closures expanded where a small function calls them; `if c: n += 1` without a branch | hof 18, 49; sum 21, 33 |
+
+Tried and dropped: fetching the next free block when one is taken. The lists of free blocks are often one
+long, and a prefetch of address 0 costs a page walk: wordfreq fell from 130% to 64%. -O2 for the C runtime
+gives nothing (it takes 2 s longer).
+
+Correctness: all 86 programs of dev.py test match on Graviton4 and on x86-64. fuzz.py: 2,063
+programs on Graviton4 (1,231 on the last commit) and 417 on x86-64, none differ. fuzz_texts.py, new, is aimed at
+what this round added: 270 programs on Graviton4 (150 on the last commit) and 152 on x86-64, none differ. stress.py: 279 comparisons, the same one
+differs as before; peak memory on 4,000 files 48.6 MiB against 42.8. Rereading the changes found two bugs
+that fuzz.py had missed, both in lists kept in registers: a list changed by a function called in a
+condition kept its old length, and loading it again after a call that can fail lost the failure. cases/lists_cond.vu
+has both, and fuzz_texts.py finds the first in 11 of 12 rounds with the fixes taken out.
+
+Not done: a Mac, Neoverse V3, the full gate. Integer overflow still isn't checked here.
+
+## ARM64, first round, 2026-12-26
 
 One c8g.xlarge (Graviton4, 4 cores), Ubuntu 24.04, stock vuc with clang-19 run in turn with it.
 
@@ -30,7 +73,7 @@ backend finishes). fuzz.py: about 1,900 programs over the round, none differ; 49
 last commit. Peak memory of vknip on 4,000 files: 46.8 MiB against 43.1. As on x86-64, integer overflow
 isn't checked here and is in the stock build, which flatters these figures a little.
 
-The programs furthest behind: join 2%, rays 11%, stc 16%, hof 18%, sum 21% (HANDOFF.md says why).
+The programs furthest behind then: join 2%, rays 11%, stc 16%, hof 18%, sum 21%.
 
 ## Linux x86-64: vknip: direct backend against stock vuc with Clang 19
 

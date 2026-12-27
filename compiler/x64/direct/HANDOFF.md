@@ -3,23 +3,24 @@
 ## Start here
 
 The main targets are ARM64: Graviton and Macs (Apple silicon). vknip on pdf-lib is over its target, 80%
-of LLVM or more, on every machine measured. **What's left: the median of the other programs, and the
-Mac's cold build**, which was over its 7.5 s limit when last measured.
+of LLVM or more, on every machine measured, and the median of 33 other programs is 91% on Graviton4.
+**What's left: the Mac's cold build**, which was over its 7.5 s limit when last measured, and the
+programs far behind (below).
 
-Measured on 2026-12-26. Graviton4 is a c8g.xlarge with nothing else running, at commit d93c8ecd. The other
-two are GitHub's runners: Neoverse V3 at e65cfe78, the M1 at 2bdb5d47, before this round (no Mac runner
-was free since).
+Measured on 2026-12-26. Graviton4 is a c8g.xlarge with nothing else running, at commit e2983393. The other
+two are GitHub's runners and older: Neoverse V3 at e65cfe78, before the round that took the median from
+69% to 91%, and the M1 at 2bdb5d47, before the one before that (no Mac runner was free since).
 
 | | Graviton4 (Neoverse V2) | Neoverse V3 | Apple M1, older commit |
 |---|---|---|---|
 | dev.py test, fuzz.py, check.py | all match | all match | all match |
-| vknip, pdf-lib, of LLVM | 87.5% (was 83.1%) | 84.3% (was 80.3%) | 84.9% |
-| vknip, 1,002 files, of LLVM | 111.8% (was 100.9%) | 105.4% (was 93.5%) | 103.6% |
+| vknip, pdf-lib, of LLVM | 88.6% (was 83.1%) | 84.3% (was 80.3%) | 84.9% |
+| vknip, 1,002 files, of LLVM | 113.2% (was 100.9%) | 105.4% (was 93.5%) | 103.6% |
 | cold vknip build | 2.9 s | 3.0 s | **8.4 to 8.8 s** |
-| 33 other programs, median of LLVM | 69% (was 46%) | 73% (was 43%) | 32% |
-| memory, geometric mean, of LLVM's | 1.6x | 1.6x | 2.6x |
+| 33 other programs, median of LLVM | 91% (was 46%) | 73% (was 43%) | 32% |
+| memory, geometric mean, of LLVM's | 1.5x | 1.6x | 2.6x |
 
-Merged with main at c2a92d4f, against that LLVM path: 87.0%, 113.8% and a median of 71%, all 77 tests match.
+Merged with main at c2a92d4f, against that LLVM path, at d93c8ecd: 87.0%, 113.8% and a median of 71%.
 
 **Not known:** anything about a Mac since 2bdb5d47: tests, speed, or whether allocating registers on every
 core brings its cold build back under 7.5 s. On a Mac: `sh front.sh`, `python3 dev.py test`, then
@@ -83,6 +84,7 @@ The loop is [dev.py](dev.py), which keeps everything that doesn't depend on the 
     dev.py bench [NAME...]        speed and memory against LLVM
     PDF_LIB=... dev.py vknip      vknip: check.py and paired.py. It must stay above 80%
     fuzz.py --seed N --known      a batch of edits; a new seed each time
+    fuzz_texts.py --seed N        the same, for texts, numbers, maps, growing lists and closures
     stress.py NATIVE REFERENCE    the same
 
 Compare speeds only between runs taken side by side, as dev.py and paired.py do: a shared machine's
@@ -114,11 +116,11 @@ What to try next. The figures are Graviton4's, of LLVM:
 
 1. The Mac, as above. The C runtime's build runs beside the rest: whichever ends last is the one to cut.
 2. Structs of plain values inside lists, where the front end's rewrite into a list per field can't be
-   used (generic functions, sort, a whole element read): msort 53%, graph 60% (twice LLVM's cache misses).
-3. Floats in d registers across operations, not through x registers and slots: rays 11%, stc 16%.
-4. A local list's length and storage in registers while a loop pushes and pops: vm 54% (it waits for
-   the length it has just stored).
-5. Closures passed to a small function, called where they are: hof 18%. Vector loops: sum 21%.
+   used (generic functions, sort, a whole element read): msort 54%, graph 60% (twice LLVM's cache misses).
+3. Floats in d registers across operations, not through x registers and slots: rays 11%, stc 16%, addt 60%.
+4. Texts: their headers are blocks of their own, LLVM's lie in the list. deps 76% (a cache miss more for
+   each name), logstats 57%, strings 55%, calc 68% (small texts made and freed in a loop).
+5. Vector loops: sum 33%, hof 49%. This backend has none.
 6. collection_paths/join is at 2%: stock vuc builds an index for the inner loop. That decision is made
    while C is written; made on the checked tree, both backends would have it. The same goes for the
    rule wraps() in emit.vu ((i + 1) % n in for i in 0..n), which took grid from 63% to 123%.
@@ -137,6 +139,12 @@ Things that cost time to find:
   All of the test programs passed; only vknip crashed. Run dev.py vknip as well as dev.py test.
 * An append waits for the length the last one stored: pieces are written through one place (cat_all).
 * An operand that is a variable's own slot is read when it is used, not when it is evaluated (early).
+
+* A list a loop grows has its length and storage in slots as well (mirrored, reload in emit.vu). Whatever
+  changes it by another way than push and pop through its own name must reload them, on every path out,
+  and without touching %rax or %rdx: they may hold a call's result and whether it failed.
+* A prefetch of a null pointer isn't free: it walks the page table each time.
+* An empty text may have no address: copy 16 bytes at once only for 1 to 16.
 
 Use disposable projects. Avoid --fix on real workspaces. This is a subset
 compiler with known gaps in ownership and checked arithmetic. See
