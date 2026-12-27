@@ -14,6 +14,53 @@ map declared its value `const T *`, which for a `Shared` is a pointer to a const
 up. The `const` comes after the type now, as in `==`. Test 7410, which the compiler before doesn't build: the same with lists,
 structs and enums holding a `Shared`, `Str` keys, and optional structs as values.
 
+## Big maps and big blocks: fewer waits on memory
+
+Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples were in one map lookup
+(`rel_cache`, two type ids in an Int key), nearly all of them waiting on memory. Nothing changes in a program.
+
+- **A lookup's two cache misses overlap** (maps with Int, Byte or Bool keys that are hashed, `VU_EARLY` in
+  `rt/runtime.c`). It reads a control byte, then the bucket that names. The bucket is nearly always among the
+  first few after the probe's start, so that place is fetched before the control byte has come. Single
+  lookups, each key chosen by the last answer (`bench/early/probe.vu`, best of 5 runs):
+
+  | keys | Graviton4, ns | Intel at 2.6 GHz, ns |
+  |---|---|---|
+  | 300 | 14.7 -> 14.8 | 17.1 -> 16.8 |
+  | 50,000 | 19.5 -> 17.0 | 25.9 -> 22.7 |
+  | 500,000 | 55.2 -> 45.6 | 163 -> 130 |
+  | 5,000,000 (Intel: 4,000,000) | 163 -> 131 | 252 -> 160 |
+
+  When half the keys aren't there: 13.6% and 27% faster at the biggest size, 4.7% slower at 5,000 keys on
+  Graviton4 and the same on Intel. vtsc on that input, one thread: 2.4% less CPU.
+- **Blocks of 4 MB and more ask Linux for huge pages** (`VU_HUGE`: lists, maps' tables, long strings, sort and
+  join buffers). Filling one takes far fewer page faults, and reading it at random misses less in the
+  processor's table of pages. With the fetch above, wall ms, medians, and page faults:
+
+  | program | Graviton4 | page faults | Intel |
+  |---|---|---|---|
+  | intent/join 0 | 85.8 -> 57.0 | 34,437 -> 5,537 | 124 -> 100 |
+  | lib/revcomp | 47.4 -> 35.8 | 14,962 -> 3,095 | not measured |
+  | lib/knucleotide | 2,419 -> 2,070 | 222,349 -> 65,058 | not measured |
+  | lib/idmap | 49.7 -> 42.8 | 6,187 -> 3,631 | 86 -> 85 |
+  | lib/json | 136 -> 124 | 35,552 -> 21,738 | not measured |
+  | lib/sort | 446 -> 416 | 46,237 -> 12,957 | 884 -> 863 |
+  | lib/intmap | 63.3 -> 59.4 | 9,004 -> 4,452 | 129 -> 124 |
+
+  Peak memory is the same but for json (73 -> 80 MB) and intmap (19 -> 22 MB). It works where
+  `/sys/kernel/mm/transparent_hugepage/enabled` says `madvise` (Ubuntu's default); with it set to `never`,
+  six of these programs were within 2% of before, but for idmap's gain from the fetch. macOS has no such hint.
+- **What went wrong on the way.** The first version asked for the whole pages inside a block, leaving out the
+  one it starts in. That cut the C library's mapping of the block in two, and `mremap` won't move a block
+  that spans two, so every growth of a big list copied it: knucleotide took 56% more page faults and 25% more memory. It
+  asks for every page the block touches now. `tests/memory/big_list_grows.vu` fails on that version (264 MB
+  at the peak, for a list of 136).
+- **Tried and left out:** huge pages for the slabs that small objects are carved from. vuc's front end took
+  7% less CPU for 17% more memory, and checking itself 13% less for 26% more, since each size's slab is partly unused.
+
+The gate now says each suite as it finishes. Its report came only at the end, so a CI part that ran 50
+minutes instead of 15 left nothing to say where the time went.
+
 ## The direct backend on programs it wasn't tuned for
 
 `compiler/x64/direct` only; stock vuc is unchanged. `sweep.py` runs the repository's own tests and the
