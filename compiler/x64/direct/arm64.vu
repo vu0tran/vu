@@ -982,13 +982,130 @@ fn polish(var out: [Str]):
     else: continue
     out[i] = ""
 
+# ---- in parts, assembled side by side (--parts)
+
+fn in_name(c: Byte) -> Bool: return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '.' or c == '$'
+
+# The names of labels in s from i on, one after another: "" when there are no more. (Registers and
+# instructions are among them: nothing defines those.)
+fn next_name(s: Str, var i: Int) -> Str:
+  while i < s.len:
+    let c = s[i]
+    if c == '"': return ""   # (the text of an .ascii)
+    if in_name(c):
+      let from = i
+      while i < s.len and in_name(s[i]): i += 1
+      if i - from > 2 and (c < '0' or c > '9'): return s[from..i] + ""
+    else: i += 1
+  return ""
+
+# What a part defines, and what it uses that it may not define. far: uses by conditional branches,
+# which can't leave a file.
+type Part:
+  has: {Str: Bool} = {}
+  uses: {Str: Bool} = {}
+  far: {Str: Bool} = {}
+
+fn read_part(out: [Str], lo: Int, hi: Int) -> Part:
+  var p = Part()
+  for i in lo..hi:
+    var at = 0
+    for s in out[i].split("\n"):
+      at = 0
+      if s.len == 0 or s.startswith(".byte ") or s.startswith(".balign") or s.startswith(".p2align"): continue
+      if s[0] != ' ' and s[0] != '.' or s.startswith(".L") or s.startswith(".quad") or s.startswith(".globl"):
+        let name = next_name(s, &at)
+        if at < s.len and s[at] == ':': p.has[name] = true
+        elif not s.startswith(".quad") and name != "": p.uses[name] = true
+      let branch = s.startswith(" b.") or s.startswith(" cb") or s.startswith(" tb")
+      while true:
+        let name = next_name(s, &at)
+        if name == "": break
+        p.uses[name] = true
+        if branch: p.far[name] = true
+  return p
+
+# s with the names in names having "x" before them (a name that starts with .L stays in its file).
+fn renamed(s: Str, names: {Str: Bool}) -> Str:
+  if s.find(".L") < 0: return s + ""
+  var to = ""
+  var from = 0
+  var at = 0
+  while true:
+    let name = next_name(s, &at)
+    if name == "":
+      if at < s.len and s[at] == '"' or at >= s.len: break
+      continue
+    if name in names:
+      to += s[from..at - name.len] + "x" + name[1..name.len]
+      from = at
+  return to + s[from..s.len]
+
+# Writes out as n files, to.0.s and so on, each of whole functions: a label that another file uses is
+# made known to the linker, and a conditional branch to one goes by way of a jump in its own file.
+fn write_parts(fs: Fs, l: L, to: Str, n: Int) throws:
+  var total = 0
+  for s in l.out: total += s.len
+  var cuts = [0]
+  var size = 0
+  for i in 0..l.out.len - 2:
+    # (a user's function begins: what's before may run on into what follows)
+    if size > total / n and cuts.len < n and l.out[i] == ".text\n" and (l.out[i + 1].startswith("V") or l.out[i + 2].startswith("V")):
+      cuts.push(i)
+      size = 0
+    size += l.out[i].len
+  var until: [Int] = []
+  for i in 1..cuts.len: until.push(cuts[i])
+  until.push(l.out.len)
+  var parts: [Part] = []
+  for i in 0..cuts.len: parts.push(Part())
+  par for i in 0..parts.len: parts[i] = read_part(l.out, cuts[i], until[i])
+  var shared: {Str: Bool} = {}
+  for i in 0..parts.len:
+    for name in parts[i].uses:
+      if name in parts[i].has: continue
+      for j in 0..parts.len:
+        if name in parts[j].has: shared[name] = true
+  var texts: [Str] = []
+  for i in 0..parts.len: texts.push("")
+  par for i in 0..parts.len: texts[i] = part_text(l, parts[i], shared, cuts[i], until[i])
+  for i in 0..parts.len: fs.write("{to}.{i}.s", texts[i])?
+
+fn part_text(l: L, p: Part, shared: {Str: Bool}, lo: Int, hi: Int) -> Str:
+  var text = ""
+  var jumps: {Str: Bool} = {}
+  for name in p.has:
+    if name in shared:
+      let own = "x" + name[1..name.len] if name.startswith(".L") else name + ""
+      text += ".globl {own}\n" + (".private_extern {own}\n" if l.mac else ".hidden {own}\n")
+  for name in p.far:
+    if name in shared and name not in p.has: jumps[name] = true
+  var ends = ".text\n"
+  for name in jumps: ends += "far_{name}: b {name}\n"
+  for i in lo..hi:
+    var s = l.out[i] + ""
+    if jumps.len > 0 and (s.startswith(" b.") or s.startswith(" cb") or s.startswith(" tb")):
+      for name in jumps:
+        if s.endswith(name + "\n"): s = s[0..s.len - name.len - 1] + "far_" + name + "\n"
+    text += renamed(s, shared)
+  if jumps.len > 0: text += renamed(ends, shared)
+  return text.replace(".L", "L") if l.mac else text
+
 fn main(fs: Fs) throws:
   let av = args()
-  if av.len != 2 and not (av.len == 3 and av[2] == "--macos"): fail "usage: arm64 input.s [--macos]"
-  let src = fs.read(av[1])?
+  var words: [Str] = []
+  for i in 1..av.len: words.push(av[i] + "")
+  var parts = 0
+  var to = ""
+  if words.len >= 4 and words[words.len - 3] == "--parts":
+    to = words.pop()
+    parts = int(words.pop()) else 0
+    words.pop()
+  if words.len != 1 and not (words.len == 2 and words[1] == "--macos") or (to != "" and parts < 1): fail "usage: arm64 input.s [--macos] [--parts N OUT]"
+  let src = fs.read(words[0])?
   var l = L()
   l.regs = registers()
-  l.mac = av.len == 3
+  l.mac = words.len == 2
   # (macOS's assembler wants a name of its own at the start of a section its local labels are in)
   if l.mac: l.out.push(".data\n.balign 16\ndxdata: .quad 0,0\n")
   # (C calls Vmain and takes its result from x0)
@@ -1011,5 +1128,8 @@ fn main(fs: Fs) throws:
   # (where loops jump back to)
   for i in 0..l.out.len:
     if l.out[i].startswith(".LD") and (l.out[i].endswith("rb:\n") or (l.out[i].endswith("r:\n") and not l.out[after(l.out, i)].startswith(" b.hs "))): l.out[i] = ".p2align 5\n" + l.out[i]
+  if to != "":
+    write_parts(fs, l, to, parts)?
+    return
   let text = "".join(l.out)
   write(text.replace(".L", "L") if l.mac else text)
