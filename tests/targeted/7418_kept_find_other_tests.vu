@@ -1,0 +1,65 @@
+# attack: a search by key whose test says more: something before the key, a function that counts its calls after it (called for the matches only), a key in the same struct, and a key the loop changes, through & and through a method
+# expect: output 223076 246
+type Row:
+  name: Str
+  live: Bool = true
+  n: Int = 0
+
+type Want:
+  name: Str = ""
+  tries: Int = 0
+
+type Book:
+  rows: [Row] = []
+  want: Want = Want()
+
+fn heavy(r: Row, var calls: Int) -> Bool:
+  calls += 1
+  return r.n % 2 == 0
+
+fn next_name(var s: Str):
+  s = "k{(int(s[1..s.len]) else 0) + 1}"
+
+fn later(b: Book, name: Str, var calls: Int) -> Int:
+  var got = -1
+  for i, r in b.rows:
+    if r.live and r.name == name and heavy(r, &calls): got = i
+  return got
+
+fn own_key(b: Book) -> Int:
+  for i in 0..b.rows.len:
+    if b.want.name == b.rows[i].name: return b.rows[i].n
+  return -1
+
+fn chase(b: Book, start: Str) -> Int:
+  var name = start + ""
+  var n = 0
+  for r in b.rows:
+    if r.name == name:
+      n += 1
+      next_name(&name)
+  return n
+
+fn chase_method(b: Book, start: Str) -> Int:
+  var name = start + ""
+  var n = 0
+  for r in b.rows:
+    if r.name == name:
+      n += 1
+      name.next_name()
+  return n
+
+fn main():
+  var b = Book()
+  for i in 0..1200: b.rows.push(Row("k{i}", i % 3 != 0, i / 2))
+  var calls = 0
+  var h = 0
+  for step in 0..400:
+    let k = step * 71 % 1300
+    h = (h * 31 + later(b, "k{k}", &calls) + 2) % 1000003
+    b.want.name = "k{(k + 5) % 1200}"
+    h = (h * 31 + own_key(b) + 2) % 1000003
+    if step % 10 == 0: h = (h * 31 + chase(b, "k{k}")) % 1000003
+    if step % 10 == 5: h = (h * 31 + chase_method(b, "k{k}")) % 1000003
+    if step % 7 == 0: b.rows[k % 1200].live = not b.rows[k % 1200].live
+  print("{h} {calls}")
