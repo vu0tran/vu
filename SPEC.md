@@ -818,6 +818,10 @@ match parse_digit(b):                # inspect it
 
 - `call() else log(...)`, with a call that returns nothing, is a statement too: the other call runs
   when the first fails.
+- An assignment (`=`, `+=` and the rest) computes its value first, then finds the place, and finds it
+  once: `xs[next()].s += line()` calls `line()`, then `next()`, each once, and `xs[i] = take(&i)`
+  stores into the element at the `i` that `take` left. So do `.push(v)`, `.write(v)`, `.write_le(v, n)` and
+  `.write_be(v, n)`; other methods find what they're called on first, then compute their arguments.
 - `call() else x = value` (or `+=` and the rest) is a statement: when the call fails, the
   assignment runs and the program goes on; when it succeeds, its value is dropped:
   `pg.exec(net, &db, sql, [id]) else failed += 1`.
