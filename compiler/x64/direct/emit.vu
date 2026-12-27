@@ -5227,7 +5227,7 @@ fn closure(g:Info,var b:B,e:N):
 # program's handwritten FFI use the platform ABI.
 const WHY = "stopped: a number, an index or a key this program can't go on with (the direct backend doesn't say where; the usual build does)"
 
-fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
+fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool,alone:Bool):
   print(".section .tbss,\"awT\",@nobits")
   print(".balign 8")
   print("dxptr: .quad 0")
@@ -5985,7 +5985,8 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
   print(" mov .Largv(%rip),%rsi")
   print(" mov ${"Vdxmain" if throws_out else "Vmain"},%edx")
   print(" mov $.Lfiles,%ecx")
-  print(" jmp vu_start")
+  # (one thread: main runs on it: runtime.sh)
+  print(" jmp {"dx_start" if alone and not mac else "vu_start"}")
   # (an error that nothing caught: what it says, and 1)
   if throws_out:
     print("Vdxmain:")
@@ -7739,7 +7740,7 @@ fn main(fs:Fs) throws:
   for name,i in g.variants: variants=max(variants,i+1)
   var main_fails=false
   if "main" in g.fun: main_fails=fallible(g.items[g.fun["main"]])
-  prelude(arm,mac,variants,main_fails)
+  prelude(arm,mac,variants,main_fails,one_thread(g,own))
   var scopes: {Str: {Str: Str}} = {}
   for i in 3..av.len:
     let parts = av[i].split(":")
@@ -7828,6 +7829,18 @@ fn main(fs:Fs) throws:
 
 
 # ---- the rest of the language: what the checked tree has that isn't written out above
+
+# Whether the program starts no thread of its own: no task, and no par loop that goes to the pool.
+fn one_thread(g:Info,own:Int)->Bool:
+  for i in own..g.items.len:
+    if starts_threads(g.items[i]): return false
+  return true
+
+fn starts_threads(e:N)->Bool:
+  if e.k=="spawn" or e.k=="fanout" or e.o=="par" or e.k=="select" or e.k=="extern" or e.o=="extern": return true
+  for x in e.c:
+    if starts_threads(x): return true
+  return false
 
 # A pass over the program before any of it is written out: what's another way to say something this file
 # knows already becomes that. (A `seq` is made here: a call after lets of the arguments it's given.)
