@@ -7,6 +7,33 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Loops over maps with close Int keys
+
+The round below made these loops a little slower. Two changes:
+
+- Keys that were far only while the map grew left their (empty) table behind when the array grew over them, and
+  every lookup and loop went on testing for it. It goes now, once no removed far key is left in the order list.
+- A loop asks once, before it starts, whether every entry is live and none is far; then it has nothing to
+  test for each.
+
+Millions of instructions / cycles, medians of 7 runs by turns on a loaded M-series Mac (cycles vary by about 10%), "before"
+being the compiler without the round below:
+
+| a loop over | before | with the round below | now |
+|---|---|---|---|
+| 3,000 close keys | 760 / 132 | 760 / 140 | 497 / 126 |
+| maps of 20 | 646 / 118 | 647 / 126 | 433 / 113 |
+| values of about 100 bytes | 574 / 111 | 611 / 124 | 395 / 98 |
+| keys added in order | 664 / 120 | 640 / 121 | 568 / 122 |
+| a third of the keys removed | 617 / 119 | 624 / 131 | 680 / 140 |
+| 1 key in 20 far | 712 / 126 | 734 / 136 | 783 / 150 |
+| keys anywhere (hashed) | 712 / 137 | 688 / 151 | 712 / 155 |
+
+So the last three are slower than they were: 13-19% of cycles, in loops that do nothing but add up the entries.
+Lookups of close keys in a map that had such a table: 336 to 278 million instructions.
+
+Attacked with the fuzzers of the round below (loops in every state against a model, ASan and UBSan): nothing found. Test 7402.
+
 ## Maps with close Int keys and a few far away stay an array
 
 One key far from the others (a sentinel, ids from another range) turned a map with close `Int` keys into a

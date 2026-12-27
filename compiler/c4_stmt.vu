@@ -14999,6 +14999,10 @@ fn s_each(var g: G, n: Node) -> Bool:
     start = prefix + "_seen"
     emit(&g, acc + " = " + prefix + "_sum;")
     rep_note(&g, "append-only Int list, sum only newly appended elements")
+  # (a map with Int, Byte or Bool keys, none removed and none far: known before the loop, so its entries
+  # needn't be tested one by one)
+  let all = tmp(&g)
+  if is_map and map_key(t) != "Str": emit(&g, "const bool " + all + " = vu_mall_" + mg(g, t) + "(" + lp + ");")
   open(&g, "for (int64_t " + ix + " = " + start + "; " + ix + " < " + ln + "; " + ix + "++) {{")
   let ep = tmp(&g)
   # (an Int, Byte or Bool key: the entry's key copied out and its value's place, which every layout
@@ -15008,7 +15012,8 @@ fn s_each(var g: G, n: Node) -> Bool:
   var vref = ep + "->val"
   if ikey:
     let kb = tmp(&g)
-    let next = "vu_mentkv_" + mg(g, t) + "(" + lp + ", " + ix + ", &" + kb + ")"
+    let at = mg(g, t) + "(" + lp + ", " + ix + ", &" + kb + ")"
+    let next = "(" + all + " ? vu_mentall_" + at + " : vu_mentkv_" + at + ")"
     if g.row_read.len > 0 and n.id in g.row_read:
       let view = g.row_read[n.id]
       emit(&g, "int64_t " + kb + ", " + kb + "_sum, *" + ep + ";")

@@ -236,6 +236,15 @@ __attribute__((noinline)) VU_ONCE void vu_mfardel_@@M@@(const @@M@@ *m, int64_t 
     f->live--;
 }
 #endif
+/* No far key left, and none that was removed still in the order list (its entry there reads the block):
+   the block goes, so finds and loops are those of a map that never had one */
+static void vu_mfrdrop_@@M@@(@@M@@ *m) {
+    vu_mfr_@@M@@ *f = vu_mfr_of_@@M@@(m);
+    if (f->live > 0 || m->nents != m->live) return;
+    vu_lfree(f, vu_mfr_sz_@@M@@(f->cap));
+    *(vu_mfr_@@M@@ **)(void *)(m->bits - 1) = NULL;
+    m->far = false;
+}
 /* The buckets have grown: far keys they cover now move into them, each to its key's (which never held one) */
 __attribute__((noinline)) VU_ONCE void vu_mfarin_@@M@@(@@M@@ *m);
 #ifndef VU_PART
@@ -257,6 +266,7 @@ __attribute__((noinline)) VU_ONCE void vu_mfarin_@@M@@(@@M@@ *m) {
         if (kv > m->dhi) m->dhi = kv;
         vu_mfardel_@@M@@(m, i);
     }
+    vu_mfrdrop_@@M@@(m);
 }
 #endif
 /* Whether a dense map takes one more far key: 8, and then as many as it has held near ones. Past that a
@@ -310,11 +320,6 @@ static inline ME_@@M@@ *vu_ment_@@M@@(const @@M@@ *m, int64_t ix) {
 /* For loops: the place of the ix-th entry's value (ix below nents), and its key in *k; NULL if it was
    removed. In the values-only layout ix is a bucket, whose key is dbase + ix. */
 static inline @@VC@@ *vu_mentkv_@@M@@(const @@M@@ *m, int64_t ix, @@KC@@ *k) {
-    if (m->dmode == 3) {
-        if (!vu_mdhas_@@M@@(m, (uint64_t)ix)) return NULL;
-        *k = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)ix);
-        return @@DR@@&vu_mvals_@@M@@(m)[ix];
-    }
     if (m->dmode == 1) {
         if (!vu_mdlive_@@M@@(m, ix)) return NULL;
         uint32_t b = m->ord[ix];
@@ -325,6 +330,11 @@ static inline @@VC@@ *vu_mentkv_@@M@@(const @@M@@ *m, int64_t ix, @@KC@@ *k) {
         }
         *k = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)b);
         return @@DR@@&vu_mvals_@@M@@(m)[b];
+    }
+    if (m->dmode == 3) {
+        if (!vu_mdhas_@@M@@(m, (uint64_t)ix)) return NULL;
+        *k = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)ix);
+        return @@DR@@&vu_mvals_@@M@@(m)[ix];
     }
     /* The ordered walk of a large hashed map follows random addresses.
        Only read ahead inside ord on the hashed path. */
@@ -337,6 +347,15 @@ static inline @@VC@@ *vu_mentkv_@@M@@(const @@M@@ *m, int64_t ix, @@KC@@ *k) {
     if (!en) return NULL;
     *k = en->key;
     return @@DR@@&en->val;
+}
+/* Whether every entry of the order list is a live bucket: buckets, no far keys, nothing removed. A loop
+   asks once, as nothing is added or removed while it runs, and then reads its entries with
+   vu_mentall, which has nothing to test. */
+static inline bool vu_mall_@@M@@(const @@M@@ *m) { return m->dmode == 1 && !m->far && m->nents == m->live; }
+static inline @@VC@@ *vu_mentall_@@M@@(const @@M@@ *m, int64_t ix, @@KC@@ *k) {
+    uint32_t b = m->ord[ix];
+    *k = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)b);
+    return @@DR@@&vu_mvals_@@M@@(m)[b];
 }
 /* (dense: the bucket holding key kv, or -1) */
 static inline int64_t vu_mdfind_@@M@@(const @@M@@ *m, int64_t kv) {
@@ -900,6 +919,7 @@ __attribute__((noinline)) VU_ONCE void vu_mdord_@@M@@(@@M@@ *m) {
             m->ord[j++] = b;
         }
         m->nents = j;
+        if (m->far) vu_mfrdrop_@@M@@(m);
         if (j < m->cap) return;
     }
     if (m->cap >= ((int64_t)1 << 31)) vu_oom();
