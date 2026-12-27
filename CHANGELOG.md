@@ -108,7 +108,7 @@ alike. Nothing in the language changes.
   read through `?.`, `else` and `if var`, sent to tasks: the output of the compiler before, clean under
   ASan/UBSan/LSan and, for the two programs with tasks, TSan. Comparing two with `==`, JSON, and replacing one while it's borrowed
   are compile errors, as before. No fault found in the first round but one waste: the stack check above was
-  made for every last drop. Tests 7394-7398.
+  made for every last drop. Tests 7396-7398, 7403, 7404.
 
 ## Real programs as the measure (bench/apps)
 
@@ -131,6 +131,14 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## copy() of a map with Int keys and Shared values
+
+`copy(m)` of an `{Int: Shared[T]}` (also with Byte or Bool keys) stopped at the C compiler: the loop over the
+map declared its value `const T *`, which for a `Shared` is a pointer to a const count, and copying it counts
+up. The `const` comes after the type now, as in `==`, and in the two map templates that read values ahead (gcc
+warned there). Test 7410, which the compiler before doesn't build: the same with lists, structs and enums
+holding a `Shared`, `Str` keys, and optional structs as values.
 
 ## Big maps and big blocks: fewer waits on memory
 

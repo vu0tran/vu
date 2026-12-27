@@ -1417,7 +1417,7 @@ static void vu_mclone_@@M@@(@@M@@ *r, const @@M@@ *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_@@M@@() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             @@KC@@ k;
-            const @@VC@@ *vp = vu_mentkv_@@M@@(src, i, &k);
+            @@VC@@ const *vp = vu_mentkv_@@M@@(src, i, &k);
             if (vp) vu_mset_@@M@@(r, &k, *vp, 0);
         }
         return;

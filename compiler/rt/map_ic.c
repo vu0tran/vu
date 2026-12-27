@@ -1279,7 +1279,7 @@ static inline VU_MAI @@VC@@ vu_mgetor_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@V
     if (m->dmode & 1) {   /* (vu_mfindv, the value read where it's found: one test fewer in a loop of these) */
         uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
         if (o < (uint64_t)m->nidx && vu_mdhas_@@M@@(m, o)) return *vu_mdv_@@M@@(m, o);
-        const @@VC@@ *vp = __builtin_expect(m->far, 0) ? vu_mfarv_@@M@@(m, (int64_t)*k) : NULL;
+        @@VC@@ const *vp = __builtin_expect(m->far, 0) ? vu_mfarv_@@M@@(m, (int64_t)*k) : NULL;
         return vp ? *vp : d;
     }
     int64_t e = vu_mfindx_@@M@@(m, k);
@@ -1566,7 +1566,7 @@ static inline @@VC@@ *vu_mgetp_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
 }
 static inline bool vu_mhasp_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_mfindp_@@M@@(m, k) >= 0; }
 static inline @@VC@@ vu_mgetorp_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
-    const @@VC@@ *vp = vu_mfindvp_@@M@@(m, k);
+    @@VC@@ const *vp = vu_mfindvp_@@M@@(m, k);
     return vp ? *vp : d;
 }
 /* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames
@@ -1690,7 +1690,7 @@ static void vu_mclone_@@M@@(@@M@@ *r, const @@M@@ *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_@@M@@() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             @@KC@@ k;
-            const @@VC@@ *vp = vu_mentkv_@@M@@(src, i, &k);
+            @@VC@@ const *vp = vu_mentkv_@@M@@(src, i, &k);
             if (vp) vu_mset_@@M@@(r, &k, *vp, 0);
         }
         return;

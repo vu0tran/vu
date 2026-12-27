@@ -4188,7 +4188,9 @@ fn map_entries(g: G, t: Str, pv: Str, body: Str) -> Str:
   if map_key(t) == "Str":
     return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ const ME_" + m + " *en = vu_ment_" + m + "(" + pv + ", i); if (!en) continue; " + body.replace("@K", "&en->key").replace("@V", "&en->val") + " }}"
   let kc = ct(g, map_key(t))
-  return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ " + kc + " kv; const " + ct(g, map_val(t)) + " *vp = vu_mentkv_" + m + "(" + pv + ", i, &kv); if (!vp) continue; " + body.replace("@K", "&kv").replace("@V", "vp") + " }}"
+  # (const after the type: a Shared value or an optional struct is a pointer, and "const T *" would point
+  # to a pointer to const, whose count copy() can't change)
+  return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ " + kc + " kv; " + ct(g, map_val(t)) + " const *vp = vu_mentkv_" + m + "(" + pv + ", i, &kv); if (!vp) continue; " + body.replace("@K", "&kv").replace("@V", "vp") + " }}"
 
 # vu_eq_T for every type == compares by what it holds (more are added as their fields need them).
 fn eq_code(var g: G) -> [Str]:
