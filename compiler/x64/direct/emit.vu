@@ -435,6 +435,14 @@ fn forget(var b:B,n:Int):
 # for any other, and paths whose index p decides. a[i][j] = v leaves what's known of a[i]'s length
 # and storage. inside: only what p holds changed, not p itself.
 fn kill(var b:B,p:Str,inside:Bool):
+  # (what an inlined function was given is known under its own name too: p.at as x.at, where x is the slot p was loaded into)
+  for i in 1..p.len:
+    if p[i]!='.' and p[i]!='[': continue
+    let s=hit(b,p[0..i]+"")
+    if s.startswith("-") and s!=p[0..i]: kill(&b,s+p[i..p.len],inside)
+  kill_path(&b,p,inside)
+
+fn kill_path(var b:B,p:Str,inside:Bool):
   if p=="": return
   var unused=""
   let shape=shape_of(p,&unused)
