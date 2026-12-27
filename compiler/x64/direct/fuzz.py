@@ -30,6 +30,19 @@ type In:
   s: Str
   ys: [Int]
   rs: [Row]
+type Ev:
+  Zero
+  Num(v: Int)
+  Pair(a: Int, b: Int)
+  At(r: Row, k: Int)
+type Op:
+  a: In?
+  b: Row?
+  c: Int?
+  d: [Int]?
+  e: Str?
+  v: Ev
+  vs: [Ev]
 type S:
   n, m: Int
   on: Bool
@@ -40,7 +53,13 @@ type S:
   mp: {Int: Int}
   sm: {Str: Int}
   one: In
+  op: Op
 
+fn mkev(k: Int) -> Ev:
+  if k & 3 == 0: return Zero if k & 4 == 0 else At(Row(k, 1), k)
+  return Num(k) if k & 3 == 1 else Pair(k, k + 1)
+fn mkop(k: Int) -> Op:
+  return Op(mkin(k) if k & 1 == 0 else nil, Row(k, 2) if k & 2 == 0 else nil, k if k & 4 == 0 else nil, [k, 2, 5] if k & 3 != 1 else nil, "o{k}" if k & 5 != 0 else nil, mkev(k), [mkev(k + 1), Num(4), mkev(k)])
 fn mkin(k: Int) -> In:
   return In(k, "s{k}", [k, k + 1, 3], [Row(k, 1), Row(2, k), Row(k + 3, 4)])
 fn mkmp(k: Int) -> {Int: Int}:
@@ -55,7 +74,7 @@ fn mksm(k: Int) -> {Str: Int}:
 fn mk(k: Int) -> S:
   var ins: [In] = []
   for i in 0..3: ins.push(mkin(k + i))
-  return S(k, k * 3 & 15, k & 1 == 0, "t{k}", [4, k, 9, 1], [Row(k, k + 1), Row(5, 6), Row(7, k)], ins, mkmp(k), mksm(k), mkin(k + 7))
+  return S(k, k * 3 & 15, k & 1 == 0, "t{k}", [4, k, 9, 1], [Row(k, k + 1), Row(5, 6), Row(7, k)], ins, mkmp(k), mksm(k), mkin(k + 7), mkop(k))
 fn dlist(xs: [Int]) -> Str:
   var o = "["
   for x in xs: o += "{x} "
@@ -66,17 +85,34 @@ fn drows(xs: [Row]) -> Str:
   return o + ">"
 fn din(x: In) -> Str:
   return "({x.k} {x.s} " + dlist(x.ys) + drows(x.rs) + ")"
+fn dv(v: Ev) -> Str:
+  match v:
+    Zero: return "z"
+    Num(x): return "n{x}"
+    Pair(x, y): return "p{x},{y}"
+    At(r, k): return "a{r.id}:{r.n},{k}"
+fn dop(o: Op) -> Str:
+  var s = "|"
+  if x = o.a: s += din(x)
+  if x = o.b: s += "{x.id}:{x.n}"
+  if x = o.c: s += " c{x}"
+  if x = o.d: s += dlist(x)
+  if x = o.e: s += x
+  s += dv(o.v)
+  for x in o.vs: s += dv(x)
+  return s + "|"
 fn ds(s: S) -> Str:
   var o = "{s.n} {s.m} {s.on} {s.t} " + dlist(s.xs) + drows(s.rows)
   for x in s.ins: o += din(x)
   for k, v in s.mp: o += " {k}={v}"
   for k, v in s.sm: o += " {k}={v}"
-  return o + din(s.one)
+  return o + din(s.one) + dop(s.op)
 """
 FIELDS = {"Row": {"id": "Int", "n": "Int"},
           "In": {"k": "Int", "s": "Str", "ys": "[Int]", "rs": "[Row]"},
           "S": {"n": "Int", "m": "Int", "on": "Bool", "t": "Str", "xs": "[Int]", "rows": "[Row]",
-                "ins": "[In]", "mp": "{Int: Int}", "sm": "{Str: Int}", "one": "In"}}
+                "ins": "[In]", "mp": "{Int: Int}", "sm": "{Str: Int}", "one": "In", "op": "Op"},
+          "Op": {"a": "In?", "b": "Row?", "c": "Int?", "d": "[Int]?", "e": "Str?", "v": "Ev", "vs": "[Ev]"}}
 DUMP = {"S": "ds", "In": "din", "[Int]": "dlist", "[Row]": "drows"}
 
 
@@ -215,7 +251,74 @@ class Gen:
         if t == "[Row]": return "[" + ", ".join(self.row() for _ in range(self.r.randint(2, 4))) + "]"
         if t == "[In]": return f"[mkin({self.r.randint(0,9)}), mkin(({self.int(0)}) & 31)]"
         if t == "{Int: Int}": return f"mkmp(({self.int(1)}) & 31)"
+        if t == "Op": return f"mkop(({self.int(1)}) & 31)"
+        if t == "Ev":
+            p = self.place("Ev")
+            return p if p and self.r.random() < .4 else self.r.choice(["Zero", f"Num({self.int(1)})", f"Pair({self.int(0)}, {self.int(0)})", f"mkev({self.int(0)})", f"At({self.row()}, {self.int(0)})"])
+        if t == "[Ev]": return self.r.choice([f"[{self.value('Ev')}] * 3", f"[{self.value('Ev')}, {self.value('Ev')}]"])
+        if t.endswith("?"):
+            k = self.r.random()
+            if k < .25: return "nil"
+            return f"{self.value(t[:-1])} if {self.bool(1)} else {'nil' if k < .5 else self.value(t[:-1])}" if k < .6 else self.value(t[:-1])
         return f"mksm(({self.int(1)}) & 31)"
+
+    # What two places could come to share, or one takes over from the other: optionals in fields, both arms of a
+    # conditional, a struct or an enum used again after it was stored, lists of one thing repeated.
+    def look(self, pad, o, t, change):
+        x, out = self.new("x"), []
+        read = {"In?": f"{x}.k + {x}.ys.len + {x}.rs[1].n", "Row?": f"{x}.id - {x}.n", "Int?": x, "[Int]?": f"{x}[0] + {x}.len", "Str?": f"{x}.len"}[t]
+        write = {"In?": [f"{x}.k += 1", f"{x}.ys = [7] * 3", f"{x}.rs[0].n = 6", f"{x}.rs = [Row(2, 3)] * 2"], "Row?": [f"{x}.n += 1", f"{x} = Row(8, 9)"],
+                 "Int?": [f"{x} += 1"], "[Int]?": [f"{x}[1] += 2", f"{x}.push(3)", f"{x} = [6] * 2"], "Str?": [f'{x} += "q"']}[t]
+        out.append(f"{pad}if {'var ' if change else ''}{x} = {o}:")
+        if change: out.append(f"{pad}  {self.r.choice(write)}")
+        return out + [f"{pad}  {self.mix(read)}"]
+
+    def shared(self, ind):
+        r, pad, k = self.r, "  " * ind, self.r.random()
+        t = r.choice(["In?", "In?", "Row?", "Row?", "Int?", "[Int]?", "Str?"])
+        p = self.place(t, True)
+        if k < .2 and p: return [f"{pad}{p} = {self.value(t)}"] + self.look(pad, p, t, r.random() < .3)
+        if k < .4:
+            if r.random() < .3:
+                e, x = self.place("Ev", True), self.new("x")
+                if not e: return []
+                w = r.random() < .5
+                return [f"{pad}match {'var ' if w else ''}{e}:", f"{pad}  Num({x}):" + (f" {x} += 1" if w else " " + self.mix(x)),
+                        f"{pad}  Pair({x}, _):" + (f" {x} = 9" if w else " " + self.mix(x + " + 1")), f"{pad}  At({x}, _): " + (self.r.choice([f"{x}.n += 1", f"{x} = {self.row()}"]) if w else self.mix(x + ".n")), f"{pad}  Zero: {self.mix('3')}"]
+            change = r.random() < .5
+            q = self.place(t, change)
+            return self.look(pad, q, t, change) if q else []
+        if k < .55 and p:       # out of its field, which gets something else
+            o = self.new("o")
+            out = [f"{pad}var {o}: {t} = {self.value(t)}", f"{pad}swap(&{o}, &{p})"]
+            if r.random() < .6: out.append(f"{pad}{p} = {self.value(t)}")
+            self.vars.append((o, t, True))
+            return out + self.look(pad, o, t, r.random() < .6) + self.look(pad, p, t, False)
+        if k < .62:
+            q, v = self.place(r.choice(["Int?", "Str?"])), self.new("w")
+            return [f"{pad}let {v} = {q} else {self.value('Str' if q.endswith('.e') else 'Int')}", f"{pad}{self.mix(v + ('.len' if q.endswith('.e') else ''))}"] if q else []
+        if k < .8:              # one arm or the other, changed afterwards
+            t = r.choice(["Row", "Row", "Row", "Ev", "Str", "[Int]", "In"])
+            v = self.new("w")
+            a, b = self.value(t), self.value(t)
+            out = [f"{pad}var {v} = {a} if {self.bool(1)} else {b}"]
+            self.vars.append((v, t, True))
+            q = self.place("Row") if t == "Row" else None
+            out.append(pad + {"Row": f"{v}.n += 3", "Ev": f"{v} = Num(3)", "Str": f'{v} += "r"', "[Int]": f"{v}[0] += 1", "In": f"{v}.ys[1] = 5"}[t])
+            return out + ([f"{pad}{self.mix(q + '.n')}"] if q else [])
+        v = self.new("w")       # one struct in several places, each changed on its own
+        out = [f"{pad}var {v} = {self.row()}"]
+        l, b, q = self.place("[Row]", True), self.place("Row?", True), self.place("Row", True)
+        if l: out.append(f"{pad}if {l}.len < 40: {l}.push({v})")
+        if b and r.random() < .7: out.append(f"{pad}{b} = {v}")
+        if q and r.random() < .5: out.append(f"{pad}{q} = {v}")
+        z = self.new("w")
+        out.append(f"{pad}var {z} = " + r.choice([f"[{v}] * 3", f"[{v}, {v}]", f"[{v}, {self.row()}, {v}]"]))
+        self.vars += [(v, "Row", True), (z, "[Row]", True)]
+        out += [f"{pad}{v}.n += 1", f"{pad}{z}[0].id += 2"]
+        if l: out.append(f"{pad}{l}[{l}.len - 1].n += 5")
+        if b: out += self.look(pad, b, "Row?", True)
+        return out + [f"{pad}{self.mix(f'{v}.n + {z}[1].id * 3 + {z}[0].id')}"]
 
     def call(self, ret, pure):
         fs = [f for f in self.fns if f.ret == ret and (not pure or all(m != "var" for _, _, m, _ in f.params))]
@@ -245,9 +348,10 @@ class Gen:
         r, pad, out = self.r, "  " * ind, []
         k = r.random()
         def add(s): out.append(pad + s)
+        if r.random() < .14: return self.shared(ind)
         if k < .13: add(self.mix(self.int()))
         elif k < .25:
-            t = r.choice(["Int", "Int", "Int", "Bool", "Str", "Row", "[Int]", "In", "[Row]"])
+            t = r.choice(["Int", "Int", "Int", "Bool", "Str", "Row", "[Int]", "In", "[Row]", "Ev", "Op", "[Ev]"])
             p = self.place(t, True)
             if p in self.idx:
                 add(r.choice([f"{p} = 1 - {p}", f"{p} = ({self.int(1)}) & 1"]))
@@ -278,7 +382,7 @@ class Gen:
             elif q:
                 add(f"{q}[{self.ownstr()}] = {self.int(1)}")
         elif k < .42:
-            t = r.choice(["[Int]", "[Row]", "In", "Str", "S", "[In]"])
+            t = r.choice(["[Int]", "[Row]", "In", "Str", "S", "[In]", "In?", "Row?", "Str?", "Op", "Ev"])
             a, b = self.place(t, True), self.place(t, True)
             if a and b and a.split(".")[0].split("[")[0] != b.split(".")[0].split("[")[0]: add(f"swap(&{a}, &{b})")
         elif k < .61:
@@ -395,6 +499,16 @@ class Gen:
         ("own p0: In, p1: Int", "Int", False, ["p0.k += p1", "return p0.k"]),
         ("own p0: [Int]", "[Int]", False, ["p0.push(1)", "return p0"]),
         ("var p0: Str, p1: Int", "Int", False, ["if p0.len < 40: p0 += \"{p1 & 7}\"", "return p0.len"]),
+        ("var p0: In?, p1: Int", "Int", False, ["if var x = p0:", "  x.k += p1 & 7", "  return x.k", "p0 = mkin(p1 & 7)", "return 0"]),
+        ("own p0: In?", "In?", False, ["return p0"]),
+        ("own p0: Row?, p1: Int", "Row?", False, ["return Row(p1, 1) if p1 > 6 else p0"]),
+        ("p0: Row, p1: Int", "Row", False, ["var q = p0", "q.n += p1 & 7", "return q"]),
+        ("p0: Row, p1: Row, p2: Int", "Row", False, ["return p0 if p2 > 3 else p1"]),
+        ("p0: Row?", "Int", False, ["if x = p0: return x.n", "return -1"]),
+        ("var p0: Op", "Int", False, ["var o: In? = nil", "swap(&o, &p0.a)", "if x = o: return x.k", "return -1"]),
+        ("var p0: Op, p1: Int", None, False, ["p0.b = Row(p1 & 31, 1)", "p0.d = [p1 & 15] * 2", "p0.vs = [p0.v] * 2"]),
+        ("p0: Ev, p1: Int", "Ev", False, ["return p0 if p1 > 4 else Num(p1 & 31)"]),
+        ("p0: Row, p1: Int", "[Row]", False, ["return [p0] * (2 + (p1 & 1))"]),
         ("var p0: {Int: Int}, p1: Int", "Int", False, ["p0[p1 & 15] = p1", "return p0.len"]),
     ]
 
@@ -516,15 +630,24 @@ def main():
                 g = Gen(random.Random(seed), f"c{c}", a.known)
                 src = repair(g.case(), tmp, f"c{c}")
                 if src: cases[c] = src
-            body = "\n".join("\n".join(x) for x in cases.values())
-            disp = "\n".join(f"  if n == {c}: c{c}run()" for c in cases)
-            prog = tmp / "batch.vu"
-            prog.write_text(f"{TYPES}{body}\nfn main():\n  let av = args()\n  let n = int(av[1]) else 0\n{disp}\n")
-            tree = tmp / "tree"
-            r = front(prog)
-            if r.returncode: sys.exit("batch rejected: " + r.stderr.decode()[:500])
-            tree.write_bytes(r.stdout)
-            err = native(tree, tmp / "native")
+            refused = 0
+            while True:
+                body = "\n".join("\n".join(x) for x in cases.values())
+                disp = "\n".join(f"  if n == {c}: c{c}run()" for c in cases)
+                prog = tmp / "batch.vu"
+                prog.write_text(f"{TYPES}{body}\nfn main():\n  let av = args()\n  let n = int(av[1]) else 0\n{disp}\n")
+                tree = tmp / "tree"
+                r = front(prog)
+                if r.returncode: sys.exit("batch rejected: " + r.stderr.decode()[:500])
+                tree.write_bytes(r.stdout)
+                err = native(tree, tmp / "native")
+                # the cases with something the backend refuses are left out, not the whole batch
+                no = {int(c) for c in re.findall(r"^c(\d+)(?:run|h\d+):", err or "", re.M)} & set(cases)
+                if not no: break
+                refused += len(no)
+                for c in no: del cases[c]
+                if not cases: break
+            if not cases: continue
             if err:
                 print(f"batch {a.seed + batch}: not emitted: {err[:400]}")
                 continue
@@ -542,7 +665,7 @@ def main():
                     f = keep / f"s{(a.seed + batch) * 1000 + c}.vu"
                     f.write_text(TYPES + "\n".join(src) + f"\nfn main(): c{c}run()\n")
                     print(f"MISMATCH {f}: native {x[0]}, reference {y[0]} {y[2][:120]}")
-            print(f"batch {a.seed + batch}: {len(cases)}/{a.cases} accepted; {total} run, {bad} differ, {traps} trapped in both", flush=True)
+            print(f"batch {a.seed + batch}: {len(cases)}/{a.cases} accepted; {total} run, {bad} differ, {traps} trapped in both" + f", {refused} refused" * (refused > 0), flush=True)
     sys.exit(bad > 0)
 
 if __name__ == "__main__":

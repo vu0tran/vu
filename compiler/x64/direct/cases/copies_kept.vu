@@ -1,0 +1,112 @@
+# One struct kept in many places, each changed on its own.
+type Row:
+  id, n: Int
+type In:
+  k: Int
+  r: Row
+  s: Str
+  xs: [Int]
+  o: Row?
+type Ev:
+  At(r: Row, k: Int)
+  Nest(e: Lf, r: Row)
+  No
+type Lf:
+  L(r: Row)
+  M(k: Int)
+type St:
+  cur: Row
+  hist: [Row]
+  mp: {Str: Row}
+  ev: Ev
+  io: In?
+  evs: [Ev]
+fn rr(r: Row) -> Str: return "{r.id}:{r.n} "
+fn sl(l: Lf) -> Str:
+  match l:
+    L(r): return rr(r)
+    M(k): return "m{k} "
+fn sv(e: Ev) -> Str:
+  match e:
+    At(r, k): return "at" + rr(r) + "{k} "
+    Nest(l, r): return "ne" + sl(l) + rr(r)
+    No: return "no "
+fn step(var s: St):
+  s.hist.push(s.cur)
+  s.mp["x{s.hist.len}"] = s.cur
+  s.ev = At(s.cur, s.hist.len)
+  s.evs.push(s.ev)
+  s.cur.n += 1
+  let now = s.cur
+  if var i = s.io:
+    i.r = now
+    i.o = now
+    if var q = i.o: q.id = 99
+fn show(s: St) -> Str:
+  var o = rr(s.cur) + "| "
+  for h in s.hist: o += rr(h)
+  for k, v in s.mp: o += k + rr(v)
+  o += sv(s.ev)
+  for e in s.evs: o += sv(e)
+  if i = s.io:
+    o += rr(i.r)
+    if q = i.o: o += rr(q)
+  return o
+fn nest(var e: Ev):
+  match var e:
+    Nest(l, r):
+      match var l:
+        L(q): q.n += 1
+        M(k): k += 1
+      r.n += 10
+    At(r, k):
+      r = Row(k, k)
+      k += 1
+    No: e = At(Row(0, 0), 0)
+fn swapped(var a: Row, var b: Row): swap(&a, &b)
+fn last(s: St) -> Row: return s.hist[s.hist.len - 1]
+fn main():
+  var s = St(Row(1, 1), [], {}, No, In(1, Row(0, 0), "s", [], nil), [])
+  for i in 0..3: step(&s)
+  print(show(s))
+  var z = last(s)
+  z.n = 77
+  s.hist[0] = s.hist[2]
+  s.hist[2].n = 55
+  s.mp["x1"] = s.hist[2]
+  s.mp["x1"].id = 44
+  print(show(s) + rr(z))
+  var e = Nest(L(s.cur), s.cur)
+  let f = e
+  var es = [e, f, e]
+  nest(&e)
+  nest(&es[0])
+  nest(&es[0])
+  es[1] = es[0]
+  nest(&es[1])
+  print(sv(e) + sv(f) + sv(es[0]) + sv(es[1]) + sv(es[2]) + rr(s.cur))
+  var g = At(s.cur, 3)
+  let g0 = g
+  nest(&g)
+  nest(&g)
+  print(sv(g) + sv(g0) + rr(s.cur))
+  var tmp = s.cur
+  swapped(&s.hist[0], &tmp)
+  s.cur = tmp
+  s.hist[0].n = 1000
+  print(rr(s.cur) + rr(s.hist[0]) + rr(s.hist[2]))
+  s.hist.swap(0, 1)
+  s.cur = s.hist[0]
+  s.hist[0].id = -1
+  print(rr(s.cur) + rr(s.hist[0]) + rr(s.hist[1]))
+  var i: In? = nil
+  swap(&i, &s.io)
+  if var x = i:
+    s.cur = x.r
+    x.r.n = 5
+    if var q = x.o:
+      s.hist[0] = q
+      q.n = 6
+      print(rr(q) + rr(s.hist[0]))
+    print(rr(x.r) + rr(s.cur))
+  print("{s.io == nil} {s.cur.n if s.cur.n > 3 else -1}")
