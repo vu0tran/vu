@@ -74,10 +74,17 @@ def emitter(fast):
         subprocess.run([VUC, *cmd], check=True, stdout=subprocess.DEVNULL)
     return kept(("q" if fast else "o") + "-" + digest(VUC, D / "emit.vu", D / "regalloc.vu"), make)
 
+def checker():   # front, built the first time as compile.sh does (after a change to the checker: front.sh)
+    with LOCK:
+        if not (D / "front").exists(): subprocess.run(["sh", D / "front.sh"], check=True, stdout=sys.stderr)
+    return D / "front"
+
+LOCK = threading.Lock()
+
 def tree(src, glue=""):
     """The checked program. glue: a file for the names of its C files and libraries (front.vu)."""
     env = dict(ENV, VU_X64_GLUE=str(glue))
-    r = subprocess.run([D / "front", src], env=env, capture_output=True)
+    r = subprocess.run([checker(), src], env=env, capture_output=True)
     # (a list per field, front.vu's choice, can't be made of a list declared in a loop: as written then)
     if r.returncode: r = subprocess.run([D / "front", src], env=dict(env, VU_X64_SOA="0"), capture_output=True)
     if r.returncode: raise RuntimeError(r.stderr.decode()[:300])
@@ -94,7 +101,7 @@ def modules(src):
     return sorted(found)
 
 def tree_of(src):   # (the checked tree depends on the source and what it imports, never on emit.vu)
-    parts = [D / "front", *modules(src), *sorted((ROOT / "std").glob("*.vu"))]
+    parts = [checker(), *modules(src), *sorted((ROOT / "std").glob("*.vu"))]
     name = "tree-" + digest(str(src), *parts)
     return kept(name, lambda out: out.write_bytes(tree(src, STORE / (name + ".glue"))))
 

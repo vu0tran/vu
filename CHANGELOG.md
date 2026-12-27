@@ -29,6 +29,17 @@ With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the tw
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
 
+## The direct backend on a Mac: object files without the assembler
+
+Most of the time a large program took on a Mac went into the system's assembler. `arm64 --object` encodes the
+instructions itself and writes the Mach-O file (compiler/x64/direct/macho.vu). The text way stays, and is the
+check: with `VU_X64_OBJECT=both` each program is built both ways and every section compared.
+
+- A program of 59.6 MB of x86-64 assembly, on an M-series Mac: 1.0 s of processor time from that text to the
+  object file. Lowering it to ARM64 text and assembling that took 54 s.
+- The checked tree that front.vu hands to emit.vu holds only what a node has: 62 MB instead of 122 for the same
+  program, and the same assembly comes out of it.
+
 ## The direct backend takes most of the language
 
 `compiler/x64/direct` was made for vknip and refused much of what other programs use. The checker now hands
