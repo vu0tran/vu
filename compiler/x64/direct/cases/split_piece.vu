@@ -1,0 +1,26 @@
+# One piece of a split, and how many there are, without the list: at every place, empty pieces, no
+# separator, separators of several bytes, pieces kept longer than the text, compared and measured.
+type Row:
+  name, line: Str
+fn tag(s: Str, i: Int) -> Str: return s.split(":")[i]
+fn both(a: Str, b: Str) -> Bool: return a.split(",")[0] == b.split(",")[1]
+fn sizes(s: Str, sep: Str) -> Int: return s.split(sep).len * 100 + s.split(",").len * 10 + s.split().len
+fn main():
+  var kept: [Str] = []
+  var n = 0
+  for i in 0..300:
+    var e = "{i}:{"warn" if i % 4 == 0 else "info"}::worker {i % 32}"
+    if e.split(":")[1] == "warn": n += 1
+    if e.split(":")[2] == "" and e.split(":")[3] != "worker 5": n += e.split(":")[3].len
+    kept.push(e.split(":")[0] + "")
+    kept.push(tag(e, i % 4))
+    let own = e.split(":")[3]
+    let r = Row(e.split(":")[1], e)
+    e = "gone, {i}"
+    if own.endswith("7") and r.name > "j": n += int(r.line.split(":")[0]) else 5
+    n += (int(e.split(" ")[(1 if e.split(",")[0].len > 3 else 0)]) else 0) % 7
+  var h = 7
+  for x in kept:
+    for i in 0..x.len: h = (h * 31 + int(x[i])) % 1000003
+  print("{n} {h} {both("a,b", "x,a")} {both("a", "x,b")}")
+  for s in ["", ",", "a,b,,", "  a b  ,c ", "a, b, c", "none at all"]: print("{sizes(s, ", ")} [{s.split(",")[0]}] {s.split(",")[s.split(",").len - 1].len}")

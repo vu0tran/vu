@@ -1,0 +1,8 @@
+# The bound is past the text's end: the program stops there.
+fn upto(s: Str, n: Int) -> Int:
+  var i = 0
+  while i < n and s[i] != ',': i += 1
+  return i
+fn main():
+  print("{upto("a long enough text, here", 40)}")
+  print("{upto("a long enough text", 40)}")

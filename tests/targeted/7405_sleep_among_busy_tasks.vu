@@ -1,0 +1,38 @@
+# attack: tasks in pairs that always keep each other ready, on every thread: a sleep, a receive's timeout and a connection beside them must still be served (a thread never looked at its timers and sockets while a task was ready on it)
+# expect: output true true true
+fn pong(own a: Chan[Int], own b: Chan[Int]):
+  while true:
+    let x = a.recv() else return
+    b.send(x + 1)
+
+fn ping(os: Os, own a: Chan[Int], own b: Chan[Int], end: Float):
+  var x = 0
+  while os.clock() < end:
+    a.send(x)
+    x = b.recv() else return
+  a.close()
+
+fn answer(net: Net, own c: Conn):
+  let s = net.recv(c) else return
+  net.send(c, s + "!") else return
+
+fn main(os: Os, net: Net) throws:
+  let l = net.listen(0)?
+  let client = net.connect("127.0.0.1", net.port(l))?
+  let server = net.accept(l)?
+  let start = os.clock()
+  for i in 0..64:
+    let a: Chan[Int] = chan(1)
+    let b: Chan[Int] = chan(1)
+    spawn ping(os, a.share(), b.share(), start + 6.0)
+    spawn pong(a.share(), b.share())
+  spawn answer(net, server)
+  os.sleep(0.05)
+  let slept = os.clock() - start
+  let quiet: Chan[Int] = chan(1)
+  let none = quiet.recv(timeout: 0.05) else -1
+  let waited = os.clock() - start
+  net.send(client, "hi")?
+  let got = net.recv(client, timeout: 5.0) else "nothing"
+  let served = os.clock() - start
+  print("{slept < 3.0} {none == -1 and waited < 4.0} {got == "hi!" and served < 5.0}")

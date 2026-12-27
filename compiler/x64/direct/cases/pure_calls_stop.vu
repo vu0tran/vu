@@ -1,0 +1,16 @@
+# A pure call whose arguments don't change in the loop: it can't stop the program before the loop gets there.
+fn need(xs: [Int], i: Int) -> Int:
+  var t = xs[i]
+  for x in xs: t += x
+  return t
+fn main():
+  var h = 0
+  let far = 5
+  for i in 0..0: h += need([1, 2], far)
+  let xs = [1, 2]
+  for i in 0..5:
+    if i > 7: h += need(xs, far)
+  if h != 0: return
+  for i in 0..5:
+    if i == 2: h += need(xs, far)
+  print("{h}")

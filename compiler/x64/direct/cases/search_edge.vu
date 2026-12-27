@@ -1,0 +1,48 @@
+# The first text that starts or ends with another, again and again: keys of every length, none, the empty text,
+# texts shorter than the key, a shared beginning, in a loop, a function and a field.
+fn row(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += "x"
+  return s
+type File:
+  path: Str
+  n: Int
+fn prefix(xs: [Str], key: Str) -> Int:
+  for j in 0..xs.len:
+    if xs[j].startswith(key): return j
+  return -1
+fn suffix(xs: [Str], key: Str) -> Int:
+  for x in xs:
+    if x.endswith(key): return x.len
+  return -1
+fn work(xs: [Str], fs: [File], m: Int, how: Int) -> Int:
+  var s = 7
+  for i in 0..m:
+    let k = i * 7 % 700
+    var key = "src/lib/{1000 + k}/"
+    if how == 1: key = "/m{1000 + k}.ts"
+    if how == 2: key = "src/lib/{1000 + k}/a rather long folder name/m{1000 + k}"
+    if how == 3: key = "" if i % 3 == 0 else "s"
+    if how == 4: key = row(i % 40)
+    if how == 5: key = "é{k % 300}" if i > 200 else "src/lib/1001/a rather long folder"
+    for j in 0..xs.len:
+      if xs[j].startswith(key):
+        s = (s * 31 + j) % 1000003
+        break
+    for f in fs:
+      if f.path.endswith(key):
+        s = (s * 31 + f.n) % 1000003
+        break
+    s = (s * 31 + prefix(xs, key) + suffix(xs, key)) % 1000003
+  return s
+fn main():
+  var xs: [Str] = []
+  var fs: [File] = []
+  for i in 0..500:
+    var p = "src/lib/{1000 + i}/a rather long folder name/m{1000 + i}.ts"
+    if i % 9 == 4: p = "é{i}"
+    if i % 9 == 5: p = row(i % 50)
+    xs.push(p)
+    fs.push(File(p, i))
+  for how in 0..6: print("{work(xs, fs, 900, how)}")
+  print("{work([], [], 5, 0)} {work(["a", "b"], [File("b", 1)], 5, 3)}")
