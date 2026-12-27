@@ -18,6 +18,8 @@ def program(r):
         out += r.choice([["  for j in 0..xs.len:", "    if xs[j] == x: return j"],
                          ["  for j in 0..xs.len:", "    let v = xs[j]", "    if x == v:", "      return j"]]) + ["  return -1"]
         out += [f"fn has{i}(xs: [{t}], x: {t}) -> Bool:", "  for v in xs:", "    if v == x: return true", "  return false"]
+    for op in ("startswith", "endswith"):
+        out += [f"fn {op}1(xs: [Str], x: Str) -> Int:", "  for j in 0..xs.len:", f"    if xs[j].{op}(x): return j", "  return -1"]
     out += [f"fn key{i}(k: Int) -> {t}: return {e}" for i, (t, e) in enumerate(KEYS.items())]
     out += ["fn work(rows: [R], qs: [Q], n: Int, stop: Int) -> Int:", "  var h = 7"]
     out += [f"  var l{i}: [{t}] = []" for i, t in enumerate(KEYS)]
@@ -26,7 +28,7 @@ def program(r):
     body = []
     for _ in range(r.randint(1, 5)):
         i = r.randrange(3); l, k = f"l{i}", f"key{i}(k)"
-        s = r.randrange(11)
+        s = r.randrange(17)
         if s == 0: body += [f"if {k} in {l}: {mix(3)}"]
         elif s == 1: body += [mix(f"at{i}({l}, {k}) + 5")]
         elif s == 2: body += [f"if not has{i}({l}, {k}): {mix(11)}"]
@@ -37,6 +39,21 @@ def program(r):
         elif s == 7: body += ["for w in rows:", "  if w.a == k and w.b > 3:", f"    {mix('w.b')}", "    break"]
         elif s == 8: body += [f"if k % 50 == 7: {l}.push({k})", f"if {k} in {l}: {mix(17)}"]
         elif s == 9: body += [f"if k == stop and {k} in {l}: return h"]
+        elif s > 13:   # (the first text that starts or ends with one)
+            v, op = f"e{len(body)}", r.choice(["startswith", "endswith"])
+            key = r.choice(['key2(k)', '"a longer text, number {k}"', '"a longer text"', '"{k}"', '"s{k % 9}"', '""', 'key2(k) + "x"', '"r {k}"'])
+            body += [f"let {v} = {key}"]
+            body += r.choice([["for w in l2:", f"  if w.{op}({v}):", f"    {mix('w.len')}", "    break"],
+                              ["for j in 0..l2.len:", f"  if l2[j].{op}({v}):", f"    {mix('j')}", "    break"],
+                              [mix(f"{op}1(l2, {v})")],
+                              ["for w in rows:", f"  if w.s.{op}({v}):", f"    {mix('w.a')}", "    break"]])
+        elif s > 10:   # (two fields at once)
+            v = f"y{len(body)}"
+            xs, f, g = r.choice([("rows", "a", "b"), ("rows", "b", "a"), ("qs", "u", "v"), ("qs", "v", "u")])
+            one, two = [f"{x} == {y}" if r.random() < 0.6 else f"{y} == {x}" for x, y in ((f"w.{f}", "k"), (f"w.{g}", v))]
+            body += [f"let {v} = {r.choice(['z % 23', 'z % 19', 'k', 'z', '0 - k'])}"]
+            body += r.choice([[f"for w in {xs}:"], [f"for j in 0..{xs}.len:", f"  let w = {xs}[j]"]])
+            body += [f"  if {one} and {two}:", f"    {mix(f'w.{f} + 2')}"] + r.choice([[], [], ["    break"]])
         else: body += ["for w in rows:", "  if w.b == k: continue", f"  {mix('w.a')}", "  if h % 5 == 0: break"]
     if r.random() < 0.3: out += ["  var z = 0", f"  while z < {q}:", f"    let k = (z * 13) % {span + 3}", "    z += 1"]
     else: out += [f"  for z in 0..{q}:", f"    let k = (z * 13) % {span + 3}"]

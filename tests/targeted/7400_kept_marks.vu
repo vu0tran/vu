@@ -1,0 +1,51 @@
+# attack: scans kept between calls (c4e_keep.vu): a list in a struct's field changed in every way between two scans of it, by functions that see only the list or an element, a copy and a swap of the struct, and a list put in its place
+# expect: output 730844758
+type Item:
+  hp: Int = 0
+  on: Bool = false
+type W:
+  xs: [Int] = []
+  items: [Item] = []
+
+fn total(w: W) -> Int:
+  var s = 0
+  for x in w.xs: s += x
+  return s
+
+fn awake(w: W) -> Int:
+  var h = 0
+  for i in 0..w.items.len:
+    if w.items[i].on: h = (h * 31 + i + w.items[i].hp) % 1000003
+  return h
+
+fn poke(var xs: [Int], i: Int):
+  xs[i] += 5
+
+fn flip(var it: Item):
+  it.on = not it.on
+
+fn grow(var w: W, v: Int):
+  w.xs.push(v)
+
+fn main():
+  var w = W()
+  for i in 0..5000:
+    w.xs.push(i % 100)
+    w.items.push(Item(i % 7, i % 700 == 3))
+  var other = copy(w)
+  var h = 0
+  for r in 0..300:
+    let i = r * 7919 % 5000
+    if r % 9 == 0: poke(&w.xs, i)
+    if r % 9 == 1: flip(&w.items[i])
+    if r % 9 == 2: grow(&w, r)
+    if r % 9 == 3: w.xs.swap(i, 0)
+    if r % 9 == 4: other = copy(w)
+    if r % 9 == 5: swap(&w, &other)
+    if r % 45 == 6: w.xs = [r] * 4100
+    if r % 9 == 7:
+      for var e in w.items: e.hp += 1
+    if r % 9 == 8: w.xs.truncate(w.xs.len - 70)
+    while w.xs.len < 5000: w.xs.push(2)
+    h = (h * 1009 + total(w) * 3 + awake(w) + total(other)) % 1000000007
+  print("{h}")

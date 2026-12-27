@@ -1,0 +1,19 @@
+# attack: a kept sum (c4e_keep.vu) whose running sum overflows partway though its blocks, added in another order, would not: it stops where the loop as written does
+# expect: panic overflow
+type W:
+  xs: [Int] = []
+
+fn total(w: W) -> Int:
+  var s = 0
+  for x in w.xs: s += x
+  return s
+
+fn main():
+  var w = W()
+  for i in 0..5000: w.xs.push(i % 10)
+  var h = 0
+  for r in 0..50: h += total(w)
+  w.xs[100] = 9000000000000000000
+  w.xs[200] = 9000000000000000000
+  w.xs[300] = -9000000000000000000
+  print("{h} {total(w)}")

@@ -4452,6 +4452,8 @@ fn cp_code(var g: G) -> [Str]:
       let fs = copy_flds(g.structs[t].fields)
       for f in fs:
         if not is_copy(g, f.ty): sets.push("r." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->" + cf(f.name)) + ";")
+      if t in g.kp_flds:
+        for f in g.kp_flds[t]: sets.push("r.kp_" + f + " = 0;")
       body = c + " r = *a; " + join(sets, " ") + " return r;"
     else:
       var cases: [Str] = []
