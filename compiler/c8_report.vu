@@ -31,6 +31,7 @@ fn report_rows() -> [Str]:
   t.push("Element ranges tested once before a loop|vu_ebox vu_ebox_nl|one pass before a loop tests that every Int of a list lies in a range, so the loop computes with them unchecked")
   t.push("Index values tested once before a loop|vu_ixmin vu_ixrows vu_ixscan|one pass tests that the values read from an index list are valid indexes into another list")
   t.push("Heap for a repeated minimum search|vu_ixh vu_ixh_*|a loop that repeatedly scans an [Int] by hand for its least element gets a heap")
+  t.push("Scan kept between calls|vu_kp_begin vu_kp_*|a loop over the whole of a list in a struct's field that only acts where a test passes, or sums, counts or takes a best value, goes over the blocks stored into since the last time")
   t.push("Hash index for repeated list searches|vu_lix vu_lix_*|a loop that searches a list it does not change gets an index of the list once the scanning has cost enough")
   t.push("Index of a long fixed text|vu_tix vu_tix_* vu_str_find_ix|s.find(sub) or sub in s where s is text fixed at compile time, 1024 bytes or more")
   t.push("Gathers fetched ahead|VU_GPF*|a loop reading a list at an index read from another list prefetches for later passes")

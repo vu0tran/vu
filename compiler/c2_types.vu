@@ -469,6 +469,15 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
+  # scans kept between calls (c4e_keep.vu): fields scanned by name and the nodes whose types the first
+  # pass keeps, those types, and, in the pass after the rewrite, each struct's fields with a word
+  kp_on: Bool = false
+  kp_names: {Str: Bool} = {}
+  kp_ids: {Int: Bool} = {}
+  kp_ty: {Int: Str} = {}
+  kp_flds: {Str: [Str]} = {}
+  kp_sites: {Str: Int} = {}   # "struct.field" -> how many scans of it are kept
+  kp_least: Int = 2048        # shorter lists are scanned as written (VU_KEEP=N: N, to test)
   split_ends: {Int: Int} = {}    # a split read only through its count (1), or its first and last pieces (2)
   sort_ends: {Int: Str} = {}     # a sort of Ints read only near its ends: how many at each, "2, 1"
   split_limit: {Int: Int} = {}   # only a bounded prefix of this split can be observed
