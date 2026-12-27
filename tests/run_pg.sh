@@ -32,7 +32,7 @@ refused: server: password authentication failed for user "app" (SQLSTATE 28P01)
 refused: sign-in: the server asks for the password in clear text; pg sends it only with allow_plain set in the config (use SCRAM-SHA-256 on the server instead)
 plain'
 pass=0; fail=0
-for flags in "" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   asp "psql -h $work/sock -p $port -U postgres -q -d appdb -c 'drop table if exists users' >/dev/null 2>&1"
   if ! $VU build pg/basic.vu $flags -o "$work/basic" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build $flags"; cat "$work/err"; continue; fi
   got=$("$work/basic" "$port" 2>"$work/err"); rc=$?
@@ -51,7 +51,7 @@ wrong type: [0].id: expected a string at byte 7
 missing column: missing field '"'"'name'"'"' at byte 8
 bad sql: server: column "nope" does not exist (SQLSTATE 42703)'
 
-for flags in "" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build pg/typed.vu $flags -o "$work/typed" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build typed $flags"; cat "$work/err"; continue; fi
   got=$("$work/typed" "$port" 2>"$work/err"); rc=$?
   echo "$got" > "$work/typed.out"
@@ -60,20 +60,20 @@ for flags in "" "--san"; do
 done
 NOTIFY_WANT='none | events:hello é 😀 | 42 | events:one | Other_2:two | none | none | events:committed | none | 1000 in order | protocol: a channel'"'"'s name is letters, digits and _, not '"'"'bad name; drop table x'"'"''
 COPY_WANT='loaded 100000, read 100000, 0 different | protocol: a value contains a zero byte, which PostgreSQL text can'"'"'t hold | count 100000 | server: duplicate key value violates unique constraint "copied_pkey" (Key (id)=(5) already exists., SQLSTATE 23505) | count 100000 | protocol: the statement isn'"'"'t COPY ... FROM STDIN | id,name/1,tab	here 1/2,"new/line 2"/10,/'
-for flags in "" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build pg/copy.vu $flags -o "$work/copy" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build copy $flags"; cat "$work/err"; continue; fi
   got=$("$work/copy" "$port" 2>"$work/err"); rc=$?
   if [ "$got" = "$COPY_WANT" ] && [ $rc -eq 0 ] && ! grep -q 'ERROR\|runtime error' "$work/err"; then pass=$((pass+1)); echo "ok    pg/copy.vu ${flags:-optimized} ($(grep 'copy of' "$work/err"))"
   else fail=$((fail+1)); echo "FAIL  pg/copy.vu ${flags:-optimized} (exit $rc)"; diff <(echo "$COPY_WANT") <(echo "$got") | head -20; head -5 "$work/err"; fi
 done
-for flags in "" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build pg/notify.vu $flags -o "$work/notify" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build notify $flags"; cat "$work/err"; continue; fi
   got=$("$work/notify" "$port" 2>"$work/err"); rc=$?
   if [ "$got" = "$NOTIFY_WANT" ] && [ $rc -eq 0 ] && ! grep -q 'ERROR\|runtime error' "$work/err"; then pass=$((pass+1)); echo "ok    pg/notify.vu ${flags:-optimized}"
   else fail=$((fail+1)); echo "FAIL  pg/notify.vu ${flags:-optimized} (exit $rc)"; diff <(echo "$NOTIFY_WANT") <(echo "$got") | head -20; head -5 "$work/err"; fi
 done
 PREPARED_WANT='1999 from 2 statements | id,name then id,name,extra 7 | in a transaction: 0A000 | id,name | name 2 | 42601 42601, kept 0 | 4 rows | server 4, pg 4 | 0 | 2 | 4 | kept 0'
-for flags in "" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   if ! $VU build pg/prepared.vu $flags -o "$work/prepared" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build prepared $flags"; cat "$work/err"; continue; fi
   got=$("$work/prepared" "$port" 2>"$work/err"); rc=$?
   if [ "$got" = "$PREPARED_WANT" ] && [ $rc -eq 0 ] && ! grep -q 'ERROR\|runtime error' "$work/err"; then pass=$((pass+1)); echo "ok    pg/prepared.vu ${flags:-optimized}"

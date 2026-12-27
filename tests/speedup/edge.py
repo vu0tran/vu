@@ -28,3 +28,16 @@ def total(xs: list[int]) -> int:
         t += x * x
     return t
 
+
+
+def power(base: int, n: int) -> int:
+    """For a huge n Python works on this for ever, inside one operation that no signal stops."""
+    return base ** n if n >= 0 else 0
+
+
+def middle(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+
+
+def names(n: int, pair: tuple[int, str]) -> int:
+    return n

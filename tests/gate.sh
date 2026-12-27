@@ -66,7 +66,7 @@ suite() {
   times > "$out/$1.tm"; echo $(($(cpu "$out/$1.tm") - c0)) > "$out/$1.cpu"
   # (said as it happens: the report comes at the end, so a run stopped halfway showed nothing, and one
   # that took 50 minutes for 15 couldn't be told from one that hung)
-  echo "  finished $1 (exit $(cat "$out/$1.rc")) [$(cat "$out/$1.t") s]"
+  echo "  finished $1 (exit $(cat "$out/$1.rc")) [$(cat "$out/$1.t") s, $(cat "$out/$1.cpu") s of processor time]"
 }
 export -f suite cpu; export out
 

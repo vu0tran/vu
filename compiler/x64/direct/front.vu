@@ -243,6 +243,7 @@ fn settle(var g: G, var e: Node, var used: {Str: Bool}):
     let name = of.name + ""
     e = named(&g, "let", name, e.line, "", [of])
   for i in 0..e.kids.len: settle(&g, &e.kids[i], &used)
+  if e.k == "call" and e.kids[0].k == "field": whose(g, &e)
   if e.k == "call" and e.id in g.to: meant(&g, &e, &used)
   elif e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.gtype_nodes:
     let made = g.ety.get(e.id, "")
@@ -320,6 +321,27 @@ fn choices(g: G, var e: Node):
     for v in g.enums[t].variants:
       if v.name == name or v.name == bare or (found == "" and v.name.endswith("__" + bare)): found = v.name + ""
     if found != "": e.kids[i].name = found
+
+# x.f(y) that's still written so, with a function f in the program: name2 stays only if f is what the checker
+# took it for. Its own table of what's built in has the last word where it kept nothing; "?" when even that
+# can't tell, which emit.vu refuses.
+fn whose(g: G, var e: Node):
+  let f = e.kids[0].name + ""
+  if e.id in g.own_f:
+    if not g.own_f[e.id]: e.kids[0].name2 = ""
+    elif e.kids[0].name2 == "" and e.id not in g.to: e.kids[0].name2 = "?"
+    return
+  if e.kids[0].name2 == "": return
+  let t = g.ety.get(e.kids[0].kids[0].id, "")
+  let kd = tkind(g, t)
+  if t == "" or t.find("?") >= 0 or kd == "gapp": e.kids[0].name2 = "?"
+  elif builtin_method(kd, f) or (f == "add" and is_set(t)) or kd in ["cap", "chan", "shared", "memo", "smap", "ext", "fn", "lfn"]: e.kids[0].name2 = ""
+  elif kd == "struct" and struct_field(g, t, f) != "": e.kids[0].name2 = ""
+
+# The same in a program that isn't settled.
+fn all_whose(g: G, var e: Node):
+  if e.k == "call" and e.kids[0].k == "field": whose(g, &e)
+  for i in 0..e.kids.len: all_whose(g, &e.kids[i])
 
 fn meant(var g: G, var e: Node, var used: {Str: Bool}):
   let to = g.to[e.id] + ""
@@ -577,6 +599,8 @@ fn main(fs: Fs, os: Os) throws:
     fs.write(glue, lines)?
   # (support.vu's own generic functions are called by the emitter, by name)
   if "dxload" not in tables[0].fns: items = settled(&tables[0], items)
+  else:
+    for i in 0..items.len: all_whose(tables[0], &items[i])
   let gone = given_away(tables[0])
   let moved = moved_on(tables[0])
   for it in items:

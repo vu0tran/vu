@@ -19,7 +19,7 @@ asp "$bin/pg_ctl -D $data -o '-p $port -k $work/sock -c listen_addresses=127.0.0
 trap 'asp "$bin/pg_ctl -D $data stop -m immediate >/dev/null"; $sudo rm -rf "$work"' EXIT
 asp "psql -h $work/sock -p $port -U postgres -q -c \"create user app password 's3cret pass'\" -c 'create database appdb owner app' >/dev/null"
 pass=0; fail=0
-for flags in "--release" "--san"; do
+for flags in ${SUITE_QUICK:---release --san}; do
   asp "psql -h $work/sock -p $port -U postgres -q -d appdb -c 'drop table if exists users, vu_sessions' >/dev/null 2>&1"
   if ! $VU build ../examples/saas/main.vu $flags -o "$work/saas" 2>"$work/err"; then fail=$((fail+1)); echo "FAIL  build $flags"; cat "$work/err"; continue; fi
   if timeout 300 $PY saas/client.py "$work/saas" "postgresql://app:s3cret%20pass@127.0.0.1:$port/appdb" > "$work/res" 2>&1; then pass=$((pass+1)); echo "ok    $flags ($(tail -1 "$work/res"))"

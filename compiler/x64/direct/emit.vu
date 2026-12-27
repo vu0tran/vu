@@ -338,10 +338,11 @@ fn typ(g: Info,b: B,e: N) -> Str:
       if f.startswith("<(") or f.startswith("<!("):
         let of=fn_types("<("+f[f.find("(")+1..f.len])
         return of[of.len-1]+""
-    # (x.f(y) means the program's own f only where x has no f built in)
+    # (x.f(y) means the program's own f only where the checker said so)
     if e.c[0].k!="field":
       if n in g.fun: return g.items[g.fun[n]].ret + ""
-    elif own_method(g,b,e): return g.items[g.fun[e.c[0].m]].ret + ""
+    elif own_method(g,e): return g.items[g.fun[e.c[0].m]].ret + ""
+    elif e.c[0].t.startswith("<"): return e.ty + ""
     if e.c[0].k=="field" and (n=="get" or n=="pop"):
       let t=typ(g,b,e.c[0].c[0])
       if t.startswith("{{") and t.endswith("}}"): return t[t.find(": ")+2..t.len-1]
@@ -568,11 +569,7 @@ fn reads_only(n:Str)->Bool:
 
 # Whether calling the method h leaves what it's called on as it was: the built-in ones above. One of the
 # program's own may have the same name.
-fn leaves(h:N)->Bool:
-  if not reads_only(h.n): return false
-  if h.m=="": return true
-  let t=h.c[0].t+""
-  return t.startswith("[") or t.startswith("{{") or t.startswith("Chan[") or t in ["Str","Fs","Os","Net"]
+fn leaves(h:N)->Bool: return h.m=="" and reads_only(h.n)
 
 # Drops what running e may change (before a loop: its body has run when it comes round again).
 fn kill_all(g:Info,var b:B,e:N):
@@ -3289,19 +3286,10 @@ fn melt_call(g:Info,var b:B,e:N,l:Str,yes:Bool):
       kill(&b,what,false)
       reload(&b,mirrored(b,a.c[0]))
 
-# Whether values of type t have a method n of their own.
-fn built_in(t,n:Str)->Bool:
-  if t.startswith("["): return n in ["push","pop","swap","sort","reserve","truncate","copy_within","clear","sift_up","sift_down","take_str","read_le","read_be","write_le","write_be","write"]
-  if t.startswith("{{"): return n in ["get","remove","clear","reserve","add","keys","values"]
-  if t=="Str": return n in ["split","chars","startswith","endswith","is_utf8","find","rfind","count","upper","lower","replace","strip","lstrip","rstrip","join","lines","codes","bytes","hex","reserve","truncate","push","clear","find_byte","has"]
-  return t!="Int" and t!="Float" and t!="Bool" and t!="Byte" and not t.endswith("?")
-
-# Whether e is x.f(y) of the program's own f, which is f(x, y).
-fn own_method(g:Info,b:B,e:N)->Bool:
+# Whether e is x.f(y) of the program's own f, which is f(x, y): the checker has said so (whose in front.vu).
+fn own_method(g:Info,e:N)->Bool:
   let h=e.c[0]
-  if h.k!="field" or h.m=="" or not (h.m in g.fun) or h.t.startswith("<"): return false
-  let t=typ(g,b,h.c[0])
-  return made(g,t) or not built_in(t,h.n)
+  return h.k=="field" and h.m!="" and h.m in g.fun and not h.t.startswith("<")
 
 fn as_call(g:Info,e:N)->N:
   let f=g.items[g.fun[e.c[0].m]]
@@ -3316,10 +3304,13 @@ fn as_call(g:Info,e:N)->N:
 fn invoke1(g:Info,var b:B,e:N):
   let peek=b.peek
   b.peek=false
-  if own_method(g,b,e):
+  if own_method(g,e):
     invoke(g,&b,as_call(g,e))
     return
   let h = e.c[0]
+  if h.k=="field" and h.m=="?":
+    missed(&b,h,"a call of what the checker didn't say")
+    return
   let n = h.n
   let method = h.k=="field"
   var p:[Str]=[]
@@ -5067,7 +5058,7 @@ fn indexed(e:N)->Bool:
 # (The other methods that change what they're called on look for it before their arguments, in vuc too.)
 fn pushed_first(g:Info,b:B,e:N)->Bool:
   if e.k!="call" or e.c.len<2 or e.c[0].k!="field" or not (e.c[0].n in ["push","write","write_le","write_be"]): return false
-  if e.c[0].t.startswith("<") or own_method(g,b,e): return false
+  if e.c[0].t.startswith("<") or own_method(g,e): return false
   let to=e.c[0].c[0]
   for i in 1..e.c.len:
     if (indexed(to) and impure(e.c[i].c[0])) or (calls(to) and calls(e.c[i].c[0])): return true
@@ -7580,7 +7571,7 @@ fn subst_tree(var e:N,from:[Str],to:[Str]):
 # types can't be told, which stays as it is.
 fn instances(var g:Info,var b:B,var e:N,var todo:[Int]):
   let depth=b.locals.len
-  if e.k=="call" and own_method(g,b,e): e=as_call(g,e)
+  if e.k=="call" and own_method(g,e): e=as_call(g,e)
   if e.k=="call" and e.c[0].k=="name" and lookup(b,e.c[0].n)<0 and e.c[0].n in g.fun and g.items[g.fun[e.c[0].n]].ns!="":
     let f=g.fun[e.c[0].n]
     let names=g.items[f].ns.split(",")
@@ -8036,7 +8027,7 @@ fn wanted(g:Info,e:N,var skip:Int)->[N]:
   var at= -1
   if h.t.startswith("<"): return []
   if h.k=="field":
-    if h.m=="" or not (h.m in g.fun) or (not made(g,h.c[0].t) and built_in(h.c[0].t,h.n)): return []
+    if h.m=="" or not (h.m in g.fun): return []
     at=g.fun[h.m]
     skip=1
   elif h.n in g.fun: at=g.fun[h.n]

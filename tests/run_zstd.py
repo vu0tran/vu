@@ -60,6 +60,8 @@ def zstd(args, data):
 def main():
     passed = failed = 0
     builds = [('release', []), ('sanitizers', ['--san'])]
+    if os.environ.get('SUITE_QUICK'):   # (a pull request; tests/quick.py)
+        builds = builds[1:]
     for bname, flags in builds:
         exe = os.path.join(work, 'vuzstd-' + bname)
         b = subprocess.run(VU + ['build', f'{ROOT}/zstd/vuzstd.vu', '-o', exe] + flags, capture_output=True, text=True)
