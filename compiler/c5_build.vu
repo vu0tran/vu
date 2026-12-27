@@ -138,7 +138,7 @@ fn vis(sig: Str) -> Str:
 fn vis_clone(sig: Str, body: Str) -> Str:
   let v = vis(sig)
   if not v.startswith("VU_FN ") or body.find("for (", 0) < 0 or body.find("(*(&(", 0) < 0: return v
-  if v.find(" vu_main(", 0) >= 0: return v
+  if v.find(" vu_main(", 0) >= 0 or v.startswith("VU_FN VU_WORD_INLINE "): return v
   # (clang refuses target_clones beside noinline, and never inlines such a function anyway:
   # VU_CLONE_NI is both under gcc, the versions alone under clang; other attributes: no versions)
   var r = v[6..v.len]
@@ -696,6 +696,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       let op = ct(g, g.os_out) + " *vu_out"
       sig = "static " + ct(g, g.rett) + " fn_" + name + "__o(" + (op if plist == "void" else plist + ", " + op) + ")"
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
+    elif g.os_out == "" and not g.lean and not g.workload_off and not g.c_off and not g.fails and (word_classifier(node.kids[1], params, ret) or bp_compare(g, node.kids[1], params, ret)):
+      sig = "static VU_WORD_INLINE " + sig[7..sig.len]
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
@@ -721,7 +723,14 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
   # LeakSanitizer to report)
   if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = VU_SLOT_EARLY(" + g.boxret + ");")
+  let body_start = g.lines.len
   let div = stmts(&g, node.kids[1])
+  if name in g.bclass:
+    # Check the complete function before changing its emitted body.
+    opt_note(&g, node.line, "evaluate the pure Byte predicate with a 16-byte table")
+    if not g.c_off:
+      g.lines.truncate(body_start)
+      emit(&g, "return " + bp_member(g.bclass[name], "v_" + params[0].name, false) + ";")
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
     g.main_exit = g.main_fn or g.run_once
@@ -2102,9 +2111,11 @@ fn wp_id(var t: WpIn, p: Str) -> Int:
 # Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
 # expression each returns, for the 16-byte scans (scan_test), which test it in place of the call.
 fn bp_prepare(var g: G, items: [Node]):
+  var shifts: {Str: Str} = {}
   var found: {Str: Node} = {}
+  var unary: {Str: Int} = {}
   for name, f in g.fns:
-    if f.item < 0 or name in g.fn_inst or name in g.extern_fns or name in g.gfn_nodes or f.ret != "Bool" or f.fails: continue
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns or name in g.gfn_nodes or (f.ret != "Bool" and f.ret != "Byte") or f.fails: continue
     if f.params.len == 0 or f.params.len > 4: continue
     let it = items[f.item]
     if it.k != "fn" or it.op != "" or it.kids.len < 2: continue
@@ -2115,9 +2126,217 @@ fn bp_prepare(var g: G, items: [Node]):
       ps.push(pa.name + "")
     if not ok: continue
     let body = it.kids[1]
+    if f.ret == "Byte":
+      if not g.workload_off and ps.len == 1:
+        let off = bp_offset(body, ps[0])
+        if off != "": shifts[name] = off
+      continue
+    if body.kids.len == 2 and not g.workload_off:
+      let test = bp_guard(g, body, ps)
+      if test.k == "bin": found[name] = test
+      continue
     if body.kids.len != 1 or body.kids[0].k != "return" or body.kids[0].kids.len != 1: continue
+    if ps.len == 1 and not g.workload_off: unary[name] = f.item
     if bp_ok(g, body.kids[0].kids[0], ps): found[name] = copy_node(body.kids[0].kids[0])
+  var classes: {Str: ByteClass} = {}
+  if not g.workload_off and (not g.c_off or g.rep_on):
+    # Work from the original definitions. Declaration order can't
+    # change the depth limit or the result of the analysis.
+    for nm, item in unary:
+      if nm in found: continue
+      let param = g.fns[nm].params[0].name
+      var room = 256
+      let tree = bp_expand(g, items, unary, items[item].kids[1].kids[0].kids[0], param, param, 0, &room)
+      if room >= 0 and bp_tests(tree, param) > 0: found[nm] = tree
+    for nm, predicate in found:
+      let ps = g.fns[nm].params
+      if ps.len != 1: continue
+      let tab = bp_class(predicate, ps[0].name)
+      if tab.cols != "": classes[nm] = tab
+  swap(&g.bclass, &classes)
   swap(&g.ro[0].unique.bpred, &found)
+  swap(&g.boffset, &shifts)
+
+# Leaving the bound visible at the call lets the C compiler discard
+# the vector path for short literal strings. Restrict this to a flat
+# comparison, an optional length guard and literal Bool returns.
+fn bp_limit(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int": return true
+  if e.k == "field": return e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name"
+  return e.k == "bin" and (e.op == "-" or e.op == "+" or e.op == "!=") and e.kids.len == 2 and bp_limit(e.kids[0]) and bp_limit(e.kids[1])
+
+fn bp_ret(e: Node) -> Bool:
+  return e.k == "return" and e.kids.len == 1 and e.kids[0].k == "bool"
+
+fn bp_reject(e: Node) -> Bool:
+  return e.k == "if" and e.op == "" and not e.flag2 and e.kids.len == 2 and e.kids[1].kids.len == 1 and bp_ret(e.kids[1].kids[0])
+
+fn bp_compare(g: G, b: Node, params: [Param], ret: Str) -> Bool:
+  let n = b.kids.len
+  if ret != "Bool" or n < 2 or n > 3 or params.len < 2 or params.len > 4 or not g.scan_on: return false
+  if not bp_ret(b.kids[n - 1]): return false
+  if n == 3 and (not bp_reject(b.kids[0]) or not bp_limit(b.kids[0].kids[0])): return false
+  for pa in params:
+    if pa.is_var or pa.is_own or (pa.ty != "Int" and pa.ty != "Str"): return false
+  let step = b.kids[n - 2]
+  if step.k != "range" and not (step.k == "if" and step.op == "parmap" and step.name2 == "find"): return false
+  let lp = pm_loop_of(step)
+  if lp.k != "range" or lp.kids.len != 3 or lp.kids[2].kids.len != 1: return false
+  if lp.kids[0].k != "int" or lp.kids[0].ival != 0 or lp.kids[1].k != "field" or not bp_limit(lp.kids[1]): return false
+  let st = lp.kids[2].kids[0]
+  if not bp_reject(st) or st.kids[0].k != "bin" or st.kids[0].op != "!=": return false
+  let plan = scan_range(g, lp, "limit")
+  return plan.ok and plan.lseq.len == 2
+
+# A byte translated by a constant only inside an inclusive interval.
+# Both endpoints must stay in range. No vector pass may hide an overflow.
+fn bp_byte(e: Node) -> Int:
+  if (e.k == "int" or e.k == "char") and not e.big and e.ival >= 0 and e.ival <= 255: return e.ival
+  return -1
+
+fn bp_param(e: Node, name: Str) -> Bool:
+  return e.k == "name" and e.name == name
+
+fn bp_offset(body: Node, name: Str) -> Str:
+  if body.kids.len != 2: return ""
+  let yes = body.kids[0]
+  let no = body.kids[1]
+  if yes.k != "if" or yes.op != "" or yes.flag2 or yes.kids.len != 2 or yes.kids[1].kids.len != 1: return ""
+  if no.k != "return" or no.kids.len != 1 or not bp_param(no.kids[0], name): return ""
+  let test = yes.kids[0]
+  if test.k != "bin" or test.op != "and" or test.kids.len != 2: return ""
+  let a = test.kids[0]
+  let b = test.kids[1]
+  if a.k != "bin" or a.op != ">=" or a.kids.len != 2 or not bp_param(a.kids[0], name): return ""
+  if b.k != "bin" or b.op != "<=" or b.kids.len != 2 or not bp_param(b.kids[0], name): return ""
+  let lo = bp_byte(a.kids[1])
+  let hi = bp_byte(b.kids[1])
+  let ret = yes.kids[1].kids[0]
+  if lo < 0 or hi < lo or ret.k != "return" or ret.kids.len != 1: return ""
+  let change = ret.kids[0]
+  if change.k != "bin" or change.kids.len != 2 or not bp_param(change.kids[0], name): return ""
+  var delta = bp_byte(change.kids[1])
+  if delta <= 0 or (change.op != "+" and change.op != "-"): return ""
+  if change.op == "-": delta = -delta
+  if lo + delta < 0 or hi + delta > 255: return ""
+  return "{lo}, {hi}, {delta}"
+
+# Inline a call only for another single-return Byte predicate applied
+# directly to this parameter. Recursion, free names and excessive
+# expansion fall back to the original calls. bp_tests checks the result.
+fn bp_expand(g: G, items: [Node], unary: {Str: Int}, e: Node, from: Str, to: Str, depth: Int, var room: Int) -> Node:
+  room -= 1
+  if room < 0 or depth > 4: return blank_node()
+  if bp_param(e, from): return an(to, e.line)
+  if e.k == "bool" or bp_byte(e) >= 0: return copy_node(e)
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name":
+    let callee = e.kids[0].name
+    let arg1 = e.kids[1]
+    if callee == from or not (callee in unary) or arg1.k != "arg" or arg1.flag or arg1.name != "": return blank_node()
+    if arg1.kids.len != 1 or not bp_param(arg1.kids[0], from): return blank_node()
+    let next = items[unary[callee]].kids[1].kids[0].kids[0]
+    return bp_expand(g, items, unary, next, g.fns[callee].params[0].name, to, depth + 1, &room)
+  if e.k != "bin" and e.k != "un": return blank_node()
+  var node = anode(e.k, e.line)
+  node.op = e.op + ""
+  for k in e.kids:
+    let inner = bp_expand(g, items, unary, k, from, to, depth, &room)
+    if inner.k == "": return blank_node()
+    node.kids.push(inner)
+  return node
+
+# A repeated read may also appear directly in a loop. The first
+# comparison must evaluate it, and every read must use the same
+# variable or the same pair of names s[i]. No calls or arithmetic.
+fn bp_key(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name":
+    return "#" + e.kids[0].name + "[" + e.kids[1].name + "]"
+  return ""
+
+fn bp_first(e: Node) -> Node:
+  if e.k != "bin" or e.kids.len != 2: return blank_node()
+  if e.op == "and" or e.op == "or": return bp_first(e.kids[0])
+  let pick = 1 if bp_byte(e.kids[0]) >= 0 else 0
+  if bp_key(e.kids[pick]) == "": return blank_node()
+  return copy_node(e.kids[pick])
+
+# A pure Boolean combination of comparisons between one Byte and
+# literals. Count the comparisons and reject any other operation.
+fn bp_tests(e: Node, param: Str) -> Int:
+  if e.k == "bool": return 0
+  if e.k == "un" and e.op == "not" and e.kids.len == 1: return bp_tests(e.kids[0], param)
+  if e.k != "bin" or e.kids.len != 2: return -1
+  let a = e.kids[0]
+  let b = e.kids[1]
+  if e.op == "and" or e.op == "or":
+    let x = bp_tests(a, param)
+    let y = bp_tests(b, param)
+    if x < 0 or y < 0: return -1
+    return x + y
+  if not is_cmp_op(e.op): return -1
+  if (bp_key(a) == param and bp_byte(b) >= 0) or (bp_byte(a) >= 0 and bp_key(b) == param): return 1
+  return -1
+
+# Only on trees accepted by bp_tests. No calls or user code executed.
+fn bp_matches(e: Node, x: Int) -> Bool:
+  if e.k == "bool": return e.flag
+  if e.k == "un": return not bp_matches(e.kids[0], x)
+  if e.op == "and": return bp_matches(e.kids[0], x) and bp_matches(e.kids[1], x)
+  if e.op == "or": return bp_matches(e.kids[0], x) or bp_matches(e.kids[1], x)
+  var a = bp_byte(e.kids[0])
+  var b = bp_byte(e.kids[1])
+  if a < 0: a = x
+  if b < 0: b = x
+  if e.op == "==": return a == b
+  if e.op == "!=": return a != b
+  if e.op == "<": return a < b
+  if e.op == "<=": return a <= b
+  if e.op == ">": return a > b
+  return a >= b
+
+# The low nibble selects a column, the high nibble a bit in that
+# column. Bits 8..15 read as zero. Complement when the entire upper
+# half matches. A mixed upper half keeps its ordinary comparisons.
+type ByteClass:
+  cols: Str
+  inverse: Bool
+
+fn bp_class(e: Node, param: Str) -> ByteClass:
+  if param == "" or node_count(e, 0) > 256 or bp_tests(e, param) < 6: return ByteClass("", false)
+  let inv = bp_matches(e, 128)
+  for x in 129..256:
+    if bp_matches(e, x) != inv: return ByteClass("", false)
+  var cols: [Str] = []
+  for lo in 0..16:
+    var bits = 0
+    for hi in 0..8:
+      if bp_matches(e, hi * 16 + lo) != inv: bits = bits | (1 << hi)
+    cols.push("{bits}")
+  return ByteClass(join(cols, ", "), inv)
+
+fn bp_member(t: ByteClass, v: Str, vector: Bool) -> Str:
+  let f = "vu_b16_member" if vector else "vu_byte_member"
+  let code = "({{ static const uint8_t vu_bt[16] = {{" + t.cols + "}}; " + f + "(" + v + ", vu_bt); }})"
+  if t.inverse:
+    if vector: return sm_not(code)
+    return "(!" + code + ")"
+  return code + ""
+
+# A leading guard that returns a Bool and a final test, both on Bytes.
+fn bp_guard(g: G, body: Node, ps: [Str]) -> Node:
+  let guard = body.kids[0]
+  let last = body.kids[1]
+  if guard.k != "if" or guard.op != "" or guard.flag2 or guard.kids.len != 2 or guard.kids[1].kids.len != 1: return blank_node()
+  let ret = guard.kids[1].kids[0]
+  if ret.k != "return" or ret.kids.len != 1 or ret.kids[0].k != "bool": return blank_node()
+  if last.k != "return" or last.kids.len != 1: return blank_node()
+  if not bp_ok(g, guard.kids[0], ps) or not bp_ok(g, last.kids[0], ps): return blank_node()
+  if ret.kids[0].flag: return ab("or", guard.kids[0], last.kids[0], guard.line)
+  var nt = anode("un", guard.line)
+  nt.op = "not"
+  nt.kids.push(copy_node(guard.kids[0]))
+  return ab("and", nt, last.kids[0], guard.line)
 
 fn bp_ok(g: G, e: Node, ps: [Str]) -> Bool:
   if e.k == "bool" or e.k == "char": return true
@@ -2869,6 +3088,58 @@ fn has_call(e: Node) -> Bool:
     return has_call(e.kids[0])
   return false
 
+const INT_MAX = 9223372036854775807
+const INT_MIN = -9223372036854775807 - 1
+
+# The value of an Int const's expression: literals and Int consts before it (vals), and arithmetic on
+# them. nil for anything else, and for what stops the program where the const is used (an overflow, a
+# division by zero, a shift out of range): that stays an operation with its line. Written as its value
+# because the consts are in the header that every part of a split build compiles: with an operation's line
+# number there, a line added above a const compiled the whole program again.
+fn const_eval(e: Node, vals: {Str: Int}) -> Int?:
+  if e.k == "int":
+    if e.big: return nil
+    return e.ival
+  if e.k == "name":
+    if e.name in vals: return vals[e.name]
+    return nil
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    let x = const_eval(e.kids[0], vals) else return nil
+    if x == INT_MIN: return nil
+    return -x
+  if e.k != "bin" or e.kids.len != 2: return nil
+  let a = const_eval(e.kids[0], vals) else return nil
+  let b = const_eval(e.kids[1], vals) else return nil
+  let op = e.op
+  if op == "+" or op == "+%":
+    let r = a +% b
+    # (it overflowed when both have the other sign than the sum)
+    if op == "+" and ((a ^ r) & (b ^ r)) < 0: return nil
+    return r
+  if op == "-" or op == "-%":
+    let r = a -% b
+    if op == "-" and ((a ^ b) & (a ^ r)) < 0: return nil
+    return r
+  if op == "*%": return a *% b
+  if op == "*":
+    if a == 0 or b == 0: return 0
+    if a == INT_MIN or b == INT_MIN: return nil   # (left to the C compiler, right or not)
+    if abs(a) > INT_MAX / abs(b): return nil
+    return a * b
+  if op == "/" or op == "%":
+    if b == 0 or (b == -1 and a == INT_MIN): return nil
+    if op == "/": return a / b
+    return a % b
+  if op == "&": return a & b
+  if op == "|": return a | b
+  if op == "^": return a ^ b
+  if op == "<<" or op == ">>" or op == ">>>":
+    if b < 0 or b > 63: return nil
+    if op == "<<": return a << b
+    if op == ">>": return a >> b
+    return a >>> b
+  return nil
+
 fn gen_consts(var g: G, items: [Node]) -> [Str]:
   var out: [Str] = []
   g.scopes = []
@@ -2885,6 +3156,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if items[i].k == "const": by_name[items[i].name] = i
   var state: {Int: Int} = {}
   var order: [Int] = []
+  var vals: {Str: Int} = {}   # each Int const whose value is known here (const_eval)
   for i in 0..items.len:
     if items[i].k == "const": visit_const(&g, items, i, by_name, &state, &order)
   for oi in order:
@@ -2912,7 +3184,13 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     let ce = it.kids[0]
     if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
     if it.kids[0].k == "int" and not it.kids[0].big: g.const_int[it.name] = it.kids[0].ival
-    out.push("#define C_" + it.name + " (" + c.code + ")")
+    var code = c.code + ""
+    if c.ty == "Int" and (ce.k == "bin" or ce.k == "un" or ce.k == "name"):
+      if v = const_eval(ce, vals):
+        vals[it.name] = v
+        code = "(-INT64_C(9223372036854775807) - 1)" if v == INT_MIN else "INT64_C({v})"
+    elif c.ty == "Int" and ce.k == "int" and not ce.big: vals[it.name] = ce.ival
+    if it.name.find("__urk", 0) < 0: out.push("#define C_" + it.name + " (" + code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
   # evaluates its own copy)
   var dsn: [Str] = []
@@ -6914,7 +7192,7 @@ const UNR_NODES = 400
 
 type Unr:
   nid: Int                 # the next fresh node id (above every id in the program)
-  seq: Int                 # renamed passes so far
+  seq: Int                 # renamed passes so far in this function
   vals: {Str: Int}         # each const made -> its value
 
 fn unr_inline(var g: G, var items: [Node]):
@@ -6922,7 +7200,11 @@ fn unr_inline(var g: G, var items: [Node]):
   for it in items: top = max(top, unr_maxid(it))
   var u = Unr(top + 1, 0, {})
   for i in 0..items.len:
-    if items[i].k == "fn" and items[i].kids.len >= 2: unr_walk(&u, &items[i].kids[1], false)
+    if items[i].k == "fn" and items[i].kids.len >= 2:
+      # (counted in each function by itself: counted through the program, a loop written out in one changed
+      # the names, and with them the C, of every function after it)
+      u.seq = 0
+      unr_walk(&u, &items[i].kids[1], false)
   let made = copy(u.vals)
   for name, v in made:
     var c = blank_node()
@@ -6944,6 +7226,100 @@ fn unr_inline(var g: G, var items: [Node]):
       c.kids.push(neg)
     else: c.kids.push(lit)
     items.push(c)
+
+# A search that goes on after it has its answer:
+#   var found = false
+#   for x in xs:
+#     if x == k: found = true
+# Once the if has been taken, the passes left can only assign the same constants again, so the loop
+# stops there (a break is added to the if). Only when nothing in the passes skipped could be seen: the
+# body is that if, after lets, its block assigns only literals to names that its test and the lets
+# don't read, and no test, let or assignment can fail or call anything (flag_safe). A rewrite of the
+# tree, so any backend that reads it gains the same.
+fn flag_inline(var g: G, var items: [Node]):
+  # (an operator of the program's own may be behind == or %: then only a literal's comparison is safe)
+  var own_ops = false
+  for it in items:
+    if it.k == "fn" and (it.name == "==" or it.name == "%"): own_ops = true
+  for i in 0..items.len:
+    if items[i].k == "fn" and items[i].kids.len >= 2: flag_walk(&g, &items[i].kids[1], own_ops, false)
+
+# (asis: n is a loop with a parallel form beside it, or that form's own loop, whose copies must stay
+# alike: only the loops inside it are looked at)
+fn flag_walk(var g: G, var n: Node, own_ops: Bool, asis: Bool):
+  if n.k == "spawn": return
+  if n.k == "if" and n.op != "":
+    for j in 0..n.kids.len:
+      if n.kids[j].k != "block": continue
+      for i in 0..n.kids[j].kids.len: flag_walk(&g, &n.kids[j].kids[i], own_ops, true)
+    return
+  if not asis and not n.is_par and (n.k == "each" or n.k == "range") and n.op == "" and n.kids.len >= 2 and flag_loop(n, own_ops):
+    let at = n.kids.len - 1
+    let last = n.kids[at].kids.len - 1
+    var stop = anode("break", n.kids[at].kids[last].line)
+    renumber(&g, &stop)
+    n.kids[at].kids[last].kids[1].kids.push(stop)
+    return
+  for j in 0..n.kids.len: flag_walk(&g, &n.kids[j], own_ops, false)
+
+fn flag_loop(n: Node, own_ops: Bool) -> Bool:
+  let b = n.kids[n.kids.len - 1]
+  if b.k != "block" or b.kids.len == 0 or n.flag or n.flag2: return false
+  # (for i in 0..s.len: s[i] is in range on every pass)
+  var seq = ""
+  if n.k == "range":
+    if n.kids.len != 3 or n.kids[0].k != "int" or n.kids[0].big or n.kids[0].ival < 0 or n.kids[1].k != "field" or n.kids[1].name != "len" or n.kids[1].op != "" or n.kids[1].kids[0].k != "name": return false
+    seq = n.kids[1].kids[0].name + ""
+  elif n.kids.len != 2 or n.name2 != "" or n.kids[0].k != "name": return false
+  let st = b.kids[b.kids.len - 1]
+  if st.k != "if" or st.op != "" or st.flag2 or st.kids.len != 2 or st.kids[1].k != "block" or st.kids[1].kids.len == 0: return false
+  if not flag_safe(st.kids[0], seq, n.name, own_ops, true): return false
+  for j in 0..b.kids.len - 1:
+    let l = b.kids[j]
+    if l.k != "let" or l.flag or l.ty != "" or l.kids.len != 1 or l.kids[0].k != "index" or not flag_safe(l.kids[0], seq, n.name, own_ops, true): return false
+  for a in st.kids[1].kids:
+    if a.k != "assign" or a.op != "=" or a.kids.len != 2 or a.kids[0].k != "name" or a.kids[0].name == n.name: return false
+    let v = a.kids[1]
+    if (v.k != "int" and v.k != "bool" and v.k != "char" and v.k != "float") or v.big: return false
+    if mentions_name(st.kids[0], a.kids[0].name) or a.kids[0].name == seq: return false
+    for j in 0..b.kids.len - 1:
+      if b.kids[j].name == a.kids[0].name or mentions_name(b.kids[j].kids[0], a.kids[0].name): return false
+  # (nor an index: one the body's lets make changes from pass to pass)
+  for j in 0..b.kids.len - 1:
+    if flag_indexes(b, b.kids[j].name): return false
+  return true
+
+# Whether an index in e names x
+fn flag_indexes(e: Node, x: Str) -> Bool:
+  if e.k == "index" and mentions_name(e, x): return true
+  for k in e.kids:
+    if flag_indexes(k, x): return true
+  return false
+
+# An expression that can't fail, call a function of the program's or change anything
+# (always: reached on every pass. An element of a list at an index the loop doesn't change is then read
+# on the first pass, which is never skipped, so it fails there or not at all)
+fn flag_safe(e: Node, seq: Str, ctr: Str, own_ops: Bool, always: Bool) -> Bool:
+  let k = e.k
+  if k == "name" or k == "int" or k == "bool" or k == "char" or k == "float": return true
+  if k == "str": return all_text(e)
+  if k == "field": return e.op == "" and e.kids.len == 1 and flag_path(e.kids[0])
+  if k == "index":
+    if e.kids.len != 2 or e.kids[0].k != "name": return false
+    if seq != "" and nl_is(e.kids[0], seq) and nl_is(e.kids[1], ctr): return true
+    return always and e.kids[0].name != ctr and (e.kids[1].k == "int" or (e.kids[1].k == "name" and e.kids[1].name != ctr))
+  if k == "un": return e.op == "not" and flag_safe(e.kids[0], seq, ctr, own_ops, always)
+  if k != "bin" or e.kids.len != 2 or e.ret != "": return false
+  let a = e.kids[0]
+  let b = e.kids[1]
+  if e.op == "%": return not own_ops and b.k == "int" and not b.big and b.ival > 0 and flag_safe(a, seq, ctr, own_ops, always)
+  if not is_cmp_op(e.op) and e.op != "and" and e.op != "or": return false
+  if own_ops and (e.op == "==" or e.op == "!=") and not flag_lit(a) and not flag_lit(b): return false
+  return flag_safe(a, seq, ctr, own_ops, always) and flag_safe(b, seq, ctr, own_ops, always and is_cmp_op(e.op))
+
+fn flag_lit(e: Node) -> Bool: return e.k == "int" or e.k == "bool" or e.k == "char" or e.k == "float" or e.k == "str"
+
+fn flag_path(e: Node) -> Bool: return e.k == "name" or (e.k == "field" and e.op == "" and e.kids.len == 1 and flag_path(e.kids[0]))
 
 fn unr_maxid(n: Node) -> Int:
   var m = n.id
@@ -8394,6 +8770,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   stx_inline(&g, &items)
   stx_again(&g, &items)
   sps_inline(&g, &items)
+  if versions and not lean and not g.workload_off: flag_inline(&g, &items)
   if versions and not lean: unr_inline(&g, &items)
   spl_inline(&g, &items)
   vsl_inline(&g, &items)
@@ -8415,19 +8792,25 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
-    var mono = soa_mono(g, items, &targs)
+    # (the rewritten program keeps the nodes, and so the ids, of this one, with the instances' bodies
+    # among them (soa_mono): the nodes made from here on, by the rewrite and by the second checker g2,
+    # get ids below every id g gave. Two nodes with one id are taken for each other wherever something
+    # is kept by id (a type, a call's instance, whether a list may live on the stack))
+    var low = g.synth
+    var mono = soa_mono(g, items, &targs, &low)
     # Splitting a record into parallel arrays would turn indexed queries back
     # into scans. Exclude only types with an emitted field lookup, after
     # specialization, and still honor forced layouts for comparisons.
     if soa_mode != "full" and soa_mode != "hotcold":
       for row, _ in g.lix_rows: targs.push(row + "")
     var items2: [Node] = []
-    if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
-    else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
+    if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode, &low)
+    else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode, &low)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
       var g2 = new_gen(ctx, &files2)
+      g2.synth = low
       g2.file_caps = copy_strs(g.file_caps)
       g2.rep_on = explain
       g2.workload_off = g.workload_off
@@ -8448,6 +8831,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       stx_inline(&g2, &items2)
       stx_again(&g2, &items2)
       sps_inline(&g2, &items2)
+      if versions and not g2.workload_off: flag_inline(&g2, &items2)
       if versions: unr_inline(&g2, &items2)
       spl_inline(&g2, &items2)
       vsl_inline(&g2, &items2)
@@ -8496,7 +8880,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
-    let mono = soa_mono(g, items, &targs)
+    var low = g.synth
+    let mono = soa_mono(g, items, &targs, &low)
     for row, _ in g.lix_rows: targs.push(row + "")
     if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
     else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
@@ -8535,7 +8920,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
 # name of its own (count_if_soa), and every call the first pass resolved to it calling that. targs
 # loses those instances' type arguments (they no longer rule the struct out). [] when there are none,
 # or when a call to one is in code that isn't an item (another instance's body): then nothing changes.
-fn soa_mono(g: G, items: [Node], var targs: [Str]) -> [Node]:
+# low: the smallest id so far, before and after.
+fn soa_mono(g: G, items: [Node], var targs: [Str], var low: Int) -> [Node]:
   var plain: [Str] = []
   var taken: {Str: Bool} = {}
   for it in items:
@@ -8572,7 +8958,7 @@ fn soa_mono(g: G, items: [Node], var targs: [Str]) -> [Node]:
     let ps = g.gfn_nodes[g.fn_inst[inst].tmpl].kids[0].kids
     if ps.len > 0 and ps[0].flag: firstvar[inst] = true
   var seen: {Int: Bool} = {}
-  for i in 0..out.len: soa_rewire(&out[i], g.gcache, rename, firstvar, &seen)
+  for i in 0..out.len: soa_rewire(&out[i], g.gcache, rename, firstvar, &seen, &low)
   for id, inst in g.gcache:
     if inst in rename and not (id in seen): return []
   var keep: [Str] = []
@@ -8611,7 +8997,7 @@ fn subst_words(t: Str, tps: [Str], args: [Str]) -> Str:
 
 # Calls the first pass resolved to a renamed instance call it by its new name.
 # (x.f(args), a method call, becomes f(x, args), or f(&x, args) when f's first parameter is var.)
-fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {Str: Bool}, var seen: {Int: Bool}):
+fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {Str: Bool}, var seen: {Int: Bool}, var low: Int):
   if n.k == "call" and n.id in gcache and n.kids.len > 0:
     let inst = gcache[n.id] + ""
     if inst in rename:
@@ -8624,15 +9010,16 @@ fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {St
         callee.k = "name"
         callee.name = rename[inst] + ""
         callee.kids = []
-        callee.id = -(1 << 41) - n.id * 4 - 1   # (new nodes get ids of their own: caches go by id)
+        low -= 3   # (new nodes get ids of their own: caches go by id)
+        callee.id = low
         var a0 = copy_node(n.kids[0])
         a0.k = "arg"
         a0.name = ""
         a0.kids = []
-        a0.id = -(1 << 41) - n.id * 4 - 2
+        a0.id = low + 1
         if inst in firstvar:
           var r = copy_node(recv)
-          r.id = -(1 << 41) - n.id * 4 - 3
+          r.id = low + 2
           r.k = "ref"
           r.op = "&"
           r.kids = [recv]
@@ -8642,7 +9029,7 @@ fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {St
         for i in 1..n.kids.len: kids.push(copy_node(n.kids[i]))
         n.kids = kids
         seen[n.id] = true
-  for i in 0..n.kids.len: soa_rewire(&n.kids[i], gcache, rename, firstvar, &seen)
+  for i in 0..n.kids.len: soa_rewire(&n.kids[i], gcache, rename, firstvar, &seen, &low)
 
 # Every generic instance's type arguments (the struct-of-arrays rewrite leaves out structs in them).
 fn inst_args(g: G) -> [Str]:
@@ -13849,7 +14236,9 @@ fn lib_object(fs: Fs, os: Os, cc: Str, objs: [Str], out: Str) -> Int:
 # at once as there are cores, and each part's object file is kept, under the hash of its C and the
 # options, in $XDG_CACHE_HOME/vu/parts (or ~/.cache/vu/parts), one folder per program and options.
 # A rebuild after an edit compiles only the parts that changed. Returns the C compiler's exit code.
-fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
+# While it runs, a file busy-TAG in that folder keeps other builds from cleaning it (sp_busy). alone:
+# without the cache, in a folder of its own.
+fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str, alone: Bool) -> Int:
   var cflags: [Str] = []
   var lflags: [Str] = []
   var k = 0
@@ -13879,6 +14268,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   if sl > 0: size = sl
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  if alone: home = ""
   var abs = path + ""
   if not abs.startswith("/"): abs = (os.output(["pwd"]) else "").strip() + "/" + path
   let fkey = join(cflags, "\n") + "\n" + cpu_key(fs, os, cflags)
@@ -13950,6 +14340,10 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   let ncpu = int((os.output(["getconf", "_NPROCESSORS_ONLN"]) else "1").strip()) else 1
   let fresh = not fs.exists(slot)
   fs.mkdir(slot) else 0
+  let tag = random_bytes(6).hex()
+  # (before the first look at which objects are there)
+  let mark = slot + "/busy-" + tag
+  fs.write(mark, "{os.time()}") else 0
   # (stamped now as well as at the end: another build pruning the cache meanwhile skips a folder stamped in
   # the last 10 minutes, so it can't remove this one while its parts are being compiled into it)
   fs.write(slot + "/info", abs + "\n{os.time()}") else 0
@@ -13963,7 +14357,6 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   var hglue = ""
   if head.find(".h\"\n", 0) >= 0: hglue = glue
   let hkey = sha256(fkey + "\n" + head + hglue).hex() + "\n"
-  let tag = random_bytes(6).hex()
   # clang: the header compiled once (a precompiled header, kept with the parts) for every part but
   # part 0, instead of parsed by each. Made, when it isn't kept yet, by the jobs' driver below while
   # part 0 (which includes the header itself) already compiles; a part's job takes the header as it
@@ -14019,6 +14412,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       # (the whole C isn't written first in a split build: a temporary folder that's full shows here)
       eprint("vu: " + made[i].err)
       remove_dir(fs, pdir)
+      fs.remove(mark) else 0
       fs.remove(work) else 0
       exit(3)
   var job0 = false
@@ -14058,21 +14452,34 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if pch_job and job0: drive += "wait $p0 || r=1; "
     drive += "exit $r"
     rc = os.run(["sh", "-c", drive, pdir]) else 127
-  if rc == 0 and "-r" in lflags: rc = lib_object(fs, os, argl[0], objs, out)
-  elif rc == 0:
+  # (objects gone all the same: the cache deleted by hand, or cleaned by a build that looked for marks
+  # just before this one's was there)
+  var lost = sp_gone(fs, objs)
+  if rc != 0: lost = home != "" and not fs.exists(mark)
+  if rc == 0 and not lost and "-r" in lflags:
+    rc = lib_object(fs, os, argl[0], objs, out)
+    if rc != 0: lost = sp_gone(fs, objs)
+  elif rc == 0 and not lost:
     var link = copy_strs(cflags)
     for o in objs: link.push(o)
     link.push("-o")
     link.push(out + "")
     for a in lflags: link.push(a)
     rc = os.run(link) else 127
+    if rc != 0: lost = sp_gone(fs, objs)
   remove_dir(fs, pdir)
+  fs.remove(mark) else 0
+  if lost and not alone:
+    eprint("vu: files of this build in {slot} were deleted while it ran; compiling again without the cache")
+    return split_build(fs, os, csrc, path, argl, cfile, out, work, true)
   if home == "":
     remove_dir(fs, slot)
     return rc
   # what this folder kept from earlier versions of the program goes once it holds twice as many
   let have = fs.list(slot) else []
-  if have.len > 2 * objs.len + 8:
+  # (not while another build of the program runs: the objects it is about to link may be old ones, or of
+  # another version)
+  if have.len > 2 * objs.len + 8 and not sp_busy(fs, slot, have, os.time()):
     for n in have:
       var used = n == "info" or n == "hot" or (pch != "" and (pch.endswith("/" + n) or (pch[0..pch.len - 4] + ".h").endswith("/" + n)))
       for o in objs:
@@ -14082,6 +14489,26 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   if hot_id != "" and rc == 0: fs.write(slot + "/hot", sp_hot_record(hot_id, sums, hot)) else 0
   if fresh: prune_parts(fs, home + "/vu/parts", os.time())
   return rc
+
+# Whether some of a split build's objects aren't there
+fn sp_gone(fs: Fs, objs: [Str]) -> Bool:
+  for o in objs:
+    if not fs.exists(o): return true
+  return false
+
+# Whether a build is using a split build's folder (names: what's in it): a mark busy-TAG in it, the time
+# that build started, not a day old. An older one was left by a build that was killed, and goes.
+fn sp_busy(fs: Fs, slot: Str, names: [Str], now: Float) -> Bool:
+  var busy = false
+  for n in names:
+    if not n.startswith("busy-"): continue
+    let m = slot + "/" + n
+    # (gone since names was read: that build is over; empty: being written)
+    let txt = fs.read(m) else "0"
+    let t = float(txt) else now
+    if now - t < 86400.0: busy = true
+    else: fs.remove(m) else 0
+  return busy
 
 # Part i of a split build (split_build): its object file in the cache, named by the hash of what it's
 # made from, and when that isn't there yet, its C (src) and the job compiling it written to pdir, with
@@ -14184,7 +14611,8 @@ fn sp_batches(fs: Fs, os: Os, made: [SpJob], job_size: [Int], cflags: [Str], pch
   return list
 
 # The split builds' folders: the 16 programs built last, and none whose source file is gone; never one
-# stamped in the last 10 minutes (now: os.time()), which a build running at the same time may be using.
+# a build is using (sp_busy) or stamped in the last 10 minutes (now: os.time()): a compiler from before
+# the marks may be using that.
 fn prune_parts(fs: Fs, dir: Str, now: Float):
   let names = fs.list(dir) else return
   var slots: [Str] = []
@@ -14194,6 +14622,7 @@ fn prune_parts(fs: Fs, dir: Str, now: Float):
     let lines = (fs.read(slot + "/info") else "").split("\n")
     let t = (float(lines[1]) else 0.0) if lines.len >= 2 else 0.0
     if lines.len < 2 or now - t < 600.0: continue
+    if sp_busy(fs, slot, fs.list(slot) else [], now): continue
     if not fs.exists(lines[0]):
       remove_dir(fs, slot)
       continue
@@ -14215,7 +14644,7 @@ fn remove_dir(fs: Fs, d: Str):
 
 # The C compiler's run: one file, or the parts of a split build.
 fn run_cc(fs: Fs, os: Os, split: Bool, auto_gpu: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
-  if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  if split: return split_build(fs, os, csrc, path, argl, cfile, out, work, false)
   # (a library's object: compiled, then its hidden names made local)
   if "-r" in argl:
     let whole = work + "/whole.o"
@@ -14362,6 +14791,13 @@ fn gpu_wins(fs: Fs, os: Os, work: Str) -> Bool:
   fs.remove(c) else 0
   fs.remove(prog) else 0
   return rc == 0
+
+# A run cache key, written whole or not at all: prune_run_cache, in another vu run, takes a program with
+# an unfinished key for a broken one and deletes it, which would be just before this one runs it.
+fn write_key(fs: Fs, slot: Str, text: Str):
+  let tmp = slot + ".key." + random_bytes(6).hex()
+  fs.write(tmp, text) else return
+  fs.rename(tmp, slot + ".key") else 0
 
 # The run cache keeps the 64 programs used last, and drops a program whose source file is gone
 # (a program run from a temporary folder).
@@ -15160,7 +15596,7 @@ fn main(fs: Fs, os: Os):
     let have = fs.read(slot + ".key") else ""
     var code = -1
     if have.split("\n")[0] == want and fs.exists(slot):
-      fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0   # (when it was last used)
+      write_key(fs, slot, want + "\n" + abs + "\n{os.time()}")   # (when it was last used)
       var ra = [slot + ""]
       for pa in prog_args: ra.push(pa)
       clean_up(fs, work, temps)
@@ -15192,7 +15628,7 @@ fn main(fs: Fs, os: Os):
             if moved:
               runp = tmpf + ""
               junk = tmpf + ""
-        fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
+        write_key(fs, slot, want + "\n" + abs + "\n{os.time()}")
         prune_run_cache(fs, rdir)
       var ra = [runp]
       for pa in prog_args: ra.push(pa)

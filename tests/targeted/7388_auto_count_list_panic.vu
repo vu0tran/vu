@@ -1,0 +1,7 @@
+# attack: a counted list's elements are still computed: one that divides by zero stops the program
+# expect: panic division by zero
+fn main():
+  var big: [Int] = []
+  for i in 0..300: big.push(i)
+  let bad = [100 / (x - 9) for x in big]
+  print("{bad.len}")

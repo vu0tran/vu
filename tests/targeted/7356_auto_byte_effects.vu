@@ -1,0 +1,17 @@
+# attack: a mutating helper still runs exactly through the first mismatch
+# expect: output 48 49
+fn mapped(c: Byte, var calls: Int) -> Byte:
+  calls += 1
+  if c >= 'A' and c <= 'Z': return c + 32
+  return c
+
+fn first(s: Str, var calls: Int) -> Int:
+  for i in 0..s.len:
+    if mapped(s[i], &calls) != 'a': return i
+  return -1
+
+fn main():
+  let s = str(['A'] * 48) + "+" + str(['A'] * 128)
+  var calls = 0
+  let pos = first(s, &calls)
+  print("{pos} {calls}")

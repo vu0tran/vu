@@ -47,7 +47,8 @@ type Soa:
   fns: {Str: Bool}        # the program's functions, structs, variants: callees a [P] may go to
   cost_aos: {Str: Int}    # P -> what its loops cost as one list
   loops: {Str: [Str]}     # P -> each loop's weight and fields: "w|f1,f2"
-  nid: Int = 0            # ids for the nodes the rewrite makes (negative, below the checker's own)
+  nid: Int = 0            # the last id given to a node (negative: every id the first pass gave is above
+                          # those the rewrite gives, so nothing it recorded is read for one of these)
   nt: Int = 0             # temporaries made (soa__t<n>, soa__i<n>)
   mode: Str = ""          # VU_SOA: "full" or "hotcold" forces that layout where the rewrite is possible
   subp: {Str: Str} = {}   # while rewriting a for loop's body: its variable -> P, when only x.f is used
@@ -78,11 +79,11 @@ fn soa_main_item(it: Node) -> Bool:
   return true
 
 fn soa_node(var s: Soa, k: Str, line: Int) -> Node:
-  s.nid += 1
+  s.nid -= 1
   var n = blank_node()
   n.k = k
   n.line = line
-  n.id = -(1 << 40) - s.nid
+  n.id = s.nid
   return n
 
 fn soa_name(var s: Soa, name: Str, line: Int) -> Node:
@@ -96,8 +97,8 @@ fn soa_fresh(var s: Soa, e: Node) -> Node:
   return c
 
 fn soa_renum(var s: Soa, var n: Node):
-  s.nid += 1
-  n.id = -(1 << 40) - s.nid
+  s.nid -= 1
+  n.id = s.nid
   for i in 0..n.kids.len: soa_renum(&s, &n.kids[i])
 
 # Written without calls (names, literals, fields, operators, indexes), so it can be evaluated once per
@@ -152,8 +153,10 @@ fn soa_fsize(t: Str) -> Int:
 # The rewritten program, or [] when no struct's lists are split. ety: the first pass's expression
 # types; json: the types it made JSON code for; targs: every generic instance's type arguments.
 # (when it rewrites, it takes items' nodes, leaving blanks: the caller doesn't read them again)
-fn soa_rewrite(var items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str) -> [Node]:
+# low: no node has a smaller id, before and after.
+fn soa_rewrite(var items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str, var low: Int) -> [Node]:
   var s = soa_new()
+  s.nid = low
   s.mode = mode + ""
   if not soa_analyze(&s, items, ety, json, targs): return []
   var out: [Node] = []
@@ -170,6 +173,7 @@ fn soa_rewrite(var items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str]
     if p in s.bad: continue
     out.push(soa_list_type(&s, p))
     if s.cold[p].len > 0: out.push(soa_cold_type(&s, p))
+  low = s.nid
   return out
 
 # vu check --checks: one line for each struct whose lists are split.

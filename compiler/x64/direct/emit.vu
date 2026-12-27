@@ -1276,7 +1276,8 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
     elif op=="|": b.code += " or %rcx,%rax\n"
     elif op=="^": b.code += " xor %rcx,%rax\n"
     elif op=="<<" or op==">>" or op==">>>":
-      if not y.startswith("$") and not b.trusted: b.code+=" cmp $63,%rcx\n ja .Lbounds\n"
+      let fixed=y.startswith("$") and val(y[1..y.len])>=0 and val(y[1..y.len])<64
+      if not fixed and not b.trusted: b.code+=" cmp $63,%rcx\n ja .Lbounds\n"
       b.code += " {"shl" if op=="<<" else "sar" if op==">>" else "shr"} %cl,%rax\n"
     elif op=="/" or op=="%":
       b.code += " cqto\n idiv %rcx\n"

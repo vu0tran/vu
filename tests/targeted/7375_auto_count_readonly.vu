@@ -1,0 +1,7 @@
+# attack: replacing a set with its size still checks that the original map can be written
+# expect: reject 'seen' can't be modified
+fn main():
+  let xs = [1, 2, 3]
+  let seen: {Int: Bool} = {}
+  for x in xs: seen[x] = true
+  print("{seen.len}")

@@ -1,0 +1,21 @@
+# attack: every slice through valid and broken UTF-8, temporary receivers, NUL, and no repeated calls
+# expect: output 1184 1184 4048 70 3
+fn read(s: Str, var calls: Int) -> Str:
+  calls += 1
+  return s + ""
+
+fn main():
+  let text = "abé中☀😀" + str([byte(0), byte(192), byte(128), byte(226), byte(130), byte(244), byte(144), byte(255)])
+  var a = 0
+  var b = 0
+  var c = 0
+  for i in 0..=text.len:
+    for j in i..=text.len:
+      a += text[i..j].chars().len
+      b += text[i..j].codes().len
+      c += text[i..j].hex().len
+  var calls = 0
+  var d = read(text, &calls).chars().len
+  d += read(text, &calls).codes().len
+  d += read(text, &calls).hex().len
+  print("{a} {b} {c} {d} {calls}")

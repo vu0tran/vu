@@ -1,0 +1,30 @@
+# attack: lists whose elements nothing reads, counted: from comprehensions and nested ifs, of numbers and records, beside ones that are read, passed on or pushed to again
+# expect: output 4287 30000 9002 49 3016 15009 48 9997 10030 9999 10000
+type P:
+  a, b: Int
+fn size(xs: [Int]) -> Int: return xs.len + (xs[0] if xs.len > 0 else 0)
+fn main():
+  var big: [Int] = []
+  for i in 0..30000: big.push(i * 7919 % 10007)
+  let odd = [x for x in big if x % 7 == 3]
+  let words = [x * 2 for x in big]
+  var evens: [Int] = []
+  for x in big:
+    let h = x % 10
+    if h < 5:
+      if x % 2 == 0: evens.push(x + 1)
+  var ps: [P] = []
+  for i in 0..100: ps.push(P(i, i))
+  let sel = [p.a for p in ps if p.b > 50]
+  let made = [P(x, x) for x in big if x > 9000]
+  var flo = [float(x) for x in big if x > 5000]
+  flo.push(1.0)
+  let kept = [x for x in big if x > 9990]
+  let given = [x for x in big if x > 9995]
+  var twice: [Int] = []
+  for round in 0..3:
+    var part: [Int] = []
+    for x in big:
+      if x % 3 == round: part.push(x)
+    twice.push(part.len)
+  print("{odd.len} {words.len} {evens.len} {sel.len} {made.len} {flo.len} {kept.len} {kept[0]} {size(given)} {twice[0]} {twice[2]}")
