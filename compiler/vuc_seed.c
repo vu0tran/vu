@@ -2303,6 +2303,26 @@ __attribute__((noinline)) VU_ONCE void vu_sfree_full(uint8_t *p, int k) {
 }
 #endif
 #endif
+/* The C library's malloc and realloc for a buffer no free list keeps: they end the program when there's
+   no memory, and ask for huge pages for a big one. Functions of their own: written out in vu_salloc and
+   the grow functions, which are inlined where strings are made, the test and call of VU_HUGE alone cost a
+   JSON parser 1.8% (bench/http/server_tree.vu, bench/apps). */
+__attribute__((noinline)) VU_ONCE void *vu_big_new(size_t b);
+__attribute__((noinline)) VU_ONCE void *vu_big_grow(void *p, size_t b);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_big_new(size_t b) {
+    void *p = malloc(b ? b : 1);
+    if (!p) vu_oom();
+    VU_HUGE(p, b);
+    return p;
+}
+__attribute__((noinline)) VU_ONCE void *vu_big_grow(void *p, size_t b) {
+    void *d = realloc(p, b);
+    if (!d) vu_oom();
+    VU_HUGE(d, b);
+    return d;
+}
+#endif
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
 #ifndef VU_MALLOC
@@ -2339,10 +2359,7 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
     else if ((uint64_t)*cap <= VU_MD_MAX) return (uint8_t *)vu_md_alloc((size_t)*cap, cap);
 #endif
 #endif
-    uint8_t *d = (uint8_t *)malloc((size_t)*cap);
-    if (!d) vu_oom();
-    VU_HUGE(d, (size_t)*cap);
-    return d;
+    return (uint8_t *)vu_big_new((size_t)*cap);
 }
 /* A 16-byte string buffer from the thread's list, or NULL (the list is empty: vu_salloc's way then).
    For a short string copied from a buffer that has at least 16 bytes of its own from where the copy
@@ -2829,10 +2846,7 @@ __attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b) {
 #endif
 #endif
 #endif
-    void *p = malloc(b ? b : 1);
-    if (!p) vu_oom();
-    VU_HUGE(p, b);
-    return p;
+    return vu_big_new(b);
 }
 #endif
 /* Frees a buffer that holds at least b bytes (NULL: nothing, without a call of the C library's free:
@@ -3372,10 +3386,7 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
         if (b) return b;
     }
 #endif
-    void *d = realloc(p, nb);
-    if (!d) vu_oom();
-    VU_HUGE(d, nb);
-    return d;
+    return vu_big_grow(p, nb);
 }
 /* Room for n more pushes to list L, made before a loop whose every pass pushes (presize in
    c4_stmt.vu), at the capacity the pushes would have reached: L's capacity, or a first buffer's
@@ -3447,9 +3458,7 @@ VU_ONCE void vu_str_grow(vu_str *s, int64_t extra) {
 #endif
 #endif
     if (s->cap > 0 && !small) {   /* a large buffer grows in place when it can */
-        d = (uint8_t *)realloc(s->data, (size_t)c);
-        if (!d) vu_oom();
-        VU_HUGE(d, (size_t)c);
+        d = (uint8_t *)vu_big_grow(s->data, (size_t)c);
     } else {
         d = vu_salloc(&c);
         if (s->len) memcpy(d, s->data, (size_t)s->len);
@@ -14918,7 +14927,7 @@ struct T_SoaL { L_Str f_ps; L_Str f_ls; M3_StrInt f_touch; M3_StrStr f_xvars; bo
 struct T_TAcc { int64_t f_id; int64_t f_iid; vu_str f_list; int64_t f_rv; int64_t f_cv; vu_str f_rk; vu_str f_ck; vu_str f_nk; vu_str f_key; L_Int f_arith; L_Str f_steady; bool f_flat; bool f_write; };
 struct T_TNest { L_S_Node f_loops; L_Str f_names; L_S_TAcc f_accs; T_Node f_body; bool f_reorder; };
 struct T_TAcc3 { T_Node f_init; vu_str f_sname; T_Node f_sum; T_Node f_store; };
-struct T_ScanPlan { vu_str f_ctr; L_Str f_bounds; L_Int f_subs; L_Str f_seqs; L_Str f_snames; L_Int f_smin; L_Int f_smax; L_Int f_lseq; L_Int f_loff; vu_str f_mask; vu_str f_what; L_Str f_bnames; vu_str f_limv; M3_StrStr f_alias; L_Str f_sbase; vu_str f_cols; bool f_ok; bool f_prefix; };
+struct T_ScanPlan { vu_str f_ctr; L_Str f_bounds; L_Int f_subs; L_Str f_seqs; L_Str f_snames; L_Int f_smin; L_Int f_smax; L_Int f_lseq; L_Int f_loff; vu_str f_mask; vu_str f_what; L_Str f_bnames; vu_str f_limv; M3_StrStr f_alias; L_Str f_sbase; vu_str f_cols; vu_str f_late; bool f_ok; bool f_prefix; };
 struct T_ScanFlow { vu_str f_u; vu_str f_s; vu_str f_d; bool f_bad; };
 struct T_ScanBound { int64_t f_c; vu_str f_b; vu_str f_name; bool f_ok; bool f_le; };
 struct T_DensePlan { vu_str f_ty; vu_str f_size; vu_str f_key; vu_str f_val; vu_str f_sum; vu_str f_line; };
@@ -20266,7 +20275,7 @@ static void vu_mclone_M3_IntStr(M3_IntStr *r, const M3_IntStr *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntStr() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const vu_str *vp = vu_mentkv_M3_IntStr(src, i, &k);
+            vu_str const *vp = vu_mentkv_M3_IntStr(src, i, &k);
             if (vp) vu_mset_M3_IntStr(r, &k, *vp, 0);
         }
         return;
@@ -26025,7 +26034,7 @@ static inline VU_MAI bool vu_mgetor_M3_IntBool(const M3_IntBool *m, const int64_
     if (m->dmode & 1) {   /* (vu_mfindv, the value read where it's found: one test fewer in a loop of these) */
         uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
         if (o < (uint64_t)m->nidx && vu_mdhas_M3_IntBool(m, o)) return *vu_mdv_M3_IntBool(m, o);
-        const bool *vp = __builtin_expect(m->far, 0) ? vu_mfarv_M3_IntBool(m, (int64_t)*k) : NULL;
+        bool const *vp = __builtin_expect(m->far, 0) ? vu_mfarv_M3_IntBool(m, (int64_t)*k) : NULL;
         return vp ? *vp : d;
     }
     int64_t e = vu_mfindx_M3_IntBool(m, k);
@@ -26312,7 +26321,7 @@ static inline bool *vu_mgetp_M3_IntBool(M3_IntBool *m, const int64_t *k, int lin
 }
 static inline bool vu_mhasp_M3_IntBool(const M3_IntBool *m, const int64_t *k) { return vu_mfindp_M3_IntBool(m, k) >= 0; }
 static inline bool vu_mgetorp_M3_IntBool(const M3_IntBool *m, const int64_t *k, bool d) {
-    const bool *vp = vu_mfindvp_M3_IntBool(m, k);
+    bool const *vp = vu_mfindvp_M3_IntBool(m, k);
     return vp ? *vp : d;
 }
 /* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames
@@ -26436,7 +26445,7 @@ static void vu_mclone_M3_IntBool(M3_IntBool *r, const M3_IntBool *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntBool() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const bool *vp = vu_mentkv_M3_IntBool(src, i, &k);
+            bool const *vp = vu_mentkv_M3_IntBool(src, i, &k);
             if (vp) vu_mset_M3_IntBool(r, &k, *vp, 0);
         }
         return;
@@ -28086,7 +28095,7 @@ static void vu_mclone_M3_IntL_S_Node(M3_IntL_S_Node *r, const M3_IntL_S_Node *sr
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntL_S_Node() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const L_S_Node *vp = vu_mentkv_M3_IntL_S_Node(src, i, &k);
+            L_S_Node const *vp = vu_mentkv_M3_IntL_S_Node(src, i, &k);
             if (vp) vu_mset_M3_IntL_S_Node(r, &k, *vp, 0);
         }
         return;
@@ -29896,7 +29905,7 @@ static inline VU_MAI int64_t vu_mgetor_M3_IntInt(const M3_IntInt *m, const int64
     if (m->dmode & 1) {   /* (vu_mfindv, the value read where it's found: one test fewer in a loop of these) */
         uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
         if (o < (uint64_t)m->nidx && vu_mdhas_M3_IntInt(m, o)) return *vu_mdv_M3_IntInt(m, o);
-        const int64_t *vp = __builtin_expect(m->far, 0) ? vu_mfarv_M3_IntInt(m, (int64_t)*k) : NULL;
+        int64_t const *vp = __builtin_expect(m->far, 0) ? vu_mfarv_M3_IntInt(m, (int64_t)*k) : NULL;
         return vp ? *vp : d;
     }
     int64_t e = vu_mfindx_M3_IntInt(m, k);
@@ -30183,7 +30192,7 @@ static inline int64_t *vu_mgetp_M3_IntInt(M3_IntInt *m, const int64_t *k, int li
 }
 static inline bool vu_mhasp_M3_IntInt(const M3_IntInt *m, const int64_t *k) { return vu_mfindp_M3_IntInt(m, k) >= 0; }
 static inline int64_t vu_mgetorp_M3_IntInt(const M3_IntInt *m, const int64_t *k, int64_t d) {
-    const int64_t *vp = vu_mfindvp_M3_IntInt(m, k);
+    int64_t const *vp = vu_mfindvp_M3_IntInt(m, k);
     return vp ? *vp : d;
 }
 /* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames
@@ -30307,7 +30316,7 @@ static void vu_mclone_M3_IntInt(M3_IntInt *r, const M3_IntInt *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntInt() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const int64_t *vp = vu_mentkv_M3_IntInt(src, i, &k);
+            int64_t const *vp = vu_mentkv_M3_IntInt(src, i, &k);
             if (vp) vu_mset_M3_IntInt(r, &k, *vp, 0);
         }
         return;
@@ -34693,7 +34702,7 @@ static void vu_mclone_M3_IntS_Node(M3_IntS_Node *r, const M3_IntS_Node *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntS_Node() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const T_Node *vp = vu_mentkv_M3_IntS_Node(src, i, &k);
+            T_Node const *vp = vu_mentkv_M3_IntS_Node(src, i, &k);
             if (vp) vu_mset_M3_IntS_Node(r, &k, *vp, 0);
         }
         return;
@@ -36150,7 +36159,7 @@ static void vu_mclone_M3_IntL_Str(M3_IntL_Str *r, const M3_IntL_Str *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntL_Str() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const L_Str *vp = vu_mentkv_M3_IntL_Str(src, i, &k);
+            L_Str const *vp = vu_mentkv_M3_IntL_Str(src, i, &k);
             if (vp) vu_mset_M3_IntL_Str(r, &k, *vp, 0);
         }
         return;
@@ -37607,7 +37616,7 @@ static void vu_mclone_M3_IntL_Int(M3_IntL_Int *r, const M3_IntL_Int *src) {
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntL_Int() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const L_Int *vp = vu_mentkv_M3_IntL_Int(src, i, &k);
+            L_Int const *vp = vu_mentkv_M3_IntL_Int(src, i, &k);
             if (vp) vu_mset_M3_IntL_Int(r, &k, *vp, 0);
         }
         return;
@@ -40046,7 +40055,7 @@ static void vu_mclone_M3_IntS_ScanPlan(M3_IntS_ScanPlan *r, const M3_IntS_ScanPl
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntS_ScanPlan() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const T_ScanPlan *vp = vu_mentkv_M3_IntS_ScanPlan(src, i, &k);
+            T_ScanPlan const *vp = vu_mentkv_M3_IntS_ScanPlan(src, i, &k);
             if (vp) vu_mset_M3_IntS_ScanPlan(r, &k, *vp, 0);
         }
         return;
@@ -41696,7 +41705,7 @@ static void vu_mclone_M3_IntL_S_PhTable(M3_IntL_S_PhTable *r, const M3_IntL_S_Ph
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntL_S_PhTable() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const L_S_PhTable *vp = vu_mentkv_M3_IntL_S_PhTable(src, i, &k);
+            L_S_PhTable const *vp = vu_mentkv_M3_IntL_S_PhTable(src, i, &k);
             if (vp) vu_mset_M3_IntL_S_PhTable(r, &k, *vp, 0);
         }
         return;
@@ -44223,7 +44232,7 @@ static void vu_mclone_M3_IntL_S_IndexEntry(M3_IntL_S_IndexEntry *r, const M3_Int
     if ((uint64_t)src->nidx > 2 * vu_dsp_M3_IntL_S_IndexEntry() * (uint64_t)src->live + 64 || src->nents > 4 * src->live + 64) {
         for (int64_t i = 0; i < src->nents; i++) {
             int64_t k;
-            const L_S_IndexEntry *vp = vu_mentkv_M3_IntL_S_IndexEntry(src, i, &k);
+            L_S_IndexEntry const *vp = vu_mentkv_M3_IntL_S_IndexEntry(src, i, &k);
             if (vp) vu_mset_M3_IntL_S_IndexEntry(r, &k, *vp, 0);
         }
         return;
@@ -60386,7 +60395,7 @@ static void drop_S_SoaL(T_SoaL *p) { drop_L_Str(&p->f_ps); drop_L_Str(&p->f_ls);
 static void drop_S_TAcc(T_TAcc *p) { drop_Str(&p->f_list); drop_Str(&p->f_rk); drop_Str(&p->f_ck); drop_Str(&p->f_nk); drop_Str(&p->f_key); drop_L_Int(&p->f_arith); drop_L_Str(&p->f_steady); }
 static void drop_S_TNest(T_TNest *p) { drop_L_S_Node(&p->f_loops); drop_L_Str(&p->f_names); drop_L_S_TAcc(&p->f_accs); drop_S_Node(&p->f_body); }
 static void drop_S_TAcc3(T_TAcc3 *p) { drop_S_Node(&p->f_init); drop_Str(&p->f_sname); drop_S_Node(&p->f_sum); drop_S_Node(&p->f_store); }
-static void drop_S_ScanPlan(T_ScanPlan *p) { drop_Str(&p->f_ctr); drop_L_Str(&p->f_bounds); drop_L_Int(&p->f_subs); drop_L_Str(&p->f_seqs); drop_L_Str(&p->f_snames); drop_L_Int(&p->f_smin); drop_L_Int(&p->f_smax); drop_L_Int(&p->f_lseq); drop_L_Int(&p->f_loff); drop_Str(&p->f_mask); drop_Str(&p->f_what); drop_L_Str(&p->f_bnames); drop_Str(&p->f_limv); drop_M3_StrStr(&p->f_alias); drop_L_Str(&p->f_sbase); drop_Str(&p->f_cols); }
+static void drop_S_ScanPlan(T_ScanPlan *p) { drop_Str(&p->f_ctr); drop_L_Str(&p->f_bounds); drop_L_Int(&p->f_subs); drop_L_Str(&p->f_seqs); drop_L_Str(&p->f_snames); drop_L_Int(&p->f_smin); drop_L_Int(&p->f_smax); drop_L_Int(&p->f_lseq); drop_L_Int(&p->f_loff); drop_Str(&p->f_mask); drop_Str(&p->f_what); drop_L_Str(&p->f_bnames); drop_Str(&p->f_limv); drop_M3_StrStr(&p->f_alias); drop_L_Str(&p->f_sbase); drop_Str(&p->f_cols); drop_Str(&p->f_late); }
 static void drop_S_ScanFlow(T_ScanFlow *p) { drop_Str(&p->f_u); drop_Str(&p->f_s); drop_Str(&p->f_d); }
 static void drop_S_ScanBound(T_ScanBound *p) { drop_Str(&p->f_b); drop_Str(&p->f_name); }
 static void drop_S_DensePlan(T_DensePlan *p) { drop_Str(&p->f_ty); drop_Str(&p->f_size); drop_Str(&p->f_key); drop_Str(&p->f_val); drop_Str(&p->f_sum); drop_Str(&p->f_line); }
@@ -61668,7 +61677,7 @@ static T_Var vu_cp_S_Var(T_Var const *a) { T_Var r = *a; r.f_name = vu_str_copy(
 static T_Node vu_cp_S_Node(T_Node const *a) { T_Node r = *a; r.f_k = vu_str_copy(&a->f_k); r.f_name = vu_str_copy(&a->f_name); r.f_name2 = vu_str_copy(&a->f_name2); r.f_op = vu_str_copy(&a->f_op); r.f_v = vu_str_copy(&a->f_v); r.f_ty = vu_str_copy(&a->f_ty); r.f_ret = vu_str_copy(&a->f_ret); r.f_kids = vu_cp_L_S_Node(&a->f_kids); r.f_names = vu_cp_L_Str(&a->f_names); return r; }
 static T_ByteClass vu_cp_S_ByteClass(T_ByteClass const *a) { T_ByteClass r = *a; r.f_cols = vu_str_copy(&a->f_cols); return r; }
 static T_IFn vu_cp_S_IFn(T_IFn const *a) { T_IFn r = *a; r.f_iface = vu_str_copy(&a->f_iface); r.f_params = vu_cp_L_S_Param(&a->f_params); r.f_ret = vu_str_copy(&a->f_ret); r.f_err = vu_str_copy(&a->f_err); return r; }
-static T_ScanPlan vu_cp_S_ScanPlan(T_ScanPlan const *a) { T_ScanPlan r = *a; r.f_ctr = vu_str_copy(&a->f_ctr); r.f_bounds = vu_cp_L_Str(&a->f_bounds); r.f_subs = vu_cp_L_Int(&a->f_subs); r.f_seqs = vu_cp_L_Str(&a->f_seqs); r.f_snames = vu_cp_L_Str(&a->f_snames); r.f_smin = vu_cp_L_Int(&a->f_smin); r.f_smax = vu_cp_L_Int(&a->f_smax); r.f_lseq = vu_cp_L_Int(&a->f_lseq); r.f_loff = vu_cp_L_Int(&a->f_loff); r.f_mask = vu_str_copy(&a->f_mask); r.f_what = vu_str_copy(&a->f_what); r.f_bnames = vu_cp_L_Str(&a->f_bnames); r.f_limv = vu_str_copy(&a->f_limv); r.f_alias = vu_cp_M3_StrStr(&a->f_alias); r.f_sbase = vu_cp_L_Str(&a->f_sbase); r.f_cols = vu_str_copy(&a->f_cols); return r; }
+static T_ScanPlan vu_cp_S_ScanPlan(T_ScanPlan const *a) { T_ScanPlan r = *a; r.f_ctr = vu_str_copy(&a->f_ctr); r.f_bounds = vu_cp_L_Str(&a->f_bounds); r.f_subs = vu_cp_L_Int(&a->f_subs); r.f_seqs = vu_cp_L_Str(&a->f_seqs); r.f_snames = vu_cp_L_Str(&a->f_snames); r.f_smin = vu_cp_L_Int(&a->f_smin); r.f_smax = vu_cp_L_Int(&a->f_smax); r.f_lseq = vu_cp_L_Int(&a->f_lseq); r.f_loff = vu_cp_L_Int(&a->f_loff); r.f_mask = vu_str_copy(&a->f_mask); r.f_what = vu_str_copy(&a->f_what); r.f_bnames = vu_cp_L_Str(&a->f_bnames); r.f_limv = vu_str_copy(&a->f_limv); r.f_alias = vu_cp_M3_StrStr(&a->f_alias); r.f_sbase = vu_cp_L_Str(&a->f_sbase); r.f_cols = vu_str_copy(&a->f_cols); r.f_late = vu_str_copy(&a->f_late); return r; }
 static M3_StrS_CV vu_cp_M3_StrS_CV(M3_StrS_CV const *a) { M3_StrS_CV r = {0}; vu_mclone_M3_StrS_CV(&r, a); return r; }
 static L_S_PhTable vu_cp_L_S_PhTable(L_S_PhTable const *a) { L_S_PhTable r = {0}; if (a->len > 0) { r.data = (T_PhTable *)vu_la_L_S_PhTable((size_t)a->len * sizeof(T_PhTable)); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = vu_cp_S_PhTable(&a->data[i]); r.len = a->len; } return r; }
 static T_IV vu_cp_S_IV(T_IV const *a) { T_IV r = *a; r.f_deps = vu_cp_L_Str(&a->f_deps); return r; }
@@ -180034,4 +180043,4 @@ VU_FN vu_str fn_sort_fn(vu_str *restrict v_t) {
     #line 15326 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1081322073 */
+#include "vuc_seed_tail.h" /* 1951633554 */
