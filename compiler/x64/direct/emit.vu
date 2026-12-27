@@ -1540,6 +1540,19 @@ fn comparable(g:Info,b:B,e:N)->Bool:
       if v.c.len>0: return true
   return t.startswith("[") or t.startswith("{{") or t.endswith("?") or t in g.rec
 
+# Whether nobody sees that e isn't computed: no call but one that makes a struct or a variant, and
+# nothing that may stop the program.
+fn harmless(g:Info,e:N)->Bool:
+  if e.k=="call":
+    if e.c[0].k!="name" or not (e.c[0].n in g.rec or e.c[0].n in g.variants): return false
+    for i in 1..e.c.len:
+      if not harmless(g,e.c[i].c[0]): return false
+    return true
+  if not (e.k in ["int","float","bool","char","nil","name","field","str","text","part","list","map","pair","un"]): return false
+  for x in e.c:
+    if not harmless(g,x): return false
+  return true
+
 # Whether running e changes any variable.
 fn impure(e:N)->Bool:
   if e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not reads_only(e.c[0].n)): return true
@@ -2998,14 +3011,36 @@ fn invoke1(g:Info,var b:B,e:N):
     expr(g,&b,e.c[1].c[0])
     return
   if method and n=="get" and t.startswith("{{"):
-    find_cell(g,&b,h.c[0],e.c[1].c[0])
+    let depth=b.locals.len
+    let d=e.c[2].c[0]
+    var m=copy_path(h.c[0])
+    if calls(m):
+      # (the map is computed already, once)
+      let name=newlabel(&b)
+      b.locals.push(Local(name+"",p[0]+"",t+"",false))
+      m=node("name",name,"",t,e,[])
     let l=newlabel(&b)
     let end=newlabel(&b)
-    b.code+=" test %rax,%rax\n jz {l}\n mov (%rax),%rax\n jmp {end}\n{l}:\n"
-    let sure=b.seen.len
-    expr(g,&b,e.c[2].c[0])
-    forget(&b,sure)
-    b.code+="{end}:\n"
+    if harmless(g,d):
+      find_cell(g,&b,m,e.c[1].c[0])
+      b.code+=" test %rax,%rax\n jz {l}\n mov (%rax),%rax\n jmp {end}\n{l}:\n"
+      let sure=b.seen.len
+      expr(g,&b,d)
+      forget(&b,sure)
+      b.code+="{end}:\n"
+    else:
+      # (the default is computed whether the key is there or not, after the map and the key)
+      var key=copy_path(e.c[1].c[0])
+      if scalar(g,b,key)=="" or key.k=="name":
+        let of=typ(g,b,key)
+        expr(g,&b,key)
+        let name=newlabel(&b)
+        let kept=bind(&b,name,of,false)
+        key=node("name",name,"",of,e,[])
+      let other=argval(g,&b,d)
+      find_cell(g,&b,m,key)
+      b.code+=" test %rax,%rax\n jz {l}\n mov (%rax),%rax\n jmp {end}\n{l}:\n mov {other},%rax\n{end}:\n"
+    scope(&b,depth)
     return
   let whole=not method and not indirect and n in g.fun and inlinable(g,b,g.items[g.fun[n]])
   for i in 1..e.c.len:
@@ -4208,7 +4243,27 @@ fn in_place(e:N)->Bool:
   let rhs=e.c[1]
   return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
 
+# The place e with each index that calls something computed, once, into a variable nothing else names.
+fn steady(g:Info,var b:B,e:N)->N:
+  var out=copy_path(e)
+  if not calls(e) or e.c.len==0: return out
+  out.c[0]=steady(g,&b,e.c[0])
+  if e.k=="index" and calls(e.c[1]):
+    let t=typ(g,b,e.c[1])
+    expr(g,&b,e.c[1])
+    let name=newlabel(&b)
+    let held=bind(&b,name,t,false)
+    out.c[1]=node("name",name,"",t,e,[])
+  return out
+
 fn assign(g:Info,var b:B,e:N):
+    if e.o!="=" and calls(e.c[0]):
+      let depth=b.locals.len
+      let to=steady(g,&b,e.c[0])
+      if calls(to): missed(&b,e,"a call in the place of "+e.o)
+      else: assign(g,&b,node("assign","",e.o,"",e,[to,copy_path(e.c[1])]))
+      scope(&b,depth)
+      return
     let lhs = e.c[0]
     let rhs = e.c[1]
     let t = typ(g,b,lhs)
