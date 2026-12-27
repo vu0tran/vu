@@ -7,6 +7,68 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Searches of a struct's list by a key that changes skip what can't match
+
+`for i, r in b.rows: if r.name == name: return i` read every element each time: kept scans (below) take a
+test only while its variables keep their values, and no Str variables. Now each block of 64 elements keeps
+bits its elements' keys set, and a search goes only over the blocks that may hold its key (SPEC.md,
+"Searches by key"; docs/incremental.md says how, and why not a hash table). The first match stays the
+first, a body runs for the same elements in the same order, and stores are noticed by the marks there are.
+A sum or best value of one key's elements, kept for that key only, falls back on such a search when the
+key is another each time.
+
+`x in s.names` on a list of Str or Int in a struct goes through the same bits (`VU_KEEP_IN=off`).
+
+A function that is given the list (`find(b.rows, name)`) can't reach what is kept beside it in the struct.
+Such a call of a function that scans a list parameter it only reads, or gives it on to one that does, now
+goes to a copy of it that takes the struct (`kp_lend`, `VU_KEEP_LEND=off`); this goes for every kind of kept scan.
+
+Also in kept scans: a loop whose body changes a variable of its test by a method call (`k.bump()`) isn't
+kept now, as with `bump(&k)` before.
+
+`bench/kept/find.vu`, built as usual and with `VU_KEEP_KEYS=off VU_KEEP_IN=off`: instructions a search, before → now
+(times fewer), on an M1 Max. Cycles aren't given: the machine was too busy to measure them.
+
+| search | 1,000 elements | 10,000 | 10,000, 4 changed between searches |
+|---|---|---|---|
+| a Str key, the first match | 10,142 → 1,511 (6.71) | 98,191 → 2,683 (36.60) | 77,191 → 33,975 (2.27) |
+| an Int key, the first match | 3,561 → 1,036 (3.44) | 30,986 → 1,483 (20.89) | 32,344 → 17,050 (1.90) |
+| a Str key that no element has | 8,830 → 1,302 (6.78) | 81,982 → 2,308 (35.52) | 104,327 → 35,388 (2.95) |
+| a sum over one key's few elements | 6,623 → 1,655 (4.00) | 60,861 → 2,730 (22.30) | 62,332 → 19,056 (3.27) |
+| `x in s.names`, Str | 10,311 → 1,550 (6.65) | 98,227 → 2,779 (35.35) | 77,130 → 31,586 (2.44) |
+| an Int key that every eighth element has | 8,304 → 8,918 (0.93) | 77,428 → 83,622 (0.93) | 78,727 → 85,235 (0.92) |
+
+**It loses** where a key's elements are in nearly every block (the last row's search: up to 9% more instructions), and by
+up to 5% at 1,000 elements when 4 change between two searches. At 100 elements nothing is kept, and no search but
+the last row's costs over 2% more. Peak memory was the same to 0.1 MB.
+
+Checked: tests 7416 to 7423; 144 random programs with 1,258 kept scans give the same output as with `VU_KEEP=off`, 24 of
+them with sanitizers; gcc 14 with the gate's flags reports nothing.
+
+## Arguments in the order written, also when a later one changes an earlier one
+
+SPEC.md says that arguments are evaluated in the order written. Calls of the program's own functions did so, but many
+built-ins put theirs into one C call, and C leaves the order of a call's arguments to the C compiler:
+`m.get(i, next(&i))` looked up the new `i` with clang, and could look up the old one with another compiler. Text was
+read where it stands, after the later arguments had changed it: `s + grow(&s)` joined the new `s`.
+
+Now an argument is made first, in a variable of its own, when the order can show: a later argument changes a variable it
+reads, the other way round, or both run a function (`order_shows`, `bw_hold`, `hold_values`). It covers `+` and the
+comparisons on Str, `s += a + b`, `.get` and `.remove` on maps, the Str methods (`.find`, `.replace`, `.split`, `.join`, `.ljust` and
+the rest), `fma`, `.reserve`, `.write_le` and `.write_be`, and the bounds of slices. `xs[f()].m[g()] = v` finds `f`'s
+place before it makes the key. **`m.get(i, next(&i))` and `s + grow(&s)` give another result now.**
+
+Not changed: `x in y` and the pairs of a map literal compute their right side first. vuc fixes that order itself, so it
+is the same with every C compiler, and SPEC.md says nothing about it.
+
+Cost: of 336 programs, 21 get other C (most of them the bounds of views of split pieces, held in variables), and the compiler, which
+is one of them, runs at most 0.4% more instructions on its own source.
+
+Checked: 344 forms with an argument that changes another or prints, each against the same call with its arguments in
+variables first, 142 of them with sanitizers too; 27 more are refused at compile time. 10 differ from that reference and are right:
+there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
+of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
+
 ## Direct backend: a function named like a built-in method
 
 With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
@@ -54,8 +116,7 @@ of 335 programs and of the compiler itself is the same byte for byte.
 
 Attack rounds: the first found the write methods, `.sift_up`, the loops over `.split()` and the double read of
 `|=` with a set of the same list; the second, the statements whose value changes the index; the third, that two
-indexes of one place were left to the C compiler's order. A fourth found nothing new for assignments. Still open:
-arguments of one call whose order C leaves open, or that a later argument changes (`m.get(i, next(&i))`).
+indexes of one place were left to the C compiler's order. A fourth found nothing new for assignments.
 
 Checked: 568 targeted tests; 52 random programs for kept scans; the probes in quick and release builds; tests 7411 (50 forms, the order printed), 7412 (an index
 from a channel) and 7413 (34 forms) with sanitizers too; gcc 14 with the gate's flags reports nothing.

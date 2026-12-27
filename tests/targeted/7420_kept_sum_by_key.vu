@@ -1,0 +1,45 @@
+# attack: sums and a best value of one key's elements, the key the same for a while, another each time, then the same again: what is kept for one key turns itself off and the search by key under it takes over
+# expect: output 631324538
+type Line:
+  order: Int
+  sku: Str
+  amount: Int
+
+type Shop:
+  lines: [Line] = []
+
+fn owed(s: Shop, order: Int) -> Int:
+  var t = 0
+  for l in s.lines:
+    if l.order == order: t += l.amount
+  return t
+
+fn sold(s: Shop, sku: Str) -> Int:
+  var n = 0
+  for l in s.lines:
+    if l.sku == sku: n += l.amount
+  return n
+
+fn largest(s: Shop, order: Int) -> Int:
+  var m = -1
+  var at = -1
+  for i in 0..s.lines.len:
+    if s.lines[i].order == order and s.lines[i].amount > m:
+      m = s.lines[i].amount
+      at = i
+  return m * 10000 + at
+
+fn main():
+  var s = Shop()
+  for i in 0..4000: s.lines.push(Line(i / 3, "sku{i * 11 % 700}", i * 7919 % 500))
+  var h = 0
+  for step in 0..1200:
+    # (the same key for a while, another each time, the same again)
+    let o = 77 if step < 300 or step > 1000 else step * 577 % 1400
+    h = (h * 31 + owed(s, o)) % 1000000007
+    h = (h * 31 + sold(s, "sku{step * 13 % 750}")) % 1000000007
+    h = (h * 31 + largest(s, o) + 10001) % 1000000007
+    if step % 8 == 3: s.lines[step * 97 % 4000].amount = step
+    if step % 50 == 9: s.lines[step * 41 % 4000].order = 77
+    if step % 90 == 11: s.lines.push(Line(o, "sku3", 9))
+  print("{h}")
