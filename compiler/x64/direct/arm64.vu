@@ -727,6 +727,7 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
     "pand", "por", "pxor":
       let name = "and" if op == "pand" else "orr" if op == "por" else "eor"
       put(&l, "{name} {vreg(b, "v")}.16b,{vreg(b, "v")}.16b,{vreg(a, "v")}.16b")
+    "psrlq": put(&l, "ushr {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,#{a[1..a.len]}")
     "sqrtpd": put(&l, "fsqrt {vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
     "unpcklpd": put(&l, "zip1 {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")
     "unpckhpd": put(&l, "zip2 {vreg(b, "v")}.2d,{vreg(b, "v")}.2d,{vreg(a, "v")}.2d")

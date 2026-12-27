@@ -8,7 +8,7 @@ d=compiler/x64/direct
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 [ "$(uname)" != Darwin ] || VU_TARGET=macos
-defs="-w -fwrapv -DVU_MT -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
+defs="-w -fwrapv -DVU_MT -DVU_PAR -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
 parts=
 for f in compiler/rt/runtime.c compiler/rt/case.c compiler/rt/norm.c compiler/rt/pow10.c \
   compiler/rt/float.c compiler/rt/tasks.c compiler/rt/ffi.c compiler/rt/crypto.c compiler/rt/json.c std/dir_glue.c std/stdio_glue.c; do
