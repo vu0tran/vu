@@ -1311,6 +1311,10 @@ fn expr(g:Info,var b:B,e:N):
   elif k=="un" and e.o!="not" and e.t!="Float" and e.c[0].k=="int" and e.c[0].num>=0 and e.c[0].num<=2147483647:
     b.code += " movq $-{e.c[0].num},%rax\n"
   elif k=="un":
+    if b.arm and e.o!="not" and e.t=="Float":
+      let x=argval(g,&b,e.c[0])
+      b.code+=" movq {x},%xmm0\n negsd %xmm0,%xmm0\n movq %xmm0,%rax\n"
+      return
     expr(g,&b,e.c[0])
     if e.o=="not": b.code += " xor $1,%eax\n"
     elif e.t=="Float": b.code += " btc $63,%rax\n"
@@ -2247,6 +2251,7 @@ fn invoke1(g:Info,var b:B,e:N):
       b.code+=" mov {out},%rdi\n mov {x},%rsi\n call vu_arg_str\n add $32,%rsp\n mov {out},%rax\n"
     else: call(&b,"vu_arg",[x,y,"$1"])
   elif n=="abs" and e.t=="Int": b.code+=" mov {x},%rax\n mov %rax,%rcx\n neg %rcx\n cmovns %rcx,%rax\n"
+  elif n=="abs" and e.t=="Float" and b.arm: b.code+=" movq {x},%xmm0\n abssd %xmm0,%xmm0\n movq %xmm0,%rax\n"
   elif n=="abs" and e.t=="Float": b.code+=" mov {x},%rax\n btr $63,%rax\n"
   elif n=="sqrt": b.code+=" movq {x},%xmm0\n sqrtsd %xmm0,%xmm0\n movq %xmm0,%rax\n"
   elif n=="exit": call(&b,"exit",p)

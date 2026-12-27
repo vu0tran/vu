@@ -668,6 +668,8 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       let at = address(&l, a, 8, "x14")
       put(&l, "prfm pldl1keep,{at}")
     "sqrtsd": put(&l, "fsqrt {xmm(b)},{xmm(a)}")
+    "negsd": put(&l, "fneg {xmm(b)},{xmm(a)}")
+    "abssd": put(&l, "fabs {xmm(b)},{xmm(a)}")
     "ucomisd":
       put(&l, "fcmp {xmm(b)},{xmm(a)}")
       l.flags = "fp"
@@ -789,7 +791,55 @@ fn plain(s: Str, var base: Str) -> Int:
   base = s[1..c] + ""
   return num(s[c + 2..s.len - 1])
 
+# A register floats are kept in (regalloc.vu), not one of the two they're worked on in.
+fn kept_float(s: Str) -> Bool:
+  return s.len > 1 and s[0] == 'd' and s != "d0" and s != "d1"
+
+# fmov d0,A; fmov d1,B; fadd d0,d0,d1; fmov C,d0 -> fadd C,A,B. (The emitter fills d0 and d1 in front of
+# each operation, and reads d0 right after it, never later.)
+fn fuse_floats(var out: [Str]):
+  for i in 0..out.len:
+    if out[i].len < 8 or not (out[i].startswith(" f") or out[i].startswith(" scvtf ")) or out[i].startswith(" fmov "): continue
+    let sp = out[i].find(" ", 1)
+    let op = out[i][1..sp] + ""
+    var part: [Str] = []
+    for x in from(out[i], sp + 1).split(","): part.push(x + "")
+    var first = 1
+    if op == "fcmp": first = 0
+    elif not (op in ["fadd", "fsub", "fmul", "fdiv", "fsqrt", "fneg", "fabs", "fcvtzs", "scvtf"]): continue
+    for k in first..part.len:
+      if part[k] != "d0" and part[k] != "d1": continue
+      var j = i - 1
+      var steps = 0
+      while j >= 0 and steps < 4:
+        if out[j] != "":
+          steps += 1
+          if out[j].startswith(" fmov {part[k]},"):
+            let x = from(out[j], 6 + part[k].len + 1)
+            if kept_float(x):
+              # (x*x reads both: the other operand's own copy is found the same way)
+              var twice = false
+              for q in first..part.len:
+                if q != k and part[q] == part[k]: twice = true
+              if not twice:
+                part[k] = x + ""
+                out[j] = ""
+            break
+          if not out[j].startswith(" fmov d") and not out[j].startswith(" ldr d"): break
+          if out[j].startswith(" ldr {part[k]},"): break
+        j -= 1
+    if part[0] == "d0" and op != "fcmp":
+      let j = after(out, i)
+      if j < out.len and out[j].startswith(" fmov d") and out[j].endswith(",d0\n"):
+        let to = from(out[j], 6)
+        let q = after(out, j)
+        if kept_float(to[0..to.find(",")]) and (q >= out.len or out[q].find("d0") < 0 or out[q].startswith(" fmov d0,") or out[q].startswith(" ldr d0,")):
+          part[0] = to[0..to.find(",")] + ""
+          out[j] = ""
+    out[i] = " {op} {",".join(part)}\n"
+
 fn polish(var out: [Str]):
+  fuse_floats(&out)
   for i in 0..out.len:
     if out[i].len < 6 or out[i][0] != ' ': continue
     # (without the flags more of the processor's units can do it)
