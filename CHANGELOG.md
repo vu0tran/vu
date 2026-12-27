@@ -24,6 +24,42 @@ of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`;
 functions, and one has functions with every name the backend compares with. A method that's added to the language
 fails it until it's told how that is called.
 
+## An index that calls a function runs once (a memory-safety fix)
+
+`xs[next()].s += "z"` ran `next()` twice, and once more for each further piece appended: the C for a
+place was written out where room was made and again where each piece was put in. When the index gives
+another number each time (a channel, a file, a clock, a random number), room was made in one element
+and the text written into another, past the end of its buffer: **memory was corrupted, and the program
+could crash** (test 7412 ended with a segmentation fault before this). An index that prints printed twice.
+
+It happened in: `+=` on a Str field, list element or map value; every `.sort()` form, `.sift_up` and `.sift_down`;
+`&=`, `^=`, and `|=` and `-=` with another set of the same list; `.write`, `.write_le`, `.write_be` and
+`.take_str` on a `[Byte]`; `.split` into a variable, and loops over `.split()`, `.chars()` and `.codes()`
+(there for each piece). Numbers, `.push`, `.pop`, `.swap` and `=` were right already.
+
+Such a place's address is now taken once, before anything reads or writes it (`hold_place`), and the
+rest goes through that pointer. Two indexes in one place that both run a function, `xs[f()].rows[g()]`, were
+arguments of one C call, and C leaves their order to the C compiler; `f` runs first now.
+
+**The value first, then the place, for every assignment.** `xs[i] = take(&i)` and `xs[i] += take(&i)` on numbers stored into
+the element at the new `i`, but `names[i] += text(&i)` appended to the one at the old `i`, and so did `+=` on a Str
+field or map value; `.write_le` and `.write_be` with such a value took the old one too. They follow the one rule
+now, and SPEC.md says it: an assignment computes its value first, then finds the place, and finds it once. **A
+program that appends with a call that changes the index of the element it appends to does something else now.**
+
+How it was looked for: 333 statement forms whose indexes each print their name, run and counted (65 of the
+327 tried on the compiler before were wrong, all by running an index again; none of the 333 is now), and 83 whose value changes the index, each
+against the same statement with its value in a variable first. An index that runs no function costs nothing: the C
+of 335 programs and of the compiler itself is the same byte for byte.
+
+Attack rounds: the first found the write methods, `.sift_up`, the loops over `.split()` and the double read of
+`|=` with a set of the same list; the second, the statements whose value changes the index; the third, that two
+indexes of one place were left to the C compiler's order. A fourth found nothing new for assignments. Still open:
+arguments of one call whose order C leaves open, or that a later argument changes (`m.get(i, next(&i))`).
+
+Checked: 568 targeted tests; 52 random programs for kept scans; the probes in quick and release builds; tests 7411 (50 forms, the order printed), 7412 (an index
+from a channel) and 7413 (34 forms) with sanitizers too; gcc 14 with the gate's flags reports nothing.
+
 ## packaging/release.sh makes the seed's C again
 
 A dry run of the release before 0.5.0's tag stopped on both Linux machines: "compiler/vuc.vu doesn't make the seed's C". compiler/build.sh
@@ -950,25 +986,30 @@ block of its own from its key's insert to its removal (`map_outside`, `rt/map_ic
 moves 8 bytes a key, a value never moves, and it is copied into its block once. Nothing to write or
 turn on; the order, copies and borrowing are as they were.
 
-Measured on an M1 Max that other work was using (best of three by cycles; the same compiler with the
-values in the table, `VU_MAP_IN=100000`, against `VU_MAP_IN=1`), `V` a struct of Ints and one empty list.
-Outside / in the table:
+Measured with `bench/big_map_values.py` on an M1 Max that other work was using (the same compiler with the values
+outside, `VU_MAP_IN=1`, and in the table, `VU_MAP_IN=100000`), `V` a struct of Ints and one empty list. Outside /
+in the table, two runs of the script (the best of three and of five by cycles):
 
 | value | case | cycles | instructions | page faults |
 |---|---|---|---|---|
-| 288 bytes | 20,000 keys added, spread out | 0.55 | 0.58 | 2,121 / 5,869 |
-| 288 bytes | 20,000 keys looked up, 100 times | 0.81 | 0.76 | 707 / 1,251 |
-| 512 bytes | 20,000 keys added, spread out | 0.33 | 0.51 | 3,802 / 8,874 |
-| 512 bytes | 1,000 keys added, spread out | 0.37 | 0.46 | 574 / 1,653 |
-| 512 bytes | 1,000 keys looked up, 3,000 times | 0.96 | 0.88 | 312 / 411 |
-| 960 bytes | 20,000 keys added, spread out | 0.44 | 0.46 | 7,075 / 14,804 |
-| 512 bytes | **slower:** 5 keys added | 1.12 | 1.14 | 301 / 316 |
-| 512 bytes | **slower:** 1,000 keys added in increasing order | 1.14 | 1.32 | 759 / 495 |
-| 288 bytes | **slower:** 1,000 keys added in increasing order | 1.88 | 1.33 | 357 / 306 |
+| 288 bytes | 20,000 keys added, spread out | 0.54-0.98 | 0.67-0.74 | 1,913-3,001 / 3,827-3,915 |
+| 288 bytes | 20,000 keys looked up, 100 times | 0.58-0.64 | 0.75-0.76 | 707-708 / 1,250-1,251 |
+| 512 bytes | 20,000 keys added, spread out | 0.35-0.66 | 0.46-0.60 | 2,962-3,345 / 4,750-9,622 |
+| 512 bytes | 1,000 keys added, spread out | 0.46-0.66 | 0.47-0.49 | 678-715 / 1,164-1,364 |
+| 512 bytes | 1,000 keys looked up, 3,000 times | 0.75-0.77 | 0.87-0.89 | 312 / 408 |
+| 960 bytes | 20,000 keys added, spread out | 0.32-0.40 | 0.35-0.40 | 4,434-6,215 / 15,788-19,207 |
+| 512 bytes | **slower:** 5 keys added | 1.10-1.20 | 1.15-1.17 | 302-308 / 285-289 |
+| 512 bytes | **slower:** 1,000 keys added in increasing order | 0.89-1.16 | 1.12-1.17 | 375-649 / 586-795 |
+| 288 bytes | **slower:** 1,000 keys added in increasing order | 1.13-1.19 | 1.22-1.27 | 601-679 / 509-537 |
 
-System time was 0 to 20 ms a run, too coarse to compare. The limit is where the instructions of a
-growing table jump (from 256 bytes a copy is a call): below it, spread-out keys gained less than
-keys in order lost. The cycles of runs under 30 million vary by a fifth from run to run.
+**Corrected:** the programs behind the first table here were not kept, so nobody could repeat it. They are written
+again in that script, and these are its figures. By instructions, every case gains or loses as it did. The first
+table lay outside these ranges in 6 of the 9 cases for instructions, by 0.15 at most, and in 6 for cycles, by
+0.19 at most but for the last one, which had 1.88. Where much memory comes from the system the instructions
+vary from run to run too, with the page faults.
+
+The limit of 256 bytes was chosen because from there on a copy is a call, so the instructions of a growing table
+jump.
 
 Not changed: maps with Str keys keep big values in the table, and `let s = m[k]` still copies a
 struct of plain numbers.
