@@ -1703,7 +1703,9 @@ fn expr(g:Info,var b:B,e:N):
   elif k=="int" or k=="char": b.code += " movabs ${e.num},%rax\n"
   elif k=="float":
     let l = newlabel(&b)
-    b.data += ".balign 8\n{l}: .double {e.v}\n"
+    # (its bits: an assembler may round what lies halfway between two numbers down)
+    let x=float(e.v) else panic("a number like {e.v}")
+    b.data += ".balign 8\n{l}: .quad {x.bits()}\n"
     b.code += " mov {l}(%rip),%rax\n"
   elif k=="bool": b.code += " mov "+flag(e.a)+",%rax\n"
   elif k=="nil": b.code += " xor %eax,%eax\n mov $1,%edx\n"
@@ -8135,7 +8137,7 @@ fn styled(g:Info,var b:B,p:Str,e:N,x,t:Str)->Bool:
   elif e.o=="e":
     b.code+=" mov {x},%rax\n"
     if t!="Float": b.code+=" cvtsi2sdq %rax,%xmm0\n"
-    else: b.code+=" movq %rax,%xmm0\n"
+    else: b.code+=" movq %rax,%xmm0\n movabs $9221120237041090560,%rcx\n ucomisd %xmm0,%xmm0\n cmovp %rcx,%rax\n movq %rax,%xmm0\n"  # (a NaN has no sign)
     call(&b,"vu_str_cat_sci",[p,"${e.prec if e.prec>=0 else 6}","${0 if padded else width}",flag(zero and not padded)])
   else:
     var bare=copy_path(e)
