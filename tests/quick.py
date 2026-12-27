@@ -267,7 +267,11 @@ def main():
         todo = sorted({p for ps in programs.values() for p in ps}) + [os.path.join(here, "targeted", n) for n in tests]
         # (C and headers of std/ are compiled in, and what the compiler writes doesn't show them)
         glue = any(p.startswith("std/") and not p.endswith((".vu", ".md")) for p in paths)
-        differs = compare(todo, ref)
+        # (the same seed and std/ write the same C: a change to a script or to a part nobody rebuilt, which
+        # run_selfhost.sh then finds)
+        made = ["compiler/vuc_seed.c", "compiler/vuc_seed_tail.h", "std"]
+        same = git("diff", "--quiet", ref, "HEAD", "--", *made).returncode == 0
+        differs = {} if same else compare(todo, ref)
         for p, d in differs.items():
             if p.startswith(os.path.join(here, "targeted") + os.sep):
                 changed.setdefault(os.path.basename(p), set()).update(d)
