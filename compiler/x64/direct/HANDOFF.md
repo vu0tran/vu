@@ -21,9 +21,16 @@ which earlier figures were without: compare nothing with a figure from before th
 | 164 other benchmarks (sweep.py bench), median | 55% | not run |
 | the same, geometric mean | 40% | not run |
 
-**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: 1,649 right, 599 refused, 1
-wrong (326_net_par: os.sleep() in a par loop isn't stopped) of 2,249. A second wrong one is a new bug. It takes
-several GB: JOBS=2 on a small machine. design/hof2 runs out of memory (closures are never freed).
+**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: @@FIGURES@@. A wrong one is
+a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine. design/hof2 runs out of memory
+(closures are never freed).
+
+**How the checker's work reaches emit.vu** (front.sh, front.vu): the checker decides which function a call
+means and makes every instance of a generic function, struct and interface. Patches in front.sh keep that
+(`to`, `turn`, `chain` in its state), and front.vu's `settled()` writes a program without methods, templates
+and interfaces: x.f(y) is f(x, y) with the name of the instance; an interface is an enum with one variant for
+each type that implements it, made where a value becomes one, and each of its functions a match on that. So
+emit.vu needs to know none of it. support.vu's own generic functions stay as they are: emit.vu calls them by name.
 
 **What to do next**, by what it would give:
 
@@ -34,8 +41,8 @@ several GB: JOBS=2 on a small machine. design/hof2 runs out of memory (closures 
    (auto/split_count, cold/split_tag), bytes skipped 16 at a time (scan/findbyte, rtscan/strs), a set used only
    for its size (intent/distinct), searches for a text's start or end (auto/path_lookup).
    Not the range proofs: tried, they took out no check (RESULTS.md).
-2. What's refused most: from_json and to_json without std/json imported, trees of unordered loops, sort(key:),
-   spans__pack, copy. `sweep.py tests` lists them.
+2. What's refused most: spans__pack of unordered loops, functions declared inside functions, memo(), share() of
+   a channel, most of Net. `sweep.py tests` lists them.
 3. Searches by two fields at once: collection_paths/join is at 2%. The analysis finds them (column2 in LixM,
    c4_stmt.vu), `searches` leaves them out, and dxindex has keys of one field only.
 4. The Mac: assembling is over half of its cold build.

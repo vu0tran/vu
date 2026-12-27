@@ -77,21 +77,20 @@ python3 "$d/fuzz.py" --seed 1 --batches 12 --cases 25 --known
 
 Use trusted inputs and disposable projects for testing. This is a prototype
 for this source tree. It is not a general-purpose replacement for vuc.
-The build driver lists vknip's three C dependencies explicitly. Support for
-external signatures, enum payloads, JSON descriptors, exceptions, defaults,
-numerical conversions and collection operations covers a subset of Vu.
-The emitter has its own pointer-based value representation.
+build.sh lists vknip's three C dependencies explicitly; compile.sh takes a program's own from its extern
+blocks. The emitter has its own pointer-based value representation.
 
-`python3 sweep.py tests` runs the repository's own tests (tests/targeted) through it: on 2026-12-27, of
-2,249 programs, 1,649 were right, 599 were refused and 1 was wrong (os.sleep() in a par loop isn't stopped).
+`python3 sweep.py tests` runs the repository's own tests (tests/targeted and tests/modules) through it: @@FIGURES@@.
 A refusal names what it can't do and stops the build. That sweep is only as good as the tests: a program can
 still be compiled wrongly.
 
 Integer overflow, shifts past 63, a Byte or Int32 that doesn't fit, a Float too large for an Int, missing
 keys and indexes stop the program, as in vuc's builds, but the message doesn't say which it was or where.
-Among what's refused: match on literals, sort(key:), == on lists, maps, structs and enums with fields, min
-and max of Floats or of a list, stored optional numbers (`Int?` in a variable or field), a function's typed
-errors passed on as another type, and timeouts on channels.
+Among what's refused: functions declared inside functions, Shared's unique() and shared maps, memo(), most of
+Net, share() of a channel, `if` with several bindings, and unordered loops' packed spans. C that gets a Str it
+keeps (`own Str`), a list it changes other than numbers' and bytes', or more than eight Floats is refused too.
+A handle of C's (a type in an extern block) isn't freed when its variable ends, so what its drop function does
+doesn't happen. par loops run on one thread.
 
 Values that closures hold are never freed (bench/design/hof2 runs out of memory).
 A text stored in more than one place is never freed, so watch mode and very
