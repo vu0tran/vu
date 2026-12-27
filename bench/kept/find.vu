@@ -1,7 +1,7 @@
 # Searches of a list in a struct by a key that is another each time, while part of the list changes.
 #   find WHAT N CHANGED ROUNDS
 # WHAT: name (Str keys, the index or -1), id (Int keys), miss (names nobody has), group (few keys, many matches),
-#   sum (of a key's elements)
+#   sum (of a key's elements), in (a name in a list of names)
 # CHANGED: elements given another name between two searches
 # Prints a checksum of every answer, and on stderr the nanoseconds a search takes.
 type Row:
@@ -13,6 +13,7 @@ type Row:
 
 type Table:
   rows: [Row] = []
+  names: [Str] = []
 
 fn by_name(t: Table, name: Str) -> Int:
   for i, r in t.rows:
@@ -44,6 +45,7 @@ fn main(os: Os):
   let rounds = int(args()[4]) else 1000
   var t = Table()
   for i in 0..n: t.rows.push(Row(i * 7919 % 1000003, i % 8, "customer {i * 7919 % 1000003}"))
+  for i in 0..n: t.names.push(t.rows[i].name + "")
   var h = 0
   var j = 1
   var ns = 0.0
@@ -56,6 +58,7 @@ fn main(os: Os):
     var got = 0
     if what == "id": got = by_id(t, id)
     elif what == "sum": got = owed(t, id)
+    elif what == "in": got = 1 if name in t.names else 0
     elif what == "group": got = members(t, k % 8)
     else: got = by_name(t, name)
     ns += (os.clock() - from) * 1000000000.0
@@ -63,5 +66,6 @@ fn main(os: Os):
     for c in 0..changed:
       let at = (k + c * 7907) % n
       t.rows[at].name = "customer {step * 16 + c + 1000003}"
+      t.names[at] = "customer {step * 16 + c + 1000003}"
   print("{h}")
   eprint("{int(ns / float(rounds))} ns a search")
