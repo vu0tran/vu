@@ -1,0 +1,53 @@
+# Pieces of split and strip kept after their source changes or goes, temporaries, and numbers and
+# short literals appended at every length.
+fn pieces(k: Int) -> [Str]:
+  let s = "a{k},bb{k},,ccc{k}"
+  return s.split(",")
+
+fn main():
+  var all: [Str] = []
+  for k in 0..5:
+    for p in pieces(k): all.push(p)
+  print("|".join(all))
+  var s = "  one two  three "
+  let ws = s.split()
+  let t = s.strip()
+  s += "more"
+  s = s + "!"
+  print("{"/".join(ws)} [{t}] [{s}]")
+  var parts = s.split()
+  parts[0] += "X"
+  parts[1] = parts[0] + parts[1]
+  print("{parts[0]} {parts[1]} {parts[2]} {s}")
+  var kept: [Str] = []
+  for i in 0..4: kept.push("  {i * 111}  ".strip())
+  for i in 0..4: kept.push("<{i}>".strip("<>").upper() + "x{i}y".upper().lower())
+  print(",".join(kept))
+  var n = 0
+  for x in [0, 1, 9, 10, 99, 100, 101, 999, 1000, 9999, 10000, 10001, 65535, 99999, 100000, 1000000, 9999999, 10000000, 12345678, 99999999, 100000000, 100000001, 9223372036854775807, -1, -10, -99999999, -9223372036854775807 - 1]:
+    let a = "{x}"
+    let b = "v{x}w{x}"
+    n = n ^ (int("  {x} ".strip()) else 7)
+    n = n ^ a.len ^ b.find("w") ^ "{x}-{x}".count("1")
+    print("{a} {b} {x}{x}{x}")
+  print("{n}")
+  var bad = 0
+  var x = 1
+  for i in 0..30000:
+    x = (x * 48271) % 2147483647
+    let v = x >> (i % 31)
+    let r = "{v}"
+    if (int(r) else -1) != v: bad += 1
+  print("{bad}")
+  var o = ""
+  for i in 0..9:
+    o += "a"
+    o += "bc"
+    o += "def"
+    o += "ghij"
+    o += "klmno"
+    o += "pqrstu"
+    o += "vwxyzAB"
+    o += "CDEFGHIJ"
+    o += "KLMNOPQRS"
+  print("{o.len} {o}")

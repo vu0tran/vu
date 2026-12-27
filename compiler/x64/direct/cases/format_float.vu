@@ -1,0 +1,13 @@
+type R:
+  a: Float
+fn main():
+  var m: {Str: Float} = {}
+  m["a"] = m.get("a", 0.0) + 1.5
+  m["a"] += 2.25
+  var r = R(1.0)
+  r.a += 0.5
+  var x = 1.0
+  x += 0.25
+  x *= 2.0
+  let q = float("3.75") else 0.0
+  print("{m["a"]} {r.a} {x} {q} {x:.3} {7:03}")

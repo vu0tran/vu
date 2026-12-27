@@ -1,0 +1,33 @@
+# s.find(one byte, from), slices as keys and as pieces, and 1 or 0 chosen by a condition.
+fn many(s: Str, c: Int) -> Int:
+  var at = 0
+  var n = 0
+  while true:
+    at = s.find("$", at)
+    if at < 0: return n * c
+    n += at
+    at += 1
+
+fn alive(n, was: Int) -> Int:
+  if was == 1: return 1 if n == 2 or n == 3 else 0
+  return 0 if n != 3 else 1
+
+fn main():
+  var s = ""
+  for i in 0..400:
+    s += "$" if i % 37 == 5 or i == 399 or i > 390 else "a"
+    if i % 9 == 0: print("{s.len} {many(s, 3)} {s.find("$")} {s.find("b")} {s.find("a", i / 2)} {s.find("$", i - 3)} {s.find("$", -4)} {s.find("$", -1000)}")
+  print("{s.find("$", 400)} {s.find("$", 1000)} {"".find("$")} {"é€$".find("$")}")
+  var m: {Str: Int} = {}
+  for i in 0..30: m["k{i}"] = i
+  let text = "k3,k17,zz,k29,,k0"
+  var out = ""
+  var from = 0
+  while from <= text.len:
+    var to = text.find(",", from)
+    if to < 0: to = text.len
+    if text[from..to] in m: out += text[from..to]
+    out += "={m.get(text[from..to], -1)};"
+    from = to + 1
+  print("{out} {m.len} {m[text[0..2]]}")
+  for n in 0..9: print("{alive(n, 0)}{alive(n, 1)}")

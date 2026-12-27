@@ -1,0 +1,8 @@
+fn f(g: [[Int]], y: Int) -> Int:
+  var t = 0
+  for x in 0..2:
+    t += g[0][x]
+    if x == 1: t += g[y].len
+  return t + g[y][0]
+fn main():
+  print("{f([[1, 2]], 3)}")

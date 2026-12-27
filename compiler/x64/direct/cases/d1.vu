@@ -1,0 +1,10 @@
+fn main():
+  var out: [Str] = []
+  var cur = "{1}abcdefghijkl"
+  let k = cur[0..5] + ""
+  var i = 0
+  while i < 30:
+    cur += "abcdefgh{i}"
+    out.push("fill{i}xxxxxxxxxxxxxxxxxxxx" + cur)
+    i += 1
+  print(k)

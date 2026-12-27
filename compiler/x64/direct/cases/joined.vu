@@ -1,0 +1,27 @@
+# Texts put together from pieces of every length, numbers too long for the quick way, temporaries,
+# and a text added to itself.
+fn rep(c: Str, n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+fn main():
+  var sum = 0
+  for n in 0..40:
+    let a = rep("a", n)
+    let b = "<{a}|{n}>"
+    let c = a + "-" + b + "-" + a
+    var d = "{n}{a}{n * 1000000007}{b}x"
+    d += a + "/" + b
+    d += "{d.len}" + d
+    d += "0123456789abcdef" + a + "0123456789abcdefg{n}"
+    let e = "{a.upper()}{rep("z", n % 9)}{b.replace("a", "b")}"
+    for t in [a, b, c, d, e]:
+      sum = (sum * 31 + t.len) % 1000003
+      for i in 0..t.len: sum = (sum * 7 + int(t[i])) % 1000003
+    if n == 5: print("{b} {c} {d} {e}")
+  print("{sum}")
+  for x in [0, 7, 99999999, 100000000, -1, -99999999, 9223372036854775807]: print("[{x}]{x}:" + "{x}{x}")
+  var big = "start"
+  for i in 0..2000: big += "{i},{i * i};"
+  print("{big.len} {big[big.len - 20..big.len]}")

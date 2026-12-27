@@ -7,6 +7,78 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Carved slabs handed out while in use
+
+A program with par loops or tasks could write over its own memory, since carved memory is given back
+(`8a833f01`). The walk that looks for slabs with no buffer in use counts the part of a slab its thread
+hasn't carved yet as free. A thread that had carved a slab to its end kept pointing at the few bytes
+left over; when another thread's walk took that slab and it was carved for a smaller size, those bytes
+counted as free buffers of the new size. If exactly that many buffers were still in use, the slab was
+handed out again under them. A leftover now counts only in a slab still of its own size.
+
+- The compiler hit it itself, as it generates C in parallel: on a 16-core Graviton4, main's crashed
+  with a segmentation fault in 1 of 400 builds of `ts/vtsc.vu`. With a check that reports such a slab
+  added, and in half the runs the walk made more often, 11 of 1,200 builds handed one out: 4 of those
+  failed, 3 wrote different C with no error, 4 came out right. All 1,189 others were right.
+- Test 7391 sets it up on purpose. Built with main's runtime it went wrong in 12 of 12 runs on that
+  machine (11 crashes, one with 6 strings changed); with the fix it was right in 50 of 50, and 1,000
+  of 1,000 builds of `ts/vtsc.vu` came out right.
+- The wrong number `6793_carve_par_phases` printed once may have been this. Not shown.
+## The direct backend on ARM64: a 91% median
+
+`compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 the median of 33 programs other than vknip went
+from 70% to 91% of the LLVM build's speed (geometric mean 58% to 69%); vknip is at 88.6% on pdf-lib and builds cold
+in about 3 s. Map lookups no longer guess which of two slots a key is in, lists that grow in a loop keep their
+length in a register, int, float, strip and split no longer go through the C runtime, and closures
+passed to small functions are expanded there. Rays, stc and join stay far behind (11%, 16%, 2%).
+
+Two bugs were found by rereading, not by fuzz.py: a growing list changed by a function called in a condition
+kept its old length, and one changed by a call that can fail lost the failure. Both were made in this round and
+are fixed; a new fuzzer, fuzz_texts.py, covers this round's additions. Not measured: a Mac, Neoverse V3. The
+full gate wasn't run. Details: `compiler/x64/direct/RESULTS.md`.
+
+## The direct backend on ARM64: maps, texts and loops
+
+`compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 vknip went from 83.1% to 87.5% of the
+LLVM build's speed on pdf-lib and from 100.9% to 111.8% on 1,002 files, and the median of 33 other programs
+from 46% to 69%, with a cold build of 2.9 s. Maps keep short keys in their entries, texts are
+written piece by piece without storing the length each time, neighbours on a ring need no division, and
+lists of plain structs use the front end's own rewrite into a list per field.
+
+The first try of that rewrite made vknip crash while all of the test programs passed: the second pass ran with
+other settings, and 43 expressions lost their types. cases/ has a program for it now. fuzz.py found nothing in
+about 1,900 programs. No Mac was free to measure: its cold build was 8.4 to 8.8 s before this, over the
+7.5 s limit, and hasn't been timed since. The full gate wasn't run. Details:
+`compiler/x64/direct/RESULTS.md`.
+
+## The direct backend on ARM64: Linux and macOS
+
+The experimental backend in `compiler/x64/direct` (stock vuc unchanged) also builds for ARM64 Linux and
+macOS: `arm64.vu` lowers its x86-64 text. On GitHub's Neoverse V3 and Apple M1 machines all 69 test
+programs, 8 fuzz batches and vknip's checks match stock vuc's. vknip on pdf-lib ran at 70.7% (V3) and
+76.7% (M1) of LLVM's speed, and builds cold in 2.1 s and about 7 s. More registers and a peephole pass
+came after those runs: tested under qemu, not yet timed. The first run on hardware found that a failed
+check took minutes to stop where core dumps go to a pipe (the 64 GB reservation was dumped as zeros;
+38 s in a reproduction on x86-64): it's left out of dumps now. The full gate was not run.
+
+## The direct x86-64 backend: 80% of LLVM's speed, a 5 s build
+
+The experimental backend in `compiler/x64/direct` (vknip only, stock vuc unchanged) went from 51.5%
+to 87.2% of the LLVM build's throughput on pdf-lib and from 64.9% to 104.1% on 1,002 generated files,
+with a cold build of 5.1 s against 128.9 s. Peak memory on pdf-lib fell from 77 to 23 MiB (LLVM: 18).
+It got a register allocator, inlining, jump tables, a scratch region per analyzed file, and two
+things that rest on Vu's rules: loaded paths are kept until something the language permits changes
+them, and what a local owns is freed at the end of its scope.
+
+An attack round (a differential fuzzer and 279 vknip comparisons) found strings and plain structs
+shared where Vu copies them, operands read at the wrong time around `&` calls, `s += t + s`, and
+constructs that compiled wrongly without a message. The first three are fixed and the last stop the
+build. The next round found nothing in 869 programs. The full gate wasn't run: nothing it tests
+changed. 
+On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. They found two more
+bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
+that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
+
 ## CI: what a run spent that wasn't tests
 
 A pull request that changed the compiler waited 38 minutes for CI when nothing went wrong (gate run

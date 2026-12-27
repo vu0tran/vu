@@ -1,0 +1,32 @@
+# int and float of texts written every way, and strip and split around whitespace and set bytes.
+fn show(s: Str):
+  var line = "'{s}'"
+  let n = int(s) else 0 - 7777
+  let f = float(s) else 0.0 - 0.5
+  line += " {n} {f} {int(s.strip()) else 0 - 1} {float(s.strip("x")) else 0.25}"
+  if s.len > 2: line += " {int(s[1..]) else 0 - 2} {float(s[..s.len - 1]) else 0.125}"
+  print(line)
+
+fn why(s: Str) -> Int throws:
+  return int(s)? + int(s.strip("$"))?
+
+fn main():
+  for s in ["", "-", "+", "0", "-0", "7", "+7", "-7", " 7", "7 ", "007", "12a", "a12", "1_000", "--1",
+      "123456789012345678", "-12345678901234567", "1234567890123456789", "9223372036854775807",
+      "-9223372036854775808", "9223372036854775808", "00000000000000000000012",
+      "0.1", "-0.0", "3.14159", "1.", ".5", "1.5.2", "-2.50", "1e5", "0.000000000001", "123456789.123456",
+      "99999999999999.9", "999999999999999", "0.30000000000000004", "nan", "x1.25x", "xx", "- 1", "-x", "4.35", "1.005", "2.675"]: show(s)
+  for s in ["12", "$12", "$x", "", "-"]:
+    let v = why(s) else 0 - 9
+    print("{s} {v}")
+  let text = "  one two\tthree\n\nfour  a-much-longer-word-than-that and\r\n x " + chr(11) + chr(12) + " y"
+  for n in 0..text.len + 1:
+    let part = text[..n]
+    print("{n} {part.split().len} {"|".join(part.split())} {part.strip().len} {part.lstrip().len} {part.rstrip().len}")
+  print("<{"--é--".strip("-")}><{"éaé".strip("é")}><{"  ".strip()}><{"".strip()}><{"abc".strip("cba")}><{"abca".rstrip("a")}>")
+  var m: {Str: Int} = {}
+  for w in "a, b; a. c ,a".split(): m[w.strip(",.;")] = m.get(w.strip(",.;"), 0) + 1
+  for k, v in m: print("{k} {v}")
+  let kept = text.strip()
+  let again = kept.strip("oney ")
+  print("{kept.len} {again.len} {"é ß".split().len}")

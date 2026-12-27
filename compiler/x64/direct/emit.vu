@@ -1,0 +1,4776 @@
+import regalloc
+
+type N:
+  k,n,m,o,v,ty,ret,t,ns: Str
+  line,id,num,prec: Int
+  big,a,b: Bool
+  c: [N]
+
+# Checked tree fields are emitted in exactly this order by front.vu.
+fn dec(s: Str) -> Str:
+  if s.len == 0: return ""
+  return from_hex(s) else panic("bad hex")
+
+fn val(s: Str) -> Int:
+  return int(s) else panic(s)
+
+fn parse(src: Str, var pos: Int) -> N:
+  let end = src.find("\n", pos)
+  let p = src[pos..end].split(" ")
+  pos = end + 1
+  var kids: [N] = []
+  let count = val(p[0])
+  for i in 0..count:
+    let child = parse(src, &pos)
+    kids.push(child)
+  # (uindex: an element the front end knows is there. It's an index whose bounds aren't tested)
+  let sure = p[1] == "uindex"
+  return N("index" if sure else p[1] + "",dec(p[4]),dec(p[5]),"u" if sure else dec(p[6]),dec(p[7]),dec(p[8]),dec(p[9]),dec(p[15]),dec(p[16]),val(p[2]),val(p[3]),val(p[10]),val(p[11]),p[12]=="true",p[13]=="true",p[14]=="true",kids)
+
+type Info:
+  items: [N] = []
+  fun: {Str: Int} = {}
+  rec: {Str: Int} = {}
+  con: {Str: Int} = {}
+  variants: {Str: Int} = {}
+  keep: {Str: Bool} = {}
+  scratch: {Str: Bool} = {}  # functions a scoped one reaches: their garbage goes with the region
+  limit: Int = 40
+  fields: {Str: Int} = {}
+
+type Local:
+  name, slot, ty: Str
+  ref: Bool
+  mine: Bool = false  # its value was made for it
+  drop: Str = ""      # the type this local owns and frees at the end of its scope
+  # A list a loop pushes to or pops from: slots that always hold its length and its storage. Every
+  # change goes to the list too, so only what changes it some other way must load them again
+  # (reload). A push needn't wait then for the length the last one stored.
+  len, data: Str = ""
+  lam: Int = -1       # a closure passed to a function expanded here: which of b.lams it is
+
+# Integer and pointer results use RAX. Optional and throwing operations also
+# return a status in RDX (zero on success). Float bits use the same slots
+# until a numeric operation or a platform call needs an XMM register.
+# A value already loaded: `slot` holds what the path `key` reads. Paths start at a local's slot, so
+# shadowed names never meet. "" is an entry something has changed since.
+# shape is the path without its indexes (a[i].b is a[].b), inner the indexes' own paths.
+type Seen:
+  key, slot, shape, inner: Str
+
+# A closure and the variables it was made among, those it uses.
+type Lam:
+  body: N
+  env: [Local]
+
+type B:
+  code: Str = ""
+  data: Str = ""
+  aux: Str = ""
+  locals: [Local] = []
+  frame: Int = 0
+  peak: Int = 0
+  id: Int = 0
+  br,cont,func,ret: Str = ""
+  errors: {Str: Int} = {}
+  out: Str = ""       # while a callee is inlined: where its returns go
+  deep: Int = 0
+  seen: [Seen] = []
+  sure: Int = 0       # after cond: the entries of seen that hold whether or not it jumped
+  safe: [Str] = []    # "path|index slot" pairs a range loop already keeps in bounds
+  under: [Str] = []   # "counter's slot|limit's slot" of the loops for i in 0..n around this code
+  lits: {Str: Str} = {}   # texts and tables laid out so far, in the whole program
+  status: Bool = true # whether the function can fail or give nil: a caller reads %rdx then
+  base: Int = 0       # the locals outside the innermost loop
+  leak: Bool = false  # drops nothing (see Info.scratch)
+  drops: {Str: Int} = {}  # the types dropped
+  stored: Str = ""    # the slot or constant the assignment just emitted wrote to its place
+  texts: [Str] = []   # the Str variables this function passes to an `own` parameter
+  dead: [Str] = []    # of those, the ones nothing reads after the statement being emitted
+  moves: [Str] = []   # and that it names once: passing one gives it away, no copy needed
+  copied: Bool = false  # the let about to be emitted needs a copy of its struct
+  grows: Bool = false   # the text it declares is appended to later on
+  cell: Str = ""      # the slot holding the address in a map the assignment just emitted wrote to
+  arm: Bool = false   # arm64.vu reads this next: the few places where the machines' calls differ
+  peek: Bool = false  # the text slice about to be emitted is only compared
+  view: Bool = false  # the slice about to be emitted may share its source's storage
+  done: Str = ""      # what the call just emitted was made on, when it keeps nothing of it
+  inl: Bool = false   # the call just emitted was expanded, and dropped what it changed itself
+  cold: Str = ""      # what's seldom run: it goes behind the function's code
+  lams: [Lam] = []    # closures that are expanded where they're called
+  bare: Bool = false  # the code goes to the assembler as it is, not through regalloc.vu (scoped)
+
+fn newlabel(var b: B) -> Str:
+  b.id += 1
+  return ".LD{b.id}"
+
+fn tmp(var b: B) -> Str:
+  b.frame += 8
+  b.peak=max(b.frame,b.peak)
+  return "-{b.frame}(%rbp)"
+
+fn save(var b: B) -> Str:
+  let s = tmp(&b)
+  b.code += " mov %rax,{s}\n"
+  return s
+
+# Code out of the way: a jump to `from` runs it, and it comes back at `back`.
+fn aside(var b: B, from: Str, code: Str, back: Str):
+  b.cold += "{from}:\n" + code + " jmpc {back}\n"
+
+fn lookup(b: B, name: Str) -> Int:
+  var i = b.locals.len
+  while i > 0:
+    i -= 1
+    if b.locals[i].name == name: return i
+  return -1
+
+fn bind(var b: B, name: Str, ty: Str, ref: Bool) -> Str:
+  let s = save(&b)
+  b.locals.push(Local(name + "",s + "",ty + "",ref))
+  return s
+
+# The local list e names if its length and storage are kept in slots, or -1.
+fn mirrored(b: B, e: N) -> Int:
+  if e.k != "name": return -1
+  let i = lookup(b, e.n)
+  return i if i >= 0 and b.locals[i].len != "" else -1
+
+fn reload(var b: B, i: Int):
+  if i < 0: return
+  # (%rax and %rdx may hold a call's result and whether it failed)
+  b.code += " mov {b.locals[i].slot},%rcx\n mov 8(%rcx),%rcx\n mov %rcx,{b.locals[i].len}\n mov {b.locals[i].slot},%rcx\n mov (%rcx),%rcx\n mov %rcx,{b.locals[i].data}\n"
+
+fn scope(var b: B, depth: Int):
+  while b.locals.len > depth: b.locals.pop()
+
+fn reg(i: Int) -> Str:
+  let regs = ["%rdi","%rsi","%rdx","%rcx","%r8","%r9"]
+  return regs[i] + ""
+
+fn call(var b: B, dest: Str, p: [Str]):
+  var i = p.len
+  let extra = max(0, i - 6)
+  if extra % 2 == 1 and not b.arm: b.code += " sub $8,%rsp\n"
+  while i > 6:
+    i -= 1
+    b.code += " pushq " + p[i] + "\n"
+  for j in 0..i: b.code += " mov " + p[j] + "," + reg(j) + "\n"
+  # (how many registers it reads is for regalloc.vu, which takes the number out again)
+  b.code += " call {dest}\n" if b.bare else " call {dest},{i}\n"
+  # (a push takes 16 bytes on ARM64: arm64.vu)
+  if extra > 0: b.code += " add ${extra * 16 if b.arm else (extra + 1) / 2 * 16},%rsp\n"
+
+fn literal(var b: B, s: Str) -> Str:
+  let old = b.lits.get(s, "")
+  if old != "": return "$" + old
+  let l = newlabel(&b)
+  b.lits[s] = l + ""
+  var line = ".balign 8\n{l}: .quad {l}b_,{s.len},0\n{l}b_:\n"
+  for i in 0..s.len:
+    if i % 48 == 0: line += ".byte "
+    else: line += ","
+    line += "{int(s[i])}"
+    if i % 48 == 47 or i == s.len - 1: line += "\n"
+  b.data += line + ".byte 0\n"
+  return "$" + l
+
+fn missed(var b: B, e: N, what: Str):
+  let key = what + " " + e.k + " " + e.n + " " + e.o
+  if not (key in b.errors):
+    if b.errors.len < 80: eprint("{b.func}:{e.line % 1048576} {key}")
+    b.errors[key] = 1
+  b.code += " jmp .Lbounds\n"
+
+
+fn typ(g: Info,b: B,e: N) -> Str:
+  if e.t != "": return e.t + ""
+  let k = e.k
+  if k=="str" or k=="text": return "Str"
+  # (in a generic function the front end leaves these without a type)
+  if k=="int": return "Int"
+  if k=="bool": return "Bool"
+  if k=="list": return "[?]"
+  if k=="bin" or k=="slice" or k=="ref" or k=="try": return typ(g,b,e.c[0])
+  if k=="name":
+    let i = lookup(b,e.n)
+    if i>=0: return b.locals[i].ty + ""
+    if e.n in g.con: return typ(g,b,g.items[g.con[e.n]].c[0])
+  if k=="field":
+    if e.n=="len": return "Int"
+    let t = typ(g,b,e.c[0])
+    if t in g.rec: return g.items[g.rec[t]].c[g.fields[t+"."+e.n]].ty + ""
+  if k=="index":
+    let t = typ(g,b,e.c[0])
+    if t=="Str": return "Byte"
+    if t.startswith("["): return t[1..t.len-1]
+    if t.startswith("{{"): return t[t.find(": ")+2..t.len-1]
+  if k=="call":
+    let n = e.c[0].n
+    if n in g.fun: return g.items[g.fun[n]].ret + ""
+    if e.c[0].k=="field" and (n=="get" or n=="pop"):
+      let t=typ(g,b,e.c[0].c[0])
+      if t.startswith("{{") and t.endswith("}}"): return t[t.find(": ")+2..t.len-1]
+      if t.startswith("[") and t.endswith("]"): return t[1..t.len-1]
+    if n=="split": return "[Str]"
+    if n=="read" or n=="strip" or n=="str": return "Str"
+  return e.ty + ""
+
+# an index that is a byte by construction
+fn byteindex(g:Info,b:B,e:N)->Bool:
+  if e.k=="call" and e.c.len==2 and e.c[0].n=="int": return typ(g,b,e.c[1].c[0])=="Byte"
+  return typ(g,b,e)=="Byte"
+
+# A list of numbers or literal texts that nothing can change is laid out once, in the program's
+# data. Its cap is 0, as a slice's: nobody owns its storage.
+fn constlist(g:Info,var b:B,e:N)->Str:
+  if e.k=="name" and lookup(b,e.n)<0 and e.n in g.con: return constlist(g,&b,g.items[g.con[e.n]].c[0])
+  if e.k!="list" or e.c.len==0: return ""
+  var words=""
+  for x in e.c:
+    if words!="": words+=","
+    if istext(x):
+      let l=literal(&b,textbytes(x))
+      words+=l[1..l.len]
+    else:
+      let v=scalar(g,b,x)
+      if not v.startswith("$"): return ""
+      words+=v[1..v.len]
+  let l=newlabel(&b)
+  b.data+=".balign 8\n{l}: .quad {l}e_,{e.c.len},0\n{l}e_: .quad {words}\n"
+  return "$"+l
+
+# Path caching. Vu's rules make this sound without alias analysis: a `var` parameter is the only way
+# to reach what it names while the function runs, other parameters and `let`s can't change, and a
+# value can't be changed while a view of it lives. So a loaded path stays valid until this function
+# assigns to it, passes it (or what holds it) with &, or calls a method that changes it.
+fn path(g:Info,b:B,e:N,kill:Bool)->Str:
+  if e.k=="name":
+    let i=lookup(b,e.n)
+    if i>=0 and b.locals[i].slot.startswith("-"): return b.locals[i].slot+""
+  elif e.k=="field":
+    let base=path(g,b,e.c[0],kill)
+    if base!="": return base+"."+e.n
+  elif e.k=="index":
+    let base=path(g,b,e.c[0],kill)
+    if base=="": return ""
+    let t=typ(g,b,e.c[0])
+    # a new key changes the map's length and tables too
+    if not t.startswith("[") and t!="Str": return base if kill else ""
+    if kill: return base+"[?]"
+    if e.c[1].k=="int": return base+"[{e.c[1].num}]"
+    let i=path(g,b,e.c[1],false)
+    if i!="": return base+"["+i+"]"
+  return ""
+
+# What the address of m[k]'s value is remembered under (0: k isn't in m), or "".
+fn cell(g:Info,b:B,m:N,k:N)->Str:
+  let base=path(g,b,m,false)
+  if base=="": return ""
+  if istext(k): return base+"{{='"+textbytes(k)+"'}}"
+  if k.k=="int": return base+"{{={k.num}}}"
+  let key=path(g,b,k,false)
+  if key=="": return ""
+  return base+"{{"+key+"}}"
+
+# The address of m[k]'s value in %rax, or 0.
+fn find_cell(g:Info,var b:B,m:N,k:N):
+  let name=cell(g,b,m,k)
+  let old=hit(b,name)
+  if old!="":
+    b.code+=" mov {old},%rax\n"
+    return
+  let p=argval(g,&b,m)
+  let cut=cuts(g,b,k)
+  b.peek=cut
+  let x=argval(g,&b,k)
+  if typ(g,b,m).startswith("{{Str:"): call(&b,"Vdxfind",[p,x,"$1"])
+  else: call(&b,"Vdxfindi",[p,x])
+  if not cut: drop_temp(g,&b,k,x,true)
+  note(&b,name)
+
+fn hit(b:B,key:Str)->Str:
+  if key=="": return ""
+  var i=b.seen.len
+  let stop=max(0,i-300)
+  while i>stop:
+    i-=1
+    if b.seen[i].key==key: return b.seen[i].slot+""
+  return ""
+
+fn hit2(b:B,one:Str,other:Str)->Str:
+  let x=hit(b,one)
+  return x if x!="" else hit(b,other)
+
+# Remembers that %rax holds the value of a path.
+fn note(var b:B,key:Str):
+  if key=="": return
+  let s=save(&b)
+  b.seen.push(seen(key+"",s))
+
+fn shape_of(key:Str,var inner:Str)->Str:
+  if key.find("[")<0 and key.find("{{")<0: return key+""
+  var out=""
+  var depth=0
+  for c in key.chars():
+    if c=="]" or c=="}}": depth-=1
+    if depth==0: out+=c
+    else: inner+=c
+    if c=="[" or c=="{{": depth+=1
+  return out
+
+fn seen(key:Str,slot:Str)->Seen:
+  var inner=""
+  let shape=shape_of(key,&inner)
+  return Seen(key+"",slot+"",shape,inner)
+
+fn forget(var b:B,n:Int):
+  while b.seen.len>n: b.seen.pop()
+
+# Drops the entries a change to path p can reach: p itself and what it holds, with any index standing
+# for any other, and paths whose index p decides. a[i][j] = v leaves what's known of a[i]'s length
+# and storage. inside: only what p holds changed, not p itself.
+fn kill(var b:B,p:Str,inside:Bool):
+  if p=="": return
+  var unused=""
+  let shape=shape_of(p,&unused)
+  let open=p.find("[")
+  let head=p[0..open]+"" if open>=0 else p+""
+  for i in 0..b.seen.len:
+    if b.seen[i].key=="": continue
+    var gone=b.seen[i].inner!="" and b.seen[i].inner.find(head)>=0
+    if not gone and b.seen[i].shape.startswith(shape):
+      let n=b.seen[i].shape.len
+      if n==shape.len: gone=not inside
+      else:
+        let c=b.seen[i].shape[shape.len]
+        gone=c=='.' or c=='[' or c=='{'
+    if gone: b.seen[i].key=""
+
+fn reads_only(n:Str)->Bool:
+  return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","write","send","recv","close"]
+
+# Drops what running e may change (before a loop: its body has run when it comes round again).
+fn kill_all(g:Info,var b:B,e:N):
+  if e.k=="assign" or e.k=="ref":
+    let p=path(g,b,e.c[0],true)
+    kill(&b,p,false)
+  elif e.k=="call" and e.c[0].k=="field" and not e.c[0].t.startswith("<") and not reads_only(e.c[0].n):
+    let p=path(g,b,e.c[0].c[0],true)
+    kill(&b,p,false)
+  for x in e.c: kill_all(g,&b,x)
+
+# What a loop reads through on every pass: the lists and texts it indexes or measures.
+fn bases(g:Info,b:B,e:N,var out:[N],var keys:[Str]):
+  if e.k=="lambda" or e.k=="spawn": return
+  for x in e.c: bases(g,b,x,&out,&keys)
+  if e.k!="index" and (e.k!="field" or e.n!="len"): return
+  let t=typ(g,b,e.c[0])
+  if t!="Str" and not (t.startswith("[") and t.endswith("]")): return
+  let key=path(g,b,e.c[0],false)
+  if key=="" or key in keys or keys.len>=12: return
+  let base=e.c[0].k
+  if base=="index":
+    # a row: only of a list that's measured too, at an index that's a variable or a number
+    let i=e.c[0].c[1]
+    if i.k!="name" and i.k!="int": return
+    if not typ(g,b,e.c[0].c[0]).startswith("["): return
+    let outer=path(g,b,e.c[0].c[0],false)
+    if not (outer in keys): return
+  elif (base!="name" and base!="field") or key.find("[")>=0: return   # (a[i].b: its check can't come early)
+  keys.push(key)
+  out.push(copy_path(e.c[0]))
+
+fn copy_path(e:N)->N:
+  var kids:[N]=[]
+  for x in e.c: kids.push(copy_path(x))
+  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids)
+
+# In front of a loop: drops what its body may change, and loads the lengths and storage of the lists
+# it leaves alone. A row whose index is out of bounds gives an empty list here: the loop's own access
+# to it then fails as it would have, if it's ever made.
+fn enter_loop(g:Info,var b:B,e:N):
+  var lists:[N]=[]
+  var keys:[Str]=[]
+  bases(g,b,e,&lists,&keys)
+  let mark=b.seen.len
+  for k in keys:
+    b.seen.push(seen(k+".len","?"))
+    b.seen.push(seen(k+".*","?"))
+  kill_all(g,&b,e)
+  var stays:[Bool]=[]
+  for i in 0..keys.len: stays.push(b.seen[mark+2*i].key!="" and b.seen[mark+2*i+1].key!="")
+  forget(&b,mark)
+  for i in 0..keys.len:
+    if not stays[i]: continue
+    let k=keys[i]+""
+    if hit(b,k+".len")!="" and hit(b,k+".*")!="": continue
+    let row=lists[i].k=="index"
+    let old=hit(b,k+".len") if not row else ""
+    let len=tmp(&b) if old=="" else old+""
+    let data=tmp(&b)
+    if row:
+      let outer=path(g,b,lists[i].c[0],false)
+      let n=hit(b,outer+".len")
+      let d=hit(b,outer+".*")
+      if n=="" or d=="": continue
+      let l=newlabel(&b)
+      let at=argval(g,&b,lists[i].c[1])
+      b.code+=" mov {at},%rax\n mov $.Lnotext,%rdx\n cmp {n},%rax\n jae {l}\n mov {d},%rcx\n mov (%rcx,%rax,8),%rdx\n{l}:\n"
+    else:
+      let p=argval(g,&b,lists[i])
+      b.code+=" mov {p},%rdx\n"
+    if old=="": b.code+=" mov 8(%rdx),%rcx\n mov %rcx,{len}\n"
+    b.code+=" mov (%rdx),%rcx\n mov %rcx,{data}\n"
+    # (a row's under names only element() asks for: list[i].len must fail out of bounds)
+    b.seen.push(seen(k+(".row" if row else ".len"),len))
+    b.seen.push(seen(k+(".rowdata" if row else ".*"),data))
+
+# The element e names: its index in %rax and the list's storage in %rcx, bounds checked.
+fn element(g:Info,var b:B,e:N):
+  let key=path(g,b,e.c[0],false)
+  let m=mirrored(b,e.c[0])
+  if m>=0:
+    let len=hit2(b,key+".len",key+".row")
+    let data=hit2(b,key+".*",key+".rowdata")
+    expr(g,&b,e.c[1])
+    let at=path(g,b,e.c[1],false)
+    if e.o!="u" and (at=="" or not (key+"|"+at in b.safe)): b.code+=" cmp {b.locals[m].len if len=="" else len},%rax\n jae .Lbounds\n"
+    b.code+=" mov {b.locals[m].data if data=="" else data},%rcx\n"
+    return
+  let ready=key!="" and hit2(b,key+".len",key+".row")!="" and hit2(b,key+".*",key+".rowdata")!="" and not impure(e.c[1])
+  let p=argval(g,&b,e.c[0]) if not ready else ""
+  expr(g,&b,e.c[1])
+  if key=="":
+    b.code+=" mov {p},%rcx\n"
+    if e.o!="u": b.code+=" cmp 8(%rcx),%rax\n jae .Lbounds\n"
+    b.code+=" mov (%rcx),%rcx\n"
+    return
+  let at=path(g,b,e.c[1],false)
+  if e.o!="u" and (at=="" or not (key+"|"+at in b.safe)):
+    var len=hit2(b,key+".len",key+".row")
+    if len=="":
+      len=tmp(&b)
+      b.code+=" mov {p},%rcx\n mov 8(%rcx),%rdx\n mov %rdx,{len}\n"
+      b.seen.push(seen(key+".len",len+""))
+    b.code+=" cmp {len},%rax\n jae .Lbounds\n"
+  let data=hit2(b,key+".*",key+".rowdata")
+  if data=="":
+    let d=tmp(&b)
+    b.code+=" mov {p},%rcx\n mov (%rcx),%rcx\n mov %rcx,{d}\n"
+    b.seen.push(seen(key+".*",d+""))
+  else: b.code+=" mov {data},%rcx\n"
+
+fn alloc(var b:B,n:Int) -> Str:
+  if n<=128: b.code += " mov ${n*8},%edi\n call dxsmall\n"
+  else: b.code += " mov ${n},%edi\n mov $8,%esi\n call dxalloc\n"
+  return save(&b)
+
+fn address(var b:B,s:Str) -> Str:
+  b.code += " lea {s},%rax\n"
+  return save(&b)
+
+fn scalar(g:Info,b:B,e:N) -> Str:
+  if e.k=="int" or e.k=="char":
+    if e.num>=-2147483647 and e.num<=2147483647: return "${e.num}"
+  if e.k=="bool": return flag(e.a)
+  if e.k=="un" and e.o=="-" and e.c[0].k=="int" and e.c[0].num<=2147483647: return "$-{e.c[0].num}"
+  if e.k=="bin" and e.t=="Int" and e.o in ["+","-","*","|","&"]:
+    let x=scalar(g,b,e.c[0])
+    if x.startswith("$"):
+      let y=scalar(g,b,e.c[1])
+      if y.startswith("$"):
+        let i=val(x[1..x.len])
+        let j=val(y[1..y.len])
+        var v=0
+        if e.o=="+": v=i+j
+        elif e.o=="-": v=i-j
+        elif e.o=="*": v=i*j
+        elif e.o=="|": v=i | j
+        else: v=i & j
+        if v>=-2147483647 and v<=2147483647: return "${v}"
+    return ""
+  if e.k=="name":
+    let i=lookup(b,e.n)
+    if i>=0:
+      if not b.locals[i].ref: return b.locals[i].slot+""
+      return hit(b,b.locals[i].slot)
+    elif e.n in g.con: return scalar(g,b,g.items[g.con[e.n]].c[0])
+  if e.k=="field" or e.k=="index": return hit(b,path(g,b,e,false))
+  return ""
+
+# Combine repeated comparisons of one byte into a single table lookup.
+fn simple_path(e:N)->Str:
+  if e.k=="name": return e.n+""
+  if e.k=="field":
+    let base=simple_path(e.c[0])
+    if base!="": return base+"."+e.n
+  if e.k=="index":
+    let a=simple_path(e.c[0])
+    let b=simple_path(e.c[1])
+    if a!="" and b!="": return a+"["+b+"]"
+  return ""
+
+fn bytetest(e:N,op:Str,key:Str,var vals:[Int])->Bool:
+  if e.k!="bin": return false
+  if e.o==op: return bytetest(e.c[0],op,key,&vals) and bytetest(e.c[1],op,key,&vals)
+  if (op=="or" and e.o!="==") or (op=="and" and e.o!="!="): return false
+  if e.c[1].k!="char" or simple_path(e.c[0])!=key: return false
+  vals.push(e.c[1].num)
+  return true
+
+fn bytecond(g:Info,var b:B,e:N,l:Str,yes:Bool)->Bool:
+  let a=e.c[1]
+  if a.k!="bin" or a.c[1].k!="char" or typ(g,b,a.c[0])!="Byte": return false
+  let key=simple_path(a.c[0])
+  if key=="": return false
+  var vals:[Int]=[]
+  if not bytetest(e,e.o,key,&vals): return false
+  let table=bytetable(&b,vals)
+  expr(g,&b,a.c[0])
+  let j="ne" if yes==(e.o=="or") else "e"
+  b.code+=" cmpb $0,{table}(%rax)\n j{j} {l}\n"
+  return true
+
+# 256 bytes in the program's data: 1 at each of vals
+fn bytetable(var b:B,vals:[Int])->Str:
+  var bytes=""
+  for i in 0..256:
+    if i%64==0: bytes+=".byte "
+    else: bytes+=","
+    bytes+="1" if i in vals else "0"
+    if i%64==63: bytes+="\n"
+  var table=b.lits.get("\0"+bytes,"")
+  if table=="":
+    table=newlabel(&b)
+    b.lits["\0"+bytes]=table+""
+    b.data+=".balign 16\n{table}:\n"+bytes
+  return table
+
+fn istext(e:N)->Bool:
+  return e.k=="str" and (e.c.len==0 or (e.c.len==1 and e.c[0].k=="text"))
+
+fn textbytes(e:N)->Str:
+  if e.c.len==0: return ""
+  return e.c[0].v+""
+
+fn shorteq(g:Info,var b:B,e:N,l:Str,yes:Bool)->Bool:
+  if not istext(e.c[1]): return false
+  let s=textbytes(e.c[1])
+  if s.len>32: return false
+  b.peek=e.c[0].k=="slice"
+  let x=argval(g,&b,e.c[0])
+  b.peek=false
+  texteq(&b,x,s,l,yes==(e.o=="=="))
+  return true
+
+# Jumps to l when the string at x is s (eq) or isn't.
+fn texteq(var b:B,x:Str,s:Str,l:Str,eq:Bool):
+  let n=s.len
+  let done=newlabel(&b)
+  let mismatch=done+"" if eq else l+""
+  b.code+=" mov {x},%rax\n cmpq ${n},8(%rax)\n jne {mismatch}\n"
+  if n>0: b.code+=" mov (%rax),%rax\n"
+  var i=0
+  while i<n:
+    var size=1
+    var suffix="b"
+    if i+8<=n: size=8
+    elif i+4<=n:
+      size=4
+      suffix="l"
+    elif i+2<=n:
+      size=2
+      suffix="w"
+    var value=0
+    for j in 0..size: value=value | (int(s[i+j]) << (j*8))
+    if size==8: b.code+=" movabs ${value},%rcx\n cmp %rcx,{i}(%rax)\n jne {mismatch}\n"
+    else: b.code+=" cmp{suffix} ${value},{i}(%rax)\n jne {mismatch}\n"
+    i+=size
+  if eq: b.code+=" jmp {l}\n"
+  b.code+="{done}:\n"
+
+# The one expression a function returns, when that's all it does.
+fn only_return(f:N)->Bool:
+  let body=f.c[1]
+  return not fallible(f) and body.k=="block" and body.c.len==1 and body.c[0].k=="return" and body.c[0].c.len==1
+
+# x >= lo and x <= hi (or x < lo or x > hi) of numbers known here, as one comparison.
+fn between(g:Info,var b:B,e:N,l:Str,yes:Bool)->Bool:
+  let p=e.c[0]
+  let q=e.c[1]
+  if p.k!="bin" or q.k!="bin" or simple_path(p.c[0])=="" or simple_path(p.c[0])!=simple_path(q.c[0]): return false
+  if not (typ(g,b,p.c[0]) in ["Int","Byte"]): return false
+  let x=scalar(g,b,p.c[1])
+  let y=scalar(g,b,q.c[1])
+  if not x.startswith("$") or not y.startswith("$") or x.startswith("$.") or y.startswith("$."): return false
+  var lo=val(x[1..x.len])
+  var hi=val(y[1..y.len])
+  if e.o=="and":
+    if (p.o!=">=" and p.o!=">") or (q.o!="<=" and q.o!="<"): return false
+    if p.o==">": lo+=1
+    if q.o=="<": hi-=1
+  else:
+    if (p.o!="<" and p.o!="<=") or (q.o!=">" and q.o!=">="): return false
+    if p.o=="<=": lo+=1
+    if q.o==">=": hi-=1
+  if hi<lo or lo<-1000000 or hi>1000000: return false
+  let v=argval(g,&b,p.c[0])
+  b.code+=" mov {v},%rax\n sub ${lo},%rax\n cmp ${hi-lo},%rax\n j{"be" if yes==(e.o=="and") else "a"} {l}\n"
+  return true
+
+# Whether the call e gets the address of a list whose length and storage are in slots. (They're loaded
+# again after it, which a jump out of its condition would skip.)
+fn resizes(b:B,e:N)->Bool:
+  for i in 1..e.c.len:
+    if e.c[i].c[0].k=="ref" and mirrored(b,e.c[i].c[0].c[0])>=0: return true
+  return false
+
+fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
+  if e.k=="bool":
+    if e.a==yes: b.code+=" jmp {l}\n"
+    b.sure=b.seen.len
+    return
+  if e.k=="call" and e.c[0].k=="name" and lookup(b,e.c[0].n)<0 and e.c[0].n in g.fun:
+    let f=g.items[g.fun[e.c[0].n]]
+    if f.o!="extern" and f.ret=="Bool" and e.c.len-1==f.c[0].c.len and only_return(f) and inlinable(g,b,f) and not resizes(b,e):
+      # branch on the callee's own condition
+      var p:[Str]=[]
+      var at:[Int]=[]
+      for i in 1..e.c.len:
+        at.push(i)
+        if own_cell(b,f.c[0].c[i-1],e.c[i].c[0]): p.push("&")
+        else:
+          let v=argval(g,&b,e.c[i].c[0])
+          p.push(v)
+      var late:[Str]=[]
+      var outer=enter(g,&b,f,p,e,at,&late)
+      b.deep+=1
+      cond(g,&b,f.c[1].c[0].c[0],l,yes)
+      b.deep-=1
+      swap(&b.locals,&outer)
+      for x in late: kill(&b,x,false)
+      return
+  if e.k=="call" and e.c[0].k=="name" and lookup(b,e.c[0].n)>=0 and b.locals[lookup(b,e.c[0].n)].lam>=0:
+    melt_call(g,&b,e,l,yes)
+    b.sure=b.seen.len
+    return
+  if e.k=="un" and e.o=="not":
+    cond(g,&b,e.c[0],l,not yes)
+    return
+  if e.k=="bin" and (e.o=="and" or e.o=="or"):
+    if bytecond(g,&b,e,l,yes) or between(g,&b,e,l,yes):
+      b.sure=b.seen.len
+      return
+    if (e.o=="or")==yes:
+      cond(g,&b,e.c[0],l,yes)
+      let sure=b.sure
+      cond(g,&b,e.c[1],l,yes)
+      b.sure=sure
+    else:
+      let done=newlabel(&b)
+      cond(g,&b,e.c[0],done,not yes)
+      let sure=b.sure
+      cond(g,&b,e.c[1],l,yes)
+      b.code+="{done}:\n"
+      forget(&b,sure)
+      b.sure=sure
+    return
+  if e.k=="bin" and e.o=="in" and typ(g,b,e.c[0])=="Str" and members_known(g,b,e.c[1]):
+    let x=argval(g,&b,e.c[0])
+    b.sure=b.seen.len
+    let done=newlabel(&b)
+    for t in member_texts(g,e.c[1]): texteq(&b,x,t,l if yes else done,true)
+    if not yes: b.code+=" jmp {l}\n"
+    b.code+="{done}:\n"
+    return
+  if e.k=="bin" and e.o=="in" and typ(g,b,e.c[1]).startswith("{{"):
+    find_cell(g,&b,e.c[1],e.c[0])
+    b.code+=" test %rax,%rax\n {"jnz" if yes else "jz"} {l}\n"
+    b.sure=b.seen.len
+    return
+  if e.k=="bin" and e.o in ["==","!=","<",">","<=",">="]:
+    let t=typ(g,b,e.c[0])
+    if t=="Str" and (e.o=="==" or e.o=="!=") and shorteq(g,&b,e,l,yes):
+      b.sure=b.seen.len
+      return
+    if t=="Str" and (e.o=="==" or e.o=="!="):
+      # different lengths decide it without a call
+      b.peek=e.c[0].k=="slice"
+      let x=early(g,&b,e.c[0],e.c[1])
+      b.peek=e.c[1].k=="slice"
+      let y=argval(g,&b,e.c[1])
+      b.peek=false
+      let eq=yes==(e.o=="==")
+      let done=newlabel(&b)
+      b.code+=" mov {x},%rdi\n mov {y},%rsi\n mov 8(%rdi),%rcx\n cmp 8(%rsi),%rcx\n jne {done if eq else l}\n call Vdxequal\n test %eax,%eax\n {"jne" if eq else "je"} {l}\n{done}:\n"
+      b.sure=b.seen.len
+      return
+    if comparable(g,b,e): missed(&b,e,"compare "+t)
+    if t!="Str" and t!="Float":
+      var j="e"
+      if e.o=="==": j="e" if yes else "ne"
+      elif e.o=="!=": j="ne" if yes else "e"
+      elif e.o=="<": j="l" if yes else "ge"
+      elif e.o==">": j="g" if yes else "le"
+      elif e.o=="<=": j="le" if yes else "g"
+      else: j="ge" if yes else "l"
+      let v=scalar(g,b,e.c[1]) if not impure(e.c[0]) else ""
+      let u=scalar(g,b,e.c[0]) if v.startswith("$") else ""
+      if u.startswith("-"): b.code+=" cmpq {v},{u}\n j{j} {l}\n"
+      elif v!="":
+        expr(g,&b,e.c[0])
+        b.code+=" cmp {v},%rax\n j{j} {l}\n"
+      else:
+        let x=early(g,&b,e.c[0],e.c[1])
+        expr(g,&b,e.c[1])
+        b.code+=" mov {x},%rcx\n cmp %rax,%rcx\n j{j} {l}\n"
+      b.sure=b.seen.len
+      return
+  expr(g,&b,e)
+  let j="nz" if yes else "z"
+  b.code+=" test %rax,%rax\n j{j} {l}\n"
+  b.sure=b.seen.len
+
+fn argval(g:Info,var b:B,e:N) -> Str:
+  let v=scalar(g,b,e)
+  if v!="": return v
+  expr(g,&b,e)
+  return save(&b)
+
+fn flag(x:Bool) -> Str:
+  if x: return "$1"
+  return "$0"
+
+fn place(g:Info,var b:B,e:N,put:Bool):
+  if e.k=="name":
+    let i = lookup(b,e.n)
+    if i<0:
+      missed(&b,e,"location")
+      return
+    let x = Local("",b.locals[i].slot + "","",b.locals[i].ref)
+    if x.ref: b.code += " mov {x.slot},%rax\n"
+    else: b.code += " lea {x.slot},%rax\n"
+  elif e.k=="field":
+    let t = typ(g,b,e.c[0])
+    expr(g,&b,e.c[0])
+    if e.n=="len" and (t=="Str" or t.startswith("[") or t.startswith("{{")): b.code += " add $8,%rax\n"
+    elif t+"."+e.n in g.fields:
+      let offset = g.fields[t+"."+e.n]*8
+      if offset!=0: b.code += " add ${offset},%rax\n"
+    else: missed(&b,e,"field "+t)
+  elif e.k=="index":
+    let t = typ(g,b,e.c[0])
+    if t.startswith("{{"):
+      if not put:
+        find_cell(g,&b,e.c[0],e.c[1])
+        b.code += " test %rax,%rax\n jz .Lbounds\n"
+      else:
+        let p = argval(g,&b,e.c[0])
+        let old=hit(b,cell(g,b,e.c[0],e.c[1]))
+        let x = argval(g,&b,e.c[1])
+        let l=newlabel(&b)
+        if old!="": b.code+=" mov {old},%rax\n test %rax,%rax\n jnz {l}\n"
+        # (a new key is copied)
+        call(&b,"Vdxentry",[p,x,flag(t.startswith("{{Str:")),"$1"])
+        if old!="": b.code+="{l}:\n"
+        drop_temp(g,&b,e.c[1],x,true)
+    else:
+      element(g,&b,e)
+      if t=="Str": b.code += " add %rcx,%rax\n"
+      else: b.code += " lea (%rcx,%rax,8),%rax\n"
+  else: missed(&b,e,"place")
+
+# The pieces e joins, in order; false if one of them has a format or isn't a text or an Int.
+fn pieces(g:Info,b:B,e:N,var out:[N])->Bool:
+  if istext(e) or e.k=="text":
+    out.push(copy_path(e))
+    return true
+  if e.k=="str" or (e.k=="bin" and e.o=="+" and typ(g,b,e)=="Str"):
+    for x in e.c:
+      if not pieces(g,b,x,&out): return false
+    return true
+  if e.k=="part":
+    let t=typ(g,b,e.c[0])
+    if e.o!="" or e.n!="" or e.m!="" or e.prec>=0 or (t!="Str" and t!="Int"): return false
+    out.push(copy_path(e.c[0]))
+    return true
+  if typ(g,b,e)!="Str": return false
+  out.push(copy_path(e))
+  return true
+
+fn bytes_at(var b:B,s:Str,at:Int):
+  var i=0
+  while i<s.len:
+    let n=8 if i+8<=s.len else 4 if i+4<=s.len else 1
+    var v=0
+    for j in 0..n: v=v | (int(s[i+j]) << (j*8))
+    b.code+=" movabs ${v},%rdx\n mov {"%rdx" if n==8 else "%edx" if n==4 else "%dl"},{at+i}(%rcx)\n"
+    i+=n
+
+# p += e. The room for all of e's pieces is seen to once, they're written one after another through a
+# place kept in a register, and p's length is stored at the end. (Appended one at a time, each would
+# wait for the length the last one stored.) Room for a number is 8 bytes: a longer one goes the slow way.
+fn cat_all(g:Info,var b:B,p:Str,e:N):
+  var ps:[N]=[]
+  if not pieces(g,b,e,&ps) or ps.len<2 or ps.len>24 or (impure(e) and not counts_only(g,b,e)):
+    cat(g,&b,p,e)
+    return
+  var slots:[Str]=[]
+  var kinds:[Int]=[]   # 0 a literal, 1 a text, 2 an Int
+  var room=0
+  for x in ps:
+    if istext(x) or x.k=="text":
+      let s=textbytes(x) if istext(x) else x.v+""
+      room+=s.len
+      slots.push(s)
+      kinds.push(0)
+    else:
+      let kind=1 if typ(g,b,x)=="Str" else 2
+      let v=early(g,&b,x,e)
+      if kind==2: room+=8
+      slots.push(v)
+      kinds.push(kind)
+  let slow=newlabel(&b)
+  let done=newlabel(&b)
+  var late=""
+  if 1 in kinds: room+=16
+  b.code+=" mov ${room},%rdx\n"
+  for i in 0..ps.len:
+    if kinds[i]==1: b.code+=" mov {slots[i]},%rcx\n add 8(%rcx),%rdx\n"
+    elif kinds[i]==2: b.code+=" mov {slots[i]},%rcx\n cmp $99999999,%rcx\n ja {slow}\n"
+  let at=tmp(&b)
+  # (without a number the new length is known already: what's appended next needn't wait for the pieces)
+  let exact=not (2 in kinds)
+  let spare=16 if 1 in kinds else 0
+  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n add %rcx,%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n add (%rax),%rcx\n mov %rcx,{at}\n"
+  if exact and spare>0: b.code+=" sub ${spare},%rdx\n"
+  if exact: b.code+=" mov %rdx,8(%rax)\n"
+  var off=0
+  for i in 0..ps.len:
+    var x=slots[i]+""
+    if kinds[i]==0:
+      if x.len==0: continue
+      let l=literal(&b,x)
+      late+=" mov {p},%rdi\n mov {l},%rsi\n call dxcat\n"
+      if x.len<=16:
+        b.code+=" mov {at},%rcx\n"
+        bytes_at(&b,x,off)
+        off+=x.len
+        continue
+      x=l
+    elif kinds[i]==1: late+=" mov {p},%rdi\n mov {x},%rsi\n call dxcat\n"
+    else: late+=" mov {p},%rdi\n mov {x},%rsi\n call dxcatint\n"
+    if kinds[i]==1 and b.br!="":
+      put_text(&b,at,x,off)
+      off=0
+      continue
+    b.code+=" mov {at},%rdi\n"
+    if off>0: b.code+=" add ${off},%rdi\n"
+    off=0
+    b.code+=" mov {x},%rsi\n call {"dxputint" if kinds[i]==2 else "dxput"}\n mov %rax,{at}\n"
+  if not exact:
+    b.code+=" mov {p},%rcx\n mov {at},%rax\n"
+    if off>0: b.code+=" add ${off},%rax\n"
+    b.code+=" sub (%rcx),%rax\n mov %rax,8(%rcx)\n"
+  b.code+="{done}:\n"
+  aside(&b,slow,late,done)
+  for i in 0..ps.len:
+    if kinds[i]==1: drop_temp(g,&b,ps[i],slots[i],false)
+
+# dxput(at + off, x) and at moved past it, in place for a text of 1 to 16 bytes (in a loop).
+fn put_text(var b:B,at:Str,x:Str,off:Int):
+  let far=newlabel(&b)
+  let back=newlabel(&b)
+  b.code+=" mov {x},%rsi\n mov (%rsi),%rcx\n mov 8(%rsi),%rdx\n lea -1(%rdx),%rax\n cmp $16,%rax\n jae {far}\n mov %rcx,%rax\n and $4095,%rax\n cmp $4080,%rax\n ja {far}\n"
+  b.code+=" mov {at},%rdi\n mov (%rcx),%rax\n mov 8(%rcx),%rcx\n mov %rax,{off}(%rdi)\n mov %rcx,{off+8}(%rdi)\n add %rdi,%rdx\n"
+  if off>0: b.code+=" add ${off},%rdx\n"
+  b.code+=" mov %rdx,{at}\n{back}:\n"
+  aside(&b,far," mov {at},%rdi\n{" add ${off},%rdi\n" if off>0 else ""} mov {x},%rsi\n call dxput\n mov %rax,{at}\n",back)
+
+# Whether all e changes is numbers in locals: the texts it reads stay as they are.
+fn counts_only(g:Info,b:B,e:N)->Bool:
+  if e.k=="ref": return e.c[0].k=="name" and typ(g,b,e.c[0])=="Int"
+  if e.k=="call" and (e.c[0].k=="field" and not reads_only(e.c[0].n)): return false
+  for x in e.c:
+    if not counts_only(g,b,x): return false
+  return true
+
+# About how many bytes the pieces of e come to: a text's own, 8 for anything else.
+fn estimate(g:Info,b:B,e:N)->Int:
+  if istext(e): return textbytes(e).len
+  if e.k=="text": return e.v.len
+  if e.k=="str" or (e.k=="bin" and e.o=="+" and typ(g,b,e)=="Str"):
+    var n=0
+    for x in e.c: n+=estimate(g,b,x)
+    return n
+  return 8
+
+# An empty text to put e's pieces in, with a buffer that most often holds them all.
+fn newtext(g:Info,var b:B,e:N)->Str:
+  let n=(estimate(g,b,e)+31)/16*16
+  if n==16 or n>512: return alloc(&b,3)
+  b.code+=" mov ${n},%edi\n call dxstrnew\n"
+  return save(&b)
+
+# p += s for up to 8 bytes, in place; p's buffer is most often big enough (newtext).
+fn cat_short(var b:B,p:Str,s:Str):
+  let slow=newlabel(&b)
+  let done=newlabel(&b)
+  b.code+=" mov {p},%rax\n mov 8(%rax),%rcx\n lea {s.len}(%rcx),%rdx\n cmp 16(%rax),%rdx\n jg {slow}\n mov %rdx,8(%rax)\n add (%rax),%rcx\n"
+  var i=0
+  while i<s.len:
+    let n=8 if i+8<=s.len else 4 if i+4<=s.len else 1
+    var v=0
+    for j in 0..n: v=v | (int(s[i+j]) << (j*8))
+    b.code+=" movabs ${v},%rdx\n mov {"%rdx" if n==8 else "%edx" if n==4 else "%dl"},{i}(%rcx)\n"
+    i+=n
+  b.code+="{done}:\n"
+  let l=literal(&b,s)
+  aside(&b,slow," mov {p},%rdi\n mov {l},%rsi\n call dxcat\n",done)
+
+fn cat(g:Info,var b:B,p:Str,e:N):
+  if istext(e) or e.k=="text":
+    let s=textbytes(e) if istext(e) else e.v+""
+    if s.len==0: return
+    if s.len<=6 or s.len==8:
+      cat_short(&b,p,s)
+      return
+  if e.k=="str":
+    for x in e.c: cat(g,&b,p,x)
+    return
+  if e.k=="bin" and e.o=="+" and typ(g,b,e)=="Str":
+    cat(g,&b,p,e.c[0])
+    cat(g,&b,p,e.c[1])
+    return
+  if e.k=="part":
+    let x = argval(g,&b,e.c[0])
+    let t = typ(g,b,e.c[0])
+    # {x:04x}: n is the fill, m the width, o the conversion, prec the digits after the point
+    if (e.o!="" and e.o!="x") or (e.n!="" and e.n!="0") or ((e.n!="" or e.m!="") and t!="Int" and t!="Float"): missed(&b,e,"format "+e.n+e.m+e.o)
+    let width=int(e.m) else 0
+    if t=="Str":
+      call(&b,"dxcat",[p,x])
+      drop_temp(g,&b,e.c[0],x,false)
+    elif t=="Float" and (e.prec>=0 or e.m!=""):
+      if e.prec<0: missed(&b,e,"format width")
+      b.code += " movq {x},%xmm0\n"
+      call(&b,"vu_str_cat_fixed",[p,"${e.prec}","${width}",flag(e.n=="0")])
+    elif t=="Int" and e.o!="x" and e.m!="": call(&b,"vu_str_cat_intw_any",[p,x,"${width}",flag(e.n=="0")])
+    elif t=="Float":
+      b.code += " movq {x},%xmm0\n"
+      call(&b,"vu_str_cat_float",[p])
+    elif t=="Bool":
+      let a = literal(&b,"true")
+      let z = literal(&b,"false")
+      b.code += " mov {a},%rax\n mov {z},%rsi\n mov {x},%rcx\n test %rcx,%rcx\n cmovne %rax,%rsi\n mov {p},%rdi\n call dxcat\n"
+    elif e.o=="x": call(&b,"vu_str_cat_hexw",[p,x,"${width}",flag(e.n=="0")])
+    else: call(&b,"dxcatint",[p,x])
+  else:
+    let cut=cuts(g,b,e)
+    b.peek=cut
+    let x = argval(g,&b,e)
+    call(&b,"dxcat",[p,x])
+    if not cut: drop_temp(g,&b,e,x,false)
+
+fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str):
+  if op=="*" and e.t.startswith("[") and e.c[0].k=="list" and e.c[0].c.len==1:
+    call(&b,"Vdxrepeat",[x,y])
+    return
+  if op=="*" and e.t.startswith("["):
+    call(&b,"Vdxrepeat_slow",[x,y])
+    return
+  if op=="in" and u=="Str":
+    call(&b,"vu_str_find",[y,x])
+    b.code += " cmp $0,%rax\n setge %al\n movzbq %al,%rax\n"
+    return
+  if (op=="==" or op=="!=" or op=="in") and (t.startswith("[") or t.startswith("{{") or t=="rec"): missed(&b,e,"compare "+t)
+  if op=="in":
+    if u.startswith("{{"):
+      call(&b,"Vdxfind",[y,x,flag(u.startswith("{{Str:"))])
+      b.code += " test %rax,%rax\n setne %al\n movzbq %al,%rax\n"
+    else: call(&b,"Vdxhas",[y,x,flag(t=="Str")])
+    return
+  var cc = ""
+  if op=="==": cc="e"
+  elif op=="!=": cc="ne"
+  elif op=="<": cc="l"
+  elif op==">": cc="g"
+  elif op=="<=": cc="le"
+  elif op==">=": cc="ge"
+  if t=="Str":
+    if op=="==" or op=="!=":
+      call(&b,"Vdxequal",[x,y])
+      if op=="!=": b.code += " xor $1,%eax\n"
+      return
+    call(&b,"vu_str_cmp",[x,y])
+    b.code += " test %eax,%eax\n"
+  elif t=="Float":
+    b.code += " movq {x},%xmm0\n movq {y},%xmm1\n"
+    if cc!="":
+      # (a comparison with NaN sets every flag: false but for !=)
+      if cc=="l" or cc=="le":
+        b.code += " ucomisd %xmm0,%xmm1\n"
+        cc="a" if cc=="l" else "ae"
+      else:
+        b.code += " ucomisd %xmm1,%xmm0\n"
+        if cc=="g": cc="a"
+        elif cc=="ge": cc="ae"
+        elif cc=="e": b.code += " mov $0,%rax\n mov $1,%rcx\n cmovp %rax,%rcx\n cmovne %rax,%rcx\n mov %rcx,%rax\n"
+        elif cc=="ne": b.code += " mov $1,%rax\n mov $0,%rcx\n cmovp %rax,%rcx\n cmovne %rax,%rcx\n mov %rcx,%rax\n"
+      if cc=="e" or cc=="ne": return
+    else:
+      if op=="+": b.code += " addsd %xmm1,%xmm0\n"
+      elif op=="-": b.code += " subsd %xmm1,%xmm0\n"
+      elif op=="*": b.code += " mulsd %xmm1,%xmm0\n"
+      elif op=="/": b.code += " divsd %xmm1,%xmm0\n"
+      else: missed(&b,e,"float")
+      b.code += " movq %xmm0,%rax\n"
+  else:
+    # (arm64.vu turns these into a multiplication)
+    if b.arm and (op=="/" or op=="%") and y.startswith("$") and val(y[1..y.len])>0:
+      b.code+=" mov {x},%rax\n {"divk" if op=="/" else "modk"} {y},%rax\n"
+      return
+    if b.arm and (op=="/" or op=="%"):
+      b.code+=" mov {x},%rax\n mov {y},%rcx\n {"divr" if op=="/" else "modr"} %rcx,%rax\n"
+      return
+    if cc!="" and y.startswith("$"): b.code += " mov {x},%rax\n cmp {y},%rax\n"
+    else: b.code += " mov {x},%rax\n mov {y},%rcx\n"
+    if cc!="" and y.startswith("$"): b.code += ""
+    elif cc!="": b.code += " cmp %rcx,%rax\n"
+    elif op=="+" or op=="+%": b.code += " add %rcx,%rax\n"
+    elif op=="-" or op=="-%": b.code += " sub %rcx,%rax\n"
+    elif op=="*" or op=="*%": b.code += " imul %rcx,%rax\n"
+    elif op=="&": b.code += " and %rcx,%rax\n"
+    elif op=="|": b.code += " or %rcx,%rax\n"
+    elif op=="^": b.code += " xor %rcx,%rax\n"
+    elif op=="<<": b.code += " shl %cl,%rax\n"
+    elif op==">>": b.code += " sar %cl,%rax\n"
+    elif op==">>>": b.code += " shr %cl,%rax\n"
+    elif op=="/" or op=="%":
+      b.code += " cqto\n idiv %rcx\n"
+      if op=="%": b.code += " mov %rdx,%rax\n"
+    else: missed(&b,e,"binary "+t)
+  if cc!="": b.code += " set{cc} %al\n movzbq %al,%rax\n"
+
+# Strings and structs of plain values are copied when stored. A string's copy is lazy: its header is
+# marked shared (cap -1: nobody's to change or free), both places point at it, and the next append to
+# either makes a buffer of its own. So a header with cap 0 (a view, a literal) or more (the owner of
+# its buffer) has one holder, and that holder's end can free it: dxdropstr does nothing for others.
+fn plain(g:Info,t:Str)->Bool:
+  if not (t in g.rec) or g.items[g.rec[t]].c.len==0: return false
+  for f in g.items[g.rec[t]].c:
+    if f.ty=="Str" or f.ty=="Str?" or f.ty.startswith("[") or f.ty.startswith("{{") or (f.ty in g.rec and not plain(g,f.ty)): return false
+  return true
+
+fn is_place(b:B,e:N)->Bool:
+  if e.k=="name": return lookup(b,e.n)>=0
+  if e.k=="ifx": return is_place(b,e.c[1]) or is_place(b,e.c[2])
+  if e.k=="orelse": return is_place(b,e.c[0]) or (not e.a and is_place(b,e.c[1]))
+  if e.k=="call": return e.c[0].k=="field" and e.c[0].n=="get"
+  return e.k=="field" or e.k=="index"
+
+fn give_up(var b:B,reg:Str):
+  b.code+=" movq $-1,16({reg})\n"
+
+# The value just computed in %rax, as something of its own.
+fn keep_value(g:Info,var b:B,e:N):
+  if not is_place(b,e): return
+  let t=typ(g,b,e)
+  if t=="Str": give_up(&b,"%rax")
+  elif t=="Str?":
+    let l=newlabel(&b)
+    b.code+=" test %rax,%rax\n jz {l}\n"
+    give_up(&b,"%rax")
+    b.code+="{l}:\n"
+  elif plain(g,t):
+    let from=save(&b)
+    let n=g.items[g.rec[t]].c.len
+    let to=alloc(&b,n)
+    for i in 0..n: b.code+=" mov {from},%rcx\n mov {i*8}(%rcx),%rdx\n mov {to},%rax\n mov %rdx,{i*8}(%rax)\n"
+
+# A text's last use: it goes where it's stored, and the variable is left with an empty one.
+fn given(g:Info,var b:B,e:N)->Bool:
+  if e.k!="name" or not (e.n in b.moves): return false
+  let at=lookup(b,e.n)
+  if at<0 or b.locals[at].ref or not b.locals[at].slot.startswith("-"): return false
+  let slot=b.locals[at].slot+""
+  b.code+=" mov {slot},%rax\n movq $.Lnotext,{slot}\n"
+  kill(&b,slot,false)
+  return true
+
+fn storeval(g:Info,var b:B,e:N)->Str:
+  if given(g,&b,e): return save(&b)
+  let v=scalar(g,b,e)
+  if v.startswith("$"): return v
+  let t=typ(g,b,e)
+  if not is_place(b,e) or (t!="Str" and t!="Str?" and not plain(g,t)): return argval(g,&b,e)
+  expr(g,&b,e)
+  keep_value(g,&b,e)
+  return save(&b)
+
+# Whether e compares values that need more than their word looked at (nothing here does that).
+fn comparable(g:Info,b:B,e:N)->Bool:
+  if e.c[0].k=="nil" or e.c[1].k=="nil": return false
+  let t=typ(g,b,e.c[0])
+  return t.startswith("[") or t.startswith("{{") or t.endswith("?") or t in g.rec
+
+# Whether running e changes any variable.
+fn impure(e:N)->Bool:
+  if e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not reads_only(e.c[0].n)): return true
+  for x in e.c:
+    if impure(x): return true
+  return false
+
+# e's value, taken now: a variable's own slot won't do when what runs next changes it.
+fn early(g:Info,var b:B,e:N,next:N)->Str:
+  if e.k=="name" and changes(next,e.n):
+    expr(g,&b,e)
+    return save(&b)
+  return argval(g,&b,e)
+
+fn count_uses(e:N,name:Str)->Int:
+  var n=1 if e.k=="name" and e.n==name else 0
+  for x in e.c: n+=count_uses(x,name)
+  return n
+
+fn given_texts(g:Info,e:N,var out:[Str]):
+  if e.k=="call" and e.c[0].k=="name" and e.c[0].n in g.fun:
+    let f=g.items[g.fun[e.c[0].n]]
+    for i in 1..e.c.len:
+      if i<=f.c[0].c.len and f.c[0].c[i-1].b and f.c[0].c[i-1].ty=="Str" and e.c[i].c[0].k=="name":
+        let name=e.c[i].c[0].n
+        if not (name in out): out.push(name+"")
+  if e.k=="call":
+    let h=e.c[0]
+    if (h.k=="field" and (h.n=="push" or h.n=="send")) or (h.k=="name" and (h.n in g.rec or h.n in g.variants)):
+      for i in 1..e.c.len: text_name(e.c[i].c[0],&out)
+  if e.k=="list":
+    for x in e.c: text_name(x,&out)
+  if e.k=="assign" and e.o=="=": text_name(e.c[1],&out)
+  for x in e.c: given_texts(g,x,&out)
+
+fn text_name(e:N,var out:[Str]):
+  if e.k=="name" and e.t=="Str" and not (e.n in out): out.push(e.n+"")
+
+fn note_uses(e:N,names:[Str],at:Int,var last:{Str:Int}):
+  if e.k=="name" and e.n in names: last[e.n]=at
+  for x in e.c: note_uses(x,names,at,&last)
+
+# What a function's body starts with: its own `own` texts die with it.
+fn begin_texts(g:Info,var b:B,f:N):
+  var names:[Str]=[]
+  given_texts(g,f.c[1],&names)
+  var dead:[Str]=[]
+  for x in f.c[0].c:
+    if x.b and x.ty=="Str" and x.n in names: dead.push(x.n+"")
+  swap(&b.texts,&names)
+  swap(&b.dead,&dead)
+
+fn boolean(g:Info,var b:B,e:N):
+  let no=newlabel(&b)
+  let end=newlabel(&b)
+  let sure=b.seen.len
+  cond(g,&b,e,no,false)
+  forget(&b,sure)
+  b.code+=" mov $1,%eax\n jmp {end}\n{no}:\n xor %eax,%eax\n{end}:\n"
+
+# Whether e is a short literal list of texts (x in e is then a few comparisons).
+fn members_known(g:Info,b:B,e:N)->Bool:
+  if e.k=="name" and lookup(b,e.n)<0 and e.n in g.con: return members_known(g,b,g.items[g.con[e.n]].c[0])
+  if e.k!="list" or e.c.len==0 or e.c.len>16: return false
+  for x in e.c:
+    if not istext(x) or textbytes(x).len>32: return false
+  return true
+
+fn member_texts(g:Info,e:N)->[Str]:
+  if e.k=="name": return member_texts(g,g.items[g.con[e.n]].c[0])
+  var out:[Str]=[]
+  for x in e.c: out.push(textbytes(x))
+  return out
+
+fn expr(g:Info,var b:B,e:N):
+  let k = e.k
+  if k!="slice":
+    b.view=false
+    if not b.peek or not cuts(g,b,e): b.peek=false
+  if k=="name" and e.t.startswith("["):
+    let c=constlist(g,&b,e)
+    if c!="":
+      b.code+=" mov {c},%rax\n"
+      return
+  if k=="bin" and e.o=="in" and typ(g,b,e.c[0])=="Str" and members_known(g,b,e.c[1]):
+    boolean(g,&b,e)
+    return
+  if k=="field" or k=="index":
+    let old=hit(b,path(g,b,e,false))
+    if old!="":
+      b.code+=" mov {old},%rax\n"
+      return
+  if k=="int" or k=="char": b.code += " movabs ${e.num},%rax\n"
+  elif k=="float":
+    let l = newlabel(&b)
+    b.data += ".balign 8\n{l}: .double {e.v}\n"
+    b.code += " mov {l}(%rip),%rax\n"
+  elif k=="bool": b.code += " mov "+flag(e.a)+",%rax\n"
+  elif k=="nil": b.code += " xor %eax,%eax\n mov $1,%edx\n"
+  elif k=="name":
+    let i = lookup(b,e.n)
+    if i>=0:
+      let x = Local("",b.locals[i].slot + "","",b.locals[i].ref)
+      let old=hit(b,x.slot) if x.ref else ""
+      if old!="": b.code += " mov {old},%rax\n"
+      else:
+        b.code += " mov {x.slot},%rax\n"
+        if x.ref:
+          b.code += " mov (%rax),%rax\n"
+          note(&b,x.slot)
+    elif e.n in g.con: expr(g,&b,g.items[g.con[e.n]].c[0])
+    elif e.n in g.variants: b.code += " mov $.Lnull+{16*g.variants[e.n]},%rax\n"
+    elif e.n in g.fun: b.code += " mov $Clos{e.n},%rax\n"
+    else: missed(&b,e,"name")
+  elif k=="field" and e.n=="len" and mirrored(b,e.c[0])>=0: b.code+=" mov {b.locals[mirrored(b,e.c[0])].len},%rax\n"
+  elif k=="field":
+    let t=typ(g,b,e.c[0])
+    let offset=g.fields.get(t+"."+e.n,-1)
+    expr(g,&b,e.c[0])
+    if offset>=0: b.code+=" mov {offset*8}(%rax),%rax\n"
+    elif e.n=="len": b.code+=" mov 8(%rax),%rax\n"
+    else: missed(&b,e,"read "+t)
+    note(&b,path(g,b,e,false))
+  elif k=="index" and e.c[0].k=="name" and e.c[0].n in g.con and typ(g,b,e.c[0])=="Str":
+    let c=g.items[g.con[e.c[0].n]].c[0]
+    let addr=literal(&b,c.c[0].v)
+    expr(g,&b,e.c[1])
+    if c.c[0].v.len<256 or not byteindex(g,b,e.c[1]): b.code+=" cmp ${c.c[0].v.len},%rax\n jae .Lbounds\n"
+    b.code+=" movzbq {addr[1..addr.len]}b_(%rax),%rax\n"
+  elif k=="index":
+    let t=typ(g,b,e.c[0])
+    if t.startswith("{{"):
+      place(g,&b,e,false)
+      b.code+=" mov (%rax),%rax\n"
+    else:
+      element(g,&b,e)
+      if t=="Str": b.code+=" movzbq (%rcx,%rax),%rax\n"
+      else: b.code+=" mov (%rcx,%rax,8),%rax\n"
+      note(&b,path(g,b,e,false))
+  elif k=="ref": place(g,&b,e.c[0],true)
+  elif k=="text" or (k=="str" and (e.c.len==0 or (e.c.len==1 and e.c[0].k=="text"))):
+    var s = e.v + ""
+    if k=="str" and e.c.len==1: s = e.c[0].v + ""
+    let l = literal(&b,s)
+    b.code += " mov {l},%rax\n"
+  elif k=="bin" and e.o=="+" and istext(e.c[1]) and textbytes(e.c[1])=="":
+    b.peek=e.c[0].k=="slice"
+    let cut=b.peek
+    expr(g,&b,e.c[0])
+    b.code+=" mov %rax,%rdi\n call {"Vdxstrclone" if cut else "dxdup"}\n"
+  elif k=="str" or (k=="bin" and e.o=="+" and typ(g,b,e)=="Str"):
+    let p = newtext(g,&b,e)
+    cat_all(g,&b,p,e)
+    b.code += " mov {p},%rax\n"
+  elif k=="bin" and e.t=="Int" and e.o in ["+","-","&","|","^","*"] and not impure(e.c[0]) and scalar(g,b,e.c[1])!="":
+    let ins={"+":"add","-":"sub","&":"and","|":"or","^":"xor","*":"imul"}
+    let v=scalar(g,b,e.c[1])
+    expr(g,&b,e.c[0])
+    b.code+=" {ins[e.o]} {v},%rax\n"
+  elif k=="bin" and e.t=="Int" and e.o in ["+","&","|","^","*"] and not impure(e.c[1]) and scalar(g,b,e.c[0]).startswith("$"):
+    let ins={"+":"add","&":"and","|":"or","^":"xor","*":"imul"}
+    let v=scalar(g,b,e.c[0])
+    expr(g,&b,e.c[1])
+    b.code+=" {ins[e.o]} {v},%rax\n"
+  elif k=="bin" and b.arm and e.t=="Int" and (e.o=="/" or e.o=="%") and known(g,b,e.c[1])>2147483647 and known(g,b,e.c[1])<4611686018427387904:
+    expr(g,&b,e.c[0])
+    b.code+=" {"divk" if e.o=="/" else "modk"} ${known(g,b,e.c[1])},%rax\n"
+  elif k=="bin" and e.o=="%" and e.t=="Int" and wraps(b,e.c[0],e.c[1]):
+    expr(g,&b,e.c[0])
+    b.code+=" mov %rax,%rcx\n sub {local_slot(b,e.c[1])},%rcx\n cmovns %rcx,%rax\n"
+  elif k=="bin" and (e.o=="and" or e.o=="or"):
+    boolean(g,&b,e)
+  elif k=="bin" and e.o=="in" and typ(g,b,e.c[1]).startswith("{{"):
+    find_cell(g,&b,e.c[1],e.c[0])
+    b.code += " test %rax,%rax\n setne %al\n movzbq %al,%rax\n"
+  elif k=="bin":
+    let x = early(g,&b,e.c[0],e.c[1])
+    if e.o=="and" or e.o=="or":
+      let end = newlabel(&b)
+      let j = "jz" if e.o=="and" else "jnz"
+      b.code+=" mov {x},%rax\n"
+      b.code += " test %rax,%rax\n {j} {end}\n"
+      let sure=b.seen.len
+      expr(g,&b,e.c[1])
+      forget(&b,sure)
+      b.code += "{end}:\n"
+    else:
+      let y = argval(g,&b,e.c[1])
+      if (e.o=="==" or e.o=="!=" or e.o=="in") and comparable(g,b,e): missed(&b,e,"compare")
+      let u=typ(g,b,e.c[1])
+      var t=typ(g,b,e.c[0])
+      if (u=="Float" or e.t=="Float") and e.o!="in": t="Float"
+      binary(&b,e,e.o,t,u,x,y)
+  elif k=="un" and e.o!="not" and e.t!="Float" and e.c[0].k=="int" and e.c[0].num>=0 and e.c[0].num<=2147483647:
+    b.code += " movq $-{e.c[0].num},%rax\n"
+  elif k=="un":
+    expr(g,&b,e.c[0])
+    if e.o=="not": b.code += " xor $1,%eax\n"
+    elif e.t=="Float": b.code += " btc $63,%rax\n"
+    else: b.code += " neg %rax\n"
+  elif k=="call": invoke(g,&b,e)
+  elif k=="list" or k=="map":
+    let p = alloc(&b,4 if k=="map" else 3)
+    if e.c.len>0:
+      let a = alloc(&b,e.c.len)
+      b.code += " mov {p},%rcx\n mov %rax,(%rcx)\n movq ${e.c.len},8(%rcx)\n movq ${e.c.len},16(%rcx)\n"
+      for i in 0..e.c.len:
+        if not given(g,&b,e.c[i]):
+          expr(g,&b,e.c[i])
+          keep_value(g,&b,e.c[i])
+        b.code += " mov {a},%rcx\n mov %rax,{i*8}(%rcx)\n"
+    b.code += " mov {p},%rax\n"
+  elif k=="slice":
+    let view=b.view
+    let peek=b.peek
+    b.peek=false
+    let p = argval(g,&b,e.c[0])
+    let lo = argval(g,&b,e.c[1])
+    let hi = argval(g,&b,e.c[2])
+    b.view=view
+    if typ(g,b,e.c[0])=="Str":
+      if not peek:
+        b.code+=" mov {p},%rcx\n"
+        give_up(&b,"%rcx")
+      call(&b,"dxpeek" if peek else "Vdxview",[p,lo,hi])
+    else:
+      call(&b,"Vdxslice",[p,lo,hi])
+      # a list of its own, unless it's only read while its source is frozen (let, for)
+      if not b.view:
+        b.code+=" mov %rax,%rdi\n call Vdxown\n"
+        let t=typ(g,b,e.c[0])
+        let elem=t[1..max(1,t.len-1)]+""
+        if plain(g,elem): b.code+=" mov %rax,%rdi\n mov ${g.items[g.rec[elem]].c.len},%rsi\n call Vdxownrec\n"
+  elif k=="orelse" or k=="try":
+    expr(g,&b,e.c[0])
+    let l = newlabel(&b)
+    let sure=b.seen.len
+    b.code += " test %rdx,%rdx\n jz {l}\n"
+    if k=="try": b.code += leave(b)
+    elif e.a: stmt(g,&b,e.c[1])
+    else: expr(g,&b,e.c[1])
+    forget(&b,sure)
+    b.code += "{l}:\n"
+  elif k=="ifx" and chosen(g,&b,e): return
+  elif k=="ifx":
+    let l = newlabel(&b)
+    let end = newlabel(&b)
+    cond(g,&b,e.c[0],l,false)
+    let sure=b.sure
+    expr(g,&b,e.c[1])
+    forget(&b,sure)
+    b.code += " jmp {end}\n{l}:\n"
+    expr(g,&b,e.c[2])
+    forget(&b,sure)
+    b.code += "{end}:\n"
+  elif k=="lambda": closure(g,&b,e)
+  else: missed(&b,e,"expr")
+
+
+# Choices worked out without a branch to guess wrong: both values are ready, or made of what is.
+fn plain_num(g:Info,b:B,e:N)->Bool: return typ(g,b,e) in ["Int","Byte","Bool"]
+
+# Costs nothing and can't fail: a number, or a variable (not one reached through an address).
+fn ready(g:Info,b:B,e:N)->Bool:
+  if scalar(g,b,e).startswith("$"): return true
+  if not plain_num(g,b,e): return false
+  if e.k!="name": return false
+  let i=lookup(b,e.n)
+  return i>=0 and not b.locals[i].ref
+
+# A condition of a few comparisons. first: its left end runs in any case, so it may be any
+# expression that changes nothing.
+fn flat(g:Info,b:B,e:N,first:Bool)->Bool:
+  if e.k!="bin": return false
+  if e.o=="and" or e.o=="or": return flat(g,b,e.c[0],first) and flat(g,b,e.c[1],false)
+  if not (e.o in ["==","!=","<",">","<=",">="]) or not plain_num(g,b,e.c[0]) or not plain_num(g,b,e.c[1]): return false
+  return ready(g,b,e.c[1]) and (ready(g,b,e.c[0]) or (first and not impure(e.c[0])))
+
+fn count_nodes(e:N)->Int:
+  var n=1
+  for x in e.c: n+=count_nodes(x)
+  return n
+
+fn selectable(g:Info,b:B,e:N,first:Bool)->Bool:
+  if ready(g,b,e): return true
+  return e.k=="ifx" and flat(g,b,e.c[0],first) and selectable(g,b,e.c[1],false) and selectable(g,b,e.c[2],false)
+
+fn condition_code(o:Str)->Str:
+  return "e" if o=="==" else "ne" if o=="!=" else "l" if o=="<" else "g" if o==">" else "le" if o=="<=" else "ge"
+
+# The condition as 0 or 1 in %rax.
+fn flat_value(g:Info,var b:B,e:N):
+  if e.o=="and" or e.o=="or":
+    flat_value(g,&b,e.c[0])
+    let x=save(&b)
+    flat_value(g,&b,e.c[1])
+    b.code+=" {e.o} {x},%rax\n"
+    return
+  let x=argval(g,&b,e.c[0])
+  let y=argval(g,&b,e.c[1])
+  b.code+=" mov {x},%rax\n cmp {y},%rax\n set{condition_code(e.o)} %al\n movzbq %al,%rax\n"
+
+fn select_value(g:Info,var b:B,e:N):
+  if e.k!="ifx":
+    expr(g,&b,e)
+    return
+  let c=e.c[0]
+  let one=scalar(g,b,e.c[1])
+  let other=scalar(g,b,e.c[2])
+  if (one=="$1" and other=="$0") or (one=="$0" and other=="$1"):
+    flat_value(g,&b,c)
+    if one=="$0": b.code+=" xor $1,%rax\n"
+    return
+  var test=""
+  var cc="ne"
+  if c.o=="and" or c.o=="or":
+    flat_value(g,&b,c)
+    let v=save(&b)
+    test=" cmpq $0,{v}\n"
+  else:
+    let x=argval(g,&b,c.c[0])
+    let y=argval(g,&b,c.c[1])
+    test=" mov {x},%rax\n cmp {y},%rax\n"
+    cc=condition_code(c.o)
+  select_value(g,&b,e.c[1])
+  let yes=save(&b)
+  select_value(g,&b,e.c[2])
+  let no=save(&b)
+  b.code+="{test} mov {no},%rax\n mov {yes},%rcx\n cmov{cc} %rcx,%rax\n"
+
+fn chosen(g:Info,var b:B,e:N)->Bool:
+  if not selectable(g,b,e,true) or count_nodes(e)>24: return false
+  select_value(g,&b,e)
+  return true
+
+fn same_tree(x:N,y:N)->Bool:
+  if x.k!=y.k or x.n!=y.n or x.o!=y.o or x.v!=y.v or x.num!=y.num or x.c.len!=y.c.len: return false
+  for i in 0..x.c.len:
+    if not same_tree(x.c[i],y.c[i]): return false
+  return true
+
+# if c: x = a else: x = b, as x = a if c else b
+fn one_target(g:Info,var b:B,e:N)->Bool:
+  if e.b or e.c.len!=3: return false
+  for i in 1..3:
+    if e.c[i].k!="block" or e.c[i].c.len!=1 or e.c[i].c[0].k!="assign" or e.c[i].c[0].o!="=": return false
+  let lhs=e.c[1].c[0].c[0]
+  if not plain_num(g,b,lhs) or typ(g,b,lhs)=="Byte" or impure(lhs) or not same_tree(lhs,e.c[2].c[0].c[0]): return false
+  if lhs.k=="index" and not typ(g,b,lhs.c[0]).startswith("["): return false
+  if not flat(g,b,e.c[0],true) or not selectable(g,b,e.c[1].c[0].c[1],false) or not selectable(g,b,e.c[2].c[0].c[1],false): return false
+  if count_nodes(e)>60: return false
+  let ty=typ(g,b,lhs)
+  let value=N("ifx","","","","","","",ty,"",e.line,0,0,-1,false,false,false,[copy_path(e.c[0]),copy_path(e.c[1].c[0].c[1]),copy_path(e.c[2].c[0].c[1])])
+  let whole=N("assign","","","=","","","","","",e.line,0,0,-1,false,false,false,[copy_path(lhs),value])
+  stmt(g,&b,whole)
+  return true
+
+# if c: n += 1, as n += 1 if c else 0: no branch to guess wrong
+fn counted(g:Info,var b:B,e:N)->Bool:
+  if e.b or e.c.len!=2 or e.c[1].k!="block" or e.c[1].c.len!=1: return false
+  let x=e.c[1].c[0]
+  if x.k!="assign" or (x.o!="+=" and x.o!="-=") or typ(g,b,x.c[0])!="Int" or scalar(g,b,x.c[1])!="$1": return false
+  let slot=local_slot(b,x.c[0])
+  if not slot.startswith("-"): return false
+  let c=e.c[0]
+  if c.k=="call" and c.c[0].k=="name" and lookup(b,c.c[0].n)>=0 and b.locals[lookup(b,c.c[0].n)].lam>=0: expr(g,&b,c)
+  elif flat(g,b,c,true) and count_nodes(c)<=20: flat_value(g,&b,c)
+  else: return false
+  b.code+=" {"add" if x.o=="+=" else "sub"} %rax,{slot}\n"
+  let p=path(g,b,x.c[0],true)
+  kill(&b,p,false)
+  return true
+
+fn local_slot(b:B,e:N)->Str:
+  if e.k!="name": return ""
+  let i=lookup(b,e.n)
+  return b.locals[i].slot+"" if i>=0 and not b.locals[i].ref else ""
+
+# (i + 1) % n and (i + n - 1) % n in for i in 0..n: a neighbour on a ring. What's divided is under 2n.
+fn wraps(b:B,x:N,n:N)->Bool:
+  let limit=local_slot(b,n)
+  if limit=="" or x.k!="bin" or x.c[1].k!="int" or x.c[1].num!=1: return false
+  if x.o=="+": return local_slot(b,x.c[0])+"|"+limit in b.under
+  if x.o!="-" or x.c[0].k!="bin" or x.c[0].o!="+": return false
+  let p=local_slot(b,x.c[0].c[0])
+  let q=local_slot(b,x.c[0].c[1])
+  return (q==limit and p+"|"+limit in b.under) or (p==limit and q+"|"+limit in b.under)
+
+# The value of an Int literal or const, or 0.
+fn known(g:Info,b:B,e:N)->Int:
+  if e.k=="int": return e.num
+  if e.k=="name" and lookup(b,e.n)<0 and e.n in g.con: return known(g,b,g.items[g.con[e.n]].c[0])
+  return 0
+
+fn throwing(var b:B,name:Str,args0:[Str],t:Str):
+  let out = alloc(&b,3)
+  let err = alloc(&b,3)
+  var args1:[Str]=[]
+  for a in args0: args1.push(a+"")
+  if t!="~void": args1.push(out+"")
+  if name=="vu_chan_recv": args1.swap(1,2)
+  args1.push(err+"")
+  if name=="vu_chan_recv": args1.push("$1")
+  call(&b,name,args1)
+  b.code += " xor %edx,%edx\n test %al,%al\n cmovz {err},%rdx\n mov {out},%rax\n"
+  if t!="Str": b.code += " mov (%rax),%rax\n"
+
+fn sret(var b:B,name:Str,p:[Str]):
+  let out = alloc(&b,3)
+  var args1 = [out+""]
+  for x in p: args1.push(x+"")
+  call(&b,("sret:" if b.arm else "")+name,args1)
+
+# only: the separator, if it's one byte known here, else -1
+fn splitloop(var b:B,x:Str,y:Str,chars:Bool,only:Int):
+  b.code+=" mov {x},%rcx\n"
+  give_up(&b,"%rcx")
+  let out = alloc(&b,3)
+  if only>=0:
+    call(&b,"Vdxsplit1",[out,x,"${only}"])
+    b.code+=" mov {out},%rax\n"
+    return
+  # (its buffer is nobody's to change or free now, so the pieces can lie in it)
+  let words = not chars and y=="$0"
+  if words:
+    call(&b,"Vdxsplitws",[out,x])
+    b.code+=" mov {out},%rax\n"
+    return
+  let i = tmp(&b)
+  let ip = address(&b,i)
+  let l = newlabel(&b)
+  let end = newlabel(&b)
+  b.code += " movq $0,{i}\n{l}:\n"
+  let item = alloc(&b,3)
+  if chars: call(&b,"vu_char_next",[x,ip,item])
+  else: call(&b,"vu_split_view",[x,y,ip,item,"$1"])
+  b.code += " test %al,%al\n jz {end}\n"
+  if not chars: b.code += " mov {item},%rcx\n movq $0,16(%rcx)\n"
+  call(&b,"Vdxpush",[out,item])
+  b.code += " jmp {l}\n{end}:\n mov {item},%rdi\n mov $24,%esi\n call Vdxfree\n"
+  b.code += " mov {out},%rax\n"
+
+fn descriptor(g:Info,var b:B,t:Str)->Str:
+  let l=newlabel(&b)
+  var words=""
+  if t=="Bool": words="1"
+  elif t=="Int": words="2"
+  elif t=="Float": words="3"
+  elif t=="Str": words="4"
+  elif t.startswith("["):
+    let elem=descriptor(g,&b,t[1..t.len-1])
+    words="5,"+elem
+  elif t in g.rec:
+    let r=g.items[g.rec[t]]
+    words="6,{r.c.len}"
+    for f in r.c:
+      let key=literal(&b,f.n)
+      let elem=descriptor(g,&b,f.ty)
+      words+=","+key[1..key.len]+","+elem
+  else: panic("unsupported JSON type {t}")
+  b.data+=".balign 8\n{l}: .quad {words}\n"
+  return l
+
+# declared in support.vu for the checker only: the emitter supplies them
+fn intrinsic(n:Str)->Bool:
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1"]
+
+# Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
+# by a local that nothing takes from it (no move, no closure) is reachable only through that local.
+# Strings say themselves whether they are shared (give_up).
+fn called(e:N,var out:[Str]):
+  if e.k=="name": out.push(e.n+"")
+  for x in e.c: called(x,&out)
+
+fn reach(var g:Info,start:Str):
+  var todo:[Str]=[start+""]
+  while todo.len>0:
+    let n=todo.pop()
+    if n in g.scratch or not (n in g.fun): continue
+    g.scratch[n+""]=true
+    called(g.items[g.fun[n]],&todo)
+
+fn owning(g:Info,t:Str)->Bool:
+  if t.endswith("?"): return false
+  return t=="Str" or t.startswith("[") or t.startswith("{{") or (t in g.rec and g.items[g.rec[t]].c.len>0)
+
+fn dropname(t:Str)->Str: return "DT"+t.hex()
+
+# The table of a type dropped: 1 a list, 2 a map (with their elements' table), 3 a struct.
+fn droptable(g:Info,t:Str,var more:[Str])->Str:
+  var words=""
+  var parts:[Str]=[]
+  if t=="Str": return ".balign 8\n{dropname(t)}: .quad 4\n"
+  if t.startswith("["):
+    words="1"
+    parts.push(t[1..t.len-1]+"")
+  elif t.startswith("{{"):
+    words="5" if t.startswith("{{Str:") else "2"
+    parts.push(t[t.find(": ")+2..t.len-1]+"")
+  else:
+    let r=g.items[g.rec[t]]
+    words="3,{r.c.len}"
+    for f in r.c: parts.push(f.ty+"")
+  for x in parts:
+    if owning(g,x):
+      words+=","+dropname(x)
+      more.push(x+"")
+    else: words+=",0"
+  return ".balign 8\n{dropname(t)}: .quad {words}\n"
+
+# Whether e makes a value nothing else holds.
+fn fresh(g:Info,e:N)->Bool:
+  if e.k=="list" or e.k=="map": return true
+  if e.k=="try": return fresh(g,e.c[0])
+  if e.k=="orelse": return fresh(g,e.c[0]) and (e.a or fresh(g,e.c[1]))
+  if e.k!="call": return false
+  let h=e.c[0]
+  if h.k=="field": return h.n=="recv" or h.n=="split"
+  if h.n in g.rec: return true
+  return h.n in g.fun and g.items[g.fun[h.n]].o!="extern"
+
+fn fresh_text(g:Info,b:B,e:N)->Bool:
+  if e.k=="str": return not istext(e)
+  if e.k=="bin": return e.o=="+" and typ(g,b,e)=="Str"
+  if e.k=="slice": return typ(g,b,e.c[0])=="Str"
+  if e.k!="call" or typ(g,b,e)!="Str": return false
+  let h=e.c[0]
+  if h.k=="field": return h.n in ["strip","lstrip","rstrip","lower","upper","replace","join"]
+  return h.n in g.fun and not fallible(g.items[g.fun[h.n]])
+
+# A slice or a strip of a text that stays: what uses it at once can do with a header the thread keeps
+# (b.peek).
+fn cuts(g:Info,b:B,e:N)->Bool:
+  if e.k=="slice": return typ(g,b,e.c[0])=="Str"
+  if e.k!="call" or e.c[0].k!="field" or not (e.c[0].n in ["strip","lstrip","rstrip"]) or e.c[0].t.startswith("<"): return false
+  return typ(g,b,e.c[0].c[0])=="Str" and not fresh_text(g,b,e.c[0].c[0]) and (e.c.len==1 or istext(e.c[1].c[0]))
+
+# Frees a text made only to be passed, once what it was passed to is done. keep: %rax and %rdx hold
+# a result.
+fn drop_temp(g:Info,var b:B,e:N,slot:Str,keep:Bool):
+  if b.leak or not slot.startswith("-") or not fresh_text(g,b,e): return
+  var x=""
+  var y=""
+  if keep:
+    x=save(&b)
+    y=tmp(&b)
+    b.code+=" mov %rdx,{y}\n"
+  b.code+=" mov {slot},%rdi\n call dxdropstr\n"
+  if keep: b.code+=" mov {x},%rax\n mov {y},%rdx\n"
+
+fn escapes(g:Info,e:N,name:Str)->Bool:
+  if e.k=="name": return e.n==name
+  if e.k=="lambda" or e.k=="spawn": return uses(e,name)
+  var skip=-1
+  if (e.k=="field" or e.k=="index" or e.k=="ref" or e.k=="assign" or e.k=="each" or e.k=="slice") and e.c[0].k=="name": skip=0
+  if e.k=="call":
+    let h=e.c[0]
+    if h.k=="name" and h.n in g.fun and g.items[g.fun[h.n]].o!="extern":
+      let ps=g.items[g.fun[h.n]].c[0]
+      for i in 1..e.c.len:
+        let a=e.c[i].c[0]
+        if a.k=="name" and a.n==name and i<=ps.c.len and not ps.c[i-1].b: continue
+        if escapes(g,a,name): return true
+      return false
+  for i in 0..e.c.len:
+    if i!=skip and escapes(g,e.c[i],name): return true
+  return false
+
+fn dropvalue(var b:B,t:Str,slot:Str):
+  if t=="Str":
+    b.code+=" mov {slot},%rdi\n call dxdropstr\n"
+    return
+  b.drops[t]=1
+  b.code+=" mov ${dropname(t)},%rdi\n mov {slot},%rsi\n call Vdxdrop\n"
+
+fn drop_from(var b:B,depth:Int): drop_but(&b,depth,-1)
+
+fn drop_but(var b:B,depth:Int,keep:Int):
+  var i=b.locals.len
+  while i>depth:
+    i-=1
+    if i!=keep and b.locals[i].drop!="":
+      let t=b.locals[i].drop+""
+      let s=b.locals[i].slot+""
+      dropvalue(&b,t,s)
+
+fn any_drop(b:B)->Bool:
+  for x in b.locals:
+    if x.drop!="": return true
+  return false
+
+fn ends(e:N)->Bool:
+  if e.k=="return" or e.k=="break" or e.k=="continue" or e.k=="fail": return true
+  return e.k=="block" and e.c.len>0 and ends(e.c[e.c.len-1])
+
+# `own` parameters the body only reads or changes are freed when it ends.
+fn own_params(g:Info,var b:B,f:N):
+  if b.leak: return
+  for i in 0..f.c[0].c.len:
+    let x=f.c[0].c[i]
+    if x.b and not x.a and owning(g,x.ty) and (x.ty=="Str" or not escapes(g,f.c[1],x.n)):
+      let at=b.locals.len-f.c[0].c.len+i
+      b.locals[at].drop=x.ty+""
+
+fn fallible(f:N)->Bool:
+  return f.a or f.ret.endswith("?")
+
+fn leave(b:B)->Str:
+  if b.out!="": return " jmp {b.out}\n"
+  return " leave\n ret\n"
+
+fn weigh(e:N,name:Str)->Int:
+  if e.k=="lambda" or e.k=="spawn" or e.k=="select": return 100000
+  if e.k=="call" and e.c[0].k=="name" and e.c[0].n==name: return 100000
+  var n=1
+  for x in e.c: n+=weigh(x,name)
+  return n
+
+# Small functions are expanded where they are called.
+fn inlinable(g:Info,b:B,f:N)->Bool:
+  if b.deep>=3 or f.o=="extern" or intrinsic(f.n) or f.n in g.keep or f.n.startswith("dxpush") or f.n=="dxrepeat": return false
+  return weigh(f.c[1],f.n)<=g.limit
+
+# Whether the closure a, passed for the parameter x0 of f in the call e, can be expanded where f (itself
+# expanded) calls it: f does nothing else with it, and the call changes nothing it uses.
+fn melts(g:Info,b:B,f:N,x0:N,a:N,e:N)->Bool:
+  if a.k!="lambda" or x0.a or x0.b or b.deep>=2 or weigh(a.c[1],"")>60 or stops(a.c[1]): return false
+  let calls=heads(f.c[1],x0.n)
+  if calls==0 or calls>2 or calls!=count_uses(f.c[1],x0.n): return false
+  for i in 1..e.c.len:
+    let y=e.c[i].c[0]
+    if y.k=="ref" and uses(a,root(y.c[0])): return false
+  return true
+
+fn heads(e:N,name:Str)->Int:
+  if e.k=="lambda" or e.k=="spawn": return 0
+  var n=1 if e.k=="call" and e.c[0].k=="name" and e.c[0].n==name else 0
+  for x in e.c: n+=heads(x,name)
+  return n
+
+fn stops(e:N)->Bool:
+  if e.k=="try" or e.k=="orelse": return true
+  for x in e.c:
+    if stops(x): return true
+  return false
+
+fn lam_of(var b:B,a:N)->Int:
+  var env:[Local]=[]
+  for i in 0..b.locals.len:
+    if not uses(a,b.locals[i].name) or lookup(b,b.locals[i].name)!=i: continue
+    env.push(Local(b.locals[i].name+"",b.locals[i].slot+"",b.locals[i].ty+"",b.locals[i].ref,false,"",b.locals[i].len+"",b.locals[i].data+"",b.locals[i].lam))
+  b.lams.push(Lam(copy_path(a),env))
+  return b.lams.len-1
+
+# The body of the closure k with its parameters in the slots p. l: as a condition, a jump there (cond).
+fn melt(g:Info,var b:B,k:Int,p:[Str],l:Str,yes:Bool):
+  var outer:[Local]=[]
+  for i in 0..b.lams[k].env.len:
+    outer.push(Local(b.lams[k].env[i].name+"",b.lams[k].env[i].slot+"",b.lams[k].env[i].ty+"",b.lams[k].env[i].ref,false,"",b.lams[k].env[i].len+"",b.lams[k].env[i].data+"",b.lams[k].env[i].lam))
+  let body=copy_path(b.lams[k].body)
+  for i in 0..body.c[0].c.len: outer.push(Local(body.c[0].c[i].n+"",p[i]+"",body.c[0].c[i].ty+"",false))
+  swap(&outer,&b.locals)
+  var texts:[Str]=[]
+  var dead:[Str]=[]
+  var moves:[Str]=[]
+  swap(&b.texts,&texts)
+  swap(&b.dead,&dead)
+  swap(&b.moves,&moves)
+  let sure=b.seen.len
+  b.deep+=1
+  if l=="": expr(g,&b,body.c[1])
+  else: cond(g,&b,body.c[1],l,yes)
+  b.deep-=1
+  forget(&b,sure)
+  swap(&b.texts,&texts)
+  swap(&b.dead,&dead)
+  swap(&b.moves,&moves)
+  swap(&outer,&b.locals)
+
+# Whether a is &x for a local of a plain value, passed to the var parameter x0.
+fn own_cell(b:B,x0:N,a:N)->Bool:
+  if not x0.a or a.k!="ref" or a.c[0].k!="name" or not (x0.ty in ["Int","Float","Bool","Byte"]): return false
+  let j=lookup(b,a.c[0].n)
+  return j>=0 and not b.locals[j].ref and b.locals[j].slot.startswith("-")
+
+# Binds a callee's parameters and makes its scope the current one; gives back the caller's.
+fn enter(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int],var late:[Str])->[Local]:
+  var inner: [Local]=[]
+  for i in 0..f.c[0].c.len:
+    let x=f.c[0].c[i]
+    var s=""
+    if p[i].startswith("~"):
+      inner.push(Local(x.n+"","$0",x.ty+"",false,false,"","","",int(p[i][1..]) else -1))
+      continue
+    if x.a:
+      let a=e.c[at[i]].c[0].c[0]
+      if a.k=="name":
+        # &p where p is the caller's own var parameter: the same cell, so what's known of it holds
+        let j=lookup(b,a.n)
+        if p[i]=="&":
+          # &x of a plain value: the callee works on x itself, which can stay in a register
+          inner.push(Local(x.n+"",b.locals[j].slot+"",x.ty+"",false))
+          continue
+        if j>=0 and b.locals[j].ref: s=b.locals[j].slot+""
+      if s=="": late.push(path(g,b,a,true))
+    # (a number stays one: a division by it needs no divider)
+    elif (p[i].startswith("-") or (p[i].startswith("$") and x.ty=="Int")) and not changes(f.c[1],x.n): s=p[i]+""
+    if s=="":
+      b.code+=" mov {p[i]},%rax\n"
+      s=save(&b)
+    inner.push(Local(x.n+"",s+"",x.ty+"",x.a))
+  var outer: [Local]=[]
+  swap(&outer,&b.locals)
+  swap(&b.locals,&inner)
+  return outer
+
+# at: the argument of e each parameter came from (-1: a default).
+fn expand(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int]):
+  var late:[Str]=[]
+  var outer=enter(g,&b,f,p,e,at,&late)
+  let out=b.out+""
+  let br=b.br+""
+  let cont=b.cont+""
+  let sure=b.seen.len
+  let status=b.status
+  b.status=fallible(f)
+  b.out=newlabel(&b)
+  b.deep+=1
+  own_params(g,&b,f)
+  var texts:[Str]=[]
+  var dead:[Str]=[]
+  var moves:[Str]=[]
+  swap(&b.texts,&texts)
+  swap(&b.dead,&dead)
+  swap(&b.moves,&moves)
+  begin_texts(g,&b,f)
+  stmt(g,&b,f.c[1])
+  swap(&b.texts,&texts)
+  swap(&b.dead,&dead)
+  swap(&b.moves,&moves)
+  if not ends(f.c[1]): drop_from(&b,0)
+  if not ends(f.c[1]): b.code+=" xor %eax,%eax\n xor %edx,%edx\n"
+  b.code+="{b.out}:\n"
+  b.status=status
+  forget(&b,sure)
+  b.deep-=1
+  b.out=out
+  b.br=br
+  b.cont=cont
+  swap(&b.locals,&outer)
+  for x in late: kill(&b,x,false)
+  b.inl=true
+
+# Whether e may change the variable called name.
+fn changes(e:N,name:Str)->Bool:
+  if e.k=="assign" or e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not reads_only(e.c[0].n)):
+    if root(e.c[0])==name: return true
+  for x in e.c:
+    if changes(x,name): return true
+  return false
+
+fn root(e:N)->Str:
+  if e.k=="name": return e.n+""
+  if e.k=="field" or e.k=="index": return root(e.c[0])
+  return ""
+
+fn flat_record(g:Info,e:N)->Bool:
+  if e.k!="call" or not (e.c[0].n in g.rec): return false
+  let r=g.items[g.rec[e.c[0].n]]
+  if r.c.len!=e.c.len-1: return false
+  for field in r.c:
+    if field.ty!="Int32" and field.ty!="Int" and field.ty!="Bool" and field.ty!="Byte": return false
+  return true
+
+# A truncated vector of scalar records may reuse the vacated storage.
+fn push_record(g:Info,var b:B,p:Str,e:N):
+  var vals:[Str]=[]
+  for i in 1..e.c.len:
+    let v=argval(g,&b,e.c[i].c[0])
+    vals.push(v)
+  let new=newlabel(&b)
+  let fill=newlabel(&b)
+  b.code+=" mov {p},%rdi\n mov 8(%rdi),%rcx\n cmp 16(%rdi),%rcx\n jae {new}\n mov (%rdi),%rax\n mov (%rax,%rcx,8),%rax\n test %rax,%rax\n jz {new}\n add $1,%rcx\n mov %rcx,8(%rdi)\n jmp {fill}\n{new}:\n"
+  let obj=alloc(&b,vals.len)
+  call(&b,"Vdxpush",[p,obj])
+  b.code+=" mov {obj},%rax\n{fill}:\n"
+  for i in 0..vals.len:
+    b.code+=" mov {vals[i]},%rcx\n mov %rcx,{8*i}(%rax)\n"
+
+fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
+  let v=argval(g,&b,rhs.c[0].c[0])
+  let n=argval(g,&b,rhs.c[1])
+  place(g,&b,lhs,false)
+  b.code+=" mov (%rax),%rax\n"
+  let p=save(&b)
+  call(&b,"Vdxreserve",[p,n])
+  b.code+=" mov {p},%rdi\n mov {n},%rcx\n test %rcx,%rcx\n js .Lbounds\n mov %rcx,8(%rdi)\n mov (%rdi),%rdi\n mov {v},%rax\n rep stosq\n"
+
+# What a call may have changed through its & arguments.
+fn refs(g:Info,var b:B,e:N):
+  for i in 1..e.c.len:
+    if e.c[i].c[0].k=="ref":
+      let p=path(g,b,e.c[i].c[0].c[0],true)
+      kill(&b,p,false)
+      reload(&b,mirrored(b,e.c[i].c[0].c[0]))
+
+fn invoke(g:Info,var b:B,e:N):
+  b.inl=false
+  b.done=""
+  invoke1(g,&b,e)
+  if b.inl:
+    b.inl=false
+    for i in 1..e.c.len:
+      if e.c[i].c[0].k=="ref": reload(&b,mirrored(b,e.c[i].c[0].c[0]))
+    return
+  if b.done!="":
+    let done=b.done+""
+    b.done=""
+    if e.c[0].k=="field": drop_temp(g,&b,e.c[0].c[0],done,true)
+    else: drop_temp(g,&b,e.c[1].c[0],done,true)
+  refs(g,&b,e)
+  let h=e.c[0]
+  if h.k=="field" and not h.t.startswith("<") and not reads_only(h.n):
+    let p=path(g,b,h.c[0],true)
+    # (a list grows or shrinks where it is; reserving a string gives its owner a new one)
+    kill(&b,p,typ(g,b,h.c[0])!="Str")
+    if h.n!="push" and h.n!="pop": reload(&b,mirrored(b,h.c[0]))
+
+# After a call: the texts made for its borrowed parameters.
+fn drop_args(g:Info,var b:B,e:N,p:[Str],at:[Int],f:Int):
+  for i in 0..at.len:
+    if at[i]<0 or i>=p.len: continue
+    if f>=0 and i<g.items[f].c[0].c.len and g.items[f].c[0].c[i].b: continue
+    drop_temp(g,&b,e.c[at[i]].c[0],p[i],true)
+
+fn melt_call(g:Info,var b:B,e:N,l:Str,yes:Bool):
+  var q:[Str]=[]
+  for i in 1..e.c.len:
+    # (a slot of its own: the body is another scope)
+    expr(g,&b,e.c[i].c[0])
+    let v=save(&b)
+    q.push(v)
+  melt(g,&b,b.locals[lookup(b,e.c[0].n)].lam,q,l,yes)
+
+fn invoke1(g:Info,var b:B,e:N):
+  let peek=b.peek
+  b.peek=false
+  let h = e.c[0]
+  let n = h.n
+  let method = h.k=="field"
+  var p:[Str]=[]
+  var at:[Int]=[]
+  var t = ""
+  var indirect = false
+  var dest = ""
+  if method and not h.t.startswith("<"):
+    t = typ(g,b,h.c[0])
+    let recv = argval(g,&b,h.c[0])
+    p.push(recv)
+  elif not method and lookup(b,n)>=0 and b.locals[lookup(b,n)].lam>=0:
+    melt_call(g,&b,e,"",false)
+    return
+  elif method or lookup(b,n)>=0:
+    indirect = true
+    dest = argval(g,&b,h)
+  if method and n=="push" and flat_record(g,e.c[1].c[0]):
+    push_record(g,&b,p[0],e.c[1].c[0])
+    reload(&b,mirrored(b,h.c[0]))
+    return
+  if not method and n=="int" and typ(g,b,e.c[1].c[0])=="Byte":
+    expr(g,&b,e.c[1].c[0])
+    return
+  if method and n=="get" and t.startswith("{{"):
+    find_cell(g,&b,h.c[0],e.c[1].c[0])
+    let l=newlabel(&b)
+    let end=newlabel(&b)
+    b.code+=" test %rax,%rax\n jz {l}\n mov (%rax),%rax\n jmp {end}\n{l}:\n"
+    let sure=b.seen.len
+    expr(g,&b,e.c[2].c[0])
+    forget(&b,sure)
+    b.code+="{end}:\n"
+    return
+  let whole=not method and not indirect and n in g.fun and inlinable(g,b,g.items[g.fun[n]])
+  for i in 1..e.c.len:
+    let a = e.c[i].c[0]
+    if a.k=="typearg": continue
+    if whole and i<=g.items[g.fun[n]].c[0].c.len and own_cell(b,g.items[g.fun[n]].c[0].c[i-1],a):
+      p.push("&")
+      at.push(i)
+      continue
+    if whole and i<=g.items[g.fun[n]].c[0].c.len and e.c[i].n=="" and melts(g,b,g.items[g.fun[n]],g.items[g.fun[n]].c[0].c[i-1],a,e):
+      let k=lam_of(&b,a)
+      p.push("~{k}")
+      at.push(i)
+      continue
+    var next=false
+    if a.k=="name":
+      for j in i+1..e.c.len:
+        if changes(e.c[j],a.n): next=true
+    if not method and (n in g.fun or n in g.rec) and e.c[i].n!="":
+      let ps=g.items[g.fun[n]].c[0].c.len if n in g.fun else g.items[g.rec[n]].c.len
+      let named=("" if i>ps else (g.items[g.fun[n]].c[0].c[i-1].n+"" if n in g.fun else g.items[g.rec[n]].c[i-1].n+""))
+      if named!=e.c[i].n: missed(&b,h,"named argument "+e.c[i].n)
+    var kept=(method and (n=="push" or n=="send")) or (not method and (n in g.rec or n in g.variants))
+    if not method and not indirect and n in g.fun:
+      let ps=g.items[g.fun[n]].c[0]
+      if g.items[g.fun[n]].o!="extern" and i<=ps.c.len and ps.c[i-1].b: kept=true
+    var v=""
+    let cut=not method and not indirect and (n=="int" or n=="float") and cuts(g,b,a)
+    b.peek=cut
+    if kept: v=storeval(g,&b,a)
+    else: v=argval(g,&b,a)
+    if next and not v.startswith("$"):
+      b.code+=" mov {v},%rax\n"
+      v=save(&b)
+    p.push(v)
+    at.push(i)
+  if n=="dxload" or n=="dxstore":
+    if p[1].startswith("$"):
+      let off=val(p[1][1..p[1].len])*8
+      b.code+=" mov {p[0]},%rcx\n"
+      if n=="dxload": b.code+=" mov {off}(%rcx),%rax\n"
+      else: b.code+=" mov {p[2]},%rax\n mov %rax,{off}(%rcx)\n"
+      return
+    b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n"
+    if n=="dxload": b.code+=" mov (%rcx,%rdx,8),%rax\n"
+    else: b.code+=" mov {p[2]},%rax\n mov %rax,(%rcx,%rdx,8)\n"
+    return
+  if n=="dxload1":
+    b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n movzbq (%rcx,%rdx),%rax\n"
+    return
+  if n=="dxctz":
+    b.code+=" mov {p[0]},%rcx\n bsf %rcx,%rax\n"
+    return
+  if n=="dxnew" and p[0].startswith("$") and val(p[0][1..p[0].len])<=128:
+    b.code+=" mov ${val(p[0][1..p[0].len])*8},%edi\n call dxsmall\n"
+    return
+  if n=="dxload4" or n=="dxstore4":
+    b.code+=" mov {p[0]},%rcx\n mov {p[1]},%rdx\n"
+    if n=="dxload4": b.code+=" mov (%rcx,%rdx,4),%eax\n"
+    else: b.code+=" mov {p[2]},%rax\n mov %eax,(%rcx,%rdx,4)\n"
+    return
+  if indirect:
+    b.code += " mov {dest},%r10\n"
+    call(&b,"*(%r10)",p)
+    return
+  if not method and n in g.rec:
+    let rec = g.items[g.rec[n]]
+    let out = alloc(&b,max(1,rec.c.len))
+    for i in 0..rec.c.len:
+      if i<p.len: b.code += " mov {p[i]},%rax\n"
+      elif rec.c[i].c.len>0: expr(g,&b,rec.c[i].c[0])
+      else:
+        missed(&b,h,"missing field "+rec.c[i].n)
+        continue
+      b.code += " mov {out},%rcx\n mov %rax,{8*i}(%rcx)\n"
+    b.code += " mov {out},%rax\n"
+    return
+  if not method and n in g.variants:
+    let out = alloc(&b,2)
+    b.code += " movq ${g.variants[n]},(%rax)\n mov {p[0]},%rcx\n mov %rcx,8(%rax)\n"
+    return
+  if not method and n in g.fun:
+    let f = g.items[g.fun[n]]
+    if f.o=="extern":
+      var abi:[Str]=[]
+      for i in 1..p.len: abi.push(p[i]+"")
+      if f.a: throwing(&b,f.v,abi,f.ret)
+      elif f.ret=="Str": sret(&b,f.v,abi)
+      else:
+        call(&b,f.v,abi)
+        if f.ret=="Bool": b.code += " movzbq %al,%rax\n"
+    else:
+      for i in p.len..f.c[0].c.len:
+        let param = f.c[0].c[i]
+        if param.c.len==0: missed(&b,h,"missing arg")
+        else:
+          let v = argval(g,&b,param.c[0])
+          p.push(v)
+          at.push(-1)
+      if whole: expand(g,&b,f,p,e,at)
+      else: call(&b,"V"+n,p)
+      let inl=b.inl
+      drop_args(g,&b,e,p,at,g.fun[n])
+      b.inl=inl
+    return
+  let x = p[0]+"" if p.len>0 else "$0"
+  let y = p[1]+"" if p.len>1 else "$0"
+  let z = p[2]+"" if p.len>2 else "$0"
+  if method:
+    if t=="Str" and n in ["find","rfind","count","startswith","endswith","is_utf8","lower","upper","replace","strip","lstrip","rstrip"]: b.done=x+""
+    let m=mirrored(b,h.c[0])
+    if n=="push" and m>=0:
+      let slow=newlabel(&b)
+      let done=newlabel(&b)
+      let len=b.locals[m].len+""
+      let data=b.locals[m].data+""
+      b.code+=" mov {x},%rax\n mov {len},%rcx\n cmp 16(%rax),%rcx\n jae {slow}\n mov {data},%rdx\n"
+      if y.startswith("$"): b.code+=" movq {y},(%rdx,%rcx,8)\n"
+      else: b.code+=" mov {y},%rsi\n mov %rsi,(%rdx,%rcx,8)\n"
+      b.code+=" addq $1,{len}\n mov {len},%rcx\n mov %rcx,8(%rax)\n{done}:\n"
+      aside(&b,slow," mov {x},%rdi\n mov {y},%rsi\n call Vdxpush_slow\n mov {x},%rcx\n mov 8(%rcx),%rdx\n mov %rdx,{len}\n mov (%rcx),%rcx\n mov %rcx,{data}\n",done)
+    elif n=="pop" and m>=0:
+      let len=b.locals[m].len+""
+      b.code+=" subq $1,{len}\n js .Lbounds\n mov {len},%rdx\n mov {x},%rcx\n mov %rdx,8(%rcx)\n mov {b.locals[m].data},%rcx\n mov (%rcx,%rdx,8),%rax\n"
+      if not t.startswith("[") or t[1..max(1,t.len-1)] in g.rec: b.code+=" movq $0,(%rcx,%rdx,8)\n"
+    elif n=="push":
+      let slow=newlabel(&b)
+      let done=newlabel(&b)
+      b.code+=" mov {x},%rax\n mov 8(%rax),%rcx\n cmp 16(%rax),%rcx\n jae {slow}\n mov (%rax),%rdx\n"
+      if y.startswith("$"): b.code+=" movq {y},(%rdx,%rcx,8)\n"
+      else: b.code+=" mov {y},%rsi\n mov %rsi,(%rdx,%rcx,8)\n"
+      b.code+=" add $1,%rcx\n mov %rcx,8(%rax)\n{done}:\n"
+      aside(&b,slow," mov {x},%rdi\n mov {y},%rsi\n call Vdxpush_slow\n",done)
+    elif n=="pop":
+      b.code += " mov {x},%rcx\n mov 8(%rcx),%rdx\n sub $1,%rdx\n js .Lbounds\n mov %rdx,8(%rcx)\n mov (%rcx),%rcx\n mov (%rcx,%rdx,8),%rax\n"
+      # (push_record fills the struct a place past the end still points at: not one taken out)
+      if not t.startswith("[") or t[1..max(1,t.len-1)] in g.rec: b.code += " movq $0,(%rcx,%rdx,8)\n"
+    elif n=="truncate":
+      b.code += " mov {x},%rcx\n mov {y},%rax\n cmp %rax,8(%rcx)\n jb .Lbounds\n mov %rax,8(%rcx)\n"
+    elif n=="reserve":
+      if t=="Str":
+        place(g,&b,h.c[0],false)
+        let slot=save(&b)
+        b.code+=" mov (%rax),%rdi\n call dxmutable\n mov {slot},%rcx\n mov %rax,(%rcx)\n mov %rax,%rdi\n mov {y},%rsi\n mov $1,%edx\n call vu_str_reserve_n\n"
+      else: call(&b,"Vdxreserve",p)
+    elif n=="join": call(&b,"Vdxjoin",p)
+    elif n=="sort":
+      if p.len>1 and e.c[1].n!="by" and e.c[1].n!="": missed(&b,h,"sort "+e.c[1].n)
+      var cmp = y+""
+      if p.len==1:
+        cmp = "$.Lstrlt" if t=="[Str]" else "$.Lfloatlt" if t=="[Float]" else "$.Lintlt"
+      call(&b,"Vdxsort",[x,cmp])
+    elif n=="swap":
+      b.code += " mov {x},%rax\n mov {y},%rcx\n mov {z},%rdx\n cmp 8(%rax),%rcx\n jae .Lbounds\n cmp 8(%rax),%rdx\n jae .Lbounds\n mov (%rax),%rax\n lea (%rax,%rcx,8),%rdi\n lea (%rax,%rdx,8),%rsi\n call dxswap\n"
+    elif n=="split" or n=="chars":
+      var only= -1
+      if n=="split" and e.c.len==2 and istext(e.c[1].c[0]) and textbytes(e.c[1].c[0]).len==1: only=int(textbytes(e.c[1].c[0])[0])
+      splitloop(&b,x,y,n=="chars",only)
+    elif n=="startswith" or n=="endswith" or n=="is_utf8":
+      call(&b,"vu_"+n,p)
+      b.code += " movzbq %al,%rax\n"
+    elif n=="find" and istext(e.c[1].c[0]) and textbytes(e.c[1].c[0]).len==1:
+      call(&b,"Vdxfindbyte",[x,"${int(textbytes(e.c[1].c[0])[0])}",z if p.len>2 else "$0"])
+    elif n=="find" and p.len==3: call(&b,"vu_str_find_from",p)
+    elif n=="find" or n=="rfind" or n=="count": call(&b,"vu_str_"+n,p)
+    elif n=="read_le":
+      b.code += " mov {x},%rcx\n mov {y},%rax\n add $8,%rax\n cmp 8(%rcx),%rax\n ja .Lbounds\n mov (%rcx),%rcx\n mov -8(%rcx,%rax),%rax\n"
+    elif n=="replace": sret(&b,"vu_str_replace",p)
+    elif n=="strip" or n=="lstrip" or n=="rstrip":
+      # (of a text that stays: a view, as a slice. A temporary's is a copy, and the temporary goes)
+      let copy=fresh_text(g,b,h.c[0])
+      if not copy and (p.len==1 or istext(e.c[1].c[0])):
+        var set:[Int]=[]
+        let of=textbytes(e.c[1].c[0]) if p.len>1 else " \t\n\r"
+        for i in 0..of.len: set.push(int(of[i]))
+        if p.len==1:
+          set.push(11)
+          set.push(12)
+        let table=bytetable(&b,set)
+        var out=""
+        if peek:
+          b.code+=" call Vdxheader,0\n"
+          out=save(&b)
+        else:
+          b.code+=" mov {x},%rcx\n"
+          give_up(&b,"%rcx")
+          out=alloc(&b,3)
+        call(&b,"Vdxstrip",[x,"${(1 if n!="rstrip" else 0)+(2 if n!="lstrip" else 0)}","$"+table,out])
+        return
+      if not copy:
+        b.code+=" mov {x},%rcx\n"
+        give_up(&b,"%rcx")
+      sret(&b,"vu_strip" if copy else "vu_strip_view",[x,y,flag(n!="rstrip"),flag(n!="lstrip")])
+      if not copy: b.code+=" movq $0,16(%rax)\n"
+    elif n=="read_stdin" and p.len==1: throwing(&b,"vu_os_read_stdin_all_now",p,"Str")
+    elif n=="upper": sret(&b,"vu_case",[x,"$1"])
+    elif n=="lower": sret(&b,"vu_case",[x,"$0"])
+    elif n=="get":
+      call(&b,"Vdxfind",[x,y,flag(t.startswith("{{Str:"))])
+      let l = newlabel(&b)
+      b.code += " test %rax,%rax\n jz {l}\n mov (%rax),%rax\n jmp {l}end\n{l}:\n mov {z},%rax\n{l}end:\n"
+    elif n=="remove" and t.startswith("{{"): call(&b,"Vdxremove",[x,y,flag(t.startswith("{{Str:"))])
+    elif n=="env": sret(&b,"vu_os_env",p)
+    elif n=="clock":
+      call(&b,"vu_os_clock",p)
+      b.code += " movq %xmm0,%rax\n"
+    elif n=="sleep":
+      b.code += " movq {y},%xmm0\n"
+      call(&b,"vu_task_sleep",[x,"$1"])
+    elif n=="run" or n=="output":
+      call(&b,"Vdxflat",[y])
+      let a = save(&b)
+      b.code += " mov {y},%rax\n mov 8(%rax),%rax\n"
+      let size = save(&b)
+      throwing(&b,"vu_os_"+n,[x,a,size],"Str" if n=="output" else "Int")
+    elif n=="exists":
+      call(&b,"vu_fs_exists",p)
+      b.code += " movzbq %al,%rax\n"
+    elif n=="read" or n=="temp_dir": throwing(&b,"vu_fs_"+n,p,"Str")
+    elif n=="mkdir" or n=="remove": throwing(&b,"vu_fs_"+n,p,"~void")
+    elif n=="write":
+      b.code += " mov {z},%rcx\n mov (%rcx),%rax\n"
+      let a = save(&b)
+      b.code += " mov 8(%rcx),%rax\n"
+      let size = save(&b)
+      throwing(&b,"vu_fs_write",[x,y,a,size],"~void")
+    elif n=="send":
+      let a = address(&b,y)
+      call(&b,"vu_chan_send",[x,a,"$1"])
+    elif n=="recv": throwing(&b,"vu_chan_recv",[x,"$0"],"Int")
+    elif n=="close": call(&b,"vu_chan_close",[x,"$1"])
+    else: missed(&b,h,"method "+t)
+    return
+  if n=="swap": call(&b,"dxswap",p)
+  elif n=="chan": call(&b,"vu_chan_new",[x,"$8","$0","$1"])
+  elif n=="Ffi": b.code += " xor %eax,%eax\n"
+  elif n=="print" or n=="write" or n=="eprint":
+    let f = "print_ln" if n=="print" else n+""
+    b.code += " mov {x},%rax\n mov 8(%rax),%rsi\n mov (%rax),%rdi\n call vu_{f}\n"
+    if p.len>0: drop_temp(g,&b,e.c[1].c[0],x,false)
+  elif n=="args": call(&b,"dxargs",[])
+  elif n=="arg":
+    if e.t=="Str" and b.arm: sret(&b,"vu_arg_str",[x,y])
+    elif e.t=="Str":
+      # vu_arg_str takes its default by value
+      let out=alloc(&b,3)
+      b.code+=" sub $32,%rsp\n mov {y},%rax\n"
+      for i in 0..3: b.code+=" mov {8*i}(%rax),%rcx\n mov %rcx,{8*i}(%rsp)\n"
+      b.code+=" mov {out},%rdi\n mov {x},%rsi\n call vu_arg_str\n add $32,%rsp\n mov {out},%rax\n"
+    else: call(&b,"vu_arg",[x,y,"$1"])
+  elif n=="abs" and e.t=="Int": b.code+=" mov {x},%rax\n mov %rax,%rcx\n neg %rcx\n cmovns %rcx,%rax\n"
+  elif n=="abs" and e.t=="Float": b.code+=" mov {x},%rax\n btr $63,%rax\n"
+  elif n=="sqrt": b.code+=" movq {x},%xmm0\n sqrtsd %xmm0,%xmm0\n movq %xmm0,%rax\n"
+  elif n=="exit": call(&b,"exit",p)
+  elif n=="str": call(&b,"dxbytes",p)
+  elif n=="chr": sret(&b,"vu_chr",[x,"$1"])
+  elif n=="int" or n=="float" or n=="byte":
+    let a = typ(g,b,e.c[1].c[0])
+    if a=="Str":
+      # (what isn't a plain number of up to 18 bytes is the runtime's)
+      let far=newlabel(&b)
+      let back=newlabel(&b)
+      if n!="byte":
+        call(&b,"Vdx"+n,p)
+        b.code+=" test %rdx,%rdx\n jnz {far}\n{back}:\n"
+        var cold=""
+        swap(&cold,&b.code)
+        throwing(&b,"vu_parse_"+n,p,"Int")
+        swap(&cold,&b.code)
+        aside(&b,far,cold,back)
+      else: throwing(&b,"vu_parse_"+n,p,"Int")
+      if not cuts(g,b,e.c[1].c[0]): b.done=x+""
+    elif n=="float": b.code += " mov {x},%rax\n cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
+    elif a=="Float": b.code += " movq {x},%xmm0\n cvttsd2siq %xmm0,%rax\n"
+    elif n=="byte": b.code += " mov {x},%rax\n and $255,%eax\n"
+    else: b.code += " mov {x},%rax\n"
+  elif n=="min" or n=="max":
+    if e.t=="Float": missed(&b,h,"Float "+n)
+    let cc = "g" if n=="min" else "l"
+    b.code += " mov {x},%rax\n mov {y},%rcx\n cmp %rcx,%rax\n cmov{cc} %rcx,%rax\n"
+  elif n=="cmp":
+    b.code += " mov {x},%rax\n cmp {y},%rax\n setg %al\n setl %cl\n movzbq %al,%rax\n movzbq %cl,%rcx\n sub %rcx,%rax\n"
+  elif n=="to_json":
+    let desc=descriptor(g,&b,typ(g,b,e.c[1].c[0]))
+    call(&b,"Vdxencode",["$"+desc,x])
+    b.code+=" mov %rax,%rdi\n call Vjson__stringify\n"
+  elif n=="from_json":
+    let desc=descriptor(g,&b,e.c[2].c[0].ty)
+    let l=newlabel(&b)
+    call(&b,"Vjson__parse",[x])
+    b.code+=" test %rdx,%rdx\n jnz {l}\n mov %rax,%rsi\n mov ${desc},%rdi\n call Vdxdecode\n{l}:\n"
+  else: missed(&b,h,"builtin")
+
+
+# The map, a local, in which e looks the variable `key` up; false if there's none.
+fn looked_up(g:Info,b:B,e:N,key:Str,var m:N)->Bool:
+  if e.k=="lambda" or e.k=="spawn": return false
+  var at= -1
+  if e.k=="index" or (e.k=="bin" and e.o=="in"): at=0 if e.k=="index" else 1
+  if at>=0 and e.c[1-at].k=="name" and e.c[1-at].n==key and e.c[at].k=="name" and typ(g,b,e.c[at]).startswith("{{") and lookup(b,e.c[at].n)>=0:
+    m=copy_path(e.c[at])
+    return true
+  if e.k=="call" and e.c[0].k=="field" and e.c[0].n=="get" and e.c.len>1 and e.c[1].c[0].k=="name" and e.c[1].c[0].n==key and e.c[0].c[0].k=="name" and typ(g,b,e.c[0].c[0]).startswith("{{") and lookup(b,e.c[0].c[0].n)>=0:
+    m=copy_path(e.c[0].c[0])
+    return true
+  for x in e.c:
+    if looked_up(g,b,x,key,&m): return true
+  return false
+
+fn loopstmt(g:Info,var b:B,e:N):
+  let br = b.br + ""
+  let cont = b.cont + ""
+  let begin = newlabel(&b)
+  let end = newlabel(&b)
+  let step = newlabel(&b)
+  let depth = b.locals.len
+  let nsafe = b.safe.len
+  let base = b.base
+  b.base = depth
+  # (what's outside the loop is read again on the next pass)
+  var dead:[Str]=[]
+  swap(&b.dead,&dead)
+  var sure = 0
+  b.br = end+""
+  b.cont = step+""
+  if e.k=="while":
+    enter_loop(g,&b,e)
+    b.code += "{begin}:\n"
+    cond(g,&b,e.c[0],end,false)
+    sure=b.sure
+    stmt(g,&b,e.c[1])
+    b.code += "{step}:\n"
+  elif e.k=="range":
+    expr(g,&b,e.c[0])
+    let i=save(&b)
+    expr(g,&b,e.c[1])
+    let hi=save(&b)
+    enter_loop(g,&b,e.c[2])
+    sure=b.seen.len
+    # for i in 0..xs.len where the body leaves xs alone: xs[i] is in bounds
+    if e.c[0].k=="int" and e.c[0].num>=0 and e.c[1].k=="field" and e.c[1].n=="len":
+      let key=path(g,b,e.c[1].c[0],false)
+      if hit(b,key+".len")!="": b.safe.push(key+"|"+i)
+    let limit=local_slot(b,e.c[1])
+    let bounded=e.c[0].k=="int" and e.c[0].num>=0 and limit.startswith("-") and not changes(e.c[2],e.c[1].n) and not changes(e.c[2],e.n)
+    if bounded: b.under.push(i+"|"+limit)
+    b.locals.push(Local(e.n+"",i+"","Int",false))
+    b.code += "{begin}:\n"
+    # for i in a..s.len: if s[i] >= 128: ... does nothing until the first such byte
+    if b.safe.len>nsafe and e.c[2].k=="block" and e.c[2].c.len==1:
+      let x=e.c[2].c[0]
+      if x.k=="if" and not x.b and x.c.len==2 and x.c[0].k=="bin" and x.c[0].o==">=" and x.c[0].c[1].num==128:
+        let at=x.c[0].c[0]
+        if at.k=="index" and at.c[1].k=="name" and at.c[1].n==e.n and typ(g,b,at.c[0])=="Str" and path(g,b,at.c[0],false)==path(g,b,e.c[1].c[0],false):
+          let str=argval(g,&b,at.c[0])
+          b.code+=" mov {str},%rdi\n mov {i},%rsi\n call dxwide\n mov %rax,{i}\n"
+    b.code += " mov {i},%rax\n cmp {hi},%rax\n jge {end}\n"
+    stmt(g,&b,e.c[2])
+    if bounded: b.under.pop()
+    b.code += "{step}:\n incq {i}\n"
+  else:
+    # (what's looped over can't change until the loop ends)
+    b.view=true
+    var p = constlist(g,&b,e.c[0]) if e.c[0].k=="list" else ""
+    if p=="": p = argval(g,&b,e.c[0])
+    b.view=false
+    let t = typ(g,b,e.c[0])
+    enter_loop(g,&b,e.c[1])
+    sure=b.seen.len
+    if not b.leak and fresh(g,e.c[0]) and p.startswith("-") and owning(g,t) and t.find("?")<0:
+      b.locals.push(Local("",p+"",t+"",false))
+      let at=b.locals.len-1
+      b.locals[at].drop=t+""
+      b.base=b.locals.len
+    let i = tmp(&b)
+    let n = tmp(&b)
+    let data = tmp(&b)
+    b.code += " mov {p},%rcx\n mov 8(%rcx),%rax\n mov %rax,{n}\n mov (%rcx),%rax\n mov %rax,{data}\n movq $0,{i}\n{begin}:\n mov {i},%rax\n cmp {n},%rax\n jae {end}\n mov {data},%rcx\n"
+    if t.startswith("{{"):
+      let j = t.find(": ")
+      b.code += " shl $5,%rax\n add %rax,%rcx\n mov (%rcx),%rax\n"
+      if e.m!="":
+        let kv = save(&b)
+        b.code += " mov 8(%rcx),%rax\n"
+        let item = bind(&b,e.m,t[j+2..t.len-1],false)
+        b.locals.push(Local(e.n+"",kv+"",t[1..j]+"",false))
+      else:
+        let key = bind(&b,e.n,t[1..j],false)
+    else:
+      b.code += " mov (%rcx,%rax,8),%rax\n"
+      let item = bind(&b,e.n,t[1..t.len-1] if t.len>1 else "Str",false)
+      if t=="[Str]" or t=="[Int]":
+        var m=copy_path(e.c[0])
+        if looked_up(g,b,e.c[1],e.n,&m):
+          let map=argval(g,&b,m)
+          let far=newlabel(&b)
+          let back=newlabel(&b)
+          b.code+=" mov {map},%rcx\n cmpq $65536,16(%rcx)\n jae {far}\n{back}:\n"
+          aside(&b,far," mov {map},%rdi\n mov {i},%rax\n mov {data},%rsi\n lea (%rsi,%rax,8),%rsi\n mov {n},%rdx\n sub %rax,%rdx\n call {"Vdxahead" if t=="[Str]" else "Vdxaheadi"}\n",back)
+    stmt(g,&b,e.c[1])
+    b.code += "{step}:\n incq {i}\n"
+  b.code += " jmp {begin}\n{end}:\n"
+  forget(&b,sure)
+  while b.safe.len>nsafe: b.safe.pop()
+  if b.locals.len>depth and b.locals[depth].name=="" and b.locals[depth].drop!="":
+    let t=b.locals[depth].drop+""
+    let slot=b.locals[depth].slot+""
+    dropvalue(&b,t,slot)
+  b.base = base
+  swap(&b.dead,&dead)
+  scope(&b,depth)
+  b.br = br
+  b.cont = cont
+
+fn arms(g:Info,var b:B,e:N):
+  let end = newlabel(&b)
+  let choice = e.k=="select"
+  let depth = b.locals.len
+  var sel = ""
+  var cells:[Str]=[]
+  if choice:
+    sel=alloc(&b,e.c.len*4)
+    for i in 0..e.c.len:
+      let a = e.c[i]
+      let v = tmp(&b)
+      cells.push(v+"")
+      expr(g,&b,a.c[0].c[0].c[0])
+      let kind = 0 if a.o=="recv" else 2
+      b.code += " mov {sel},%rcx\n movq ${kind},{i*32}(%rcx)\n mov %rax,{i*32+8}(%rcx)\n lea {v},%rax\n mov %rax,{i*32+16}(%rcx)\n"
+    call(&b,"vu_select",[sel,"$"+strint(e.c.len),"$0","$1"])
+  else: expr(g,&b,e.c[0])
+  # an enum: its variant's number read once (and enough tests of it make a jump table: regalloc.vu)
+  var value=""
+  var tag0=""
+  if not choice:
+    for i in 1..e.c.len:
+      if e.c[i].n in g.variants and e.c[i].n!="ok" and e.c[i].n!="err" and e.c[i].n!="_" and tag0=="":
+        value=save(&b)
+        b.code+=" mov (%rax),%rax\n"
+        tag0=save(&b)
+  let sure=b.seen.len
+  for i in 0..e.c.len:
+    if not choice and i==0: continue
+    let a = e.c[i]
+    let skip = newlabel(&b)
+    if choice:
+      b.code += " cmp ${i},%eax\n jne {skip}\n"
+      if a.n!="": b.locals.push(Local(a.n+"",cells[i]+"","",false))
+    elif a.n=="ok" or a.n=="err":
+      if a.n=="ok": b.code += " test %rdx,%rdx\n jnz {skip}\n"
+      else: b.code += " test %rdx,%rdx\n jz {skip}\n mov %rdx,%rax\n"
+      let item = bind(&b,a.ns,"",false)
+    elif a.n!="_":
+      if not (a.n in g.variants): missed(&b,e,"match arm")
+      let tag = g.variants.get(a.n,-1)
+      b.code += " cmpq ${tag},{tag0}\n jne {skip}\n"
+      if a.a:
+        b.code += " mov {value},%rax\n mov 8(%rax),%rax\n"
+        let item = bind(&b,a.ns,"",false)
+    stmt(g,&b,a.c[a.c.len-1])
+    forget(&b,sure)
+    scope(&b,depth)
+    b.code += " jmp {end}\n{skip}:\n"
+  b.code += "{end}:\n"
+
+fn strint(i:Int)->Str: return "{i}"
+
+fn stmt(g:Info,var b:B,e:N):
+  if b.texts.len>0:
+    var moves:[Str]=[]
+    if e.k in ["exprstmt","let","assign","return"]:
+      for name in b.texts:
+        let at=lookup(b,name)
+        if at<0 or b.locals[at].ref or count_uses(e,name)!=1: continue
+        if e.k=="return" or name in b.dead: moves.push(name+"")
+    swap(&b.moves,&moves)
+  stmt1(g,&b,e)
+
+fn stmt1(g:Info,var b:B,e:N):
+  let k = e.k
+  let depth = b.locals.len
+  if k=="block":
+    var outer:[Str]=[]
+    for name in b.dead: outer.push(name+"")
+    var last:{Str:Int}={}
+    var made:{Str:Int}={}
+    if b.texts.len>0:
+      for i in 0..e.c.len:
+        note_uses(e.c[i],b.texts,i,&last)
+        if e.c[i].k=="let" and not (e.c[i].n in made): made[e.c[i].n]=i
+    for i in 0..e.c.len:
+      let x=e.c[i]
+      if b.texts.len>0:
+        var dead:[Str]=[]
+        for name in b.texts:
+          # (declared in this block, by this statement or one before, or dead after the block)
+          if last.get(name,-1)>i: continue
+          if name in outer or made.get(name,e.c.len)<=i: dead.push(name+"")
+        swap(&b.dead,&dead)
+      if x.k=="let" and not x.a and x.c[0].k=="list":
+        var taken=false
+        for j in i+1..e.c.len:
+          if escapes(g,e.c[j],x.n) or changes(e.c[j],x.n): taken=true
+        let c=constlist(g,&b,x.c[0]) if not taken else ""
+        if c!="":
+          let t=typ(g,b,x.c[0])
+          b.code+=" mov {c},%rax\n"
+          let s=bind(&b,x.n,t,false)
+          continue
+      # let of a struct of plain values is a copy: made when what it's read from changes later on
+      if x.k=="let" and is_place(b,x.c[0]) and plain(g,typ(g,b,x.c[0])):
+        let from=root(x.c[0])
+        for j in i+1..e.c.len:
+          if from=="" or changes(e.c[j],from) or changes(e.c[j],x.n):
+            b.copied=true
+            break
+      if x.k=="let" and x.a and istext(x.c[0]):
+        for j in i+1..e.c.len:
+          if appended(e.c[j],x.n):
+            b.grows=true
+            break
+      stmt(g,&b,x)
+      if x.k=="let" and x.a and typ(g,b,x.c[0]).startswith("[") and typ(g,b,x.c[0]).endswith("]"):
+        var often=false
+        for j in i+1..e.c.len:
+          if resized(e.c[j],x.n,false): often=true
+          if held(e.c[j],x.n):
+            often=false
+            break
+        let at=b.locals.len-1
+        if often and b.locals[at].name==x.n and not b.locals[at].ref:
+          b.locals[at].len=tmp(&b)
+          b.locals[at].data=tmp(&b)
+          reload(&b,at)
+      b.copied=false
+      b.grows=false
+      # (what main holds outside its loops lives until the process ends)
+      if x.k!="let" or b.leak or (b.func=="main" and b.deep==0 and b.br==""): continue
+      let t=typ(g,b,x.c[0])
+      if t=="Str":
+        # (a view of something else is marked shared: only a new text, or a variable that may hold one)
+        if x.a or fresh_text(g,b,x.c[0]):
+          let at=b.locals.len-1
+          b.locals[at].drop="Str"
+        continue
+      if not owning(g,t) or t.find("?")>=0 or not fresh(g,x.c[0]): continue
+      var kept=false
+      for j in i+1..e.c.len:
+        if escapes(g,e.c[j],x.n):
+          kept=true
+          break
+      if not kept:
+        let at=b.locals.len-1
+        b.locals[at].drop=t+""
+    swap(&b.dead,&outer)
+    if not ends(e): drop_from(&b,depth)
+    scope(&b,depth)
+  elif k=="let":
+    b.view=not e.a
+    let grows=b.grows
+    b.grows=false
+    if grows:
+      let s=textbytes(e.c[0])
+      b.code+=" mov ${(s.len+31)/16*16},%edi\n call dxstrnew\n"
+      if s.len>0:
+        let p=save(&b)
+        cat(g,&b,p,e.c[0])
+        b.code+=" mov {p},%rax\n"
+    else: expr(g,&b,e.c[0])
+    b.view=false
+    let t = typ(g,b,e.c[0])
+    if grows: pass_text()
+    elif e.a and t=="Str":
+      # (a text just made is this variable's already)
+      if not fresh_text(g,b,e.c[0]): b.code += " mov %rax,%rdi\n call dxdup\n"
+    elif t=="Str" or t=="Str?" or e.a or b.copied: keep_value(g,&b,e.c[0])
+    # (let n = xs.len: the slot that is known under xs.len)
+    let known=hit(b,path(g,b,e.c[0],false)) if not e.a and e.c[0].k=="field" and e.c[0].n=="len" else ""
+    if known!="": b.locals.push(Local(e.n+"",known+"",t+"",false))
+    else:
+      let s=bind(&b,e.n,t,false)
+    if not is_place(b,e.c[0]):
+      let at=b.locals.len-1
+      b.locals[at].mine=true
+  elif k=="exprstmt": expr(g,&b,e.c[0])
+  elif k=="fail":
+    expr(g,&b,e.c[0])
+    b.code += " mov %rax,%rdx\n xor %eax,%eax\n" + leave(b)
+  elif k=="return":
+    if e.c.len>0:
+      expr(g,&b,e.c[0])
+      let at=lookup(b,e.c[0].n) if e.c[0].k=="name" else -1
+      if at<0 or not b.locals[at].mine: keep_value(g,&b,e.c[0])
+      if e.c[0].k=="name" and e.c[0].t.endswith("?"): b.code+=" xor %edx,%edx\n test %rax,%rax\n sete %dl\n"
+      elif b.status and e.c[0].k!="nil" and not e.c[0].t.endswith("?"): b.code += " xor %edx,%edx\n"
+    elif b.status: b.code += " xor %eax,%eax\n xor %edx,%edx\n"
+    else: b.code += " xor %eax,%eax\n"
+    if any_drop(b):
+      let val=save(&b)
+      let status=tmp(&b)
+      b.code+=" mov %rdx,{status}\n"
+      # (a local returned as it is goes to the caller)
+      let own=lookup(b,e.c[0].n) if e.c.len>0 and e.c[0].k=="name" else -1
+      drop_but(&b,0,own)
+      b.code+=" mov {val},%rax\n mov {status},%rdx\n"
+    b.code += leave(b)
+  elif k=="break":
+    let base=b.base
+    drop_from(&b,base)
+    b.code += " jmp "+b.br+"\n"
+  elif k=="continue":
+    let base=b.base
+    drop_from(&b,base)
+    b.code += " jmp "+b.cont+"\n"
+  elif k=="if" and one_target(g,&b,e): return
+  elif k=="if" and counted(g,&b,e): return
+  elif k=="if":
+    let no = newlabel(&b)
+    let end = newlabel(&b)
+    if e.b:
+      expr(g,&b,e.c[0])
+      if e.c[0].k=="field" or e.c[0].k=="index" or (e.c[0].k=="name" and lookup(b,e.c[0].n)>=0):
+        # a stored optional: nil is a null pointer, so numbers can't be told from it
+        let t=typ(g,b,e.c[0])
+        if t in ["Int?","Bool?","Byte?","Float?","Int32?"]: missed(&b,e,"stored "+t)
+        b.code+=" xor %edx,%edx\n test %rax,%rax\n sete %dl\n"
+      b.code += " test %rdx,%rdx\n jnz {no}\n"
+      b.sure=b.seen.len
+      let v = bind(&b,e.n,"",false)
+    else: cond(g,&b,e.c[0],no,false)
+    let sure=b.sure
+    stmt(g,&b,e.c[1])
+    forget(&b,sure)
+    scope(&b,depth)
+    if e.c.len>2:
+      b.code += " jmp {end}\n{no}:\n"
+      stmt(g,&b,e.c[2])
+      forget(&b,sure)
+      b.code += "{end}:\n"
+    else: b.code += "{no}:\n"
+  elif k=="while" or k=="range" or k=="each": loopstmt(g,&b,e)
+  elif k=="match" or k=="select": arms(g,&b,e)
+  elif k=="assign":
+    var old=""
+    let lhs=e.c[0]
+    let t=typ(g,b,lhs) if e.o=="=" else ""
+    if t!="" and not b.leak and not in_place(e) and owning(g,t) and t.find("?")<0:
+      let at=lookup(b,lhs.n) if lhs.k=="name" else -1
+      # (a local that may have been moved out of still holds the old pointer)
+      if lhs.k=="field" or (lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("[")) or (at>=0 and (b.locals[at].ref or b.locals[at].drop!="")):
+        expr(g,&b,lhs)
+        old=save(&b)
+    b.stored=""
+    b.cell=""
+    assign(g,&b,e)
+    let at=b.cell+""
+    b.cell=""
+    let stored=b.stored+""
+    b.stored=""
+    if old!="": dropvalue(&b,t,old)
+    let p=path(g,b,e.c[0],true)
+    kill(&b,p,false)
+    reload(&b,mirrored(b,e.c[0]))
+    if at!="":
+      let name=cell(g,b,e.c[0].c[0],e.c[0].c[1])
+      if name!="": b.seen.push(seen(name,at))
+    # what was stored is what the place holds now
+    if stored!="":
+      let now=path(g,b,e.c[0],false)
+      # (xs[xs[0]] = v may change which place its own path names)
+      if now!="" and now.count("[")<=1: b.seen.push(seen(now,stored))
+  elif k=="spawn": closure(g,&b,e)
+  else: missed(&b,e,"stmt")
+
+fn pass_text(): return
+
+# Whether e pushes to the list `name` or pops from it, in a loop.
+fn resized(e:N,name:Str,loop:Bool)->Bool:
+  if loop and e.k=="call" and e.c[0].k=="field" and (e.c[0].n=="push" or e.c[0].n=="pop") and e.c[0].c[0].k=="name" and e.c[0].c[0].n==name: return true
+  let inside=loop or e.k=="while" or e.k=="range" or e.k=="each"
+  for x in e.c:
+    if resized(x,name,inside): return true
+  return false
+
+# Whether a closure in e may change `name`.
+fn held(e:N,name:Str)->Bool:
+  if e.k=="lambda" or e.k=="spawn": return changes(e,name)
+  for x in e.c:
+    if held(x,name): return true
+  return false
+
+
+# Whether e has name += ... in it.
+fn appended(e:N,name:Str)->Bool:
+  if e.k=="assign" and e.o=="+=" and e.c[0].k=="name" and e.c[0].n==name: return true
+  for x in e.c:
+    if appended(x,name): return true
+  return false
+
+# x.f = [v] * n fills the list x.f already has
+fn in_place(e:N)->Bool:
+  let rhs=e.c[1]
+  return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
+
+fn assign(g:Info,var b:B,e:N):
+    let lhs = e.c[0]
+    let rhs = e.c[1]
+    let t = typ(g,b,lhs)
+    if in_place(e):
+      repeat_into(g,&b,lhs,rhs)
+      return
+    if lhs.k=="name":
+      let at=lookup(b,lhs.n)
+      let slot=b.locals[at].slot+"" if at>=0 and not b.locals[at].ref else ""
+      if slot!="" and (e.o=="=" or ((e.o=="+=" or e.o=="-=") and t=="Int")):
+        let v=scalar(g,b,rhs)
+        if v.startswith("$") and e.o!="=":
+          let ins="addq" if e.o=="+=" else "subq"
+          b.code+=" {ins} {v},{slot}\n"
+        else:
+          if e.o!="=" or not given(g,&b,rhs):
+            expr(g,&b,rhs)
+            if e.o=="=": keep_value(g,&b,rhs)
+          let ins="mov" if e.o=="=" else "add" if e.o=="+=" else "sub"
+          b.code+=" {ins} %rax,{slot}\n"
+        return
+      # (a local changed where it is: taking its address would keep it in memory)
+      if slot.startswith("-") and e.o!="=" and not changes(rhs,lhs.n):
+        if t=="Str" and e.o=="+=":
+          let l=newlabel(&b)
+          let own=newlabel(&b)
+          b.code+=" mov {slot},%rax\n cmpq $0,16(%rax)\n jle {own}\n{l}:\n"
+          aside(&b,own," mov {slot},%rdi\n call dxmutable\n mov %rax,{slot}\n",l)
+          if uses(rhs,lhs.n):
+            let part=alloc(&b,3)
+            cat(g,&b,part,rhs)
+            call(&b,"dxcat",[slot,part])
+          else: cat_all(g,&b,slot,rhs)
+          return
+        if t=="Int" or t=="Float":
+          let y=argval(g,&b,rhs)
+          binary(&b,e,e.o[0..e.o.len-1],t,t,slot,y)
+          b.code+=" mov %rax,{slot}\n"
+          return
+    if lhs.k=="field" and (e.o=="=" or (t=="Int" and e.o in ["+=","-="])):
+      let owner=typ(g,b,lhs.c[0])
+      let off=g.fields.get(owner+"."+lhs.n,-1)
+      if off>=0:
+        let v=storeval(g,&b,rhs)
+        if e.o!="=":
+          let old=argval(g,&b,lhs)
+          let op="add" if e.o=="+=" else "sub"
+          b.code+=" mov {old},%rax\n {op} {v},%rax\n"
+          b.stored=save(&b)
+        elif v.startswith("$") and not v.startswith("$."): b.stored=v+""
+        else:
+          b.code+=" mov {v},%rax\n"
+          b.stored=save(&b)
+        expr(g,&b,lhs.c[0])
+        if v.startswith("$") and e.o=="=": b.code+=" movq {v},{off*8}(%rax)\n"
+        else: b.code+=" mov {b.stored},%rcx\n movq %rcx,{off*8}(%rax)\n"
+        return
+    if e.o=="=":
+      let v = storeval(g,&b,rhs)
+      if lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("["):
+        element(g,&b,lhs)
+        b.code+=" mov {v},%rdx\n mov %rdx,(%rcx,%rax,8)\n"
+        b.stored=tmp(&b)
+        b.code+=" mov %rdx,{b.stored}\n"
+        return
+      place(g,&b,lhs,true)
+      if lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("{{"): b.cell=save(&b)
+      b.code += " mov {v},%rcx\n mov %rcx,(%rax)\n"
+      b.stored=tmp(&b)
+      b.code += " mov %rcx,{b.stored}\n"
+    else:
+      place(g,&b,lhs,true)
+      let addr = save(&b)
+      if lhs.k=="index" and typ(g,b,lhs.c[0]).startswith("{{"): b.cell=addr+""
+      b.code += " mov (%rax),%rax\n"
+      let x = save(&b)
+      if t=="Str" and e.o=="+=":
+        let l = newlabel(&b)
+        let own = newlabel(&b)
+        b.code += " cmpq $0,16(%rax)\n jle {own}\n{l}:\n"
+        aside(&b,own," mov {x},%rdi\n call dxmutable\n mov {addr},%rcx\n mov %rax,(%rcx)\n mov %rax,{x}\n",l)
+        if uses(rhs,root(lhs)):
+          let part=alloc(&b,3)
+          cat(g,&b,part,rhs)
+          call(&b,"dxcat",[x,part])
+        else: cat_all(g,&b,x,rhs)
+      else:
+        let y = argval(g,&b,rhs)
+        if t.startswith("["): call(&b,"Vdxappend",[x,y])
+        else:
+          binary(&b,e,e.o[0..e.o.len-1],t,t,x,y)
+          b.code += " mov {addr},%rcx\n mov %rax,(%rcx)\n"
+
+fn params(var b:B,p:N):
+  for i in 0..p.c.len:
+    let x = p.c[i]
+    if i<6: b.code += " mov "+reg(i)+",%rax\n"
+    else: b.code += " mov {16+8*(i-6)}(%rbp),%rax\n"
+    let slot = bind(&b,x.n,x.ty,x.a)
+
+# A function that's written but has no registers yet. That takes most of the time and needs nothing of
+# the other functions, so it's done on every core (main).
+type Job:
+  code, label, aux, data: Str
+  arm, status: Bool
+
+fn job(b:B,label:Str)->Job:
+  return Job(b.code+" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"+b.cold,label+"",b.aux+"",b.data+"",b.arm,b.status)
+
+fn finish(j:Job)->Str:
+  let r=regalloc.run(j.code,".L"+j.label.replace(".",""),j.arm,j.status)
+  return ".text\n.balign 16\n{j.label}:\n push %rbp\n mov %rsp,%rbp\n sub ${r.frame},%rsp\n"+r.code+j.aux+".data\n"+j.data+r.data
+
+fn body(b:B,label:Str)->Str:
+  return finish(job(b,label))
+
+fn uses(e:N,name:Str)->Bool:
+  if e.k=="name" and e.n==name: return true
+  for x in e.c:
+    if uses(x,name): return true
+  return false
+
+fn closure(g:Info,var b:B,e:N):
+  let task = e.k=="spawn"
+  let label = newlabel(&b)
+  var sub = B()
+  sub.func=b.func+""
+  sub.leak=b.leak
+  sub.arm=b.arm
+  swap(&sub.lits,&b.lits)
+  let out = alloc(&b,b.locals.len+1)
+  b.code += " movq ${label},(%rax)\n"
+  sub.code += " mov %rdi,%r10\n" if task else ""
+  for i in 0..b.locals.len:
+    let name = b.locals[i].name+""
+    if not uses(e,name) or lookup(b,name)!=i: continue
+    let slot = b.locals[i].slot+""
+    b.code += " mov {slot},%rcx\n"
+    if b.locals[i].ref: b.code += " mov (%rcx),%rcx\n"
+    if task and b.locals[i].ty=="Str": give_up(&b,"%rcx")
+    b.code += " mov %rcx,{8*i+8}(%rax)\n"
+    sub.code += " mov {8*i+8}(%r10),%rax\n"
+    let s = bind(&sub,name,b.locals[i].ty,false)
+  sub.id=b.id
+  if task: expr(g,&sub,e.c[0])
+  else:
+    params(&sub,e.c[0])
+    expr(g,&sub,e.c[1])
+    sub.code += " xor %edx,%edx\n leave\n ret\n"
+  b.id=sub.id
+  swap(&sub.lits,&b.lits)
+  b.aux += body(sub,label)
+  # (C starts a task: arm64.vu sets up the thread's register first)
+  if task and b.arm: b.aux += ".text\n{label}t:\n dxthread {label}\n"
+  for key,v in sub.errors: b.errors[key]=v
+  for key,v in sub.drops: b.drops[key]=v
+  if task: call(&b,"vu_task_spawn",["$"+label+("t" if b.arm else ""),out,"$1"])
+  else: b.code += " mov {out},%rax\n"
+
+# Runtime thunks and the process-lifetime, per-thread bump allocator.
+# emit.vu writes GNU as syntax directly. The standard Vu runtime and the
+# program's handwritten FFI use the platform ABI.
+fn prelude(arm:Bool,mac:Bool):
+  print(".section .tbss,\"awT\",@nobits")
+  print(".balign 8")
+  print("dxptr: .quad 0")
+  print("dxend: .quad 0")
+  print("dxdepth: .quad 0")
+  print("dxbase: .quad 0")
+  print("dxextra: .quad 0")
+  print("dxsavep: .quad 0")
+  print("dxsavee: .quad 0")
+  print("dxsize: .quad 0")
+  print("dxpeeks: .zero 56")
+  print("dxbinp: .quad 0")
+  print("dxbins: .zero 1200")
+  print("dxsbins: .zero 528")
+  print("dxrbins: .zero 1200")
+  print(".bss")
+  # (a locked add across two cache lines stops every core)
+  print(".balign 64")
+  print("dxlow: .zero 8")
+  print("dxnext: .zero 8")
+  print("dxhigh: .zero 8")
+  print("dxkey: .zero 16")
+  print(".data")
+  print(".balign 8")
+  print("dxmix: .quad -7046029254386353131")
+  print("dxpow10: .double 1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,1e13,1e14,1e15")
+  print(".text")
+  # dxalloc(count, size): zeroed storage. Sizes up to 1024 bytes and powers of two up to 256 KiB
+  # come from the thread's free lists first, then from its bump chunk; larger ones from calloc.
+  # dxsmall(bytes): the same for a multiple of 8 up to 1024
+  print(".balign 16")
+  print("dxsmall:")
+  print(" mov %fs:dxbinp@tpoff,%rdx")
+  print(" test %rdx,%rdx")
+  print(" jz 1f")
+  print(" mov (%rdx,%rdi),%rax")
+  print(" test %rax,%rax")
+  print(" jnz 3f")
+  print(" mov %fs:dxptr@tpoff,%rax")
+  print(" add %rax,%rdi")
+  print(" cmp %fs:dxend@tpoff,%rdi")
+  print(" ja 4f")
+  print(" mov %rdi,%fs:dxptr@tpoff")
+  print(" ret")
+  print("4:")
+  print(" sub %rax,%rdi")
+  print(" jmp 1f")
+  print("dxalloc:")
+  print(" imul %rsi,%rdi")
+  print(" jo .Lbounds")
+  print(" test %rdi,%rdi")
+  print(" js .Lbounds")
+  print(" add $7,%rdi")
+  print(" jo .Lbounds")
+  print(" and $-8,%rdi")
+  print(" mov %fs:dxbinp@tpoff,%rdx")
+  print(" test %rdx,%rdx")
+  print(" jz 1f")
+  print(" cmp $1024,%rdi")
+  print(" ja 4f")
+  print(" mov (%rdx,%rdi),%rax")
+  print(" test %rax,%rax")
+  print(" jnz 3f")
+  print("1:")
+  print(" mov %fs:dxptr@tpoff,%rax")
+  print(" lea (%rax,%rdi),%rdx")
+  print(" cmp %fs:dxend@tpoff,%rdx")
+  print(" ja 2f")
+  print(" mov %rdx,%fs:dxptr@tpoff")
+  print(" ret")
+  print("2:")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" jne dxchunk")
+  print(" cmp $262144,%rdi")
+  print(" ja 5f")
+  print(" call dxgrow")
+  print(" jmp 1b")
+  print("3:")
+  print(" mov (%rax),%rcx")
+  print(" mov %rcx,(%rdx,%rdi)")
+  print(" lea (%rax,%rdi),%rcx")
+  print(" and $24,%rdi")
+  print(" jz 32f")
+  print("31:")
+  print(" sub $8,%rcx")
+  print(" movq $0,(%rcx)")
+  print(" sub $8,%rdi")
+  print(" jnz 31b")
+  print("32:")
+  print(" cmp %rax,%rcx")
+  print(" je 34f")
+  print("33:")
+  print(" sub $32,%rcx")
+  print(" movq $0,(%rcx)")
+  print(" movq $0,8(%rcx)")
+  print(" movq $0,16(%rcx)")
+  print(" movq $0,24(%rcx)")
+  print(" cmp %rax,%rcx")
+  print(" jne 33b")
+  print("34:")
+  print(" ret")
+  print("4:")
+  print(" cmp $262144,%rdi")
+  print(" ja 5f")
+  print(" lea -1(%rdi),%rcx")
+  print(" test %rcx,%rdi")
+  print(" jnz 1b")
+  print(" bsr %rdi,%rcx")
+  print(" mov 1024(%rdx,%rcx,8),%rax")
+  print(" test %rax,%rax")
+  print(" jz 1b")
+  print(" mov (%rax),%rsi")
+  print(" mov %rsi,1024(%rdx,%rcx,8)")
+  print(" mov %rdi,%rdx")
+  print(" mov %rax,%rdi")
+  print(" xor %esi,%esi")
+  print(" jmp memset")
+  print("5:")
+  print(" mov $1,%esi")
+  print(" sub $8,%rsp")
+  print(" call __real_calloc")
+  print(" add $8,%rsp")
+  print(" test %rax,%rax")
+  print(" jz .Lbounds")
+  print(" ret")
+  # a new bump chunk of the shared reservation: 64 KiB for a thread's first, doubling to 2 MiB.
+  # Those of 2 MiB are aligned and asked for as one large page: one fault, one address translation.
+  print("dxgrow:")
+  print(" push %rdi")
+  print(" mov %fs:0,%rax")
+  print(" lea dxbins@tpoff(%rax),%rax")
+  print(" mov %rax,%fs:dxbinp@tpoff")
+  print(" mov %fs:dxsize@tpoff,%rsi")
+  print(" add %rsi,%rsi")
+  print(" mov $65536,%eax")
+  print(" cmp %rax,%rsi")
+  print(" cmovb %rax,%rsi")
+  print(" mov $2097152,%eax")
+  print(" cmp %rax,%rsi")
+  print(" cmova %rax,%rsi")
+  print(" mov %rsi,%fs:dxsize@tpoff")
+  print(" mov $524288,%eax")
+  print(" cmp %rdi,%rsi")
+  print(" cmovb %rax,%rsi")
+  print(" mov %rsi,%rdi")
+  print(" cmp $2097152,%rsi")
+  print(" jne 1f")
+  print(" add %rdi,%rdi")
+  print("1:")
+  print(" lock xadd %rdi,dxnext(%rip)")
+  print(" cmp $2097152,%rsi")
+  print(" jne 1f")
+  print(" add $2097151,%rdi")
+  print(" and $-2097152,%rdi")
+  print("1:")
+  print(" lea (%rdi,%rsi),%rax")
+  print(" cmp dxhigh(%rip),%rax")
+  print(" ja .Lbounds")
+  print(" mov %rdi,%fs:dxptr@tpoff")
+  print(" mov %rax,%fs:dxend@tpoff")
+  if not mac:
+    # MADV_POPULATE_WRITE: one call instead of a fault a page (an older kernel refuses, and faults)
+    print(" cmp $2097152,%rsi")
+    print(" jne 1f")
+    print(" push %rdi")
+    print(" push %rsi")
+    print(" mov $14,%edx")
+    print(" call madvise")
+    print(" pop %rsi")
+    print(" pop %rdi")
+    print("1:")
+    print(" mov $23,%edx")
+    print(" call madvise")
+  print(" pop %rdi")
+  print(" ret")
+  # the address space every thread's chunks come from; pages are only used once touched
+  print("dxinit:")
+  print(" push %rbx")
+  print(" mov $1,%ebx")
+  print(" shl $36,%rbx")
+  print("1:")
+  print(" xor %edi,%edi")
+  print(" mov %rbx,%rsi")
+  print(" mov $3,%edx")
+  # (private, anonymous, no swap set aside)
+  print(" mov ${4162 if mac else 16418},%ecx")
+  print(" mov $-1,%r8")
+  print(" xor %r9d,%r9d")
+  print(" call mmap")
+  print(" cmp $-1,%rax")
+  print(" jne 2f")
+  print(" shr $1,%rbx")
+  print(" cmp $67108864,%rbx")
+  print(" jb .Lbounds")
+  print(" jmp 1b")
+  print("2:")
+  print(" mov %rax,dxlow(%rip)")
+  print(" mov %rax,dxnext(%rip)")
+  print(" add %rbx,%rax")
+  print(" mov %rax,dxhigh(%rip)")
+  if not mac:
+    # MADV_DONTDUMP: a crash report written through a pipe would otherwise hold all 64 GB, as zeros
+    print(" mov dxlow(%rip),%rdi")
+    print(" mov %rbx,%rsi")
+    print(" mov $16,%edx")
+    print(" call madvise")
+  print(" mov $dxkey,%edi")
+  print(" mov $16,%esi")
+  print(" xor %edx,%edx")
+  print(" call "+("getentropy" if mac else "getrandom"))
+  print(" orq $1,dxkey(%rip)")
+  print(" orq $1,dxkey+8(%rip)")
+  print(" pop %rbx")
+  print(" ret")
+  # dxfree(storage, bytes): storage a container grew out of. Nothing can still point into it: Vu
+  # doesn't let a list or map change while a view of it lives.
+  print("Vdxfree:")
+  print(" test %rsi,%rsi")
+  print(" jz 9f")
+  print(" mov %fs:dxbinp@tpoff,%rdx")
+  print(" test %rdx,%rdx")
+  print(" jz 9f")
+  print(" cmp $1024,%rsi")
+  print(" ja 1f")
+  print(" mov (%rdx,%rsi),%rcx")
+  print(" mov %rcx,(%rdi)")
+  print(" mov %rdi,(%rdx,%rsi)")
+  print(" ret")
+  print("1:")
+  print(" cmp $262144,%rsi")
+  print(" ja 8f")
+  print(" lea -1(%rsi),%rcx")
+  print(" test %rcx,%rsi")
+  print(" jnz 9f")
+  print(" bsr %rsi,%rcx")
+  print(" mov 1024(%rdx,%rcx,8),%rax")
+  print(" mov %rax,(%rdi)")
+  print(" mov %rdi,1024(%rdx,%rcx,8)")
+  print("9:")
+  print(" ret")
+  print("8:")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" je __real_free")
+  print(" ret")
+  # dxwide(s, i): the first byte >= 128 of s from i on, or s.len
+  print("dxwide:")
+  print(" mov 8(%rdi),%rdx")
+  print(" mov (%rdi),%rcx")
+  print(" mov %rsi,%rax")
+  print(" movabs $-9187201950435737472,%r8")
+  print("1:")
+  print(" lea 16(%rax),%rsi")
+  print(" cmp %rdx,%rsi")
+  print(" ja 3f")
+  print(" mov (%rcx,%rax),%rdi")
+  print(" mov 8(%rcx,%rax),%r9")
+  print(" or %rdi,%r9")
+  print(" test %r8,%r9")
+  print(" jnz 2f")
+  print(" mov %rsi,%rax")
+  print(" jmp 1b")
+  print("2:")
+  print(" and %r8,%rdi")
+  print(" jz 4f")
+  print(" bsf %rdi,%rdi")
+  print(" shr $3,%rdi")
+  print(" add %rdi,%rax")
+  print(" ret")
+  print("4:")
+  print(" add $8,%rax")
+  print("3:")
+  print(" cmp %rdx,%rax")
+  print(" jae 5f")
+  print(" movzbl (%rcx,%rax),%edi")
+  print(" cmp $128,%edi")
+  print(" jae 5f")
+  print(" inc %rax")
+  print(" jmp 3b")
+  print("5:")
+  print(" ret")
+  print("Vdxequal:")
+  print(" mov 8(%rdi),%rdx")
+  print(" xor %eax,%eax")
+  print(" cmp 8(%rsi),%rdx")
+  print(" jne 9f")
+  print(" mov (%rdi),%rdi")
+  print(" mov (%rsi),%rsi")
+  print(" cmp $8,%rdx")
+  print(" jb 2f")
+  print(" cmp $16,%rdx")
+  print(" ja 3f")
+  print(" mov (%rdi),%rcx")
+  print(" cmp (%rsi),%rcx")
+  print(" jne 9f")
+  print(" mov -8(%rdi,%rdx),%rcx")
+  print(" cmp -8(%rsi,%rdx),%rcx")
+  print(" sete %al")
+  print("9:")
+  print(" ret")
+  print("2:")
+  print(" cmp $4,%rdx")
+  print(" jb 4f")
+  print(" mov (%rdi),%ecx")
+  print(" cmp (%rsi),%ecx")
+  print(" jne 9b")
+  print(" mov -4(%rdi,%rdx),%ecx")
+  print(" cmp -4(%rsi,%rdx),%ecx")
+  print(" sete %al")
+  print(" ret")
+  print("4:")
+  print(" test %rdx,%rdx")
+  print(" jz 5f")
+  print(" movzbl (%rdi),%ecx")
+  print(" cmp (%rsi),%cl")
+  print(" jne 9b")
+  print(" movzbl -1(%rdi,%rdx),%ecx")
+  print(" cmp -1(%rsi,%rdx),%cl")
+  print(" jne 9b")
+  print(" shr $1,%rdx")
+  print(" movzbl (%rdi,%rdx),%ecx")
+  print(" cmp (%rsi,%rdx),%cl")
+  print(" jne 9b")
+  print("5:")
+  print(" mov $1,%eax")
+  print(" ret")
+  print("3:")
+  print(" mov (%rdi),%rcx")
+  print(" cmp (%rsi),%rcx")
+  print(" jne 9b")
+  print(" sub $8,%rsp")
+  print(" call memcmp")
+  print(" add $8,%rsp")
+  print(" test %eax,%eax")
+  print(" sete %al")
+  print(" movzbl %al,%eax")
+  print(" ret")
+  # dxdropstr(s): frees a text nobody else holds (see give_up)
+  # (one block of header and bytes, as Vdxstrclone makes it)
+  print("Vdxdropkey:")
+  print(" cmp $_end,%rdi")
+  print(" jb 9f")
+  print(" cmpq $0,16(%rdi)")
+  print(" jne 9f")
+  print(" mov 8(%rdi),%rsi")
+  print(" add $32,%rsi")
+  print(" and $-8,%rsi")
+  print(" jmp Vdxfree")
+  print("dxdropstr:")
+  print("Vdxdropstr:")
+  print(" cmp $_end,%rdi")
+  print(" jb 9f")
+  print(" cmpq $0,16(%rdi)")
+  print(" jl 9f")
+  print(" je 1f")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" jne 2f")
+  print(" mov (%rdi),%rax")
+  print(" cmp dxlow(%rip),%rax")
+  print(" jb 2f")
+  print(" cmp dxhigh(%rip),%rax")
+  print(" jae 2f")
+  print(" mov -8(%rax),%rcx")
+  print(" shr $1,%rcx")
+  print(" mov %fs:0,%rdx")
+  print(" lea dxsbins@tpoff(%rdx,%rcx),%rdx")
+  print(" mov (%rdx),%rcx")
+  print(" mov %rcx,(%rax)")
+  print(" mov %rax,(%rdx)")
+  print("1:")
+  print(" mov $24,%esi")
+  print(" jmp Vdxfree")
+  print("2:")
+  print(" push %rdi")
+  print(" mov (%rdi),%rdi")
+  print(" call __wrap_free")
+  print(" pop %rdi")
+  print(" mov $24,%esi")
+  print(" jmp Vdxfree")
+  print("9:")
+  print(" ret")
+  # dxpeek(s, a, b): s[a..b] for a comparison: one of two headers the thread keeps
+  print("dxpeek:")
+  print(" test %rsi,%rsi")
+  print(" js .Lbounds")
+  print(" cmp %rsi,%rdx")
+  print(" jl .Lbounds")
+  print(" cmp 8(%rdi),%rdx")
+  print(" jg .Lbounds")
+  print(" sub %rsi,%rdx")
+  print(" add (%rdi),%rsi")
+  print(" mov %fs:0,%rcx")
+  print(" lea dxpeeks@tpoff(%rcx),%rax")
+  print(" xorq $24,48(%rax)")
+  print(" add 48(%rax),%rax")
+  print(" mov %rsi,(%rax)")
+  print(" mov %rdx,8(%rax)")
+  print(" ret")
+  # one of dxpeek's headers
+  print("Vdxheader:")
+  print(" mov %fs:0,%rcx")
+  print(" lea dxpeeks@tpoff(%rcx),%rax")
+  print(" xorq $24,48(%rax)")
+  print(" add 48(%rax),%rax")
+  print(" ret")
+  # dxint(s) and dxfloat(s): the number a text of up to 18 (16) bytes is, and 0 in %rdx: only an
+  # optional -, digits, and for a float a point between digits. Up to 15 digits and a power of ten up
+  # to 10**15 are exact, so one division rounds right. 1 in %rdx: something else.
+  print("Vdxint:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rsi")
+  print(" lea -1(%rcx),%rdx")
+  print(" cmp $18,%rdx")
+  print(" jae 9f")
+  print(" movzbl (%rsi),%edx")
+  print(" xor %eax,%eax")
+  print(" add %rsi,%rcx")
+  print(" cmp $45,%edx")
+  print(" je 5f")
+  print("1:")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 9f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" cmp %rcx,%rsi")
+  print(" je 3f")
+  print(" movzbl (%rsi),%edx")
+  print(" jmp 1b")
+  print("3:")
+  print(" xor %edx,%edx")
+  print(" ret")
+  print("5:")
+  print(" inc %rsi")
+  print(" cmp %rcx,%rsi")
+  print(" je 9f")
+  print("6:")
+  print(" movzbl (%rsi),%edx")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 9f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" cmp %rcx,%rsi")
+  print(" jne 6b")
+  print(" neg %rax")
+  print(" xor %edx,%edx")
+  print(" ret")
+  print("9:")
+  print(" mov $1,%edx")
+  print(" ret")
+  print("Vdxfloat:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rsi")
+  print(" lea -1(%rcx),%rdx")
+  print(" cmp $16,%rdx")
+  print(" jae 9f")
+  print(" xor %eax,%eax")
+  print(" add %rsi,%rcx")
+  print(" mov %rsi,%r8")
+  print(" movzbl (%rsi),%edx")
+  print(" cmp $45,%edx")
+  print(" jne 1f")
+  print(" inc %rsi")
+  print(" inc %r8")
+  print("1:")
+  print(" cmp %rcx,%rsi")
+  print(" je 4f")
+  print(" movzbl (%rsi),%edx")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 2f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" jmp 1b")
+  print("2:")
+  print(" cmp $-2,%rdx")
+  print(" jne 9f")
+  print(" cmp %r8,%rsi")
+  print(" je 9f")
+  print(" inc %rsi")
+  print(" mov %rsi,%r8")
+  print(" cmp %rcx,%rsi")
+  print(" je 9f")
+  print("3:")
+  print(" movzbl (%rsi),%edx")
+  print(" sub $48,%rdx")
+  print(" cmp $9,%rdx")
+  print(" ja 9f")
+  print(" inc %rsi")
+  print(" lea (%rax,%rax,4),%rax")
+  print(" lea (%rdx,%rax,2),%rax")
+  print(" cmp %rcx,%rsi")
+  print(" jne 3b")
+  print(" mov %rcx,%rsi")
+  print(" sub %r8,%rsi")
+  print(" mov $dxpow10,%edx")
+  print(" mov (%rdx,%rsi,8),%rdx")
+  print(" cvtsi2sdq %rax,%xmm0")
+  print(" movq %rdx,%xmm1")
+  print(" divsd %xmm1,%xmm0")
+  print(" jmp 5f")
+  print("4:")
+  print(" cmp %r8,%rsi")
+  print(" je 9f")
+  print(" cvtsi2sdq %rax,%xmm0")
+  print("5:")
+  print(" movq %xmm0,%rax")
+  print(" mov (%rdi),%rsi")
+  print(" movzbl (%rsi),%edx")
+  print(" cmp $45,%edx")
+  print(" jne 6f")
+  print(" btc $63,%rax")
+  print("6:")
+  print(" xor %edx,%edx")
+  print(" ret")
+  print("9:")
+  print(" mov $1,%edx")
+  print(" ret")
+  # dxview(s, a, b): s[a..b] as a view
+  print("Vdxview:")
+  print(" test %rsi,%rsi")
+  print(" js .Lbounds")
+  print(" cmp %rsi,%rdx")
+  print(" jl .Lbounds")
+  print(" cmp 8(%rdi),%rdx")
+  print(" jg .Lbounds")
+  print(" sub %rsi,%rdx")
+  print(" add (%rdi),%rsi")
+  print(" push %rsi")
+  print(" push %rdx")
+  print(" sub $8,%rsp")
+  print(" mov $3,%edi")
+  print(" mov $8,%esi")
+  print(" call dxalloc")
+  print(" add $8,%rsp")
+  print(" pop %rdx")
+  print(" pop %rsi")
+  print(" mov %rsi,(%rax)")
+  print(" mov %rdx,8(%rax)")
+  print(" ret")
+  region_runtime()
+  print("Vdxpush:")
+  print(" mov 8(%rdi),%rax")
+  print(" cmp 16(%rdi),%rax")
+  print(" jae Vdxpush_slow")
+  print(" mov (%rdi),%rcx")
+  print(" mov %rsi,(%rcx,%rax,8)")
+  print(" incq 8(%rdi)")
+  print(" ret")
+  print("Vdxrepeat:")
+  print(" test %rsi,%rsi")
+  print(" js .Lbounds")
+  print(" push %rbx")
+  print(" push %r12")
+  print(" push %r13")
+  print(" mov (%rdi),%rdi")
+  print(" mov (%rdi),%r12")
+  print(" mov %rsi,%rbx")
+  print(" mov %rsi,%rdi")
+  print(" mov $8,%esi")
+  print(" call dxalloc")
+  print(" mov %rax,%r13")
+  print(" mov $3,%edi")
+  print(" mov $8,%esi")
+  print(" call dxalloc")
+  print(" mov %r13,(%rax)")
+  print(" mov %rbx,8(%rax)")
+  print(" mov %rbx,16(%rax)")
+  print(" mov %rax,%rsi")
+  print(" mov %r12,%rax")
+  print(" mov %r13,%rdi")
+  print(" mov %rbx,%rcx")
+  print(" rep stosq")
+  print(" mov %rsi,%rax")
+  print(" pop %r13")
+  print(" pop %r12")
+  print(" pop %rbx")
+  print(" ret")
+  print("")
+  print(".section .note.GNU-stack,\"\",@progbits")
+  print(".data")
+  print(".Lfiles: .rept 128")
+  print(".quad .Lfilename")
+  print(".endr")
+  print(".Lfilename: .asciz \"program\"")
+  print(".Largc: .quad 0")
+  print(".Largv: .quad 0")
+  # an enum's variants without a payload
+  print(".Lnull:")
+  for i in 0..64: print(".quad {i},0")
+  print(".Lnotext: .quad .Lnotext,0,0")
+  print(".Lstrlt: .quad dxstrlt")
+  print(".Lintlt: .quad dxintlt")
+  print(".Lfloatlt: .quad dxfloatlt")
+  print(".text")
+  print(".globl main")
+  print("main:")
+  print(" mov %edi,.Largc(%rip)")
+  print(" mov %rsi,.Largv(%rip)")
+  print(" sub $8,%rsp")
+  print(" call dxinit")
+  print(" add $8,%rsp")
+  print(" mov .Largc(%rip),%edi")
+  print(" mov .Largv(%rip),%rsi")
+  print(" mov $Vmain,%edx")
+  print(" mov $.Lfiles,%ecx")
+  print(" jmp vu_start")
+  print(".Lbounds:")
+  print(" and $-16,%rsp")
+  print(" call abort")
+  print("Vdxfail:")
+  print(" jmp .Lbounds")
+  print("Vdxload:")
+  print(" mov (%rdi,%rsi,8),%rax")
+  print(" ret")
+  print("Vdxstore:")
+  print(" mov %rdx,(%rdi,%rsi,8)")
+  print(" ret")
+  print("Vdxnew:")
+  print(" mov $8,%esi")
+  print(" jmp dxalloc")
+  print("Vdxcopy:")
+  print(" shl $3,%rdx")
+  print(" jmp memcpy")
+  # dxfind(map, key, strings): the address of the key's value, or 0. A map is entries, length, capacity
+  # and slots; an entry is key, value and, for a text, two words that say what the key is: up to 15
+  # bytes and their count in the top byte, or for a longer one its hash and 255 with the length. So a
+  # short key is compared without touching the key's own memory. There are two slots for each entry
+  # there is room for. A slot is 32 bits: 0 if it's free, or the entry's number in the low bits, the
+  # top of the hash above them and the highest bit set. A key's slot is the first free one from its
+  # hash on, starting at an even slot (support.vu's dxslot): most often it's one of that pair, and
+  # which one is worked out without a branch. A map of up to 8 keys has no slots.
+  print(".balign 16")
+  print("Vdxfind:")
+  print(" test %rdx,%rdx")
+  print(" jz Vdxfindi")
+  key_words()
+  print(" cmpq $0,24(%rdi)")
+  print(" je 40f")
+  key_hash()
+  probe_pair("30f")
+  print(" cmp %r8,16(%rax)")
+  print(" jne 30f")
+  print(" cmp %r9,24(%rax)")
+  print(" jne 30f")
+  print(" test %r9,%r9")
+  print(" js 6f")
+  print(" add $8,%rax")
+  print(" ret")
+  # a long key with the same length and 64-bit hash: its bytes
+  print("6:")
+  print(" mov (%rax),%rdx")
+  print(" mov (%rdx),%rdx")
+  print(" mov 8(%rsi),%rcx")
+  print(" mov (%rsi),%r11")
+  print("3:")
+  print(" mov -8(%rdx,%rcx),%r10")
+  print(" cmp -8(%r11,%rcx),%r10")
+  print(" jne 30f")
+  print(" sub $8,%rcx")
+  print(" cmp $8,%rcx")
+  print(" ja 3b")
+  print(" mov (%rdx),%r10")
+  print(" cmp (%r11),%r10")
+  print(" jne 30f")
+  print(" add $8,%rax")
+  print(" ret")
+  print("8:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  # not in its pair: one slot after another
+  print("30:")
+  key_hash()
+  probe_start()
+  print("1:")
+  probe_slot()
+  print(" cmp %r8,16(%r11)")
+  print(" jne 2f")
+  print(" cmp %r9,24(%r11)")
+  print(" jne 2f")
+  print(" test %r9,%r9")
+  print(" js 6f")
+  print("7:")
+  print(" lea 8(%r11),%rax")
+  print(" ret")
+  print("2:")
+  print(" inc %rax")
+  print(" jmp 1b")
+  print("8:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("6:")
+  print(" push %rax")
+  print(" push %rcx")
+  print(" push %rdx")
+  print(" push %rdi")
+  print(" push %rsi")
+  print(" push %r8")
+  print(" push %r9")
+  print(" push %r10")
+  print(" push %r11")
+  print(" mov (%r11),%rdi")
+  print(" call Vdxequal")
+  print(" pop %r11")
+  print(" pop %r10")
+  print(" pop %r9")
+  print(" pop %r8")
+  print(" pop %rsi")
+  print(" pop %rdi")
+  print(" pop %rdx")
+  print(" mov %rax,%rcx")
+  print(" test %rcx,%rcx")
+  print(" pop %rcx")
+  print(" pop %rax")
+  print(" jnz 7b")
+  print(" jmp 2b")
+  # up to 8 keys: one entry after another
+  print("40:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rax")
+  print(" test %rcx,%rcx")
+  print(" jz 44f")
+  print("41:")
+  print(" cmp %r8,16(%rax)")
+  print(" jne 42f")
+  print(" cmp %r9,24(%rax)")
+  print(" jne 42f")
+  print(" test %r9,%r9")
+  print(" js 43f")
+  print(" add $8,%rax")
+  print(" ret")
+  print("42:")
+  print(" add $32,%rax")
+  print(" dec %rcx")
+  print(" jnz 41b")
+  print("44:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("43:")
+  print(" push %rax")
+  print(" push %rcx")
+  print(" push %rsi")
+  print(" push %r8")
+  print(" push %r9")
+  print(" mov (%rax),%rdi")
+  print(" call Vdxequal")
+  print(" mov %rax,%rdx")
+  print(" pop %r9")
+  print(" pop %r8")
+  print(" pop %rsi")
+  print(" pop %rcx")
+  print(" pop %rax")
+  print(" test %rdx,%rdx")
+  print(" jz 42b")
+  print(" add $8,%rax")
+  print(" ret")
+  # the same for an Int key
+  print(".balign 16")
+  print("Vdxfindi:")
+  print(" cmpq $0,24(%rdi)")
+  print(" je 50f")
+  int_hash()
+  probe_pair("30f")
+  print(" cmp %rsi,(%rax)")
+  print(" jne 30f")
+  print(" add $8,%rax")
+  print(" ret")
+  print("8:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("30:")
+  int_hash()
+  probe_start()
+  print("1:")
+  probe_slot()
+  print(" cmp %rsi,(%r11)")
+  print(" jne 2f")
+  print(" lea 8(%r11),%rax")
+  print(" ret")
+  print("2:")
+  print(" inc %rax")
+  print(" jmp 1b")
+  print("8:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("50:")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rax")
+  print(" test %rcx,%rcx")
+  print(" jz 53f")
+  print("51:")
+  print(" cmp %rsi,(%rax)")
+  print(" je 52f")
+  print(" add $32,%rax")
+  print(" dec %rcx")
+  print(" jnz 51b")
+  print("53:")
+  print(" xor %eax,%eax")
+  print(" ret")
+  print("52:")
+  print(" add $8,%rax")
+  print(" ret")
+  # dxahead(map, items, left) and dxaheadi: a loop over a list is about to look its items up in a big
+  # map (loopstmt). Fetches the slots of the item 16 on, and the entry of the one 8 on.
+  for text in [true,false]:
+    print("Vdxahead:" if text else "Vdxaheadi:")
+    print(" cmp $16,%rdx")
+    print(" jbe 9f")
+    print(" cmpq $0,24(%rdi)")
+    print(" je 9f")
+    print(" push %rsi")
+    print(" mov 128(%rsi),%rsi")
+    if text:
+      key_words()
+      key_hash()
+    else: int_hash()
+    print(" mov 16(%rdi),%rcx")
+    print(" dec %rcx")
+    print(" and %rcx,%rax")
+    print(" mov 24(%rdi),%rdx")
+    print(" lea (%rdx,%rax,8),%rax")
+    print(" prefetcht0 (%rax)")
+    print(" pop %rsi")
+    print(" mov 64(%rsi),%rsi")
+    if text:
+      key_words()
+      key_hash()
+    else: int_hash()
+    probe_pair("9f")
+    print(" prefetcht0 (%rax)")
+    print("8:")
+    print("9:")
+    print(" ret")
+  print("Vdxmemchr:")
+  print(" jmp memchr")
+  print("Vdxfetch:")
+  print(" prefetcht0 (%rdi)")
+  print(" ret")
+  print("Vdxraw:")
+  print(" mov %fs:dxbinp@tpoff,%rdx")
+  print(" test %rdx,%rdx")
+  print(" jz dxsmall")
+  print(" mov (%rdx,%rdi),%rax")
+  print(" test %rax,%rax")
+  print(" jz dxsmall")
+  print(" mov (%rax),%rcx")
+  print(" mov %rcx,(%rdx,%rdi)")
+  print(" ret")
+  print("Vdxwords:")
+  key_words()
+  print(" mov %r8,16(%rdi)")
+  print(" mov %r9,24(%rdi)")
+  print(" ret")
+  print("Vdxfill:")
+  key_words()
+  print(" mov %r8,16(%rdi)")
+  print(" mov %r9,24(%rdi)")
+  key_hash()
+  print(" ret")
+  print("Vdxrehash:")
+  print(" mov 16(%rdi),%r8")
+  print(" mov 24(%rdi),%r9")
+  key_hash()
+  print(" ret")
+  # a longer text's hash: folded 64x64 multiplications under keys drawn for each run
+  print("Vdxhash:")
+  print(" mov 8(%rdi),%rsi")
+  print(" mov (%rdi),%rdi")
+  print(" mov dxkey(%rip),%r8")
+  print(" mov dxkey+8(%rip),%r9")
+  print(" cmp $16,%rsi")
+  print(" ja 4f")
+  print(" cmp $8,%rsi")
+  print(" jb 2f")
+  print(" mov (%rdi),%rax")
+  print(" mov -8(%rdi,%rsi),%rdx")
+  print("1:")
+  print(" xor %r8,%rax")
+  print(" xor %r9,%rdx")
+  print(" xor %rsi,%rax")
+  print(" mul %rdx")
+  print(" xor %rdx,%rax")
+  print(" ret")
+  print("2:")
+  print(" cmp $4,%rsi")
+  print(" jb 3f")
+  print(" mov (%rdi),%eax")
+  print(" mov -4(%rdi,%rsi),%edx")
+  print(" shl $32,%rax")
+  print(" jmp 1b")
+  print("3:")
+  print(" xor %eax,%eax")
+  print(" xor %edx,%edx")
+  print(" test %rsi,%rsi")
+  print(" jz 1b")
+  print(" movzbl (%rdi),%eax")
+  print(" movzbl -1(%rdi,%rsi),%ecx")
+  print(" shl $8,%rax")
+  print(" or %rcx,%rax")
+  print(" mov %rsi,%rcx")
+  print(" shr $1,%rcx")
+  print(" movzbl (%rdi,%rcx),%ecx")
+  print(" shl $8,%rax")
+  print(" or %rcx,%rax")
+  print(" jmp 1b")
+  print("4:")
+  print(" lea -16(%rdi,%rsi),%rcx")
+  print(" mov %r8,%r10")
+  print("5:")
+  print(" mov (%rdi),%rax")
+  print(" mov 8(%rdi),%rdx")
+  print(" xor %r9,%rax")
+  print(" xor %r10,%rdx")
+  print(" mul %rdx")
+  print(" xor %rdx,%rax")
+  print(" mov %rax,%r10")
+  print(" add $16,%rdi")
+  print(" cmp %rcx,%rdi")
+  print(" jb 5b")
+  print(" mov (%rcx),%rax")
+  print(" mov 8(%rcx),%rdx")
+  print(" xor %r10,%rdx")
+  print(" jmp 1b")
+  # dxcat(s, t): s += t, up to 32 bytes where s has room for them
+  # (up to 16 bytes, most often: 16 are copied whatever the length, where both sides have them. Those
+  # past the end of t are garbage behind the end of s; the check keeps them on t's own page. An empty t may have no address)
+  print("dxcat:")
+  print("Vdxcat:")
+  print(" mov 8(%rsi),%rdx")
+  print(" mov (%rsi),%r8")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov 16(%rdi),%r11")
+  print(" lea -1(%rdx),%r10")
+  print(" cmp $16,%r10")
+  print(" jae 1f")
+  print(" mov %r8,%r10")
+  print(" and $4095,%r10d")
+  print(" cmp $4080,%r10d")
+  print(" ja 1f")
+  print(" lea 16(%rcx),%r10")
+  print(" cmp %r11,%r10")
+  print(" jg 1f")
+  print(" mov (%rdi),%r9")
+  print(" add %rcx,%r9")
+  print(" add %rdx,%rcx")
+  print(" mov %rcx,8(%rdi)")
+  print(" mov (%r8),%r10")
+  print(" mov 8(%r8),%r11")
+  print(" mov %r10,(%r9)")
+  print(" mov %r11,8(%r9)")
+  print(" ret")
+  print("1:")
+  print(" lea (%rcx,%rdx),%r9")
+  print(" cmp %r11,%r9")
+  print(" jg 8f")
+  print(" cmp $32,%rdx")
+  print(" ja 8f")
+  print(" add (%rdi),%rcx")
+  print(" mov %r9,8(%rdi)")
+  print(" cmp $8,%rdx")
+  print(" jb 2f")
+  print(" cmp $16,%rdx")
+  print(" ja 3f")
+  print(" mov (%r8),%r9")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rcx)")
+  print(" mov %r8,-8(%rcx,%rdx)")
+  print(" ret")
+  print("2:")
+  print(" cmp $4,%rdx")
+  print(" jb 4f")
+  print(" mov (%r8),%r9d")
+  print(" mov -4(%r8,%rdx),%r8d")
+  print(" mov %r9d,(%rcx)")
+  print(" mov %r8d,-4(%rcx,%rdx)")
+  print(" ret")
+  print("3:")
+  print(" mov (%r8),%r9")
+  print(" mov 8(%r8),%r10")
+  print(" mov -16(%r8,%rdx),%r11")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rcx)")
+  print(" mov %r10,8(%rcx)")
+  print(" mov %r11,-16(%rcx,%rdx)")
+  print(" mov %r8,-8(%rcx,%rdx)")
+  print(" ret")
+  print("4:")
+  print(" test %rdx,%rdx")
+  print(" jz 9f")
+  print(" movzbl (%r8),%r9d")
+  print(" movzbl -1(%r8,%rdx),%r10d")
+  print(" mov %rdx,%r11")
+  print(" shr $1,%r11")
+  print(" movzbl (%r8,%r11),%r8d")
+  print(" mov %r9b,(%rcx)")
+  print(" mov %r8b,(%rcx,%r11)")
+  print(" mov %r10b,-1(%rcx,%rdx)")
+  print("9:")
+  print(" ret")
+  print("8:")
+  print(" jmp vu_str_cat")
+  # dxcatint(s, v): s += the digits of v, for 0 to 99,999,999 where s has room for 8 more bytes. Its two
+  # halves of four digits, then four of two, then eight of one are worked out side by side in one
+  # register, and the leading zeros shifted out.
+  print("dxcatint:")
+  print(" cmp $99999999,%rsi")
+  print(" ja 8f")
+  print(" mov 8(%rdi),%rdx")
+  print(" lea 8(%rdx),%rax")
+  print(" cmp 16(%rdi),%rax")
+  print(" jg 8f")
+  print(" mov %rsi,%rax")
+  print(" imul $109951163,%rax")
+  print(" shr $40,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10000,%rcx")
+  print(" sub %rcx,%rsi")
+  print(" shl $32,%rsi")
+  print(" or %rsi,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10486,%rcx")
+  print(" shr $20,%rcx")
+  print(" movabs $545460846719,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $100,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $16,%rax")
+  print(" add %rcx,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $103,%rcx")
+  print(" shr $10,%rcx")
+  print(" movabs $4222189076152335,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $10,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $8,%rax")
+  print(" add %rcx,%rax")
+  print(" movabs $72057594037927936,%r8")
+  print(" or %rax,%r8")
+  print(" bsf %r8,%rcx")
+  print(" and $56,%rcx")
+  print(" movabs $3472328296227680304,%r8")
+  print(" add %r8,%rax")
+  print(" shr %cl,%rax")
+  print(" mov (%rdi),%r8")
+  print(" mov %rax,(%r8,%rdx)")
+  print(" shr $3,%rcx")
+  print(" sub %rcx,%rdx")
+  print(" add $8,%rdx")
+  print(" mov %rdx,8(%rdi)")
+  print(" ret")
+  print("8:")
+  print(" jmp vu_str_cat_int_any")
+  # dxput(at, t): the bytes of the text t at `at`, where there is room for 16 more than those; gives
+  # the place after them. Up to 16 bytes are copied as in dxcat.
+  print("dxput:")
+  print(" mov 8(%rsi),%rdx")
+  print(" mov (%rsi),%r8")
+  print(" lea (%rdi,%rdx),%rax")
+  print(" cmp $16,%rdx")
+  print(" ja 3f")
+  print(" test %rdx,%rdx")
+  print(" jz 9f")
+  print(" mov %r8,%r10")
+  print(" and $4095,%r10d")
+  print(" cmp $4080,%r10d")
+  print(" ja 1f")
+  print(" mov (%r8),%r10")
+  print(" mov 8(%r8),%r11")
+  print(" mov %r10,(%rdi)")
+  print(" mov %r11,8(%rdi)")
+  print(" ret")
+  print("1:")
+  print(" cmp $8,%rdx")
+  print(" jb 2f")
+  print(" cmp $16,%rdx")
+  print(" ja 3f")
+  print(" mov (%r8),%r9")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rdi)")
+  print(" mov %r8,-8(%rax)")
+  print(" ret")
+  print("2:")
+  print(" cmp $4,%rdx")
+  print(" jb 4f")
+  print(" mov (%r8),%r9d")
+  print(" mov -4(%r8,%rdx),%r8d")
+  print(" mov %r9d,(%rdi)")
+  print(" mov %r8d,-4(%rax)")
+  print(" ret")
+  print("3:")
+  print(" cmp $32,%rdx")
+  print(" ja 5f")
+  print(" mov (%r8),%r9")
+  print(" mov 8(%r8),%r10")
+  print(" mov -16(%r8,%rdx),%r11")
+  print(" mov -8(%r8,%rdx),%r8")
+  print(" mov %r9,(%rdi)")
+  print(" mov %r10,8(%rdi)")
+  print(" mov %r11,-16(%rax)")
+  print(" mov %r8,-8(%rax)")
+  print(" ret")
+  print("4:")
+  print(" test %rdx,%rdx")
+  print(" jz 9f")
+  print(" movzbl (%r8),%r9d")
+  print(" movzbl -1(%r8,%rdx),%r10d")
+  print(" shr $1,%rdx")
+  print(" movzbl (%r8,%rdx),%r8d")
+  print(" mov %r9b,(%rdi)")
+  print(" mov %r8b,(%rdi,%rdx)")
+  print(" mov %r10b,-1(%rax)")
+  print("9:")
+  print(" ret")
+  print("5:")
+  print(" push %rax")
+  print(" mov %r8,%rsi")
+  print(" call memcpy")
+  print(" pop %rax")
+  print(" ret")
+  # dxputint(at, v): the digits of v, 0 to 99,999,999, in the same way
+  print("dxputint:")
+  print(" mov %rsi,%rax")
+  print(" imul $109951163,%rax")
+  print(" shr $40,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10000,%rcx")
+  print(" sub %rcx,%rsi")
+  print(" shl $32,%rsi")
+  print(" or %rsi,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $10486,%rcx")
+  print(" shr $20,%rcx")
+  print(" movabs $545460846719,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $100,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $16,%rax")
+  print(" add %rcx,%rax")
+  print(" mov %rax,%rcx")
+  print(" imul $103,%rcx")
+  print(" shr $10,%rcx")
+  print(" movabs $4222189076152335,%r8")
+  print(" and %r8,%rcx")
+  print(" mov %rcx,%r8")
+  print(" imul $10,%r8")
+  print(" sub %r8,%rax")
+  print(" shl $8,%rax")
+  print(" add %rcx,%rax")
+  print(" movabs $72057594037927936,%r8")
+  print(" or %rax,%r8")
+  print(" bsf %r8,%rcx")
+  print(" and $56,%rcx")
+  print(" movabs $3472328296227680304,%r8")
+  print(" add %r8,%rax")
+  print(" shr %cl,%rax")
+  print(" mov %rax,(%rdi)")
+  print(" shr $3,%rcx")
+  print(" sub %rcx,%rdi")
+  print(" lea 8(%rdi),%rax")
+  print(" ret")
+  # dxstrnew(bytes): an empty text that owns a buffer of that size (a multiple of 16)
+  # (both blocks most often come from the thread's free lists)
+  print("dxstrnew:")
+  print(" cmp $1024,%rdi")
+  print(" ja 5f")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" jne 5f")
+  print(" mov %fs:dxbinp@tpoff,%rdx")
+  print(" test %rdx,%rdx")
+  print(" jz 5f")
+  print(" mov 24(%rdx),%rax")
+  print(" test %rax,%rax")
+  print(" jz 5f")
+  print(" mov %rdi,%rcx")
+  print(" shr $1,%rcx")
+  print(" mov %fs:0,%rsi")
+  print(" lea dxsbins@tpoff(%rsi,%rcx),%rcx")
+  print(" mov (%rcx),%rsi")
+  print(" test %rsi,%rsi")
+  print(" jz 5f")
+  print(" mov (%rsi),%r8")
+  print(" mov %r8,(%rcx)")
+  print(" mov (%rax),%r8")
+  print(" mov %r8,24(%rdx)")
+  print(" mov %rsi,(%rax)")
+  print(" movq $0,8(%rax)")
+  print(" mov %rdi,16(%rax)")
+  print(" ret")
+  print("5:")
+  print(" push %rdi")
+  print(" call __wrap_malloc")
+  print(" push %rax")
+  print(" sub $8,%rsp")
+  print(" mov $24,%edi")
+  print(" call dxsmall")
+  print(" add $8,%rsp")
+  print(" pop %rcx")
+  print(" pop %rdx")
+  print(" mov %rcx,(%rax)")
+  print(" mov %rdx,16(%rax)")
+  print(" ret")
+  print("Vdxcmp:")
+  print(" mov %rdi,%r10")
+  print(" mov %rsi,%rdi")
+  print(" mov %rdx,%rsi")
+  print(" jmp *(%r10)")
+  print("dxstrlt:")
+  print(" sub $8,%rsp")
+  print(" call vu_str_cmp")
+  print(" add $8,%rsp")
+  print(" shr $31,%eax")
+  print(" ret")
+  print("dxfloatlt:")
+  print(" xor %eax,%eax")
+  print(" movq %rdi,%xmm0")
+  print(" movq %rsi,%xmm1")
+  print(" ucomisd %xmm0,%xmm1")
+  print(" seta %al")
+  print(" ret")
+  print("dxintlt:")
+  print(" xor %eax,%eax")
+  print(" cmp %rsi,%rdi")
+  print(" setl %al")
+  print(" ret")
+  print("dxswap:")
+  print(" mov (%rdi),%rax")
+  print(" mov (%rsi),%rcx")
+  print(" mov %rcx,(%rdi)")
+  print(" mov %rax,(%rsi)")
+  print(" ret")
+  print("dxdup:")
+  print(" mov %rdi,%rax")
+  print(" cmpq $0,16(%rdi)")
+  print(" jg dxmutable")
+  print(" movq $-1,16(%rdi)")
+  print(" ret")
+  # (with room to grow: it's about to be appended to)
+  print("dxmutable:")
+  print(" push %rdi")
+  print(" mov 8(%rdi),%rdi")
+  print(" add $31,%rdi")
+  print(" and $-16,%rdi")
+  print(" call dxstrnew")
+  print(" pop %rsi")
+  print(" push %rax")
+  print(" mov %rax,%rdi")
+  print(" call dxcat")
+  print(" pop %rax")
+  print(" ret")
+  print("dxargs:")
+  print(" push %rbx")
+  print(" push %r12")
+  print(" push %r13")
+  print(" mov $3,%edi")
+  print(" mov $8,%esi")
+  print(" call dxalloc")
+  print(" mov %rax,%rbx")
+  print(" xor %r12d,%r12d")
+  print(" mov .Largv(%rip),%r13")
+  print("1:")
+  print(" cmp .Largc(%rip),%r12")
+  print(" jge 2f")
+  print(" mov $3,%edi")
+  print(" mov $8,%esi")
+  print(" call dxalloc")
+  print(" mov %rax,%rdi")
+  print(" mov (%r13,%r12,8),%rsi")
+  print(" call "+("sret:" if arm else "")+"vu_str_from_c")
+  print(" mov %rax,%rsi")
+  print(" mov %rbx,%rdi")
+  print(" call Vdxpush")
+  print(" inc %r12")
+  print(" jmp 1b")
+  print("2:")
+  print(" mov %rbx,%rax")
+  print(" pop %r13")
+  print(" pop %r12")
+  print(" pop %rbx")
+  print(" ret")
+  print("dxbytes:")
+  print(" push %rdi")
+  print(" mov 8(%rdi),%rdi")
+  print(" add $24,%rdi")
+  print(" mov $1,%esi")
+  print(" call dxalloc")
+  print(" pop %rdi")
+  print(" mov 8(%rdi),%rcx")
+  print(" mov (%rdi),%rsi")
+  print(" lea 24(%rax),%rdi")
+  print(" mov %rdi,(%rax)")
+  print(" mov %rcx,8(%rax)")
+  print("1:")
+  print(" test %rcx,%rcx")
+  print(" jz 2f")
+  print(" dec %rcx")
+  print(" mov (%rsi,%rcx,8),%dl")
+  print(" mov %dl,(%rdi,%rcx)")
+  print(" jmp 1b")
+  print("2:")
+  print(" ret")
+
+  print("")
+
+# The two words of the text at %rsi, in %r8 and %r9. %rdi and %rsi stay.
+fn key_words():
+  print(" mov 8(%rsi),%rcx")
+  print(" mov (%rsi),%r11")
+  print(" cmp $15,%rcx")
+  print(" ja 24f")
+  print(" mov %rcx,%r10")
+  print(" cmp $8,%rcx")
+  print(" jb 22f")
+  print(" mov (%r11),%r8")
+  print(" mov -8(%r11,%rcx),%r9")
+  print(" shl $3,%rcx")
+  print(" sub $120,%rcx")
+  print(" neg %rcx")
+  print(" shr $8,%r9")
+  print(" shr %cl,%r9")
+  print("21:")
+  print(" shl $56,%r10")
+  print(" or %r10,%r9")
+  print(" jmp 25f")
+  print("22:")
+  print(" xor %r9d,%r9d")
+  print(" cmp $4,%rcx")
+  print(" jb 23f")
+  print(" mov (%r11),%r8d")
+  print(" mov -4(%r11,%rcx),%edx")
+  print(" shl $3,%rcx")
+  print(" sub $32,%rcx")
+  print(" shl %cl,%rdx")
+  print(" or %rdx,%r8")
+  print(" jmp 21b")
+  print("23:")
+  print(" xor %r8d,%r8d")
+  print(" test %rcx,%rcx")
+  print(" jz 21b")
+  print(" movzbl (%r11),%r8d")
+  print(" movzbl -1(%r11,%rcx),%edx")
+  print(" shr $1,%rcx")
+  print(" movzbl (%r11,%rcx),%r11d")
+  print(" shl $3,%rcx")
+  print(" shl %cl,%r11")
+  print(" or %r11,%r8")
+  print(" lea -1(%r10),%rcx")
+  print(" shl $3,%rcx")
+  print(" shl %cl,%rdx")
+  print(" or %rdx,%r8")
+  print(" jmp 21b")
+  print("24:")
+  print(" push %rdi")
+  print(" push %rsi")
+  print(" sub $8,%rsp")
+  print(" mov %rsi,%rdi")
+  print(" call Vdxhash")
+  print(" add $8,%rsp")
+  print(" pop %rsi")
+  print(" pop %rdi")
+  print(" mov %rax,%r8")
+  print(" movabs $-72057594037927936,%r9")
+  print(" or 8(%rsi),%r9")
+  print("25:")
+
+# The hash of those words, in %rax: a folded 64x64 multiplication under keys drawn for each run.
+fn key_hash():
+  print(" mov dxkey(%rip),%rax")
+  print(" mov dxkey+8(%rip),%rdx")
+  print(" xor %r8,%rax")
+  print(" xor %r9,%rdx")
+  print(" mul %rdx")
+  print(" xor %rdx,%rax")
+
+# An Int key's (%rsi), in %rax (support.vu's dxinthash).
+fn int_hash():
+  print(" mov dxmix(%rip),%rax")
+  print(" imul %rsi,%rax")
+  print(" mov %rax,%r11")
+  print(" shr $32,%r11")
+  print(" xor %r11,%rax")
+
+# From a hash in %rax and a map with slots in %rdi: %rax is the entry that one of the key's first two
+# slots most likely names. Jumps to 8 if the first is free, to `other` if neither is this key's.
+# %rdi, %rsi, %r8 and %r9 stay.
+fn probe_pair(other:Str):
+  print(" mov 16(%rdi),%rcx")
+  print(" mov 24(%rdi),%rdx")
+  print(" dec %rcx")
+  print(" mov %rax,%r10")
+  print(" shr $32,%r10")
+  print(" and %rcx,%rax")
+  print(" mov (%rdx,%rax,8),%r11")
+  print(" or $2147483648,%r10d")
+  print(" or %rcx,%r10")
+  print(" xor %rcx,%r10")
+  print(" mov %r11d,%eax")
+  print(" test %eax,%eax")
+  print(" jz 8f")
+  print(" shr $32,%r11")
+  print(" xor %r10,%r11")
+  print(" xor %r10,%rax")
+  print(" cmp %rcx,%rax")
+  print(" cmova %r11,%rax")
+  print(" cmp %rcx,%rax")
+  print(" ja {other}")
+  print(" mov (%rdi),%rcx")
+  print(" shl $5,%rax")
+  print(" add %rcx,%rax")
+
+# From a hash in %rax and a map in %rdi: the slots' mask in %rcx, the slots in %rdx, and in %r10 the
+# part of the hash a slot of this key shows. The entries' own mask is one less than the capacity.
+fn probe_start():
+  print(" mov 16(%rdi),%rcx")
+  print(" dec %rcx")
+  print(" mov 24(%rdi),%rdx")
+  print(" mov %rax,%r10")
+  print(" shr $32,%r10")
+  print(" or $2147483648,%r10d")
+  print(" or %rcx,%r10")
+  print(" xor %rcx,%r10")
+  print(" add %rax,%rax")
+  print(" lea 1(%rcx,%rcx),%rcx")
+
+# The slot at %rax: jumps to 8 at a free one, to 2 past another key's, else %r11 is the entry.
+fn probe_slot():
+  print(" and %rcx,%rax")
+  print(" mov (%rdx,%rax,4),%r11d")
+  print(" test %r11d,%r11d")
+  print(" jz 8f")
+  print(" xor %r10,%r11")
+  print(" cmp 16(%rdi),%r11")
+  print(" jae 2f")
+  print(" shl $5,%r11")
+  print(" add (%rdi),%r11")
+
+# Scratch regions. While dxdepth is set, dxalloc and every malloc made by the linked C code bump
+# inside a per-thread region that is reused after the scoped call returns. The base chunk is kept and
+# zeroed again (generated code relies on zeroed storage); overflow chunks are returned to libc.
+# A chunk is {{next, size}} followed by its bytes.
+fn region_runtime():
+  let base = 4194304
+  print("dxchunk:")
+  print(" push %rdi")
+  print(" mov %rdi,%rsi")
+  print(" add $16,%rsi")
+  print(" cmp ${base},%rdi")
+  print(" ja 1f")
+  print(" mov ${base},%rsi")
+  print("1:")
+  print(" push %rsi")
+  print(" sub $8,%rsp")
+  print(" mov $1,%edi")
+  print(" call __real_calloc")
+  print(" add $8,%rsp")
+  print(" pop %rsi")
+  print(" pop %rdi")
+  print(" test %rax,%rax")
+  print(" jz .Lbounds")
+  print(" mov %fs:dxextra@tpoff,%rcx")
+  print(" mov %rcx,(%rax)")
+  print(" mov %rsi,8(%rax)")
+  print(" mov %rax,%fs:dxextra@tpoff")
+  # a large request gets a chunk of its own and leaves the bump pointer where it was
+  print(" cmp $262144,%rdi")
+  print(" ja 2f")
+  print(" lea (%rax,%rsi),%rcx")
+  print(" mov %rcx,%fs:dxend@tpoff")
+  print(" lea 16(%rax,%rdi),%rcx")
+  print(" mov %rcx,%fs:dxptr@tpoff")
+  print("2:")
+  print(" add $16,%rax")
+  print(" ret")
+  print("dxenter:")
+  print(" sub $8,%rsp")
+  print(" cmpq $0,%fs:dxbase@tpoff")
+  print(" jne 1f")
+  print(" mov $1,%edi")
+  print(" mov ${base},%esi")
+  print(" call __real_calloc")
+  print(" test %rax,%rax")
+  print(" jz .Lbounds")
+  print(" mov %rax,%fs:dxbase@tpoff")
+  print("1:")
+  print(" add $8,%rsp")
+  print(" mov %fs:dxptr@tpoff,%rax")
+  print(" mov %rax,%fs:dxsavep@tpoff")
+  print(" mov %fs:dxend@tpoff,%rax")
+  print(" mov %rax,%fs:dxsavee@tpoff")
+  print(" mov %fs:dxbase@tpoff,%rax")
+  print(" lea {base}(%rax),%rcx")
+  print(" mov %rcx,%fs:dxend@tpoff")
+  print(" add $16,%rax")
+  print(" mov %rax,%fs:dxptr@tpoff")
+  print(" movq $1,%fs:dxdepth@tpoff")
+  print(" mov %fs:0,%rcx")
+  print(" lea dxrbins@tpoff(%rcx),%rcx")
+  print(" mov %rcx,%fs:dxbinp@tpoff")
+  print(" ret")
+  # back to the parent arena; the region stays readable until dxreset
+  print("dxsuspend:")
+  print(" movq $0,%fs:dxdepth@tpoff")
+  print(" mov %fs:0,%rax")
+  print(" lea dxbins@tpoff(%rax),%rax")
+  print(" mov %rax,%fs:dxbinp@tpoff")
+  print(" mov %fs:dxbase@tpoff,%rax")
+  print(" lea {base}(%rax),%rcx")
+  print(" mov $0,%edx")
+  print(" cmp %rcx,%fs:dxend@tpoff")
+  print(" mov ${base - 16},%edx")
+  print(" jne 1f")
+  print(" mov %fs:dxptr@tpoff,%rdx")
+  print(" sub %rax,%rdx")
+  print(" sub $16,%rdx")
+  print("1:")
+  print(" push %rdx")
+  print(" mov %fs:dxsavep@tpoff,%rax")
+  print(" mov %rax,%fs:dxptr@tpoff")
+  print(" mov %fs:dxsavee@tpoff,%rax")
+  print(" mov %rax,%fs:dxend@tpoff")
+  print(" pop %rax")
+  print(" ret")
+  # rdi = bytes of the base chunk that were used
+  print("dxreset:")
+  print(" push %rbx")
+  print(" mov %rdi,%rbx")
+  print(" mov %fs:0,%rdi")
+  print(" lea dxrbins@tpoff(%rdi),%rdi")
+  print(" xor %esi,%esi")
+  print(" mov $1200,%edx")
+  print(" call memset")
+  print(" mov %rbx,%rdi")
+  print(" mov %rdi,%rdx")
+  print(" mov %fs:dxbase@tpoff,%rdi")
+  print(" add $16,%rdi")
+  print(" xor %esi,%esi")
+  print(" call memset")
+  print(" mov %fs:dxextra@tpoff,%rbx")
+  print(" movq $0,%fs:dxextra@tpoff")
+  print("1:")
+  print(" test %rbx,%rbx")
+  print(" jz 2f")
+  print(" mov %rbx,%rdi")
+  print(" mov (%rbx),%rbx")
+  print(" call __real_free")
+  print(" jmp 1b")
+  print("2:")
+  print(" pop %rbx")
+  print(" ret")
+  # is rdi inside the region? (ZF clear: yes)
+  print("dxinside:")
+  print(" mov %fs:dxbase@tpoff,%rax")
+  print(" mov %rdi,%rcx")
+  print(" sub %rax,%rcx")
+  print(" cmp ${base},%rcx")
+  print(" jb 2f")
+  print(" mov %fs:dxextra@tpoff,%rax")
+  print("1:")
+  print(" test %rax,%rax")
+  print(" jz 3f")
+  print(" mov %rdi,%rcx")
+  print(" sub %rax,%rcx")
+  print(" cmp 8(%rax),%rcx")
+  print(" jb 2f")
+  print(" mov (%rax),%rax")
+  print(" jmp 1b")
+  print("2:")
+  print(" mov $1,%eax")
+  print(" test %eax,%eax")
+  print("3:")
+  print(" ret")
+  # malloc and free of the linked C code: small blocks from the same chunks, 16-byte aligned, their
+  # size in the word before them and a free list a size
+  print(".globl __wrap_malloc")
+  print("__wrap_malloc:")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" jne dxscratch")
+  print(" cmp $1024,%rdi")
+  print(" ja __real_malloc")
+  print(" add $15,%rdi")
+  print(" and $-16,%rdi")
+  print(" mov $16,%eax")
+  print(" cmovz %rax,%rdi")
+  print(" mov %rdi,%rcx")
+  print(" shr $1,%rcx")
+  print(" mov %fs:0,%rdx")
+  print(" lea dxsbins@tpoff(%rdx,%rcx),%rdx")
+  print(" mov (%rdx),%rax")
+  print(" test %rax,%rax")
+  print(" jz 1f")
+  print(" mov (%rax),%rcx")
+  print(" mov %rcx,(%rdx)")
+  print(" ret")
+  print("1:")
+  print(" mov %fs:dxptr@tpoff,%rax")
+  print(" add $23,%rax")
+  print(" and $-16,%rax")
+  print(" lea (%rax,%rdi),%rdx")
+  print(" cmp %fs:dxend@tpoff,%rdx")
+  print(" ja 2f")
+  print(" mov %rdx,%fs:dxptr@tpoff")
+  print(" mov %rdi,-8(%rax)")
+  print(" ret")
+  print("2:")
+  print(" sub $8,%rsp")
+  print(" call dxgrow")
+  print(" add $8,%rsp")
+  print(" jmp 1b")
+  print("dxscratch:")
+  print(" mov %rdi,%rcx")
+  print(" add $7,%rdi")
+  print(" js .Lbounds")
+  print(" and $-8,%rdi")
+  print(" mov %fs:dxptr@tpoff,%rax")
+  print(" add $23,%rax")
+  print(" and $-16,%rax")
+  print(" lea (%rax,%rdi),%rdx")
+  print(" cmp %fs:dxend@tpoff,%rdx")
+  print(" ja 1f")
+  print(" mov %rdx,%fs:dxptr@tpoff")
+  print(" mov %rcx,-8(%rax)")
+  print(" ret")
+  print("1:")
+  print(" push %rcx")
+  print(" add $32,%rdi")
+  print(" mov $1,%esi")
+  print(" call dxalloc")
+  print(" pop %rcx")
+  print(" add $23,%rax")
+  print(" and $-16,%rax")
+  print(" mov %rcx,-8(%rax)")
+  print(" ret")
+  print(".globl __wrap_calloc")
+  print("__wrap_calloc:")
+  print(" imul %rsi,%rdi")
+  print(" jo .Lbounds")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" jne dxscratch")
+  print(" cmp $1024,%rdi")
+  print(" ja 1f")
+  print(" push %rdi")
+  print(" call __wrap_malloc")
+  print(" pop %rdx")
+  print(" mov %rax,%rdi")
+  print(" xor %esi,%esi")
+  print(" jmp memset")
+  print("1:")
+  print(" mov $1,%esi")
+  print(" jmp __real_calloc")
+  print(".globl __wrap_free")
+  print("__wrap_free:")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" je 1f")
+  print(" call dxinside")
+  print(" jz 1f")
+  print(" ret")
+  print("1:")
+  print(" cmp dxlow(%rip),%rdi")
+  print(" jb __real_free")
+  print(" cmp dxhigh(%rip),%rdi")
+  print(" jae __real_free")
+  print(" mov -8(%rdi),%rcx")
+  print(" shr $1,%rcx")
+  print(" mov %fs:0,%rdx")
+  print(" lea dxsbins@tpoff(%rdx,%rcx),%rdx")
+  print(" mov (%rdx),%rcx")
+  print(" mov %rcx,(%rdi)")
+  print(" mov %rdi,(%rdx)")
+  print(" ret")
+  print(".globl __wrap_realloc")
+  print("__wrap_realloc:")
+  print(" test %rdi,%rdi")
+  print(" jnz 1f")
+  print(" mov %rsi,%rdi")
+  print(" jmp __wrap_malloc")
+  print("1:")
+  print(" cmpq $0,%fs:dxdepth@tpoff")
+  print(" je 2f")
+  print(" call dxinside")
+  print(" jnz 3f")
+  print("2:")
+  print(" cmp dxlow(%rip),%rdi")
+  print(" jb __real_realloc")
+  print(" cmp dxhigh(%rip),%rdi")
+  print(" jae __real_realloc")
+  print("3:")
+  print(" cmp %rsi,-8(%rdi)")
+  print(" jae 4f")
+  print(" push %rbx")
+  print(" push %r12")
+  print(" sub $8,%rsp")
+  print(" mov %rdi,%rbx")
+  print(" mov %rsi,%rdi")
+  print(" call __wrap_malloc")
+  print(" mov %rax,%r12")
+  print(" mov -8(%rbx),%rdx")
+  print(" mov %rax,%rdi")
+  print(" mov %rbx,%rsi")
+  print(" call memcpy")
+  print(" mov %rbx,%rdi")
+  print(" call __wrap_free")
+  print(" mov %r12,%rax")
+  print(" add $8,%rsp")
+  print(" pop %r12")
+  print(" pop %rbx")
+  print(" ret")
+  print("4:")
+  print(" mov %rdi,%rax")
+  print(" ret")
+  # an independent copy of a string: header and bytes in one block, not owned (cap 0)
+  print("Vdxstrclone:")
+  print(" cmp $_end,%rdi")
+  print(" jae 1f")
+  print(" mov %rdi,%rax")
+  print(" ret")
+  print("1:")
+  print(" cmpq $0,8(%rdi)")
+  print(" jne 1f")
+  print(" mov $.Lnotext,%eax")
+  print(" ret")
+  print("1:")
+  print(" push %rbx")
+  print(" mov %rdi,%rbx")
+  print(" mov 8(%rbx),%rdi")
+  print(" add $25,%rdi")
+  print(" mov $1,%esi")
+  print(" call dxalloc")
+  print(" mov 8(%rbx),%rdx")
+  print(" mov (%rbx),%rsi")
+  print(" lea 24(%rax),%rdi")
+  print(" mov %rdi,(%rax)")
+  print(" mov %rdx,8(%rax)")
+  print(" movq $0,16(%rax)")
+  print(" mov %rax,%rbx")
+  print(" test %rdx,%rdx")
+  print(" jz 1f")
+  print(" call memcpy")
+  print("1:")
+  print(" mov %rbx,%rax")
+  print(" pop %rbx")
+  print(" ret")
+
+# The wrapper of a scoped function: `spec` is "param=ctor" (a fresh value built inside the region)
+# "param=out" (a list of scalars appended to the caller's afterwards) or "param=keep" (the
+# caller's, which the function leaves holding what it held, growing nothing in it). The result is deep-copied
+# out. The function must not keep anything else alive: it is named on the command line by someone
+# who has checked that.
+fn scoped(g: Info, f: N, spec: {Str: Str}, arm: Bool):
+  if f.a or f.ret == "~void": panic("cannot scope {f.n}")
+  var b = B()
+  b.arm = arm
+  b.bare = true
+  b.id = 900000000
+  let params = f.c[0].c
+  var slots: [Str] = []
+  var caller: [Str] = []
+  for i in 0..params.len:
+    if i < 6: b.code += " mov " + reg(i) + ",%rax\n"
+    else: b.code += " mov {16 + 8 * (i - 6)}(%rbp),%rax\n"
+    slots.push(save(&b))
+  # a text it owns (cap > 0: nobody shares it) is lent to the body, and freed after
+  var freed: [Str] = []
+  for i in 0..params.len:
+    if params[i].b and params[i].ty == "Str":
+      let l = newlabel(&b)
+      let keep = tmp(&b)
+      b.code += " movq $0,{keep}\n cmpq $0,%fs:dxdepth@tpoff\n jne {l}\n mov {slots[i]},%rax\n mov 16(%rax),%rax\n mov %rax,{keep}\n mov {slots[i]},%rax\n movq $-1,16(%rax)\n{l}:\n"
+      freed.push(keep)
+  let desc = descriptor(g, &b, f.ret)
+  let through = newlabel(&b)
+  b.code += " cmpq $0,%fs:dxdepth@tpoff\n jne {through}\n call dxenter\n"
+  var args1: [Str] = []
+  var outs: [Int] = []
+  for i in 0..params.len:
+    let name = params[i].n
+    var arg = slots[i] + ""
+    if name in spec and spec[name] != "keep":
+      if not params[i].a: panic("scoped parameter {name} is not var")
+      let cell = alloc(&b, 1)
+      if spec[name] == "out":
+        outs.push(i)
+        let list = alloc(&b, 3)
+        b.code += " mov {list},%rax\n"
+      else: b.code += " call V{spec[name]}\n"
+      b.code += " mov {cell},%rcx\n mov %rax,(%rcx)\n"
+      arg = cell
+    elif params[i].a and not (name in spec): panic("var parameter {name} needs a scratch rule")
+    args1.push(arg)
+    caller.push(arg + "")
+  call(&b, "V{f.n}_body", args1)
+  let result = save(&b)
+  b.code += " call dxsuspend\n"
+  let used = save(&b)
+  call(&b, "Vdxclone", ["$" + desc, result])
+  let copy = save(&b)
+  for i in outs:
+    b.code += " mov {slots[i]},%rax\n mov (%rax),%rdi\n mov {caller[i]},%rax\n mov (%rax),%rsi\n call Vdxappend\n"
+  call(&b, "dxreset", [used])
+  var k = 0
+  for i in 0..params.len:
+    if params[i].b and params[i].ty == "Str":
+      b.code += " mov {freed[k]},%rcx\n mov {slots[i]},%rdi\n mov %rcx,16(%rdi)\n call dxdropstr\n"
+      k += 1
+  b.code += " mov {copy},%rax\n xor %edx,%edx\n leave\n ret\n{through}:\n"
+  call(&b, "V{f.n}_body", slots)
+  b.code += " leave\n ret\n"
+  let size = (b.peak + 15) / 16 * 16
+  write(".text\nV{f.n}:\n push %rbp\n mov %rsp,%rbp\n sub ${size},%rsp\n" + b.code + ".data\n" + b.data)
+
+fn loadtree(var g:Info,src:Str,support:Bool):
+  var pos=0
+  while pos<src.len:
+    let e=parse(src,&pos)
+    if support and e.n=="main": continue
+    let i=g.items.len
+    if not support and e.n in g.fun: panic("duplicate or reserved native name {e.n}")
+    if e.k=="fn": g.fun[e.n]=i
+    elif e.k=="type":
+      g.rec[e.n]=i
+      for j in 0..e.c.len: g.fields[e.n+"."+e.c[j].n]=j
+    elif e.k=="const": g.con[e.n]=i
+    elif e.k=="enum":
+      for j in 0..e.c.len:
+        let name=e.c[j].n
+        g.variants[name]=j
+        let sep=name.find("__")
+        if sep>=0: g.variants[name[sep+2..name.len]]=j
+    g.items.push(e)
+
+fn main(fs:Fs) throws:
+  var av:[Str]=[]
+  var arm=false
+  var mac=false
+  for x in args():
+    if x=="--arm64" or x=="--macos": arm=true
+    else: av.push(x+"")
+    if x=="--macos": mac=true
+  if av.len==2 and av[1]=="--version":
+    print("Vu x64 direct emitter (experimental)")
+    return
+  if av.len<3: fail "usage: emit support.tree program.tree [function:param=ctor|out|keep,...]..."
+  var g=Info()
+  loadtree(&g,fs.read(av[1])?,true)
+  loadtree(&g,fs.read(av[2])?,false)
+  prelude(arm,mac)
+  var scopes: {Str: {Str: Str}} = {}
+  for i in 3..av.len:
+    let parts = av[i].split(":")
+    var spec: {Str: Str} = {}
+    for item in parts[1].split(","):
+      let kv = item.split("=")
+      spec[kv[0]] = kv[1] + ""
+    if not (parts[0] in g.fun): fail "no function {parts[0]} to scope"
+    scopes[parts[0] + ""] = spec
+    g.keep[parts[0] + ""] = true
+    reach(&g, parts[0])
+  var drops:{Str:Int}={}
+  var lits:{Str:Str}={}
+  var id=0
+  var errors=0
+  var jobs:[Job]=[]
+  for f in g.items:
+    if f.k!="fn" or f.o=="extern": continue
+    if intrinsic(f.n): continue
+    var b=B()
+    b.id=id
+    b.func=f.n+""
+    b.arm=arm
+    swap(&b.lits,&lits)
+    b.leak=f.n in g.scratch
+    b.status=fallible(f)
+    b.ret=f.ret+""
+    params(&b,f.c[0])
+    own_params(g,&b,f)
+    begin_texts(g,&b,f)
+    stmt(g,&b,f.c[1])
+    if not ends(f.c[1]): drop_from(&b,0)
+    for key,v in b.drops: drops[key]=v
+    id=b.id
+    swap(&b.lits,&lits)
+    errors+=b.errors.len
+    b.data+=".balign 8\nClos{f.n}: .quad V{f.n}\n"
+    var suffix="_slow" if f.n=="dxpush" or f.n=="dxrepeat" else ""
+    if f.n in scopes:
+      suffix="_body"
+      scoped(g,f,scopes[f.n],arm)
+    let j=job(b,"V"+f.n+suffix)
+    jobs.push(j)
+  var texts:[Str]=[]
+  for i in 0..jobs.len: texts.push("")
+  par for i in 0..jobs.len: texts[i]=finish(jobs[i])
+  for t in texts: write(t)
+  var todo:[Str]=[]
+  var made:{Str:Int}={}
+  for key,v in drops: todo.push(key+"")
+  var tables=".data\n"
+  while todo.len>0:
+    let t=todo.pop()
+    if t in made: continue
+    made[t]=1
+    tables+=droptable(g,t,&todo)
+  write(tables)
+  if errors>0: fail "{errors} unsupported operations"
+

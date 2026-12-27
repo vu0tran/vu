@@ -1,0 +1,91 @@
+# Direct Vu backend
+
+Experimental build of vknip for x86-64 Linux, ARM64 Linux and ARM64 macOS (arm64.vu lowers the
+x86-64 text this backend writes: see [HANDOFF.md](HANDOFF.md)). The compiler and application source
+revision is vu0tran/vu at 9490781726d809729b27436195c01710c3909f66. Start with [HANDOFF.md](HANDOFF.md) for the active performance targets.
+The normal Vu driver is unchanged.
+
+## Implementation
+
+* front.sh builds a private copy of the Vu checker with expression type
+  retention enabled. front.vu calls the stock checker with C output off and
+  writes a checked tree in preorder. The normal checker still contains logic
+  shared with the stock C generator.
+* emit.vu reads those trees. It builds function, field and enum tables and emits
+  GNU x86-64 assembly directly. It implements the calling convention, control
+  flow, closures, worker thunks, record layout, inlining of small functions,
+  the allocator, string comparisons and hashing.
+* emit.vu relies on Vu's rules instead of alias analysis. A loaded path such as
+  a.b[i].c is kept until this function assigns to it, passes it with & or calls
+  a method that changes it (path, kill). A list, map or struct held by a local
+  nothing takes from is freed when its scope ends (escapes, dropvalue).
+* regalloc.vu parses each function's assembly, computes liveness, colors the
+  stack slots into registers, removes redundant moves and unreachable code, and
+  turns runs of tests against constants into jump tables.
+* A function named on emit's command line runs in a scratch region: everything
+  it allocates goes when it returns, but for its result, which is copied out.
+  build.sh does this for extract.analyze_tc and says why it is safe. The region
+  also takes the C runtime's allocations (--wrap=malloc).
+* support.vu implements ordered hash tables, lists, stable sorting and typed
+  JSON conversions. The direct emitter recognizes its word operations as
+  intrinsics. Their declarations in support.vu are for the checker.
+* build.sh compiles both Vu inputs from source on every invocation and runs
+  GNU as. In parallel, runtime.sh builds the existing handwritten runtime and
+  FFI sources with GCC and exports local symbols with GNU objcopy. GCC drives
+  the final system link. There is no generated application C, LLVM IR, bitcode,
+  C++ reader or LLVM fallback. The compiler bootstrap still uses stock vuc,
+  which normally relies on a C compiler.
+* The experiment
+  uses the System V ABI, GNU binutils, Linux TLS and non-PIE linking.
+
+## Reproduce
+
+Use a clean checkout of the revision above on Linux x86-64 with GCC, GNU
+binutils and Python 3. Run the first shell script below once to build the compiler tools. The script bootstraps
+compiler/vuc from the checkout if needed.
+
+```sh
+d=compiler/x64/direct
+sh "$d/front.sh"
+sh "$d/smoke.sh"
+sh "$d/build.sh" /tmp/vknip-native
+/tmp/vknip-native --version
+```
+
+For the LLVM comparison, use stock vuc with Clang 19 on PATH and provide
+the unpacked npm package pdf-lib 1.17.1 including its published sources,
+declarations and JavaScript. Omit the last option to run just the generated
+projects. Use disposable output paths.
+
+```sh
+d=compiler/x64/direct
+CC=clang-19 python3 "$d/measure.py" llvm -o /tmp/vknip-llvm
+python3 "$d/measure.py" native --runs 5 -o /tmp/vknip-native
+python3 "$d/check.py" /tmp/vknip-native /tmp/vknip-llvm
+python3 "$d/bench.py" /tmp/vknip-native /tmp/vknip-llvm --runs 21 --pdf-lib /path/to/pdf-lib
+python3 "$d/paired.py" /path/to/pdf-lib /tmp/vknip-llvm /tmp/vknip-native
+python3 "$d/stress.py" /tmp/vknip-native /tmp/vknip-llvm
+python3 "$d/stress.py" /tmp/vknip-native /tmp/vknip-llvm --memory 200,1000,4000
+python3 "$d/fuzz.py" --seed 1 --batches 12 --cases 25 --known
+```
+
+## Limits
+
+Use trusted inputs and disposable projects for testing. This is a prototype
+for this source tree. It is not a general-purpose replacement for vuc.
+The build driver lists vknip's three C dependencies explicitly. Support for
+external signatures, enum payloads, JSON descriptors, exceptions, defaults,
+numerical conversions and collection operations covers a subset of Vu.
+The emitter has its own pointer-based value representation. It does not yet
+fully enforce Vu's copy, lifetime, aliasing, overflow and bounds semantics.
+Some invalid operations abort. Unsupported programs may miscompile.
+
+Integer overflow wraps. Failed bounds checks abort without vuc's message.
+These stop the build instead of compiling wrongly: named arguments out of
+order, match on literals, sort(key:), == on lists, maps and structs, min and max
+of Floats, and stored optional numbers.
+
+A text stored in more than one place is never freed, so watch mode and very
+large workspaces still accumulate memory. Avoid
+file-changing modes such as --fix, which are untested.
+See RESULTS.md and measurements for timing details.

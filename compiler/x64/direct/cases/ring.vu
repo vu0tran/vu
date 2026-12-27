@@ -1,0 +1,22 @@
+# Neighbours on a ring, for every size, and the same shapes where the rule doesn't hold.
+fn main():
+  var s = 0
+  for n in 1..12:
+    for i in 0..n:
+      let l = (i + n - 1) % n
+      let r = (i + 1) % n
+      let m = (n + i - 1) % n
+      s = s * 31 % 1000003 + l * 100 + r * 10 + m
+      for j in 2..n: s = (s * 7 + (j + 1) % n + (j + n - 1) % n + (i + j) % n) % 1000003
+  print("{s}")
+  var k = 5
+  for i in 0..k:
+    if i == 2: k = 3
+    s = s * 3 % 1000003 + (i + 1) % k
+  var n = 4
+  for i in -3..n: s = s * 5 % 1000003 + (i + 1) % n + 9
+  for i in 0..n:
+    n = 7
+    s = s * 5 % 1000003 + (i + n - 1) % n
+  for i in 0..9: s = s * 5 % 1000003 + (i + 1) % n + (i + 2) % n
+  print("{s}")

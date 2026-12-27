@@ -1,0 +1,61 @@
+# if x: a = p else: a = q, and nested choices, over every small input; and splits on one byte at
+# every length and place.
+fn rule(a, n: Int) -> Int:
+  var r = -1
+  if a == 1: r = 1 if n == 2 or n == 3 else 0
+  else: r = 1 if n == 3 else 0
+  return r
+
+fn clamp(x, lo, hi: Int) -> Int:
+  return lo if x < lo else hi if x > hi else x
+
+fn cells(xs: [Int], var out: [Int], var flags: [Bool]):
+  for i in 0..xs.len:
+    if xs[i] >= 0 and xs[i] != 4: out[i] = xs[i]
+    else: out[i] = -7
+    if xs[i] < 3: flags[i] = true
+    else: flags[i] = false
+
+fn kinds(s: Str, n: Int) -> Str:
+  var o = ""
+  for i in 0..s.len:
+    let c = s[i]
+    if c >= '0' and c <= '9': o += "d"
+    elif (c >= 'a' and c < 'g') or (c > '@' and c <= 'F'): o += "x"
+    elif c < ' ' or c > '~': o += "?"
+    else: o += "."
+  var x = n
+  for i in 0..4:
+    o += "1" if x >= -2 and x <= 2 else "0"
+    if x <= -1 or x >= 3: o += "b"
+    x -= 2
+  return o
+
+fn main():
+  print(kinds("09/:afg`AFG@ ~" + chr(127) + chr(31) + chr(0), 5))
+  var line = ""
+  for a in 0..3:
+    for n in 0..9: line += "{rule(a, n)}"
+  for x in -3..12: line += " {clamp(x, 0, 7)}"
+  print(line)
+  let xs = [3, -1, 4, 0, 9, 2]
+  var out = [0] * 6
+  var flags = [false] * 6
+  cells(xs, &out, &flags)
+  var s = ""
+  for i in 0..6: s += "{out[i]}:{flags[i]} "
+  print(s)
+  var sum = 0
+  for n in 0..27:
+    for at in 0..n + 1:
+      var t = ""
+      for i in 0..n: t += "," if i == at or i == at * 2 + 1 else chr(97 + i % 26)
+      let ps = t.split(",")
+      sum = sum * 31 % 1000003 + ps.len
+      for p in ps: sum = (sum * 33 + p.len) % 1000003
+      if "/".join(ps) != t.replace(",", "/"): print("bad {n} {at} {t}")
+  print("{sum}")
+  let odd = chr(1) + "," + chr(1) + chr(1) + ",," + chr(127) + chr(128) + "é,ÿ-" + chr(45)
+  for p in odd.split(","): print("{p.len}")
+  for p in "a-b\nc--d".split("-"): print("[{p}]")
+  print("{"".split(",").len} {",".split(",").len}")

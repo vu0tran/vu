@@ -1,0 +1,45 @@
+# Division and remainder by constants, against the same by variables.
+fn check(a, b, c, d: Int, var bad: Int):
+  if a != b or c != d: bad += 1
+
+fn main():
+  let xs = [0, 1, -1, 2, -2, 6, 7, 8, -7, -8, 9, 99, 100, 1000, -1000, 65535, 65536, -65536, 2147483647, 2147483648, -2147483648, 4611686018427387904, -4611686018427387904, 9223372036854775807, -9223372036854775807, -9223372036854775807 - 1]
+  let ks = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 25, 53, 64, 80, 100, 125, 625, 1000, 1024, 32768, 65536, 1000003, 1000000007, 1073741824, 2147483647]
+  var bad = 0
+  var sum = 0
+  var seed = 12345
+  for i in 0..3000:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let x = xs[i] if i < xs.len else seed >> (i % 63)
+    for k in ks: sum = sum *% 31 +% (x / k) *% 7 +% x % k
+    check(x / 1, x / ks[0], x % 1, x % ks[0], &bad)
+    check(x / 2, x / ks[1], x % 2, x % ks[1], &bad)
+    check(x / 3, x / ks[2], x % 3, x % ks[2], &bad)
+    check(x / 5, x / ks[3], x % 5, x % ks[3], &bad)
+    check(x / 6, x / ks[4], x % 6, x % ks[4], &bad)
+    check(x / 7, x / ks[5], x % 7, x % ks[5], &bad)
+    check(x / 8, x / ks[6], x % 8, x % ks[6], &bad)
+    check(x / 9, x / ks[7], x % 9, x % ks[7], &bad)
+    check(x / 10, x / ks[8], x % 10, x % ks[8], &bad)
+    check(x / 11, x / ks[9], x % 11, x % ks[9], &bad)
+    check(x / 12, x / ks[10], x % 12, x % ks[10], &bad)
+    check(x / 13, x / ks[11], x % 13, x % ks[11], &bad)
+    check(x / 25, x / ks[12], x % 25, x % ks[12], &bad)
+    check(x / 53, x / ks[13], x % 53, x % ks[13], &bad)
+    check(x / 64, x / ks[14], x % 64, x % ks[14], &bad)
+    check(x / 80, x / ks[15], x % 80, x % ks[15], &bad)
+    check(x / 100, x / ks[16], x % 100, x % ks[16], &bad)
+    check(x / 125, x / ks[17], x % 125, x % ks[17], &bad)
+    check(x / 625, x / ks[18], x % 625, x % ks[18], &bad)
+    check(x / 1000, x / ks[19], x % 1000, x % ks[19], &bad)
+    check(x / 1024, x / ks[20], x % 1024, x % ks[20], &bad)
+    check(x / 32768, x / ks[21], x % 32768, x % ks[21], &bad)
+    check(x / 65536, x / ks[22], x % 65536, x % ks[22], &bad)
+    check(x / 1000003, x / ks[23], x % 1000003, x % ks[23], &bad)
+    check(x / 1000000007, x / ks[24], x % 1000000007, x % ks[24], &bad)
+    check(x / 1073741824, x / ks[25], x % 1073741824, x % ks[25], &bad)
+    check(x / 2147483647, x / ks[26], x % 2147483647, x % ks[26], &bad)
+  print("{bad} {sum}")
+  var m = 0
+  for i in -300..300: m = m *% 31 +% ((i & 7) ^ (i & -8) | 256) +% (i ^ 65535) +% (i & 5)
+  print("{m}")
