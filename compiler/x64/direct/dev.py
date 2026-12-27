@@ -10,7 +10,7 @@
 NAME is part of a program's path. Kept in ~/.cache/vu-x64: the C runtime's object, stock vuc's
 binaries (clang-19) with their output, each under a hash of what it was made from.
 measure.py doesn't use any of it: a cold build is timed with nothing kept."""
-import hashlib, json, os, platform, statistics as S, subprocess, sys, tempfile, threading, time
+import functools, hashlib, json, os, platform, re, statistics as S, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 D = Path(__file__).resolve().parent
@@ -36,8 +36,11 @@ PROGRAMS = {
 
 def digest(*parts):
     h = hashlib.sha256()
-    for p in parts: h.update(p.read_bytes() if isinstance(p, Path) else str(p).encode())
+    for p in parts: h.update(of_file(p, p.stat().st_mtime_ns) if isinstance(p, Path) else str(p).encode())
     return h.hexdigest()[:16]
+
+@functools.lru_cache(None)
+def of_file(p, changed): return hashlib.sha256(p.read_bytes()).digest()
 
 def kept(name, make):
     """The file STORE/name, made by make(path) the first time."""
@@ -53,12 +56,12 @@ VERBOSE = "VERBOSE" in os.environ
 ARM = platform.machine() in ("aarch64", "arm64")   # this machine
 CROSS = "" if ARM else "aarch64-linux-gnu-"
 
-def runtime(arm=ARM):
+def runtime(arm=ARM, own=()):   # own: the program's C files
     opt = os.environ.get("VU_RT_OPT", "-O1")
     parts = [*sorted((ROOT / "compiler/rt").glob("*.c")), *sorted((ROOT / "std").glob("*.c")),
-             ROOT / "knip/term_glue.c", D / "runtime.sh"]
+             ROOT / "knip/term_glue.c", D / "runtime.sh", *map(Path, own)]
     return kept("lib-" + digest(opt, arm, *parts) + ".o", lambda out: subprocess.run(
-        ["sh", D / "runtime.sh", out], check=True, env=dict(ENV, VU_X64_CROSS=CROSS if arm else "")))
+        ["sh", D / "runtime.sh", out, *own], check=True, env=dict(ENV, VU_X64_CROSS=CROSS if arm else "")))
 
 def lowering():
     return kept("arm64-" + digest(VUC, D / "arm64.vu"), lambda out: subprocess.run(
@@ -71,16 +74,34 @@ def emitter(fast):
         subprocess.run([VUC, *cmd], check=True, stdout=subprocess.DEVNULL)
     return kept(("q" if fast else "o") + "-" + digest(VUC, D / "emit.vu", D / "regalloc.vu"), make)
 
-def tree(src):
-    r = subprocess.run([D / "front", src], env=ENV, capture_output=True)
+def tree(src, glue=""):
+    """The checked program. glue: a file for the names of its C files and libraries (front.vu)."""
+    env = dict(ENV, VU_X64_GLUE=str(glue))
+    r = subprocess.run([D / "front", src], env=env, capture_output=True)
     # (a list per field, front.vu's choice, can't be made of a list declared in a loop: as written then)
-    if r.returncode: r = subprocess.run([D / "front", src], env=dict(ENV, VU_X64_SOA="0"), capture_output=True)
+    if r.returncode: r = subprocess.run([D / "front", src], env=dict(env, VU_X64_SOA="0"), capture_output=True)
     if r.returncode: raise RuntimeError(r.stderr.decode()[:300])
     return r.stdout
 
+def modules(src):
+    """src and the modules beside it that it imports, and that these do."""
+    found, todo = {}, [Path(src)]
+    while todo:
+        p = todo.pop()
+        if p in found or not p.exists(): continue
+        found[p] = True
+        todo += [p.parent / (m + ".vu") for m in re.findall(r"^(?:import|from)\s+(\w+)", p.read_text(errors="replace"), re.M)]
+    return sorted(found)
+
 def tree_of(src):   # (the checked tree depends on the source and what it imports, never on emit.vu)
-    parts = [D / "front", *sorted(src.parent.glob("*.vu")), *sorted((ROOT / "std").glob("*.vu"))]
-    return kept("tree-" + digest(str(src), *parts), lambda out: out.write_bytes(tree(src)))
+    parts = [D / "front", *modules(src), *sorted((ROOT / "std").glob("*.vu"))]
+    name = "tree-" + digest(str(src), *parts)
+    return kept(name, lambda out: out.write_bytes(tree(src, STORE / (name + ".glue"))))
+
+def glue_of(src):
+    """A program's own C files, and the flags for its libraries."""
+    lines = Path(str(tree_of(src)) + ".glue").read_text().split()
+    return [x for x in lines if not x.startswith("-l")], [x for x in lines if x.startswith("-l")]
 
 def build(emit, src, out, arm=ARM, tree=None):
     """None, or why the backend refused the program."""
@@ -90,15 +111,16 @@ def build(emit, src, out, arm=ARM, tree=None):
                                stdout=f, stderr=subprocess.PIPE)
         if r.returncode: return r.stderr.decode().split("\n")[0]
         cross = CROSS if arm else ""
+        own, libs = glue_of(src) if src else ([], [])   # (fuzz.py gives the tree itself)
         if arm:
             with open(t + "/b.s", "w") as f: subprocess.run([lowering(), t + "/a.s"] + ["--macos"] * MAC, stdout=f, check=True)
             os.replace(t + "/b.s", t + "/a.s")
         if MAC:
             subprocess.run(["cc", "-c", t + "/a.s", "-o", t + "/a.o"], check=True)
-            subprocess.run(["cc", "-Wl,-dead_strip", t + "/a.o", runtime(), "-o", out], check=True)
+            subprocess.run(["cc", "-Wl,-dead_strip", t + "/a.o", runtime(arm, own), *libs, "-o", out], check=True)
             return
         subprocess.run([cross + "as", t + "/a.s", "-o", t + "/a.o"], check=True)
-        subprocess.run([cross + "gcc", "-no-pie", WRAP, t + "/a.o", runtime(arm), "-lm", "-pthread", "-o", out], check=True)
+        subprocess.run([cross + "gcc", "-no-pie", WRAP, t + "/a.o", runtime(arm, own), *libs, "-lm", "-pthread", "-o", out], check=True)
 
 def launch(exe, core, cwd, emulate=False):
     with tempfile.TemporaryFile() as o:

@@ -1,0 +1,75 @@
+# Closures that give part of what they were passed: what stores it must not take it for its own.
+type Row:
+  name: Str
+  n: Int
+  at: Pt = Pt(0, 0)
+  note: Str? = nil
+type Pt:
+  x, y: Int
+fn distinct[T](rows: [T], key: fn(T) -> Str) -> Int:
+  var t: {Str: Bool} = {}
+  var ks: [Str] = []
+  var i = 0
+  while i < rows.len:
+    let e = min(i + 4, rows.len)
+    ks.truncate(0)
+    for r in rows[i..e]: ks.push(key(r))
+    for k in ks: t[k] = true
+    i = e
+  return t.len
+fn all[T, U](rows: [T], f: fn(T) -> U) -> [U]:
+  var out: [U] = []
+  for r in rows:
+    let one = f(r)
+    out.push(one)
+  return out
+fn deep(n: Int, f: fn(Row) -> Str, r: Row) -> Str:
+  if n == 0: return f(r)
+  return deep(n - 1, f, r)
+fn change(r: Row, f: fn(Row) -> Str) -> Row:
+  var s = f(r)
+  s += "!"
+  return Row(s, r.n)
+fn main():
+  var rows: [Row] = []
+  for i in 0..50: rows.push(Row("u{i % 7}", i, Pt(i, 1), "note {i}" if i % 2 == 0 else nil))
+  print("{distinct(rows, fn(r) => r.name)}")
+  let names = all(rows, fn(r) => r.name)
+  let own = all(rows, fn(r) => r.name + "'")
+  var pts = all(rows, fn(r) => r.at)
+  pts[3].x = 100
+  print("{names[8]} {own[8]} {pts[3].x} {rows[3].at.x} {rows[2].note else "?"}")
+  let fs: [fn(Row) -> Str] = [own fn(r: Row) => r.name, own fn(r: Row) => r.name + "+"]
+  var kept: [Str] = []
+  for f in fs:
+    for i in 0..3: kept.push(f(rows[i]))
+    kept.push(deep(3, f, rows[5]))
+    kept.push(fs[0](rows[6]))
+    let c = change(rows[4], f)
+    kept.push(c.name)
+  print(",".join(kept))
+  var m: {Str: Str} = {}
+  for r in rows: m[fs[1](r)] = fs[0](r)
+  var line = ""
+  for k, v in m: line += "{k}{v} "
+  print(line)
+  for r in rows[0..9]: line = r.name
+  print(line + rows[49].name)
+  # (var parameters, by way of functions written in place)
+  var s = "hi"
+  apply(own fn(var t: Str) => shout(&t), &s)
+  apply(own fn(var t: Str) => shout(&t), &s)
+  var n = 4
+  apply(add5, &n)
+  if grows(&n, own fn(var x: Int) => bigger(&x)): n += 1
+  print("{s} {n}")
+fn add5(var x: Int): x += 5
+fn shout(var t: Str): t += "!"
+fn bigger(var x: Int) -> Bool:
+  x *= 2
+  return x > 10
+fn grows(var n: Int, f: fn(var Int) -> Bool) -> Bool:
+  let was = n
+  if f(&n): return n > was
+  return false
+fn apply[T](f: fn(var T), var x: T): f(&x)

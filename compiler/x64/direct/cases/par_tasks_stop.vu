@@ -1,0 +1,14 @@
+# What only a task can do stops the program inside a par loop, also from a function called there.
+fn nap(os: Os, i: Int) -> Int:
+  os.sleep(0.001)
+  return i
+fn main(os: Os):
+  var xs = [0] * 4
+  par for i in 0..4: xs[i] = i * 2
+  print("{xs[3]}")
+  os.sleep(0.001)
+  par for i in 0..4: xs[i] = abs(xs[i] - 3)
+  os.sleep(0.001)
+  print("{xs[3]} {xs[0]}")
+  par for i in 0..4: xs[i] = nap(os, i)
+  print("{xs[0]}")
