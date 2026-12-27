@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Carved slabs handed out while in use
+
+A program with par loops or tasks could write over its own memory, since carved memory is given back
+(`8a833f01`). The walk that looks for slabs with no buffer in use counts the part of a slab its thread
+hasn't carved yet as free. A thread that had carved a slab to its end kept pointing at the few bytes
+left over; when another thread's walk took that slab and it was carved for a smaller size, those bytes
+counted as free buffers of the new size. If exactly that many buffers were still in use, the slab was
+handed out again under them. A leftover now counts only in a slab still of its own size.
+
+- The compiler hit it itself, as it generates C in parallel: on a 16-core Graviton4, main's crashed
+  with a segmentation fault in 1 of 400 builds of `ts/vtsc.vu`. With a check that reports such a slab
+  added, and in half the runs the walk made more often, 11 of 1,200 builds handed one out: 4 of those
+  failed, 3 wrote different C with no error, 4 came out right. All 1,189 others were right.
+- Test 7391 sets it up on purpose. Built with main's runtime it went wrong in 12 of 12 runs on that
+  machine (11 crashes, one with 6 strings changed); with the fix it was right in 50 of 50, and 1,000
+  of 1,000 builds of `ts/vtsc.vu` came out right.
+- The wrong number `6793_carve_par_phases` printed once may have been this. Not shown.
 ## The direct backend on ARM64: a 91% median
 
 `compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 the median of 33 programs other than vknip went
