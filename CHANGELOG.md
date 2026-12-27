@@ -26,6 +26,27 @@ ask. Now it does, and where no par loop can reach it the question is left out, a
 Tests: `tests/ffi/116_loop_moved_out`, which the compiler before this can't build, and `117_moved_loop_in_par`: the
 same function called from a par loop still stops the program with the message. One round; nothing else found.
 
+## Comprehensions over a list whose scans are kept
+
+`let ids = [r.id for r in s.rows if r.id > n]`, with no type written, was refused by `vu build` ("can't tell the
+type of this comprehension's elements") when `s.rows` is a list in a struct, though `vu check` took it: since
+scans are kept between calls, the comprehension's loop is one, and the checker, which reads the type from what
+that loop adds, didn't look inside. So was `s.rows = [Row(...) for r in s.rows if ...]`, and maps, sets and
+nested ones. It looks inside now, and past the marks that may stand before the loop.
+
+Two older faults beside it:
+
+- In `[i + r.id for i, r in s.rows]` the counter `i` was taken for an element when the type isn't written, which
+  refused the program (`vu check` too). It's an Int now.
+- A comprehension inside an expression, or making a map or a set, over a list the compiler stores split by field:
+  `vu build` refused it ("'for r in ...' needs a list"), as the rewrite passed over its loop.
+
+Attacked with tests 7424 and 7425 and with the generator of random programs for kept scans, which writes filtered
+comprehensions now (it hadn't: that is why it missed this). 120 of its programs compile, and 48 were run against
+the same program with nothing kept, 8 of them with ASan and UBSan: no difference. Rounds one to three found the
+two older faults and two mistakes in the mend itself (an element put together inside the filter's block; a list
+that is itself split by field); the last found nothing.
+
 ## Loops over maps with close Int keys
 
 The round below made these loops a little slower. Two changes:
