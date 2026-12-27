@@ -17,3 +17,12 @@ fn main():
       if d == 2: continue
       s += d
   print("{s} {a}")
+  # (the same name in each copy, with values that don't change)
+  var g: [Int] = []
+  for i in 0..100: g.push(i * i % 17)
+  let w = arg(1, 10)
+  for y in 1..w - 1:
+    for x in 1..w - 1:
+      for d in [-1, -w, -w - 1, w + 1, -2]: s = (s * 5 + g[y * w + x + d]) % 1000003
+      for d in [-3, -4]: s += d
+  print("{s}")

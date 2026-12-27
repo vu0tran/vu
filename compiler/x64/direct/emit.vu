@@ -9565,22 +9565,38 @@ fn lifted(var e:N):
   if e.k!="range" or e.o!="" or e.a or e.b or e.c.len!=3 or e.c[2].k!="block": return
   if not simple(e.c[0]) or not (simple(e.c[1]) or (e.c[1].k=="field" and e.c[1].n=="len" and e.c[1].c[0].k=="name")): return
   var up:[N]=[]
-  var rest:[N]=[]
   var on=true
-  for x in e.c[2].c:
-    if on and x.k=="let" and not x.a and x.o=="" and x.c[0].k=="bin" and simple(x.c[0]) and still_there(e,x.c[0]): up.push(copy_path(x))
-    else:
-      rest.push(copy_path(x))
-      # (as far as nothing before it leaves the turn, or can be seen)
-      if x.k!="let" and x.k!="assign" and x.k!="block" and x.k!="if": on=false
-      elif x.k!="let" and (leaves(x,false) or shows(x)): on=false
-      elif x.k=="let" and shows(x): on=false
+  let rest=without(e.c[2],e,&up,&on)
   if up.len==0: return
   var loop=copy_path(e)
-  loop.c[2].c=rest
+  loop.c[2]=rest
   up.push(loop)
   let some=node("if","","","",e,[node("bin","","<","Bool",e,[copy_path(e.c[0]),copy_path(e.c[1])]),node("block","","","",e,up)])
   e=some
+
+# The block b, a turn of the loop e or the part of one that's reached first, without what goes in front of the loop
+# (up). on: whether everything so far runs at every turn, and can't be seen.
+fn without(b,e:N,var up:[N],var on:Bool)->N:
+  var rest:[N]=[]
+  for x in b.c:
+    if on and x.k=="let" and not x.a and x.o=="" and (x.c[0].k=="bin" or x.c[0].k=="un") and steady_sum(x.c[0]) and still_there(e,x.c[0]) and count_lets(e,x.n)==1:
+      up.push(copy_path(x))
+      continue
+    if on and x.k=="block":
+      rest.push(without(x,e,&up,&on))
+      continue
+    rest.push(copy_path(x))
+    # (as far as nothing before it leaves the turn, or can be seen)
+    if x.k!="let" and x.k!="assign" and x.k!="if": on=false
+    elif shows(x) or (x.k!="let" and leaves(x,false)): on=false
+  var y=copy_path(b)
+  y.c=rest
+  return y
+
+fn steady_sum(e:N)->Bool:
+  if e.k=="un": return e.o=="-" and steady_sum(e.c[0])
+  if e.k=="bin": return e.o in ["+","-","*","+%","-%","*%","&","|","^"] and (e.t=="Int" or e.t=="Float") and steady_sum(e.c[0]) and steady_sum(e.c[1])
+  return e.k in ["name","int","float","char"]
 
 # Whether e may do more than work something out: a call, a loop.
 fn shows(e:N)->Bool:
