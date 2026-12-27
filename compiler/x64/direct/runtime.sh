@@ -34,6 +34,7 @@ END
 parts="$parts -include $w/keep.h"
 out=$1
 shift
+own=$#
 for f in "$@"; do
   case $f in */std/dir_glue.c|*/std/stdio_glue.c|*/knip/term_glue.c) ;; *) parts="$parts -include $f";; esac
 done
@@ -44,7 +45,7 @@ if [ "${VU_TARGET:-}" = macos ]; then
   # (arm_neon.h comes before that: its functions have no code of their own)
   echo '#define static __attribute__((used)) static' >"$w/used.h"
   ${VU_X64_CC:-cc} ${VU_RT_OPT:--O1} $defs -include arm_neon.h -include "$w/used.h" $parts -S knip/term_glue.c -o "$w/base.s"
-  awk '/^_v[a-z]*_[A-Za-z0-9_]*:/ {n = $1; sub(/:.*/, "", n); print "\t.globl\t" n}
+  awk -v own="$own" '/^_v[a-z]*_[A-Za-z0-9_]*:/ || (own > 0 && /^_[A-Za-z0-9_]*:/) {n = $1; sub(/:.*/, "", n); print "\t.globl\t" n}
        !/\.no_dead_strip/ {print}' "$w/base.s" |
     sed -E 's/([^A-Za-z0-9_$.])_(malloc|calloc|realloc|free)([^A-Za-z0-9_$]|$)/\1___wrap_\2\3/g' >"$w/lib.s"
   ${VU_X64_CC:-cc} -c "$w/lib.s" -o "$out"

@@ -80,7 +80,8 @@ for this source tree. It is not a general-purpose replacement for vuc.
 build.sh lists vknip's three C dependencies explicitly; compile.sh takes a program's own from its extern
 blocks. The emitter has its own pointer-based value representation.
 
-`python3 sweep.py tests` runs the repository's own tests (tests/targeted and tests/modules) through it: @@FIGURES@@.
+`python3 sweep.py tests` runs the repository's own tests (tests/targeted and tests/modules) through it: on 2026-12-27, of 2,295 programs, 2,086 were right, 209
+were refused and none was compiled wrongly (ARM64 macOS; x86-64 not run since this grew).
 A refusal names what it can't do and stops the build. That sweep is only as good as the tests: a program can
 still be compiled wrongly.
 

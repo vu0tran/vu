@@ -21,7 +21,8 @@ which earlier figures were without: compare nothing with a figure from before th
 | 164 other benchmarks (sweep.py bench), median | 55% | not run |
 | the same, geometric mean | 40% | not run |
 
-**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: @@FIGURES@@. A wrong one is
+**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on 2026-12-27, of 2,295 programs, 2,086 were right, 209
+were refused and none was compiled wrongly (ARM64 macOS; x86-64 not run since this grew). A wrong one is
 a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine. design/hof2 runs out of memory
 (closures are never freed).
 
