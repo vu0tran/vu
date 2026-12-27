@@ -1356,7 +1356,7 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
     call(&b,"Vdxrepeat_slow",[x,y])
     return
   if op=="in" and u=="Str":
-    call(&b,"vu_str_find",[y,x])
+    call(&b,"Vdxfindtext",[y,x])
     b.code += " cmp $0,%rax\n setge %al\n movzbq %al,%rax\n"
     return
   if is_set(t) and op in ["|","&","-","^"]:
@@ -2273,16 +2273,18 @@ fn splitloop(var b:B,x:Str,y:Str,chars:Bool,only:Int):
     call(&b,"Vdxsplitws",[out,x])
     b.code+=" mov {out},%rax\n"
     return
+  if not chars:
+    call(&b,"Vdxsplitby",[out,x,y])
+    b.code+=" mov {out},%rax\n"
+    return
   let i = tmp(&b)
   let ip = address(&b,i)
   let l = newlabel(&b)
   let end = newlabel(&b)
   b.code += " movq $0,{i}\n{l}:\n"
   let item = alloc(&b,3)
-  if chars: call(&b,"vu_char_next",[x,ip,item])
-  else: call(&b,"vu_split_view",[x,y,ip,item,"$1"])
+  call(&b,"vu_char_next",[x,ip,item])
   b.code += " test %al,%al\n jz {end}\n"
-  if not chars: b.code += " mov {item},%rcx\n movq $0,16(%rcx)\n"
   call(&b,"Vdxpush",[out,item])
   b.code += " jmp {l}\n{end}:\n mov {item},%rdi\n mov $24,%esi\n call Vdxfree\n"
   b.code += " mov {out},%rax\n"
@@ -2311,7 +2313,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxregrow","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxload4s","dxstore4","dxlanes4","dxlanesless4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1","dxlanes","dxlanesless","dxpiece","dxask","dxsays"] or n.startswith("dxc_")
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxregrow","dxtext","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxload4s","dxstore4","dxlanes4","dxlanesless4","dxctz","dxfetch","dxraw","dxwords","dxmemchr","dxload1","dxlanes","dxlanesless","dxpiece","dxask","dxsays"] or n.startswith("dxc_")
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -3206,7 +3208,7 @@ fn invoke1(g:Info,var b:B,e:N):
         b.code+=" mov {x},%rcx\n mov 8(%rcx),%rax\n"
         let len=save(&b)
         call(&b,"vu_sort_f64" if t=="[Float]" else "vu_sort_i64",[data,len,back])
-      else: call(&b,"Vdxsort",[x,cmp,back])
+      else: call(&b,"Vdxsorttexts" if cmp=="$.Lstrlt" else "Vdxsort",[x,cmp,back])
     elif n=="swap":
       b.code += " mov {x},%rax\n mov {y},%rcx\n mov {z},%rdx\n cmp 8(%rax),%rcx\n jae .Lbounds\n cmp 8(%rax),%rdx\n jae .Lbounds\n mov (%rax),%rax\n lea (%rax,%rcx,8),%rdi\n lea (%rax,%rdx,8),%rsi\n call dxswap\n"
     elif n=="split" or n=="chars":
@@ -3219,10 +3221,17 @@ fn invoke1(g:Info,var b:B,e:N):
     elif n=="find" and istext(e.c[1].c[0]) and textbytes(e.c[1].c[0]).len==1:
       call(&b,"Vdxfindbyte",[x,"${int(textbytes(e.c[1].c[0])[0])}",z if p.len>2 else "$0"])
     elif n=="find" and p.len==3: call(&b,"vu_str_find_from",p)
-    elif n=="find" or n=="rfind" or n=="count": call(&b,"vu_str_"+n,p)
+    elif n=="find": call(&b,"Vdxfindtext",p)
+    elif n=="rfind" or n=="count": call(&b,"vu_str_"+n,p)
     elif n=="read_le":
       b.code += " mov {x},%rcx\n mov {y},%rax\n add $8,%rax\n cmp 8(%rcx),%rax\n ja .Lbounds\n mov (%rcx),%rcx\n mov -8(%rcx,%rax),%rax\n"
-    elif n=="replace": sret(&b,"vu_str_replace",p)
+    elif n=="replace":
+      call(&b,"Vdxreplace",p)
+      let slow=newlabel(&b)
+      let done=newlabel(&b)
+      b.code+=" test %rax,%rax\n jz {slow}\n jmp {done}\n{slow}:\n"
+      sret(&b,"vu_str_replace",p)
+      b.code+="{done}:\n"
     elif n=="strip" or n=="lstrip" or n=="rstrip":
       # (of a text that stays: a view, as a slice. A temporary's is a copy, and the temporary goes)
       let copy=fresh_text(g,b,h.c[0])
@@ -5535,6 +5544,10 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
   print(" jnz 1b")
   print(" movupd %xmm0,(%rdx)")
   print(" ret")
+  print("Vdxtext:")
+  print(" add $15,%rdi")
+  print(" and $-16,%rdi")
+  print(" jmp dxstrnew")
   # dxregrow(p, bytes, to): a block of its own (malloc's) made longer, or 0
   print("Vdxregrow:")
   print(" cmp $262144,%rsi")
@@ -6133,8 +6146,11 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
   # the same for an Int key
   print(".balign 16")
   print("Vdxfindi:")
-  print(" cmpq $0,24(%rdi)")
-  print(" je 50f")
+  print(" mov 24(%rdi),%rdx")
+  print(" test $1,%rdx")
+  print(" jnz 60f")
+  print(" test %rdx,%rdx")
+  print(" jz 50f")
   int_hash()
   probe_pair("30f")
   print(" cmp %rsi,(%rax)")
@@ -6178,6 +6194,19 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
   print("52:")
   print(" add $8,%rax")
   print(" ret")
+  # (a table by key: dxrebuild)
+  print("60:")
+  print(" mov 16(%rdi),%rcx")
+  print(" add %rcx,%rcx")
+  print(" cmp %rcx,%rsi")
+  print(" jae 53b")
+  print(" mov -1(%rdx,%rsi,4),%eax")
+  print(" test %rax,%rax")
+  print(" jz 53b")
+  print(" shl $5,%rax")
+  print(" sub $24,%rax")
+  print(" add (%rdi),%rax")
+  print(" ret")
   # (keys that are their entries' numbers: dxcounted)
   print("54:")
   print(" cmp %rcx,%rsi")
@@ -6192,8 +6221,11 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
     print("Vdxahead:" if text else "Vdxaheadi:")
     print(" cmp $16,%rdx")
     print(" jbe 9f")
-    print(" cmpq $0,24(%rdi)")
-    print(" je 9f")
+    print(" mov 24(%rdi),%rcx")
+    print(" test %rcx,%rcx")
+    print(" jz 9f")
+    print(" test $1,%rcx")
+    print(" jnz 9f")
     print(" push %rsi")
     print(" mov 128(%rsi),%rsi")
     if text:
@@ -6620,11 +6652,7 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool):
   print(" mov %rdx,%rsi")
   print(" jmp *(%r10)")
   print("dxstrlt:")
-  print(" sub $8,%rsp")
-  print(" call vu_str_cmp")
-  print(" add $8,%rsp")
-  print(" shr $31,%eax")
-  print(" ret")
+  print(" jmp Vdxtextless")
   print("dxfloatlt:")
   print(" xor %eax,%eax")
   print(" movq %rdi,%xmm0")
@@ -8239,7 +8267,7 @@ fn piece_of(var e:N)->[N]:
   if e.k!="index" or e.c[0].k!="call" or e.c[0].c.len!=2 or e.c[0].c[0].k!="field" or e.c[0].c[0].n!="split": return []
   let s=e.c[0].c[0].c[0]
   let sep=e.c[0].c[1].c[0]
-  if s.t!="Str" or not istext(sep) or textbytes(sep).len==0: return []
+  if s.t!="Str" or (not istext(sep) and (sep.k!="name" or sep.t!="Str")) or (istext(sep) and textbytes(sep).len==0): return []
   return [copy_path(s),copy_path(sep),copy_path(e.c[1])]
 
 fn one_piece(var e:N):

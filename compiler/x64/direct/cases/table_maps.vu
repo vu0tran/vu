@@ -1,0 +1,25 @@
+# maps with small keys, looked up in a table by key, and keys that end that
+fn main():
+  var h = 0
+  for m in [10, 60, 500, 3000]:
+    var a: {Int: Int} = {}
+    var x = m
+    for i in 0..m * 3:
+      x = (x * 1103515245 + 12345) % 2147483648
+      let k = (x >> 8) % m
+      a[k] = a.get(k, 0) + i
+      if i % 7 == 3 and a.remove((k + 1) % m): h += 1
+      if (k + 2) % m in a: h += 2
+    h = (h * 31 + a.len) % 1000003
+    for i in 0..5: a[m * 40 + i * 1000003] = i
+    a[-5] = 9
+    a[k_of(m)] = 77
+    for i in -10..m * 2:
+      if i in a: h = (h * 7 + a[i]) % 1000003
+    for i in 0..m / 2:
+      if a.remove(i): h += 3
+    for i in 0..m: a[i * 2] = a.get(i * 2, 1) + i
+    for k, v in a: h = (h * 13 + k % 1009 + v) % 1000003
+    print("{m} {a.len} {h} {a.get(-5, 0)} {a.get(m * 40, -1)} {a.get(-6, -2)} {a.get(m * 4000, -3)}")
+
+fn k_of(m: Int) -> Int: return m * 2 + 1

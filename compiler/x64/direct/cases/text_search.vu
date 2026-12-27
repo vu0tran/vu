@@ -1,0 +1,58 @@
+# finding, cutting and replacing texts 8 bytes at a time, and sorting them by their first 8 (support.vu)
+fn made(n: Int, seed: Int) -> Str:
+  var s = ""
+  var x = seed
+  for i in 0..n:
+    x = (x * 1103515245 + 12345) % 2147483648
+    s += str([byte(97 + (x >> 16) % 3)])
+  return s
+
+fn main():
+  var h = 0
+  for n in [0, 1, 7, 8, 9, 15, 16, 17, 40, 200]:
+    let s = made(n, n + 5)
+    for w in ["a", "ab", "abc", "bca", "aabb", "abcabc", "cabacabaa", "zz", s, s + "a"]:
+      if w.len == 0: continue
+      let at = s.find(w)
+      let r = s.replace(w, "-")
+      let g = s.replace(w, "longer than it was")
+      let gone = s.replace(w, "")
+      h = (h * 31 + at + r.len * 3 + g.len * 5 + gone.len + s.split(w).len) % 1000003
+      for p in s.split(w): h = (h * 7 + p.len) % 1000003
+      if w in s: h += 1
+      for i in 0..r.len: h = (h * 3 + int(r[i])) % 1000003
+      for i in 0..g.len: h = (h * 3 + int(g[i])) % 1000003
+      for i in 0..gone.len: h = (h * 3 + int(gone[i])) % 1000003
+  print("{h} {"héllo".replace("é", "e")} {"abc".replace("", ".")} {"abc".find("")} {"".replace("a", "b").len}")
+  let sep = arg(1, ", ")
+  let one = arg(2, ",")
+  print("{"|".join("x, y, , z".split(sep))} {"|".join("x,y,,z,".split(one))} {"x, y".split(sep)[1]} {"p,qq".split(one)[1].len}")
+  for n in [0, 1, 2, 7, 8, 9, 33, 500]:
+    var ws: [Str] = []
+    for i in 0..n: ws.push(made((i * 7) % 12, i * 31 + n))
+    var up: [Str] = []
+    for w in ws: up.push(w)
+    up.sort()
+    var down: [Str] = []
+    for w in ws: down.push(w)
+    down.sort(reverse: true)
+    var by_len: [Str] = []
+    for w in ws: by_len.push(w)
+    by_len.sort(by: fn(a, b) => a.len < b.len)
+    var ids: [Int] = []
+    for i in 0..n: ids.push(i)
+    ids.sort(key: fn(i) => ws[i])
+    var back: [Int] = []
+    for i in 0..n: back.push(i)
+    back.sort(key: fn(i) => ws[i], reverse: true)
+    var fine = true
+    for i in 1..n:
+      if up[i] < up[i - 1] or down[i] > down[i - 1]: fine = false
+    var k = 0
+    for i in 0..n: k = (k * 31 + ids[i] * 7 + back[i] + by_len[i].len) % 1000003
+    for w in up: k = (k * 31 + w.len) % 1000003
+    for w in by_len: k = (k * 3 + w.find("b")) % 1000003
+    print("{n} {fine} {k}")
+  var a = ["b", "ab", "", "abcdefghi", "abcdefgh", "abcdefgha", "a", "\0", "a\0", "é", "~"]
+  a.sort()
+  for w in a: print("[{w.len}]")
