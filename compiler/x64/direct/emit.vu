@@ -1248,8 +1248,19 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
     if b.arm and (op=="/" or op=="%") and y.startswith("$") and val(y[1..y.len])>0:
       b.code+=" mov {x},%rax\n {"divk" if op=="/" else "modk"} {y},%rax\n"
       return
-    if b.arm and (op=="/" or op=="%"):
-      b.code+=" mov {x},%rax\n mov {y},%rcx\n {"divr" if op=="/" else "modr"} %rcx,%rax\n"
+    if op=="/" or op=="%":
+      # (the lowest Int / -1 doesn't fit: ARM64 gives the lowest again, an x86 traps)
+      let done=newlabel(&b)
+      b.code+=" mov {y},%rcx\n"
+      if over:
+        let odd=newlabel(&b)
+        b.code+=" cmp $-1,%rcx\n je {odd}\n"
+        aside(&b,odd," mov {x},%rcx\n mov $0,%rax\n"+(" subo %rcx,%rax\n" if op=="/" else ""),done)
+      if not b.arm and not b.trusted and not y.startswith("$"): b.code+=" test %rcx,%rcx\n jz .Lbounds\n"
+      b.code+=" mov {x},%rax\n"
+      if b.arm: b.code+=" {"divr" if op=="/" else "modr"} %rcx,%rax\n"
+      else: b.code += " cqto\n idiv %rcx\n"+(" mov %rdx,%rax\n" if op=="%" else "")
+      if over: b.code+="{done}:\n"
       return
     if cc!="" and y.startswith("$"): b.code += " mov {x},%rax\n cmp {y},%rax\n"
     else: b.code += " mov {x},%rax\n mov {y},%rcx\n"
@@ -1912,11 +1923,12 @@ fn spills(g:Info,b:B,o:Str,x,y:Span)->Bool:
   if b.trusted: return false
   if o=="+": return not ((within(float(x.lo)+float(y.lo)) or (x.lo>=0 or y.lo>=0)) and (within(float(x.hi)+float(y.hi)) or (x.hi<9223372036854775807 and y.hi<=1) or (y.hi<9223372036854775807 and x.hi<=1) or x.hi<=0 or y.hi<=0))
   if o=="-": return not ((within(float(x.lo)-float(y.hi)) or x.lo>=0 or y.hi<=0) and (within(float(x.hi)-float(y.lo)) or y.lo>=0 or x.hi<0))
+  if o=="/" or o=="%": return x.lo < -9223372036854775807 and y.lo<=-1 and y.hi>=-1
   if o=="*": return not (within(float(x.lo)*float(y.lo)) and within(float(x.lo)*float(y.hi)) and within(float(x.hi)*float(y.lo)) and within(float(x.hi)*float(y.hi)))
   return false
 
 fn checked(g:Info,b:B,e:N)->Bool:
-  if e.c.len<2 or not (e.o in ["+","-","*"]) or (typ(g,b,e) if e.t=="" else e.t+"")!="Int": return false
+  if e.c.len<2 or not (e.o in ["+","-","*","/","%"]) or (typ(g,b,e) if e.t=="" else e.t+"")!="Int": return false
   return spills(g,b,e.o,span_of(g,b,e.c[0],false),span_of(g,b,e.c[1],false))
 
 # What a variable that starts at `first` lies between, from every value the statements give it. One that

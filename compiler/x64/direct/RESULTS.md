@@ -1,5 +1,44 @@
 # Results
 
+## Does it hold for other programs? 2026-12-27
+
+`sweep.py` runs programs nobody tuned the backend for. The same kind of machine (c8g.xlarge, Graviton4) and
+clang-19 as below.
+
+**Correctness**, tests/targeted, 2,146 programs that print something or must stop (x86-64; the first sweep
+gave nearly the same on Graviton4):
+
+| | Before | After |
+|---|---:|---:|
+| right | 1,212 | 1,565 |
+| refused | 677 | 580 |
+| wrong | 257 | 1 |
+
+Of the 257, 129 were checks that weren't made (overflow, shifts, ranges), 54 printed something wrong, 38
+didn't link, 20 crashed and 16 hung. Among the causes: removing a key rebuilt the whole map; `..=` and `by`
+were ignored; `for var` and `match var` changed a copy; `let x: Float = 1` stored the Int's bits; `==` in a
+generic function compared addresses; a marker the checker leaves on a loop was ignored.
+
+**What the checks cost** (commit 7b34d0cc without them, bccba2e5 with them). A check is left out where the
+values are seen to fit (`span_of` in emit.vu):
+
+| | Without | With |
+|---|---:|---:|
+| 33 programs of dev.py, median of LLVM | 92% | 86% |
+| the same, geometric mean | 75% | 72% |
+| vknip, pdf-lib | 88.4% (at d76ef7b4) | 86.8% |
+| vknip, 1,002 files | 111.9% (at d76ef7b4) | 111.0% |
+| cold vknip build | about 3.0 s | 2.9 s |
+
+They cost most in life (92 to 75%), mem/grid (132 to 102%), scan/skipws (93 to 80%) and scan/tokens (98 to 90%).
+LLVM's builds always had the checks, so the figures with them are the fair ones; every older figure in this
+file flatters this backend.
+
+**Speed on the other programs of bench/** (142 that built, with the checks): median 47% of LLVM, a quarter
+under 19%, geometric mean 27%. Many of them were written to show one optimization of the LLVM path, which
+this backend doesn't have. The programs written by language models (bench/llm) are more ordinary. 38 of 59
+build at 3974bf38: median 80%, from 70 to 99%, all with the right output; 21 are refused.
+
 ## ARM64, second round: the other programs, 2026-12-26
 
 The same kind of machine as below (c8g.xlarge, Graviton4), the same stock vuc and clang-19, commit e2983393.

@@ -80,15 +80,20 @@ for this source tree. It is not a general-purpose replacement for vuc.
 The build driver lists vknip's three C dependencies explicitly. Support for
 external signatures, enum payloads, JSON descriptors, exceptions, defaults,
 numerical conversions and collection operations covers a subset of Vu.
-The emitter has its own pointer-based value representation. It does not yet
-fully enforce Vu's copy, lifetime, aliasing, overflow and bounds semantics.
-Some invalid operations abort. Unsupported programs may miscompile.
+The emitter has its own pointer-based value representation.
 
-Integer overflow wraps. Failed bounds checks abort without vuc's message.
-These stop the build instead of compiling wrongly: named arguments out of
-order, match on literals, sort(key:), == on lists, maps and structs, min and max
-of Floats, and stored optional numbers.
+`python3 sweep.py tests` runs the repository's own tests (tests/targeted) through it: on 2026-12-27, of
+2,146 programs, 1,565 were right, 580 were refused and 1 was wrong (os.sleep() in a par loop isn't stopped).
+A refusal names what it can't do and stops the build. That sweep is only as good as the tests: a program can
+still be compiled wrongly.
 
+Integer overflow, shifts past 63, a Byte or Int32 that doesn't fit, a Float too large for an Int, missing
+keys and indexes stop the program, as in vuc's builds, but the message doesn't say which it was or where.
+Among what's refused: match on literals, sort(key:), == on lists, maps, structs and enums with fields, min
+and max of Floats or of a list, stored optional numbers (`Int?` in a variable or field), a function's typed
+errors passed on as another type, and timeouts on channels.
+
+Values that closures hold are never freed (bench/design/hof2 runs out of memory).
 A text stored in more than one place is never freed, so watch mode and very
 large workspaces still accumulate memory. Avoid
 file-changing modes such as --fix, which are untested.

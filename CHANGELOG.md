@@ -7,6 +7,22 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## The direct backend on programs it wasn't tuned for
+
+`compiler/x64/direct` only; stock vuc is unchanged. `sweep.py` runs the repository's own tests and the
+benchmarks the backend was never tuned on. The first run found 257 wrong programs of 2,146 (checks not made,
+wrong output, crashes, hangs, C symbols missing); after the fixes 1 is wrong, 1,565 are right and 580 are
+refused with a reason. Fuzzers with 127 programs and 8,368 lines of texts, numbers and maps found no difference.
+
+- Integer overflow, shifts, conversions and small number types are checked now, as in vuc's own builds. That
+  took the median of the 33 tuned programs on Graviton4 from 92% to 86% of LLVM, and vknip on pdf-lib from
+  88.4% to 86.8%. Earlier figures of this backend were without them.
+- 142 other benchmarks: median 47% of LLVM, geometric mean 27%. The earlier medians say little about
+  programs in general; 38 written by language models (21 more are refused) are at a median of 80%.
+- Also new since the last round: Floats in registers, small structs without blocks, short texts in one block
+  with their header, lists that hold small structs, generic functions copied per type, `compile.sh`.
+- Not done: a Mac, Neoverse V3, the full gate.
+
 ## Carved slabs handed out while in use
 
 A program with par loops or tasks could write over its own memory, since carved memory is given back
