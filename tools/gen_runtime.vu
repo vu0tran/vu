@@ -117,6 +117,7 @@ fn main(fs: Fs) throws:
   parts.push(func(fs, "rt_tasks", "", "tasks.c", [])?)
   parts.push(func(fs, "rt_memo", "", "memo.c", [])?)
   parts.push(func(fs, "rt_amemo", "", "amemo.c", [])?)
+  parts.push(func(fs, "rt_kept", "", "kept.c", [])?)
   parts.push(func(fs, "rt_smap", "", "smap.c", [])?)
   parts.push(func(fs, "rt_json", "", "json.c", [])?)
   parts.push(func(fs, "rt_ffi", "", "ffi.c", [])?)
@@ -146,13 +147,20 @@ fn main(fs: Fs) throws:
   parts.push(func(fs, "list_code","m: Str, lt: Str, et: Str", "list.c", ["M", "m", "L", "lt", "E", "et"])?)
   let holes = ["M", "m", "KC", "kc", "VC", "vc", "VM", "vm"]
   let maps = ["sc", "so", "ic", "io"]
+  # (Int, Byte and Bool keys: vs is what a bucket holds, the value or, when big, a pointer to it)
+  let iholes = ["M", "m", "KC", "kc", "VC", "vc", "VM", "vm", "VS", "vs", "DR", "dr", "BIG", "big"]
   for v in maps:
-    parts.push(func(fs, "map_code_" + v, "m: Str, kc: Str, vc: Str, vm: Str", "map_" + v + ".c", holes)?)
-  var d = "fn map_code(m: Str, kc: Str, vc: Str, vm: Str, str_key: Bool, copy_val: Bool) -> Str:\n"
+    if v[0] == 'i': parts.push(func(fs, "map_code_" + v, "m: Str, kc: Str, vc: Str, vm: Str, vs: Str, dr: Str, big: Str", "map_" + v + ".c", iholes)?)
+    else: parts.push(func(fs, "map_code_" + v, "m: Str, kc: Str, vc: Str, vm: Str", "map_" + v + ".c", holes)?)
+  # (outside: the values are kept in blocks of their own, not in the table; not for Str keys)
+  var d = "fn map_code(m: Str, kc: Str, vc: Str, vm: Str, str_key: Bool, copy_val: Bool, outside: Bool) -> Str:\n"
   d += "  if str_key and copy_val: return map_code_sc(m, kc, vc, vm)\n"
   d += "  if str_key and not copy_val: return map_code_so(m, kc, vc, vm)\n"
-  d += "  if not str_key and copy_val: return map_code_ic(m, kc, vc, vm)\n"
-  d += "  if not str_key and not copy_val: return map_code_io(m, kc, vc, vm)\n"
+  d += "  let vs = vc + \" *\" if outside else vc + \"\"\n"
+  d += "  let dr = \"*\" if outside else \"\"\n"
+  d += "  let big = \"1\" if outside else \"0\"\n"
+  d += "  if not str_key and copy_val: return map_code_ic(m, kc, vc, vm, vs, dr, big)\n"
+  d += "  if not str_key and not copy_val: return map_code_io(m, kc, vc, vm, vs, dr, big)\n"
   d += "  return \"\""
   parts.push(d)
   fs.write("runtime_gen.vu", "\n\n".join(parts) + "\n")?

@@ -32,6 +32,8 @@ def run(args, cwd=None, env=None, timeout=300):
 
 def release_cases(cases, xenv={}):
     """Those whose glue decides the x28 mode or carving, as release builds (see below)."""
+    if os.environ.get('SUITE_QUICK'):   # (a pull request: the sanitizer builds only; tests/quick.py)
+        return
     for case in cases:
         if not ('_x28_' in case or '_carve' in case):
             continue

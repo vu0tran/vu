@@ -1,0 +1,140 @@
+# attack: {Int: V} and Set[Int] with close keys and some far away (sentinels, the ends of Int, far ones the range grows over, coming and going), against a map with text keys: lookups, order, removal, copies
+# expect: output ok 243
+type Wide:
+  a: Int
+  text: Str
+  pad: [Int]
+  b: Int
+  c: Int
+  d: Int
+  e: Int
+  f: Int
+  g: Int
+  h: Int
+  i: Int
+  j: Int
+  k: Int
+  l: Int
+  m: Int
+  n: Int
+  o: Int
+  p: Int
+  q0: Int
+  q1: Int
+  q2: Int
+  q3: Int
+  q4: Int
+  q5: Int
+  q6: Int
+  q7: Int
+  q8: Int
+  q9: Int
+  q10: Int
+  q11: Int
+  q12: Int
+  q13: Int
+  q14: Int
+  q15: Int
+  q16: Int
+  q17: Int
+  q18: Int
+  q19: Int
+
+fn wide(x: Int) -> Wide: return Wide(x, "w{x}", [x], x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+
+fn next(var s: Int) -> Int:
+  s = (s * 1103515245 + 12345) % 2147483648
+  return s / 7
+
+fn key(var s: Int, mode: Int, at: Int) -> Int:
+  let r = next(&s)
+  let near = r / 100 % (20 + at)
+  if mode == 0: return near if r % 10 != 0 else -(r % 40) * 1000003 - 5
+  if mode == 1: return (r % 50 - 25) * 9000000000000 if r % 4 == 0 else 1000 + near
+  if mode == 2: return at / 2 if r % 8 != 0 else at * 4 + r % 900
+  if mode == 3: return -near * 2 if r % 3 == 0 else near
+  if mode == 4: return r * 7919
+  if mode == 5: return (-9223372036854775807 - 1 + r % 3 if r % 2 == 0 else 9223372036854775807 - r % 3) if r % 12 == 0 else 5000 - near
+  if mode == 6: return near if at > 200 or r % 2 == 0 else r % 6 * 100000000 + 77
+  return at if r % 20 != 0 else r % 5 - 70000
+
+fn bad(what: Str, seed: Int, mode: Int, at: Int):
+  print("WRONG {what} seed {seed} mode {mode} step {at}")
+  exit(1)
+
+fn main():
+  var done = 0
+  for seed in 0..24:
+    let mode = seed % 8
+    var s = seed * 977 + 13
+    var m: {Int: Int} = {}
+    var t: {Int: Str} = {}
+    var w: {Int: Wide} = {}
+    var ks: Set[Int] = {}
+    var model: {Str: Int} = {}
+    let steps = 60 + next(&s) % 1500
+    let dels = next(&s) % 5
+    var hist: [Int] = []
+    for at in 0..steps:
+      let k = key(&s, mode, at)
+      hist.push(k)
+      if seed % 3 == 0 and at >= 25:
+        let gone = hist[at - 25]
+        m.remove(gone)
+        t.remove(gone)
+        w.remove(gone)
+        ks.remove(gone)
+        model.remove("{gone}")
+      let op = next(&s) % 10
+      if op < dels:
+        m.remove(k)
+        t.remove(k)
+        w.remove(k)
+        ks.remove(k)
+        model.remove("{k}")
+      elif op == 9:
+        m[k] = m.get(k, 5) + at
+        t[k] = t.get(k, "x") + "y"
+        w[k] = wide(at)
+        ks.add(k)
+        model["{k}"] = model.get("{k}", 5) + at
+      else:
+        m[k] = at
+        t[k] = "t{at}"
+        w[k] = wide(at)
+        ks.add(k)
+        model["{k}"] = at
+      if (k in m) != ("{k}" in model): bad("in", seed, mode, at)
+      if (k in w) != (k in m) or (k in t) != (k in m) or (k in ks) != (k in m): bad("in 2", seed, mode, at)
+      let q = key(&s, mode, at)
+      if m.get(q, -1) != model.get("{q}", -1): bad("get", seed, mode, at)
+      if (q in w) != ("{q}" in model): bad("w", seed, mode, at)
+      if q in w and q in m:
+        if w[q].text != "w{w[q].a}" or w[q].q19 != w[q].a: bad("w value", seed, mode, at)
+      if at % 97 == 0 or at == steps - 1:
+        if m.len != model.len or w.len != m.len or ks.len != m.len or t.len != m.len: bad("len", seed, mode, at)
+        var order: [Str] = []
+        var vals: [Int] = []
+        for x, v in model:
+          order.push(x + "")
+          vals.push(v)
+        var i = 0
+        for x, v in m:
+          if "{x}" != order[i] or v != vals[i]: bad("order", seed, mode, at)
+          i += 1
+        if i != order.len: bad("count", seed, mode, at)
+        let c = copy(m)
+        let cw = copy(w)
+        i = 0
+        for x, v in cw:
+          if "{x}" != order[i] or v.text != "w{v.a}" or v.p != v.a: bad("wide", seed, mode, at)
+          i += 1
+        if i != order.len or c != m: bad("copy", seed, mode, at)
+        i = 0
+        for x in ks:
+          if "{x}" != order[i]: bad("set", seed, mode, at)
+          i += 1
+        for x, v in t:
+          if not (x in c) or v.len == 0: bad("text", seed, mode, at)
+        done += 1
+  print("ok {done}")

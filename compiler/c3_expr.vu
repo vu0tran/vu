@@ -54,12 +54,17 @@ fn place_at(var g: G, e: Node) -> Place:
     return Place(true, hv, var_lv(g, hv), g.vars[hv].ty + "", true, false)
   if e.k == "name":
     let v = lookup(g, e.name)
-    if v >= 0: return Place(true, v, var_lv(g, v), g.vars[v].ty + "", true, false)
+    if v >= 0:
+      if g.kp_on and e.id in g.kp_ids:
+        let kt = g.vars[v].ty + ""
+        kp_note(&g, e.id, kt)
+      return Place(true, v, var_lv(g, v), g.vars[v].ty + "", true, false)
     return no_place()
   if e.k == "field":
     let b = place(&g, e.kids[0])
     if not b.ok: return no_place()
     let bk = tkind(g, b.ty)
+    if g.kp_on and e.name in g.kp_names: kp_note(&g, e.id, b.ty)
     if ((bk == "list" or bk == "map") and e.name == "len") or b.ty == "Str": return no_place()
     let ft = field_type(g, b.ty, e.name, e.line)
     # (.unique: writable while it's the only handle, checked when used: before it's shared with tasks)
@@ -496,7 +501,7 @@ fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
   if k == "try": return die_ct(g, e.line, "'?' must be applied to a whole value on its own: let v = f(x)?, x = f(x)?, return f(x)?, or f(x)? on its own line")
   if k == "compr" and g.probing > 0:
     let snap = snapshot(g)
-    let ct_ = compr_type(&g, compr_loop(e.kids[1]))
+    let ct_ = compr_makes(&g, e.kids[0], e.kids[1])
     restore(&g, snap)
     return CT("0", ct_)
   if k == "compr": return die_ct(g, e.line, "a comprehension can't be used here (its loop runs just before the statement holding it: not in an elif condition, a constant or a default value); compute it on a line of its own first: let ys = [...]")
@@ -532,6 +537,7 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
     if t == "~nil" and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
     if t == "~nil": return CT("NULL", expect)
     if t == inner_of(expect) and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
+    if t == inner_of(expect) and opt_ptr(g, expect): return CT(code, expect)
     if t == inner_of(expect): return CT("vu_box_" + box_name(g, t) + "(" + code + ")", expect)
     let ie = inner_of(expect)
     if tkind(g, ie) == "iface" and implements(g, t, ie): return CT("vu_box_" + box_name(g, ie) + "(" + box_iface(g, code, t, ie) + ")", expect)
@@ -3150,6 +3156,10 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
     none = "!" + pv + ".has"
     take = pv + ".v"
     free = ""
+  elif opt_ptr(g, r.ty):
+    decl = cb + " " + pv
+    take = pv + ""
+    free = ""
   let snap = snapshot(g)
   if e.flag:
     var saved: [Str] = []
@@ -4300,6 +4310,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     err(g, line, "'" + oc_desc(x) + "' is a " + tn(t) + ", not an optional, so '?.' has nothing to skip; use '." + fname + "'")
   let bt = inner_of(t)
   let inl = opt_inline(g, t)
+  let ptr = opt_ptr(g, t)
   # (a method that changes its receiver, x?.push(v), x?.grow() with a var first parameter: x is bound
   # for writing, as if var v = x: binds it)
   var mut = false
@@ -4326,7 +4337,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     subj = cname
   else:
     let sv = tmp(&g)
-    if inl:
+    if inl or ptr:
       emit(&g, ct(g, t) + " *" + sv + " = &" + r.p.code + ";")
       subj = "(*" + sv + ")"
     else:
@@ -4337,6 +4348,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
   if inl:
     has = subj + ".has"
     ip = "&" + subj + ".v"
+  if ptr: ip = "&" + subj
   # (what's done when x isn't nil, made apart and put inside the if once the value's type is known)
   let res = tmp(&g)
   var head: [Str] = []
@@ -4369,7 +4381,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
       if owned != "": err(g, line, "can't take field '" + fname + "' out of a temporary " + tn(t) + "; store it in a variable first")
       view = true
       code = fr.code + ""
-      if tkind(g, ft) != "opt": code = "&(" + fr.code + ")"
+      if tkind(g, ft) != "opt" and not opt_ptr(g, rt): code = "&(" + fr.code + ")"
     elif ft == "Str?":
       code = res + ""
       emit(&g, "if (" + fr.code + ") " + res + " = " + coerce(g, "vu_str_copy(" + fr.code + ")", "Str", "Str?", line).code + ";")

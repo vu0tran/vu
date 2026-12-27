@@ -7,6 +7,130 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Comprehensions over a list whose scans are kept
+
+`let ids = [r.id for r in s.rows if r.id > n]`, with no type written, was refused by `vu build` ("can't tell the
+type of this comprehension's elements") when `s.rows` is a list in a struct, though `vu check` took it: since
+scans are kept between calls, the comprehension's loop is one, and the checker, which reads the type from what
+that loop adds, didn't look inside. So was `s.rows = [Row(...) for r in s.rows if ...]`, and maps, sets and
+nested ones. It looks inside now, and past the marks that may stand before the loop.
+
+Two older faults beside it:
+
+- In `[i + r.id for i, r in s.rows]` the counter `i` was taken for an element when the type isn't written, which
+  refused the program (`vu check` too). It's an Int now.
+- A comprehension inside an expression, or making a map or a set, over a list the compiler stores split by field:
+  `vu build` refused it ("'for r in ...' needs a list"), as the rewrite passed over its loop.
+
+Attacked with tests 7424 and 7425 and with the generator of random programs for kept scans, which writes filtered
+comprehensions now (it hadn't: that is why it missed this). 120 of its programs compile, and 48 were run against
+the same program with nothing kept, 8 of them with ASan and UBSan: no difference. Rounds one to three found the
+two older faults and two mistakes in the mend itself (an element put together inside the filter's block; a list
+that is itself split by field); the last found nothing.
+
+## Loops over maps with close Int keys
+
+The round below made these loops a little slower. Two changes:
+
+- Keys that were far only while the map grew left their (empty) table behind when the array grew over them, and
+  every lookup and loop went on testing for it. It goes now, once no removed far key is left in the order list.
+- A loop asks once, before it starts, whether every entry is live and none is far; then it has nothing to
+  test for each.
+
+Millions of instructions / cycles, medians of 7 runs by turns on a loaded M-series Mac (cycles vary by about 10%), "before"
+being the compiler without the round below:
+
+| a loop over | before | with the round below | now |
+|---|---|---|---|
+| 3,000 close keys | 760 / 132 | 760 / 140 | 497 / 126 |
+| maps of 20 | 646 / 118 | 647 / 126 | 433 / 113 |
+| values of about 100 bytes | 574 / 111 | 611 / 124 | 395 / 98 |
+| keys added in order | 664 / 120 | 640 / 121 | 568 / 122 |
+| a third of the keys removed | 617 / 119 | 624 / 131 | 680 / 140 |
+| 1 key in 20 far | 712 / 126 | 734 / 136 | 783 / 150 |
+| keys anywhere (hashed) | 712 / 137 | 688 / 151 | 712 / 155 |
+
+So the last three are slower than they were: 13-19% of cycles, in loops that do nothing but add up the entries.
+Lookups of close keys in a map that had such a table: 336 to 278 million instructions.
+
+Attacked with the fuzzers of the round below (loops in every state against a model, ASan and UBSan): nothing found. Test 7402.
+
+## Maps with close Int keys and a few far away stay an array
+
+One key far from the others (a sentinel, ids from another range) turned a map with close `Int` keys into a
+hash table for good, and a map given one early never became an array. Now far keys are kept beside the
+array, in a small table of their own and in the same order of insertion; one the array grows over moves into it. With more far keys
+than close ones (and more than 8) the map is hashed for good, as before.
+
+Millions of instructions / cycles, before and after (an `{Int: Int}` of 3,000 keys unless said, one run each on a loaded M-series Mac, so
+the cycles are rough):
+
+| | before | after |
+|---|---|---|
+| lookups of close keys, 1 key in 20 far | 554 / 109 | 177 / 45 |
+| building that map | 531 / 111 | 341 / 66 |
+| 20 close keys and one far: built, looked up | 1250 / 197 | 881 / 149 |
+| lookups of only the far keys | 565 / 91 | 491 / 146 |
+| all keys close: lookups | 231 / 41 | 232 / 50 |
+| all keys close: loops over the map | 316 / 53 | 330 / 60 |
+| all keys far apart | 713 / 151 | 713 / 153 |
+| 9 close keys, then 21 anywhere: built | 760 / 181 | 905 / 184 |
+
+So it costs a little where there is nothing to gain: a loop over such a map tests one bit more an entry, and
+finding a far key reads one more block.
+
+Attacked with a fuzzer against a map with text keys (`Int`, `Str`, big struct values and sets; far keys coming and
+going, at both ends of `Int`, grown over; removals, copies, updates in place), under ASan and UBSan, with a coverage
+report to see that every new line ran: the first round never compacted the order list, so the fuzzer got a
+sliding window of removals. It found no wrong answer; reading the code before the first run found two faults (a sample
+read uninitialised, a smallest key not updated). Test 7399.
+
+## copy() of a map copies its table
+
+`copy(m)` inserted every entry anew, except for `Str` keys with plain values. Now every map's entries, hashes, index
+and order are copied as they are, then each value that needs one replaced by its copy. A map with removed
+keys is made compact on the way; one much bigger than its keys need still goes key by key.
+
+Instructions an entry, before and after, copy and drop: `{Str: Str}` 465 and 233, `{Str: [Int]}` 501 and 263, `{Int: Str}` 279 and 212,
+`{Int: Int}` 93 and 9 with close keys, 216 and 17 with keys far apart.
+
+Fixed on the way: `copy()` of an `{Int: Shared[T]}` made C that didn't compile (a const pointer given to the
+count).
+
+Attacked with eight kinds of map copied together, the copy and the original each changed afterwards and both
+checked against a model, under ASan and UBSan: nothing found. Test 7400.
+
+## Big structs returned through functions are made in place
+
+A struct of 64 bytes or more was copied at each step on its way up: `return b` moved it into a temporary (and cleared `b`),
+and a call's result was passed out of the C block that made its arguments. Now `return b` returns the variable itself,
+which the C compiler makes in the caller's place from the start, and a call's result is written straight into the
+variable (or the `return`, or the value of `m[k] = f()`) it's for.
+
+A struct of about 460 bytes made by one function, changed by a second, returned by a third and stored in a map, 300,000 times: 198 to 140 million instructions
+(-29%), 47 to 34 million cycles.
+
+Attacked with returns from branches, loops, match arms, closures' scopes and functions that can fail, own
+parameters, variables assigned from calls on themselves, and results sent to tasks: the output of the compiler
+before, clean under ASan and UBSan. Test 7401.
+
+## An optional Shared value is one pointer
+
+A `Shared[T]?` was a pointer to a node of its own holding the handle, so copying a struct with such
+fields allocated a node for every part that was set, besides taking its count. It is now the handle
+itself, with a null pointer for `nil`, in variables, fields, lists, maps, enums, results and channels
+alike. Nothing in the language changes.
+
+- 2 million copies of a struct with three `Shared[T]?` fields, each then changed and kept for a while:
+  294 to 175 million instructions (-40%), 82.5 to 73.0 million cycles (-12%, medians of three runs, M-series Mac).
+- The last handle's drop checks the stack only when what's shared can hold another such handle: a chain
+  of a million links is still freed without running out of it.
+- Attacked with nil and set values in every place that can hold one, replaced and set to nil, moved, copied,
+  read through `?.`, `else` and `if var`, sent to tasks: the output of the compiler before, clean under
+  ASan/UBSan/LSan and, for the two programs with tasks, TSan. Comparing two with `==`, JSON, and replacing one while it's borrowed
+  are compile errors, as before. No fault found in the first round but one waste: the stack check above was
+  made for every last drop. Tests 7396-7398, 7403, 7404.
+
 ## The direct backend: six more optimizations the LLVM path has
 
 `compiler/x64/direct` only; stock vuc is unchanged. A pure call a loop repeats is made once, a list searched again
@@ -62,6 +186,82 @@ that merges did start were cancelled by the next merge. Now a merge that can aff
 on main, in a run of its own that later merges don't stop. One runs and one waits, for the newest merge. The first
 smaller gate under the new rules passed on #263: 8 parts, 280 of 2,832 targeted tests.
 
+## Scans of a struct's list kept between calls (one of 1,000,000 elements changed: 82x to 1,593x)
+
+A loop over the whole of a list in a struct's field that only acts where a test passes, or sums, counts
+or takes a best value, remembers what it found in each block of 64 elements. Every store into that
+field, in any function, marks its block; the next scan computes the marked blocks and skips those where
+nothing passes (`compiler/c4e_keep.vu`, `rt/kept.c`; SPEC.md, "Scans kept between calls"). It rests on
+values never aliasing and references not being storable: whatever changes `w.items` names `items`. It's
+a rewrite of the checked syntax tree, made before the list-per-field one, whose result that one splits.
+
+ARM64 (c8g.4xlarge, clang 18), `bench/kept/run.py`, the same compiler with `VU_KEEP=off` and as usual:
+one element changed between scans, 14x to 62x at 10,000 elements, 82x to 1,593x at 1,000,000, 41x to
+2,013x at 4,000,000. 0.1% changed at random: 3.6x and 6.8x. From 1% on, about what it was. Memory at
+most 0.6% more. Stores while a table is in use: up to 2.6x (4.3x for repeated stores to one place).
+`sheet.vu` 4.3x and `world.vu` 11.8x at 1,000,000. **The browser's layout isn't faster**: 44 of its
+scans are kept, and it spends its time making its plan of boxes again. vknip is as fast as it was.
+Programs with no such scan have the same C as before. Front ends of programs with one take longer, as
+they are generated twice: vtsc 12%, vlint about 18%, vgolint 88%. The whole account, with what failed
+and what to do next: `docs/incremental.md`.
+
+**Attack rounds.** 1: a scan whose body stores into its own list gave stale answers (the copy's nodes
+had no types). 2: scans that didn't pay were 3 to 5 times slower, the list-per-field layout lost. 3:
+vgolint, 179 modules, didn't compile: node ids met the other rewrite's. 4: a table made in a `par for`
+chunk leaked. All fixed. 5: 2,100 random programs on ARM64, 600 of them sanitized, with par loops:
+nothing. ThreadSanitizer (gcc, x86-64) on 7403: nothing. The full gate wasn't run here.
+
+## A busy thread still looks at its timers and connections
+
+A thread looked at its sockets, its timers and the wakes other threads sent only when no task on it was
+ready. Tasks that keep each other ready (two passing messages), or a task that other threads keep
+sending work, held up everything else on that thread: `os.sleep(0.05)` beside two such tasks took 4.4
+to 4.6 s, as long as they ran, and connections waited. Now a thread looks, without waiting, every 128th
+time a task on it stops (`vu_look` in `rt/tasks.c`): 0.05 s. Two tasks passing 10,000,000 messages, one
+thread, five runs each: 230 to 244 ns a round trip before, 196 to 240 ns after (x86-64, a shared
+machine). A task that computes without ever stopping still holds its thread, as before.
+
+Found by a load test of an in-memory server, whose 99th percentile was 0.2 ms in one run and over 1 s in
+the next. Test 7405 (a sleep, a receive's timeout and a connection beside 64 busy pairs) fails on the old
+runtime with 1, 2 and 4 threads and passes on this one; ThreadSanitizer (gcc) finds nothing in it.
+
+`run_stdin_ints.py`'s check that `fs.read` pauses for quick small pieces failed in 2 of this change's 3 CI runs, and
+on main before it: on a busy machine the pieces were all in the pipe before the reader ran (141 tries of 200 beside
+12 busy processes on 2 cores). The writer now waits until its first piece has been read: 200 of 200 pass there, and
+a reader that never pauses still fails.
+
+## CI: macOS's split builds and services once a day
+
+A merge ran 9 jobs on macOS, where the account has 5 runners. The three split jobs took 7 to 14 minutes each and
+the services job about 5, mostly on what Linux checks too. They now run daily (and by hand); a merge keeps `core` and the
+targeted tests. **What this gives up**: a failure only they find (three on arm64 Macs so far, none the
+compiler's fault) shows up to a day later.
+
+## CI: a quick tier for pull requests, aimed at five minutes
+
+In the runs of Dec 27 a pull request's checks took 20 to 126 minutes, for three reasons: waiting for one of the
+account's 20 runners (5 for macOS), up to 80 minutes; work the change couldn't affect; and parts that ran 28 to 36
+minutes though planned at 14.
+
+- **`tests/quick.py` plans a pull request.** Both compilers write the C of every program, and a targeted test, or a
+  suite that only builds the repository's programs, runs only if its C or errors changed. Of 2,821 targeted tests,
+  #267 changes 149 and #263 279. #250 and #252 change about 2,150: then up to a budget are chosen, two for each piece
+  of changed C that programs share, and the rest are left to the whole gate on main.
+- **Each program is built once**, with the sanitizers: release, `--san`, `--san-pool` and `--tsan` builds compile
+  the same C, and the C compiler is nearly all the time (12 tests: 62 s building, 1.5 s running).
+- **The compiler is bootstrapped with clang -O0**: 8 s for 127 on two cores, and it writes the same C.
+- **The fixed point is checked by writing the seed again** from the compiler the seed made, in seconds.
+- **ARM64 and macOS**: 2 jobs and 1 for a pull request, with the tests it affects; they ran all of them in 13.
+- **main's own runs leave room**: at most 5 parts of the whole gate and 3 jobs of ci.yml at once.
+- The direct backend's jobs no longer build the optimized compiler on a pull request, and build its programs side by side.
+
+**What this gives up**: `run_memo.sh`, and for a runtime change `run_mt.sh` and `run_wasm.sh`, now run only after the
+merge, as do release and pool builds, and most of the tests when most C changes. The whole gate on main takes longer.
+**Measured** (gate run 52148767857, before the last replanning): planning 19 s, 14 of 16 jobs passed in 1 to 6 minutes. The other
+two were a shard of `run_split.sh`, now left to main always, and macOS, which got no runner in 11 minutes and which the
+verdict no longer waits for. **Not measured**: a pull request that changes the C the compiler writes.
+`r22_13_chain_20000.vu` runs only in the whole gate: the unoptimized compiler runs out of stack on it.
+
 ## CI: a pull request runs less, the scheduled gate everything
 
 A full gate took 191 and 304 job-minutes in two runs of Dec 27, its jobs waited up to 73 minutes for one of the
@@ -100,6 +300,14 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## copy() of a map with Int keys and Shared values
+
+`copy(m)` of an `{Int: Shared[T]}` (also with Byte or Bool keys) stopped at the C compiler: the loop over the
+map declared its value `const T *`, which for a `Shared` is a pointer to a const count, and copying it counts
+up. The `const` comes after the type now, as in `==`, and in the two map templates that read values ahead (gcc
+warned there). Test 7410, which the compiler before doesn't build: the same with lists, structs and enums
+holding a `Shared`, `Str` keys, and optional structs as values.
 
 ## The direct backend takes most of the language
 
@@ -655,6 +863,66 @@ that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
   its mark). If objects go all the same, the build compiles them again in a folder of its own.
 - `vu run`'s keys are written whole (a new file renamed): another run that read one half written took
   the program for a broken one and deleted it. Found by reading; the moment is too short to reproduce.
+
+## Maps with big values
+
+An `{Int: V}` map (Byte and Bool keys too) kept its values in the table's buckets, whatever their
+size. With a `V` of hundreds of bytes, every rebuild of the table moved all of them, each empty
+bucket took that size too, and an insert copied the value from call to call on its way in. Now, when `V` is more than 256 bytes, a bucket holds a pointer and the value has a
+block of its own from its key's insert to its removal (`map_outside`, `rt/map_ic.c`): a rebuild
+moves 8 bytes a key, a value never moves, and it is copied into its block once. Nothing to write or
+turn on; the order, copies and borrowing are as they were.
+
+Measured on an M1 Max that other work was using (best of three by cycles; the same compiler with the
+values in the table, `VU_MAP_IN=100000`, against `VU_MAP_IN=1`), `V` a struct of Ints and one empty list.
+Outside / in the table:
+
+| value | case | cycles | instructions | page faults |
+|---|---|---|---|---|
+| 288 bytes | 20,000 keys added, spread out | 0.55 | 0.58 | 2,121 / 5,869 |
+| 288 bytes | 20,000 keys looked up, 100 times | 0.81 | 0.76 | 707 / 1,251 |
+| 512 bytes | 20,000 keys added, spread out | 0.33 | 0.51 | 3,802 / 8,874 |
+| 512 bytes | 1,000 keys added, spread out | 0.37 | 0.46 | 574 / 1,653 |
+| 512 bytes | 1,000 keys looked up, 3,000 times | 0.96 | 0.88 | 312 / 411 |
+| 960 bytes | 20,000 keys added, spread out | 0.44 | 0.46 | 7,075 / 14,804 |
+| 512 bytes | **slower:** 5 keys added | 1.12 | 1.14 | 301 / 316 |
+| 512 bytes | **slower:** 1,000 keys added in increasing order | 1.14 | 1.32 | 759 / 495 |
+| 288 bytes | **slower:** 1,000 keys added in increasing order | 1.88 | 1.33 | 357 / 306 |
+
+System time was 0 to 20 ms a run, too coarse to compare. The limit is where the instructions of a
+growing table jump (from 256 bytes a copy is a call): below it, spread-out keys gained less than
+keys in order lost. The cycles of runs under 30 million vary by a fifth from run to run.
+
+Not changed: maps with Str keys keep big values in the table, and `let s = m[k]` still copies a
+struct of plain numbers.
+
+Attack rounds, every program under ASan and UBSan and for release, its output equal to the previous
+compiler's. Round 1: both dense layouts and the hashed one, keys going and coming back, changes of
+layout, recursion, tasks; and the 133 targeted tests with such maps, built with every value outside
+(`VU_MAP_IN=1`). Round 2: enums, tuples, optionals and maps as values, copies, failing fills. Round
+3: par loops, loops over a key list, `get`, a shared map, values made from themselves. Round 4: the
+compiler itself built with every such value outside writes the same C for its own source and for
+vgolint, and memory stays bounded over 2 million inserts and removals. None found a fault. **Not
+run:** the full gate, gcc, Linux.
+
+## Two fields of one struct in one call
+
+`restock(&shop.shelf, shop.ledger)` was refused ("'shop' is passed with '&' and also in another
+argument of the same call"), though the two are separate memory. The way around it was to swap the
+field out into an empty local and back, which copies the struct twice each way. The check now
+compares the arguments' places: two are apart when both are plain fields of the same variable, or
+fields of those, and the paths part at some step (`args_apart`). The same holds for two `&`
+arguments. An index, a map's key, a Shared's `.value`, a closure's captures and the function value
+being called are refused beside a `&` of the same variable as before, and so is `swap()` of two
+fields.
+
+Attack rounds, each accepted program also run under ASan and UBSan, and built for release. Round 1:
+loops that hold a list's header, results lent from the argument that isn't changed, recursion,
+tuples, interface values, optionals, enums, maps. Round 2: `for var`, `if var` and `match var`
+bindings, par loops, lists of structs kept as arrays, `split` in place, closures, and 19 one-line
+calls to refuse or accept. Round 3: Shared handles, trees, tasks, generics, failing calls, `own`
+arguments. None found a fault in the change. The outputs were compared with the same program on two separate
+variables, a Python model, or, for two of the programs, values worked out by hand. **Not run:** the full gate.
 
 ## CI: what a run spent that wasn't tests
 

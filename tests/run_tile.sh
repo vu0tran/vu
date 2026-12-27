@@ -6,6 +6,7 @@
 cd "$(dirname "$0")" || exit 1
 VU=${VU:-"$PWD/../vu"}
 count=${1:-100}; first=${2:-0}
+[ -z "$SUITE_QUICK" ] || count=20   # (a pull request; tests/quick.py)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 python3 tile_gen.py "$first" $((first + count)) "$work" || exit 1
 # SHARD=I/N checks every Nth seed from the Ith (the gate runs the suite as N shards side by side)

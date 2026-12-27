@@ -567,3 +567,37 @@ static void vu_mcopy_@@M@@(@@M@@ *dst, const @@M@@ *src) {
         dst->nidx = src->nidx;
     }
 }
+/* copy(src) into r, an empty map: the live entries in order with the hashes they have, their keys'
+   bytes in one chunk of the size they need, and the index as it is (made from the hashes when src has
+   removed entries). No key is hashed, probed for or inserted. The values are src's own, bit for bit:
+   vu_cp_ (c3b_calls.vu) then puts a copy of each in its place. */
+static void vu_mclone_@@M@@(@@M@@ *r, const @@M@@ *src) {
+    int64_t n = src->live, bytes = 0, j = 0, c = n < 4 ? 4 : n;   /* (at least 4: as in vu_madd) */
+    if (n == 0) return;
+    if (c > (int64_t)(PTRDIFF_MAX / sizeof(ME_@@M@@) / 2)) vu_oom();
+    ME_@@M@@ *d = (ME_@@M@@ *)vu_lalloc((size_t)c * sizeof(ME_@@M@@));
+    for (int64_t i = 0; i < src->nents; i++) { int64_t l = src->ents[i].key.len; if (l > 0 && l <= 256) bytes += l; }
+    if (bytes) {
+        vu_achunk *ch = (vu_achunk *)vu_malloc(sizeof(vu_achunk) + (size_t)bytes);
+        ch->next = NULL;
+        r->ak = ch;
+        r->ap = (uint8_t *)(ch + 1);
+        r->aleft = bytes;
+    }
+    for (int64_t i = 0; i < src->nents; i++) {
+        const ME_@@M@@ *en = &src->ents[i];
+        if (!vu_mlive_@@M@@(en)) continue;
+        d[j].key = vu_akey(&r->ak, &r->ap, &r->aleft, &r->aused, &en->key);
+        d[j].val = en->val;
+        d[j++].hash = en->hash;
+    }
+    r->ents = d;
+    r->cap = c;
+    r->nents = r->live = n;
+    r->sip = src->sip;
+    if (!src->nidx) return;
+    if (src->nents != n) { vu_mindex_@@M@@(r, (n + 1) * 2); return; }
+    r->idx = (uint32_t *)vu_lalloc((size_t)src->nidx * sizeof(uint32_t));
+    memcpy(r->idx, src->idx, (size_t)src->nidx * sizeof(uint32_t));
+    r->nidx = src->nidx;
+}

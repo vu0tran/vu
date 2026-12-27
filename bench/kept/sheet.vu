@@ -1,0 +1,46 @@
+# A spreadsheet of columns with a dashboard: after each edited cell the program computes its totals,
+# largest order, overdue count and open items again, as an ordinary batch program would.
+type Order:
+  customer, cents, day, state: Int = 0
+  note: Str = ""
+
+type Book:
+  orders: [Order] = []
+  today: Int = 40
+
+type Board:
+  revenue, open, overdue, biggest, refunds: Int = 0
+  late: [Int] = []
+
+fn board(b: Book) -> Board:
+  var d = Board()
+  for o in b.orders:
+    if o.state == 2: d.revenue += o.cents
+  var open_ = 0
+  for o in b.orders:
+    if o.state == 1: open_ += 1
+  d.open = open_
+  var revenue = 0
+  for o in b.orders:
+    if o.state == 2: revenue += o.cents
+  d.revenue = revenue
+  var most = 0
+  for o in b.orders: most = max(most, o.cents)
+  d.biggest = most
+  for i in 0..b.orders.len:
+    if b.orders[i].state == 1 and b.orders[i].day < 2: d.late.push(i)
+  return d
+
+fn main():
+  let n = arg(1, 1000)
+  let edits = arg(2, 100)
+  var b = Book()
+  for i in 0..n: b.orders.push(Order(i % 977, i * 7919 % 100000, i * 31 % 5000, i % 3, "order"))
+  var h = 0
+  for e in 0..edits:
+    let i = e * 104729 % n
+    b.orders[i].state = (b.orders[i].state + 1) % 3
+    b.orders[i].cents = e * 37 % 120000
+    let d = board(b)
+    h = (h * 31 + d.revenue + d.open * 7 + d.biggest + d.late.len) % 1000000007
+  print("{h}")

@@ -1,0 +1,24 @@
+# attack: SPEC.md's example of a scan kept between calls (c4e_keep.vu), as written there
+# expect: output 1666 1665
+type Order:
+  state, day: Int = 0
+
+type Book:
+  orders: [Order] = []
+
+fn overdue(b: Book) -> Int:
+  var n = 0
+  for o in b.orders:
+    if o.state == 1 and o.day < 2: n += 1
+  return n
+
+fn pay(var b: Book, i: Int):
+  b.orders[i].state = 2
+
+fn main():
+  var b = Book()
+  for i in 0..4998: b.orders.push(Order(1, i % 6))
+  var n = 0
+  for r in 0..20: n = overdue(b)
+  pay(&b, 6)
+  print("{n} {overdue(b)}")
