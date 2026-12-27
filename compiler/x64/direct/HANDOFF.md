@@ -124,6 +124,33 @@ qemu-aarch64 (correctness only), and fuzz.py takes --arm64.
 4. Optimization levels for the emitter itself. VU_RT_OPT covers only the C runtime.
 5. The language gaps in [README.md](README.md), Limits.
 
+## Rewrites of the tree (`simplify` in `emit.vu`)
+
+Before any code is written each function goes through these, in this order. Each one is a function of its own with
+a comment on when it applies, and a program in `cases/` that attacks it. To see whether one is at fault, take its
+call out of `simplify` (or `simpler`) and run the program again.
+
+| pass | what it does | case |
+|---|---|---|
+| `memoized` | a pure recursion that meets the same arguments again gets a cache | `memo_recursion` |
+| `one_piece`, `same_letters`, `looked_into` | `s.split(",")[2] == "x"`, `s.split(",").len`, `s[a..b] == "x"` and `s.lower() == "x"` without the list or the copy; a list made only to look into is freed at once | `pieces` |
+| `unrolled` | `for d in [-1, 1, w]` written out | `unrolled` |
+| `topped` | a list that's sorted by a number and read at its front keeps only that many | `top_few` |
+| `piecewise` | `for line in text.split("\n")` without the list | `pieces` |
+| `blocked`, `made_once` | calls of functions that loop: 4,096 turns' worth in a par loop first; the same call at every turn made once | `once` |
+| `pour` | a list made in one loop only to be read in another is never made | `poured` |
+| `kept_storage` | `var line = ""` in a loop's body keeps its storage from turn to turn | `emptied` |
+| `sum_loops` | sums and counts of whole numbers, two at a time | `lanes` |
+| `sided` | searches down a tree or along links, 32 side by side when that's sooner (timed as it runs) | `searches` |
+| `mapped`, `fanned` | `par for`, and loops that push what a function with a loop gives, on the runtime's pool of threads | `once` |
+| `lined` | several assignments along lists of Floats, 512 turns at a time, so that `nest` can do two at a time | `lines` |
+| `gathered` | `for k in ids: ... prices[k]` fetches 32 turns ahead | `lines` |
+| `slim` | a list whose numbers all fit in 32 bits, used in one function: 4 bytes each | `slim`, `slim_fn` |
+| `looped` | a function that calls itself last is a loop | `searches` |
+
+`ending` says whether running something can stop the program or be seen from outside: what moves code to another
+place asks it, and lets at most one of the parts that change places be able to stop.
+
 ## ARM64: how it works
 
 emit.vu and regalloc.vu still write their small subset of x86-64 text, and [arm64.vu](arm64.vu) lowers

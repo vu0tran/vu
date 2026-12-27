@@ -2444,6 +2444,9 @@ fn escapes(g:Info,e:N,name:Str)->Bool:
   if e.k=="name": return e.n==name
   if e.k=="let" and e.o=="take" and root(e.c[0])==name: return true
   if e.k=="lambda" or e.k=="spawn": return uses(e,name)
+  # (a par loop's closure is gone when the loop is; a word taken as it is keeps nothing)
+  if e.k=="fanout": return escapes(g,e.c[0].c[1],name)
+  if e.k=="raw": return false
   if e.k=="match" and not e.a and e.c[0].k=="name" and e.c[0].n==name:
     for i in 1..e.c.len:
       let a=e.c[i]
@@ -2457,7 +2460,7 @@ fn escapes(g:Info,e:N,name:Str)->Bool:
       if escapes(g,a.c[a.c.len-1],name): return true
     return false
   var skip=-1
-  if (e.k=="field" or e.k=="index" or e.k=="ref" or e.k=="assign" or e.k=="each" or e.k=="slice") and e.c[0].k=="name": skip=0
+  if (e.k=="field" or e.k=="index" or e.k=="uindex" or e.k=="ref" or e.k=="assign" or e.k=="each" or e.k=="slice") and e.c[0].k=="name": skip=0
   if e.k=="call":
     let h=e.c[0]
     if h.k=="name" and h.n in g.fun and g.items[g.fun[h.n]].o!="extern":
@@ -7691,6 +7694,8 @@ fn simplify(var g:Info,own:Int):
       blocked(g,&e,&id)
       made_once(g,&e,false,&id)
       pour(g,&e)
+      kept_storage(g,&e,&id)
+      sum_loops(&e)
       sided(&g,&e,&id)
       mapped(g,&e,&id)
       fanned(g,&e,&id)
@@ -7712,7 +7717,7 @@ fn ending(g:Info,e:N,deep:Int)->Int:
   if deep>12: return 2
   if e.k=="fanout": return 1
   var worst=0
-  if e.k in ["block","let","assign","if","range","each","return","break","continue","name","int","float","bool","char","field","arg","ref","ifexp","ifx","pass","exprstmt","str","text","part","uindex","list","map","pair"]:
+  if e.k in ["block","let","assign","if","range","each","return","break","continue","name","int","float","bool","char","field","arg","ref","ifexp","ifx","pass","exprstmt","str","text","part","uindex","list","map","pair","seq","rewind","fence","raw"]:
     # (an assignment with an operator, and one to an element)
     if e.k=="assign" and ((e.o!="=" and e.o!="") or e.c[0].k!="name"): worst=1
     if e.k=="list" and e.o!="": return 2
@@ -7735,6 +7740,7 @@ fn ending(g:Info,e:N,deep:Int)->Int:
       elif not (h.n in ["get","push","add"]): return 2
       worst=max(worst,ending(g,h.c[0],deep))
     elif h.k!="name" or h.t!="": return 2
+    elif h.n=="dxfail" or h.n=="dxask": worst=1
     elif h.n in g.fun:
       let f=g.items[g.fun[h.n]]
       if f.o!="" or f.ns!="" or fallible(f) or f.c.len!=2: return 2
@@ -8032,6 +8038,14 @@ fn reused(g:Info,var e:N,var id:Int):
         for k in j+1..x.c[at].c.len: renamed(&x.c[at].c[k],old,name)
     out.push(x)
   if any: e.c=out
+
+fn kept_storage(g:Info,var e:N,var id:Int):
+  for i in 0..e.c.len: kept_storage(g,&e.c[i],&id)
+  reused(g,&e,&id)
+
+fn sum_loops(var e:N):
+  for i in 0..e.c.len: sum_loops(&e.c[i])
+  summed(&e)
 
 # The type of the variable the statement at j of a loop's body makes, empty and only for this turn, or "".
 fn emptied(g:Info,body:N,j:Int)->Str:
@@ -9619,14 +9633,11 @@ fn simpler(g:Info,var e:N,var id:Int):
       kids.push(node("pair","","","",x,[copy_path(x),there]))
     e=node("map","","",e.t,e,kids)
   elif e.k=="call": order_args(g,&e,&id)
-  elif e.k=="each" or e.k=="range":
-    unrolled(&e,&id)
-    summed(&e)
+  elif e.k=="each": unrolled(&e,&id)
   elif e.k=="block":
     for i in 0..e.c.len-1:
       let k=cut_off(e.c[i],e.c[i+1])
       if k>0: e.c[i].c[0].v="{k}"
-    reused(g,&e,&id)
 
 # Whether e calls the language's own function n.
 fn built(g:Info,e:N,n:Str)->Bool: return e.k=="call" and e.c[0].k=="name" and e.c[0].n==n and e.c[0].t=="" and not (n in g.fun)
