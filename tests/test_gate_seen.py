@@ -45,6 +45,18 @@ class Seen(unittest.TestCase):
         self.no([(f"gate-part-{T}-{X}", 1, {}), (f"gate-passed-{B}", 2, {})])
         self.no([(f"gate-passed-{B}", 2, {})])   # the base alone says nothing about the change
 
+    def test_light(self):
+        def light(arts, runs={}, base=B): return gate_seen.light(T, base, "o/r", fake(arts, runs))[0]
+        n = f"gate-light-{T}"
+        self.no([(n, 1, {})])                                              # not every suite
+        self.no([(n, 1, {}), (f"gate-passed-{B}", 2, {})])
+        self.assertTrue(light([(n, 1, {})]))
+        self.assertTrue(light([(f"gate-part-{T}-{B}", 1, {})]))
+        self.assertFalse(light([(f"gate-part-{T}-{X}", 1, {})]))
+        self.assertFalse(light([(n, 1, {})], {1: {"conclusion": "failure"}}))
+        self.assertFalse(light([(n, 1, {"head_repository_id": 8})]))
+        self.assertFalse(light([(f"gate-light-{X}", 1, {})]))
+
     def test_what_does_not_count(self):
         n = f"gate-passed-{T}"
         self.no([(n, 1, {"head_repository_id": 8})])                       # a fork's

@@ -125,12 +125,17 @@ res=$(mktemp -d); mkdir -p "$res/targeted"
 # time (shard.py, tests/shard_times/) when there are times, else by a checksum of the name
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 bytime=0
-if [ "$sn" != 1 ] && ls targeted/${ONLY:-*}.vu 2>/dev/null | python3 shard.py run_targeted.sh "$si" "$sn" > "$res/mine" 2>/dev/null; then bytime=1; fi
+# (VU_TARGETED_ONLY="a.vu b.vu": only these, dealt to the shards like the whole: CI's gate, for a pull request)
+for f in targeted/${ONLY:-*}.vu; do
+  [ -f "$f" ] || continue
+  if [ -n "${VU_TARGETED_ONLY:-}" ]; then case " $VU_TARGETED_ONLY " in *" ${f#targeted/} "*) ;; *) continue ;; esac; fi
+  printf '%s\n' "$f"
+done > "$res/names"
+if [ "$sn" != 1 ] && cat "$res/names" | python3 shard.py run_targeted.sh "$si" "$sn" > "$res/mine" 2>/dev/null; then bytime=1; fi
 # Select once. Keep the existing POSIX checksum assignment and report order.
 # Timing-sensitive cases run alone after the worker pool drains.
 : > "$res/selected"; : > "$res/timed"; : > "$res/parallel"
-for f in targeted/${ONLY:-*}.vu; do
-  [ -f "$f" ] || continue
+while IFS= read -r f; do
   if [ $bytime = 1 ]; then grep -qxF "$f" "$res/mine" || continue
   elif [ "$sn" != 1 ]; then
     sum=$(printf '%s' "$f" | cksum) || exit 1
@@ -143,7 +148,7 @@ for f in targeted/${ONLY:-*}.vu; do
     '# expect: compile '*) printf '%s\n' "$f" >> "$res/timed" ;;
     *) printf '%s\n' "$f" >> "$res/parallel" ;;
   esac
-done
+done < "$res/names"
 xargs -P "$jobs" -I{} sh "$self" --one {} "$res/{}.out" < "$res/parallel"
 while IFS= read -r f; do
   one "$f" </dev/null > "$res/$f.out"
