@@ -403,8 +403,14 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   A `Str` variable that is used again (later, elsewhere in the same statement, or in a `while`
   condition, which runs again) is copied instead of moved. The move happens after the other arguments are evaluated, so
   `consume(items, items.len)` works; borrowing the same variable in another argument is an
-  error. `own` is only special before a parameter name. `swap(&a, &b)` exchanges two owned
+  error (except different fields of a struct: see the next point). `own` is only special before a parameter name. `swap(&a, &b)` exchanges two owned
   values of the same type without copying either.
+- **Two fields in one call.** What `&` marks can't be reached through another argument of the same
+  call. Different fields of one struct can't meet, so `restock(&shop.shelf, shop.ledger)` and
+  `trade(&shop.shelf, &shop.ledger)` are fine, as are fields of fields (`&d.p.a, d.q.a`) and a
+  tuple's elements. `f(&shop.shelf, shop.shelf.rows)` and `f(&shop, shop.ledger)` are errors: one
+  holds the other. So is any path with an index, a map's key or a Shared's `.value` beside a `&` of
+  the same variable, and `swap(&p.a, &p.b)`.
 - **Const parameters.** A `Str` parameter declared `const` takes only text written into the
   program: a string literal (without `{...}`), literals joined with `+`, or the caller's own
   `const` parameter. Text built at run time doesn't compile there, so an API can make injection
@@ -715,7 +721,7 @@ xs.largest(fn(a, b) => a > b)   # generic functions infer from the receiver
   values have only their built-in methods.
 - The receiver is passed exactly as the first argument would be: borrowed, `&x` for a `var`
   parameter (so it must be a variable, field or list element, and every rule about `&` applies:
-  not while it's borrowed, not twice in one call, not inside an index), or moved for `own`.
+  not while it's borrowed, not twice in one call unless as different fields, not inside an index), or moved for `own`.
   A failing method is handled like any failing call (`x.f()?`, `else`, `match`).
 
 ## Operators
@@ -950,12 +956,16 @@ let squares = {1: 1, 2: 4, 3: 9}
   strings, far depends on how full the table is: random keys in a big map that's over half full
   probe a few hundred slots now and then, and that isn't taken for an attack.)
 - A map whose Int, Byte or Bool keys are dense (their range less than 4 times their count, from 8
-  keys) is kept as an array indexed by key instead of a hash table, until a key would make it
-  sparse; then it's hashed for good. While its keys have only ever been added in increasing
+  keys) is kept as an array indexed by key instead of a hash table, until too many keys would make
+  it sparse: a few far from the others (a sentinel, ids from another range) are kept beside the array, in
+  the same order; with more of those than of the others it's hashed for good. While its keys have only ever been added in increasing
   order (ids handed out in order, `for i in 0..n: m[i] = ...`), key order is insertion order, so it
   keeps just the values; the first key added before one it holds gives it back its keys and order
   list, for good. That changes speed and memory, never what the map does (order, `in`, `.get`,
   `.remove`, `.len`).
+- With Int, Byte or Bool keys, values of more than 256 bytes (a struct of 33 Ints) are kept outside
+  the table, each in a block of its own, so a growing map moves pointers, not values. That changes
+  speed and memory only.
 - Every Str-key map hashes with the same per-run key, so a Str that can't change (a `let`, a loop
   variable, a read-only parameter) and is the key of two or more lookups is hashed once, by the
   first lookup that needs it, and that hash serves the rest, in any map (three maps keyed by one
@@ -1105,7 +1115,8 @@ against it. A 3-vector loop written with `[Float]` ran as fast as the same loop 
 
 An optional of a plain value (`Int?`, `Float?`, `Bool?`, `Byte?`, a struct or enum of plain data) is
 kept in place, as the value and whether there is one (as Rust's `Option`): a `[Int?]` or a result of
-`Hit?` allocates nothing. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive
+`Hit?` allocates nothing. An optional `Shared` value (`Shared[Config]?`) is the handle itself, one
+word, with a null pointer for `nil`. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive
 type's link is one word and `nil` is a null pointer. A struct's fields are laid out by size in C
 (8-byte ones, then `Int32`, then `Bool` and `Byte`), so none is padded; only the size shows.
 

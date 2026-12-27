@@ -537,6 +537,7 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
     if t == "~nil" and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
     if t == "~nil": return CT("NULL", expect)
     if t == inner_of(expect) and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
+    if t == inner_of(expect) and opt_ptr(g, expect): return CT(code, expect)
     if t == inner_of(expect): return CT("vu_box_" + box_name(g, t) + "(" + code + ")", expect)
     let ie = inner_of(expect)
     if tkind(g, ie) == "iface" and implements(g, t, ie): return CT("vu_box_" + box_name(g, ie) + "(" + box_iface(g, code, t, ie) + ")", expect)
@@ -3155,6 +3156,10 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
     none = "!" + pv + ".has"
     take = pv + ".v"
     free = ""
+  elif opt_ptr(g, r.ty):
+    decl = cb + " " + pv
+    take = pv + ""
+    free = ""
   let snap = snapshot(g)
   if e.flag:
     var saved: [Str] = []
@@ -4305,6 +4310,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     err(g, line, "'" + oc_desc(x) + "' is a " + tn(t) + ", not an optional, so '?.' has nothing to skip; use '." + fname + "'")
   let bt = inner_of(t)
   let inl = opt_inline(g, t)
+  let ptr = opt_ptr(g, t)
   # (a method that changes its receiver, x?.push(v), x?.grow() with a var first parameter: x is bound
   # for writing, as if var v = x: binds it)
   var mut = false
@@ -4331,7 +4337,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     subj = cname
   else:
     let sv = tmp(&g)
-    if inl:
+    if inl or ptr:
       emit(&g, ct(g, t) + " *" + sv + " = &" + r.p.code + ";")
       subj = "(*" + sv + ")"
     else:
@@ -4342,6 +4348,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
   if inl:
     has = subj + ".has"
     ip = "&" + subj + ".v"
+  if ptr: ip = "&" + subj
   # (what's done when x isn't nil, made apart and put inside the if once the value's type is known)
   let res = tmp(&g)
   var head: [Str] = []
@@ -4374,7 +4381,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
       if owned != "": err(g, line, "can't take field '" + fname + "' out of a temporary " + tn(t) + "; store it in a variable first")
       view = true
       code = fr.code + ""
-      if tkind(g, ft) != "opt": code = "&(" + fr.code + ")"
+      if tkind(g, ft) != "opt" and not opt_ptr(g, rt): code = "&(" + fr.code + ")"
     elif ft == "Str?":
       code = res + ""
       emit(&g, "if (" + fr.code + ") " + res + " = " + coerce(g, "vu_str_copy(" + fr.code + ")", "Str", "Str?", line).code + ";")

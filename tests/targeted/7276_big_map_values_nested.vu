@@ -1,0 +1,76 @@
+# attack: maps with big values kept outside the table: enums, tuples, optionals, nested maps, Shared, JSON, par loops, copies, early exits
+# expect: output 115776 25487 115776 -1 4 242 n3zz n3 15
+type Big:
+  id: Int
+  a, b, c, d, e, f, g, h: Int
+  i, j, k, l, m, n, o, p: Int
+  q, r, s, t, u, v, w, x: Int
+  a2, b2, c2, d2, e2, f2, g2, h2: Int
+  name: Str
+  xs: [Int]
+
+type Kind:
+  One(b: Big)
+  Two(n: Int, w: Str)
+  Nil
+
+type Shelf:
+  items: {Int: Big}
+  kinds: {Int: Kind}
+  pairs: {Int: (Big, Big)}
+  maybe: {Int: Big?}
+  deep: {Int: {Int: Big}}
+
+fn big(k: Int) -> Big:
+  return Big(k, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, k * 2, 0, 0, 0, 0, 0, 0, 0, 0, "n{k}", [k, k + 1])
+
+fn risky(k: Int) -> Big throws:
+  if k % 5 == 4: fail "no {k}"
+  return big(k)
+
+fn fill(var m: {Int: Big}, n: Int) -> Int throws:
+  for i in 0..n: m[i * 5 % 17] = risky(i)?
+  return m.len
+
+fn total(s: Shelf) -> Int:
+  var t = 0
+  for k, v in s.items: t += k + v.x + v.xs.len
+  for k, v in s.kinds:
+    match v:
+      One(b): t += b.x * 3 + k
+      Two(n, w): t += n + w.len
+      Nil: t += 1
+  for k, v in s.pairs: t += v.0.x + v.1.id + k
+  for k, v in s.maybe:
+    t += v?.x else 1000
+  for k, v in s.deep:
+    for k2, v2 in v: t += k * k2 + v2.x
+  return t
+
+fn main():
+  var s = Shelf({}, {}, {}, {}, {})
+  for i in 0..60:
+    s.items[i * i] = big(i)
+    s.kinds[i] = One(big(i)) if i % 3 == 0 else (Two(i, "w") if i % 3 == 1 else Nil)
+    s.pairs[-i] = (big(i), big(i + 1))
+    s.maybe[i * 3] = nil
+    if i % 2 == 0: s.maybe[i * 3] = big(i)
+    s.deep[i % 7] = {}
+    s.deep[i % 7][i] = big(i)
+  let t0 = total(s)
+  let c = copy(s)
+  for i in 0..60:
+    if i % 4 != 0:
+      s.items.remove(i * i)
+      s.kinds.remove(i)
+      s.maybe.remove(i * 3)
+  s.pairs[-3].0.name += "zz"
+  s.pairs[-3].1.xs.push(4)
+  s.kinds[0] = Nil
+  s.items[0] = big(500)
+  let t1 = total(s)
+  let t2 = total(c)
+  var m: {Int: Big} = {}
+  let got = fill(&m, 30) else -1
+  let j = to_json(s.items[0])
+  print("{t0} {t1} {t2} {got} {m.len} {j.len} {s.pairs[-3].0.name} {c.pairs[-3].0.name} {s.items.len}")

@@ -1,0 +1,40 @@
+# attack: a field with & beside an element of a list in another field
+# expect: reject 'p' is passed with '&' and also in another argument of the same call
+type Inner:
+  rows: [Int]
+  more: [Int]
+
+type Box2:
+  a: Inner
+  b: Inner
+  many: [Inner]
+  keyed: {Str: Inner}
+  maybe: Inner?
+  held: Shared[Inner]
+
+fn put(var x: Inner, y: Inner):
+  x.rows.push(y.rows.len)
+
+fn rows(var x: Inner, y: [Int]):
+  x.rows.push(y.len)
+
+fn whole(var x: Box2, y: Inner):
+  x.a.rows.push(y.rows.len)
+
+fn count(var x: Inner) -> Int:
+  x.rows.push(1)
+  return x.rows.len
+
+fn put3(var x: Inner, y: Inner, n: Int):
+  x.rows.push(y.rows.len + n)
+
+fn each(f: fn(Int) -> Int, var x: Inner):
+  x.rows.push(f(1))
+
+fn blank() -> Inner:
+  return Inner([1], [2])
+
+fn main():
+  var p = Box2(blank(), blank(), [blank(), blank()], {"k": blank()}, nil, share(blank()))
+  put(&p.a, p.many[0])
+  print("{p.a.rows.len}")

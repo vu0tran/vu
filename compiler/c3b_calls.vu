@@ -942,6 +942,45 @@ fn rgn_root(g: G, t: Str, lv: Str) -> Str:
   if tkind(g, t) == "opt": return lv + ""
   return "&" + lv
 
+# Whether arguments i and j of call e are different fields of one struct variable (&shop.shelf and shop.ledger),
+# so that changing one can't touch the other: both are the same variable's plain fields, or fields of
+# those, and the paths part at some step (shop.shelf and shop.shelf.rows don't). Structs hold their fields in
+# place, so the two are separate memory, as two variables are. Anything else (an index, a map's key, an
+# optional, .value of a Shared, a closure's captures, the function value called: -1) isn't apart.
+fn args_apart(g: G, e: Node, i: Int, j: Int) -> Bool:
+  if i < 0 or j < 0 or i == j: return false
+  let a = plain_fields(g, e.kids[i + 1].kids[0])
+  let b = plain_fields(g, e.kids[j + 1].kids[0])
+  if a.len < 2 or b.len < 2 or a[0] != b[0]: return false
+  for k in 1..min(a.len, b.len):
+    if a[k] != b[k]: return true
+  return false
+
+# The variable and the fields place e (or &e) names, ["shop", "shelf", "rows"], when every step is a field
+# of a struct; else [].
+fn plain_fields(g: G, e: Node) -> [Str]:
+  var out: [Str] = []
+  if e.k == "ref" and e.kids.len == 1: pf_walk(g, e.kids[0], &out)
+  else: pf_walk(g, e, &out)
+  return out
+
+# (plain_fields: adds e's steps to out and gives e's type; "" with out emptied when a step is no plain field)
+fn pf_walk(g: G, e: Node, var out: [Str]) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    out.push(e.name + "")
+    return g.vars[v].ty + ""
+  if e.k == "field" and e.op == "" and e.kids.len == 1:
+    let t = pf_walk(g, e.kids[0], &out)
+    if t != "" and tkind(g, t) == "struct":
+      let ft = struct_field(g, t, e.name)
+      if ft != "":
+        out.push(e.name + "")
+        return ft
+  out.truncate(0)
+  return ""
+
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
   # consume(items, items.len) works); to keep that order in C, such calls evaluate every argument
@@ -1245,10 +1284,10 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
     if vr_moved(g, roots): pre[vr_at[q]] = pre[vr_at[q]].replace(vr_mark(a), vr_plain(a))
   for i in 0..root_v.len:
     if root_mut[i]:
-      var count = 0
-      for r in root_v:
-        if r == root_v[i]: count += 1
-      if count > 1:
+      var clash = false
+      for q in 0..root_v.len:
+        if q != i and root_v[q] == root_v[i] and not args_apart(g, e, ref_arg[i], ref_arg[q]): clash = true
+      if clash:
         err(g, root_line[i], "'" + g.vars[root_v[i]].name + "' is passed with '&' and also in another argument of the same call; a 'var' argument needs exclusive access (x.f() passes &x when f changes its first parameter)")
   # An argument passed by reference points into its variable while the remaining arguments are
   # evaluated, so none of them may change that variable (e.g. show(xs[0], grow(&xs))).
@@ -1259,7 +1298,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
     if g.vars[v].state != "no":
       err(g, aline, "'" + g.vars[v].name + "' is borrowed by one argument of this call and moved by another")
     for j in 1..e.kids.len:
-      if j != ref_arg[i] + 1:
+      # (&p.a beside p.b: a field path has no expression in it that could change anything else)
+      if j != ref_arg[i] + 1 and not (e.kids[j].kids[0].k == "ref" and args_apart(g, e, ref_arg[i], j - 1)):
         var roots: {Int: Bool} = {}
         mutated_roots(&g, e.kids[j].kids[0], &roots)
         if v in roots:
@@ -4153,7 +4193,9 @@ fn map_entries(g: G, t: Str, pv: Str, body: Str) -> Str:
   if map_key(t) == "Str":
     return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ const ME_" + m + " *en = vu_ment_" + m + "(" + pv + ", i); if (!en) continue; " + body.replace("@K", "&en->key").replace("@V", "&en->val") + " }}"
   let kc = ct(g, map_key(t))
-  return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ " + kc + " kv; const " + ct(g, map_val(t)) + " *vp = vu_mentkv_" + m + "(" + pv + ", i, &kv); if (!vp) continue; " + body.replace("@K", "&kv").replace("@V", "vp") + " }}"
+  # (const after the type: a Shared value or an optional struct is a pointer, and "const T *" would point
+  # to a pointer to const, whose count copy() can't change)
+  return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ " + kc + " kv; " + ct(g, map_val(t)) + " const *vp = vu_mentkv_" + m + "(" + pv + ", i, &kv); if (!vp) continue; " + body.replace("@K", "&kv").replace("@V", "vp") + " }}"
 
 # vu_eq_T for every type == compares by what it holds (more are added as their fields need them).
 fn eq_code(var g: G) -> [Str]:
@@ -4341,12 +4383,17 @@ fn cp_code(var g: G) -> [Str]:
         body = c + " r = {{0}}; if (a->len > 0) {{ r.data = (" + ec + " *)vu_la_" + m + "((size_t)a->len * sizeof(" + ec + ")); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = " + cp_expr(&g, et, "&a->data[i]") + "; r.len = a->len; }} return r;"
     elif k == "map":
       let vt = map_val(t)
-      if map_key(t) == "Str" and is_copy(g, vt): body = c + " r = {{0}}; vu_mcopy_" + m + "(&r, a); return r;"
-      else:
-        let ve = cp_expr(&g, vt, "@V")
-        body = c + " r = {{0}}; " + map_entries(g, t, "a", "vu_mset_" + m + "(&r, @K, " + ve + ", 0);") + " return r;"
+      # (the table copied as it is, then each value replaced by its copy)
+      body = c + " r = {{0}}; vu_mclone_" + m + "(&r, a);"
+      if not is_copy(g, vt):
+        let vc = ct(g, vt)
+        if map_key(t) == "Str": body += " for (int64_t i = 0; i < r.nents; i++) {{ " + vc + " *vp = &r.ents[i].val; *vp = " + cp_expr(&g, vt, "vp") + "; }}"
+        else: body += " for (int64_t i = 0; i < r.nents; i++) {{ " + ct(g, map_key(t)) + " kv; " + vc + " *vp = vu_mentkv_" + m + "(&r, i, &kv); if (vp) *vp = " + cp_expr(&g, vt, "vp") + "; }}"
+      body += " return r;"
     elif k == "opt" and opt_inline(g, t):
       body = c + " r = *a; if (a->has) r.v = " + cp_expr(&g, inner_of(t), "&a->v") + "; return r;"
+    elif k == "opt" and opt_ptr(g, t):
+      body = "if (!*a) return NULL; return " + cp_expr(&g, inner_of(t), "a") + ";"
     elif k == "opt":
       body = "if (!*a) return NULL; return vu_box_" + box_name(g, inner_of(t)) + "(" + cp_expr(&g, inner_of(t), "*a") + ");"
     elif k == "struct":
