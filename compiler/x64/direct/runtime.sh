@@ -10,19 +10,24 @@ trap 'rm -rf "$w"' EXIT
 defs="-w -fwrapv -DVU_MT -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
 parts=
 for f in compiler/rt/runtime.c compiler/rt/case.c compiler/rt/norm.c compiler/rt/pow10.c \
-  compiler/rt/float.c compiler/rt/tasks.c compiler/rt/ffi.c std/dir_glue.c std/stdio_glue.c; do
+  compiler/rt/float.c compiler/rt/tasks.c compiler/rt/ffi.c compiler/rt/crypto.c compiler/rt/json.c std/dir_glue.c std/stdio_glue.c; do
   parts="$parts -include $f"
 done
 # (A function that's always inlined has no code of its own unless something takes its address. These are
 # called by name from outside, however the runtime declares them.)
-echo 'void *const dxkeep[] = {(void *)vu_str_cat, (void *)vu_str_cmp};' >"$w/keep.h"
+cat >"$w/keep.h" <<'END'
+void *const dxkeep[] = {(void *)vu_str_cat, (void *)vu_str_cmp, (void *)vu_jdec_Int, (void *)vu_jdec_Str, (void *)vu_jarr_next};
+/* (a Float by its address) */
+static void vu_word_cat_float(vu_str *s, const double *p) { vu_str_cat_float(s, *p); }
+END
 parts="$parts -include $w/keep.h"
 # VU_RT_OPT: -Og builds about 1 s faster, -O2 about 2 s slower (see RESULTS.md)
 if [ "${VU_TARGET:-}" = macos ]; then
   # No objcopy and no --wrap there, so its assembly is edited: "used" keeps the static functions,
   # .globl makes them visible, and the runtime's malloc family becomes the prelude's.
+  # (arm_neon.h comes before that: its functions have no code of their own)
   echo '#define static __attribute__((used)) static' >"$w/used.h"
-  ${VU_X64_CC:-cc} ${VU_RT_OPT:--O1} $defs -include "$w/used.h" $parts -S knip/term_glue.c -o "$w/base.s"
+  ${VU_X64_CC:-cc} ${VU_RT_OPT:--O1} $defs -include arm_neon.h -include "$w/used.h" $parts -S knip/term_glue.c -o "$w/base.s"
   awk '/^_v[a-z]*_[A-Za-z0-9_]*:/ {n = $1; sub(/:.*/, "", n); print "\t.globl\t" n}
        !/\.no_dead_strip/ {print}' "$w/base.s" |
     sed -E 's/([^A-Za-z0-9_$.])_(malloc|calloc|realloc|free)([^A-Za-z0-9_$]|$)/\1___wrap_\2\3/g' >"$w/lib.s"
