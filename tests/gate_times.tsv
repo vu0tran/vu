@@ -11,10 +11,14 @@
 # have changed a lot, or when the plan's estimates are far from what the parts take.
 # The rows below: measured in gate run 51901956362 (Dec 26: every binary built, none kept from an earlier
 # run), except run_arm64.sh, which CI's gate leaves to ci.yml's ARM64 jobs.
-# suite	load	shards	fixed	floor
-run_differential.sh	2270	64	0	0
-run_targeted.sh	4283	64	0	0
-run_split.sh	2956	16	302	4643
+#   again   the load when most programs are built as in a run that passed (same_c.sh), so aren't run: a
+#           pull request's, unless it changes the runtime (0: the same as load). An estimate, from
+#           timing a few programs of each suite; run_split_checks.sh's load is one too.
+# suite	load	shards	fixed	floor	again
+run_differential.sh	2270	64	0	0	700
+run_targeted.sh	4283	64	0	0	1300
+run_split.sh	2100	16	0	0	450
+run_split_checks.sh	850	8	0	2307
 run_loops.sh	91	32	0	364
 run_tile.sh	53	16	0	212
 run_mt.sh	808	4	0	0

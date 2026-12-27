@@ -6,6 +6,9 @@
 # the runtime's state (writable data that isn't in part 0), a rebuild after an edit compiles only
 # the part that changed, and the parts folder stays bounded. And build's queue in parts gives the C
 # it gives in order (run_pbuild.py).
+# SPLIT_PART=programs or checks: only the programs (and run_pbuild.py), or only the blocks of checks
+# (run_split_checks.sh), as the gate runs them: the blocks take minutes each and don't get shorter when
+# the programs needn't run again, so dealt together they made some shards many times longer than others.
 cd "$(dirname "$0")"
 VU=${VU:-"$PWD/../vu"}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -15,6 +18,7 @@ export XDG_CACHE_HOME="$work/cache" VU_RUN_CACHE=off
 # it would hand them the whole build's binary (or an earlier compiler's split one), and this would
 # compare a program with itself.
 export WHOLE_STORE=${VU_CACHE-}
+. ./same_c.sh   # (a program built as in a run that passed needn't run again, with VU_SAME)
 unset VU_CACHE
 pass=0; fail=0
 now() { python3 -c 'import time; print(time.time())'; }
@@ -36,6 +40,11 @@ check() {  # name, condition result (0 = ok), detail
 one() {  # a program: the same with and without splitting
   f=$1; d="$2/$(basename "$f" .vu)"; mkdir -p "$d"
   args=$(sed -n '3s/^# args: //p' "$f")
+  key=""
+  if [ -n "$SAME_STORE" ] && ! same_c_threads "$f"; then
+    key=$(printf '%s\n' "VU_SPLIT=off \"\$VU\" run $RUNOPT $f" "VU_SPLIT=always VU_SPLIT_LINES=$SPLIT_LINES \"\$VU\" run $RUNOPT $f" | same_c_key split "$args" "$(cat "$f")")
+    [ "$VU_SAME" = 1 ] && [ -n "$key" ] && [ -f "$SAME_STORE/$key" ] && { touch "$SAME_STORE/$key"; echo "ok (as before)"; return; }
+  fi
   # (RUNOPT=--release: optimized builds, whose parts get copies of the small functions they call,
   # SPLIT_LINES: VU_SPLIT_LINES for the split one)
   (cd "$d" && VU_CACHE=$WHOLE_STORE VU_SPLIT=off timeout 120 "$VU" run $RUNOPT "$OLDPWD/$f" $args > off.out 2> off.err; echo $? > off.rc)
@@ -55,18 +64,21 @@ one() {  # a program: the same with and without splitting
   # suite reports: a failure seen once, as 1348's in the 40-line parts, shows its text in CI's log)
   errs=""
   [ $same_err -ne 0 ] && errs=" // off.err: $(head -c 200 "$d/off.err" | tr '\n' ' ') // on.err: $(head -c 200 "$d/on.err" | tr '\n' ' ')"
-  if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')$errs"; fi
+  if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; [ -z "$key" ] || : > "$SAME_STORE/$key"; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')$errs"; fi
 }
 export -f one; export VU RUNOPT SPLIT_LINES
 # SHARD=I/N (CI runs the suite as N jobs): every Nth program from the Ith, and every Nth of the checks
 # after the programs (the chk_* blocks below)
 shard=${SHARD:-1/1}; si=${shard%/*}; sn=${shard#*/}
 allprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu)
+[ "${SPLIT_PART:-}" = checks ] && allprogs=""
 # (the blocks of checks after the programs: see chk_* below)
 blocks="chk_compiler_opt chk_compiler_debug chk_edit_copy chk_memo_pch chk_golint chk_ffi chk_static_state chk_examples_opt chk_busy chk_edit_header"
+[ "${SPLIT_PART:-}" = programs ] && blocks=""
 # by measured time when tests/shard_times has the suite's (shard.py: the programs and the blocks dealt
 # together, the blocks being most of shard 1's time before), else every Nth of each
-if [ "$sn" != 1 ] && picked=$(printf '%s\n' $allprogs $blocks | python3 shard.py run_split.sh "$si" "$sn" 2>/dev/null); then
+times=run_split.sh; [ "${SPLIT_PART:-}" = checks ] && times=run_split_checks.sh
+if [ "$sn" != 1 ] && picked=$(printf '%s\n' $allprogs $blocks | python3 shard.py "$times" "$si" "$sn" 2>/dev/null); then
   progs=$(printf '%s\n' $picked | grep -v '^chk_')
   mine=$(printf '%s\n' $picked | grep '^chk_')
 else
@@ -77,6 +89,7 @@ fi
 if [ -n "$SPLIT_LIST" ]; then
   echo "shard $si/$sn: $(printf '%s\n' $progs | grep -c .) programs; checks: $(echo $mine)"; exit 0
 fi
+if [ "${SPLIT_PART:-}" != checks ]; then
 # (programs that need input, a network or timing aren't in the targeted tests' output kind)
 # (VU_SHARD_LOG=DIR: each program's and block's seconds into DIR/run_split.sh.tsv, for tests/shard_times)
 # (the program is the script's last argument, not put into its text with -I{}: BSD xargs refuses a
@@ -85,7 +98,7 @@ res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 bash -
 n=$(echo "$res" | grep -c '^ok')
 bad=$(echo "$res" | grep '^FAIL')
 [ -z "$bad" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
-echo "split and whole the same: $n programs"
+echo "split and whole the same: $n programs, $(echo "$res" | grep -c 'as before') of them built as in a run that passed"
 # optimized, in parts of 40 lines, where a part gets copies of the small functions of other parts it
 # calls (split_link): the tests written for that (3000-3049 and *_splitlink_*) and every 25th of the others
 if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
@@ -105,6 +118,7 @@ if last=$(echo "$pb" | tail -1 | grep -E '^[0-9]+ passed, [0-9]+ failed$'); then
   pass=$((pass + $1)); fail=$((fail + $2))
 else
   fail=$((fail + 1)); echo "FAIL  run_pbuild.py didn't finish: $(echo "$pb" | tail -3 | tr '\n' ' ')"
+fi
 fi
 # The checks below don't run per program: each is a block, and the blocks are dealt to the shards
 # (the k-th in $blocks to shard (k-1) mod N + 1), so every block runs once across the N shards and no
@@ -377,7 +391,7 @@ check "a line above a const, and a small loop more in one function, compile few 
 
 for b in $mine; do
   bs=$(now); $b; echo "$b: $(since $bs) s"
-  [ -z "${VU_SHARD_LOG:-}" ] || printf '%s\t%s\n' "$b" "$(since $bs)" >> "$VU_SHARD_LOG/run_split.sh.tsv"
+  [ -z "${VU_SHARD_LOG:-}" ] || printf '%s\t%s\n' "$b" "$(since $bs)" >> "$VU_SHARD_LOG/$times.tsv"
 done
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

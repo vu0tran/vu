@@ -6,11 +6,20 @@ cd "$(dirname "$0")"
 # The compiler under test: ../vu (compiler/vuc) by default, or another build of it (VU=/path/to/vuc).
 export VU=${VU:-"$PWD/../vu"}
 self="$PWD/run_differential.sh"
+[ "${1:-}" = --one ] || . ./same_c.sh   # (a program built as in a run that passed needn't run again, with VU_SAME)
 # One program ("FILE|ARGS"): prints DIFF/WARN lines, then OK or BAD, built and run in a folder of its own.
 one() {
   local entry=$1 f args ref="" same=1 out w work key
   f=${entry%%|*}; args=${entry#*|}; work=$(mktemp -d)
-  local why="" n=0
+  local why="" n=0 same_key=""
+  if [ -n "${SAME_STORE:-}" ] && ! same_c_threads "$f"; then
+    # (every build below, the audit's C too; the file an argument names goes in by its text)
+    same_key=$(for mode in "" "--debug" "CLANG" "--malloc" "--emit-c \"\$SAME_DIR/c.c\""; do
+        m=$mode; c=""; [ "$mode" = CLANG ] && m="" && c="CC=clang "
+        echo "$c\"\$VU\" build $f $m -o \"\$SAME_DIR/p\" && \"\$SAME_DIR/p\""
+      done | same_c_key differential "$(for a in $args; do if [ -f "$a" ]; then cat "$a"; else echo "$a"; fi; done)" "$(cat "$f")")
+    [ "$VU_SAME" = 1 ] && [ -n "$same_key" ] && [ -f "$SAME_STORE/$same_key" ] && { touch "$SAME_STORE/$same_key"; echo "OK    $f (built as in a run that passed)"; rm -rf "$work"; return; }
+  fi
   # (each build its own file: macOS kills a signed program whose file was overwritten in place since
   # it last ran, exit 137 with no output, which a load-dependent fraction of reruns hit)
   for mode in "" "--debug" "CLANG" "--malloc"; do
@@ -54,7 +63,7 @@ one() {
   fi
   if [ "$w" -gt 0 ]; then echo "WARN  $f ($w warnings)"; [ -s "$work/w3.txt" ] && cat "$work/w3.txt"; fi
   rm -rf "$work"
-  if [ $same -eq 1 ]; then echo "OK    $f"; else echo "DIFF  $f"; echo "      $why"; fi
+  if [ $same -eq 1 ]; then echo "OK    $f"; [ -z "$same_key" ] || [ "$w" -gt 0 ] || : > "$SAME_STORE/$same_key"; else echo "DIFF  $f"; echo "      $why"; fi
 }
 # (VU_SHARD_LOG=DIR: each program's seconds into DIR/run_differential.sh.tsv, for tests/shard_times)
 if [ "${1:-}" = --one ]; then

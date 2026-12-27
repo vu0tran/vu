@@ -15,6 +15,8 @@ supp="$PWD/tsan.supp"   # (an absolute path: the programs run in $work)
 self="$PWD/run_targeted.sh"
 # where a sanitizer's report points: its first stack frames, on one line (CI shows only the result line)
 where() { grep -A12 'ERROR' "$1" 2>/dev/null | grep -m6 '^ *#[0-9]' | sed 's/^ *//; s/ 0x[0-9a-f]* / /' | tr '\n' ' ' | cut -c1-600 | sed 's/^./; at: &/'; }
+# (VU_SAME: tests built as in a run that passed needn't run again)
+[ -z "${VU_SAME:-}" ] || [ -n "${SAME_STORE:-}" ] || eval "$(bash ./same_c_key.sh run_targeted.sh --env)"
 # One test: its three lines (ok/FAIL, attack, result) on stdout, built and run in a folder of its own.
 one() {
   f=$1; work=$(mktemp -d)
@@ -27,6 +29,19 @@ one() {
     if [ -n "$ms" ] && [ "$ms" -le "$want" ]; then pass=$((pass+1)); echo "ok    $f"; why="front end took $ms ms"
     else fail=$((fail+1)); echo "FAIL  $f"; why="front end took ${ms:-?} ms (limit $want)"; fi
     echo "      attack: $attack"; echo "      result: $why"; rm -rf "$work"; return
+  fi
+  # A test whose builds give the C compiler what they gave it in a run that passed (same_c.sh, VU_SAME=1: a
+  # pull request's gate) isn't even built. One with threads always is, and runs.
+  skey=""
+  if [ -n "${SAME_STORE:-}" ] && { [ "$kind" = output ] || [ "$kind" = panic ]; } && ! grep -q "par for\|spawn \|unordered for" "$f" && [ "${f#*parmap}" = "$f" ] && [ "${f#*_fj_}" = "$f" ]; then
+    skey=$( { echo "\"\$VU\" build $f --san -o \"\$SAME_DIR/p\" && \"\$SAME_DIR/p\""
+        [ "$kind" = output ] && [ "${VU_TARGETED_POOL:-1}" != 0 ] && echo "\"\$VU\" build $f --san-pool -o \"\$SAME_DIR/p\" && \"\$SAME_DIR/p\""
+      } | VU="$VU" bash ./same_c_key.sh run_targeted.sh "$kind" "$leaks" "${VU_TARGETED_POOL:-1}" "$args" "$(cat "$f")")
+    if [ "$VU_SAME" = 1 ] && [ -n "$skey" ] && [ -f "$SAME_STORE/$skey" ]; then
+      touch "$SAME_STORE/$skey"
+      pass=$((pass+1)); echo "ok    $f"; echo "      attack: $attack"
+      echo "      result: built as in a run that passed"; rm -rf "$work"; return
+    fi
   fi
   # (180 s: a sanitizer build of a program using std/re takes 8-9 s on an M1 Max and passed 60 s on
   # busy CI machines twice, reported as a hang; a real hang still stops here)
@@ -101,6 +116,7 @@ one() {
     fi
   fi
   if [ $ok -eq 1 ]; then pass=$((pass+1)); echo "ok    $f"
+    [ -z "$skey" ] || : > "$SAME_STORE/$skey"
     [ -n "$rkey" ] && mkdir -p "$VU_CACHE/results" && : > "$VU_CACHE/results/$rkey"
   else fail=$((fail+1)); echo "FAIL  $f"; fi
   echo "      attack: $attack"

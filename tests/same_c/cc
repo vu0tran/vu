@@ -1,0 +1,54 @@
+#!/bin/bash
+# A stand-in for the C compiler (tests/same_c.sh puts it first on the PATH as cc, gcc and clang): what
+# it writes is not an object but a hash of all it was given, so the "program" linked in the end is a
+# hash of every file and option of the whole build. Compiling nothing, it takes milliseconds.
+# Input files go in by what's in them, with the files they include by name ("...", in turn); outputs
+# and folders by nothing, as their names are made up for each build. Whatever isn't sure to be covered
+# puts a random number in, so the hash is like no other and the test runs.
+name=${0##*/}
+real=$(PATH=${PATH#*:} command -v "$name") || exit 127
+odd() { echo "odd $1 $RANDOM$RANDOM$RANDOM $$"; }
+file() {   # a source file's text, and that of what it includes
+  local f=$1 i p
+  [ "${2:-0}" -lt 8 ] || { odd deep; return; }
+  cat "$f"
+  # (#include "x", with any spacing; an include that isn't a plain name can't be followed)
+  while IFS= read -r i; do
+    case "$i" in
+      '"'*'"'*) i=${i#\"}; i=${i%%\"*}; p=$i; [ "${p#/}" = "$p" ] && p="$(dirname "$f")/$i"
+        if [ -f "$p" ]; then file "$p" $((${2:-0} + 1)); else odd "include $i"; fi;;
+      '<'*) ;;
+      *) odd "include $i";;
+    esac
+  done < <(grep -aE '^[[:space:]]*#[[:space:]]*include' "$f" | sed -E 's/^[[:space:]]*#[[:space:]]*include(_next)?[[:space:]]*//')
+}
+out="" link=1
+given() {
+  echo "$name"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o) shift; echo "-o";;
+      -include-pch|-include) echo "$1"; shift; file "$1";;
+      @*) odd response;;
+      -I*|-L*) echo "${1:0:2}"; [ -n "${1:2}" ] && case "$1" in */tmp/*) odd folder;; *) echo "$1";; esac;;
+      -*) case "$1" in */tmp/*) odd option;; *) echo "$1";; esac;;
+      *) if [ -f "$1" ]; then file "$1"; else echo "word $1"; fi;;
+    esac
+    shift
+  done
+}
+args=("$@")
+srcs=()
+for ((k = 0; k < $#; k++)); do
+  case "${args[k]}" in -o) out=${args[k+1]};; -c) link=0;; -include|-include-pch) k=$((k+1));; -*) ;; *.c) srcs+=("${args[k]}");; esac
+done
+# (-c a.c b.c with no -o, as a split build's batches: a.o and b.o in this folder, each named with the call)
+if [ -z "$out" ] && [ $link = 0 ] && [ ${#srcs[@]} -gt 0 ]; then
+  h=$(given "$@" | sha256sum | cut -c1-64)
+  for k in "${!srcs[@]}"; do b=${srcs[k]##*/}; echo "part $k $h" > "${b%.c}.o"; done
+  exit 0
+fi
+# (asked about itself, or for anything but a file: the real one answers)
+[ -n "$out" ] && [ "$out" != /dev/null ] || exec "$real" "$@"
+h=$(given "$@" | sha256sum | cut -c1-64)
+printf '#!/bin/sh\necho same_c %s\n' "$h" > "$out" && chmod +x "$out"

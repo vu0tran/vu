@@ -46,6 +46,14 @@ if [ -n "$VU_CACHE" ]; then
     [ -f "$VU_CACHE/system" ] && echo "cache: emptied (the system's packages aren't the ones it was filled with)"
     find "$VU_CACHE" -mindepth 1 -delete; echo "$sys" > "$VU_CACHE/system"
   fi
+  # GATE_NOTES=FILE: what passed in earlier runs, for VU_SAME (same_c.sh): lines "SYSTEM KEY", of which this
+  # system's become files in results/, older than this run; what this run used or added is written to
+  # GATE_NOTES_OUT at the end. CI's parts share them so, whatever suites the plan gives each.
+  mkdir -p "$VU_CACHE/results"
+  if [ -n "${GATE_NOTES:-}" ] && [ -f "$GATE_NOTES" ]; then
+    (cd "$VU_CACHE/results" && awk -v s="$sys" '$1 == s && $2 ~ /^[0-9a-f]+$/ { print $2 }' "$GATE_NOTES" | xargs -r touch -d 2000-01-01)
+    echo "notes: $(ls "$VU_CACHE/results" | wc -l) tests passed in earlier runs"
+  fi
   if [ -z "$GATE_SUITES" ] || [ "${GATE_PREBUILD:-0}" = 1 ]; then
     t=$SECONDS; r=$(VU="$VU_REAL" ./prebuild.sh 2>&1); echo "prebuild.sh: $(echo "$r" | tail -1) [$((SECONDS - t)) s]"
   fi
@@ -75,10 +83,11 @@ export -f suite cpu; export out
 # the suites that check one program after another
 sharded=(run_differential.sh run_targeted.sh run_loops.sh run_tile.sh)
 # These additional suites run whole locally and accept shards in CI.
-shardable=("${sharded[@]}" run_split.sh run_arm64.sh run_wasm.sh run_selfhost.sh run_ffi.sh)
+shardable=("${sharded[@]}" run_split.sh run_split_checks.sh run_arm64.sh run_wasm.sh run_selfhost.sh run_ffi.sh)
 # (one that runs alone: its shards do too)
 shardable_alone=(run_mt.sh)
-together=(run_split.sh)
+together=(run_split.sh run_split_checks.sh)
+export SPLIT_PART=programs   # (run_split_checks.sh runs the rest)
 for i in $(seq 1 "$shards"); do for s in "${sharded[@]}"; do together+=("$s@${i}of$shards"); done; done
 together+=(run_cli.sh run_selfhost.sh run_fmt.sh run_arm64.sh run_macos.sh run_json.sh
           run_zlib.sh run_zstd.sh run_debug.sh run_re.sh run_re_inner.sh run_modules.sh run_tests.sh run_ffi.sh run_crypto.sh run_text.sh run_path.sh
@@ -150,7 +159,7 @@ fail=0
 for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run_differential.sh run_debug.sh run_modules.sh \
          run_text.sh run_net.sh run_memory.sh run_auto_workloads.sh run_tool_speed.sh run_cold.sh run_ffi.sh run_tls.sh run_http.sh run_web.sh run_mt.sh \
          run_crypto.sh run_re.sh run_re_inner.sh run_path.sh run_cli_std.sh run_scan.sh run_fmt.sh run_tools.sh run_tool_builds.sh run_pkg.sh run_pg.sh run_pg_hostile.sh run_workloads.sh run_pg_tls.sh run_auth.sh run_saas.sh run_jobs.sh run_sse.sh run_cors.sh run_http_client.sh run_web_sockets.sh \
-         run_ws.sh run_h2.sh run_loops.sh run_tile.sh run_zlib.sh run_zstd.sh run_arm64.sh run_macos.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_split.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_speedup.sh run_memo.sh run_pure.sh; do
+         run_ws.sh run_h2.sh run_loops.sh run_tile.sh run_zlib.sh run_zstd.sh run_arm64.sh run_macos.sh run_wasm.sh run_sqlite.sh run_time_zones.sh run_profile.sh run_norm.sh run_mcp.sh run_mcp_time.sh run_mcp_fetch.sh run_mcp_vu.sh run_mcp_sqlite.sh run_mcp_git.sh run_lib.sh run_split.sh run_split_checks.sh run_stripe.sh run_s3.sh run_mail.sh run_ai.sh run_speedup.sh run_memo.sh run_pure.sh; do
   [ -n "$GATE_SUITES" ] && [ ! -f "$out/$s.rc" ] && continue   # (not in this part)
   r=$(tr -d '\0' < "$out/$s.log" 2>/dev/null); rc=$(cat "$out/$s.rc" 2>/dev/null || echo 1); t=$(cat "$out/$s.t" 2>/dev/null)
   if [ $s = run_selfhost.sh ]; then
@@ -170,8 +179,11 @@ for s in run_selfhost.sh run_tests.sh run_cli.sh run_targeted.sh run_json.sh run
 done
 if [ -n "$VU_CACHE" ]; then
   # the next gate replays what this one built; entries this one didn't use go
+  touch "$VU_RECORD"   # (nothing was built when every test had passed as it is)
   sort -u "$VU_RECORD" > "$VU_CACHE/builds.list"
   find "$VU_CACHE" -maxdepth 1 -type f ! -name builds.list ! -name system ! -newer "$stamp" -delete
+  find "$VU_CACHE/results" -type f ! -newer "$stamp" -delete 2>/dev/null
+  [ -z "${GATE_NOTES_OUT:-}" ] || ls "$VU_CACHE/results" | sed "s/^/$sys /" > "$GATE_NOTES_OUT"
   echo "cache: $(find "$VU_CACHE" -maxdepth 1 -type f | wc -l) binaries, $(du -sh "$VU_CACHE" | cut -f1)"
 fi
 # each unit's seconds and processor seconds, with how it ran (t: beside the others, in T seconds on

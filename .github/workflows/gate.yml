@@ -9,6 +9,10 @@
 #   part   one runner per part: GATE_SUITES="..." tests/gate.sh, every tool installed, so a suite that
 #          skips itself fails (GATE_NO_SKIPS=1)
 #   gate   one check to require: passed if every part passed
+# A pull request's gate doesn't run again a program whose build gives the C compiler, byte for byte, what it
+# gave it in a run that passed (tests/same_c.sh; programs with threads always run). Which those are, the
+# "notes", every part writes down; the last job puts them together for every part of later runs, whatever
+# the plan gives each. Main's runs, the scheduled ones and those by hand run every such program.
 # Every two hours, if main's files have changed since, the whole gate runs on them to fill the stores of
 # built binaries that pull requests start from (main's own runs did that, on every merge).
 # Runner size: `runner` (workflow_dispatch) picks a larger runner if the account has one (see the PR that
@@ -76,14 +80,26 @@ jobs:
           echo "already done? $a" | tee -a "$GITHUB_STEP_SUMMARY"
           case "$a" in "yes: "*) d=true ;; *) d=false ;; esac
           { echo "done=$d"; echo "tree=$tree"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
+      - name: Whether there are notes of what passed in earlier runs
+        if: steps.seen.outputs.done != 'true' && github.event_name == 'pull_request'
+        id: notes
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: gate-notes.txt
+          lookup-only: true
+          key: gate-notes-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: gate-notes-
       - id: plan
         if: steps.seen.outputs.done != 'true'
+        env:
+          NOTES: ${{ steps.notes.outputs.cache-matched-key }}
         run: |
           python3 tests/test_gate_plan.py
           # (GATE_PARTS, a repository variable: more, shorter parts once the account runs more than 20
           # jobs at once; with 20, more parts only wait for the others' runners)
           parts=${{ inputs.parts || vars.GATE_PARTS || '16' }}
-          if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"
+          if [ "${{ github.event_name }}" = pull_request ]; then sel="--base ${{ github.event.pull_request.base.sha }}"; [ -z "$NOTES" ] || sel="$sel --again"
           elif [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.all }}" = false ]; then sel="--base origin/main"
           else sel="--all"; fi
           # (run_arm64.sh runs the targeted tests for ARM64 under qemu: CI's ci.yml runs them on ARM64
@@ -141,6 +157,8 @@ jobs:
       # and a part that landed on another found its store useless: 3 parts of the 10 that kept theirs
       # in the first run with stores. Empty, as for a runner named by hand, means this CPU's.)
       VU_MARCH: ${{ (!inputs.runner || inputs.runner == 'ubuntu-24.04') && 'x86-64-v3' || '' }}
+      # (1: a program built as in a run that passed isn't run again; record: all run, and what passes is noted)
+      VU_SAME: ${{ github.event_name == 'pull_request' && '1' || 'record' }}
       # each test's seconds, for tests/shard_times (tools/shard_times.py RUN reads the artifacts)
       VU_SHARD_LOG: /tmp/vu-shard-log
     steps:
@@ -210,6 +228,13 @@ jobs:
           restore-keys: |
             gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-
             gate-${{ steps.image.outputs.v }}-
+      - uses: actions/cache/restore@v4
+        if: matrix.suites != '' && github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          path: gate-notes.txt
+          key: gate-notes-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: gate-notes-
       # Reuse CI's exact compiler cache on the same hosted Linux image.
       # No prefix fallback for executables. Custom runners bootstrap locally.
       - name: Restore the compiler for this seed
@@ -243,7 +268,8 @@ jobs:
         run: |
           if [ -z "$GATE_SUITES" ]; then echo "no suite affected by this change"; exit 0; fi
           echo "suites: $GATE_SUITES"
-          mkdir -p "$VU_SHARD_LOG"
+          mkdir -p "$VU_SHARD_LOG" notes
+          export GATE_NOTES="$PWD/gate-notes.txt" GATE_NOTES_OUT="$PWD/notes/${{ matrix.part }}.txt"
           tests/gate.sh 2>&1 | tee gate.log
           tail -1 gate.log | grep -q 'GATE PASSED' || {
             fails=$(grep -a -A3 -E '^(FAIL|WARN|BAD)' gate.log | head -60 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
@@ -256,6 +282,16 @@ jobs:
         with:
           path: ~/vu-cache
           key: gate-${{ steps.image.outputs.v }}-p${{ matrix.part }}-${{ github.sha }}
+      - name: What passed, for the notes
+        if: always() && matrix.suites != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-notes-${{ matrix.part }}
+          path: notes
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: ignore
       - name: The tests' times
         if: always() && matrix.suites != ''
         continue-on-error: true
@@ -276,6 +312,41 @@ jobs:
       BASE: ${{ needs.plan.outputs.base }}
       SCOPE: ${{ needs.plan.outputs.scope }}
     steps:
+      # The parts' notes, together (also when a test failed: those that passed needn't run again). A pull
+      # request's go on from the ones it started with; only its own later runs see them (a cache's scope).
+      # Main's are of its whole run alone, so they don't grow.
+      - name: The notes this run started from
+        if: needs.plan.outputs.done != 'true' && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: gate-notes.txt
+          key: gate-notes-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: gate-notes-
+      - name: The parts' notes
+        if: needs.plan.outputs.done != 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: part-notes-*
+          path: notes
+          merge-multiple: true
+      - name: Put them together
+        id: notes
+        if: needs.plan.outputs.done != 'true' && (github.event_name == 'pull_request' || needs.plan.outputs.scope == 'all')
+        continue-on-error: true
+        run: |
+          mkdir -p notes; touch gate-notes.txt
+          cat notes/*.txt gate-notes.txt | sort -u > all.txt && mv all.txt gate-notes.txt
+          wc -l gate-notes.txt
+          [ -s gate-notes.txt ] && echo "some=true" >> "$GITHUB_OUTPUT"
+      - name: Keep them
+        if: steps.notes.outputs.some == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: gate-notes.txt
+          key: gate-notes-${{ github.run_id }}-${{ github.run_attempt }}
       - id: verdict
         run: |
           echo "plan: ${{ needs.plan.result }}, parts: ${{ needs.part.result }}, already passed: ${DONE:-false}"

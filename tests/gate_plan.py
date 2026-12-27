@@ -1,7 +1,7 @@
 """Plans CI's gate (.github/workflows/gate.yml): which suites a change needs, and how to split them into
 PARTS jobs of about the same length.
 
-  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--skip SUITE,...] [--json | --scope]
+  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--skip SUITE,...] [--again] [--json | --scope]
 
 Which suites (test-impact selection, conservative: anything it can't place runs everything):
   - documentation (*.md, LICENSE, NOTICE, docs/, attic/): no suite;
@@ -16,6 +16,9 @@ is busy: its processor seconds over the cores, or its own seconds if the gate ru
 must run alone, so it takes about  max(the loads added up, the largest floor) + the alone ones' seconds.
 A suite that can be sharded (SHARD=I/N) is cut into shards of about half a part; then, longest first,
 each unit goes to the part that would take least with it.
+--again: there are notes of what passed in earlier runs (same_c.sh). Then, if the change leaves the runtime
+alone (compiler/rt/ is in every program's C) and the suites that read the notes, their loads are those of a
+run that repeats little (gate_times.tsv's last column).
 --scope prints "all" when every suite (but the skipped) is needed, else "part" (gate_seen.py).
 Prints a summary, or with --json the matrix for GitHub Actions ({"include": [{"part", "suites"}...]}).
 """
@@ -38,7 +41,7 @@ def times():
         if line.startswith("#") or not line.strip():
             continue
         f = line.rstrip("\n").split("\t")
-        t[f[0]] = (float(f[1]), int(f[2]), float(f[3]), float(f[4]) if len(f) > 4 else 0.0)
+        t[f[0]] = (float(f[1]), int(f[2]), float(f[3]), float(f[4]) if len(f) > 4 else 0.0, float(f[5]) if len(f) > 5 else 0.0)
     return t
 
 
@@ -63,6 +66,10 @@ DOCS = re.compile(r"(\.md$|^LICENSE$|^NOTICE$|^docs/|^attic/|^llms\.txt$|^Formul
 # folders of programs written in Vu (or other tools) that the compiler itself doesn't read
 APPS = {"golint", "ts", "char", "examples", "mcp", "bench", "eval", "knip", "jq", "shellcheck",
         "packaging", "ilse-tripo"}
+
+
+# what is in every program's C, or in every note's key
+FRESH = re.compile(r"(compiler/rt/|tests/same_c|tests/run_(split|differential|targeted)\.sh$)")
 
 
 def affected(paths, suites):
@@ -105,12 +112,12 @@ def estimate(b):
 
 
 def plan(selected, parts, t, alone=()):
-    unknown = (30.0, 1, 0.0, 0.0)
+    unknown = (30.0, 1, 0.0, 0.0, 0.0)
     total = sum(t.get(s, unknown)[0] for s in selected)
     target = max(total / parts, 1)
     units = []   # (load, floor, runs alone, name)
     for s in selected:
-        load, maxsh, fixed, floor = t.get(s, unknown)
+        load, maxsh, fixed, floor, _ = t.get(s, unknown)
         # (half a part each: with shards as long as a part, one that ran long made its part the last)
         # (a suite that takes long however idle its runner, its floor, is cut by that)
         k = min(maxsh, max(1, math.ceil(max(load - fixed, 0 if fixed else floor) / (target / 2)))) if maxsh > 1 else 1
@@ -155,12 +162,16 @@ def main():
         print("gate_plan: no time for " + " ".join(missing) + " (30 s assumed)", file=sys.stderr)
     why = {"(all)": "asked"}
     selected = set(suites)
+    paths = None
     if "--base" in a and "--all" not in a:
         paths = changed(a[a.index("--base") + 1])
         if paths is None:
             why = {"(git diff failed)": "everything"}
         else:
             selected, why = affected(paths, suites)
+    if "--again" in a and paths is not None and not any(FRESH.match(p) for p in paths):
+        t = {s: (r[4] or r[0],) + r[1:] for s, r in t.items()}
+        why["(loads)"] = "of a run that repeats little"
     if "--skip" in a:
         # (suites run elsewhere: CI's gate leaves out run_arm64.sh, which ci.yml's ARM64 jobs cover)
         selected = set(selected) - set(a[a.index("--skip") + 1].split(","))

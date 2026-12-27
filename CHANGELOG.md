@@ -7,6 +7,28 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## CI: a pull request doesn't run again what can't have changed
+
+A program whose build gives the C compiler, byte for byte, what it gave it in a run that passed does what
+it did then. `tests/same_c/` is a stand-in for the C compiler that writes a hash of all it's given (the C,
+the headers, the options) in place of an object, so a whole build, split in parts or not, comes out as one
+hash in a fraction of a second. With it `run_split.sh`, `run_differential.sh` and `run_targeted.sh` skip,
+in a pull request's gate, a program that passed as it's built now (`VU_SAME=1`, `tests/same_c.sh`).
+
+- Programs with threads always run (races are timing), and so does any whose hash isn't sure to cover all
+  it's made from. A change to the runtime changes every program's C, so it still runs everything.
+- Runs on main (the scheduled ones too) and by hand run every program these suites skip on a pull request.
+- What passed is written down by each part and put together for all the parts of later runs. It was kept in
+  each part's store of binaries before, so a part whose suites the plan had moved started from nothing:
+  part 2 of run 52069734346 took 1,774 s for the 864 planned.
+- The split suite's long checks are a suite of their own (`run_split_checks.sh`), and the plan has a second
+  load for the suites that skip.
+
+Checked: `tests/same_c_test.sh` (the hash changes with the program, a flag, the parts, the CPU, the system,
+C glue and a header it includes). Between two real compilers (the kept scans' and main's), of 314 targeted
+tests: 241 with the same C had the same hash, all 8 whose C differed had another, and 65 have none (nearly
+all are tests of errors). On 2 cores, x86-64: 10 targeted tests 45 s, then 1 s; 90 split programs 68 s, then 17 s.
+
 ## Big maps and big blocks: fewer waits on memory
 
 Found by profiling vtsc on TypeScript 5.9's own compiler: 13% of its samples were in one map lookup
