@@ -1,7 +1,7 @@
 """Plans CI's gate (.github/workflows/gate.yml): which suites a change needs, and how to split them into
 PARTS jobs of about the same length.
 
-  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--skip SUITE,...] [--json | --scope]
+  python3 tests/gate_plan.py [--parts N] [--base REF | --all] [--skip SUITE,...] [--light [--targeted SHARE]] [--json | --scope | --fewer]
 
 Which suites (test-impact selection, conservative: anything it can't place runs everything):
   - documentation (*.md, LICENSE, NOTICE, docs/, attic/): no suite;
@@ -9,14 +9,24 @@ Which suites (test-impact selection, conservative: anything it can't place runs 
     only the suites whose scripts name it (`../golint/`), none if none does;
   - a file under tests/ (a suite's script, its Python half, a helper, a folder of test programs): the
     suites whose scripts name it, by file name or folder; everything if none does;
+  - compiler/x64/, the experimental direct backend: no suite. None builds it, and it is no part of vuc: its
+    own workflow (direct-arm.yml) tests it on Linux x86-64, Linux ARM64 and macOS;
   - anything else (compiler/, std/, lib/, tools/, the vu script, tests/gate.sh, the workflows): every suite.
+--light (a pull request, and a merge to main): a change to the compiler's or std/'s Vu source alone leaves the
+suites of LATER to the scheduled run of everything on main, at most two hours after the merge. They build and
+run again, in other ways, the programs that run_targeted.sh has. A change to the runtime (compiler/rt/) keeps
+the threads' and WebAssembly's.
+--targeted SHARE: only that part (0 to 1) of the targeted tests will run (tools/changed_tests.py), so
+run_targeted.sh takes that much less time; 0 leaves it out.
 How: tests/gate_times.tsv has, for each suite, its load (the seconds of a runner it takes when the runner
 is busy: its processor seconds over the cores, or its own seconds if the gate runs it alone) and its floor
 (the least it takes however idle the runner). A part runs its suites side by side, then the ones that
 must run alone, so it takes about  max(the loads added up, the largest floor) + the alone ones' seconds.
 A suite that can be sharded (SHARD=I/N) is cut into shards of about half a part; then, longest first,
 each unit goes to the part that would take least with it.
---scope prints "all" when every suite (but the skipped) is needed, else "part" (gate_seen.py).
+--scope prints "all" when every suite (but the skipped) runs, "part" when the others can't be affected, and
+"light" when some that can were left for later (gate_seen.py).
+--fewer prints how many parts to use, PARTS at most: each with 10 minutes' work or more.
 Prints a summary, or with --json the matrix for GitHub Actions ({"include": [{"part", "suites"}...]}).
 """
 import json, math, os, re, subprocess, sys
@@ -65,6 +75,28 @@ APPS = {"golint", "ts", "char", "examples", "mcp", "bench", "eval", "knip", "jq"
         "packaging", "ilse-tripo"}
 
 
+# left to the scheduled run on main when a pull request changes only the compiler's or std/'s Vu source
+LATER = {"run_split.sh", "run_differential.sh", "run_mt.sh", "run_wasm.sh"}
+RUNTIME = {"run_mt.sh", "run_wasm.sh"}   # (of those, what a change to the runtime keeps)
+SOURCE = re.compile(r"^(compiler/[A-Za-z0-9_]+\.vu|compiler/vuc_seed(_tail)?\.[ch]|compiler/rt/[^/]+|std/.*\.vu)$")
+
+
+def lighter(paths, suites):
+    """What a pull request runs, or None if its files need the usual choice (affected)."""
+    source = [p for p in paths if SOURCE.match(p)]
+    if not source:
+        return None
+    # (nearly every change to the compiler brings targeted tests: run_targeted.sh runs those)
+    pick, why = affected([p for p in paths if p not in source and not p.startswith("tests/targeted/")], suites)
+    if pick == set(suites):
+        return None
+    later = LATER - RUNTIME if any(p.startswith("compiler/rt/") for p in source) else LATER
+    # (a suite whose own files the change touches runs)
+    left = later - pick
+    why.update({p: "everything but " + " ".join(sorted(left)) for p in source})
+    return set(suites) - left, why
+
+
 def affected(paths, suites):
     texts = {s: script_text(s) for s in suites}
 
@@ -76,6 +108,9 @@ def affected(paths, suites):
     for p in paths:
         top = p.split("/")[0]
         if DOCS.search(p):
+            continue
+        if p.startswith("compiler/x64/"):
+            why[p] = "no suite (direct-arm.yml tests it)"
             continue
         if top in APPS and "/" in p:
             got = naming(top + "/") | naming("../" + top)
@@ -155,18 +190,33 @@ def main():
         print("gate_plan: no time for " + " ".join(missing) + " (30 s assumed)", file=sys.stderr)
     why = {"(all)": "asked"}
     selected = set(suites)
+    light = False
     if "--base" in a and "--all" not in a:
         paths = changed(a[a.index("--base") + 1])
         if paths is None:
             why = {"(git diff failed)": "everything"}
         else:
-            selected, why = affected(paths, suites)
+            less = lighter(paths, suites) if "--light" in a else None
+            selected, why = less or affected(paths, suites)
+            light = less is not None
+    if "--targeted" in a and "run_targeted.sh" in selected:
+        share = float(a[a.index("--targeted") + 1])
+        light = light or share < 1
+        if share == 0:
+            selected = set(selected) - {"run_targeted.sh"}
+        elif "run_targeted.sh" in t:
+            load, *rest = t["run_targeted.sh"]
+            t["run_targeted.sh"] = (load * share, *rest)
     if "--skip" in a:
         # (suites run elsewhere: CI's gate leaves out run_arm64.sh, which ci.yml's ARM64 jobs cover)
         selected = set(selected) - set(a[a.index("--skip") + 1].split(","))
     if "--scope" in a:
         skip = set(a[a.index("--skip") + 1].split(",")) if "--skip" in a else set()
-        print("all" if set(selected) == set(suites) - skip else "part")
+        print("light" if light else "all" if set(selected) == set(suites) - skip else "part")
+        return
+    if "--fewer" in a:
+        work = sum(t.get(s, (30.0,))[0] for s in selected)
+        print(max(1, min(parts, math.ceil(work / 600))))
         return
     bins = plan(sorted(selected), parts, t, alone_suites())
     if "--json" in a:

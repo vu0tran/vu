@@ -1,0 +1,24 @@
+# A field read through inlined functions again after it was changed, in one condition after another.
+type P:
+  src: Str
+  at: Int = 0
+  n: Int = 0
+fn peek(p: P, i: Int) -> Int:
+  if i < p.src.len: return int(p.src[i])
+  return -1
+fn octal(p: P) -> Bool: return peek(p, p.at) >= 48 and peek(p, p.at) < 56
+fn rd(var p: P) -> Int:
+  var v = int(p.src[p.at]) - 48
+  p.at += 1
+  if octal(p) and v < 32:
+    v = v * 8 + int(p.src[p.at]) - 48
+    p.at += 1
+    if octal(p) and v < 32:
+      v = v * 8 + int(p.src[p.at]) - 48
+      p.at += 1
+  return v
+fn main():
+  for s in ["1'", "10'", "377'", "400'", "7", "08'"]:
+    var p = P(s)
+    let v = rd(&p)
+    print("{v} {p.at}")

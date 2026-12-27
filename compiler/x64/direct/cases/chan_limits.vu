@@ -1,0 +1,22 @@
+fn main():
+  let c: Chan[Int] = chan(1)
+  c.send(5)
+  match c.send(6, timeout: 0.01):
+    ok: print("sent")
+    err(e): print(e)
+  print("{c.recv(timeout: 0.5) else -1}")
+  print("{c.recv(timeout: 0.01) else -1}")
+  match c.recv(timeout: 0.01):
+    ok(v): print("{v}")
+    err(e): print(e)
+  c.send(7, timeout: 1.0) else print("no")
+  print("{c.recv(timeout: 1.0) else -1}")
+  let o: Chan[Int?] = chan(4)
+  o.send(nil)
+  o.send(4)
+  match o.recv():
+    ok(v): print("{v else -1}")
+    err(e): print(e)
+  match o.recv():
+    ok(v): print("{v else -1}")
+    err(e): print(e)

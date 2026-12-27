@@ -13,7 +13,9 @@
 name: ci
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # (main's run is the only one with every group on macOS: the next merge waits for it, and of several
+  # that wait GitHub keeps the newest)
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 on:
   push:
     branches: [main]
@@ -47,8 +49,10 @@ jobs:
         run: |
           g=all
           if [ "$EVENT" = pull_request ]; then g=$(python3 tests/ci_select.py "$BASE") || g=all; fi
-          echo "groups: $g (draft: $DRAFT)"
-          G="$g" python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          mac=yes
+          if [ "$EVENT" = pull_request ]; then mac=$(python3 tests/ci_select.py --mac "$BASE") || mac=yes; fi
+          echo "groups: $g (draft: $DRAFT), all of them on macOS: $mac"
+          G="$g" MAC="$mac" python3 - >> "$GITHUB_OUTPUT" <<'PY'
           import json, os
           full = ["core", "services", "mcp", "fetch", "split", "targeted1", "targeted2", "targeted3", "targeted4", "split2", "split3"]
           g = os.environ["G"]
@@ -71,6 +75,9 @@ jobs:
           # A push to main still runs all of them on macOS.)
           if "macos-15" in oses and os.environ.get("EVENT") == "pull_request":
               ex += [{"os": "macos-15", "group": x} for x in ("split", "split2", "split3", "services") if x in groups]
+          # (and where nothing in the change is macOS's own, only core: ci_select.py --mac)
+          if "macos-15" in oses and os.environ.get("MAC") == "no":
+              ex += [{"os": "macos-15", "group": x} for x in groups if x not in ("core", "mcp", "fetch", "split", "split2", "split3", "services")]
           # (macOS's mcp group is one minute-long check: core runs it there. A pull request then asks for
           # 5 macOS jobs, the number that run at once; with 6, one always waited, and one that found no
           # runner at all failed a run whose tests had all passed.)
@@ -88,6 +95,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.m) }}
+    # (the longest group takes 15 minutes; a stuck macOS one held its runner for 99, and the limit was 360)
+    timeout-minutes: 60
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && (vars.CI_RUNNER_LINUX_X64 || 'ubuntu-24.04') || matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
     steps:
       # (under the home folder: the cache action refuses a path with "..", and the store was
