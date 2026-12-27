@@ -5309,7 +5309,7 @@ fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
     elif tk == "map":
       let key = map_key(t)
       let val = map_val(t)
-      out.push(map_code(mg(g, t), ct(g, key), ct(g, val), mg(g, val), key == "Str", is_copy(g, val)))
+      out.push(map_code(mg(g, t), ct(g, key), ct(g, val), mg(g, val), key == "Str", is_copy(g, val), map_outside(g, t)))
   for rb, on in g.rgn_used: out.push(rgn_fam(g, rb))
   for n in owned:
     var parts: [Str] = []
@@ -8440,6 +8440,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.par_omp = par_omp
   g.pm_off = pm_off
   g.pm_offk = os.env("VU_PARMAP_OFF")
+  g.map_in = int(os.env("VU_MAP_IN")) else 0
   g.nl_on = nl_on and not lean
   g.c_off = c_off
   g.lean = lean

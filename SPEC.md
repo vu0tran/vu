@@ -867,6 +867,9 @@ let squares = {1: 1, 2: 4, 3: 9}
   keeps just the values; the first key added before one it holds gives it back its keys and order
   list, for good. That changes speed and memory, never what the map does (order, `in`, `.get`,
   `.remove`, `.len`).
+- With Int, Byte or Bool keys, values of more than 256 bytes (a struct of 33 Ints) are kept outside
+  the table, each in a block of its own, so a growing map moves pointers, not values. That changes
+  speed and memory only.
 - Every Str-key map hashes with the same per-run key, so a Str that can't change (a `let`, a loop
   variable, a read-only parameter) and is the key of two or more lookups is hashed once, by the
   first lookup that needs it, and that hash serves the rest, in any map (three maps keyed by one

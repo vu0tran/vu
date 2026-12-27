@@ -142,6 +142,66 @@ that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
 - `vu run`'s keys are written whole (a new file renamed): another run that read one half written took
   the program for a broken one and deleted it. Found by reading; the moment is too short to reproduce.
 
+## Maps with big values
+
+An `{Int: V}` map (Byte and Bool keys too) kept its values in the table's buckets, whatever their
+size. With a `V` of hundreds of bytes, every rebuild of the table moved all of them, each empty
+bucket took that size too, and an insert copied the value from call to call on its way in. Now, when `V` is more than 256 bytes, a bucket holds a pointer and the value has a
+block of its own from its key's insert to its removal (`map_outside`, `rt/map_ic.c`): a rebuild
+moves 8 bytes a key, a value never moves, and it is copied into its block once. Nothing to write or
+turn on; the order, copies and borrowing are as they were.
+
+Measured on an M1 Max that other work was using (best of three by cycles; the same compiler with the
+values in the table, `VU_MAP_IN=100000`, against `VU_MAP_IN=1`), `V` a struct of Ints and one empty list.
+Outside / in the table:
+
+| value | case | cycles | instructions | page faults |
+|---|---|---|---|---|
+| 288 bytes | 20,000 keys added, spread out | 0.55 | 0.58 | 2,121 / 5,869 |
+| 288 bytes | 20,000 keys looked up, 100 times | 0.81 | 0.76 | 707 / 1,251 |
+| 512 bytes | 20,000 keys added, spread out | 0.33 | 0.51 | 3,802 / 8,874 |
+| 512 bytes | 1,000 keys added, spread out | 0.37 | 0.46 | 574 / 1,653 |
+| 512 bytes | 1,000 keys looked up, 3,000 times | 0.96 | 0.88 | 312 / 411 |
+| 960 bytes | 20,000 keys added, spread out | 0.44 | 0.46 | 7,075 / 14,804 |
+| 512 bytes | **slower:** 5 keys added | 1.12 | 1.14 | 301 / 316 |
+| 512 bytes | **slower:** 1,000 keys added in increasing order | 1.14 | 1.32 | 759 / 495 |
+| 288 bytes | **slower:** 1,000 keys added in increasing order | 1.88 | 1.33 | 357 / 306 |
+
+System time was 0 to 20 ms a run, too coarse to compare. The limit is where the instructions of a
+growing table jump (from 256 bytes a copy is a call): below it, spread-out keys gained less than
+keys in order lost. The cycles of runs under 30 million vary by a fifth from run to run.
+
+Not changed: maps with Str keys keep big values in the table, and `let s = m[k]` still copies a
+struct of plain numbers.
+
+Attack rounds, every program under ASan and UBSan and for release, its output equal to the previous
+compiler's. Round 1: both dense layouts and the hashed one, keys going and coming back, changes of
+layout, recursion, tasks; and the 133 targeted tests with such maps, built with every value outside
+(`VU_MAP_IN=1`). Round 2: enums, tuples, optionals and maps as values, copies, failing fills. Round
+3: par loops, loops over a key list, `get`, a shared map, values made from themselves. Round 4: the
+compiler itself built with every such value outside writes the same C for its own source and for
+vgolint, and memory stays bounded over 2 million inserts and removals. None found a fault. **Not
+run:** the full gate, gcc, Linux.
+
+## Two fields of one struct in one call
+
+`restock(&shop.shelf, shop.ledger)` was refused ("'shop' is passed with '&' and also in another
+argument of the same call"), though the two are separate memory. The way around it was to swap the
+field out into an empty local and back, which copies the struct twice each way. The check now
+compares the arguments' places: two are apart when both are plain fields of the same variable, or
+fields of those, and the paths part at some step (`args_apart`). The same holds for two `&`
+arguments. An index, a map's key, a Shared's `.value`, a closure's captures and the function value
+being called are refused beside a `&` of the same variable as before, and so is `swap()` of two
+fields.
+
+Attack rounds, each accepted program also run under ASan and UBSan, and built for release. Round 1:
+loops that hold a list's header, results lent from the argument that isn't changed, recursion,
+tuples, interface values, optionals, enums, maps. Round 2: `for var`, `if var` and `match var`
+bindings, par loops, lists of structs kept as arrays, `split` in place, closures, and 19 one-line
+calls to refuse or accept. Round 3: Shared handles, trees, tasks, generics, failing calls, `own`
+arguments. None found a fault in the change. The outputs were compared with the same program on two separate
+variables, a Python model, or, for two of the programs, values worked out by hand. **Not run:** the full gate.
+
 ## CI: what a run spent that wasn't tests
 
 A pull request that changed the compiler waited 38 minutes for CI when nothing went wrong (gate run
