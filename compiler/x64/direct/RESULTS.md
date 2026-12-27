@@ -1,11 +1,54 @@
 # Results
 
+## Five more of the LLVM path's optimizations, 2026-12-27
+
+What each does here, with the LLVM path's own analysis where it has one that works on the checked tree
+(`once_calls` and `searches` in front.vu), and the program that shows it. Graviton4 (c8g.xlarge) at 1d9a027f,
+of LLVM's speed; the earlier figures are from runs of the days before, with LLVM's builds of those days.
+
+| | Program | Before | After |
+|---|---|---:|---:|
+| a pure call a loop repeats is made once | round4/pure_hoist/outlier | 0.1%, x86-64 | 65% |
+| | round4/pure_hoist/rows | 0.8 to 3%, x86-64 | 54% |
+| a list searched by two Int fields has one index | collection_paths/join | 2.0% | 65% |
+| the first text that starts or ends with another | auto/path_lookup | 1 to 2%, x86-64 | 77% |
+| one piece of a split, or how many, without the list | auto/split_count | 10 to 29%, x86-64 | 68% |
+| | cold/split_tag | 10 to 29%, x86-64 | 22% |
+| a set of Ints asked only for its size is counted | intent/distinct | 5%, x86-64 | 7% |
+
+- round4/pure_hoist/heavy and worst stay at 34 and 35%: they spend their time on texts made before the loop.
+- intent/distinct: 0.49 s to 0.16 s with 2M different keys on x86-64, nothing with 1,000. LLVM's build doesn't
+  make the rows either.
+- The 33 programs of dev.py: median 83%, geometric mean 78% (85 and 72% before; #258 changed LLVM's builds and
+  the shared checker in between, so not all of it is from this). 164 others: median 57%, geometric mean 43% (55
+  and 40%). vknip on pdf-lib 88.4%, on 1,002 files 108.8% (112.8%); cold build 3.0 s.
+
+Not on Graviton yet: **loops that look for one byte** (`while i < n and s[i] != c: i += 1`, and `for` loops whose
+body is `if s[i] == c: ..`). x86-64, 120 MB in fields of one length, seconds:
+
+| Bytes between two matches | 0 | 2 | 8 | 20 | 60 | 200 |
+|---|---:|---:|---:|---:|---:|---:|
+| while, as written | 0.094 | 0.056 | 0.056 | 0.045 | 0.060 | 0.045 |
+| while, 12 passes, then 8 bytes at a time | 0.093 | 0.056 | 0.044 | 0.042 | 0.021 | 0.015 |
+| for, as written | 0.037 | 0.037 | 0.109 | 0.121 | 0.069 | 0.046 |
+| for, skipping where it pays | 0.048 | 0.044 | 0.095 | 0.043 | 0.025 | 0.011 |
+
+The first version called a routine at every start and was up to 15 times slower on short fields. A call in the
+loop's own path cost as much as the work: it takes the loop's variables out of their registers, so it's out of
+line. scan/findbyte takes 0.028 s, LLVM's build 0.062 s.
+
+Checks, x86-64: 105 of 105 tests, natively and as ARM64 under qemu (the first 103 on Graviton4 too); the
+repository's tests as before, 1,649 right, 599 refused, 1 wrong. Random programs against stock vuc, all alike:
+100 of fuzz_pure.py, 300 of fuzz_search.py, 60 rounds of fuzz_texts.py, 120 of fuzz_skip.py. For four of the six
+changes the code was broken on purpose and the fuzzer noticed (not tried for split pieces and the counted set;
+the set has only its test, no fuzzer).
+
 ## An index for lists searched again and again, 2026-12-27
 
 front.vu runs the LLVM path's own analysis (lix_cands, lix_scan and lix_index_match in c4_stmt.vu) on the
 checked tree and marks the loops that search a list they don't change. The emitter counts what those searches
 look at, and past 24 times the list's length (6 for texts, as in the C runtime) puts the values' places in a
-hash index (dxindex in support.vu). Not done: searches for a text's start or end, and for two fields at once.
+hash index (dxindex in support.vu). Searches for a text's start or end, and for two fields at once, came later.
 
 x86-64, of LLVM's speed, from sweep.py (the first four with later changes on both sides; most LLVM times are
 10 to 50 ms, so give or take a few points):

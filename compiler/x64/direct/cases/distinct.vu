@@ -1,0 +1,62 @@
+# A set filled by one loop and asked only for its size: Ints, a struct's field, a wide struct's, an empty
+# list, one key; and sets that something else looks into, that are filled twice, or in a branch.
+type Row:
+  key, val: Int
+type Wide:
+  name: Str
+  a, b: Int
+  tags: [Str]
+fn plain(xs: [Int]) -> Int:
+  var seen: {Int: Bool} = {}
+  for x in xs: seen[x] = true
+  return seen.len
+fn ranged(xs: [Int]) -> Int:
+  var seen: {Int: Bool} = {}
+  for i in 0..xs.len: seen[xs[i]] = true
+  if seen.len > 5: return seen.len * 2
+  return seen.len
+fn rows(rs: [Row]) -> Int:
+  var seen: {Int: Bool} = {}
+  for r in rs: seen[r.key] = true
+  return seen.len
+fn wide(ws: [Wide]) -> Int:
+  var seen: {Int: Bool} = {}
+  for w in ws: seen[w.b] = true
+  let n = seen.len
+  return n * 10 + seen.len % 10
+fn looked(xs: [Int]) -> Int:
+  var seen: {Int: Bool} = {}
+  for x in xs: seen[x] = true
+  return seen.len + (1 if 3 in seen else 0)
+fn twice(xs: [Int], ys: [Int]) -> Int:
+  var seen: {Int: Bool} = {}
+  for x in xs: seen[x] = true
+  for y in ys: seen[y] = true
+  return seen.len
+fn started(xs: [Int]) -> Int:
+  var seen: {Int: Bool} = {}
+  seen[3] = true
+  for x in xs: seen[x] = true
+  return seen.len
+fn again(xs: [Int]) -> Int:
+  var t = 0
+  for k in 0..3:
+    var seen: {Int: Bool} = {}
+    for x in xs: seen[x] = true
+    t += seen.len
+  var seen: {Int: Bool} = {}
+  for k in 0..2:
+    for x in xs: seen[x + k] = true
+  return t * 1000 + seen.len
+fn main():
+  for n in [0, 1, 7, 5000]:
+    for m in [1, 5, 3000, 1 << 44]:
+      var xs: [Int] = []
+      var rs: [Row] = []
+      var ws: [Wide] = []
+      for i in 0..n:
+        let k = (i * 7919 * 104729 - 50) % m
+        xs.push(k)
+        rs.push(Row(k, i))
+        ws.push(Wide("n{i}", i, k, ["t"]))
+      print("{plain(xs)} {ranged(xs)} {rows(rs)} {wide(ws)} {looked(xs)} {twice(xs, [1, 2, 9])} {started(xs)} {again(xs)}")

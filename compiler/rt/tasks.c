@@ -218,6 +218,7 @@ struct vu_loop {
     pthread_mutex_t qlock;        /* the ready queue, which other threads may steal from */
     vu_task *qhead, *qtail;
     int64_t nready;
+    uint32_t nblock;              /* times a task here stopped to wait (see vu_look); this thread's alone */
     int64_t nstarted;             /* its tasks that have started and not ended (main's own included) */
 };
 VU_G int vu_nsleeping;          /* loops asleep in epoll_wait (that could take work)*/
@@ -653,39 +654,9 @@ static void vu_fd_ready(vu_task **slot, int *pend) {
     if (t) vu_wake(t);
     else __atomic_store_n(pend, 1, __ATOMIC_SEQ_CST);
 }
-/* Waits for sockets, timers and other threads, and makes the tasks they wake ready. */
-static void vu_poll(void) {
+/* Makes the tasks ready that wait for these n events, or whose time has come. */
+static void vu_poll_wake(struct epoll_event *ev, int n) {
     vu_loop *L = vu_my;
-    vu_drain();
-    vu_reclaim();
-    if (__atomic_load_n(&L->qhead, __ATOMIC_RELAXED)) return;
-    if (vu_steal()) return;
-#ifndef VU_MALLOC
-    /* values made on one thread and freed on another would pile up on the freeing thread's free lists */
-    if ((++vu_polls & 255) == 0 && __atomic_load_n(&vu_nloops, __ATOMIC_RELAXED) > 1) vu_share_free();
-#endif
-    int timeout = -1;
-    if (vu_nheap) {
-        int64_t d = vu_heap[0]->deadline - vu_now_ns();
-        timeout = d <= 0 ? 0 : (d / 1000000 + 1 > INT_MAX ? INT_MAX : (int)(d / 1000000 + 1));
-    }
-    pthread_mutex_lock(&L->lock);
-    bool queued = L->rhead != NULL;
-    if (!queued) __atomic_store_n(&L->sleeping, 1, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&L->lock);
-    if (queued) { vu_drain(); return; }
-    __atomic_add_fetch(&vu_nsleeping, 1, __ATOMIC_SEQ_CST);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    /* (a task queued elsewhere just before we went to sleep: take it instead) */
-    if (vu_steal()) {
-        __atomic_sub_fetch(&vu_nsleeping, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&L->sleeping, 0, __ATOMIC_SEQ_CST);
-        return;
-    }
-    struct epoll_event ev[256];
-    int n = epoll_wait(L->ep, ev, 256, timeout);
-    __atomic_sub_fetch(&vu_nsleeping, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&L->sleeping, 0, __ATOMIC_RELAXED);
     for (int i = 0; i < n; i++) {
         vu_sock *s = (vu_sock *)ev[i].data.ptr;
         uint32_t e = ev[i].events;
@@ -724,13 +695,60 @@ static void vu_poll(void) {
         t->wait_kind = VU_W_NONE;
         vu_ready(t);
     }
+}
+/* Waits for sockets, timers and other threads, and makes the tasks they wake ready. */
+static void vu_poll(void) {
+    vu_loop *L = vu_my;
     vu_drain();
+    vu_reclaim();
+    if (__atomic_load_n(&L->qhead, __ATOMIC_RELAXED)) return;
+    if (vu_steal()) return;
+#ifndef VU_MALLOC
+    /* values made on one thread and freed on another would pile up on the freeing thread's free lists */
+    if ((++vu_polls & 255) == 0 && __atomic_load_n(&vu_nloops, __ATOMIC_RELAXED) > 1) vu_share_free();
+#endif
+    int timeout = -1;
+    if (vu_nheap) {
+        int64_t d = vu_heap[0]->deadline - vu_now_ns();
+        timeout = d <= 0 ? 0 : (d / 1000000 + 1 > INT_MAX ? INT_MAX : (int)(d / 1000000 + 1));
+    }
+    pthread_mutex_lock(&L->lock);
+    bool queued = L->rhead != NULL;
+    if (!queued) __atomic_store_n(&L->sleeping, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&L->lock);
+    if (queued) { vu_drain(); return; }
+    __atomic_add_fetch(&vu_nsleeping, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* (a task queued elsewhere just before we went to sleep: take it instead) */
+    if (vu_steal()) {
+        __atomic_sub_fetch(&vu_nsleeping, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&L->sleeping, 0, __ATOMIC_SEQ_CST);
+        return;
+    }
+    struct epoll_event ev[256];
+    int n = epoll_wait(L->ep, ev, 256, timeout);
+    __atomic_sub_fetch(&vu_nsleeping, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&L->sleeping, 0, __ATOMIC_RELAXED);
+    vu_poll_wake(ev, n);
+    vu_drain();
+}
+/* A look at sockets, timers and other threads' wakes that doesn't wait, though tasks are ready here. Without
+   it a thread whose tasks keep each other busy (or that other threads keep sending work) never came to
+   vu_poll: its sleeping tasks slept on, and its connections weren't answered. */
+#define VU_LOOK_EVERY 128
+static void vu_look(void) {
+    vu_loop *L = vu_my;
+    vu_drain();
+    struct epoll_event ev[64];
+    int n = epoll_wait(L->ep, ev, 64, 0);
+    vu_poll_wake(ev, n);
 }
 /* The current task has put itself on a wait list (or is finished): run others until it is woken. */
 static void vu_block(void) {
 #ifdef VU_MEMO
     if (vu_memo_depth) vu_memo_parked();
 #endif
+    if (__builtin_expect((++vu_my->nblock & (VU_LOOK_EVERY - 1)) == 0, 0)) vu_look();
     for (;;) {
         vu_task *t = vu_ready_pop();
         if (t) {
