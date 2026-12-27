@@ -1,0 +1,76 @@
+# Lists searched again and again: every way of writing it, with enough searches for an index and with few.
+type Row:
+  id: Int
+  name: Str
+  tag: Int
+type P:
+  x: Int
+  y: Int
+fn index_of(names: [Str], key: Str) -> Int:
+  for j in 0..names.len:
+    if names[j] == key: return j
+  return -1
+fn has(rows: [Row], id: Int) -> Bool:
+  for r in rows:
+    if r.id == id: return true
+  return false
+fn first_repeat(xs: [Int], qs: [Int]) -> Int:
+  for q in qs:
+    if q in xs and q % 97 == 96: return q
+  return -1
+fn total(rows: [Row], qs: [Int]) -> Int:
+  var t = 0
+  for q in qs:
+    for r in rows:
+      if r.tag == q: t = (t * 31 + r.id) % 1000003
+  return t
+fn flat(ps: [P], qs: [Int]) -> Int:
+  var t = 0
+  for q in qs:
+    for i in 0..ps.len:
+      if ps[i].y == q:
+        t = (t * 7 + i) % 1000003
+        break
+  return t
+fn main():
+  for n in [0, 5, 60, 700]:
+    var xs: [Int] = []
+    var fs: [Float] = []
+    var ws: [Str] = []
+    var rows: [Row] = []
+    var ps: [P] = []
+    var qs: [Int] = []
+    for i in 0..n:
+      let v = (i * 7919) % (n + 13)
+      xs.push(v)
+      fs.push(0.0 / 0.0 if i % 11 == 5 else float(v) * 0.5 - 3.0)
+      ws.push("a key of some length {v}" if v % 2 == 0 else "k{v}")
+      rows.push(Row(v, "r{v % 50}", v % 40))
+      ps.push(P(i, v))
+    for i in 0..1500: qs.push((i * 31) % (2 * n + 20))
+    var a = 0
+    var b = 0
+    var c = 0
+    var d = 0
+    for q in qs:
+      if q in xs: a += 1
+      if (0.0 / 0.0 if q == 3 else float(q) * 0.5 - 3.0) in fs: b += 1
+      if -0.0 in fs: b += 1000
+      c += index_of(ws, "a key of some length {q}") + index_of(ws, "k{q}")
+      if has(rows, q): d += 1
+      for r in rows:
+        if r.name == "r{q % 60}":
+          d += r.tag * 10
+          break
+    print("{n}: {a} {b} {c} {d} {first_repeat(xs, qs)} {total(rows, qs)} {flat(ps, qs)}")
+  # a list that grows while it's searched, and one replaced inside the loop
+  var seen: [Int] = []
+  for i in 0..3000:
+    let v = (i * i) % 1009
+    if v not in seen: seen.push(v)
+  var ys = [1, 2, 3]
+  var h = 0
+  for i in 0..500:
+    if i % 7 in ys: h += 1
+    if i % 100 == 99: ys = [i % 7, i % 5, 6]
+  print("{seen.len} {h}")

@@ -1,0 +1,28 @@
+# Indexes and steps a loop's own test proves (i < s.len), next to ones it doesn't.
+fn words(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    while i < s.len and s[i] == ' ': i += 1
+    if i < s.len: n += 1
+    while i < s.len and s[i] != ' ': i += 1
+  return n
+fn pairs(xs: [Int]) -> Int:
+  var i = 0
+  var t = 0
+  while i < xs.len:
+    t += xs[i]
+    i += 1
+    if i < xs.len: t += xs[i] * 100
+  return t
+fn past(xs: [Int]) -> Int:
+  var i = 0
+  var t = 0
+  while i < xs.len:
+    t += xs[i]
+    i += 2
+    t += xs[i]
+  return t
+fn main():
+  print("{words("")} {words("  ")} {words(" a bc  def ")} {pairs([1, 2, 3])} {pairs([])}")
+  print("{past([1, 2, 3])}")
