@@ -42,8 +42,10 @@ emit.vu needs to know none of it. support.vu's own generic functions stay as the
    (auto/split_count, cold/split_tag), bytes skipped 16 at a time (scan/findbyte, rtscan/strs), a set used only
    for its size (intent/distinct), searches for a text's start or end (auto/path_lookup).
    Not the range proofs: tried, they took out no check (RESULTS.md).
-2. What's refused still: Shared's unique() (below), TLS, unordered loops' packed spans, connections in lists, maps and
-   channels. `sweep.py tests` lists them.
+2. What stays refused, on purpose (`sweep.py tests` lists the 27 programs; vuc builds them):
+   * Shared's unique(): handles aren't counted, and counting them wrongly would be a silent wrong ("Shared's `unique`", below).
+   * TLS (tls_connect, tls_listen, start_tls, protocol): the runtime here is built without OpenSSL; std's http needs it.
+   * Connections in channels, lists and maps: nothing is known to close one that is never taken out.
 3. Searches by two fields at once: collection_paths/join is at 2%. The analysis finds them (column2 in LixM,
    c4_stmt.vu), `searches` leaves them out, and dxindex has keys of one field only.
 4. The Mac: assembling is over half of its cold build.
