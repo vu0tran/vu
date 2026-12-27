@@ -3471,6 +3471,72 @@ fn stmt(g:Info,var b:B,e:N):
   stmt1(g,&b,e)
   if opens(e): kill(&b,path(g,b,e.c[0],true),false)
 
+# Whether e speaks of the map called name only as name.len.
+fn just_len(e:N,name:Str)->Bool:
+  if e.k=="field" and e.n=="len" and e.c[0].k=="name" and e.c[0].n==name: return true
+  if e.n==name and e.k!="field": return false
+  for x in e.c:
+    if not just_len(x,name): return false
+  return true
+
+# Statement i of block e, when it only fills a set, made empty in this block, of which nothing but the size
+# is ever asked: the different keys are counted (vu_count_distinct in the C runtime) and no set is made.
+fn distinct(g:Info,var b:B,e:N,i:Int)->Bool:
+  let lp=copy_path(e.c[i])
+  if (lp.k!="each" and lp.k!="range") or lp.a or lp.b or lp.m!="" or b.trusted: return false
+  let body=copy_path(lp.c[lp.c.len-1])
+  if body.c.len!=1 or body.c[0].k!="assign" or body.c[0].c.len!=2 or (body.c[0].o!="" and body.c[0].o!="="): return false
+  let to=copy_path(body.c[0].c[0])
+  if body.c[0].c[1].k!="bool" or not body.c[0].c[1].a: return false
+  if to.k!="index" or to.c[0].k!="name" or typ(g,b,to.c[0])!="{{Int: Bool}}": return false
+  let name=to.c[0].n+""
+  var made= -1
+  for j in 0..e.c.len:
+    if j==i: continue
+    if j<i and e.c[j].k=="let" and e.c[j].n==name:
+      if e.c[j].c[0].k!="map" or e.c[j].c[0].c.len!=0 or made>=0: return false
+      made=j
+    elif made>=0 and (not just_len(e.c[j],name) or (j<i and count_uses(e.c[j],name)>0)): return false
+  if made<0: return false
+  let key=copy_path(to.c[1])
+  var list=copy_path(lp.c[0])
+  var at=0
+  var w=1
+  if lp.k=="each":
+    if list.k!="name": return false
+    let t=typ(g,b,list)
+    if key.k=="name" and key.n==lp.n and t=="[Int]": at=0
+    elif key.k=="field" and key.c[0].k=="name" and key.c[0].n==lp.n and t.startswith("[") and t[1..t.len-1] in g.rec:
+      let of=t[1..t.len-1]+""
+      if not (of+"."+key.n in g.fields): return false
+      at=g.fields[of+"."+key.n]
+      if g.items[g.rec[of]].c[at].ty!="Int": return false
+      w=width_of(g,&b,list)
+    else: return false
+  else:
+    if list.k!="int" or list.num!=0 or lp.c[1].k!="field" or lp.c[1].n!="len": return false
+    if key.k!="index" or key.c[1].k!="name" or key.c[1].n!=lp.n or typ(g,b,key.c[0])!="[Int]" or not steady(key.c[0]): return false
+    list=copy_path(key.c[0])
+    let way=path(g,b,list,false)
+    if way=="" or way!=path(g,b,lp.c[1].c[0],false): return false
+  let set=argval(g,&b,to.c[0])
+  let from=argval(g,&b,list)
+  let n=tmp(&b)
+  let keys=tmp(&b)
+  b.code+=" mov {from},%rcx\n mov 8(%rcx),%rax\n mov %rax,{n}\n mov (%rcx),%rax\n mov %rax,{keys}\n"
+  if w==0:
+    # (a list of pointers: the keys are brought together first)
+    call(&b,"Vdxgather",[keys,n,"${at}"])
+    b.code+=" mov %rax,{keys}\n"
+    call(&b,"vu_count_distinct",[keys,"$8","$0",n])
+    let out=save(&b)
+    call(&b,"Vdxungather",[keys,n])
+    b.code+=" mov {out},%rax\n"
+  else: call(&b,"vu_count_distinct",[keys,"${w*8}","${at*8}",n])
+  b.code+=" mov {set},%rcx\n mov %rax,8(%rcx)\n"
+  kill(&b,path(g,b,to.c[0],true),false)
+  return true
+
 fn stmt1(g:Info,var b:B,e:N):
   let k = e.k
   let depth = b.locals.len
@@ -3492,6 +3558,7 @@ fn stmt1(g:Info,var b:B,e:N):
           if last.get(name,-1)>i: continue
           if name in outer or made.get(name,e.c.len)<=i: dead.push(name+"")
         swap(&b.dead,&dead)
+      if (x.k=="each" or x.k=="range") and distinct(g,&b,e,i): continue
       if x.k=="let" and not x.a and x.c[0].k=="list":
         var taken=false
         for j in i+1..e.c.len:

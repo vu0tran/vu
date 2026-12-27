@@ -357,6 +357,15 @@ fn dxfindbyte(s,c,from: Int) -> Int:
     i += 1
   return -1
 
+# Field at of the n structs that a points to, side by side.
+fn dxgather(a,n,at: Int) -> Int:
+  let out = dxnew(n)
+  for i in 0..n: dxstore(out,i,dxload(dxload(a,i),at))
+  return out
+
+fn dxungather(p,n: Int):
+  dxfree(p,n*8)
+
 # Where piece i of s.split(byte c) starts, and where the piece that starts at from ends.
 fn dxfrom(s,c,i: Int) -> Int:
   if i < 0: dxfail()
