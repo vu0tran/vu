@@ -10,6 +10,11 @@ cd "$(dirname "$0")"
 VU=${VU:-"$PWD/../vu"}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 export XDG_CACHE_HOME="$work/cache" VU_RUN_CACHE=off
+# The gate's store of built binaries (VU_CACHE) is for the programs built whole, only: its key is the C
+# and the C compiler's options, which are the same however a program is split. Given to the split builds,
+# it would hand them the whole build's binary (or an earlier compiler's split one), and this would
+# compare a program with itself.
+export WHOLE_STORE=${VU_CACHE-}
 unset VU_CACHE
 pass=0; fail=0
 now() { python3 -c 'import time; print(time.time())'; }
@@ -33,7 +38,7 @@ one() {  # a program: the same with and without splitting
   args=$(sed -n '3s/^# args: //p' "$f")
   # (RUNOPT=--release: optimized builds, whose parts get copies of the small functions they call,
   # SPLIT_LINES: VU_SPLIT_LINES for the split one)
-  (cd "$d" && VU_SPLIT=off timeout 120 "$VU" run $RUNOPT "$OLDPWD/$f" $args > off.out 2> off.err; echo $? > off.rc)
+  (cd "$d" && VU_CACHE=$WHOLE_STORE VU_SPLIT=off timeout 120 "$VU" run $RUNOPT "$OLDPWD/$f" $args > off.out 2> off.err; echo $? > off.rc)
   (cd "$d" && VU_SPLIT=always VU_SPLIT_LINES=$SPLIT_LINES timeout 120 "$VU" run $RUNOPT "$OLDPWD/$f" $args > on.out 2> on.err; echo $? > on.rc)
   # (where a stack overflow happens depends on the frames' sizes, which differ: only its first line)
   same_err=1; cmp -s "$d/off.err" "$d/on.err" && same_err=0
@@ -121,7 +126,7 @@ for m in ffi/*/main.vu; do
   # (libvips only where it's installed, as run_ffi.py does)
   case "$m" in *vips*) pkg-config --exists vips || continue;; esac
   d=$(dirname "$m")
-  o1=$(cd "$d" && VU_SPLIT=off timeout 120 "$VU" run main.vu 2>&1); o2=$(cd "$d" && VU_SPLIT=always VU_SPLIT_LINES=40 timeout 120 "$VU" run main.vu 2>&1)
+  o1=$(cd "$d" && VU_CACHE=$WHOLE_STORE VU_SPLIT=off timeout 120 "$VU" run main.vu 2>&1); o2=$(cd "$d" && VU_SPLIT=always VU_SPLIT_LINES=40 timeout 120 "$VU" run main.vu 2>&1)
   # (two of them print whether the program keeps x28 (VU_FTL_X28, macOS on arm64) before what it computes.
   # That choice rightly differs: 102's split build can't keep it, and 106's instruction that clears x28 is
   # only in optimized code, which a split vu run isn't. Only that digit is left out, on all three sides;
@@ -232,7 +237,7 @@ chk_examples_opt() {
 # and every example, optimized, prints the same split and whole
 for f in ../examples/*.vu; do
   a=$(sed -n '3s/^# args: //p' "$f")
-  VU_SPLIT=off "$VU" build "$f" -o "$work/w1" 2>/dev/null; VU_SPLIT=always "$VU" build "$f" -o "$work/w2" 2>/dev/null
+  VU_CACHE=$WHOLE_STORE VU_SPLIT=off "$VU" build "$f" -o "$work/w1" 2>/dev/null; VU_SPLIT=always "$VU" build "$f" -o "$work/w2" 2>/dev/null
   o1=$("$work/w1" 2>&1); o2=$("$work/w2" 2>&1)
   [ "$o1" = "$o2" ]; check "optimized split and whole: $(basename "$f")" $? "[$o1] [$o2]"
 done
