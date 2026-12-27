@@ -84,6 +84,7 @@ type Local:
   lam: Int = -1       # a closure passed to a function expanded here: which of b.lams it is
   lo: Int = -9223372036854775807 - 1   # what a number is known to lie between
   hi: Int = 9223372036854775807
+  given: Bool = false # (with drop) it's given away on some paths: its slot is 0 from then on
   stay: Bool = false  # (with drop) main's: what it holds last lives until the process ends
 
 # Integer and pointer results use RAX. Optional and throwing operations also
@@ -2406,6 +2407,42 @@ fn droptable(g:Info,t:Str,var more:[Str])->Str:
     else: words+=",0"
   return ".balign 8\n{dropname(t)}: .quad {words}\n"
 
+# A list of lists or of structs and enums with one owner: what's taken out of it is whoever takes it's.
+fn whole_ones(g:Info,t:Str)->Bool:
+  if not t.startswith("[") or t.len<3 or t in g.flat: return false
+  let x=t[1..t.len-1]+""
+  return x!="Str" and x.find("?")<0 and not plain(g,x) and owning(g,x)
+
+# Whether name leaves e, where it does, only as what a call keeps or a return gives: places that say so to the
+# variable (given).
+fn only_given(g:Info,e:N,name:Str)->Bool:
+  if not escapes(g,e,name): return true
+  if e.k=="return": return e.c.len>0 and (e.c[0].k=="name" or only_given(g,e.c[0],name))
+  if e.k=="call":
+    let h=e.c[0]
+    let method=h.k=="field"
+    if method and (h.t.startswith("<") or (h.c[0].k!="name" and not only_given(g,h.c[0],name))): return false
+    if not method and h.k!="name": return false
+    for i in 1..e.c.len:
+      let a=e.c[i].c[0]
+      if a.k!="name" or a.n!=name:
+        # (a struct put together right where it goes is written field by field: push_flat, in_frame)
+        if (a.k=="call" and a.c[0].k=="name" and (a.c[0].n in g.rec or a.c[0].n in g.variants) and escapes(g,a,name)) or not only_given(g,a,name): return false
+        continue
+      if method:
+        if h.n!="push" and not reads_only(h.n): return false
+      elif not (h.n in g.rec or h.n in g.variants or (h.n in g.fun and g.items[g.fun[h.n]].o!="extern" and g.items[g.fun[h.n]].c.len>0 and g.items[g.fun[h.n]].ns=="")): return false
+    return true
+  # (x = f(x): what x held is freed after)
+  if (e.k=="assign" and root(e.c[0])==name) or (e.k=="let" and e.o=="take"): return false
+  if not (e.k in ["block","if","while","range","each","exprstmt","arg","assign","let","bin","un"]): return false
+  for i in 0..e.c.len:
+    if e.c[i].k=="name" and e.c[i].n==name:
+      if (e.k=="each" or e.k=="assign") and i==0: continue
+      return false
+    if not only_given(g,e.c[i],name): return false
+  return true
+
 # Whether e makes a value nothing else holds.
 fn fresh(g:Info,e:N)->Bool:
   if e.k=="list" or e.k=="map": return true
@@ -2413,7 +2450,7 @@ fn fresh(g:Info,e:N)->Bool:
   if e.k=="orelse": return fresh(g,e.c[0]) and (e.a or fresh(g,e.c[1]))
   if e.k!="call": return false
   let h=e.c[0]
-  if h.k=="field": return h.n=="recv" or h.n=="split" or (h.n=="pop" and width(g,h.c[0].t)>0)
+  if h.k=="field": return h.n=="recv" or h.n=="split" or (h.n=="pop" and (width(g,h.c[0].t)>0 or whole_ones(g,h.c[0].t)))
   if h.n in g.rec or h.n in g.variants: return true
   return h.n in g.fun and g.items[g.fun[h.n]].o!="extern"
 
@@ -3011,7 +3048,12 @@ fn invoke1(g:Info,var b:B,e:N):
     var v=""
     let cut=not method and not indirect and (n=="int" or n=="float") and cuts(g,b,a)
     b.peek=cut
-    if kept: v=storeval(g,&b,a)
+    if kept and a.k=="name" and lookup(b,a.n)>=0 and b.locals[lookup(b,a.n)].given:
+      # (it's this variable's no longer: what frees it at the end of its scope finds nothing)
+      expr(g,&b,a)
+      v=save(&b)
+      b.code+=" movq $0,{b.locals[lookup(b,a.n)].slot}\n"
+    elif kept: v=storeval(g,&b,a)
     else:
       # (a struct of plain values made for this call, of which the callee only reads fields: it's in the frame)
       if indirect:
@@ -4747,6 +4789,14 @@ fn stmt1(g:Info,var b:B,e:N):
         let at=b.locals.len-1
         b.locals[at].drop=t+""
         b.locals[at].stay=stay
+      elif not stay and t!="Str" and not plain(g,t) and not (t in g.flat) and b.locals[b.locals.len-1].len=="" and b.locals[b.locals.len-1].slot.startswith("-"):
+        var known=true
+        for j in i+1..e.c.len:
+          if not only_given(g,e.c[j],x.n): known=false
+        if known:
+          let at=b.locals.len-1
+          b.locals[at].drop=t+""
+          b.locals[at].given=true
     swap(&b.dead,&outer)
     if not ends(e): drop_from(&b,depth)
     scope(&b,depth)
@@ -8129,13 +8179,15 @@ fn looked_into(g:Info,var e:N,var id:Int):
   if (e.k!="field" and e.k!="index") or e.c.len==0 or not one_word(e.t): return
   var b=copy_path(e.c[0])
   while b.k=="field" or b.k=="index": b=copy_path(b.c[0])
-  if b.k!="call" or not fresh(g,b): return
+  # (a text that's made only for its length)
+  let letters=e.k=="field" and e.n=="len" and b.k=="call" and b.t=="Str" and same_tree(b,e.c[0]) and b.c[0].k=="field" and b.c[0].n in ["lower","upper","replace","join"] and not b.c[0].t.startswith("<")
+  if b.k!="call" or not (letters or fresh(g,b)): return
   var t=b.t+""
   if t=="" and b.c[0].k=="field" and b.c[0].n=="split": t="[Str]"
   if t=="" and b.c[0].k=="name" and b.c[0].n in g.fun:
     let f=g.items[g.fun[b.c[0].n]]
     if f.ns=="" and not fallible(f): t=f.ret+""
-  if t=="" or t.find("?")>=0 or t=="Str" or t in g.flat or not owning(g,t): return
+  if t=="" or t.find("?")>=0 or (t=="Str" and not letters) or t in g.flat or not owning(g,t): return
   id+=1
   let name="$l{id}"
   var chain=copy_path(e)
