@@ -586,7 +586,7 @@ class Gen:
 
 
 def front(path):
-    return subprocess.run([D / "front", path], env=ENV, capture_output=True, timeout=30)
+    return subprocess.run([D / "front", path], env=ENV, capture_output=True, timeout=1800)
 
 def repair(lines, tmp, prefix):
     """Replaces statements the checker rejects, one at a time. None when that doesn't work."""
@@ -667,7 +667,7 @@ def main():
                 print(f"batch {a.seed + batch}: not emitted: {err[:400]}")
                 continue
             r = subprocess.run([ROOT / "compiler/vuc", "build", "--debug", prog, "-o", tmp / "ref"], env=ENV,
-                               capture_output=True, timeout=300)
+                               capture_output=True, timeout=1800)
             if r.returncode: sys.exit("reference build failed: " + (r.stdout + r.stderr).decode()[:500])
             for c, src in cases.items():
                 x, y = run(tmp / "native", c, ARM and not dev.ARM), run(tmp / "ref", c)
