@@ -5799,6 +5799,9 @@ type G:
   kp_ty: {Int: Str} = {}
   kp_flds: {Str: [Str]} = {}
   kp_sites: {Str: Int} = {}   # "struct.field" -> how many scans of it are kept
+  kp_nokey: Bool = false      # (VU_KEEP_KEYS=off: no search by key is kept)
+  kp_nolend: Bool = false     # (VU_KEEP_LEND=off: a function given a list has no copy that takes its struct)
+  kp_noin: Bool = false       # (VU_KEEP_IN=off: x in w.names is no search by key)
   kp_least: Int = 2048        # shorter lists are scanned as written (VU_KEEP=N: N, to test)
   split_ends: {Int: Int} = {}    # a split read only through its count (1), or its first and last pieces (2)
   sort_ends: {Int: Str} = {}     # a sort of Ints read only near its ends: how many at each, "2, 1"
@@ -10997,6 +11000,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       # (Bytes and Bools, one byte each: memchr, vu_has_u8)
       if et == "Byte" or et == "Bool":
         scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " vu_has_u8(" + lv + "->data, " + lv + "->len, (uint8_t)" + xv + "); }})"
+      if e.names.len == 3 and e.names[0] == "$kpin" and (et == "Int" or et == "Str") and bm.p.ok and not bm.p.ro:
+        let decl = "const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl
+        scan = kp_in_code(&g, e, et, decl, lv, xv, scan)
       # (a list the loop being generated searches and doesn't change: through its index, lix_loop)
       let lx = lix_of(g, e.kids[1])
       if lx != "" and tkind(g, et) != "struct":
@@ -39391,16 +39397,34 @@ fn row_sink(var g: G, b: Node, i: Int) -> RowSink:
 # A sum's blocks are used only when no order of its additions can overflow; Float sums aren't kept, as
 # their order counts.
 #
+# A search by key (for e in w.items: if e.name == name: ...), where the key is another each time, keeps
+# something else: for each block, bits that the hashes of its elements' keys set (rt/kept.c), so a
+# search skips the blocks that can't hold its key. The key is a variable of Int or Str, or a field of a
+# struct in one, that the loop doesn't change. Only the comparison decides what is skipped, so what
+# else the test says (and ...) may be anything: it isn't evaluated for an element whose key differs in
+# the loop as written either. What stands before the comparison must be such that skipping it can't be
+# seen, as for the other tests. The loop may count too: for i, e in w.items.
+#
+# x in w.names, for a list of Int or Str, is a search by key too, in an expression (kp_ins). Marks stand
+# before and after statements, so a statement that both changes the list and asks this leaves the field
+# alone in the whole program.
+#
+# A function given the list (fn find(rows: [Row], name: Str), called find(b.rows, name)) can't reach the
+# word in the struct. Such a call, of a function that scans a parameter it only reads (or gives it on to one), calls a copy of
+# it that takes the struct in the list's place and reads the field (kp_lend). The other calls, and what
+# the function does, stay as they were.
+#
 # When it pays is found out as the program runs (vu_kp_begin in rt/kept.c, which only a program with
 # a kept scan has in its C): nothing is allocated
 # until scans of a list have read about four times its length, and a scan that finds more than a
 # quarter of its blocks marked is turned off, for longer each time.
 
 const KP_SITES = 16
+const KP_KEYED = 256       # the shortest list searched by key through its blocks (the others: kp_least)
 
 type KpScan:
   ok: Bool
-  kind: Str = ""       # skip, sum, max, min
+  kind: Str = ""       # skip, sum, max, min, key
   each: Bool = false
   iv: Str = ""         # the loop's variable
   recv: [Node] = []    # the struct whose field it is (one node)
@@ -39412,6 +39436,9 @@ type KpScan:
   acc: Str = ""
   keys: [Str] = []
   kids_: [Node] = []   # the names' nodes, for their types
+  ix: Str = ""         # (a search by key) the counter's name, in for i, e in ...
+  elem: [Node] = []    # the element's key
+  want: [Node] = []    # the one searched for
 
 type KpMut:
   how: Str             # at, push, all
@@ -39433,6 +39460,10 @@ type Kp:
   ety: {Int: Str} = {}           # what the struct-of-arrays rewrite, made after this one, knows of nodes
   nid: Int = 0
   nv: Int = 0
+  tys: Bool = false              # kp_new gives a copy its original's type in ty too
+  lent: {Str: Bool} = {}         # the copies kp_lend made
+  noin: Bool = false             # (VU_KEEP_IN=off: x in w.names as written)
+  nokey: Bool = false            # (VU_KEEP_KEYS=off: searches by key as written)
   edit: Bool = false             # rewriting (else only looking for what rules a field out)
   made: Int = 0
 
@@ -39496,6 +39527,10 @@ fn kp_sets(e: Node, name: Str) -> Bool:
   for c in e.kids:
     if kp_sets(c, name): return true
   return false
+
+# (or changes in any other way that shows in it: a call of a method on it, a function value that has it)
+fn kp_alters(body: Node, name: Str) -> Bool:
+  return kp_sets(body, name) or kp_sets_deep(body, name)
 
 fn kp_and(e: Node, var out: [Node]):
   if e.k == "bin" and e.op == "and" and e.kids.len == 2:
@@ -39603,7 +39638,7 @@ fn kp_match(n: Node) -> KpScan:
         let tc = copy_node(t.cond[0])
         ok = kp_shape(&t, tc)
       for ky in t.keys:
-        if kp_sets(st.kids[1], ky): ok = false
+        if kp_alters(st.kids[1], ky): ok = false
       if ok and root_name_node(s.recv[0]) != m:
         t.val.push(copy_node(c.kids[1 - side]))
         return t
@@ -39613,9 +39648,109 @@ fn kp_match(n: Node) -> KpScan:
   if not kp_shape(&s, test): return no
   if not kp_any_read(s, test): return no
   for ky in s.keys:
-    if kp_sets(st.kids[1], ky): return no
+    if kp_alters(st.kids[1], ky): return no
   s.cond.push(test)
   return s
+
+# The search by key loop n is, by its shape: if E == K [and others]: anything, E of the element, K not
+fn kp_match_key(n: Node) -> KpScan:
+  let no = KpScan(false)
+  if n.is_par or n.flag or n.flag2 or n.op != "" or n.name == "" or n.name == "_": return no
+  var s = KpScan(true)
+  s.kind = "key"
+  s.iv = n.name + ""
+  var lst = blank_node()
+  var body = blank_node()
+  if n.k == "each" and n.kids.len == 2:
+    s.each = true
+    if n.name2 != "":
+      # (for i, e in xs: the counter comes first)
+      if n.name2 == "_" or n.name2 == n.name: return no
+      s.ix = n.name + ""
+      s.iv = n.name2 + ""
+    lst = copy_node(n.kids[0])
+    body = copy_node(n.kids[1])
+  elif n.k == "range" and n.kids.len == 3 and n.name2 == "":
+    if not lix_simple(n.kids[0]) or names_node(n.kids[0], s.iv) or names_node(n.kids[1], s.iv): return no
+    if n.kids[1].k != "field" or n.kids[1].name != "len" or n.kids[1].op != "" or n.kids[1].kids.len != 1: return no
+    lst = copy_node(n.kids[1].kids[0])
+    if n.kids[0].k != "int" and n.kids[0].k != "name": return no
+    s.lo.push(copy_node(n.kids[0]))
+    body = copy_node(n.kids[2])
+  else: return no
+  if lst.k != "field" or lst.op != "" or lst.kids.len != 1 or not kp_path(lst.kids[0]): return no
+  s.fld = lst.name + ""
+  s.recv.push(copy_node(lst.kids[0]))
+  let root = root_name_node(s.recv[0])
+  if body.k != "block" or body.kids.len != 1 or root == s.iv or root == s.ix: return no
+  if kp_has(body, ["lambda", "spawn", "fnstmt", "select", "compr"]): return no
+  let st = copy_node(body.kids[0])
+  if not kp_bare_if(st): return no
+  if s.ix != "" and kp_sets(body, s.ix): return no
+  if s.each and kp_sets(body, s.iv): return no
+  var terms: [Node] = []
+  kp_and(st.kids[0], &terms)
+  for c in terms:
+    if c.k == "bin" and c.op == "==" and c.kids.len == 2:
+      for side in 0..2:
+        if not kp_keyish(s, c.kids[side]) or not kp_wantish(s, c.kids[1 - side]): continue
+        let kr = root_name_node(c.kids[1 - side])
+        if kp_alters(body, kr): return no
+        s.elem.push(copy_node(c.kids[side]))
+        s.want.push(copy_node(c.kids[1 - side]))
+        s.cond.push(copy_node(c))
+        s.kids_.push(kp_root(c.kids[1 - side]))
+        return s
+    # (what comes before it: evaluated for every element by the loop as written, so nothing may show it)
+    var t = kp_empty(s)
+    if not kp_shape(&t, c) or kp_counts(c): return no
+    if s.ix != "" and names_node(c, s.ix): return no
+  return no
+
+# (arithmetic, which may overflow and stop the program at an element a search would skip)
+fn kp_counts(e: Node) -> Bool:
+  if e.k == "bin" and e.op in ["+", "-", "*"]: return true
+  if e.k == "un" and e.op == "-" and e.kids[0].k != "int": return true
+  for c in e.kids:
+    if kp_counts(c): return true
+  return false
+
+# (the element's own key: the element, or a field of it)
+fn kp_keyish(s: KpScan, e: Node) -> Bool:
+  return kp_reads(s, e) and not (e.k == "field" and e.name == "len")
+
+# (the key searched for: a variable or a field of one, not the loop's)
+fn kp_wantish(s: KpScan, e: Node) -> Bool:
+  if not kp_path(e) or kp_reads(s, e): return false
+  let r = root_name_node(e)
+  return r != s.iv and r != s.ix and not (e.k == "field" and e.name == "len")
+
+fn kp_root(e: Node) -> Node:
+  if e.k == "field": return kp_root(e.kids[0])
+  return copy_node(e)
+
+# The fields a path goes through, outermost last
+fn kp_way(e: Node) -> [Str]:
+  if e.k != "field": return []
+  var r = kp_way(e.kids[0])
+  r.push(e.name + "")
+  return r
+
+# What loop n is kept as. A search by key comes before a test that is kept for one value of its
+# variables at a time, but only for keys that can tell elements apart (Int and Str). A sum or a best
+# value of a key's elements is kept for that key, and what it falls back on, when the key is another
+# each time and that has turned itself off, is a search by key (kp_scan)
+fn kp_pick(g: G, k: Kp, n: Node) -> KpScan:
+  let s = kp_match(n)
+  if s.ok and s.kind != "skip" and kp_typed(g, k, s) != "": return s
+  let t = kp_by_key(g, k, n)
+  return t if t.ok else s
+
+fn kp_by_key(g: G, k: Kp, n: Node) -> KpScan:
+  if k.nokey: return KpScan(false)
+  let t = kp_match_key(n)
+  if t.ok and kp_typed(g, k, t) == "": return KpScan(false)
+  return t
 
 fn kp_any_read(s: KpScan, e: Node) -> Bool:
   if kp_reads(s, e): return true
@@ -39641,8 +39776,44 @@ fn kp_written(st: Node) -> Node:
 fn kp_loopish(st: Node) -> Bool:
   return st.k == "each" or st.k == "range" or (st.k == "if" and st.op == "parmap")
 
+# x in w.names: x a variable, a field of one or a literal, so that it can be evaluated twice
+fn kp_in_shape(e: Node) -> Bool:
+  if e.k != "bin" or e.op != "in" or e.kids.len != 2: return false
+  let l = copy_node(e.kids[1])
+  if l.k != "field" or l.op != "" or l.kids.len != 1 or not kp_path(l.kids[0]): return false
+  let x = copy_node(e.kids[0])
+  return kp_path(x) or (x.k == "int" and not x.big) or (x.k == "str" and all_text(x))
+
+# The fields that e's own expressions (not the blocks in it) ask this of
+fn kp_ins(e: Node, var out: {Str: Bool}):
+  if e.k == "block": return
+  if kp_in_shape(e): out[e.kids[1].name] = true
+  for c in e.kids: kp_ins(c, &out)
+
+# "struct.field" of such an expression's list, "" if it isn't one of flds of Int or Str
+fn kp_in_key(k: Kp, e: Node) -> Str:
+  if k.noin or not kp_in_shape(e): return ""
+  let st = k.ty.get(e.kids[1].id, "")
+  let f = e.kids[1].name + ""
+  if not (st in k.flds) or not (f in k.flds[st]): return ""
+  let t = k.flds[st][f] + ""
+  return st + "." + f if t == "Int" or t == "Str" else ""
+
+# Each gets its place among the list's scans, noted in the node itself: g_bin reads it (kp_in_code).
+# Before the loops are copied, so that a loop's copies share what is kept.
+fn kp_in_sites(var k: Kp, var e: Node):
+  for i in 0..e.kids.len: kp_in_sites(&k, &e.kids[i])
+  let key = kp_in_key(k, e)
+  if key == "" or not (key in k.want) or key in k.bad or e.kids[1].name in k.bad: return
+  let site = k.sites.get(key, 0)
+  if site >= KP_SITES: return
+  k.sites[key] = site + 1
+  k.made += 1
+  e.names = ["$kpin", key, "{site}"]
+
 # The nodes whose types the first pass keeps: names in a scan's test and value
 fn kp_look(e: Node, var names: {Str: Bool}, var ids: {Int: Bool}):
+  if kp_in_shape(e): names[e.kids[1].name] = true
   if kp_loopish(e):
     let n = kp_written(e)
     if n.k == "each" or n.k == "range":
@@ -39651,6 +39822,11 @@ fn kp_look(e: Node, var names: {Str: Bool}, var ids: {Int: Bool}):
         names[s.fld] = true
         for x in s.kids_: ids[x.id] = true
         for x in s.recv: ids[x.id] = true
+      let t = kp_match_key(n)
+      if t.ok:
+        names[t.fld] = true
+        for x in t.kids_: ids[x.id] = true
+        for x in t.recv: ids[x.id] = true
   for c in e.kids: kp_look(c, &names, &ids)
 
 # ---- types
@@ -39700,6 +39876,12 @@ fn kp_typed(g: G, k: Kp, s: KpScan) -> Str:
   let st = k.ty.get(s.recv[0].id, "")
   if not (st in k.flds) or not (s.fld in k.flds[st]): return ""
   let et = k.flds[st][s.fld] + ""
+  if s.kind == "key":
+    let a = kp_leaf_ty(g, et, kp_leaf(s, s.elem[0]))
+    let rt = k.ty.get(s.kids_[0].id, "")
+    if (a != "Int" and a != "Str") or rt == "" or rt == "!": return ""
+    let b = kp_leaf_ty(g, rt, kp_way(s.want[0]))
+    return st if a == b else ""
   if s.cond.len > 0 and kp_term(g, s, s.cond[0], et, k.ty) != "Bool": return ""
   if s.val.len > 0 and kp_term(g, s, s.val[0], et, k.ty) != "Int": return ""
   return st
@@ -39840,6 +40022,7 @@ fn kp_new(var k: Kp, e: Node, iv: Str, sub_: [Node]) -> Node:
   k.nid -= 1
   c.id = k.nid
   if e.id in k.ety: k.ety[c.id] = k.ety[e.id] + ""
+  if k.tys and e.id in k.ty: k.ty[c.id] = k.ty[e.id] + ""
   for i in 0..c.kids.len: c.kids[i] = kp_new(&k, e.kids[i], iv, sub_)
   return c
 
@@ -39937,11 +40120,14 @@ fn kp_whole(e: Node, name: Str) -> Bool:
   return false
 
 fn kp_scans(k: Kp, e: Node) -> Bool:
+  if not k.noin and kp_in_shape(e) and e.kids[1].name in k.names: return true
   if kp_loopish(e):
     let w = kp_written(e)
     if w.k == "each" or w.k == "range":
       let s = kp_match(w)
       if s.ok and s.fld in k.names: return true
+      let t = kp_match_key(w)
+      if t.ok and t.fld in k.names and not k.nokey: return true
   for c in e.kids:
     if kp_scans(k, c): return true
   return false
@@ -39964,6 +40150,14 @@ fn kp_inner(g: G, var k: Kp, var e: Node):
 fn kp_stmt(g: G, var k: Kp, own st0: Node, var out: [Node]):
   var st = st0
   let line = st.line
+  if not k.noin:
+    var ins: {Str: Bool} = {}
+    kp_ins(st, &ins)
+    if ins.len > 0:
+      var chg: [KpMut] = []
+      kp_muts(&k, st, &chg)
+      for m in chg:
+        if m.fld in ins: k.bad[m.fld] = true
   if st.k == "if" and st.op == "parmap":
     # (a loop with a parallel form beside it: a scan keeps both as what it falls back on; one that
     # changes a kept list keeps only the loop as written)
@@ -40038,7 +40232,9 @@ fn kp_head_calls(k: Kp, e: Node, root: Str) -> Int:
 
 # Loop n as a kept scan, in place of st (n itself, or the wrapper around it)
 fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
-  let s = kp_match(n)
+  return kp_scan_as(g, &k, kp_pick(g, k, n), n, st, &out)
+
+fn kp_scan_as(g: G, var k: Kp, s: KpScan, n: Node, st: Node, var out: [Node]) -> Bool:
   if not s.ok: return false
   let sn = kp_typed(g, k, s)
   if sn == "": return false
@@ -40052,6 +40248,10 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
   if s.each and ms.len > 0: return false
   k.sites[key] = site + 1
   k.made += 1
+  var under: [Node] = []
+  if s.kind != "key" and ms.len == 0:
+    let t = kp_by_key(g, k, n)
+    let nested = kp_scan_as(g, &k, t, n, st, &under)
   if not k.edit:
     var whole = copy_node(n)
     kp_inner(g, &k, &whole)
@@ -40075,6 +40275,7 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     var lp = copy_node(n)
     kp_inner(g, &k, &lp)
     fb.kids.push(lp)
+  elif under.len > 0: fb.kids = under
   r.kids.push(fb)
   let recv = kp_new(&k, s.recv[0], "", [])
   let et = k.flds[sn][s.fld] + ""
@@ -40093,7 +40294,8 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     tr.flag = true
     tr.v = "true"
     r.kids.push(tr)
-  if s.val.len > 0: r.kids.push(kp_new(&k, s.val[0], s.iv, [copy_node(el)]))
+  if s.kind == "key": r.kids.push(kp_new(&k, s.elem[0], s.iv, [copy_node(el)]))
+  elif s.val.len > 0: r.kids.push(kp_new(&k, s.val[0], s.iv, [copy_node(el)]))
   else: r.kids.push(kp_node(&k, "int", line))
   # (the loop as written, over $a..$b; a break leaves the blocks' loop too)
   # (marked before its nodes get new ids: the types are known by the old ones)
@@ -40114,7 +40316,9 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     rg.kids.push(kp_nm(&k, bv, line))
     let eb = copy_node(lp.kids[last])
     let at = kp_elem(&k, recv, s.fld, et, ci, line)
-    rg.kids.push(kp_new(&k, eb, s.iv, [at]))
+    let nb = kp_new(&k, eb, s.iv, [at])
+    if s.ix != "": rg.kids.push(kp_new(&k, nb, s.ix, [ci]))
+    else: rg.kids.push(nb)
     lp = rg
   elif s.each:
     var sl = kp_node(&k, "slice", line)
@@ -40122,13 +40326,25 @@ fn kp_scan(g: G, var k: Kp, n: Node, st: Node, var out: [Node]) -> Bool:
     sl.kids.push(kp_nm(&k, av, line))
     sl.kids.push(kp_nm(&k, bv, line))
     lp.kids[0] = sl
+    if s.ix != "":
+      # (the counter counts from the slice's start)
+      k.nv += 1
+      let cv = "$kpc{k.nv}"
+      lp.name = cv + ""
+      var ad = kp_node(&k, "bin", line)
+      ad.op = "+"
+      ad.kids.push(kp_nm(&k, av, line))
+      ad.kids.push(kp_nm(&k, cv, line))
+      let eb = copy_node(lp.kids[last])
+      lp.kids[last] = kp_new(&k, eb, s.ix, [ad])
   else:
     lp.kids[0] = kp_nm(&k, av, line)
     lp.kids[1] = kp_nm(&k, bv, line)
   var lb = kp_node(&k, "block", line)
   lb.kids.push(lp)
   r.kids.push(lb)
-  if s.acc != "": r.kids.push(kp_nm(&k, s.acc, line))
+  if s.kind == "key": r.kids.push(kp_new(&k, s.want[0], "", []))
+  elif s.acc != "": r.kids.push(kp_nm(&k, s.acc, line))
   else: r.kids.push(kp_node(&k, "int", line))
   var ll = kp_node(&k, "field", line)
   ll.name = "len"
@@ -40180,6 +40396,209 @@ fn kp_breaks(var k: Kp, var b: Node, sv: Str):
     out.push(st)
   b.kids = out
 
+# ---- lists given to functions
+
+# The parameters of function it that are lists it only reads and scans over their whole length
+# (or gives on, as a whole, to a function that does: given holds what's known of those)
+fn kp_lendable(it: Node, given: {Str: [Int]}) -> [Int]:
+  var out: [Int] = []
+  if not kp_item(it) or it.names.len > 0 or it.name.startswith("__op__"): return out
+  for i in 0..it.kids[0].kids.len:
+    let p = copy_node(it.kids[0].kids[i])
+    if p.flag or p.flag2 or p.op != "" or p.kids.len > 0 or not p.ty.startswith("["): continue
+    # (another variable of its name inside would be replaced too)
+    if kp_sets(it.kids[1], p.name) or kp_has(it.kids[1], ["lambda", "fnstmt", "spawn", "select"]): continue
+    if (kp_scans_name(it.kids[1], p.name) or kp_gives(it.kids[1], p.name, given)) and kp_uses_ok(it.kids[1], p.name): out.push(i)
+  return out
+
+# Every use of list name in e is one that a field can stand in for: gone over, its length, an element,
+# searched with in, or given to a function. (There's no way back once the program is rewritten.)
+fn kp_uses_ok(e: Node, name: Str) -> Bool:
+  if lix_is(e, name): return false
+  for i in 0..e.kids.len:
+    if lix_is(e.kids[i], name):
+      let fine = i == 0 and (e.k == "each" or e.k == "index" or (e.k == "field" and e.name == "len" and e.op == ""))
+      let asked = i == 1 and e.k == "bin" and e.op == "in"
+      if not (fine or asked): return false
+    elif e.k == "call" and i > 0 and e.kids[0].k == "name" and e.kids[i].k == "arg" and e.kids[i].kids.len == 1 and lix_is(e.kids[i].kids[0], name): continue
+    elif not kp_uses_ok(e.kids[i], name): return false
+  return true
+
+fn kp_gives(e: Node, name: Str, given: {Str: [Int]}) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in given:
+    for i in given[e.kids[0].name]:
+      if i + 1 >= e.kids.len: continue
+      let a = copy_node(e.kids[i + 1])
+      if a.k == "arg" and a.name == "" and a.kids.len == 1 and lix_is(a.kids[0], name): return true
+  for c in e.kids:
+    if kp_gives(c, name, given): return true
+  return false
+
+fn kp_scans_name(e: Node, name: Str) -> Bool:
+  if kp_loopish(e):
+    let n = kp_written(e)
+    if (n.k == "each" and lix_is(n.kids[0], name)) or (n.k == "range" and n.kids.len == 3 and n.kids[1].k == "field" and n.kids[1].name == "len" and n.kids[1].kids.len == 1 and lix_is(n.kids[1].kids[0], name)):
+      let f = kp_as_field(n, name)
+      let a = kp_match(f)
+      let b = kp_match_key(f)
+      if a.ok or b.ok: return true
+  for c in e.kids:
+    if kp_scans_name(c, name): return true
+  return false
+
+# (the loop as it reads in the copy: name's place taken by a field)
+fn kp_as_field(e: Node, name: Str) -> Node:
+  if e.k == "name" and e.name == name:
+    var f = blank_node()
+    f.k = "field"
+    f.name = "$list"
+    f.line = e.line
+    f.kids.push(copy_node(e))
+    return f
+  var c = copy_node(e)
+  for i in 0..c.kids.len: c.kids[i] = kp_as_field(e.kids[i], name)
+  return c
+
+# The functions kp_lend may copy, by name, with those parameters. (A name two items have isn't one.)
+fn kp_lenders(items: [Node]) -> {Str: [Int]}:
+  var out: {Str: [Int]} = {}
+  var times: {Str: Int} = {}
+  for it in items:
+    if it.k == "fn": times[it.name] = times.get(it.name, 0) + 1
+  # (until no function more gives its list on)
+  var before = -1
+  while out.len != before:
+    before = out.len
+    for it in items:
+      if it.k != "fn" or it.name in out or times.get(it.name, 0) != 1: continue
+      let ps = kp_lendable(it, out)
+      if ps.len > 0: out[it.name] = ps
+  return out
+
+# (the first pass keeps the types of the fields such calls pass, and of the names those scans test)
+fn kp_look_lent(items: [Node], var names: {Str: Bool}, var ids: {Int: Bool}):
+  let fs = kp_lenders(items)
+  if fs.len == 0: return
+  var used: {Str: Bool} = {}
+  for it in items:
+    if kp_item(it): kp_look_calls(it.kids[1], fs, &names, &used)
+  for it in items:
+    # (all of them: one may be reached only through another)
+    if it.k != "fn" or used.len == 0 or not (it.name in fs): continue
+    for i in fs[it.name]:
+      let nm = it.kids[0].kids[i].name + ""
+      let b = kp_as_field(it.kids[1], nm)
+      var ns: {Str: Bool} = {}
+      kp_look(b, &ns, &ids)
+
+fn kp_look_calls(e: Node, fs: {Str: [Int]}, var names: {Str: Bool}, var used: {Str: Bool}):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in fs:
+    for i in fs[e.kids[0].name]:
+      if i + 1 >= e.kids.len: continue
+      let a = copy_node(e.kids[i + 1])
+      if a.k == "arg" and a.name == "" and a.kids.len > 0 and a.kids[0].k == "field" and kp_path(a.kids[0]):
+        names[a.kids[0].name] = true
+        used[e.kids[0].name] = true
+  for c in e.kids: kp_look_calls(c, fs, &names, &used)
+
+# The calls of those functions with a list of flds, each to a copy that takes the struct. The copies'
+# own calls too: they may pass the list on, or call themselves.
+fn kp_lend(g: G, var k: Kp, items: [Node]) -> [Node]:
+  let fs = kp_lenders(items)
+  if fs.len == 0: return []
+  var at: {Str: Int} = {}
+  for i in 0..items.len:
+    if items[i].k == "fn": at[items[i].name] = i
+  k.tys = true
+  var made: [Node] = []
+  var out: [Node] = []
+  for it in items:
+    var c = copy_node(it)
+    if kp_item(it) and it.names.len == 0: kp_lend_in(g, &k, &c, it, fs, at, items, &made)
+    out.push(c)
+  var i = 0
+  while i < made.len:
+    let whole = copy_node(made[i])
+    var c = copy_node(whole)
+    kp_lend_in(g, &k, &c, whole, fs, at, items, &made)
+    made[i] = c
+    i += 1
+  k.tys = false
+  if made.len == 0: return []
+  for m in made: out.push(copy_node(m))
+  return out
+
+fn kp_lend_in(g: G, var k: Kp, var e: Node, whole: Node, fs: {Str: [Int]}, at: {Str: Int}, items: [Node], var made: [Node]):
+  for i in 0..e.kids.len: kp_lend_in(g, &k, &e.kids[i], whole, fs, at, items, &made)
+  if e.k != "call" or e.kids.len == 0 or e.kids[0].k != "name" or not (e.kids[0].name in fs): return
+  let f = e.kids[0].name + ""
+  # (a variable of that name)
+  if kp_binds(whole, f): return
+  for i in fs[f]:
+    if i + 1 >= e.kids.len: continue
+    let a = copy_node(e.kids[i + 1])
+    if a.k != "arg" or a.name != "" or a.kids.len != 1 or a.kids[0].k != "field" or a.kids[0].op != "" or not kp_path(a.kids[0]): continue
+    let fld = a.kids[0].name + ""
+    let st = k.ty.get(a.kids[0].id, "")
+    if not (st in k.flds) or not (fld in k.flds[st]): continue
+    let fi = at[f]
+    let pt = items[fi].kids[0].kids[i].ty + ""
+    if pt != "[" + k.flds[st][fld] + "]": continue
+    # (the whole struct is lent now, not one field: nothing else in the call may change it or take part of it)
+    var alone = true
+    let root = root_name_node(a.kids[0])
+    for j in 1..e.kids.len:
+      if j == i + 1: continue
+      if names_node(e.kids[j], root) and not kp_reads_only(e.kids[j]): alone = false
+      if j - 1 < items[fi].kids[0].kids.len and items[fi].kids[0].kids[j - 1].flag2 and names_node(e.kids[j], root): alone = false
+    if not alone: continue
+    let nm = f + "__kp_" + st + "_" + fld
+    if not (nm in k.lent):
+      if nm in at: continue
+      k.lent[nm] = true
+      k.fns[nm] = true
+      made.push(kp_lent_copy(&k, items[fi], i, nm, st, fld))
+    e.kids[0].name = nm
+    e.kids[i + 1].kids[0] = copy_node(a.kids[0].kids[0])
+    return
+
+# (a plain expression: no call, no &)
+fn kp_reads_only(e: Node) -> Bool:
+  return not kp_has(e, ["call", "ref", "lambda", "compr", "try", "orelse"]) and not kp_amp(e)
+
+fn kp_amp(e: Node) -> Bool:
+  if e.k == "un" and e.op == "&": return true
+  for c in e.kids:
+    if kp_amp(c): return true
+  return false
+
+# Whether function it has a variable or parameter of this name
+fn kp_binds(it: Node, name: Str) -> Bool:
+  for p in it.kids[0].kids:
+    if p.name == name: return true
+  return kp_sets(it.kids[1], name)
+
+fn kp_lent_copy(var k: Kp, it: Node, i: Int, nm: Str, st: Str, fld: Str) -> Node:
+  var c = copy_node(it)
+  let p = it.kids[0].kids[i].name + ""
+  let line = it.line
+  var root = kp_nm(&k, p, line)
+  var f = kp_node(&k, "field", line)
+  f.name = fld + ""
+  k.ty[f.id] = st + ""
+  k.ty[root.id] = st + ""
+  k.ety[root.id] = st + ""
+  let lt = it.kids[0].kids[i].ty + ""
+  k.ety[f.id] = lt
+  f.kids.push(root)
+  c.kids[0] = kp_new(&k, it.kids[0], "", [])
+  c.kids[0].kids[i].ty = st + ""
+  c.kids[1] = kp_new(&k, it.kids[1], p, [f])
+  k.nid -= 1
+  c.id = k.nid
+  c.name = nm + ""
+  return c
+
 fn kp_item(it: Node) -> Bool:
   return it.k == "fn" and it.op != "extern" and it.kids.len >= 2
 
@@ -40213,10 +40632,13 @@ fn kp_many(g: G) -> {Str: Bool}:
 
 # The program with its scans kept, [] when there are none. flds: each struct's fields that get a word.
 # ety: the types kept for the struct-of-arrays rewrite, with those of the nodes made here.
-fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var ety: {Int: Str}, var flds: {Str: [Str]}, var sites: {Str: Int}, var low: Int) -> [Node]:
+fn kp_rewrite(g: G, items0: [Node], own ty: {Int: Str}, names: {Str: Bool}, var ety: {Int: Str}, var flds: {Str: [Str]}, var sites: {Str: Int}, var low: Int) -> [Node]:
   var k = Kp()
   k.nid = low
   k.ty = ty
+  k.nokey = g.kp_nokey
+  k.noin = g.kp_noin
+  var items = kp_copies(items0)
   for it in items:
     if it.k == "fn": k.fns[it.name] = true
   for n, _ in g.fns: k.fns[n] = true
@@ -40246,6 +40668,11 @@ fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var e
       for f, _ in fs: k.names[f] = true
       k.flds[n] = fs
   if k.flds.len == 0: return []
+  if not g.kp_nolend:
+    swap(&k.ety, &ety)
+    let with_copies = kp_lend(g, &k, items)
+    swap(&k.ety, &ety)
+    if with_copies.len > 0: items = kp_copies(with_copies)
   # which lists are scanned at all, then what rules them out (until nothing more does)
   for it in items:
     if kp_item(it) and it.names.len == 0: kp_wants(g, &k, it)
@@ -40271,7 +40698,9 @@ fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var e
   var out: [Node] = []
   for it in items:
     var c = copy_node(it)
-    if kp_item(it) and it.names.len == 0: kp_inner(g, &k, &c)
+    if kp_item(it) and it.names.len == 0:
+      kp_in_sites(&k, &c)
+      kp_inner(g, &k, &c)
     out.push(c)
   # (nothing may turn out to be ruled out only now: a store would go unmarked)
   swap(&k.ety, &ety)
@@ -40289,10 +40718,12 @@ fn kp_wants(g: G, var k: Kp, e: Node):
   if kp_loopish(e):
     let n = kp_written(e)
     if n.k == "each" or n.k == "range":
-      let s = kp_match(n)
+      let s = kp_pick(g, k, n)
       if s.ok:
         let sn = kp_typed(g, k, s)
         if sn != "": k.want[sn + "." + s.fld] = true
+  let ik = kp_in_key(k, e)
+  if ik != "": k.want[ik] = true
   for c in e.kids: kp_wants(g, &k, c)
 
 # ---- the C
@@ -40339,6 +40770,25 @@ fn kp_c(var g: G, e: Node, bad: Str) -> Str:
   let t = probe_type(&g, e)
   return "(" + value(&g, e, t).code + ")"
 
+# The hash of key e (an Int or a Str) in C
+fn kp_hash(var g: G, e: Node) -> Str:
+  if probe_type(&g, e) == "Int": return "vu_kp_hi(" + value(&g, e, "Int").code + ")"
+  let b = bw_begin(&g, e, "")
+  return "(uint64_t)" + bw_end(&g, e, b, "(int64_t)vu_kp_hs(&(" + b.code + "))", "Int").code
+
+# x in w.names (e, with its place in e.names) through what is kept, in C: decl makes lv the list and xv
+# x (an Int, or a pointer to a Str), scan is the plain test, which stands where nothing is kept yet
+fn kp_in_code(var g: G, e: Node, et: Str, decl: Str, lv: Str, xv: Str, scan: Str) -> Str:
+  if g.par_on or g.spec: return scan
+  let w = kp_word(&g, e.kids[1].kids[0], e.kids[1].name, e.line)
+  if w == "": return scan
+  let ns = g.kp_sites.get(e.names[1], 1)
+  let t = tmp(&g)
+  let f = "vu_kp_in_s" if et == "Str" else "vu_kp_in_i"
+  # (the plain test of Ints is vectorized: only a long list is worth more than that)
+  let least = min(g.kp_least, KP_KEYED) if et == "Str" else g.kp_least
+  return "({{ int " + t + " = ({{ " + decl + " " + lv + "->len >= {least} ? " + f + "(&" + w + ", " + e.names[2] + ", {ns}, " + lv + "->data, " + lv + "->len, " + xv + ") : -1; }}); " + t + " < 0 ? " + scan + " : " + t + " != 0; }})"
+
 fn kp_local(var g: G, name: Str, line: Int) -> Str:
   let c = tmp(&g)
   let v = new_var(&g, name, "Int", c, "local", true, false, line)
@@ -40361,7 +40811,11 @@ fn s_kpscan(var g: G, n: Node) -> Bool:
       let t = g.vars[v].ty
       if t != "Int" and t != "Bool" and t != "Byte": fine = false
       else: keys.push("(int64_t)(" + value(&g, n.kids[i], t).code + ")")
-  if n.op != "skip":
+  let keyed = n.op == "key"
+  if keyed:
+    let kt = probe_type(&g, n.kids[6])
+    if kt != "Int" and kt != "Str": fine = false
+  elif n.op != "skip":
     let v = lookup(g, n.kids[6].name)
     if v < 0 or g.vars[v].ty != "Int" or not g.vars[v].mutable: fine = false
   if not fine:
@@ -40384,27 +40838,44 @@ fn s_kpscan(var g: G, n: Node) -> Bool:
   let ep = tmp(&g)
   let lc = value(&g, n.kids[2], "Int")
   emit(&g, "int64_t " + lo + " = " + lc.code + ", " + hi + " = " + len_ + "; uint32_t " + ep + " = 0;")
-  emit(&g, "bool " + on + " = " + lo + " >= 0 && " + hi + " - " + lo + " >= {g.kp_least} && vu_kp_begin(&" + w + ", " + site + ", {ns}, " + ("0" if n.op == "skip" else "1") + ", " + hi + ", " + hi + " - " + lo + ", " + join(keys, ", ") + ", &" + ep + ");")
+  let least = min(g.kp_least, KP_KEYED) if keyed else g.kp_least
+  var vals = "1"
+  if n.op == "skip": vals = "0"
+  if keyed: vals = "2"
+  emit(&g, "bool " + on + " = " + lo + " >= 0 && " + hi + " - " + lo + " >= {least} && vu_kp_begin(&" + w + ", " + site + ", {ns}, " + vals + ", " + hi + ", " + hi + " - " + lo + ", " + join(keys, ", ") + ", &" + ep + ");")
   let before = snapshot(g)
-  if n.op == "skip":
+  if n.op == "skip" or keyed:
     open(&g, "if (" + on + ") {{")
     let i = tmp(&g)
+    let kh = tmp(&g)
+    if keyed:
+      let hc = kp_hash(&g, n.kids[6])
+      emit(&g, "const uint64_t " + kh + " = " + hc + ";")
     open(&g, "for (int64_t " + i + " = " + lo + "; " + i + " < " + hi + " && !" + stop + "; ) {{")
     emit(&g, a + " = " + i + "; " + b + " = (" + i + " | 63) + 1; if (" + b + " > " + hi + ") " + b + " = " + hi + ";")
     open(&g, "if (!(" + i + " & 63) && " + i + " + 64 <= " + hi + ") {{")
     let bl = tmp(&g)
-    emit(&g, "int64_t " + bl + " = vu_kp_next(" + w + ", " + site + ", " + ep + ", " + i + " >> 6, " + hi + " >> 6);")
+    if keyed: emit(&g, "int64_t " + bl + " = vu_kp_seek(" + w + ", " + site + ", " + ep + ", " + kh + ", " + i + " >> 6, " + hi + " >> 6);")
+    else: emit(&g, "int64_t " + bl + " = vu_kp_next(" + w + ", " + site + ", " + ep + ", " + i + " >> 6, " + hi + " >> 6);")
     emit(&g, i + " = " + bl + " << 6; if (" + bl + " == " + hi + " >> 6) continue;")
     emit(&g, a + " = " + i + "; " + b + " = " + i + " + 64;")
     open(&g, "if (" + b + " <= " + len_ + " && vu_kp_dirty(" + w + ", " + site + ", " + ep + ", " + bl + ")) {{")
     let any = tmp(&g)
     let bad = tmp(&g)
     emit(&g, "bool " + any + " = false, " + bad + " = false;")
+    if keyed: emit(&g, "vu_kp_unkey(" + w + ", " + site + ", " + bl + ");")
     open(&g, "for (" + j + " = " + a + "; " + j + " < " + b + "; " + j + "++) {{")
-    let cc = kp_c(&g, n.kids[3], bad)
-    emit(&g, any + " |= " + cc + ";")
+    if keyed:
+      let eh = tmp(&g)
+      let hc = kp_hash(&g, n.kids[4])
+      emit(&g, "uint64_t " + eh + " = " + hc + "; vu_kp_key(" + w + ", " + site + ", " + bl + ", " + eh + ");")
+      emit(&g, any + " |= " + eh + " == " + kh + ";")
+    else:
+      let cc = kp_c(&g, n.kids[3], bad)
+      emit(&g, any + " |= " + cc + ";")
     close(&g)
-    emit(&g, "vu_kp_set(" + w + ", " + site + ", " + bl + ", " + any + " || " + bad + ");")
+    if keyed: emit(&g, "vu_kp_keyed(" + w + ", " + site + ", " + bl + ");")
+    else: emit(&g, "vu_kp_set(" + w + ", " + site + ", " + bl + ", " + any + " || " + bad + ");")
     emit(&g, "if (!" + any + " && !" + bad + ") {{ " + i + " += 64; continue; }}")
     close(&g)
     close(&g)
@@ -49265,7 +49736,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     var kids: {Int: Bool} = {}
     for it in items:
       if it.k == "fn": kp_look(it, &knames, &kids)
+    g.kp_noin = os.env("VU_KEEP_IN") == "off"
+    g.kp_nolend = os.env("VU_KEEP_LEND") == "off"
+    if not g.kp_nolend: kp_look_lent(items, &knames, &kids)
     g.kp_on = knames.len > 0
+    g.kp_nokey = os.env("VU_KEEP_KEYS") == "off"
     g.kp_names = knames
     g.kp_ids = kids
   g.par_omp = par_omp
@@ -58359,7 +58834,7 @@ fn rt_amemo() -> Str:
 
 fn rt_kept() -> Str:
   var s = ""
-  s += "/* Scans kept between calls (c4e_keep.vu): what a loop over the whole of a list in a struct's field found\n   in each block of 64 elements, so that the next time it computes only the blocks stored into since.\n   The struct's hidden word for the list is 0 or twice the elements its scans have read (even), until\n   that has paid for a table, then the table's address plus 1. A table has a place for each scan of the list.\n   For each: a bit a block for \"stored into since\", one for \"something passes the test\", and for a sum\n   or a best value 8 bytes a block and 8 for each 64 blocks (up). So a scan that keeps values takes an\n   eighth of a byte an element, and one that only skips 1/256.\n   Blocks from nb on were never computed, or lie past a point the list was pushed to from.\n   A scan that finds more than a quarter of its blocks marked gives its table back and stays off while\n   scans read 64 times the length, twice that the next time, and so on: a list that changes all over\n   costs one more pass in 64, then in 128. */\ntypedef struct {{\n    uint64_t *mark, *some, *upok;\n    int64_t *val, *up;\n    int64_t nb, cap, rest, seen, redo, key[3];\n    uint64_t most;            /* no value kept is larger, sign aside */\n    uint32_t epoch, good;\n    uint8_t on, built, strikes;\n}} vu_kp_site;\n/* live: some scan has blocks to mark. Not once every block is to be computed again anyway, so the stores\n   of a list that changes all over test one word */\ntypedef struct {{ int64_t stores, len, n, live; vu_kp_site s[]; }} vu_kp;\n#define VU_KP(w) ((vu_kp *)(uintptr_t)((w) & ~(int64_t)1))\nstatic inline int64_t vu_kp_add(int64_t a, int64_t b, bool *bad) {{ int64_t r; *bad |= __builtin_add_overflow(a, b, &r); return r; }}\nstatic inline int64_t vu_kp_sub(int64_t a, int64_t b, bool *bad) {{ int64_t r; *bad |= __builtin_sub_overflow(a, b, &r); return r; }}\nstatic inline int64_t vu_kp_mul(int64_t a, int64_t b, bool *bad) {{ int64_t r; *bad |= __builtin_mul_overflow(a, b, &r); return r; }}\nstatic void vu_kp_off(vu_kp_site *s) {{\n    free(s->mark); free(s->val);\n    s->mark = s->some = s->upok = NULL; s->val = s->up = NULL;\n    s->nb = s->cap = 0; s->on = 0; s->built = 0; s->epoch++;\n}}\nstatic __attribute__((noinline)) void vu_kp_drop(int64_t w) {{\n    if (!(w & 1)) return;\n    vu_kp *k = VU_KP(w);\n    for (int i = 0; i < k->n; i++) vu_kp_off(&k->s[i]);\n    free(k);\n}}\nstatic __attribute__((noinline)) void vu_kp_all(int64_t w) {{\n    vu_kp *k = VU_KP(w);\n    k->stores = 0; k->live = 0;\n    for (int i = 0; i < k->n; i++) {{ k->s[i].nb = 0; k->s[i].most = 0; }}\n}}\nstatic __attribute__((noinline)) void vu_kp_from(int64_t w, int64_t len) {{\n    vu_kp *k = VU_KP(w);\n    for (int i = 0; i < k->n; i++) if (k->s[i].nb > len >> 6) k->s[i].nb = len >> 6;\n}}\nstatic inline void vu_kp_mark(vu_kp_site *s, int64_t b) {{\n    if (b >= s->nb) return;\n    s->mark[b >> 6] |= (uint64_t)1 << (b & 63);\n    if (s->up) s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));\n}}\nstatic __attribute__((noinline)) void vu_kp_at_(int64_t w, int64_t i) {{\n    vu_kp *k = VU_KP(w);\n    /* (more stores than elements/16 since the last scan: it's as well to start over) */\n    if (++k->stores > (k->len >> 4) + 1024) {{ vu_kp_all(w); return; }}\n    for (int j = 0; j < k->n; j++) vu_kp_mark(&k->s[j], i >> 6);\n}}\nstatic inline void vu_kp_at(int64_t w, int64_t i) {{ if (VU_KP(w)->live) vu_kp_at_(w, i); }}\nstatic __attribute__((noinline)) void vu_kp_range(int64_t w, int64_t a, int64_t b) {{\n    vu_kp *k = VU_KP(w);\n    if (a < 0) a = 0;\n    if (a >= b) return;\n    for (int j = 0; j < k->n; j++) {{\n        vu_kp_site *s = &k->s[j];\n        for (int64_t x = a >> 6; x <= (b - 1) >> 6 && x < s->nb; x++) vu_kp_mark(s, x);\n    }}\n}}\n#ifndef VU_ONE_THREAD\n/* (only the first thread that scans enough keeps anything: a loop on several threads may read the same\n   struct on all of them. The others go by nothing in the word, so they don't read it either; a store\n   is made by whoever holds the struct alone) */\nVU_G uintptr_t vu_kp_owner;\nVU_G VU_TL char vu_kp_me;\nstatic bool vu_kp_mine(void) {{\n    uintptr_t me = (uintptr_t)&vu_kp_me, o = __atomic_load_n(&vu_kp_owner, __ATOMIC_ACQUIRE);\n    if (o == me) return true;\n    return !o && __atomic_compare_exchange_n(&vu_kp_owner, &o, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);\n}}\n#endif\nstatic void vu_kp_room(vu_kp_site *s, int64_t nb, bool vals) {{\n    int64_t c = s->cap ? s->cap : 64;\n    while (c < nb) c *= 2;\n    int64_t w = (c >> 6) + 1, u = (c >> 12) + 1, ow = (s->cap >> 6) + 1, ou = (s->cap >> 12) + 1;\n    uint64_t *m = (uint64_t *)calloc((size_t)(2 * w + u), 8);\n    int64_t *v = vals ? (int64_t *)calloc((size_t)(c + w), 8) : NULL;\n    if (!m || (vals && !v)) vu_oom();\n    if (s->cap) {{\n        memcpy(m, s->mark, (size_t)ow * 8); memcpy(m + w, s->some, (size_t)ow * 8); memcpy(m + 2 * w, s->upok, (size_t)ou * 8);\n        if (vals) {{ memcpy(v, s->val, (size_t)s->cap * 8); memcpy(v + c, s->up, (size_t)ow * 8); }}\n        free(s->mark); free(s->val);\n    }}\n    s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = vals ? v + c : NULL; s->cap = c;\n}}\n/* Whether this is inside a loop on several threads. Its body gets the structs around it as copies of\n   their words, dropped by no one: a table made there would be lost with the copy. (One made before is\n   the struct's own, whichever copy points to it) */\n#ifdef _OPENMP\nextern int omp_in_parallel(void);\n#endif\nstatic inline bool vu_kp_inside(void) {{\n#if defined(vu_par_inside)\n    if (vu_par_inside) return true;\n#endif\n#ifdef _OPENMP\n    if (omp_in_parallel()) return true;\n#endif\n    return false;\n}}\nstatic __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int sites, int vals, int64_t len, int64_t span, int64_t k0, int64_t k1, int64_t k2, uint32_t *epoch) {{\n#ifndef VU_ONE_THREAD\n    if (!vu_kp_mine()) return false;\n#endif\n    if (!(*word & 1)) {{\n        if (vu_kp_inside()) return false;\n        *word += 2 * span;\n        if (*word < 2 * (4 * len + 8192)) return false;\n        vu_kp *n = (vu_kp *)calloc(1, sizeof *n + (size_t)sites * sizeof(vu_kp_site));\n        if (!n) vu_oom();\n        n->n = sites;\n        for (int i = 0; i < sites; i++) if (i != site) n->s[i].rest = 2 * len;\n        *word = (int64_t)(uintptr_t)n | 1;\n    }}\n    vu_kp *k = VU_KP(*word);\n    vu_kp_site *s = &k->s[site];\n    k->stores = 0; k->len = len;\n    if (!s->on) {{\n        if ((s->rest -= span) > 0) return false;\n        s->on = 1;\n    }} else if (s->built) {{\n        if (s->redo * 4 > s->seen) {{\n            s->rest = span > INT64_MAX >> 24 ? INT64_MAX : span * ((int64_t)64 << (s->strikes < 16 ? s->strikes : 16));\n            s->strikes++; s->good = 0;\n            vu_kp_off(s);\n            k->live = 0;\n            for (int i = 0; i < k->n; i++) k->live |= k->s[i].nb > 0;\n            return false;\n        }}\n        if (++s->good == 256) {{ s->strikes = 0; s->good = 0; }}\n    }}\n    if (s->on && s->cap) s->built = 1;\n    if (s->key[0] != k0 || s->key[1] != k1 || s->key[2] != k2) {{ s->nb = 0; s->most = 0; s->epoch++; s->key[0] = k0; s->key[1] = k1; s->key[2] = k2; }}\n    int64_t nb = len >> 6;\n    if (nb > s->cap) vu_kp_room(s, nb, vals);\n    for (int64_t b = s->nb; b < nb; ) {{\n        if (!(b & 63) && b + 64 <= nb) {{ s->mark[b >> 6] = ~(uint64_t)0; b += 64; }}\n        else {{ s->mark[b >> 6] |= (uint64_t)1 << (b & 63); b++; }}\n    }}\n    if (vals && s->nb < nb) for (int64_t b = s->nb >> 6; b <= (nb - 1) >> 6; b++) s->upok[b >> 6] &= ~((uint64_t)1 << (b & 63));\n    if (s->nb < nb) s->nb = nb;\n    s->seen = span >> 6; s->redo = 0; k->live = 1;\n    *epoch = s->epoch;\n    return true;\n}}\n/* The table a scan began with, or NULL: its body may have replaced the struct, or run the scan again\n   with other values. The blocks left are then gone over as written. */\nstatic inline vu_kp_site *vu_kp_now(int64_t w, int site, uint32_t epoch) {{\n    if (!(w & 1)) return NULL;\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    return s->on && s->epoch == epoch ? s : NULL;\n}}\n/* The first block from b on that may have something in it, or end */\nstatic int64_t vu_kp_next(int64_t w, int site, uint32_t epoch, int64_t b, int64_t end) {{\n    vu_kp_site *s = vu_kp_now(w, site, epoch);\n    if (!s) return b;\n    while (b < end) {{\n        if (b >= s->nb) return b;\n        uint64_t x = (s->mark[b >> 6] | s->some[b >> 6]) >> (b & 63);\n        if (x) {{ b += __builtin_ctzll(x); return b < end ? b : end; }}\n        b = (b | 63) + 1;\n    }}\n    return end;\n}}\nstatic inline bool vu_kp_dirty(int64_t w, int site, uint32_t epoch, int64_t b) {{\n    vu_kp_site *s = vu_kp_now(w, site, epoch);\n    return s && b < s->nb && (s->mark[b >> 6] >> (b & 63) & 1);\n}}\nstatic inline void vu_kp_set(int64_t w, int site, int64_t b, bool some) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    uint64_t m = (uint64_t)1 << (b & 63);\n    s->mark[b >> 6] &= ~m;\n    if (some) s->some[b >> 6] |= m; else s->some[b >> 6] &= ~m;\n    s->redo++;\n}}\n/* The first marked block from b on, or end */\nstatic int64_t vu_kp_stale(int64_t w, int site, int64_t b, int64_t end) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    while (b < end) {{\n        uint64_t x = s->mark[b >> 6] >> (b & 63);\n        if (x) {{ b += __builtin_ctzll(x); return b < end ? b : end; }}\n        b = (b | 63) + 1;\n    }}\n    return end;\n}}\nstatic inline void vu_kp_put(int64_t w, int site, int64_t b, int64_t v, uint64_t most) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    s->val[b] = v;\n    if (most > s->most) s->most = most;\n    s->mark[b >> 6] &= ~((uint64_t)1 << (b & 63));\n    s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));\n    s->redo++;\n}}\n/* Adds the sums of blocks b0..b1 and rest to *acc: false, and *acc as it was, unless the sum can't\n   overflow in any order (n values, none larger than the largest seen) */\nstatic bool vu_kp_sum(int64_t w, int site, int64_t b0, int64_t b1, int64_t n, uint64_t most, int64_t rest, int64_t *acc) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    if (s->most > most) most = s->most;\n    const int64_t lim = (int64_t)1 << 62;\n    if (n > 0 && most > (uint64_t)(lim / n)) return false;\n    if (*acc > lim || *acc < -lim) return false;\n    int64_t t = rest;\n    for (int64_t b = b0; b < b1; ) {{\n        if (!(b & 63) && b + 64 <= b1) {{\n            int64_t g = b >> 6;\n            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {{\n                int64_t u = 0;\n                for (int64_t i = b; i < b + 64; i++) u += s->val[i];\n                s->up[g] = u;\n                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);\n            }}\n            t += s->up[g]; b += 64;\n        }} else t += s->val[b++];\n    }}\n    *acc += t;\n    return true;\n}}\n/* The first block of b0..b1 with the greatest (or least) value */\nstatic int64_t vu_kp_best(int64_t w, int site, int64_t b0, int64_t b1, bool more) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    int64_t at = b0, v = s->val[b0];\n    for (int64_t b = b0; b < b1; ) {{\n        if (!(b & 63) && b + 64 <= b1) {{\n            int64_t g = b >> 6;\n            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {{\n                int64_t u = s->val[b];\n                for (int64_t i = b + 1; i < b + 64; i++) if (more ? s->val[i] > u : s->val[i] < u) u = s->val[i];\n                s->up[g] = u;\n                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);\n            }}\n            if (!(more ? s->up[g] > v : s->up[g] < v)) {{ b += 64; continue; }}\n            for (int64_t i = b; i < b + 64; i++) if (more ? s->val[i] > v : s->val[i] < v) {{ v = s->val[i]; at = i; }}\n            b += 64;\n        }} else {{ if (more ? s->val[b] > v : s->val[b] < v) {{ v = s->val[b]; at = b; }} b++; }}\n    }}\n    return at;\n}}\n"
+  s += "/* Scans kept between calls (c4e_keep.vu): what a loop over the whole of a list in a struct's field found\n   in each block of 64 elements, so that the next time it computes only the blocks stored into since.\n   The struct's hidden word for the list is 0 or twice the elements its scans have read (even), until\n   that has paid for a table, then the table's address plus 1. A table has a place for each scan of the list.\n   For each: a bit a block for \"stored into since\", one for \"something passes the test\", and for a sum\n   or a best value 8 bytes a block and 8 for each 64 blocks (up). So a scan that keeps values takes an\n   eighth of a byte an element, and one that only skips 1/256.\n   Blocks from nb on were never computed, or lie past a point the list was pushed to from.\n   A scan that finds more than a quarter of its blocks marked gives its table back and stays off while\n   scans read 64 times the length, twice that the next time, and so on: a list that changes all over\n   costs one more pass in 64, then in 128.\n   A search by key (if e.name == name) keeps 1024 bits a block (rows): three of them, picked by the\n   key's hash, are set for each element, so a block without all three of a searched key's can't hold it.\n   The bits of 64 blocks with one number share a word: a search reads three words for 4096 elements. That\n   is 2 bytes an element. A bit too many costs a look at a block, never a wrong answer: a block that\n   isn't skipped is gone over as written. Whoever picks keys that collide gets the loop as written. */\ntypedef struct {{\n    uint64_t *mark, *some, *upok;\n    int64_t *val, *up;\n    int64_t nb, cap, rest, seen, redo, key[3];\n    uint64_t *rows;           /* a search by key: VU_KP_ROWS words for each 64 blocks */\n    int64_t found;            /* and the blocks the last search looked at */\n    uint64_t most;            /* no value kept is larger, sign aside */\n    uint32_t epoch, good;\n    uint8_t on, built, strikes;\n}} vu_kp_site;\n/* live: some scan has blocks to mark. Not once every block is to be computed again anyway, so the stores\n   of a list that changes all over test one word */\ntypedef struct {{ int64_t stores, len, n, live; vu_kp_site s[]; }} vu_kp;\n#define VU_KP_ROWS 1024\n#define VU_KP(w) ((vu_kp *)(uintptr_t)((w) & ~(int64_t)1))\nstatic inline int64_t vu_kp_add(int64_t a, int64_t b, bool *bad) {{ int64_t r; *bad |= __builtin_add_overflow(a, b, &r); return r; }}\nstatic inline int64_t vu_kp_sub(int64_t a, int64_t b, bool *bad) {{ int64_t r; *bad |= __builtin_sub_overflow(a, b, &r); return r; }}\nstatic inline int64_t vu_kp_mul(int64_t a, int64_t b, bool *bad) {{ int64_t r; *bad |= __builtin_mul_overflow(a, b, &r); return r; }}\nstatic void vu_kp_off(vu_kp_site *s) {{\n    free(s->mark); free(s->val); free(s->rows);\n    s->mark = s->some = s->upok = s->rows = NULL; s->val = s->up = NULL;\n    s->nb = s->cap = 0; s->on = 0; s->built = 0; s->epoch++;\n}}\nstatic __attribute__((noinline)) void vu_kp_drop(int64_t w) {{\n    if (!(w & 1)) return;\n    vu_kp *k = VU_KP(w);\n    for (int i = 0; i < k->n; i++) vu_kp_off(&k->s[i]);\n    free(k);\n}}\nstatic __attribute__((noinline)) void vu_kp_all(int64_t w) {{\n    vu_kp *k = VU_KP(w);\n    k->stores = 0; k->live = 0;\n    for (int i = 0; i < k->n; i++) {{ k->s[i].nb = 0; k->s[i].most = 0; }}\n}}\nstatic __attribute__((noinline)) void vu_kp_from(int64_t w, int64_t len) {{\n    vu_kp *k = VU_KP(w);\n    for (int i = 0; i < k->n; i++) if (k->s[i].nb > len >> 6) k->s[i].nb = len >> 6;\n}}\nstatic inline void vu_kp_mark(vu_kp_site *s, int64_t b) {{\n    if (b >= s->nb) return;\n    s->mark[b >> 6] |= (uint64_t)1 << (b & 63);\n    if (s->up) s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));\n}}\nstatic __attribute__((noinline)) void vu_kp_at_(int64_t w, int64_t i) {{\n    vu_kp *k = VU_KP(w);\n    /* (more stores than elements/16 since the last scan: it's as well to start over) */\n    if (++k->stores > (k->len >> 4) + 1024) {{ vu_kp_all(w); return; }}\n    for (int j = 0; j < k->n; j++) vu_kp_mark(&k->s[j], i >> 6);\n}}\nstatic inline void vu_kp_at(int64_t w, int64_t i) {{ if (VU_KP(w)->live) vu_kp_at_(w, i); }}\nstatic __attribute__((noinline)) void vu_kp_range(int64_t w, int64_t a, int64_t b) {{\n    vu_kp *k = VU_KP(w);\n    if (a < 0) a = 0;\n    if (a >= b) return;\n    for (int j = 0; j < k->n; j++) {{\n        vu_kp_site *s = &k->s[j];\n        for (int64_t x = a >> 6; x <= (b - 1) >> 6 && x < s->nb; x++) vu_kp_mark(s, x);\n    }}\n}}\n#ifndef VU_ONE_THREAD\n/* (only the first thread that scans enough keeps anything: a loop on several threads may read the same\n   struct on all of them. The others go by nothing in the word, so they don't read it either; a store\n   is made by whoever holds the struct alone) */\nVU_G uintptr_t vu_kp_owner;\nVU_G VU_TL char vu_kp_me;\nstatic bool vu_kp_mine(void) {{\n    uintptr_t me = (uintptr_t)&vu_kp_me, o = __atomic_load_n(&vu_kp_owner, __ATOMIC_ACQUIRE);\n    if (o == me) return true;\n    return !o && __atomic_compare_exchange_n(&vu_kp_owner, &o, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);\n}}\n#endif\n/* (vals: 0 a test, 1 a sum or a best value, 2 a search by key) */\nstatic void vu_kp_room(vu_kp_site *s, int64_t nb, int vals) {{\n    int64_t c = s->cap ? s->cap : 64;\n    while (c < nb) c *= 2;\n    int64_t w = (c >> 6) + 1, u = (c >> 12) + 1, ow = (s->cap >> 6) + 1, ou = (s->cap >> 12) + 1;\n    uint64_t *m = (uint64_t *)calloc((size_t)(2 * w + u), 8);\n    int64_t *v = vals == 1 ? (int64_t *)calloc((size_t)(c + w), 8) : NULL;\n    uint64_t *r = vals == 2 ? (uint64_t *)calloc((size_t)(c >> 6), VU_KP_ROWS * 8) : NULL;\n    if (!m || (vals == 1 && !v) || (vals == 2 && !r)) vu_oom();\n    if (s->cap) {{\n        memcpy(m, s->mark, (size_t)ow * 8); memcpy(m + w, s->some, (size_t)ow * 8); memcpy(m + 2 * w, s->upok, (size_t)ou * 8);\n        if (vals == 1) {{ memcpy(v, s->val, (size_t)s->cap * 8); memcpy(v + c, s->up, (size_t)ow * 8); }}\n        if (vals == 2) memcpy(r, s->rows, (size_t)(s->cap >> 6) * VU_KP_ROWS * 8);\n        free(s->mark); free(s->val); free(s->rows);\n    }}\n    s->rows = r;\n    s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = v ? v + c : NULL; s->cap = c;\n}}\n/* Whether this is inside a loop on several threads. Its body gets the structs around it as copies of\n   their words, dropped by no one: a table made there would be lost with the copy. (One made before is\n   the struct's own, whichever copy points to it) */\n#ifdef _OPENMP\nextern int omp_in_parallel(void);\n#endif\nstatic inline bool vu_kp_inside(void) {{\n#if defined(vu_par_inside)\n    if (vu_par_inside) return true;\n#endif\n#ifdef _OPENMP\n    if (omp_in_parallel()) return true;\n#endif\n    return false;\n}}\nstatic __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int sites, int vals, int64_t len, int64_t span, int64_t k0, int64_t k1, int64_t k2, uint32_t *epoch) {{\n#ifndef VU_ONE_THREAD\n    if (!vu_kp_mine()) return false;\n#endif\n    if (!(*word & 1)) {{\n        if (vu_kp_inside()) return false;\n        *word += 2 * span;\n        if (*word < 2 * (4 * len + 8192)) return false;\n        vu_kp *n = (vu_kp *)calloc(1, sizeof *n + (size_t)sites * sizeof(vu_kp_site));\n        if (!n) vu_oom();\n        n->n = sites;\n        for (int i = 0; i < sites; i++) if (i != site) n->s[i].rest = 2 * len;\n        *word = (int64_t)(uintptr_t)n | 1;\n    }}\n    vu_kp *k = VU_KP(*word);\n    vu_kp_site *s = &k->s[site];\n    k->stores = 0; k->len = len;\n    if (!s->on) {{\n        if ((s->rest -= span) > 0) return false;\n        s->on = 1;\n    }} else if (s->built) {{\n        /* (a key most blocks have, such as one of five states, isn't worth looking up either) */\n        if (s->redo * 4 > s->seen || s->found * 2 > s->seen + 1) {{\n            s->rest = span > INT64_MAX >> 24 ? INT64_MAX : span * ((int64_t)64 << (s->strikes < 16 ? s->strikes : 16));\n            s->strikes++; s->good = 0;\n            vu_kp_off(s);\n            k->live = 0;\n            for (int i = 0; i < k->n; i++) k->live |= k->s[i].nb > 0;\n            return false;\n        }}\n        if (++s->good == 256) {{ s->strikes = 0; s->good = 0; }}\n    }}\n    if (s->on && s->cap) s->built = 1;\n    if (s->key[0] != k0 || s->key[1] != k1 || s->key[2] != k2) {{ s->nb = 0; s->most = 0; s->epoch++; s->key[0] = k0; s->key[1] = k1; s->key[2] = k2; }}\n    int64_t nb = len >> 6;\n    if (nb > s->cap) vu_kp_room(s, nb, vals);\n    for (int64_t b = s->nb; b < nb; ) {{\n        if (!(b & 63) && b + 64 <= nb) {{ s->mark[b >> 6] = ~(uint64_t)0; b += 64; }}\n        else {{ s->mark[b >> 6] |= (uint64_t)1 << (b & 63); b++; }}\n    }}\n    if (vals == 1 && s->nb < nb) for (int64_t b = s->nb >> 6; b <= (nb - 1) >> 6; b++) s->upok[b >> 6] &= ~((uint64_t)1 << (b & 63));\n    if (s->nb < nb) s->nb = nb;\n    s->seen = span >> 6; s->redo = 0; s->found = 0; k->live = 1;\n    *epoch = s->epoch;\n    return true;\n}}\n/* The table a scan began with, or NULL: its body may have replaced the struct, or run the scan again\n   with other values. The blocks left are then gone over as written. */\nstatic inline vu_kp_site *vu_kp_now(int64_t w, int site, uint32_t epoch) {{\n    if (!(w & 1)) return NULL;\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    return s->on && s->epoch == epoch ? s : NULL;\n}}\n/* The first block from b on that may have something in it, or end */\nstatic int64_t vu_kp_next(int64_t w, int site, uint32_t epoch, int64_t b, int64_t end) {{\n    vu_kp_site *s = vu_kp_now(w, site, epoch);\n    if (!s) return b;\n    while (b < end) {{\n        if (b >= s->nb) return b;\n        uint64_t x = (s->mark[b >> 6] | s->some[b >> 6]) >> (b & 63);\n        if (x) {{ b += __builtin_ctzll(x); return b < end ? b : end; }}\n        b = (b | 63) + 1;\n    }}\n    return end;\n}}\nstatic inline bool vu_kp_dirty(int64_t w, int site, uint32_t epoch, int64_t b) {{\n    vu_kp_site *s = vu_kp_now(w, site, epoch);\n    return s && b < s->nb && (s->mark[b >> 6] >> (b & 63) & 1);\n}}\nstatic inline void vu_kp_set(int64_t w, int site, int64_t b, bool some) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    uint64_t m = (uint64_t)1 << (b & 63);\n    s->mark[b >> 6] &= ~m;\n    if (some) s->some[b >> 6] |= m; else s->some[b >> 6] &= ~m;\n    s->redo++;\n}}\n/* The hash of a key: any will do, as it only says where not to look */\nstatic inline uint64_t vu_kp_mix(uint64_t x) {{ x *= 0x9E3779B97F4A7C15ULL; x ^= x >> 32; x *= 0xD6E8FEB86659FD93ULL; return x ^ x >> 32; }}\nstatic inline uint64_t vu_kp_hi(int64_t v) {{ return vu_kp_mix((uint64_t)v + 1); }}\nstatic inline uint64_t vu_kp_hs(const vu_str *s) {{\n    const uint8_t *p = s->data;\n    int64_t n = s->len;\n    uint64_t h = (uint64_t)n, x;\n    for (; n >= 8; p += 8, n -= 8) {{ memcpy(&x, p, 8); h = vu_kp_mix(h ^ x); }}\n    if (n > 0) {{\n        x = 0;\n        for (int64_t i = 0; i < n; i++) x |= (uint64_t)p[i] << (8 * i);\n        h = vu_kp_mix(h ^ x);\n    }}\n    return vu_kp_mix(h);\n}}\n#define VU_KP_ROW1(h) ((h) & (VU_KP_ROWS - 1))\n#define VU_KP_ROW2(h) ((h) >> 10 & (VU_KP_ROWS - 1))\n#define VU_KP_ROW3(h) ((h) >> 20 & (VU_KP_ROWS - 1))\n/* The first block from b on that may hold a key of hash h, or was stored into, or end */\nstatic int64_t vu_kp_seek(int64_t w, int site, uint32_t epoch, uint64_t h, int64_t b, int64_t end) {{\n    vu_kp_site *s = vu_kp_now(w, site, epoch);\n    if (!s) return b;\n    while (b < end) {{\n        if (b >= s->nb) return b;\n        const uint64_t *r = s->rows + (b >> 6) * VU_KP_ROWS;\n        uint64_t mk = s->mark[b >> 6], x = (mk | (r[VU_KP_ROW1(h)] & r[VU_KP_ROW2(h)] & r[VU_KP_ROW3(h)])) >> (b & 63);\n        if (x) {{\n            b += __builtin_ctzll(x);\n            if (b >= end) return end;\n            if (!(mk >> (b & 63) & 1)) s->found++;\n            return b;\n        }}\n        b = (b | 63) + 1;\n    }}\n    return end;\n}}\n/* Block b's keys anew: none, then each element's, then done */\nstatic __attribute__((noinline)) void vu_kp_unkey(int64_t w, int site, int64_t b) {{\n    uint64_t *r = VU_KP(w)->s[site].rows + (b >> 6) * VU_KP_ROWS, m = ~((uint64_t)1 << (b & 63));\n    for (int i = 0; i < VU_KP_ROWS; i++) r[i] &= m;\n}}\nstatic inline void vu_kp_key(int64_t w, int site, int64_t b, uint64_t h) {{\n    uint64_t *r = VU_KP(w)->s[site].rows + (b >> 6) * VU_KP_ROWS, m = (uint64_t)1 << (b & 63);\n    r[VU_KP_ROW1(h)] |= m; r[VU_KP_ROW2(h)] |= m; r[VU_KP_ROW3(h)] |= m;\n}}\nstatic inline void vu_kp_keyed(int64_t w, int site, int64_t b) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    uint64_t m = (uint64_t)1 << (b & 63);\n    s->mark[b >> 6] &= ~m;\n    /* (some: made before. A search that ends at what it finds leaves the blocks after it to later ones:\n       their first time is no sign of a list that changes) */\n    if (s->some[b >> 6] & m) s->redo++;\n    s->some[b >> 6] |= m;\n}}\n/* x in xs for a list in a struct's field: 1, 0, or -1 where nothing is kept (the plain test then) */\n#define VU_KP_IN(NAME, T, X, HASH, SAME) \\\nstatic __attribute__((noinline)) int NAME(int64_t *word, int site, int sites, const T *d, int64_t n, X x) {{ \\\n    uint32_t ep = 0; \\\n    if (!vu_kp_begin(word, site, sites, 2, n, n, 0, 0, 0, &ep)) return -1; \\\n    const uint64_t h = HASH; \\\n    const int64_t w = *word, end = n >> 6; \\\n    for (int64_t b = vu_kp_seek(w, site, ep, h, 0, end); b < end; b = vu_kp_seek(w, site, ep, h, b + 1, end)) {{ \\\n        const T *p = d + (b << 6); \\\n        if (vu_kp_dirty(w, site, ep, b)) {{ \\\n            vu_kp_unkey(w, site, b); \\\n            for (int i = 0; i < 64; i++) vu_kp_key(w, site, b, vu_kp_h_##T(p + i)); \\\n            vu_kp_keyed(w, site, b); \\\n        }} \\\n        for (int i = 0; i < 64; i++) if (SAME(p + i)) return 1; \\\n    }} \\\n    for (const T *p = d + (end << 6); p < d + n; p++) if (SAME(p)) return 1; \\\n    return 0; \\\n}}\nstatic inline uint64_t vu_kp_h_int64_t(const int64_t *p) {{ return vu_kp_hi(*p); }}\nstatic inline uint64_t vu_kp_h_vu_str(const vu_str *p) {{ return vu_kp_hs(p); }}\n#define VU_KP_SAME_I(p) (*(p) == x)\n#define VU_KP_SAME_S(p) vu_str_eq(p, x)\nVU_KP_IN(vu_kp_in_i, int64_t, int64_t, vu_kp_hi(x), VU_KP_SAME_I)\nVU_KP_IN(vu_kp_in_s, vu_str, const vu_str *, vu_kp_hs(x), VU_KP_SAME_S)\n/* The first marked block from b on, or end */\nstatic int64_t vu_kp_stale(int64_t w, int site, int64_t b, int64_t end) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    while (b < end) {{\n        uint64_t x = s->mark[b >> 6] >> (b & 63);\n        if (x) {{ b += __builtin_ctzll(x); return b < end ? b : end; }}\n        b = (b | 63) + 1;\n    }}\n    return end;\n}}\nstatic inline void vu_kp_put(int64_t w, int site, int64_t b, int64_t v, uint64_t most) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    s->val[b] = v;\n    if (most > s->most) s->most = most;\n    s->mark[b >> 6] &= ~((uint64_t)1 << (b & 63));\n    s->upok[b >> 12] &= ~((uint64_t)1 << (b >> 6 & 63));\n    s->redo++;\n}}\n/* Adds the sums of blocks b0..b1 and rest to *acc: false, and *acc as it was, unless the sum can't\n   overflow in any order (n values, none larger than the largest seen) */\nstatic bool vu_kp_sum(int64_t w, int site, int64_t b0, int64_t b1, int64_t n, uint64_t most, int64_t rest, int64_t *acc) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    if (s->most > most) most = s->most;\n    const int64_t lim = (int64_t)1 << 62;\n    if (n > 0 && most > (uint64_t)(lim / n)) return false;\n    if (*acc > lim || *acc < -lim) return false;\n    int64_t t = rest;\n    for (int64_t b = b0; b < b1; ) {{\n        if (!(b & 63) && b + 64 <= b1) {{\n            int64_t g = b >> 6;\n            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {{\n                int64_t u = 0;\n                for (int64_t i = b; i < b + 64; i++) u += s->val[i];\n                s->up[g] = u;\n                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);\n            }}\n            t += s->up[g]; b += 64;\n        }} else t += s->val[b++];\n    }}\n    *acc += t;\n    return true;\n}}\n/* The first block of b0..b1 with the greatest (or least) value */\nstatic int64_t vu_kp_best(int64_t w, int site, int64_t b0, int64_t b1, bool more) {{\n    vu_kp_site *s = &VU_KP(w)->s[site];\n    int64_t at = b0, v = s->val[b0];\n    for (int64_t b = b0; b < b1; ) {{\n        if (!(b & 63) && b + 64 <= b1) {{\n            int64_t g = b >> 6;\n            if (!(s->upok[g >> 6] >> (g & 63) & 1)) {{\n                int64_t u = s->val[b];\n                for (int64_t i = b + 1; i < b + 64; i++) if (more ? s->val[i] > u : s->val[i] < u) u = s->val[i];\n                s->up[g] = u;\n                s->upok[g >> 6] |= (uint64_t)1 << (g & 63);\n            }}\n            if (!(more ? s->up[g] > v : s->up[g] < v)) {{ b += 64; continue; }}\n            for (int64_t i = b; i < b + 64; i++) if (more ? s->val[i] > v : s->val[i] < v) {{ v = s->val[i]; at = i; }}\n            b += 64;\n        }} else {{ if (more ? s->val[b] > v : s->val[b] < v) {{ v = s->val[b]; at = b; }} b++; }}\n    }}\n    return at;\n}}\n"
   return s
 
 fn rt_smap() -> Str:
