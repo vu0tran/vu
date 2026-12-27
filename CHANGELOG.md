@@ -131,6 +131,39 @@ alike. Nothing in the language changes.
   are compile errors, as before. No fault found in the first round but one waste: the stack check above was
   made for every last drop. Tests 7396-7398, 7403, 7404.
 
+## The direct backend: loops merged, memory freed
+
+`compiler/x64/direct` only; stock vuc is unchanged. Two aims: the benchmarks furthest behind LLVM's builds, slowest first,
+and the memory it never gave back.
+
+- A list made in one loop only to be read in another is never made; loops over a few values are written out; a text, list or
+  map made at every turn keeps its storage; pieces, words and characters of a text are walked without a list; one that's sorted
+  and read at its front keeps only that many.
+- `par for` runs on the runtime's pool of threads (it ran on one). Calls that work something out in a loop go there too when
+  that's sooner. Searches down a tree or along links run 32 side by side where a timing says so.
+- Loop nests in row order, in tiles, two numbers at a time; sums and counts of whole numbers two at a time; lists whose numbers
+  all fit in 32 bits take 4 bytes each; sorting by a number is a radix sort, texts go by their first 8 bytes; maps with small keys
+  are tables; finding, replacing and comparing texts goes 8 bytes at a time.
+- Freed now: what main's variables held before, enums, trees, interfaces' values, lists made for one call, values given away on
+  some paths only, blocks of any size up to 256 KB.
+
+Graviton4 (c8g.xlarge), of LLVM's speed: the 208 others of bench/: median 73%, geometric mean
+59% (57 and 43% on the 164 that ran before; LLVM's builds changed in between too). The 33 programs of dev.py: median 85%,
+geometric mean 82% (83 and 78%). vknip: 87.9% on pdf-lib, 106% on 1,002 files, cold build 3.5 s. Memory (x86-64): mem/grid
+1,266 to 66 MB, design/hof2 2,061 to 28, intent/topk 600 to 155, intent/groupsum 322 to 33; six benchmarks still take more
+than twice what LLVM's builds do.
+
+- Slower: mem/recs, 88% to 47%. It frees its memory now (210 to 79 MB, LLVM's build 60), and that costs time.
+- Found on the way, all older than this: an error that left main was silent (exit code and all), a literal like
+  4503599627370497.5 was rounded wrongly by GNU's assembler, the scientific format wrote NaN's sign, and `line.split(",")` had the
+  type of the program's own `split` when it had one.
+- One mistake got past the tests, the sweep and the fuzzers: vknip crashed on pdf-lib, and the timing showed it as 8 times faster
+  than LLVM's. A region's freed blocks went to the lists of the whole program. paired.py now compares the reports before it times
+  anything.
+- Checks: 178 of 178 tests, on x86-64 and as ARM64 under qemu (177 of them on Graviton4); `sweep.py tests`, of 2,321 programs 2,104
+  right, 217 refused, none wrong; about 300 random programs of the new `fuzz_loops.py` and the older fuzzers, none different.
+- Not run: a Mac, the full gate.
+
 ## The direct backend: six more optimizations the LLVM path has
 
 `compiler/x64/direct` only; stock vuc is unchanged. A pure call a loop repeats is made once, a list searched again

@@ -6,28 +6,24 @@ The backend compiles any Vu program (`sh compile.sh FILE.vu -o OUT`) or says wha
 targets are ARM64: Graviton and Macs. Limits: vknip on pdf-lib at 80% of LLVM's speed or more, and its cold
 build under 7.5 s. Both hold everywhere measured; **the Mac's cold build only just**.
 
-Measured on 2026-12-27 at 5217e3e3 (Graviton4, a c8g.xlarge with nothing else running) and 80e12a2f (GitHub's
-M1 runner). The two differ only in how a Mac loads large constants. All with overflow and range checks on,
-which earlier figures were without: compare nothing with a figure from before that day. A later run on Graviton4
-(1d9a027f, RESULTS.md) has the 33 programs at a median of 83% and a geometric mean of 78%; the Mac wasn't run.
+Measured on 2026-12-27 at 81fcc88c on Graviton4 (a c8g.xlarge with nothing else running), and at 80e12a2f on GitHub's M1
+runner: the Mac hasn't been run since. All with overflow and range checks on.
 
-| | Graviton4 | Apple M1 |
+| | Graviton4 | Apple M1 (older) |
 |---|---|---|
 | dev.py test, vknip's check.py | all match | all match |
-| vknip, pdf-lib, of LLVM | 88.4% | 90.4% |
-| vknip, 1,002 files, of LLVM | 112.8% | 164.2% |
-| cold vknip build | 2.9 s | 7.1 s (4.1 s of it Apple's assembler) |
-| 33 programs of dev.py, median of LLVM | 85% (86 and 88% in two runs before) | 71% |
-| the same, geometric mean | 72% | 54% |
-| 164 other benchmarks (sweep.py bench), median | 55% | not run |
-| the same, geometric mean | 40% | not run |
+| vknip, pdf-lib, of LLVM | 87.9% | 90.4% |
+| vknip, 1,002 files, of LLVM | 106.2% | 164.2% |
+| cold vknip build | 3.5 s | 7.1 s (4.1 s of it Apple's assembler) |
+| 33 programs of dev.py, median of LLVM | 85% | 71% |
+| the same, geometric mean | 82% | 54% |
+| the other benchmarks (sweep.py bench), median | 73% | not run |
+| the same, geometric mean | 59% | not run |
 
-**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on 2026-12-27, of 2,295 programs, 2,086 were right, 209
-were refused and none was compiled wrongly (ARM64 macOS). On x86-64, merged with
-the six optimizations of RESULTS.md, of 2,296: 2,084 right, 209 refused, 3 wrong: 1725 prints -nan for nan, 833
-rounds 4503599627370497.5 down, and 5847 is right on its own but takes 6 GB. A wrong one is
-a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine. design/hof2 runs out of memory
-(closures are never freed).
+**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on x86-64, of 2,321 programs, 2,104 were right,
+217 were refused and none was compiled wrongly. A wrong one is a bug, a refused one isn't. Use JOBS=2 on a small machine. The
+sweep doesn't use regions (`--scoped`, vknip's build does): after a change to the allocator run vknip on a real project
+(`PDF_LIB=... dev.py vknip`, which compares the reports).
 
 **How the checker's work reaches emit.vu** (front.sh, front.vu): the checker decides which function a call
 means and makes every instance of a generic function, struct and interface. Patches in front.sh keep that
@@ -38,13 +34,10 @@ emit.vu needs to know none of it. support.vu's own generic functions stay as the
 
 **What to do next**, by what it would give:
 
-1. Optimizations the LLVM path decides while it writes C. Moved to the checked tree, both backends have them, as
-   with the index for repeated searches (`searches` in front.vu runs c4_stmt.vu's own analysis on the finished
-   tree and marks loops; emit.vu acts on the marks). Done since: repeated pure calls, searches by two fields and
-   by a text's start or end, split pieces, a set asked only for its size, loops that look for one byte. Next, by
-   how far behind they are on Graviton4: next/delta (3%), design/tmpstruct and tmplist (4 and 6%),
-   round4/narrow_lists/sort (4%), memo/memo (6%), intent/distinct and groupsum (7 and 10%: LLVM's builds don't
-   make the rows), round4/tiling/mm (8%).
+1. What's furthest behind is mostly what LLVM's builds do several numbers at a time: design/tmplist and tmpstruct, workloads/par_tasks
+   and par_nested (loops with a test to leave them), round4/fusion/grid, design/soa_branchy. `nest` and `lined` are the start
+   of that here: Floats, whole numbers without overflow checks. Next to it: texts put together in a loop (round4/buf_reuse), sorting
+   by texts, `sort(by:)`, looking up texts.
    Not the range proofs: tried, they took out no check (RESULTS.md).
 2. What's refused most: spans__pack of unordered loops, functions declared inside functions, memo(), share() of
    a channel, most of Net. `sweep.py tests` lists them.
