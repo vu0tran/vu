@@ -33,6 +33,10 @@
 # the loop as written either. What stands before the comparison must be such that skipping it can't be
 # seen, as for the other tests. The loop may count too: for i, e in w.items.
 #
+# x in w.names, for a list of Int or Str, is a search by key too, in an expression (kp_ins). Marks stand
+# before and after statements, so a statement that both changes the list and asks this leaves the field
+# alone in the whole program.
+#
 # A function given the list (fn find(rows: [Row], name: Str), called find(b.rows, name)) can't reach the
 # word in the struct. Such a call, of a function that scans a parameter it only reads, calls a copy of
 # it that takes the struct in the list's place and reads the field (kp_lend). The other calls, and what
@@ -86,6 +90,7 @@ type Kp:
   nv: Int = 0
   tys: Bool = false              # kp_new gives a copy its original's type in ty too
   lent: {Str: Bool} = {}         # the copies kp_lend made
+  noin: Bool = false             # (VU_KEEP_IN=off: x in w.names as written)
   nokey: Bool = false            # (VU_KEEP_KEYS=off: searches by key as written)
   edit: Bool = false             # rewriting (else only looking for what rules a field out)
   made: Int = 0
@@ -391,8 +396,44 @@ fn kp_written(st: Node) -> Node:
 fn kp_loopish(st: Node) -> Bool:
   return st.k == "each" or st.k == "range" or (st.k == "if" and st.op == "parmap")
 
+# x in w.names: x a variable, a field of one or a literal, so that it can be evaluated twice
+fn kp_in_shape(e: Node) -> Bool:
+  if e.k != "bin" or e.op != "in" or e.kids.len != 2: return false
+  let l = copy_node(e.kids[1])
+  if l.k != "field" or l.op != "" or l.kids.len != 1 or not kp_path(l.kids[0]): return false
+  let x = copy_node(e.kids[0])
+  return kp_path(x) or (x.k == "int" and not x.big) or (x.k == "str" and all_text(x))
+
+# The fields that e's own expressions (not the blocks in it) ask this of
+fn kp_ins(e: Node, var out: {Str: Bool}):
+  if e.k == "block": return
+  if kp_in_shape(e): out[e.kids[1].name] = true
+  for c in e.kids: kp_ins(c, &out)
+
+# "struct.field" of such an expression's list, "" if it isn't one of flds of Int or Str
+fn kp_in_key(k: Kp, e: Node) -> Str:
+  if k.noin or not kp_in_shape(e): return ""
+  let st = k.ty.get(e.kids[1].id, "")
+  let f = e.kids[1].name + ""
+  if not (st in k.flds) or not (f in k.flds[st]): return ""
+  let t = k.flds[st][f] + ""
+  return st + "." + f if t == "Int" or t == "Str" else ""
+
+# Each gets its place among the list's scans, noted in the node itself: g_bin reads it (kp_in_code).
+# Before the loops are copied, so that a loop's copies share what is kept.
+fn kp_in_sites(var k: Kp, var e: Node):
+  for i in 0..e.kids.len: kp_in_sites(&k, &e.kids[i])
+  let key = kp_in_key(k, e)
+  if key == "" or not (key in k.want) or key in k.bad or e.kids[1].name in k.bad: return
+  let site = k.sites.get(key, 0)
+  if site >= KP_SITES: return
+  k.sites[key] = site + 1
+  k.made += 1
+  e.names = ["$kpin", key, "{site}"]
+
 # The nodes whose types the first pass keeps: names in a scan's test and value
 fn kp_look(e: Node, var names: {Str: Bool}, var ids: {Int: Bool}):
+  if kp_in_shape(e): names[e.kids[1].name] = true
   if kp_loopish(e):
     let n = kp_written(e)
     if n.k == "each" or n.k == "range":
@@ -699,6 +740,7 @@ fn kp_whole(e: Node, name: Str) -> Bool:
   return false
 
 fn kp_scans(k: Kp, e: Node) -> Bool:
+  if not k.noin and kp_in_shape(e) and e.kids[1].name in k.names: return true
   if kp_loopish(e):
     let w = kp_written(e)
     if w.k == "each" or w.k == "range":
@@ -728,6 +770,14 @@ fn kp_inner(g: G, var k: Kp, var e: Node):
 fn kp_stmt(g: G, var k: Kp, own st0: Node, var out: [Node]):
   var st = st0
   let line = st.line
+  if not k.noin:
+    var ins: {Str: Bool} = {}
+    kp_ins(st, &ins)
+    if ins.len > 0:
+      var chg: [KpMut] = []
+      kp_muts(&k, st, &chg)
+      for m in chg:
+        if m.fld in ins: k.bad[m.fld] = true
   if st.k == "if" and st.op == "parmap":
     # (a loop with a parallel form beside it: a scan keeps both as what it falls back on; one that
     # changes a kept list keeps only the loop as written)
@@ -1180,6 +1230,7 @@ fn kp_rewrite(g: G, items0: [Node], own ty: {Int: Str}, names: {Str: Bool}, var 
   k.nid = low
   k.ty = ty
   k.nokey = g.kp_nokey
+  k.noin = g.kp_noin
   var items = kp_copies(items0)
   for it in items:
     if it.k == "fn": k.fns[it.name] = true
@@ -1240,7 +1291,9 @@ fn kp_rewrite(g: G, items0: [Node], own ty: {Int: Str}, names: {Str: Bool}, var 
   var out: [Node] = []
   for it in items:
     var c = copy_node(it)
-    if kp_item(it) and it.names.len == 0: kp_inner(g, &k, &c)
+    if kp_item(it) and it.names.len == 0:
+      kp_in_sites(&k, &c)
+      kp_inner(g, &k, &c)
     out.push(c)
   # (nothing may turn out to be ruled out only now: a store would go unmarked)
   swap(&k.ety, &ety)
@@ -1262,6 +1315,8 @@ fn kp_wants(g: G, var k: Kp, e: Node):
       if s.ok:
         let sn = kp_typed(g, k, s)
         if sn != "": k.want[sn + "." + s.fld] = true
+  let ik = kp_in_key(k, e)
+  if ik != "": k.want[ik] = true
   for c in e.kids: kp_wants(g, &k, c)
 
 # ---- the C
@@ -1313,6 +1368,19 @@ fn kp_hash(var g: G, e: Node) -> Str:
   if probe_type(&g, e) == "Int": return "vu_kp_hi(" + value(&g, e, "Int").code + ")"
   let b = bw_begin(&g, e, "")
   return "(uint64_t)" + bw_end(&g, e, b, "(int64_t)vu_kp_hs(&(" + b.code + "))", "Int").code
+
+# x in w.names (e, with its place in e.names) through what is kept, in C: decl makes lv the list and xv
+# x (an Int, or a pointer to a Str), scan is the plain test, which stands where nothing is kept yet
+fn kp_in_code(var g: G, e: Node, et: Str, decl: Str, lv: Str, xv: Str, scan: Str) -> Str:
+  if g.par_on or g.spec: return scan
+  let w = kp_word(&g, e.kids[1].kids[0], e.kids[1].name, e.line)
+  if w == "": return scan
+  let ns = g.kp_sites.get(e.names[1], 1)
+  let t = tmp(&g)
+  let f = "vu_kp_in_s" if et == "Str" else "vu_kp_in_i"
+  # (the plain test of Ints is vectorized: only a long list is worth more than that)
+  let least = min(g.kp_least, KP_KEYED) if et == "Str" else g.kp_least
+  return "({{ int " + t + " = ({{ " + decl + " " + lv + "->len >= {least} ? " + f + "(&" + w + ", " + e.names[2] + ", {ns}, " + lv + "->data, " + lv + "->len, " + xv + ") : -1; }}); " + t + " < 0 ? " + scan + " : " + t + " != 0; }})"
 
 fn kp_local(var g: G, name: Str, line: Int) -> Str:
   let c = tmp(&g)

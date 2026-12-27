@@ -248,6 +248,31 @@ static inline void vu_kp_keyed(int64_t w, int site, int64_t b) {
     if (s->some[b >> 6] & m) s->redo++;
     s->some[b >> 6] |= m;
 }
+/* x in xs for a list in a struct's field: 1, 0, or -1 where nothing is kept (the plain test then) */
+#define VU_KP_IN(NAME, T, X, HASH, SAME) \
+static __attribute__((noinline)) int NAME(int64_t *word, int site, int sites, const T *d, int64_t n, X x) { \
+    uint32_t ep = 0; \
+    if (!vu_kp_begin(word, site, sites, 2, n, n, 0, 0, 0, &ep)) return -1; \
+    const uint64_t h = HASH; \
+    const int64_t w = *word, end = n >> 6; \
+    for (int64_t b = vu_kp_seek(w, site, ep, h, 0, end); b < end; b = vu_kp_seek(w, site, ep, h, b + 1, end)) { \
+        const T *p = d + (b << 6); \
+        if (vu_kp_dirty(w, site, ep, b)) { \
+            vu_kp_unkey(w, site, b); \
+            for (int i = 0; i < 64; i++) vu_kp_key(w, site, b, vu_kp_h_##T(p + i)); \
+            vu_kp_keyed(w, site, b); \
+        } \
+        for (int i = 0; i < 64; i++) if (SAME(p + i)) return 1; \
+    } \
+    for (const T *p = d + (end << 6); p < d + n; p++) if (SAME(p)) return 1; \
+    return 0; \
+}
+static inline uint64_t vu_kp_h_int64_t(const int64_t *p) { return vu_kp_hi(*p); }
+static inline uint64_t vu_kp_h_vu_str(const vu_str *p) { return vu_kp_hs(p); }
+#define VU_KP_SAME_I(p) (*(p) == x)
+#define VU_KP_SAME_S(p) vu_str_eq(p, x)
+VU_KP_IN(vu_kp_in_i, int64_t, int64_t, vu_kp_hi(x), VU_KP_SAME_I)
+VU_KP_IN(vu_kp_in_s, vu_str, const vu_str *, vu_kp_hs(x), VU_KP_SAME_S)
 /* The first marked block from b on, or end */
 static int64_t vu_kp_stale(int64_t w, int site, int64_t b, int64_t end) {
     vu_kp_site *s = &VU_KP(w)->s[site];

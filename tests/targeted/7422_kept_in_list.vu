@@ -1,0 +1,51 @@
+# attack: x in s.names on lists of Str and Int in structs, through what is kept: a set kept as a list that grows, elements replaced, the end cut off, a literal key, a key in the same struct, and a statement that changes the list it asks
+# expect: output 876645557 4002 3602
+type Seen:
+  names: [Str] = []
+  ids: [Int] = []
+  last: Str = ""
+
+type Walk:
+  seen: Seen = Seen()
+  todo: [Str] = []
+
+type Same:
+  names: [Str] = []
+
+fn note(var s: Seen, name: Str, id: Int) -> Bool:
+  if name in s.names or id in s.ids: return false
+  s.names.push(name)
+  s.ids.push(id)
+  return true
+
+fn missing(s: Seen, names: [Str]) -> Int:
+  var n = 0
+  for x in names:
+    if not (x in s.names): n += 1
+  return n
+
+# (changes the list in the statement that asks)
+fn put(var xs: [Str], x: Str) -> Bool:
+  xs.push(x)
+  return true
+
+fn odd(var s: Same, x: Str) -> Bool:
+  return put(&s.names, x) and x in s.names
+
+fn main():
+  var w = Walk()
+  var same = Same()
+  for i in 0..600: same.names.push("s{i}")
+  var h = 0
+  for step in 0..5000:
+    let k = step * 7919 % 4001
+    if note(&w.seen, "name {k}", k * 3): h += 1
+    w.seen.last = "name {(k + 1) % 4100}"
+    if w.seen.last in w.seen.names: h = (h * 31 + step) % 1000000007
+    if 3000 in w.seen.ids: h = (h * 7 + 1) % 1000000007
+    if step % 9 == 0: h = (h * 31 + missing(w.seen, ["name {step % 4200}", "name 17", "nobody"])) % 1000000007
+    if step % 500 == 499:
+      w.seen.names[step % w.seen.names.len] = "name {4000 + step}"
+      w.seen.ids.truncate(w.seen.ids.len - 40)
+    if step % 40 == 3 and odd(&same, "t{step}"): h = (h * 3 + same.names.len) % 1000000007
+  print("{h} {w.seen.names.len} {w.seen.ids.len}")

@@ -2478,6 +2478,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       # (Bytes and Bools, one byte each: memchr, vu_has_u8)
       if et == "Byte" or et == "Bool":
         scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " vu_has_u8(" + lv + "->data, " + lv + "->len, (uint8_t)" + xv + "); }})"
+      if e.names.len == 3 and e.names[0] == "$kpin" and (et == "Int" or et == "Str") and bm.p.ok and not bm.p.ro:
+        let decl = "const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl
+        scan = kp_in_code(&g, e, et, decl, lv, xv, scan)
       # (a list the loop being generated searches and doesn't change: through its index, lix_loop)
       let lx = lix_of(g, e.kids[1])
       if lx != "" and tkind(g, et) != "struct":

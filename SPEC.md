@@ -2414,7 +2414,8 @@ fn find(b: Book, name: Str) -> Int:
 
 It is a loop as above, or with a counter (`for i, r in ...`), whose test compares an Int or Str of the
 element with a variable, or a field of a struct in one, by `==`. After an `and` the test may say
-anything, a call too. The answer is the loop's own: the first match is still the first. A sum over one key's elements
+anything, a call too. The answer is the loop's own: the first match is still the first. `x in s.names`, where `names` is a list of
+Str (or, from 2,048 elements, of Int) in a struct, is such a search as well. A sum over one key's elements
 (`if l.order == order: t += l.amount`) keeps the sum while the key stays the same, and searches by
 key when it is another each time. Lists of 256
 elements or more, 2 to 4 bytes an element and at least 8 KB; `VU_KEEP_KEYS=off` turns only these off. For a key you
