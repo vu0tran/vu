@@ -1,0 +1,13 @@
+# attack: negative defaults and 64-bit literal shifts keep signed, logical and masked semantics
+# expect: output -1 -4611686018427387904 25769803776000 -9223372036854775808 0 -1 1 0 1099511627776 1
+type Defaults:
+  status: Int = -1
+  base: Int = -4611686018427387904
+  tag: Int = 6000 << 32
+
+fn shifts(x: Int, n: Int, bit: Int = 1 << 40) -> Str:
+  let d = Defaults()
+  return "{d.status} {d.base} {d.tag} {1 << 63} {1 >> 41} {x >> 63} {x >>> 63} {1 >> (n & 63)} {bit} {1 << 0}"
+
+fn main():
+  print(shifts(-8, 39))

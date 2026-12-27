@@ -79,3 +79,11 @@ Explicit `--pgo` and `--memo-train` training runs can repeat side effects.
 Debugging, sanitizers and target overrides remain explicit.
 `VU_SYSLIBS=1` binds to implementation details of macOS and can make
 a binary fail on another OS release, so portable builds keep libSystem.
+
+`survey.py` times 49 whole programs with several Vu compilers and Rust, taking turns; `idioms.py` times everyday
+patterns written the obvious way and tuned by hand, which shows what the compiler could still do itself:
+
+```
+python3 bench/automatic/survey.py /tmp/survey 9 main=../vu-main new=.
+python3 bench/automatic/idioms.py main=../vu-main/vu new=./vu
+```

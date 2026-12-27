@@ -1,0 +1,18 @@
+# attack: a pure helper with an inner loop keeps the ordinary parallel producer
+# expect: output 105351336
+type Row:
+  k, v: Int
+
+fn make(i: Int) -> Row:
+  var x = i
+  for j in 0..17: x = (x * 19 + j) % 3011
+  return Row(i % 997, x)
+
+fn main():
+  var rows: [Row] = []
+  for i in 0..70005: rows.push(make(i))
+  var sums: {Int: Int} = {}
+  for r in rows: sums[r.k] = sums.get(r.k, 0) + r.v
+  var chk = 0
+  for k, v in sums: chk += v
+  print("{chk}")

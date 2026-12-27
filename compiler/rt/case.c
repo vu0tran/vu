@@ -946,29 +946,38 @@ static vu_str vu_case(const vu_str *s, bool upper) {
     return r;
 }
 
-/* The receiver is a temporary. Only positive capacity owns writable bytes.
-   ASCII mapping preserves offsets, so a Unicode suffix can still be passed
-   intact to the general case mapper (including expansions and invalid UTF-8). */
+/* Only positive capacity owns writable bytes. Keep mapping in place
+   across non-ASCII text as long as each mapping preserves the byte
+   count. The first change in width hands the untouched suffix to the
+   general mapper. Malformed sequences point back into the input. */
 static vu_str vu_case_take(vu_str s, bool upper) {
     if (s.cap <= 0) return vu_case(&s, upper);
     int64_t i = 0;
     uint8_t from = upper ? 'a' : 'A';
-    for (; s.len-i >= 16; i += 16) {
-        vu_b16 v = vu_b16_load(s.data+i);
-        if (!vu_b16_all((vu_b16)(v < vu_b16_splat(128)))) break;
-        vu_b16 letters = (vu_b16)((vu_b16)(v - vu_b16_splat(from)) < vu_b16_splat(26));
-        v ^= letters & vu_b16_splat(32);
-        memcpy(s.data+i, &v, 16);
-    }
-    for (; i < s.len && s.data[i] < 128; i++) {
-        if ((uint8_t)(s.data[i] - from) < 26) s.data[i] ^= 32;
-    }
-    if (i < s.len) {
-        vu_str tail = {s.data+i, s.len-i, -1};
-        vu_str mapped = vu_case(&tail, upper);
-        s.len = i;
-        vu_str_cat_bytes(&s, mapped.data, mapped.len);
-        drop_Str(&mapped);
+    while (i < s.len) {
+        for (; s.len - i >= 16; i += 16) {
+            vu_b16 v = vu_b16_load(s.data + i);
+            if (!vu_b16_all((vu_b16)(v < vu_b16_splat(128)))) break;
+            vu_b16 letters = (vu_b16)((vu_b16)(v - vu_b16_splat(from)) < vu_b16_splat(26));
+            v ^= letters & vu_b16_splat(32);
+            memcpy(s.data + i, &v, 16);
+        }
+        for (; i < s.len && s.data[i] < 128; ++i) {
+            if ((uint8_t)(s.data[i] - from) < 26) s.data[i] ^= 32;
+        }
+        if (i == s.len) break;
+        size_t used, len;
+        const uint8_t *mapped = vu_case_char(s.data + i, (size_t)(s.len - i), upper, &used, &len);
+        if (len != used) {
+            vu_str tail = {s.data + i, s.len - i, -1};
+            vu_str rest = vu_case(&tail, upper);
+            s.len = i;
+            vu_str_cat_bytes(&s, rest.data, rest.len);
+            drop_Str(&rest);
+            break;
+        }
+        if (mapped != s.data + i) memcpy(s.data + i, mapped, len);
+        i += (int64_t)used;
     }
     return s;
 }
@@ -1005,4 +1014,64 @@ static inline bool vu_case_eq_lit(const vu_str *s, bool upper, const char *lit, 
         }
     }
     return i == s->len && j == n;
+}
+
+/* A variable comparison target can contain embedded NULs. Only map
+   the operand for which the source actually requested case conversion. */
+static inline bool vu_case_equal(const vu_str *s, bool upper, const vu_str *other) {
+    return vu_case_eq_lit(s, upper, (const char *)other->data, other->len);
+}
+
+/* A mapping may expand a code point or pass an invalid byte through.
+   Read each mapped span once. Its storage is the input, a case table
+   or the cursor's own ASCII byte. */
+typedef struct {
+    int64_t pos;
+    size_t len;
+    const uint8_t *bytes;
+    uint8_t ascii;
+} vu_case_it;
+static inline void vu_case_next(vu_case_it *it, const vu_str *s, bool upper) {
+    if (it->len || it->pos >= s->len) return;
+    uint8_t ch = s->data[it->pos];
+    if (ch < 128) {
+        if ((uint8_t)(ch - (upper ? 'a' : 'A')) < 26) ch ^= 32;
+        it->ascii = ch;
+        it->bytes = &it->ascii;
+        it->len = 1;
+        it->pos++;
+    } else {
+        size_t used;
+        it->bytes = vu_case_char(s->data + it->pos, (size_t)(s->len - it->pos), upper, &used, &it->len);
+        it->pos += (int64_t)used;
+    }
+}
+static inline bool vu_case_pair(const vu_str *a, bool up, const vu_str *b, bool up2) {
+    int64_t i = 0, n = a->len < b->len ? a->len : b->len;
+    uint8_t from = up ? 'a' : 'A', other = up2 ? 'a' : 'A';
+    for (; n - i >= 8; i += 8) {
+        uint64_t x, y;
+        memcpy(&x, a->data + i, 8);
+        memcpy(&y, b->data + i, 8);
+        if ((x | y) & UINT64_C(0x8080808080808080)) break;
+        if (vu_case_ascii8(x, from) != vu_case_ascii8(y, other)) return false;
+    }
+    for (; i < n; i++) {
+        uint8_t x = a->data[i], y = b->data[i];
+        if ((x | y) >= 128) break;
+        if ((uint8_t)(x - from) < 26) x ^= 32;
+        if ((uint8_t)(y - other) < 26) y ^= 32;
+        if (x != y) return false;
+    }
+    if (i == n) return a->len == b->len;
+    vu_case_it x = {.pos=i}, y = {.pos=i};
+    for (;;) {
+        vu_case_next(&x, a, up);
+        vu_case_next(&y, b, up2);
+        if (!x.len || !y.len) return x.len == y.len;
+        size_t count = x.len < y.len ? x.len : y.len;
+        if (memcmp(x.bytes, y.bytes, count)) return false;
+        x.len -= count; x.bytes += count;
+        y.len -= count; y.bytes += count;
+    }
 }

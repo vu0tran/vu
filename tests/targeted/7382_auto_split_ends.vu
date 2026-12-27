@@ -1,0 +1,40 @@
+# attack: splits read by count, first and last piece, or a bounded start, whose text changes while they live, in functions and pool loops, at stack limits
+# expect: output c-a-b/b/cchbnged;3 3 c|a 3 1;one a/b/c;cb;a;[a];--chbnged;1 1 | 1 1;one ;;[a];--/chbnged;2 2 | 2 1;one /;;[a];x-x-xchbnged;1 1 x|x 1 1;one x;x;[a];--//chbnged;3 3 | 3 1;one //;;;[a];-abc-bbc/chbnged;2 2 |abc 2 2;one abc/;abc;[a];abc--/bbcchbnged;2 2 abc| 2 2;one /abc;;[a];1234567890123456789012345678901234567890-0123456789012345678901234567890-0123456789012345678901234567890/zz/1234567890123456789012345678901234567890chbnged;3 3 1234567890123456789012345678901234567890|0123456789012345678901234567890 3 1;one 0123456789012345678901234567890/zz/1234567890123456789012345678901234567890;1234567890123456789012345678901234567890zz;0123456789012345678901234567890;[a];332269
+fn last(s: Str) -> Str:
+  let p = s.split("/")
+  return p[p.len - 1] + "|" + p[0]
+fn count(s: Str, sep: Str) -> Int:
+  let p = s.split(sep)
+  return p.len
+fn main():
+  var out: [Str] = []
+  for w in ["a/b/c", "", "/", "x", "//", "abc/", "/abc", "0123456789012345678901234567890/zz/1234567890123456789012345678901234567890"]:
+    var s = w + ""
+    let p = s.split("/")
+    s += "changed"
+    s = s.replace("a", "b")
+    out.push(p[p.len - 1] + "-" + p[0] + "-" + s)
+    let q = s.split("/")
+    let k = q.len
+    s = ""
+    out.push("{k} {q.len} {last(w)} {count(w, "/")} {count(w, "ab")}")
+    let r = w.split(",")
+    if r.len == 1: out.push("one {r[0]}")
+    let u = w.split("/")
+    if u.len >= 3: out.push(u[2] + u[1])
+    let keep = u[0] + ""
+    out.push(keep)
+    let aa = "{w}aaa".split("aa")
+    out.push("[{aa[aa.len - 1]}]")
+  var t = 0
+  for i in 0..20000:
+    let line = "{i % 977} {i} x{i % 13}"
+    let p = line.split(" ")
+    t += p[p.len - 1].len * 3 + p[0].len
+    let c = line.split("1")
+    t += c.len
+    let v = line.split()
+    if v.len < 3: t += 1000
+    t += v[1].len
+  out.push("{t}")
+  print(";".join(out))

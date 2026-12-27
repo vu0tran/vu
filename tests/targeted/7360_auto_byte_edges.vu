@@ -1,0 +1,28 @@
+# attack: keep effects on both sides of a constant byte comparison, including an endpoint through a parameter
+# expect: output 8 51 72
+fn touch(var calls: Int) -> Byte:
+  calls += 1
+  return byte(calls)
+
+fn inside(c: Byte, stop: Byte) -> Bool:
+  if c > stop: return false
+  return c > 42
+
+fn prefix(s: Str) -> Int:
+  for i in 0..s.len:
+    if not inside(s[i], 255): return i
+  return s.len
+
+fn main():
+  var calls = 0
+  var bits = 0
+  if touch(&calls) >= 0: bits += 1
+  if touch(&calls) <= 255: bits += 2
+  if touch(&calls) > 255: bits += 4
+  if touch(&calls) < 0: bits += 8
+  if 0 <= touch(&calls): bits += 16
+  if 255 >= touch(&calls): bits += 32
+  if 255 < touch(&calls): bits += 64
+  if 0 > touch(&calls): bits += 128
+  let s = str(['x'] * 72) + "!" + str(['v'] * 11)
+  print("{calls} {bits} {prefix(s)}")

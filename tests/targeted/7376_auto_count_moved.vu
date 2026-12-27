@@ -1,0 +1,8 @@
+# attack: the set size optimization must not read the moved-from list
+# expect: reject 'xs' was moved
+fn main():
+  let xs = [1, 2, 3]
+  var seen: {Int: Bool} = {}
+  let ys = xs
+  for x in xs: seen[x] = true
+  print("{seen.len} {ys.len}")

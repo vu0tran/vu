@@ -1,0 +1,9 @@
+# attack: an unused branch that would read one field does not defer an invalid separator
+# expect: panic split() separator can't be empty
+fn field(s: Str, sep: Str, yes: Bool) -> Str:
+  let pieces = s.split(sep)
+  if yes: return pieces[0]
+  return "safe"
+
+fn main():
+  print(field("line", "", false))
