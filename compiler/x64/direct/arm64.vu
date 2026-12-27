@@ -145,7 +145,7 @@ fn entry(var l: L, to: Str):
 fn immediate(var l: L, r: Str, s: Str):
   let v = s[1..s.len] + ""
   if is_num(v): constant(&l, r, num(v))
-  else: symbol(&l, r, "dxmain" if v == "Vmain" else v)
+  else: symbol(&l, r, "dxmain" if v == "Vmain" or v == "Vdxmain" else v)
 
 type Mem:
   sym, base, index: Str
@@ -1134,9 +1134,9 @@ fn main(fs: Fs) throws:
   l.mac = words.len == 2
   # (macOS's assembler wants a name of its own at the start of a section its local labels are in)
   if l.mac: l.out.push(".data\n.balign 16\ndxdata: .quad 0,0\n")
-  # (C calls Vmain and takes its result from x0)
+  # (C calls Vmain and takes its result from x0. Vdxmain: one that can fail)
   l.out.push(".text\ndxmain:\n")
-  entry(&l, "Vmain")
+  entry(&l, "Vdxmain" if src.find("\nVdxmain:") >= 0 else "Vmain")
   let lines = src.split("\n")
   for i in 0..lines.len:
     l.next = lines[i + 1] + "" if i + 1 < lines.len else ""
