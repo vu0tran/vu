@@ -4883,7 +4883,11 @@ fn stmt1(g:Info,var b:B,e:N):
   elif k=="fanout":
     let does=argval(g,&b,e.c[0])
     let turns=argval(g,&b,e.c[1])
-    call(&b,"vu_par_run_auto",["$Vdxturns",does,turns,"$0"])
+    # (16 pieces for each thread, as in C)
+    call(&b,"vu_par_threads",[])
+    b.code+=" mov %eax,%ecx\n shl $4,%rcx\n mov {turns},%rax\n cqto\n idiv %rcx\n add $1,%rax\n"
+    let piece=save(&b)
+    call(&b,"vu_par_run_auto_ck",["$Vdxturns",does,turns,piece,"$0"])
     # (what it wrote may be anything known here)
     kill_all(g,&b,e.c[0].c[1])
   elif k=="rewind":
@@ -5463,7 +5467,10 @@ fn prelude(arm:Bool,mac:Bool,variants:Int):
   print(" cmpq $0,%fs:dxdepth@tpoff")
   print(" jne 9f")
   print(" mov %rdx,%rsi")
-  print(" jmp __real_realloc")
+  print(" sub $8,%rsp")
+  print(" call __real_realloc")
+  print(" add $8,%rsp")
+  print(" ret")
   print("9:")
   print(" xor %eax,%eax")
   print(" ret")
@@ -8089,7 +8096,7 @@ fn replaced_whole(e:N,name:Str)->Bool:
 # What a list made only to look into is needed for: t.split(",")[2].len, f(x).len, f(x)[0] + 1. The list is a
 # variable of its own, which goes at once.
 fn looked_into(g:Info,var e:N,var id:Int):
-  if (e.k!="field" and e.k!="index") or not one_word(e.t): return
+  if (e.k!="field" and e.k!="index") or e.c.len==0 or not one_word(e.t): return
   var b=copy_path(e.c[0])
   while b.k=="field" or b.k=="index": b=copy_path(b.c[0])
   if b.k!="call" or not fresh(g,b): return
@@ -8121,6 +8128,7 @@ fn piece_of(var e:N)->[N]:
   return [copy_path(s),copy_path(sep),copy_path(e.c[1])]
 
 fn one_piece(var e:N):
+  if e.c.len==0: return
   # s[a..b] == "text": compared where it is
   if e.k=="bin" and (e.o=="==" or e.o=="!=") and istext(e.c[1]) and e.c[0].k=="slice" and e.c[0].c.len==3:
     let c=copy_path(e.c[0])

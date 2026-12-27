@@ -190,7 +190,7 @@ fn dxentry(p,key0,strings,put: Int) -> Int:
         let same = dxregrow(a,dxload(p,2)*32,cap*32)
         if same != 0: a = same
         else:
-          a = dxraw(cap*32)
+          a = dxnew(cap*4)
           dxcopy(a,dxload(p,0),n*4)
           dxfree(dxload(p,0),dxload(p,2)*32)
         dxstore(p,0,a)
