@@ -1,0 +1,64 @@
+# attack: a list whose scans are kept between calls, stored into through an index that the value of the same statement changes: the scan must see the element that was written
+# expect: output 0 6435 20469402
+type It:
+  id: Int
+  on: Bool = false
+  n: Int = 0
+  s: Str = ""
+type W:
+  items: [It] = []
+  ns: [Int] = []
+fn scan(w: W) -> Int:
+  var t = 0
+  for e in w.items:
+    if e.on: t += e.id
+  return t
+fn total(w: W) -> Int:
+  var t = 0
+  for x in w.ns: t += x
+  return t
+fn jump(var i: Int) -> Int:
+  i += 640
+  return 7
+fn on(var i: Int) -> Bool:
+  i += 640
+  return true
+fn next(var i: Int) -> Int:
+  i += 640
+  return i
+fn slow(w: W) -> Int:
+  var t = 0
+  var k = 0
+  while k < w.items.len:
+    if w.items[k].on: t += w.items[k].id
+    k += 1
+  return t
+fn slowt(w: W) -> Int:
+  var t = 0
+  var k = 0
+  while k < w.ns.len:
+    t += w.ns[k]
+    k += 1
+  return t
+fn main():
+  var w = W()
+  for k in 0..6400:
+    w.items.push(It(k))
+    w.ns.push(k)
+  var i = 0
+  for r in 0..60: i += scan(w) + total(w) * 0
+  var bad = 0
+  for r in 0..9:
+    i = r + 64
+    w.items[i].on = on(&i)
+    if scan(w) != slow(w): bad += 1
+    i = r + 128
+    w.ns[i] += jump(&i)
+    if total(w) != slowt(w): bad += 100
+    i = r + 192
+    w.ns[i] = jump(&i)
+    if total(w) != slowt(w): bad += 10000
+    i = r + 256
+    w.items[i] = It(jump(&i), true)
+    if scan(w) != slow(w): bad += 1000000
+  print("{bad} {scan(w)} {total(w)}")

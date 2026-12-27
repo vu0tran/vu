@@ -1,0 +1,45 @@
+# attack: an index that is another number each time it runs (from a channel): the place read is the place written
+# expect: output azza text of more than sixteen bytes1! b,c 3,2,1 m|b7-wwawaz eq7,d 4,5,6 m,y|2 wwawaz|8
+type R:
+  s: Str
+  ws: [Str]
+  rs: [Int]
+  st: Set[Str]
+
+fn nx(c: Chan[Int]) -> Int: return c.recv() else 0
+
+fn show(r: R) -> Str:
+  var out = r.s + " " + ",".join(r.ws) + " "
+  for i, x in r.rs: out += "{x}" if i == 0 else ",{x}"
+  out += " "
+  var first = true
+  for x in r.st:
+    out += x if first else "," + x
+    first = false
+  return out
+
+fn main():
+  let c: Chan[Int] = chan(99)
+  for i in [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1]: c.send(i)
+  c.close()
+  var xs = [R("a", ["c", "b"], [3, 1, 2], {"k", "m"}), R("b", ["e", "d"], [6, 5, 4], {"m", "n"})]
+  let n = 7
+  let w = "w"
+  xs[nx(c)].s += "zz"
+  xs[nx(c)].s += "{n}-{w}"
+  xs[nx(c)].s += w + "a" + w
+  xs[nx(c)].s += "a text of more than sixteen bytes"
+  xs[nx(c)].s += "{nx(c)}!"
+  xs[nx(c)].s += xs[nx(c)].s[0..2]
+  xs[nx(c)].rs.sort()
+  xs[nx(c)].ws.sort()
+  xs[nx(c)].ws[nx(c)] += "q{n}"
+  xs[nx(c)].st &= {"m", "z"}
+  xs[nx(c)].st ^= {"n", "y"}
+  xs[nx(c)].rs.sort(key: fn(v) => -v)
+  let parts = xs[nx(c)].s.split("-")
+  var left = 0
+  while true:
+    let x = c.recv() else break
+    left += 1 if x < 9 else 0
+  print("{show(xs[0])}|{show(xs[1])}|{parts.len} {parts[parts.len - 1]}|{left}")

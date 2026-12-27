@@ -1,0 +1,138 @@
+# attack: an index that prints, in every statement that writes its place more than once in C (text appended in pieces, sorts, sets, split, take_str): run once each, the value's before the place's
+# expect: output A BA A AB AB A A A A A A A A A AB AB AB A A BA A A A A A A A A AB AB A A AB AB A BA A BA BA BA BCA A A A A A A BA A BA .
+type In:
+  c: Int
+  t: Str
+  ys: [Int]
+
+type R:
+  s: Str
+  n: Int
+  rs: [Int]
+  ws: [Str]
+  b: [In]
+  mi: {Int: Str}
+  st: Set[Str]
+  q: In
+  fl: [Float]
+  bs: [Byte]
+  g: [[Int]]
+
+fn at(name: Str) -> Int:
+  write(name)
+  return 0
+
+fn inn() -> In: return In(1, "t", [3, 1, 2])
+fn mk() -> R: return R("a,b", 1, [3, 1, 2], ["b", "a"], [inn(), inn()], {0: "z"}, {"k"}, inn(), [2.0, 1.0], [byte(66), byte(65)], [[2, 1], [1]])
+
+fn main():
+  var xs = [mk(), mk()]
+  var ws = ["b", "a"]
+  var gs = [[2, 1], [1]]
+  var mr = {"k": mk()}
+  let k = 7
+  let w = "w"
+  var n = 0
+  xs[at("A")].s += "z"
+  write(" ")
+  xs[at("A")].s += "{at("B")}"
+  write(" ")
+  xs[at("A")].q.t += "z"
+  write(" ")
+  xs[at("A")].b[at("B")].t += "z"
+  write(" ")
+  xs[at("A")].b[at("B")].ys.sort()
+  write(" ")
+  xs[at("A")].rs.sort()
+  write(" ")
+  xs[at("A")].rs.sort(key: fn(v) => -v)
+  write(" ")
+  xs[at("A")].rs.sort(reverse: true)
+  write(" ")
+  xs[at("A")].rs.sort(by: fn(a, b) => a < b)
+  write(" ")
+  xs[at("A")].ws.sort()
+  write(" ")
+  xs[at("A")].ws.sort(key: fn(v) => v.len)
+  write(" ")
+  xs[at("A")].fl.sort()
+  write(" ")
+  xs[at("A")].bs.sort()
+  write(" ")
+  xs[at("A")].b.sort(key: fn(v) => v.c)
+  write(" ")
+  xs[at("A")].ws[at("B")] += "z"
+  write(" ")
+  xs[at("A")].g[at("B")].sort()
+  write(" ")
+  xs[at("A")].mi[at("B")] += "z"
+  write(" ")
+  xs[at("A")].st &= {"k", "j"}
+  write(" ")
+  xs[at("A")].st ^= {"j"}
+  write(" ")
+  xs[at("A")].st |= xs[at("B")].st
+  write(" ")
+  ws[at("A")] += "z"
+  write(" ")
+  gs[at("A")].sort()
+  write(" ")
+  let v22 = xs[at("A")].s.split(",")
+  write(" ")
+  let k23 = "k"
+  mr[k23].b[at("A")].t += "z"
+  write(" ")
+  let k24 = "k"
+  mr[k24].b[at("A")].ys.sort()
+  write(" ")
+  xs[at("A")].s += w + "a" + w
+  write(" ")
+  xs[at("A")].s += "a{k}b{w}"
+  write(" ")
+  xs[at("A")].s += "{k}"
+  write(" ")
+  xs[at("A")].b[at("B")].t += "{k}{w}"
+  write(" ")
+  xs[at("A")].ws[at("B")] += "{k}{w}"
+  write(" ")
+  let v30 = xs[at("A")].bs.take_str()
+  write(" ")
+  xs[at("A")].s += w[0..1]
+  write(" ")
+  xs[at("A")].rs.truncate(at("B") + 2)
+  write(" ")
+  xs[at("A")].st.add("{at("B")}")
+  write(" ")
+  xs[at("A")].bs.write("ab")
+  write(" ")
+  xs[at("A")].bs.write(xs[at("B")].s)
+  write(" ")
+  xs[at("A")].bs.write_le(1, 2)
+  write(" ")
+  xs[at("A")].bs.write_be(at("B"), 2)
+  write(" ")
+  xs[at("A")].st &= xs[at("B")].st
+  write(" ")
+  xs[at("A")].st -= xs[at("B")].st
+  write(" ")
+  xs[at("A")].s += "{at("B")}{at("C")}"
+  write(" ")
+  xs[at("A")].rs.sift_up(1, by: fn(a, b) => a < b)
+  write(" ")
+  xs[at("A")].rs.sift_down(0, by: fn(a, b) => a < b)
+  write(" ")
+  for y in xs[at("A")].s.split(","): n += y.len
+  write(" ")
+  for i, y in xs[at("A")].s.split(): n += y.len + i
+  write(" ")
+  for y in xs[at("A")].s.chars(): n += y.len
+  write(" ")
+  for y in xs[at("A")].s.codes(): n += y
+  write(" ")
+  xs[at("A")].s += xs[at("B")].s
+  write(" ")
+  xs[at("A")].n += 1
+  write(" ")
+  xs[at("A")].rs.push(at("B"))
+  write(" ")
+  write(".")
