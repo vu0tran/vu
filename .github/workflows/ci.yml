@@ -8,17 +8,20 @@
 #   mcp       the MCP filesystem, time, SQLite and git servers against their references
 #   fetch     the MCP fetch server against its reference (Linux)
 #   split     split builds against whole ones (not on Linux ARM64, nor services: same code paths as x86-64;
-#             on macOS, only on pushes to main)
+#             on macOS, once a day, as services there)
 # Built binaries are kept between runs (VU_CACHE, keyed by everything a binary is made from), so a test
 # whose C didn't change isn't compiled again. The full gate (tests/gate.sh) stays a local run.
 name: ci
 concurrency:
-  group: ci-${{ github.ref }}
+  # (the daily run in a group of its own: a merge that waits would take its place)
+  group: ci-${{ github.ref }}${{ github.event_name == 'schedule' && '-daily' || '' }}
   # (the next merge waits for this run, and of several that wait GitHub keeps the newest)
   cancel-in-progress: false
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '23 10 * * *'   # (once a day: macOS's split builds and services, below)
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,19 +32,17 @@ jobs:
       fail-fast: false
       # (nobody waits for this run: it leaves runners, two of the 5 for macOS among them, to pull requests)
       max-parallel: 3
+      # A merge: on Linux ARM64 what can differ by CPU (the split builds and the services against PostgreSQL are
+      # the same code paths as on x86-64); on macOS core (with the one mcp check it has) and the targeted tests.
+      # Once a day: macOS's split builds and services, the slowest there and mostly what Linux checks.
+      # By hand: both.
       matrix:
-        os: [ubuntu-24.04-arm, macos-15]
-        group: [core, services, mcp, fetch, split, targeted1, targeted2, targeted3, targeted4, split2, split3]
-        exclude:
-          # Linux ARM64 runs what can differ by CPU; the split builds and the backend services against
-          # PostgreSQL are the same code paths as on Linux x86-64
-          - {os: ubuntu-24.04-arm, group: split}
-          - {os: ubuntu-24.04-arm, group: split2}
-          - {os: ubuntu-24.04-arm, group: split3}
-          - {os: ubuntu-24.04-arm, group: services}
-          # macOS: core runs the one mcp check it has
-          - {os: macos-15, group: fetch}
-          - {os: macos-15, group: mcp}
+        include: >-
+          ${{ fromJSON(github.event_name == 'schedule'
+          && '[{"os":"macos-15","group":"split"},{"os":"macos-15","group":"split2"},{"os":"macos-15","group":"split3"},{"os":"macos-15","group":"services"}]'
+          || github.event_name == 'push'
+          && '[{"os":"ubuntu-24.04-arm","group":"core"},{"os":"ubuntu-24.04-arm","group":"mcp"},{"os":"ubuntu-24.04-arm","group":"fetch"},{"os":"ubuntu-24.04-arm","group":"targeted1"},{"os":"ubuntu-24.04-arm","group":"targeted2"},{"os":"ubuntu-24.04-arm","group":"targeted3"},{"os":"ubuntu-24.04-arm","group":"targeted4"},{"os":"macos-15","group":"core"},{"os":"macos-15","group":"targeted1"},{"os":"macos-15","group":"targeted2"},{"os":"macos-15","group":"targeted3"},{"os":"macos-15","group":"targeted4"}]'
+          || '[{"os":"ubuntu-24.04-arm","group":"core"},{"os":"ubuntu-24.04-arm","group":"mcp"},{"os":"ubuntu-24.04-arm","group":"fetch"},{"os":"ubuntu-24.04-arm","group":"targeted1"},{"os":"ubuntu-24.04-arm","group":"targeted2"},{"os":"ubuntu-24.04-arm","group":"targeted3"},{"os":"ubuntu-24.04-arm","group":"targeted4"},{"os":"macos-15","group":"core"},{"os":"macos-15","group":"targeted1"},{"os":"macos-15","group":"targeted2"},{"os":"macos-15","group":"targeted3"},{"os":"macos-15","group":"targeted4"},{"os":"macos-15","group":"split"},{"os":"macos-15","group":"split2"},{"os":"macos-15","group":"split3"},{"os":"macos-15","group":"services"}]') }}
     # (the longest group takes 15 minutes; a stuck macOS one held its runner for 99, and the limit was 360)
     timeout-minutes: 60
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && (vars.CI_RUNNER_LINUX_X64 || 'ubuntu-24.04') || matrix.os == 'ubuntu-24.04-arm' && (vars.CI_RUNNER_LINUX_ARM || 'ubuntu-24.04-arm') || matrix.os == 'macos-15' && (vars.CI_RUNNER_MACOS || 'macos-15') || matrix.os }}
