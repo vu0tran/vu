@@ -1,0 +1,45 @@
+# attack: extern calls in a loop whose general version the compiler moves into a function of its own, in a program that also has a par loop
+# expect: output 7 50 http:1 402
+extern "../glue/t.c":
+  fn echo(ffi: Ffi, s: Str) -> Str
+  fn str_len(ffi: Ffi, s: Str) -> Int
+
+type Tab:
+  url: Str
+  id: Int
+
+type Desk:
+  names: {Int: Str} = {}
+
+fn web(url: Str) -> Bool:
+  return url.startswith("http")
+
+fn origin(url: Str) -> Str:
+  let end = url.find("/")
+  if end < 0: return ""
+  return url[0..end].lower()
+
+fn seat(ffi: Ffi, var d: Desk, tabs: [Tab]) -> Int:
+  var now: {Int: Str} = {}
+  var shown: [Str] = []
+  for t in tabs:
+    if web(t.url):
+      let site = echo(ffi, origin(t.url))
+      now[t.id] = site + ""
+      if site not in shown: shown.push(site)
+  d.names = now
+  return shown.len
+
+fn lens(tabs: [Tab], i: Int) -> Int:
+  var s = i
+  for t in tabs: s += t.url.len
+  return s
+
+fn main(ffi: Ffi):
+  var d = Desk()
+  var tabs: [Tab] = []
+  for i in 0..50: tabs.push(Tab("http:{i % 7}/a", i))
+  let kinds = seat(ffi, &d, tabs)
+  var got = [0] * 3
+  par for i in 0..3: got[i] = lens(tabs, i)
+  print("{kinds} {d.names.len} {d.names[8]} {got[2]}")
