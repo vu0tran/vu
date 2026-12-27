@@ -23,4 +23,5 @@ export -f one; export vu work SAN
 seq "$first" $((first + count - 1)) | xargs -P "${JOBS:-$(nproc)}" -I{} bash -c 'one {}' > "$work/log"
 grep -v '^ok' "$work/log"
 echo "run_kept: $(grep -c '^ok' "$work/log") same, $(grep -c '^FAIL' "$work/log") differ, $(grep -c '^BAD' "$work/log") not programs; scans kept: $(sed -n 's/.*kept=\([0-9]*\).*/\1/p' "$work/log" | paste -sd+ | bc)"
-! grep -q '^FAIL' "$work/log"
+echo "$(grep -c '^ok' "$work/log") passed, $(grep -c '^FAIL\|^BAD' "$work/log") failed"
+! grep -q '^FAIL\|^BAD' "$work/log"

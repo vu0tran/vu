@@ -120,6 +120,10 @@ def program(seed):
     for i, var in scans:
         c = f'scan{i}({"&" if var else ""}w, k, {r.choice(["0", "5", "step", "64"])})'
         o.append(f'    let r{i} = {c}')
+    pure = [i for i, var in scans if not var]
+    if pure and r.random() < .4:   # the same struct read from every thread, by loops that copy its words
+        i = r.choice(pure)
+        o += ['    var got = [0] * 12', f'    par for q in 0..12: got[q] = scan{i}(w, k + q % 2, 0)', '    var all = 0', '    for g in got: all = (all * 7 + g) % 1000003', '    print("{all}")']
     o.append('    print("' + ' '.join('{r%d}' % i for i, _ in scans) + '")')
     return '\n'.join(o) + '\n'
 

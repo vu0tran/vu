@@ -13257,11 +13257,27 @@ static void vu_kp_room(vu_kp_site *s, int64_t nb, bool vals) {
     }
     s->mark = m; s->some = m + w; s->upok = m + 2 * w; s->val = v; s->up = vals ? v + c : NULL; s->cap = c;
 }
+/* Whether this is inside a loop on several threads. Its body gets the structs around it as copies of
+   their words, dropped by no one: a table made there would be lost with the copy. (One made before is
+   the struct's own, whichever copy points to it) */
+#ifdef _OPENMP
+extern int omp_in_parallel(void);
+#endif
+static inline bool vu_kp_inside(void) {
+#if defined(vu_par_inside)
+    if (vu_par_inside) return true;
+#endif
+#ifdef _OPENMP
+    if (omp_in_parallel()) return true;
+#endif
+    return false;
+}
 static __attribute__((noinline)) bool vu_kp_begin(int64_t *word, int site, int sites, int vals, int64_t len, int64_t span, int64_t k0, int64_t k1, int64_t k2, uint32_t *epoch) {
 #ifndef VU_ONE_THREAD
     if (!vu_kp_mine()) return false;
 #endif
     if (!(*word & 1)) {
+        if (vu_kp_inside()) return false;
         *word += 2 * span;
         if (*word < 2 * (4 * len + 8192)) return false;
         vu_kp *n = (vu_kp *)calloc(1, sizeof *n + (size_t)sites * sizeof(vu_kp_site));
@@ -180373,4 +180389,4 @@ VU_FN L_Str fn_cp_code(T_G *restrict v_g) {
     #line 16981 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 928430420 */
+#include "vuc_seed_tail.h" /* 2542705478 */
