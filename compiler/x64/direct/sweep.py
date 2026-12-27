@@ -1,12 +1,13 @@
 """How far the backend goes on programs nobody tuned it for: the repository's own tests and benchmarks.
 
     sweep.py tests [PATTERN]    tests/targeted and tests/modules: each program's output, or that it stops, against its header
+    sweep.py tests --part 2/6   a sixth of them, by name: a long sweep in pieces that leave the machine to others in between
     sweep.py bench [PATTERN]    every bench/ program dev.py doesn't have: output and speed against stock vuc
 
 A program is right, refused (the backend says what it can't do), or WRONG. Wrong ones are listed with
 what they were meant to do; so are the reasons for refusals, most frequent first.
 """
-import collections, os, re, statistics as S, subprocess, sys, tempfile, time
+import collections, os, re, statistics as S, subprocess, sys, tempfile, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -20,12 +21,13 @@ def run(exe, cwd, limit=20, args=()):
     except subprocess.TimeoutExpired: return "timeout", b""
     return r.returncode, r.stdout
 
-def tests(pattern):
+def tests(pattern, part=0, parts=1):
     emit, lib = dev.emitter(False), dev.runtime()
     if dev.ARM: dev.lowering()
     jobs = []
     for p in [*sorted((dev.ROOT / "tests/targeted").glob("*.vu")), *sorted((dev.ROOT / "tests/modules").glob("*/main.vu"))]:
         if pattern and pattern not in name(p): continue
+        if zlib.crc32(name(p).encode()) % parts != part % parts: continue
         head = p.read_text(errors="replace").split("\n")[:4]
         given = next((line[7:].split() for line in head if line.startswith("# args:")), [])
         for line in head:
@@ -87,4 +89,5 @@ def bench(pattern):
         if same: print("  %6.1f%%  %s" % (pct, name))
     for k, c in why_not.most_common(20): print("  refused %3d  %s" % (c, k))
 
-{"tests": tests, "bench": bench}[sys.argv[1]](sys.argv[2] if len(sys.argv) > 2 else "")
+if sys.argv[1:3] == ["tests", "--part"]: tests("", *map(int, sys.argv[3].split("/")))
+else: {"tests": tests, "bench": bench}[sys.argv[1]](sys.argv[2] if len(sys.argv) > 2 else "")
