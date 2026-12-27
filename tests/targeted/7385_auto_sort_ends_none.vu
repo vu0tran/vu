@@ -1,0 +1,7 @@
+# attack: the first of a sorted empty list is still out of bounds
+# expect: panic index 0 out of bounds for a list of length 0
+fn main():
+  var xs = [3]
+  xs.pop()
+  let ys = sorted(xs)
+  print("{ys[0]}")

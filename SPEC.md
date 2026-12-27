@@ -130,8 +130,103 @@ scheduling depends on runtime measurements.
 When a range loop pushes onto a local Int list, resets a local sum to zero and adds each
 element in order, the compiler can reuse the previous prefix. Only new entries need checked
 addition. The first sum includes preexisting elements. Other mutations or references in the
-outer loop disable this transformation. Set `VU_WORKLOAD=off` at build time to compare
-without this optimization and the single-use split optimization.
+outer loop disable this transformation.
+
+**Only the fields you read.** In an optimized build, a function like
+
+```vu
+fn status(line: Str) -> Str:
+  let fields = line.split("|")
+  if fields.len < 3: return "missing"
+  return fields[2]
+```
+
+can stop at the third field. Testing `fields.len == 3` needs a fourth field to tell
+whether the record continues. An exact length, a dynamic index or a use of the whole
+list keeps the complete split. The same rules apply to whitespace. Empty separators
+and out-of-range indices retain their errors. Comparing `s.lower()` with another
+string can compare the mapped bytes directly, including case mappings that expand
+one character into several. A series of literal string guards that leave the block
+can share a switch. Even when two guards contain the same word, the first match wins.
+
+**Pure calls inside loops.** If a function such as `fn key(s: Str) -> Str` returns
+`s.lower().replace("-", "_")` with no visible effects, a loop can reuse its result
+for unchanged arguments. The first evaluation stays where the source calls it.
+A skipped branch or a loop with no iterations does no work. Repeated calls on a
+loop variable can share a result within one iteration. A string kept beyond that
+iteration has its own storage.
+
+This also works for direct string operations such as `query.lower()`,
+`text.find(needle)` and `text.replace(old, new)` when the receiver and
+arguments stay fixed. Changing the text or passing it by mutable reference
+prevents reuse. In an automatically parallelized loop, each chunk can
+compute a string operation or a short predicate privately on first use.
+A worker that skips the call does no work for it.
+
+For a small dictionary, a loop such as
+`for i in 0..ids.len: total += score(names[ids[i]])` can reuse a
+pure helper's result by index. This also works with `names[i % names.len]`.
+The list and any other arguments must stay fixed. The first access still
+checks the index and evaluates the call where it appears. A chunk keeps
+a bounded table of scalar results. Larger dictionaries and short loops
+use ordinary calls.
+
+For example, a lexer can write
+
+```vu
+fn in_name(c: Byte) -> Bool:
+  return ('a' <= c and c <= 'z') or ('A' <= c and c <= 'Z') or ('0' <= c and c <= '9') or c == '_'
+
+fn name_end(s: Str, start: Int) -> Int:
+  var i = start
+  while i < s.len and in_name(s[i]): i += 1
+  return i
+```
+
+Vu can turn a group of literal comparisons on one byte into a small
+lookup table, even when written directly in the loop or split among
+pure helpers. For a short identifier the loop tests individual bytes.
+For a long one it can test 16 at once. It stops at the first mismatch.
+The compiler also recognizes a byte offset within a guarded interval,
+such as adding 32 from `'A'` through `'Z'`, when the result always fits
+in a Byte. Bounds errors and effects still occur in source order.
+
+When an owned local string is last used in `let folded = names.lower()`
+or `let caps = names.upper()`, Vu can reuse the buffer. A change in byte
+width switches to the general case converter for the remaining text.
+
+Temporary lists initialized with a repeated scalar can reuse their buffer
+if they stay local. Every element is initialized again.
+
+**A page of sorted results.** Sorting by a numeric key and reading only
+`for i in offset..min(offset + 50, rows.len)` can select the first
+`offset + 50` rows in stable order. The offset must be fixed, the rows copyable,
+and the page the only reader of elements. The list length stays the same.
+A large or late page uses the ordinary full sort. Checked arithmetic in the
+loop header still runs only when the loop is reached.
+
+**Lists read only in part.** When a list of split pieces is read only for its first or last piece
+or its length, the other pieces aren't found or kept. When a sorted `[Int]` is read only at fixed
+places near its ends (`ys[0]`, `ys[ys.len - 1]`), those Ints are picked in one pass, without the
+sort. A list that is built and read only for `.len` is only counted.
+
+**Everyday spellings.** These run as their faster equivalents, with the same results and the same
+panics:
+
+```vu
+if s.find("GET ") == 0: ...                      # looks at the start only, as startswith does
+for x in xs:
+  if x == wanted: found = true                   # stops at the first match, when nothing else is done
+m[x % 10] = m.get(x % 10, 0) + 1                 # one lookup, also with -, max(...) and min(...)
+if names[i].lower() == names[j].lower(): ...     # compared without building the two strings
+s.replace("<", "&lt;").replace(">", "&gt;")      # one pass
+```
+
+The one-pass replace needs literal texts, each old text one byte, and none of them in a text that an
+earlier call puts in; other chains run call by call.
+
+Set `VU_WORKLOAD=off` at build time to compare without these compiler rewrites.
+Runtime string search and the C compiler's own optimizations remain active.
 
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
@@ -2050,6 +2145,24 @@ require the full sort. A loop that groups or counts distinct Int keys
 in a fresh map can use a temporary array when the keys are clustered.
 Map iteration still follows first insertion order.
 
+When a loop fills a fresh list of numeric records and only a small
+sorted prefix is needed, the compiler can keep just the best rows as
+they arrive. A loop that only groups the rows can update the groups
+directly. When many Int keys lie in a small range, Vu can pack running
+sums into two bytes each. If later code only reads the number of groups
+and iterates over them, the sums can stay packed. For widely spaced keys,
+Vu can keep a signed 48-bit key and a small sum in one word. Reads still
+return ordinary Int values in first insertion order. An outlier, a long
+probe or a full table switches to the ordinary map before processing that
+row. Changing the map or passing it on requires ordinary entries.
+Vu can fetch upcoming sparse buckets in advance. On Linux it can also
+ask for large pages for the biggest temporary tables.
+If a set of Int keys is only counted, Vu can use a bitmap
+and count sparse keys in separate partitions. The producer still runs
+once, in order. Checked sums still report overflow after the producer
+has finished. Reading other rows, asking for the original list length,
+or observing the map's entries can require more storage.
+
 Ordinary loops can also use a SIMD shuffle for a 16-byte lookup table,
 share string map entry indices across repeated grouping passes, build a
 temporary adjacency list in a single edge buffer for a final read-only walk,
@@ -2403,6 +2516,11 @@ if "ab" in s: ...          # whether s contains "ab"
 s.is_utf8()                # whether s is valid UTF-8
 ```
 
+- When only the length is needed, Vu can count characters for
+  `s.chars().len` and `s.codes().len` without making a list.
+  `s.hex().len` takes twice the byte length. A test like
+  `s.count(part) > 0` can stop after the first match. An empty
+  pattern always matches, even in an empty string.
 - Bytes that aren't UTF-8 are read as Python's `decode(errors="replace")` reads them: each bad
   stretch is one character, U+FFFD in `chars()`, counted once by `char_count()`; `upper()` and
   `lower()` leave them as they are. `ord` of such a string, of `""` or of more than one character

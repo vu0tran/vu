@@ -1,0 +1,15 @@
+# attack: an invariant dictionary may use a changing index, but other arguments have to stay fixed
+# expect: output -320
+fn find(s: Str, needle: Str) -> Int:
+  return s.lower().find(needle)
+fn main():
+  let data = ["Bab","aa","c"]
+  var needle = "b"
+  var ids = [0] * 357
+  var total = 0
+  for i in 0..ids.len:
+    if i == 123: needle = "a"
+    ids[i] = i%3
+    total += find(data[ids[i]],needle)
+    total += find(data[ids[i]],"b")
+  print("{total}")

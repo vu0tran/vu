@@ -1,0 +1,12 @@
+# attack: a parameter mutation inside a classifier cannot disappear, even for a known input
+# expect: output 24 256
+fn check(x: Byte, var calls: Int) -> Bool:
+  calls += 1
+  return (x >= 48 and x <= 57) or (x >= 65 and x <= 70) or (x >= 97 and x <= 102) or x == 0 or x == 127
+
+fn main():
+  var hits = 0
+  var calls = 0
+  for i in 0..256:
+    if check(byte(i), &calls): hits += 1
+  print("{hits} {calls}")

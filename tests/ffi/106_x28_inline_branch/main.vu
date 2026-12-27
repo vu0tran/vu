@@ -19,4 +19,5 @@ fn main(ffi: Ffi):
   for i in 0..100: s += "{i}-{r}"
   for k in 0..4: spawn ia_job(c, k)
   for k in 0..4: t += c.recv() else 0
-  print("mode {ia_mode(ffi)} len {s.len} {t}")
+  # (r, 0, is added so that a wrong one shows: the text is as long with another digit)
+  print("mode {ia_mode(ffi)} len {s.len + r} {t}")

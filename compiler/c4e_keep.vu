@@ -449,14 +449,14 @@ fn kp_calls(k: Kp, e: Node, root: Str) -> Int:
 
 # ---- the rewrite
 
-# (ids far below those the struct-of-arrays rewrite gives, which reach -(1 << 42) in a program of 128
-# modules: two nodes with one id share what the checker keeps by id)
+# (nid: the lowest id given yet, from compile_source: the nodes made here get ids below every other's,
+# as two nodes with one id share what the checker keeps by id)
 fn kp_node(var k: Kp, kd: Str, line: Int) -> Node:
   var n = blank_node()
   n.k = kd + ""
   n.line = line
-  k.nid += 1
-  n.id = -(1 << 50) - k.nid
+  k.nid -= 1
+  n.id = k.nid
   return n
 
 fn kp_nm(var k: Kp, name: Str, line: Int) -> Node:
@@ -471,8 +471,8 @@ fn kp_new(var k: Kp, e: Node, iv: Str, sub_: [Node]) -> Node:
     let b = copy_node(sub_[0])
     return kp_new(&k, b, "", [])
   var c = copy_node(e)
-  k.nid += 1
-  c.id = -(1 << 50) - k.nid
+  k.nid -= 1
+  c.id = k.nid
   if e.id in k.ety: k.ety[c.id] = k.ety[e.id] + ""
   for i in 0..c.kids.len: c.kids[i] = kp_new(&k, e.kids[i], iv, sub_)
   return c
@@ -847,8 +847,9 @@ fn kp_many(g: G) -> {Str: Bool}:
 
 # The program with its scans kept, [] when there are none. flds: each struct's fields that get a word.
 # ety: the types kept for the struct-of-arrays rewrite, with those of the nodes made here.
-fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var ety: {Int: Str}, var flds: {Str: [Str]}, var sites: {Str: Int}) -> [Node]:
+fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var ety: {Int: Str}, var flds: {Str: [Str]}, var sites: {Str: Int}, var low: Int) -> [Node]:
   var k = Kp()
+  k.nid = low
   k.ty = ty
   for it in items:
     if it.k == "fn": k.fns[it.name] = true
@@ -910,6 +911,7 @@ fn kp_rewrite(g: G, items: [Node], own ty: {Int: Str}, names: {Str: Bool}, var e
   swap(&k.ety, &ety)
   if k.sites.len == 0 or k.bad.len != before: return []
   swap(&k.sites, &sites)
+  low = k.nid
   for w, _ in k.want:
     let at = find_byte(w, '.', 0)
     let s = w[0..at]

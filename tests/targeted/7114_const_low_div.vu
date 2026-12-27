@@ -1,0 +1,7 @@
+# attack: the lowest Int divided by -1 in a const still overflows
+# expect: panic 7114_const_low_div.vu:4
+const LOW = -9223372036854775807 - 1
+const OVER = LOW / -1
+
+fn main():
+  print("{OVER}")

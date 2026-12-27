@@ -1,0 +1,81 @@
+# Structs of numbers that never leave the function, or do after all; and floats compared, NaN among them.
+type V:
+  x, y, z: Float
+
+type P:
+  a, b: Int
+  on: Bool
+
+type Box:
+  lo: V
+  n: Int
+
+fn sub(a: V, b: V) -> V: return V(a.x - b.x, a.y - b.y, a.z - b.z)
+
+fn dot(a: V, b: V) -> Float: return a.x * b.x + a.y * b.y + a.z * b.z
+
+fn cross(a, b: V) -> V: return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+
+fn scale(a: V, k: Float) -> V: return V(a.x * k, a.y * k, a.z * k)
+
+fn flip(p: P) -> P: return P(p.b, p.a, not p.on)
+
+fn far(a, b: V) -> Float:
+  let d = sub(a, b)
+  let e = cross(d, scale(sub(b, a), 0.5))
+  return dot(d, d) + dot(e, e)
+
+fn total(vs: [V]) -> Float:
+  var t = 0.0
+  for v in vs: t += v.x + v.y * 2.0 + v.z * 3.0
+  return t
+
+fn kept(n: Int) -> [V]:
+  var out: [V] = []
+  for i in 0..n:
+    let v = V(float(i), float(i * i), 1.0 / float(i + 1))
+    if v.x > 1.5: out.push(v)
+    let w = scale(v, 2.0)
+    out.push(sub(w, v))
+  return out
+
+fn order(a, b: Float) -> Str:
+  var s = ""
+  if a < b: s += "<"
+  if a <= b: s += "l"
+  if a > b: s += ">"
+  if a >= b: s += "g"
+  if a == b: s += "="
+  if a != b: s += "!"
+  if not (a < b): s += "n"
+  if not (a >= b) and not (a <= b): s += "?"
+  while a > b and s.len < 9: s += "w"
+  return s
+
+fn main():
+  let o = V(1.0, 2.0, 3.0)
+  var k = 3
+  var worst = 0.0
+  for i in 0..6:
+    let v = V(float(i) * 0.5, 2.0 - float(i), float(i % 3))
+    let p = P(i, k, i % 2 == 0)
+    k += p.b - p.a
+    let q = flip(p)
+    let r = flip(flip(q))
+    if far(o, v) > worst: worst = far(o, v)
+    let b = Box(v, k)
+    k = k * 2 % 1000
+    print("{i} {far(o, v):.4} {p.a} {q.a} {q.b} {q.on} {r.on} {b.lo.y} {b.n} {k} {dot(v, scale(o, 2.0))}")
+  print("{worst:.6} {total(kept(5)):.6} {-dot(o, o)} {abs(-1.5)} {abs(dot(o, V(-1.0, 0.0, 0.0)))}")
+  let zero = 0.0
+  let nan = zero / zero
+  for a in [1.0, 2.0, -1.0, zero, -zero, nan]:
+    for b in [1.0, nan, zero]: write("{order(a, b)} ")
+  print("")
+  var acc = 0.0
+  var alt = 1.0
+  for i in 0..50:
+    acc += alt / float(2 * i + 1)
+    alt = -alt
+    if acc * 4.0 > 3.2 and i % 7 == 0: acc = acc - 0.001 * sqrt(float(i))
+  print("{acc:.12}")

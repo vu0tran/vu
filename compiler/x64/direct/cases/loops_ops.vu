@@ -1,0 +1,70 @@
+# What a sweep of the repository's tests found wrong at once: steps and inclusive ends, for var, match
+# var, operators, methods, whole numbers as floats, stored optionals, sorting backwards, generics.
+type V:
+  x, y: Int
+type Shape:
+  Word(text: Str)
+  Two(a: Int, b: Int)
+  End
+type Node:
+  name: Str?
+  at: V
+fn +(a: V, b: V) -> V: return V(a.x + b.x, a.y + b.y)
+fn -(a: V) -> V: return V(0 - a.x, 0 - a.y)
+fn split(v: V) -> Str: return "mine{v.x}"
+fn count[T](xs: [T], q: T) -> Int:
+  var c = 0
+  for x in xs:
+    if x == q: c += 1
+  return c
+fn conv[T, U](xs: [T], f: fn(T) -> U) -> [U]:
+  var out: [U] = []
+  for x in xs: out.push(f(x))
+  return out
+fn grow(var xs: [V]) -> Int:
+  for i in 0..1000: xs.push(V(i, i))
+  return xs.len
+fn name(n: Node) -> Str: return n.name else "?"
+fn main():
+  var s = ""
+  for i in 0..=3: s += "{i} "
+  for i in 0..10 by 4: s += "{i} "
+  for i in 3..0 by -1: s += "{i} "
+  for i in 9223372036854775800..=9223372036854775807 by 5: s += "{i} "
+  print(s)
+  var ns = [1, 2, 3]
+  for var n in ns: n = n * 10
+  var ws = ["a", "b"]
+  for var w in ws: w += "!"
+  var m: {Str: Int} = {}
+  for i in 0..20: m["k{i}"] = i
+  for k, var v in m: v += k.len
+  print("{ns[2]} {ws[1]} {m["k3"]} {m["k13"]}")
+  var shapes = [Word("w"), Two(1, 2), End]
+  for i in 0..3:
+    match var shapes[i]:
+      Word(t): t += "-{i}"
+      Two(a, b): b = a + 40
+      End: s = "end"
+  for x in shapes:
+    match x:
+      Word(t): s += " " + t
+      Two(a, b): s += " {a},{b}"
+      End: s += " ."
+  print(s)
+  var v = V(1, 2) + V(3, 4)
+  v += V(10, 10)
+  let w = -v
+  print("{v.x} {w.y} {v.split()} {"a b".split().len}")
+  let f: Float = 3
+  let fs: [Float] = [1, 2.5]
+  print("{f} {fs[0] + fs[1]} {f / 2}")
+  var xs = [V(5, 6)]
+  let p = Node("n", xs[0])
+  let q = Node(nil, xs[0])
+  print(name(p) + name(q) + " {p.at.x} {grow(&xs)}")
+  var ks = [3, 1, 2]
+  ks.sort(reverse: true)
+  xs.sort(by: fn(a, b) => a.x % 7 < b.x % 7, reverse: true)
+  print("{ks[0]}{ks[1]}{ks[2]} {xs[0].x} {xs[1].x}")
+  print("{count(["a", "b", "a"], "a" + "")} {count([1.5], 1.5)} " + conv(ns, fn(x) => "<{x}>")[1])

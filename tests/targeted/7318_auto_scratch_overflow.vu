@@ -1,0 +1,11 @@
+# attack: oversized repetition preserves the ordinary failure and never wraps the allocation size
+# expect: panic list of 1 x 9223372036854775807 elements is too large
+fn scan(sizes: [Int]) -> Int:
+  var total = 0
+  for n in sizes:
+    let tags = [7] * n
+    total += tags.len
+  return total
+
+fn main():
+  print("{scan([500,9223372036854775807])}")

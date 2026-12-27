@@ -1,0 +1,35 @@
+# attack: counter updates with one lookup when the key is arithmetic (nested, a list element, the map's own len, shadowed names, a key that stops the program), and max/min of a map's value and an amount
+# expect: output -8:1,1001:18,-2:1,1003:11,2:3,1005:-10,0:2,1007:17,8:3,1009:-1,1010:-2,1011:14,1012:16,6:1,1014:4,1015:9,1016:0,4:1,1018:8,/-4:4,-2:4,4:4,-3:5,0:5,1:5,/-1:12,2:6,0:-3,4:3,3:17,6:5,8:6,10:7,11:8,12:9,13:10,1:-1,15:12,16:13,17:14,19:15,/3:-9,2:-2,0:-8,1:-7,
+fn side(var c: Int) -> Int:
+  c += 1
+  return c
+
+fn stats(xs: [Int], n: Int) -> Str:
+  var cnt: {Int: Int} = {}
+  var best: {Int: Int} = {}
+  var least: {Int: Int} = {}
+  var last: {Int: Int} = {}
+  var c = 0
+  for i in 0..xs.len:
+    cnt[(xs[i] + i) % n * 2] = cnt.get((xs[i] + i) % n * 2, 0) + 1
+    # (not the same key: % n and % (n + 1))
+    last[xs[i] % n] = last.get(xs[i] % (n + 1), 3) + 1
+    best[xs[i] / n] = max(best.get(xs[i] / n, -5), xs[i] - i)
+    least[xs[i] & 3] = min(least.get(xs[i] & 3, 40), xs[i])
+    best[-1] = max(best.get(-1, 0), side(&c))
+    cnt[cnt.len + 1000] = cnt.get(cnt.len + 1000, 9) - xs[i]
+    best[cnt.len] = max(best.get(cnt.len, 1), best.len)
+  var out = ""
+  for k, v in cnt: out += "{k}:{v},"
+  out += "/"
+  for k, v in last: out += "{k}:{v},"
+  out += "/"
+  for k, v in best: out += "{k}:{v},"
+  out += "/"
+  for k, v in least: out += "{k}:{v},"
+  return out
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..12: xs.push(i * i * 7 % 31 - 9)
+  print(stats(xs, 5))

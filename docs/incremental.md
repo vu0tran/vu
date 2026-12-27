@@ -96,8 +96,7 @@ there would not show in the browser's own benchmarks, so none was made.
 - Compiling: a program with kept scans is checked and generated twice, as one with split lists already
   is. Front end only, on two x86-64 cores: vtsc 4.3 to 4.8 s, vlint 7.8 to 9.1, vgolint 6.4 to 12.0.
 - vknip on pdf-lib (ARM64, 60 runs each, taking turns): 38.7 ms before, 38.6 after, the same output.
-  vlint and vtsc weren't timed: main's compiler writes C for them that neither clang 18 nor gcc takes
-  on that machine, with or without this.
+  vlint and vtsc weren't timed: main's C for them didn't compile then (fixed since, #256).
 
 ### Correctness
 

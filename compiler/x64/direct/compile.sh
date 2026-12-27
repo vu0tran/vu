@@ -1,0 +1,41 @@
+#!/bin/sh
+# Compiles any Vu program with this backend, for the machine it runs on (x86-64 or ARM64 Linux, or a Mac):
+#   compile.sh FILE.vu [-o OUT]      OUT is FILE without .vu unless given
+# The first run builds the backend (front.sh, some minutes) and the C runtime (seconds). They are kept, and
+# built again when their sources here change (after a change to the checker: front.sh). What the backend
+# can't compile it says, and stops.
+set -eu
+d=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$d/../../.." && pwd)
+[ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = -o ]; } || { echo "usage: compile.sh FILE.vu [-o OUT]" >&2; exit 2; }
+src=$1
+out=${3:-${src%.vu}}
+[ -f "$src" ] || { echo "compile.sh: no file $src" >&2; exit 1; }
+[ "$out" != "$src" ] || { echo "compile.sh: $src doesn't end in .vu: say -o OUT" >&2; exit 2; }
+export VU_STD="$root/std"
+newer() { [ ! -e "$1" ] || [ -n "$(find $2 -newer "$1" 2>/dev/null | head -1)" ]; }
+[ -x "$d/front" ] && [ -x "$d/emit" ] && [ -x "$d/arm64" ] || (cd "$root" && sh "$d/front.sh") >&2
+if newer "$d/emit" "$d/emit.vu $d/regalloc.vu"; then "$root/vu" build "$d/emit.vu" -o "$d/emit" >&2; fi
+if newer "$d/arm64" "$d/arm64.vu"; then "$root/vu" build "$d/arm64.vu" -o "$d/arm64" >&2; fi
+lib="$d/runtime.o"
+if newer "$lib" "$root/compiler/rt $root/std $d/runtime.sh"; then sh "$d/runtime.sh" "$lib.new" && mv "$lib.new" "$lib"; fi
+w=$(mktemp -d)
+trap 'rm -rf "$w"' EXIT
+"$d/front" "$d/support.vu" >"$w/support"
+"$d/front" "$src" >"$w/program"
+arch=
+case $(uname -m) in aarch64|arm64) arch=--arm64;; esac
+[ "$(uname)" != Darwin ] || arch=--macos
+"$d/emit" "$w/support" "$w/program" $arch >"$w/a.s"
+if [ -n "$arch" ]; then
+  mac=; [ "$arch" != --macos ] || mac=--macos
+  "$d/arm64" "$w/a.s" $mac >"$w/b.s"
+  mv "$w/b.s" "$w/a.s"
+fi
+if [ "$arch" = --macos ]; then
+  cc -c "$w/a.s" -o "$w/a.o"
+  cc -Wl,-dead_strip "$w/a.o" "$lib" -o "$out"
+else
+  as "$w/a.s" -o "$w/a.o"
+  gcc -no-pie -Wl,--gc-sections,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free "$w/a.o" "$lib" -lm -pthread -o "$out"
+fi

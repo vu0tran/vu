@@ -31,6 +31,361 @@ had no types). 2: scans that didn't pay were 3 to 5 times slower, the list-per-f
 vgolint, 179 modules, didn't compile: node ids met the other rewrite's. 4: a table made in a `par for`
 chunk leaked. All fixed. 5: 2,100 random programs on ARM64, 600 of them sanitized, with par loops:
 nothing. ThreadSanitizer (gcc, x86-64) on 7403: nothing. The full gate wasn't run here.
+## The direct backend on programs it wasn't tuned for
+
+`compiler/x64/direct` only; stock vuc is unchanged. `sweep.py` runs the repository's own tests and the
+benchmarks the backend was never tuned on. The first run found 257 wrong programs of 2,146 (checks not made,
+wrong output, crashes, hangs, C symbols missing); after the fixes 1 is wrong, 1,565 are right and 580 are
+refused with a reason. Fuzzers with 127 programs and 8,368 lines of texts, numbers and maps found no difference.
+
+- Integer overflow, shifts, conversions and small number types are checked now, as in vuc's own builds. That
+  took the median of the 33 tuned programs on Graviton4 from 92% to 86% of LLVM, and vknip on pdf-lib from
+  88.4% to 86.8%. Earlier figures of this backend were without them.
+- 142 other benchmarks: median 47% of LLVM, geometric mean 27%. The earlier medians say little about
+  programs in general; 38 written by language models (21 more are refused) are at a median of 80%.
+- Also new since the last round: Floats in registers, small structs without blocks, short texts in one block
+  with their header, lists that hold small structs, generic functions copied per type, `compile.sh`.
+- Not done: a Mac, Neoverse V3, the full gate.
+
+## vtsc and vgolint compile again
+
+Built optimized, `ts/vtsc.vu`, `ts/vlint.vu` and `golint/main.vu` stopped at the C compiler on main, with gcc
+and with clang (6 of the 22 checks in the suite below). Loops hold the header of a list they only
+index in a local copy (`hdr_hold`), and since `e06a9c82` (Dec 23) an [Int]'s too. A list a function lends out of
+a struct is a view that's copied when the struct changes, and the copy it makes is told from the original by
+the view's pointer; held, it was a value there. A list that may still have to be copied isn't held now.
+
+Nothing in the gate built these programs optimized: they were built with `--debug`, or their C was made and
+not compiled. `tests/run_tool_builds.sh` now compiles the C of 11 of the repository's programs with gcc and
+with clang (checking only, 53 s on two cores). Test 7394 is the case in 30 lines.
+
+## Tests: three programs calling C failed the split check on macOS
+
+- `run_split.sh` failed ffi 102, 106 and 115 on arm64 Macs, and none was a fault of the compiler: 102 and 106
+  print whether the program keeps x28, which rightly differs split and whole (now left out of that comparison,
+  what they compute is still compared, 106's C result now too), and 115's C gave
+  `getcontext` 56 bytes for the 880 it writes.
+
+## CI: the same files tested once, and shorter parts
+
+Where the gate's time went, from its runs of Dec 19-26: 18 of 22 merges to main ran the whole gate on
+files whose pull request's gate had just passed. Each held 16 of the 20 runners the account has at once,
+and in CI run 52034688851 half the jobs waited 12 minutes or more for one.
+
+- **A gate that has passed on these files isn't run again.** It leaves an artifact named by the git tree
+  it tested, and a later push to main or pull request on the same tree is done in its plan job
+  (`tests/gate_seen.py`). A pull request that ran only the suites its change can affect counts only when
+  a gate has passed on what it changed from. Only this repository's own branches' successful runs of
+  `gate.yml` count, and anything unexpected runs the gate. A run started by hand always runs.
+- **Main's stores are filled on a schedule.** Those second runs also filled the stores of built binaries
+  that pull requests start from. The whole gate now runs for that every two hours, if main's files have
+  changed since. A pull request opened between a change of the runtime and the next such run builds everything.
+- **The long suites that couldn't be cut take shards**: `run_wasm.sh`, `run_selfhost.sh`, `run_ffi.sh` and
+  `run_mt.sh` (one that runs alone, whose shards do too). By `gate_plan.py`, the longest of 32 parts goes
+  from 1018 s to 506 s.
+  `GATE_PARTS`, the repository variable, stays unset (16 parts) until the account runs more than 20 jobs at once.
+- **The split tests use the store for the programs they build whole.** They used none: the store's key
+  is the C and the C compiler's options, the same however a program is split, so a split build would have
+  been handed the whole one's binary. The split builds still use none. Fourteen programs took 20 s with
+  an empty store and 11 s with a full one, on two cores.
+- **The compiler is built once a run**, in the plan job, when no earlier run built it from the same seed.
+  Every part built it: 24 of run 52031505864's 301 job-minutes.
+
+Checked on a 16-core Graviton: the C-calls suite in 4 shards and the threads' in 3 make the checks of the
+whole suites, once each (206 and 158). Two self-host shards on one machine failed at first: they built the
+same program at once, and one removed the parts the other was linking; each now has a folder of its own.
+
+Measured, gate run 52045236606 (16 parts, everything built anew but the compiler, which was in the cache):
+288 job-minutes, the parts 14 to 25 minutes, against 300 and 12.6 to 24.7 in run 52031505864, where every part
+built the compiler. So at 16 parts the shards alone change little: what they allow is 32. Not measured yet:
+that, and a merge whose files had already passed.
+
+## Automatic optimizations: everyday spellings, and #194's on today's main
+
+The rewrites of #194 (below, as its author measured them) brought to today's main, and new ones for
+code written the obvious way. Left out of #194: tuning a program from its repeated runs, its
+precompiled headers and its CI changes.
+
+New here:
+
+- `s.find(x) == 0` looks at the start only.
+- A split read only for its first or last piece, or its count, doesn't find or keep the other pieces;
+  a sorted `[Int]` read only at fixed places near its ends picks those Ints in one pass.
+- A list built and read only for `.len` is only counted. A loop that only sets `found = true` stops
+  at the first match.
+- `m[k] = m.get(k, d) + x` is one lookup also when an Int key is arithmetic (`x % 5000`), and so is
+  keeping a `max` or `min` per key.
+- `lower()` and `upper()` of list elements are compared without building the strings, as those of
+  variables were.
+- `.replace("<", "&lt;").replace(">", "&gt;")`: literal single-byte replaces in one pass, when no text put
+  in holds a byte replaced later.
+- `is_digit()` and the other character tests take ASCII text 16 bytes at a time; on x86-64 a byte
+  class is tested 16 at a time from the first byte.
+
+`bench/automatic/idioms.py`, a pass on one thread of a Graviton4, CPU time:
+
+| | main | now |
+|---|---:|---:|
+| `s.split(" ")`, last piece | 2,287 us | 42 us |
+| `sorted(nums)[0]` | 4,702 us | 190 us |
+| `[x for x in nums if ...]`, only `.len` read | 771 us | 189 us |
+| `s.chars().len` | 17,743 us | 441 us |
+| a search that only sets a flag | 10,793 us | 1 us |
+| `a[i].lower() == a[i - 1].lower()` | 1,148 us | 226 us |
+| counting into a map by `x % 5000` | 1,988 us | 1,501 us |
+| two chained replaces | 2,381 us | 2,107 us |
+
+(`chars().len` is #194's.) Those are the patterns themselves. Whole programs, `bench/automatic/survey.py`:
+49 programs, medians of 9 runs on a 16-core Graviton4, CPU time as a geometric mean. This branch
+takes 0.607 of main's time, and 0.344 of Rust's (`rustc -O -C target-cpu=native`, the 43 with a twin). Most of
+that comes from programs shaped like what these rewrites look for: `services`, `intent`, `text_lines`.
+The ten everyday programs of `bench/general` didn't change (0.997 of main, 0.488 of Rust), and the twelve of
+`bench/lib` took 0.986. The slowest against main were `rows` parse (1.058; 1.016 in wall time) and
+`general/wordfreq` (1.021). Two take more CPU than Rust: `services` keywords (1.278, on threads: a tenth of the wall
+time) and the first join (1.052, 0.856 in wall time).
+
+Attacked with programs run by this compiler, by main's and with `VU_WORKLOAD=off`, under the sanitizers, and
+for tests 7392 and 7393 against a Python model. Found on the way: the compiler stopped with "index 1
+out of bounds" on a bounded split in a loop, a split build didn't link, and the tokenizer took 10% more on
+x86-64 (now 10% less than main). Tests 7382-7390 take their expected output from main's compiler, not from a
+separate model.
+
+### Pure calls over indexed strings
+
+In an innermost range loop, `classify(names[ids[i]])` or
+`score(names[i % names.len], key)` can use a small table of results
+private to the loop or worker chunk. Only inferred pure calls returning
+a scalar qualify. The list and the other arguments must stay unchanged.
+Evaluate the index once, then call and check on the first use. Limit
+storage to two tables of 64 entries each. Index 64 and above takes the
+normal path. Calls with effects and writes through aliases stay in order.
+
+The first trial added a check on every pass. Classifying file names by
+suffix over 1.6 million indirect indices with one worker and 64 names
+went from 19.86 to 1.63 ms. With 65,536 names it went from 22.70 to
+23.92 ms. Choose the loop before it starts, requiring at least 128
+iterations and at most 128 names. In 17 rotating rounds against the
+compiler at `5e84c79ef`, the corresponding medians were 19.15 and
+1.56 ms, then 22.55 and 22.59 ms. At the default worker count a
+longer run with 6.4 million indices and 65,536 names took 11.63 and
+11.68 ms in 29 rounds. These are local loop timings on an M1 Max.
+The compiler also tried a faster copy for lists of plain values.
+Both C compilers already emitted equivalent instructions, so that
+experiment was dropped.
+
+Use a local string's last call to `lower` or `upper` in a new binding
+to transfer the owned buffer. The first attempt missed a named string
+because the compiler had taken its address to borrow it. Emitted C
+now shows the transfer in Mosaic's index preparation. Continue in place
+for equal-width Unicode mappings, handing off the original suffix at
+the first change of width.
+
+On a synthetic index of 120,000 Mosaic items, 21 alternating rounds
+of search preparation took 5.46 ms before the buffer transfer, 5.52 ms
+with just the transfer and 5.20 ms with equal-width Unicode handling.
+The category loop varied from 0.46 to 0.50 ms and listing rows stayed
+near 3.24 ms. These times exclude the filesystem scan.
+
+Round one exercised dictionary and iteration cutoffs, indirect bounds
+failures, mutable arguments, output, a skipped failing call, multiple
+result types, Unicode and retained strings. Ten new tests passed.
+Round two compared the in-place and ordinary case functions in 2,355,202
+calls covering every Unicode scalar, every two-byte string and empty
+input in both directions. The strict Apple Clang audit also flagged
+two old warnings. Initialize the thread-local storage probe and copy
+the directory name and file name using their known lengths. The
+comparison then passed under Clang ASan/UBSan and GCC 14 with no
+further differences or warnings.
+
+### Sparse group sums
+
+Compute home positions in batches of up to 256, fetching up to 64
+ahead. Overlap sparse reads with the next 48 entries in insertion
+order. Keep collision checks and updates in source order. On Linux,
+request transparent huge pages only for complete pages inside
+allocations of at least 8 MiB.
+The table works without the hint. [Runner trials](https://github.com/vu0tran/vu/actions/runs/50154586945)
+compared 12 variants of emitted C with the original and the C baseline.
+The combined variant took 58.14, 72.92 and 145.21 ms on ARM64 for
+3, 4 and 10 million rows. The supplied C took 108.21, 133.91 and
+295.43 ms. Those were prototype medians over nine measured rounds.
+
+With the rebuilt compiler the ten-million-row sparse case on an M1 Max
+took 92.38 ms against 188.54 ms with the rewrites off, 112.58 ms in C
+and 167.28 ms for the faster Rust implementation. The million-row
+mode 1 regression now took 7.88 ms against 15.75 ms with rewrites off.
+See [all 21-round comparisons](bench/automatic/README.md).
+
+Checked all six table sizes, batches of zero through 256, 129 keys
+colliding across the end of the table and the seven-eighths load
+cutoff. The traversal tests compared 1,050 results against the ordinary
+map. No differences were found. A second round of 464 generated
+data cases and 1,552 text cases matched with the rewrites disabled
+and under both sanitizer configurations.
+
+### Pure text operations inside workers
+
+Reuse a search, normalization or other eligible string operation on
+its first execution when the input and arguments stay unchanged.
+Keep an owned result until the loop exits, lend it to immediate readers
+and copy it for longer-lived uses. Leave fused case comparisons intact.
+
+The first implementation stopped a file-search loop from running in
+parallel. In 11 alternating rounds, searching 1.5 million paths from
+an eight-entry sample went from 12.43 to 21.06 ms with default settings,
+even though it improved with one worker. Let each chunk of an automatic
+parallel loop reuse the result of a direct operation or a short text
+predicate independently. With that change, a repeat took 13.30 and
+6.66 ms at the default thread count, 44.60 and 21.55 ms with one worker.
+These are times for the loop including startup on one M1 Max.
+
+Tests kept results past a break and a return, skipped calls and changed
+receivers and arguments. A second round exercised 1,552 cases including
+empty strings, embedded zeroes, malformed UTF-8, four normalization forms,
+nested loops and parallel reductions. Results matched the previous compiler
+and the disabled rewrites with one and four workers, also in both sanitizer
+modes. The generated C passed the GCC 14 warning audit. No further
+difference was found.
+
+### Read-only group results and single-pass producers
+
+A fresh sum map whose only remaining uses are its length and read-only
+traversals can keep the two-byte sums. For sparse keys, use a single
+word per bucket for a signed 48-bit key and a sum from −32,767 through
+32,767. Remember first insertion order separately. Prefetch up to 64
+homes together and bound every probe. When a key or sum no longer fits,
+a probe gets too long or the table fills, copy the entries in order
+and resume on the same row. Preserve the original overflow check and
+the producer's errors. A short pure function that constructs a numeric
+row can feed the consumer directly. Costlier functions keep their
+opportunity to run on the worker pool.
+
+The first wider layout lost time on sparse inputs. Materializing a
+second table at the end also cost time. Keeping the small results
+through their last use helped both nearby and sparse keys. On an M1 Max
+in 21 rotating rounds, the ten-million-row sparse sum took 113.27 ms
+compared with 222.87 ms with the rewrites off, 135.71 ms for C and
+196.80 ms for the faster Rust implementation. All 13 medians beat
+the supplied C and Rust programs on this machine. See the
+[commands and results](bench/automatic/README.md).
+
+Attack rounds checked zero sums, signed boundaries, late outliers,
+partial batches, overflow, producer errors, repeated traversal, early
+exits, mutations and returned maps. Generated C checks also distinguish
+a simple producer from a heavy one. All 139 targeted tests and 22
+workload checks passed. The default build and both sanitizer modes
+agreed with the original loops on 1,050 generated cases and another
+464 cases for the earlier rewrites. The GCC 14 audits were clean after
+selecting macOS deployment target 15 to avoid the assembler warning.
+
+### Small running sums and sparse map batches
+
+Store group sums between −32,767 and 32,767 in two bytes while the map
+is private. A biased encoding distinguishes a real zero from an unused
+bucket. Widen before an outlier or an update outside that range. At the
+end, materialize ordinary Int values and presence bits in blocks of 64.
+Keep first insertion order even after a key is removed and put back.
+For widely spaced keys, fetch both halves of the first probe ahead of
+time and reuse the ordinary probe's empty slot when the map has room.
+
+In 21 rotating rounds on the M1 Max, the million-row case that had
+regressed 4% took 11.05 ms, against 32.61 ms with the rewrite disabled.
+At three million rows the two wide-range sums took 18.72 and 47.59 ms.
+The C versions took 24.41 and 51.43 ms. At ten million rows with sparse
+keys C led, 112.13 ms to Vu's 147.96. See the [complete comparisons and
+commands](bench/automatic/README.md).
+
+The initial layout experiments found that zeroing the full table and
+skipping order tracking still lost to C. Reserving twice the capacity
+hurt the three-million-row case. The smaller table keeps the original
+order. Boundary tests cover signed limits, late keys, map edits and
+overflow on the last partial batch. Both sanitizer configurations
+agreed with the reference on 464 generated combinations. The compiler
+reached a fixed point and 81 targeted tests passed.
+
+Integration with the new map prefetcher revealed that a consumer of
+already grouped records still planned fetches for its empty list. Keep
+type checking the consumer and skip its prefetch setup. Two generated
+code checks cover the interaction.
+
+A separate cache check found that `vu run -o name` could search PATH on
+a cold run and omit the output on a warm run. Always use the local path,
+copy out an independent file on hits, and verify the executable digest
+before reuse. Linux native cache keys now include ARM features and CPU
+part numbers. A repeated check found no discrepancy with a conflicting
+executable on PATH, altered output copies or damaged cache entries.
+
+### Reusing pure string results and reading fewer fields
+
+A loop can keep the result of a pure string helper until its arguments
+change. Results are computed on first use. Immediate readers can borrow
+the result and retained strings get a copy. A variable changed through
+a reference prevents reuse. The compiler also recognizes comparisons of
+case-mapped strings, short literal classifiers, bounded split fields,
+scratch buffers and an early page of a stable sort. A search starting
+at a byte offset can test up to 1,024 starts with a vector filter before
+returning to the ordinary substring search.
+
+In 21 alternating runs on an M1 Max, reading two log fields took 5.58 ms
+after the change and 18.61 ms before. Repeated project name normalization
+went from 12.88 to 4.36 ms. Reusing a scratch list changed 53.59 to 52.33 ms.
+See [the workloads and single-worker comparisons](bench/automatic/README.md).
+A separate Mosaic test compared all responses byte for byte. Its seven
+searches went from 10.42 to 7.35 ms. Filesystem scan times varied widely.
+
+Quick builds can use clang for the built-in thread pool. Large GCC debug
+builds group small modules together. GCC can prepare a shared header for
+a cold split build. The fallback still compiles each part with the header
+as text. The vgolint debug build on this Mac took 26.04 s with GCC 14 and
+11.11 s with the default clang. Their help output matched. Constant Int
+negations and in-range literal shifts no longer carry an unnecessary panic
+location. This also keeps object files reusable after an unrelated edit.
+
+The first checks found that a compact split still scanned every field.
+A short-search prototype regressed on repeated bytes. Bound the search
+and keep the older algorithm for uninformative samples. A first Mosaic
+run showed slower filtering and noisy scan times, so the search work was
+measured separately. A trial GCC header build on macOS needed compile-only
+mode. GCC also needed the C thread-local path on Apple silicon.
+
+The first CI run found that the tuning test discarded the gate wrapper's
+compiler path and that a line edit rebuilt five compiler parts. Preserve
+the path and omit redundant arithmetic checks. Three successive edits
+rebuilt 3, 1 and 2 parts, with identical generated C. Changing hash weights
+did not improve keyword lookup. Inlining small leaf classifiers did.
+
+The final focused round found no mismatches in its tests (7300-7381 here) against the
+previous compiler and the disabled rewrites, including sanitizer runs
+with both allocators. GCC 14 audited their C. Checked callback linkage
+across split builds with clang and GCC. The local command-line run passed
+94 checks. Its Linux static ELF test requires a Linux linker and failed on
+this Mac with both compiler revisions.
+
+### Streaming record producers
+
+A fresh list of numeric records consumed only by a small sorted prefix,
+a distinct count or grouped sums can now disappear during production.
+A bounded heap preserves ties, and grouped updates keep first insertion
+order. A set used only for its length can count a bitmap and partition
+wide keys. The checked sum still fails after the producer completes.
+See [the measurements](bench/automatic/README.md) for commands,
+compiler choices, and cases where C is faster.
+
+On arm64 macOS, 11 rounds of the three original 3M-row, 1,000-key
+programs gave 7, 8 and 11 ms for top 100, distinct and grouped sums.
+The fastest Rust variants measured 16, 18 and 19 ms, and hand-tuned C
+14, 15 and 15 ms. The 1M-row grouped sum with 2M possible keys previously
+lost about 4%. In 21 alternating runs it took 14.16 ms here, 33.75 ms
+with the rewrites disabled and 16.11 ms in C. At 3M rows with 2M keys
+C still led for grouped sums in both distributions.
+
+The first round missed a named sort key. Grouping sparse inputs into an
+ordinary map was slower on large tables. Added bounded presizing, batched
+prefetch and a count-only partition path.
+
+The final round found no discrepancy in its tests (7300-7381 here) or 464 generated
+size, ordering and key combinations compared with the rewrite disabled,
+including both address-sanitized builds. GCC 14 audited the generated C.
 
 ## Carved slabs handed out while in use
 
@@ -49,6 +404,7 @@ handed out again under them. A leftover now counts only in a slab still of its o
   machine (11 crashes, one with 6 strings changed); with the fix it was right in 50 of 50, and 1,000
   of 1,000 builds of `ts/vtsc.vu` came out right.
 - The wrong number `6793_carve_par_phases` printed once may have been this. Not shown.
+
 ## The direct backend on ARM64: a 91% median
 
 `compiler/x64/direct` only; stock vuc is unchanged. On Graviton4 the median of 33 programs other than vknip went
@@ -103,6 +459,69 @@ changed.
 On 33 programs from `bench/` it wasn't tuned for, the median is 51% of LLVM. They found two more
 bugs, both fixed. `bench/round4/narrow_lists/hist.vu` segfaults in the stock build on the VM used;
 that isn't looked into. Details: `compiler/x64/direct/RESULTS.md`.
+
+## A small edit no longer compiles a whole program again
+
+- A split build compiles a program's functions in parts, after one shared header, and keeps each part.
+  An edit that changes the header compiles every part again, and small ones did:
+  - **An Int const's arithmetic** was in the header with its line (`#define C_LATER (vu_shl(1, 40,
+    VU_L(2984)))`), so a line added anywhere above such a const, a comment too, changed it. It is
+    written as its value now (`const_eval` in `c5_build.vu`). What stops the program where the const is
+    used (an overflow, a division by zero, a shift by 64) stays an operation, with its line, as before.
+  - **A small loop written out** (`unr_inline`) made a const for each new counter name and value, in the
+    header. Its uses hold the value itself (`const_c` in `c2_types.vu`).
+  - Such loops' renamed locals were numbered through the whole program: one more loop renamed those of
+    every function after it. They are numbered in each function by itself.
+- Parts compiled again after a small edit, for a program of 31 functions built in parts of a few lines
+  (`chk_edit_header` in `run_split.sh`), 168 parts in all:
+
+  | edit | before | after |
+  |---|---|---|
+  | a comment above a const | 168 | 1 |
+  | a small loop more in one function | 171 | 20 |
+
+  (Counts of parts, not times: the builds were not timed.) `tools/edit_cost.py` counts them for any program,
+  with a C compiler that compiles nothing. A program with no such const or loop gains nothing:
+  `ts/vtsc.vu` (69 parts, 170 with `--debug`) compiled 1 to 3 (3 to 8) after three small edits before and
+  after. Still every part: a closure with captures added or changed (its struct is in the header), a
+  function that starts or stops being cached (its table's type is). `vu_intern_literal`, a switch over the
+  program's text literals, is in the header of a program that reads JSON and changes with some new literals.
+- Tests `7111`-`7119`: values against Python's, limits, wrapping, consts of consts, seven panics naming
+  the const's line, and same-named loops in two functions.
+
+## Compiler fixes: colliding node ids, narrow lists against threads, the cache cleaned under a build
+
+- **Two checkers gave the same ids.** The struct-of-arrays rewrite checks and generates the program a
+  second time, and what it generates from keeps nodes, and ids, of the first time: a generic function
+  used with a split struct becomes an ordinary function with its instance's body. The second checker
+  numbered the nodes it makes from -1 again, so a generic instance's nodes could have the ids of that
+  body's, and whatever is kept by id (a type, a call's instance, where a list lives) was read for the
+  wrong node. A program failed to compile with an error at a line that moved with every
+  edit; `vu check` and debug builds, which don't rewrite, passed.
+- **It could be silent too**: of two functions of one shape, the second returned a list kept on the
+  stack for the first (`0 0 0` for `7 2 3`, `tests/targeted/7055`). `7054` is the first error in
+  20 lines.
+- The rewrite's own nodes had ranges (-2^40 and -2^41 down) that the parallel build's parts also use.
+  Now one count goes on through both checkers and the rewrite, always down.
+- **A list walked by a loop worth threads is not kept narrow** (`for v in xs: t += cost(v)`). Since
+  the fixed widths (`7bb655fd1`, merged in #209) an `[Int]` whose values are proven to fit fewer bytes
+  was, whatever the loop did. The parallel form takes pieces of the list, which only an ordinary one
+  has, so the loop stayed on one thread, and lost the cache of `cost`'s results that threads share:
+  `tests/targeted/1776` took 4.16 s of CPU time and 9,711M instructions, now 0.27 s and 682M. Its
+  output was right all along, so the check is in `run_cli.sh` (`--checks` names the form picked).
+- The widths' gains stay: a walk whose own passes are cheap keeps its list narrow
+  (`bench/round4/narrow_lists/sum.vu` 1,191M instructions before and after; a first version, which
+  asked whether anything in the outer loop was work, made it 5,935M). Of 301 programs in `bench` and
+  `examples`, none has different C; of 2,673 tests and tools, 20 do.
+- **Cleaning the cache could take a running build's files** (`~/.cache/vu/parts`), which then failed
+  at the link with "no such file". Two ways, both reproduced: a second build of the same program
+  removes every object but its own once the folder holds twice as many as it needs; and a first build
+  of any program removes folders past the 16 newest, or whose source is gone, when they were stamped
+  over 10 minutes ago, however long their build takes. Now a build leaves a mark (`busy-TAG`) in its
+  folder while it runs, and no folder with one is cleaned (a day at most: a killed build leaves
+  its mark). If objects go all the same, the build compiles them again in a folder of its own.
+- `vu run`'s keys are written whole (a new file renamed): another run that read one half written took
+  the program for a broken one and deleted it. Found by reading; the moment is too short to reproduce.
 
 ## CI: what a run spent that wasn't tests
 
@@ -462,7 +881,7 @@ on a wrong suppressions path) are there too; they are not counted as findings.
 
 ## `if x.f in m: ... m[x.f]` with an Int32 field was always false
 
-Found while building a browser in Vu. When the block after `if k in m` only indexes `m` with that same
+Found in a large program. When the block after `if k in m` only indexes `m` with that same
 key, the test and the index share one lookup (`in_fusion`, `if_chain`). For a key that is an `Int32`
 struct field, that lookup was given the field's own address, which it read as an 8-byte Int: a key
 made of the field and the 4 bytes after it, so usually "missing", with no error, and a read past the
@@ -949,6 +1368,7 @@ round passed 51 programs, including automatic workers with a wide operand, retai
 word views, mutable indices, cancellation after overflow and a last-pass bounds failure.
 Both rounds used ASan and UBSan on macOS. GCC 14 accepted the generated C for new tests
 6880 through 6889 with the differential audit flags.
+
 ## from_json's strings as views through a function that returns the value (pipeline -1.2G)
 
 from_json already decoded a string with no escapes as a view of its text (no copy, nothing to free)
@@ -999,10 +1419,10 @@ interface's name, through an interface value, and through a generic bound), whos
 name is never written at a call: it kept copies already, and implementations are now excluded by name
 so that never depends on how they're listed. With the check that every mention is a safe call turned off, 7224 and 7226
 fail under ASan (heap-use-after-free), so they do test it.
+
 ## Libraries built in parts, `--glue`, `-o NAME.o`, `--c-only`
 
-A project embedding Vu in a macOS app (a browser's document library, 8,000 lines of CSS and layout
-code among others, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
+A project embedding Vu in a macOS app (a large library, 15 MB of C) took 43 s to rebuild after any edit: `vu build --lib --emit-c` compiled a
 shared library nobody used (22 s), and then a C adapter that included the C compiled all of it again
 (21 s). Libraries were always one C file; now they're built in parts as programs are, and:
 
@@ -1014,9 +1434,8 @@ shared library nobody used (22 s), and then a C adapter that included the C comp
 
 That library, M-series Mac, 10 cores: 43 s -> 9.5 s from nothing, 1.8 s for the first edit of a
 function, 0.5 s for the next ones, 0.5 s with nothing changed, 5-7 s for an edit to the glue
-(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A parse, style and layout benchmark on it:
-3.82G -> 3.55G instructions (7% fewer), the same output; the browser's document, CSSOM, canvas and
-collection tests and its 1,973 HTML parsing cases pass with both. The object is bigger (each part has its
+(part 0). With `--debug`: 2.7 s, 0.4 s, 0.3 s, 0.2 s and 1.3 s. A benchmark on it:
+3.82G -> 3.55G instructions (7% fewer), the same output; the project's own tests pass with both. The object is bigger (each part has its
 own copies of small functions): linked with `-dead_strip`, 2.28 MB against 2.26 MB.
 
 Attack rounds:
@@ -1845,6 +2264,7 @@ run_ffi.py (leak checks off) 207/0; run_re.sh 3102/0; run_re_inner.sh 3812/0; ru
 programs in the first section), 3 failed: 1183_autopar_stack_overflow (a timeout under load) and
 728_pbkdf2_yields (a timing check), both the same split and whole when run again, and three ffi x28 programs
 (102, 106, 115) that fail the same way with the compiler from before this change on this Mac.
+
 ## Smaller enums: a one-byte tag, and the tag in a Str's or list's capacity (branch vu-agent-e)
 
 An enum was `struct { int32_t tag; union { ... } u; }`: 4 bytes for a payload-less enum (Rust: 1),
@@ -1946,6 +2366,7 @@ run_memory 15 passed; run_ffi (LSan off: it doesn't work on macOS arm64) 62 pass
 passed, 1 failed: 5450_solo_overflow_flush timed out (rc 124) in its split build at a load average
 of ~28; it has no enums, and built split again afterwards it panics as expected in 0.16-0.28 s
 ("split and whole the same: 1832 programs").
+
 ## Carved memory given back: slabs whose buffers are all free go to other sizes or to the system (the size-phases probe 1.33 GB -> 29 MB, Rust 132 MB)
 
 **The gap.** The memory survey's probe (lists of 128 sizes, each size's 20,000 built and dropped in
@@ -2432,6 +2853,7 @@ tests/run_split.sh after it 2,478 passed (its first section 1,814 programs) and 
 5450_solo_overflow_flush's whole build timed out at 120 s while the suite loaded every core; its C is
 the same as before this change, and alone it runs both ways in 1 s with the same output. The gate
 was not run.
+
 ## The pipeline benchmark: one realistic program as the headline number
 
 `bench/pipeline/` is an order-processing batch job, written to exercise many kinds of work in one
@@ -3005,6 +3427,7 @@ std/re's DFA build (about 2% of vgolint); dropping fs.read's fstat (under 0.5%).
 tool bug, not fixed: `vgolint run --default=all` panics (index -1, golint/gossa.vu:575) on a package
 whose only file is a `_test.go`.
 - A relocation to a bare section with no symbol at its start (`.rodata.str1.1`, as `-ffunction-sections -fdata-sections` objects have on Linux) panicked the scan: it read the sign after the target's name past its end (CI part 7, vgolint's split build). The sign is read only when there is one; tests/ffi/elf/bare_x64 is the saved object.
+
 ## Sorts with half the scratch: sort(by:) of big lists, sort(key:) of wide records (mem/points -22% resident memory, lib/sort -9%)
 
 **Survey.** Resident peak (`/usr/bin/time -l`, the most of 3 runs), instructions (best of 3) and, for
@@ -3271,6 +3694,7 @@ tests/run_split.sh after it 2,478 passed (its first section 1,814 programs) and 
 5450_solo_overflow_flush's whole build timed out at 120 s while the suite loaded every core; its C is
 the same as before this change, and alone it runs both ways in 1 s with the same output. The gate
 was not run.
+
 ## The bounded-memory tests measure on macOS
 
 Every `tests/memory/*.vu` read `/proc/self/status`, which macOS doesn't have: `rss_kb` returned 0 and
@@ -3397,6 +3821,7 @@ Tried and dropped:
   the rest.
 - **No always-inline at all** (VU_SPLIT_AI_LINES=0): vknip 662 G (-21%), but the run time the
   attribute was added for goes with it.
+
 ## vu-qs: vu-agent-q and vu-agent-s combined, two fixes
 
 The two sections below, merged (tools/combine.sh), with two fixes found in review:
@@ -3646,6 +4071,7 @@ tests/try.sh, and its C audited with the gate's warnings.
 - `var xs: [Int] = [x]` on the stack until it grows needs a list that knows its buffer isn't the
   heap's (as strings do with a negative capacity); not done (vtsc's 600 K left are about 0.1%).
 - Freeing nothing at exit: vtsc's munmap of its tables is its own extern drop.
+
 ## vlint: no-unnecessary-condition and prefer-optional-chain (every tsgolint 7.0.2008 rule ported)
 
 The last two type-aware rules oxlint 1.94.0 hands tsgolint 7.0.2008 now run in vlint, on vtsc's types
@@ -3684,6 +4110,7 @@ ts/README.md's lines saying otherwise were stale and now say so.
   three other rules on): both rules off 3.35 G median of six against 3.34 G before (the runs vary by
   2%; best of six 3.33 against 3.27); both on +0.6%. On probes/, where these rules have 4,000
   diagnostics, both on +6%.
+
 ## Overlap the first spawned task with main and decode typed JSON faster
 
 A profile of vknip showed its first task waiting for Node on the same thread
@@ -4111,6 +4538,7 @@ Not done:
   strconv. These are skipped with the "not implemented" warning.
 - Assignability and convertibility follow the spec without generic type sets.
 - golangci-lint's own panic on x/net/quic (a go/types Sizeof assertion) isn't reproduced.
+
 ## Length copies unrolled whole on Apple's arm64 too, within a size budget (n-body: 1.39x Rust's cycles -> 0.84x)
 
 A survey of the benchmarks with a reference in the repository (bench/llm's 60 programs against the
@@ -4372,6 +4800,7 @@ the gate's warnings):
 in parallel chunks (parmap), which narrow lists don't support; `[[Int]]` rows; unsigned widths (0..255
 in a byte); bounds through helpers' return values. In bench/, 16 `[Int]`s are now fixed; 77 narrow
 lists have no range proof (values pushed from input or computed without a bound).
+
 ## vgolint: edits and hooks without the go command's compile; undefined names stop the type linters (branch vgolint-speed)
 
 - The fast path: a run whose changes since the last successful build are only function bodies, new
@@ -4530,6 +4959,7 @@ warm: the same within noise (x/tools 0.484 -> 0.472 G best of 7; uuid 0.125 -> 0
 the go command's build of every package overlapped with linting (x/tools CPU 1.66 -> 2.97 s, wall 0.36
 -> 0.62 s; uuid wall 0.06 -> 0.27 s); one file edited: the edited package built (x/tools
 `go/ssa/func.go` wall 0.18 -> 0.79 s, x/net `http2/frame.go` 0.11 -> 0.63 s).
+
 ## std/re: compiling a pattern 7.5x cheaper; vgolint's result cache hits again
 
 Where the time went (instructions retired, `/usr/bin/time -l`): nearly all of `re.compile` was
@@ -4685,6 +5115,7 @@ filled through a var parameter: nothing; (3) hints at and past the pool's larges
 large structs, slices of 1/2/16/17 bytes through multi-byte UTF-8: nothing.
 tests/run_targeted.sh: 2244 passed, 0 failed. `CC=clang tests/run_mt.sh`: 139 passed, 0 failed. The full gate
 wasn't run.
+
 ## An optimized build generates each function once (vu build -17 to -29% instructions, C unchanged)
 
 Profiled with macOS `sample` and measured in instructions retired, an optimized `vu build` (the C
@@ -4859,6 +5290,7 @@ packed in 4 bytes when the text allowed): +7-11% instructions from the width's l
 read. Filling the small form through vu_spans_put for every piece: dijkstra 0.666G, against 0.634G with
 the fill loop. Not tried: a lower VU_NL_MIN for 1M-element Int lists (its comment documents the speed
 cost), a 16-byte Str.
+
 ## The checker's parts share its read-only tables; the split rewrites skip functions with no split (vu check -3 to -9%, memory with threads -19 to -27%)
 
 `vu check` and `vu build` check and generate a big program in parts, in parallel (pcheck, pbuild), and
@@ -4966,6 +5398,7 @@ vgolint picks one. Cost when nothing fails (x/tools copy, warm): the probe answe
 read the files, instructions within run-to-run noise; a module with a cgo package that builds pays
 about 0.1 s a run (0.04 -> 0.14 s). Measured on a machine at load 25-78, so wall times are rough.
 Not done: compile errors outside strict runs (they need every package compiled).
+
 ## The front end's quadratic passes made linear (vu check -33 to -43%, emitting C -23 to -56%); std/re compiles 28% faster
 
 Profiles of large Vu programs (the compiler checking itself, vgolint, vlint, vtsc, vknip) and of
@@ -5060,6 +5493,7 @@ minutes late behind the gate's 16 parts) and the longest gate part (31 minutes).
 
 Not measured yet: the next runs' times (this PR's own runs are the first; the times files come from
 its gate run).
+
 ## Small fixed loops written out; a body's var followed in order (bench/llm Sonnet life -48% instructions, -42% cycles)
 
 Loop copies (versioned, c4_stmt.vu) are made for three levels of nesting at most. Sonnet's Game of Life
@@ -5126,6 +5560,7 @@ Broad comparison against vu-fast-ten (86 programs: bench/llm, bench/lib, bench/w
 Sonnet lifes changed (v2's 0.729G -> 0.364G instructions, 0.193G -> 0.141G cycles); four others moved
 1-2% with identical C (noise); every output the same (rerun after round 3).
 Suites: targeted 2182/2182, TSan 136/136, run_cli 93/94 (the failure is --static, which macOS can't do).
+
 ## A minimum search repeated over lists the loop changes, through a heap (bench/llm dijkstra: Haiku's 680x Rust's time -> 1.1x its instructions)
 
 The two largest single-thread gaps to Rust in bench/llm were algorithms, not code. Haiku's dijkstra
@@ -5183,6 +5618,7 @@ Attack rounds (tests/targeted/5990-5999, each computed by a Python model):
    Variants checked against a Python model: u == 0, u < 1, u < -1, u == -2, u == -1, u < 0, starting
    from u = 0, -1 and -2 (the only differences were Python reading d[-1] where Vu stops). Haiku's
    dijkstra after the fix: 0.93G instructions, as before.
+
 ## More split loops streamed, and a range loop's byte skip in its last if's else (bench/llm: lru -17%, topo -9%, brackets 61 -> 26 MB)
 
 The streamed loop over a split (the pieces read one at a time, the list never built) applied only to
@@ -5273,6 +5709,7 @@ Attacks:
   is unchanged (re-measured).
 
 Suites: run_quick (597, scan, split, lines, stream) 123/123, targeted 2174/2174 (after round 3), TSan (run_mt.sh, clang) 136/136. The full gate was not run here (the machine was shared).
+
 ## The open gate without hand-offs (10 tasks reading 30,000 files on a busy Mac: wall -18% to -49%); where vknip's kernel time goes
 
 On macOS fs.read let at most 2 threads open files at once (the kernel serializes open), through a
@@ -5725,6 +6162,7 @@ difference was within noise. Second round found no discrepancy in six
 targeted tests and 15,000 JSON comparisons against ordinary decoding,
 including malformed input. Checked promotion and edits with a recording
 C compiler. No universal speedup is implied.
+
 ## `if r.key in m:` then m[r.key] is one lookup for a field key too (join over scattered keys -15%)
 
 The fusion of `if k in m:` with the m[k] in its block (in_fusion, c4_stmt.vu: one mfindv, the entry
@@ -6678,6 +7116,7 @@ On Linux x86-64 with GCC 14, bench/cold/slice_fields.vu took 18.29 → 10.42 ms 
 comma-delimited rows and 14.94 → 10.39 ms for 100,000 log lines (medians of 21 alternating
 process pairs against f7e9065, including file reads). Tests compare every slice of small
 inputs with materialized splits and check source mutation, invalid bounds and empty separators.
+
 ## Read string lengths without copying slices or trimmed text
 
 The compiler can now read `s[a..b].len`, `s.strip().len` and `s[a..b].strip().len` from
@@ -6688,6 +7127,7 @@ On Linux x86-64 with GCC 14, bench/cold/line_widths.vu summarized 150,000 log li
 6.21 ms versus 7.70 ms on f7e9065. Measuring trimmed values in a 150,000-line configuration
 file took 6.16 ms versus 6.85 ms. These are medians of 101 alternating fresh-process pairs
 including file reads. Tests cover byte boundaries, empty text, temporary strings and invalid ranges.
+
 ## A parallel loop wakes only the threads its work can use
 
 A loop that runs on the pool by itself (one that writes elements at its counter) times its first
@@ -12255,6 +12695,7 @@ The attack rounds:
 Not done: the inner literal for patterns the VM runs, for literals inside `|` (every branch would
 need the same structure around it) or for a part before it that can contain its first byte (`.*@x`:
 Rust has a quadratic guard for that; here it's simply not used). Not measured on Linux.
+
 ## Round 39 (prototype): adaptive memoization (branch adaptive-memo)
 
 `vu build FILE --memo-train "ARGS"` (repeatable; `--memo-use`/`--memo-save PROFILE`, `--memo-force f,g`
@@ -13118,6 +13559,7 @@ targeted tests pass (`run_quick.sh ""`). Not run here: the full gate.
 Not handled: trees in parameters, fields, list elements or globals; nodes in a list linked by index
 (their indices are visible); while loops; generic and mutually recursive searches; the memory of the
 old nodes. Not measured on Linux.
+
 ## Thresholds for every machine (branch idea-self-tune)
 
 The memory-latency transformations (each_prefetch, ins_prefetch, each_str_prefetch, the gather
@@ -13180,6 +13622,7 @@ nodes, like M1) differs from Zen 3's and Intel's (about 100,000) with nothing in
 them apart, so only a measurement would get both. vu_mrehash's and the dense maps' constants, and
 --memo-train (which measures on the machine already), are unchanged. `vu check --checks` still notes
 "fetched 16 keys ahead" for Int-map lookups on x86, where that copy is compiled out.
+
 ## Searches through an index (branch idea-index-search)
 
 **lix_loop (c4_stmt.vu; vu_lix_* in rt/runtime.c).** A loop that searches a list it doesn't change
@@ -13263,6 +13706,7 @@ of struct elements (`for p in people: if p.id == id`); lists the loop changes (a
 what it didn't find keeps scanning); Byte and Bool lists; generic search
 functions and methods; a search whose value has a call; a list passed to any other function inside
 the loop (even a read-only parameter).
+
 ## Pure calls computed once (branch idea-pure-hoist)
 
 A call in a loop of a pure function whose arguments the loop never changes gives the same value on
@@ -13360,6 +13804,7 @@ macOS); tests/run_cli.sh passes but for `build --static`, which fails on this Ma
 compiler too. Not run here: the full gate. Not done: method calls (`x.f()`), generic functions, Str
 or list results (a kept Str would have to be copied out for each use), calls in par loops (a slot
 per thread would do), and calls whose arguments a loop changes only after its last use of them.
+
 ## Str keys hashed once across maps; `x in [literals]` builds no list (branch idea-intern-str)
 
 The idea was interning repeated Strs. Measured first (bench/round4/intern_str/NOTES.md): a Str-key
@@ -13417,6 +13862,7 @@ hash (tried by hand: no gain on groupby); a cache isn't shared across function c
 is hashed again); `if k in m: ... else: m[k] = v` still probes m twice (only the hash is shared); `x in
 [...]` with a non-literal element, negative Int literals or more than 64 elements builds the list as
 before. Not measured on Linux.
+
 ## Buffers reused across a loop's passes (branch idea-buf-reuse)
 
 A list or Str made fresh on each pass of a loop and dropped at the pass's end was allocated, grown and
@@ -13499,6 +13945,7 @@ templates, and tm shows Vu already at half Rust's instructions), structs with li
 (`let parts = f(x)`) and spares hoisted past an outer loop (an inner loop's spare is freed on each
 outer pass). Not run here: the full gate (CI runs it); run_json.sh's sanitizer cases fail on macOS
 (LeakSanitizer is unsupported here) with either compiler.
+
 ## Loop nests reordered and tiled (branch idea-tiling)
 
 A nest of two or three range loops around one assignment to an element of a `[[Float]]`, `[[Int]]`,
@@ -13594,6 +14041,7 @@ overflow in the order written), calls in the body, four-deep nests, and tiling t
 measured on the M1; a machine with a smaller L2 might want it). Floyd-Warshall gets only the checks
 dropped: its blocked form compares different intermediate sums (k's passes interleaved), which can
 change Float results and does change them with a negative cycle (reasoned, not measured).
+
 ## Parallel unordered loops (branch idea-auto-par)
 
 An `unordered for` whose body can't conflict with anything now runs on Vu's thread pool by itself,
@@ -13942,6 +14390,7 @@ line may be the loop's), what a failed chunk allocated (the program is stopping)
 above. Spectral-norm's cost against main (idea-auto-par's open problem) is untouched by this branch:
 sn.vu 5500, 3 runs, 10.40G instructions on origin/main, 10.87G on idea-auto-par merged with main,
 10.86G here (its C differs from idea-auto-par's only by `VU_AT_PAR` lines, empty in optimized builds).
+
 ## Narrow Int lists (branch idea-narrow-lists)
 
 An `[Int]` whose values all fit in 1, 2 or 4 bytes is kept that narrow, chosen as the program runs and
@@ -16448,6 +16897,7 @@ tests/run_selfhost.sh (fixed point, the seed alone rebuilds it, 71 of 72 edge ca
 aren't from this change: r22_13_chain_20000 crashes this machine's clang with the old compiler too, and
 "vuc_seed.c is stale" because the script builds stage 2 without build.sh's `VU_MEMO=off`).
 Not run: the full gate (the machine was shared), arm64, Linux.
+
 ## Tasks held up by a task that never waits: what pins a started task, and placement tried (branch vu-faster6)
 
 A task that has started stays on its thread, so a task woken from a channel or a timer waits behind
@@ -16499,6 +16949,7 @@ passed tests/try.sh (ASan, UBSan and LSan clean, the C audited) and 3 ThreadSani
 same in every run (about 200). Not run: the full gate, Linux and arm64 (the x86-64 Linux check above
 is of clang's generated assembly, not a run). Wall times were taken while a full gate used every core,
 so only the instruction counts and the held-up counts are worth comparing.
+
 ## Const lists, maps, structs and variants (branch vu-faster6)
 
 `const NAMES = ["a", "b"]` used to fail ("a const must be a number, true/false, text ..."), and with
@@ -16561,6 +17012,7 @@ here (two checked by hand: the abort is ASan's "detect_leaks is not supported"),
 why LSan shouldn't report them, but that's reasoned, not run).
 
 CI on Linux found a leak in test 2803 that macOS's sanitizer can't see (it has no leak checker). A const built at start-up and named only by other consts' values (`BIG` there) is written and never read. In a one-file build its global is `static`, so gcc drops it, along with the only pointer to its list. Such globals are now marked `used`. gcc-14 at -O1 keeps `VC_BIG` with the change and dropped it before.
+
 ## Tuples and multiple return values (branch worktree-agent-abfd03c909291033a)
 
 `fn f() -> (Int, Str)` used to be rejected, and a function that returned two things needed a
@@ -16645,6 +17097,7 @@ expression), neither from this change. run_modules.py can't run its output cases
 LeakSanitizer); 65_tuples_across passed tests/try.sh instead.
 
 Not checked: the full gate (not run for this batch), Linux and arm64.
+
 ## while v = opt:, if v = opt and cond:, optional chaining x?.name
 
 Three forms for optionals (SPEC.md, "Control flow"):
@@ -16704,6 +17157,7 @@ compiler before this change differs from its seed the same way). run_tools.py (v
 passed. vu fmt prints the new tests back unchanged (a comment as a block's first line is moved to
 column 0 by vu fmt, as it was before this change). Not checked: the full gate (not run: other gates
 were using the machine), Linux, arm64, vu lsp with the new forms open.
+
 ## Default parameter values and named arguments (branch vu-faster6 + defaults)
 
 `fn f(a: Int, b: Int = 2, c: Str = "x")` gives trailing parameters defaults, and a call can name its
@@ -16782,6 +17236,7 @@ VU_MEMO=off: with it, the compiler's C equals the seed), run_pure, run_memo, run
 (lsp, vu test) and run_fmt (2,714 passed) as they are, and run_modules (60 passed) and run_ffi (50 of
 53: the three par-loop checks fail on this Mac with the old compiler too) with leak detection off,
 which macOS's ASan doesn't have. Not checked: the full gate, Linux and arm64, the debugger suite.
+
 ## par for: a chunk split after it is taken (bench/workloads/par_skew.vu, branch vu-faster6)
 
 A `par for` hands its passes out in chunks of cnt / (threads * 16) from one counter, and a chunk,
@@ -16886,6 +17341,7 @@ Not checked: the full gate (not run for this batch); Linux, arm64 Linux and x86-
 64-bit compare-and-swap and posix_memalign only); wall times on an idle machine.
 (**Later**: the slots belong to each par for's job on the pool's list, and a chunk of one pass gets
 none: "One pool for concurrent, split and nested par loops".)
+
 ## Nested par loops share the pool (branch vu-par-nested)
 
 A `par for` can't be written inside another, but a par body may call a function that has one, and
@@ -16952,6 +17408,7 @@ passed, 0 failed; tests/run_lib.sh (par loops in exported functions): 16 passed;
 audited with gcc-14 -Wall -Wextra: no warnings. Not checked: the full gate, Linux and arm64, and
 wall times on a quiet machine. (**Later**: a nested loop is a job on the pool's list, shared only
 once its chunks left are worth 50 us: "One pool for concurrent, split and nested par loops".)
+
 ## Comprehensions (and why there is no .map/.filter)
 
 `[x * 2 for x in xs]`, `[x for x in xs if x > 1]`, `[i * i for i in 0..n by 2]`, `["{k}={v}" for k,
@@ -17088,6 +17545,7 @@ Not checked: the full gate (not run for this batch: another gate was running on 
 Linux, arm64 and OpenMP builds (the `#if VU_PAR && !_OPENMP` path is the only one changed); the
 exported-function half of `vu_par_mine` (a panic there on a pool thread still ends the process, so
 no test can make it land on the caller reliably).
+
 ## One pool for concurrent, split and nested par loops (merge of pool-share into vu-features1)
 
 Three changes to Vu's pool were made apart, and the two already merged ("par for: a chunk split after
@@ -17344,6 +17802,7 @@ which Apple clang crashes on, and the seed check, which builds without build.sh'
 new output tests also ran as debug builds and with VU_SPLIT=always. Not checked: the full gate,
 Linux (LeakSanitizer; `tests/run_modules.py` needs it, so 66_or_arms ran only through tests/try.sh),
 arm64.
+
 ## Set[T] (branch vu-types7)
 
 `Set[T]` for Int, Byte, Bool and Str elements: `var seen: Set[Str] = {}`, set literals `{'a', 'e'}`
@@ -17572,6 +18031,7 @@ Attack rounds (tests 2995-2997, tests/memory/int_map_spread.vu):
 
 Each new output test passed tests/try.sh (ASan, UBSan clean, the C audited), and built with gcc 14.
 Not checked: LeakSanitizer (macOS), Linux, arm64, the full gate.
+
 ## Lent lists: a slice of a borrowed list returned without a copy (branch vu-copy)
 
 A function that returns a slice of a list it only reads (`var o = t.L[a..b]; return o`, or another
@@ -17619,6 +18079,7 @@ Attack rounds (tests 3080-3087):
 
 The whole targeted suite passed (1676). Each new output test passed tests/try.sh (ASan, UBSan clean,
 the C audited). Not checked: LeakSanitizer (macOS), Linux, arm64, ThreadSanitizer, the full gate.
+
 ## Split builds inline across their parts (branch vu-split)
 
 An optimized build of a big program (more than about 6,000 lines of C in its functions) is split
@@ -17687,6 +18148,7 @@ Attack rounds:
    targeted output and panic test and example (1157 programs) optimized, in parts of 40 lines,
    against one file (`RUNOPT=--release SPLIT_LINES=40 tests/run_split.sh`): all the same.
    `tests/run_split.sh` now also runs 3000-3049 and every 25th such test that way.
+
 ## Faster: list growth and allocation (branch vu-grow)
 
 Profiled vgolint (golint/main.vu, `-j 1`, no caches, built with `VU_SPLIT=off`; xctrace Time
@@ -17872,6 +18334,7 @@ Attack rounds:
 The whole targeted suite passed (1,691 tests). tests/run_selfhost.sh: "the seed alone builds the
 same compiler" (the seed built by Apple clang at -O1) passes. Its two other failures ("vuc_seed.c is
 stale" and r22_13_chain_20000) also fail on main. Not checked: Linux, the full gate.
+
 ## Page faults: where they come from; lists of big elements start smaller (branch vu-par9)
 
 The question: a minor page fault costs about 7,300 kernel instructions on this M1 (a C test that
@@ -18051,6 +18514,7 @@ it needs `detect_leaks=0`, since macOS ASan has no leak detection. Every runnabl
 ways (run_differential.sh's checks, run in parallel) printed the same output. The only failures were
 11 TLS programs that clang can't build here (no OpenSSL headers), as on main. The whole targeted suite
 passed (1,700 tests). Not run: tests/run_mt.sh (TSan).
+
 ## Memo values computed in place: `m.get(key) else value` (branch vu-share10)
 
 **The feature.** `m.get(key) else EXPR`: the first task to ask for `key` runs `EXPR` right where it is,
@@ -18298,6 +18762,7 @@ fannkuch, mandelbrot, spectralnorm and render unchanged, nsieve 0.720 → 0.722 
 
 The whole targeted suite (tests/run_targeted.sh, which now builds through the precompiled header):
 1725 passed, 0 failed. The gate wasn't run on this branch.
+
 ## The six benchmarks against C and Rust on Apple clang (branch vu-bench11)
 
 Where Vu stands on this Mac (M1 Max, Apple clang 21, rustc `-C opt-level=3 -C target-cpu=native
@@ -18344,6 +18809,7 @@ of Int where `b - a` needs all 64 unsigned bits, against a Python model) and 345
 last pass is one past the end still panics there, with the same message): found nothing. 2: the 100
 targeted tests matching step, range, loop and by_: all pass. The whole targeted suite (tests/run_targeted.sh): 1723 passed, 0 failed. The
 gate wasn't run on this branch.
+
 ## Faster: substring search in vectors, constant text folded, pure constant calls kept once (branch vu-tools11)
 
 Profiled vjq and vlint fresh (xctrace Time Profiler on `-Wl,-no_deduplicate` builds). All changes are
@@ -18418,6 +18884,7 @@ three filter positions by byte rank (slower), going straight to the vector stage
 **Risks.** Once-calls trust the purity analysis: a function it wrongly calls pure would now run once.
 Kept values live until the process exits (at most about 1 MB each, one per call site). Checked on
 macOS arm64 only; the SSE2 and portable paths of `vu_b16_none`/`vu_b16_sum` were not run.
+
 ## Faster: small Str wrappers lend; where vtsc's time goes (branch vu-tsc11)
 
 **Small wrappers lend.** A function that returns a parameter's string or a field reached through it
@@ -18661,6 +19128,7 @@ That happens in every build, not only with the jumps, so it's left as it is. try
 3800-3803 (ASan/UBSan/LSan, C audit). run_quick over _pf/map/probe/steal/view/lend/soft/jump/oob/
 overflow/in_ passed 339/339. The whole targeted suite (tests/run_targeted.sh): 1,753 passed, 0
 failed. The gate wasn't run on this branch.
+
 ## Round 12A: compile speed (branch vu-r12a)
 
 The goal was a faster `vu build` with nothing changed in the programs built: fewer instructions in the
@@ -18998,6 +19466,7 @@ branch.
 Risk: a marked function's last locals stay allocated until process exit, the same as `main`'s. The
 tail rule means only light work can run in that time. That work is built-in calls, which can still
 allocate: a large `fs.read` after the call would add to peak memory.
+
 ## Round 13B: list growth (branch vu-r13b)
 
 Round 13A put memmove at 6.2% of vgolint's time samples (about half of it list growth), 6.3% of
@@ -19223,6 +19692,7 @@ macOS only, and eprint's change is plain stdio. Group-readable folders of anothe
 supplementary group, ACLs that deny listing a folder its mode bits allow, and sandbox profiles: the
 fast way decides from mode bits alone, so a folder whose ACL denies listing but allows search would
 now be passed through on macOS (as openat2 does on Linux) where the walk stopped with EACCES.
+
 ## Round 13D: checker speed (branch vu-r13d)
 
 The goal was to make `vu check`, the front end of `vu build`, and the editor's check on every edit
@@ -19966,6 +20436,7 @@ All of them were identical at each step. `build.sh` reached a fixed point.
   - `r22_13_chain_20000.vu` fails because Apple clang 21 crashes ("Illegal instruction: 4") on the
     C for the chain. The starting compiler fails the same way, and the emitted C is unchanged
     (it's in the snapshot).
+
 ## Round 14E: known-non-negative indexes (branch vu-r14e)
 
 The lead from 14C was that `nn_names` (the Int locals known >= 0) drops a range counter when the body
@@ -20308,6 +20779,7 @@ Not done:
   project.
 - `soa_check`'s walk over functions could run in batches, about 3% of vlint's front end.
 - Linux/gcc wasn't measured. The full gate was left to the coordinator.
+
 ## Round 15B: threaded runtime overhead, continued (branch vu-r15b)
 
 After round 14A, the compiler checking itself (`vuc check` on a frozen copy of vuc.vu, release build)
@@ -20736,6 +21208,7 @@ Checks run:
 - **A last-use move for `m.get`** where its result is consumed, and Int-key memo maps in vtsc.
 
 The full gate wasn't run (left to the coordinator). Linux/gcc wasn't measured.
+
 ## Round 16B: more of the compiler on the pool (branch vu-r16b)
 
 The goal was the wall time of `vu check` (the language server's check), `vu build`, `vu build
@@ -21238,6 +21711,7 @@ Checks: build.sh reached its fixed point after each fix; `run_quick.sh` on move,
 oc_, fld, loop, last, spawn, task, mt_ and 480 patterns (317 passed, the new tests included). The
 whole targeted suite and the full gate weren't run (left to the coordinator's gate); Linux/gcc wasn't
 checked.
+
 ## Round 17B: vlint and vjq (branch vu-r17b)
 
 **x28 for glue that starts threads, registers exit functions or hands out callbacks.** Round 15B kept
@@ -21494,6 +21968,7 @@ The next lever in the same place is the rewrite itself: `soa_rewrite` (`soa_fn_m
   constants).
 - Attack round: `--lib` with exports and a plain struct, FFI glue programs (extern blocks, the
   `chead` path) and the JSON programs all gave the same C. It found nothing.
+
 ## Round 18B: what s_parmap costs in release emit (branch vu-r18b, measured, nothing changed)
 
 A fast round. The goal was cheaper release C emission, starting with `s_parmap` (Round 14D: about
@@ -21597,6 +22072,7 @@ against base-fb2dedc6.
    the Str index changed by `+=` and `=`, `m[s]` replaced, a `for` variable as the index, an index
    reassigned in a loop). Nothing found. `run_quick.sh map probe fusion nested _pf entry 496`: 160
    passed.
+
 ## Round 17D: edit-rebuild latency (branch vu-r17d)
 
 The loop measured: edit one function of a big program, then `vu run` (quick), `vu build --debug` or
@@ -21854,6 +22330,7 @@ conditions change the pair, a nested fn and a lambda), 4982 (generic, key kinds)
 spawn), 4984 (elif conditions); expected values from Python models (4983's par and spawn sums too).
 `run_quick.sh map probe fusion nested _pf pf_ entry 496 497 498 499 elif`: 183 passed. The gate
 wasn't run on this branch.
+
 ## Round 19C: where vgolint -j 1 spends its time, by runtime pattern (branch vu-r19c, measured, nothing changed)
 
 A fast round. Profiled the base (a0d42282) vgolint on the bench workload (`run --no-cache --no-config
@@ -21881,6 +22358,7 @@ function, which copies the cached name out, where `==` on the same call already 
 
 Nothing here is a single construct that pays: the two biggest runtime costs are a cache miss and list
 growth that earlier rounds already made inline and allocation-light (`vu_lgrow`).
+
 ## Round 19D: where clang's time goes on cold release builds (branch vu-r19d, no change kept)
 
 The goal was less C-compiler CPU on cold `vu build --release` of the big programs by compiling code
@@ -21913,6 +22391,7 @@ flatter still (106 CPU s, largest part 4.0 s, largest function 3,243 lines of a 
 So no lever on cold code pays: the compile time is spread over warm user functions. Round 12C's
 measurements (`-O2` parts, fewer copies, no loop versioning) remain the known trade-offs, each
 costing vgolint 0.5-3%.
+
 ## Round 20A: an Int-key map's control bytes and buckets in one block (branch vu-r20a)
 
 A fast round on Round 19C's finding that a third of vgolint's Int-key lookup samples wait on the
@@ -21941,6 +22420,7 @@ Tests: 5060 (grown, shrunk, refilled, copied, moved into a struct, cleared and r
 dense to hashed, list and map values, Byte and Bool keys) and 5061 (300,000 keys, past the pool,
 through the prefetching loop), expectations from a Python model; both clean under try.sh's
 sanitizers; run_quick on map, dense and set_ (154 tests) passes. Attack round 1 found nothing.
+
 ## Round 20D: attacking split builds' line encoding (17D) and one-block map tables (20A) (branch vu-r20d)
 
 An adversarial round. One real bug found and fixed (older than both rounds, in split and one-file
@@ -22071,6 +22551,7 @@ Self time is flat. The largest single items are the hash maps' Str-key lookups, 
 **Nothing kept.** No single avoidable cost is above about 4%. What would pay is structural:
 `vu check` not building C text it throws away (generation is 60% of the work and its strings and
 lines a good part of that), or generating functions on the pool. Both are larger than one round.
+
 ## Round 20E: returning large structs by value (branch vu-r20e, measured, nothing kept)
 
 Round 20C saw a 256-byte Node copied on return. Measured on the compiler's own C (Apple clang 21,
@@ -22093,6 +22574,7 @@ Round 20C saw a 256-byte Node copied on return. Measured on the compiler's own C
   local. Removing the copies needs an out-pointer calling convention for functions that return large
   structs (every call site, function values, generics, closures, memoized and lending copies), for
   at most the 2% above and likely under 1% in practice. Not attempted in this round.
+
 ## Round 20F: where vtsc --jobs 1 spends its time (branch vu-r20f, measured, nothing changed)
 
 A fast round. Profiled vtsc on the bench workload (`--jobs 1`, VU_THREADS=1, gx, md5 3280f65b), base
@@ -22239,6 +22721,7 @@ string, so that's small beside the passes), and holds them twice at the join, as
   compr, autopar, par_, spare_, 1904, 528: 163 passed. One round of attacks; it found nothing.
 - Not done: pipelines (`pp`, 0.33 MB of vknip) compile their loop three times; the split copies'
   limits could be tuned per program, but each cut measured cost vgolint 2.4% or more.
+
 ## Round 21B: a column's length raised without a compare-and-swap when it has one writer (branch vu-r21b)
 
 A fast round on 20F's hottest spot: ts/ctab.h `ct_cover` raised a column's length with a `casl` loop
@@ -22270,6 +22753,7 @@ slack 63 and 0: no reports, stdout md5 as serial. vlint not under TSan (its par 
 as before). The stress test catches the mistake this guards against: a copy that says one writer
 but doesn't bracket the tasks panics `ct_at: index out of range` in 5 of 5 runs (also in a
 `VU_SPLIT=always` build, so the flag is one for all the parts; split_state.py: 0 statics not allowed).
+
 ## Round 21C: vgolint -j 10's serial start (branch vu-r21c)
 
 A fast round on where vgolint -j 10 loses parallel efficiency (the bench workload: `run --no-cache
@@ -22374,6 +22858,7 @@ a `vu_push` (vgolint's largest saving is 956 bytes, `printer.intersperse_comment
 behavior at the boundary, so nothing was changed in the compiler. Cold build time wasn't measured (the
 size change bounds it). What makes a pipeline big is the callee inlined into its chunk once, which
 this can't remove.
+
 ## Round 21F: pipelines compiled once more, and vjq's split parts (tried, not kept)
 
 Branch vu-r21f (3cea95e1) made each pipeline a single loop that falls back to the call in order inside
@@ -22388,6 +22873,7 @@ and `run.obj_room` (130 lines with its #line lines, over the 80-line copy limit)
 than its only caller `run.set_key`. Moving every function with one caller into that caller's part grew
 vtsc's code 2.3% and vlint's 2.8% and cost vlint1 +0.53% and json +0.33%, so it was dropped too; vjq's
 +0.64% stands.
+
 ## Round 21A: panics behind a pass that never ends, in sums, searches and parallel recursion (branch vu-r21a)
 
 20G left one hang (its "not fixed" part): an Int sum or search run on the pool (`vu_par_run_try`,
@@ -22556,6 +23042,7 @@ last_use, field_move, fpok, move_: 32 passed.
 Not done: `pf_count` (+2.1% when doubled) walks every statement for probe-fusion pairs whether or not
 the block has any; a cheap test for "no `in` or index by a name below" needs a per-node summary that
 the in-place statement rewrites (hoisted tries) would have to keep current.
+
 ## Round 22A: two threads panicking at once flushed stdout together (branch vu-r22a)
 
 ThreadSanitizer on Linux CI reported a race in `vu_oflush` (called from `vu_fail` on two threads)
@@ -22584,6 +23071,7 @@ made for any concurrent prints from tasks), and none with the annotation; on mac
 Output of a panicking program unchanged (the first panic's message, then what was printed before it:
 1711, 5181, 5183 checked). print's hot path is the same C outside TSan builds: vjq 0.8128G -> 0.8127G
 instructions, json 2.3211G -> 2.3182G (3 runs, outputs identical).
+
 ## Round 22E: vlint's module record cache written without a rename when a package has no file (branch vu-r22e)
 
 A profile of the bench's vlint1 (`vlint --threads=1 vtests probes`, the bench's cache folder empty
@@ -22625,6 +23113,7 @@ rename). Five rounds of two vlint processes (one thread and all threads) on one 
 once, then a third run: the same output from all three, 69 files the same as a lone run's, no
 temporary files left. run_quick (fs_, ffi): 10 passed. Not measured on Linux, where a rename is
 cheap; the write saved there is one rename a package.
+
 ## Round 22K: a narrow list's element stores always inlined (branch vu-r22k)
 
 The question: which benchmark is furthest from the same algorithm in plain C, and why. Each of the
@@ -22724,6 +23213,7 @@ vuc_frozen.vu --release`, 4.37-4.42 G instructions) put 14.6% of samples in the 
 
 The 14.6% is mostly the first touch of a node (its `k` is the first field read), which no compare
 representation removes. Nothing changed; the experiment's scripts are not in the repository.
+
 ## Round 22G: vgolint -j 1's system calls, tree growth and short blank runs (branch vu-r22g, measured, nothing changed)
 
 A fast round on the bench's vgolint workload (`run --no-cache --no-config --default=standard -j 1
@@ -22748,6 +23238,7 @@ lists `./x`, loading lists `x` again): about 0.05 G (0.55%) to save. Page reclai
   (87.5% of blank runs in x/tools' Go source are one byte long): vgolint +0.51% (9.0411 to 9.0865 G,
   ranges apart), vlint1 +0.41%. The scalar pass that then takes the one byte, plus the block test
   redone at the next position, costs as much as the block did. Dropped.
+
 ## Round 22I: clang's ConstraintElimination pass on split builds (branch vu-r22i, measured, nothing kept)
 
 Where clang's CPU goes on a cold `vu build --release` (empty cache: `XDG_CACHE_HOME` pointed at a
@@ -22791,6 +23282,7 @@ own work 4.2), code generation 41 s.
 What would let it go: the compiler proving those loops' indexes itself (a `while` counter that
 starts at 0 or more, only grows, and is compared with `len` before each read), which would also help
 gcc builds. Not done here; nothing in the compiler changed.
+
 ## Round 22J: pool buffers aligned to cache lines (branch vu-r22j, measured, nothing changed)
 
 Round 22H found Node (256 bytes) starting anywhere in a cache line: a list's buffer up to 1,024 bytes
@@ -22870,6 +23362,7 @@ since a non-optional struct field is stored inline); and about 400 field uses to
 `ret` and `names` shared with other structs (FnInfo, Sig, TNest, PureScan...). Under the ~3% cycles
 this round asked for once that is counted; not attempted. The scripts (field counts, the clang-guided
 rename, the patch) are in the session scratchpad, not the repository.
+
 ## Round 22L: what a loop's own test proves about its index (branch vu-r22l; the ConstraintElimination flag not turned on)
 
 Round 22I found that turning off clang's ConstraintElimination pass (`-mllvm
@@ -23103,6 +23596,7 @@ as a module and as a search entry, a file as a search folder (ENOTDIR), `~/.jq` 
 and as a folder with `main.jq`, HOME a link and a file, `get_search_list` and `modulemeta` through a
 link: 196/196 the same as jq, before and after. A search folder without read permission (mode 000,
 not committed: git keeps no mode 000) also the same. Found nothing.
+
 ## Round 22O: ConstraintElimination off for big programs, with two more facts (branch vu-r22o)
 
 Round 22I found clang's ConstraintElimination pass 6-7% of a cold release build's clang time; Round
@@ -23367,6 +23861,7 @@ the same junk; a relative XDG_CACHE_HOME: built (no batching); three cold builds
 into one cache: all exit 0, the 80 objects the base's, no temporary files left; a `--debug` build: the
 objects' compilation folder the build's. Nothing found. Not run: Linux (gcc builds don't batch: no
 precompiled header; clang on Linux batches the same way, untested here), the full gate.
+
 ## Round 23C: C library functions bound past libSystem on macOS (branch vu-r23c)
 
 **Where a program's fixed cost goes** (macOS 26.6, M-series, `/usr/bin/time -l`, median of 7). A C
@@ -23430,6 +23925,7 @@ supported on this platform" (sanitizer builds, unchanged). The gate wasn't run.
 Made opt-in before merging (`VU_SYSLIBS=1`), not the default: the libraries under libSystem are Apple's
 implementation detail, so a binary bound to them could fail to start on a later macOS that moved a
 function, and released tools run on other machines. The numbers above are with `VU_SYSLIBS=1`.
+
 ## Round 23G: `vu lsp` answers over a live pipe, and checks a burst of changes once (branch vu-r23g)
 
 Measured `vu lsp`'s latency per edit on the big programs with a Python client that waits for each
@@ -23491,6 +23987,7 @@ is half read, and the 5 ms grace; (2) notifications other than changes (`$/cance
 `initialized`) ran the pending checks early: now only requests and exit do; (3) my own test
 expected a module opened alone to check clean; `vu check` of a module says it has no main, before
 and after (a limit of the server, unchanged). run_quick (543, stdin, os_: 10) passed.
+
 ## Round 23B: Int-key map lookups and inserts (branch vu-r23b, measured, nothing changed)
 
 A fast round on vtsc's Int-key maps (base 0824023d, origin/vu-faster22). Measured first, on vtsc's C
@@ -23527,6 +24024,7 @@ SoA layout or a smaller bucket changes nothing for the hits (the key and value s
 So nothing here reaches the round's 1.5% on vtsc: the probe is short and what costs cycles is the
 first touch of a big table's lines, which reading more at once made worse. Not measured: vgolint (its
 Int-key maps are the same templates; the round stopped on vtsc's numbers).
+
 ## Round 23E: walking each statement once for `count_names` and `pf_count` (branch vu-r23e, measured, nothing changed)
 
 `stmts` walks every statement of a block whole, nested blocks included, for `count_names`/`count_names_f`
@@ -23634,6 +24132,7 @@ supported on this platform", as before. tests/run_mt.sh: 120 passed, 2 failed: 7
 a C hello's 2) and the one thread-local variable (`vu_tid`, `__tlv_bootstrap`); taking
 `pthread_get_stack*_np` out of the main thread's path (its bounds from `vu_start`'s frame) saved
 nothing measurable while `vu_thread_guard_slow` stays reachable (11.86-11.89M), so it wasn't done.
+
 ## Round 24E: fewer C imports for programs on one thread (branch vu-r24e)
 
 **Where it went.** After 24B a Vu hello still imported 26 C functions (a C hello: 2), and a C program
@@ -23700,6 +24199,7 @@ run_quick panic stack overflow recurs exit map set_ signal atexit spawn memo lix
 headers with CC=clang, as before). Linux builds weren't run here (no Docker): the Linux paths changed
 are VU_SOLO's (no-op stdio locks, the static `vu_tid`, VU_PANIC from after argv, which glibc's start
 reads the same way) and VU_NO_SEED; the stack-bounds change is macOS-only. The gate wasn't run.
+
 ## Round 24H: `vu lsp` checks only the edited file when only function bodies changed (branch vu-r24h)
 
 Round 23G found every edit's latency was the whole check (ts/vlint.vu ~0.52 s); Round 24G's survey put
@@ -24790,6 +25290,7 @@ standard library, x/tools, opensearch-go and x/net):
 (golangci-lint reads that package's file; vgolint reads only the linted package's); unparam's
 message for a folder file that doesn't parse (it prints the parse error); the user's own
 repositories (nothing here runs on them).
+
 ## vgolint: gosec's AST rules (branch vgl-gosec)
 
 vgolint runs gosec as golangci-lint 2.14.0 runs it (gosec v2.29.0):
@@ -25536,6 +26037,7 @@ its own file's text, under the sanitizers; a FIFO's open left blocking with a ca
 found in the cap. Found on the way, older than it and not fixed here: a task whose `fs.read` blocks
 (a FIFO with no writer) blocks every task on its thread, the main one too when it lands there. Test
 5465.
+
 ## Optimized builds on Linux use clang when it's installed (branch vu-clang-linux)
 
 `vu build` on Linux compiled with `cc` (gcc, on most systems) unless `CC` said otherwise; quick
@@ -25715,6 +26217,7 @@ On aws-sdk-go v1.55.7 (3848 issues): one line differs, where two of wsl's issues
 uniq-by-line keeps one. wsl reports from a Go map, so which one golangci-lint keeps varies: on
 that package alone it gave vgolint's answer six runs out of six. The other corpus modules weren't
 run (stopped to leave the machine to two gates).
+
 ## A cache hit in 35 instructions instead of 60 (branch vu-memo-hit)
 
 A hit in a cached function's cache cost about 60 instructions on arm64 (`vu_amw_f` disassembled), a
@@ -25880,6 +26383,7 @@ client libraries) work against it: `vu build redis/main.vu -o vuredis && ./vured
   HyperLogLog and geo types, SCAN returns every key in one call (correct, since COUNT is a hint, but
   one big reply for a big keyspace), ZRANGE sorts the set on each call, and integral scores from 1e18
   to 2e19 are written whole where Redis's Grisu digits sometimes write them as `7e+18`.
+
 ## vuzstd: Zstandard in Vu, no C library (branch vuzstd)
 
 `std/zstd.vu` reads and writes Zstandard (RFC 8878), written in Vu alone: `zstd.decompress(data)?`,
@@ -25963,6 +26467,7 @@ and writing the sequences 1.68 G (7.4 million of them, 227 instructions each).
 The third and second rounds found nothing; they're in `run_zstd.py` now (the damaged frames, 300 in
 the release build and 100 under the sanitizers, the windows and the bombs). Not done: dictionaries,
 levels past 1's greedy matching (`compress_level` takes 1 and up but matches the same way), streaming.
+
 ## vuproto: Protocol Buffers (2026-12-13)
 
 `proto/vuprotoc.vu` reads `.proto` files (proto3, and proto2's required, optional, defaults and
@@ -26049,6 +26554,7 @@ every side:
 vuvips does the same work as C (instructions within 0.1%) and 16% fewer instructions than govips; wall
 times on this machine moved by 10-15% between runs. Thumbnail and resize: all three within 3% in
 instructions (govips 4.65 G against 4.53 G for resize).
+
 ## vugrep: a ripgrep-style recursive search (branch vugrep)
 
 `grep/` holds vugrep (`./vu build --release grep/main.vu -o vugrep`), a recursive search in the
@@ -26148,6 +26654,7 @@ Not done: multiline search (`-U`), `--sort`, `--replace`, `-L` (following links)
 encodings than UTF-8/UTF-16 with a mark, Unicode classes (`\w` is ASCII, `\p{..}` unsupported), the
 rest of rg's options, `.rgignore`, core.excludesFile set elsewhere than the default path, and
 `info/exclude` in a worktree (whose `.git` is a file). Files are read whole (no mmap or streaming), so a file is held in memory while it's searched.
+
 ## std/re: a byte table, ^ that ends the search, and texts found with memmem (branch vu-idea-re)
 
 Three changes in `std/re.vu` (plain Vu; no compiler or runtime change, so no new seed):
@@ -26217,6 +26724,7 @@ the rules for this run), Linux, text that isn't UTF-8 beyond the existing inner-
 and the random suites' non-ASCII characters, DFAs near the table's size limit, and patterns with
 many texts in `|` (each text is one memmem per occurrence; with hundreds of texts an Aho-Corasick
 search would be better).
+
 ## Str methods: split() and strip() 16 bytes a step, replace() sized once (branch vu-idea-str)
 
 Most of the Str search methods were already vectorized (`find`, `in`, `count` and `replace` go through
@@ -26262,6 +26770,7 @@ Not checked: the full gate (not run: the machine was shared); `tests/run_arm64.s
 examples/json weren't measured. `split(sep)` with a separator of several bytes, `rfind`, and
 interpolation/concatenation chains were looked at and left as they were (`vu_str_tmpl` and the
 append forms already size once).
+
 ## Floats to text from one product (branch vu-idea-numfmt)
 
 `"{x}"`, `to_json` and a struct's text print a Float as before (printf's `%.*g` for the first of 15,
@@ -26326,6 +26835,7 @@ Not checked: the full gate (not run: about 20 sessions share the machine); Linux
 other C compilers (only Apple clang here); the rare exact ties at 15-17 digits (0.45% of the
 harness's deliberately tie-heavy values, such as 2^-25) still go to printf, as before, so they weren't
 made faster.
+
 ## Channels: values handed over directly, a cheaper lock on macOS, selects that look before locking (branch vu-idea-chan)
 
 Only the channel and select code in `compiler/rt/tasks.c` changed (the scheduler is untouched, apart
@@ -26394,6 +26904,7 @@ connections (the select change keeps their path, but they weren't run). Not done
 single-producer/single-consumer path (it needs the compiler to prove one sender and one receiver),
 batching wakeups beyond what handoff gives (a wake already happens only when someone waits), and
 registering a select with each channel in the same lock hold as its last look.
+
 ## The parts of a check or build don't copy every source line (branch vu-idea-ctime)
 
 A profile of `vuc check ts/vlint.vu` (`sample`, 4 runs, `VU_THREADS=1`) put 14-28% of the samples
@@ -26443,6 +26954,7 @@ end does (17.37-17.63 before, 17.10-17.52 after). Peak resident memory of the vl
 
 Not checked: the full gate (not run: the machine is shared), the language server's checks
 (lsp_replay.py, run_tools.py), and random errors injected into the big programs.
+
 ## The `http` module's request path: fewer copies per request (branch vu-idea-http)
 
 `std/http.vu` only (no compiler or runtime change). What a request cost the server, measured on
@@ -26489,6 +27001,7 @@ three runs. run_cors.sh skipped both its runs (no Playwright here) and run_sse.s
 (Python's h2 module isn't installed), so neither checked anything. Not checked: those two, run_auth,
 run_net, run_h2 and the http/web targeted tests (not run within this round's time), the full gate, Linux, TLS and HTTP/2
 under load, and the speed on Linux.
+
 ## Scanning loops bounded by their own length: no self-comparison in the guard (branch vu-selfcmp)
 
 A scanning loop such as `while i < s.len: ... s[i] ...` is versioned with a guard that its index
@@ -26579,6 +27092,7 @@ nothing in the code under test; my own mistakes were test ones (a name `by`, a k
 list a view had frozen). The gate found one: the pointers were numbered across the whole
 program, so a build whose queue is generated in parts (pbuild) named them differently from one built in
 order (12 programs' C differed); they're now numbered in each function, like the compiler's other names.
+
 ## Parallel loops' C builds without Vu's pool (branch vu-rsite)
 
 A program with an automatic parallel sum, search, pipeline or map emitted C that compiled only with
@@ -26600,6 +27114,7 @@ written), mandelbrot (the comparison build lacked vu's -ffp-contract=off; identi
 326_net_par (os.sleep inside a par loop is stopped through the pool's per-thread state; without the
 pool the loop runs in order and the check doesn't fire). Before the change, 78 of them didn't build.
 The compiler rebuilds to a fixed point. Not run: the full gate, Linux.
+
 ## Bulk byte writes and Float bits (branch vu-bytes)
 
 Writing binary data meant pushing one byte at a time, with a check for room on every push, and Vu had
@@ -26636,6 +27151,7 @@ non-byte source and writing to a list a loop is borrowing are refused). `tests/t
 under ASan/UBSan, no C warnings. `run_quick.sh` over read_le, bytes, take_str, float, push and list_: 92
 passed. Rounds: the first found nothing in the compiler (two failures were my tests' own line number
 and an Int literal Vu doesn't take). Not run: the full gate.
+
 ## Blocking calls don't stall a thread's other tasks; macOS servers woken half as often (branch vu-sched)
 
 **A task blocked in a system call stalled every task on its thread.** A task that has started never
@@ -26765,6 +27281,7 @@ carving forced on (VU_EXIT_FREES removed), so freed medium buffers are poisoned 
 seen by TSan: same output, no reports. 5601's release build 30 times: the same output each time. The
 targeted tests on strings, lists, spares, slices, maps and JSON (343) and the memory suite pass. Round
 4 found nothing; none of the rounds found a bug.
+
 ## Enums and match: a match on a Str dispatched by length (branch vu-idea-enum)
 
 The brief was to make enums and `match` cheaper. What the code showed first:
@@ -26810,6 +27327,7 @@ targeted tests matching `match`/`str_match` pass. Found nothing.
 Not checked: the full gate (not run, by the rules for this run: the machine is shared), the arm64
 and macOS cross builds, and Int/Byte matches (left as if chains, which clang already turns into
 switches; not measured). Nothing was done for enum layout, niche packing or drops, as above.
+
 ## List built-ins: `x in` a Byte or Bool list by memchr, min/max of Floats without a branch per element (branch vu-idea-lists)
 
 The goal was faster list built-ins across the board. Most of them already were: sorts are radix sorts
@@ -26858,6 +27376,7 @@ warnings: none), and the 153 targeted tests that use Byte or Bool lists, `min`/`
 `in` (by name or content) pass. Not checked: the full gate (not run on a machine shared by 20 agents), gcc on Linux
 (whether it vectorizes `fmax` without -ffast-math: the results don't depend on it), arm64 Linux and
 x86-64 instruction counts.
+
 ## Overflow checks: what a comparison proves about a step of 1 (branch vu-idea-ovf)
 
 **Measured first: how much could overflow checks cost at most?** Each example was built twice with

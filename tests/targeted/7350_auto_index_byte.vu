@@ -1,0 +1,13 @@
+# attack: index 63, index 64, a short last pass and a byte result
+# expect: output 112456
+fn lead(s: Str) -> Byte:
+  return s.lower()[0]
+fn total(data: [Str], n: Int) -> Int:
+  var sum = 0
+  for i in 0..n:
+    sum += int(lead(data[i%data.len]))
+  return sum
+fn main():
+  var data: [Str] = []
+  for i in 0..65: data.push("X" if i == 63 else "P")
+  print("{total(data,1003)}")
