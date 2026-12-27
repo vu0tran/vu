@@ -999,10 +999,25 @@ fn case_shape(n: Node) -> Bool:
     if recv.kids[i].k != "int" and not case_place(recv.kids[i]): return false
   return true
 
+# An element of a list of Str at a plain index (names[i], rows[i - 1]): read where it is, like a name
+fn case_elem(var g: G, e: Node) -> Bool:
+  return e.k == "index" and e.kids.len == 2 and case_place(e.kids[0]) and case_index(e.kids[1]) and probe_type(&g, e.kids[0]) == "[Str]"
+
+fn case_index(e: Node) -> Bool:
+  if e.k == "int": return not e.big
+  if e.k == "bin" and (e.op == "+" or e.op == "-") and e.kids.len == 2: return case_index(e.kids[0]) and case_index(e.kids[1])
+  return case_place(e)
+
+# case_shape, or the same of a list's element
+fn case_side(var g: G, n: Node) -> Bool:
+  if case_shape(n): return true
+  if n.k != "call" or n.kids.len != 1 or n.kids[0].k != "field" or n.kids[0].kids.len != 1: return false
+  return (n.kids[0].name == "lower" or n.kids[0].name == "upper") and case_elem(&g, n.kids[0].kids[0])
+
 fn case_compare(var g: G, e: Node) -> CT:
   if g.lex_tmp != "" and e.id == g.lex_eq_id: return CT("", "")
-  let left = case_shape(e.kids[0])
-  let right = case_shape(e.kids[1])
+  let left = case_side(&g, e.kids[0])
+  let right = case_side(&g, e.kids[1])
   if not left and not right: return CT("", "")
   let i = 0 if left else 1
   let m = e.kids[i].kids[0]
@@ -1014,7 +1029,7 @@ fn case_compare(var g: G, e: Node) -> CT:
   if literal and recv.k == "name": return CT("", "")
   if both:
     if probe_type(&g, other.kids[0].kids[0]) != "Str": return CT("", "")
-  elif not literal and (not case_place(other) or probe_type(&g, other) != "Str"): return CT("", "")
+  elif not literal and ((not case_place(other) and not case_elem(&g, other)) or probe_type(&g, other) != "Str"): return CT("", "")
   g.uses_case = true
   slice_view_ok(&g, recv, e)
   let a = bw_begin(&g, recv, "")

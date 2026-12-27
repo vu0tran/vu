@@ -5522,6 +5522,45 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
     vu_str_cat_bytes(&r, s->data + i, s->len - i);
     return r;
 }
+/* s.replace("&", "&amp;").replace("<", "&lt;")...: n different bytes (olds), each replaced by its text,
+   in one pass and one buffer (replace_chain in c3b_calls.vu: no text holds a byte replaced after it). */
+static int64_t vu_replace_bytes_len(const vu_str *s, int n, const uint8_t *olds, const vu_str *news) {
+    int64_t len = s->len;
+    for (int k = 0; k < n; k++) {
+        int64_t change;
+        if (news[k].len == 1) continue;
+        if (__builtin_mul_overflow(vu_count_byte(s->data, s->len, olds[k]), news[k].len - 1, &change) ||
+            __builtin_add_overflow(len, change, &len)) vu_oom();
+    }
+    return len;
+}
+static vu_str vu_replace_bytes(const vu_str *s, int n, const uint8_t *olds, const vu_str *news) {
+    vu_str r = {0};
+    int64_t len = vu_replace_bytes_len(s, n, olds, news);
+    if (len <= 0) return r;
+    vu_str_reserve(&r, len);
+    const uint8_t *d = s->data;
+    uint8_t *o = r.data;
+    int64_t i = 0, from = 0;
+    while (i < s->len) {
+        if (s->len - i >= 16) {
+            vu_b16 v = vu_b16_load(d + i), hit = (vu_b16)(v == vu_b16_splat(olds[0]));
+            for (int k = 1; k < n; k++) hit |= (vu_b16)(v == vu_b16_splat(olds[k]));
+            int run = vu_b16_run(~hit);
+            i += run;
+            if (run == 16) continue;
+        }
+        int k = 0;
+        while (k < n && olds[k] != d[i]) k++;
+        if (k == n) { i++; continue; }
+        if (i > from) { vu_copy_small(o, d + from, i - from); o += i - from; }
+        if (news[k].len) { vu_copy_small(o, news[k].data, news[k].len); o += news[k].len; }
+        from = ++i;
+    }
+    if (i > from) vu_copy_small(o, d + from, i - from);
+    r.len = len;
+    return r;
+}
 /* ---- Python's string methods. Strings are bytes; whitespace is ASCII (space \t \n \r \v \f). */
 static inline bool vu_is_ws(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 static inline vu_b16 vu_ws_mask(vu_b16 v) {

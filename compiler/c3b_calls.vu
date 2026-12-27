@@ -2700,6 +2700,44 @@ fn float_method(var g: G, e: Node) -> CT:
 fn is_text_method(n: Str) -> Bool:
   return n == "upper" or n == "lower" or n == "chars" or n == "codes" or n == "char_count" or n == "is_utf8" or n == "find" or n == "rfind" or n == "count" or n == "replace" or n == "hex" or n == "normalize" or is_class_method(n)
 
+# s.replace("&", "&amp;").replace("<", "&lt;"): the calls of a chain that replaces one byte each, first to
+# last, when one pass gives what they give in turn: the bytes are different, and none is in the text an
+# earlier call puts in. Empty when e is no such chain of 2 to 8.
+fn replace_chain(var g: G, e: Node) -> [Node]:
+  var out: [Node] = []
+  var c = copy_node(e)
+  while c.k == "call" and c.kids.len == 3 and c.kids[0].k == "field" and c.kids[0].name == "replace" and c.kids[0].op == "" and c.kids[0].kids.len == 1:
+    for i in 1..3:
+      if c.kids[i].k != "arg" or c.kids[i].flag or c.kids[i].name != "" or c.kids[i].kids.len != 1: return []
+      if c.kids[i].kids[0].k != "str" or not all_text(c.kids[i].kids[0]): return []
+    let old = text_of(c.kids[1].kids[0])
+    let new = text_of(c.kids[2].kids[0])
+    if old.len != 1 or out.len == 8: return []
+    for later in out:
+      let o = text_of(later.kids[1].kids[0])
+      if o == old or o in new: return []
+    out.push(copy_node(c))
+    let inner = copy_node(c.kids[0].kids[0])
+    c = inner
+  if out.len < 2 or probe_type(&g, c) != "Str": return []
+  var first: [Node] = []
+  for i in 0..out.len: first.push(copy_node(out[out.len - 1 - i]))
+  return first
+
+fn replace_once(var g: G, e: Node, chain: [Node], count_only: Bool) -> CT:
+  opt_note(&g, e.line, "make {chain.len} single-byte replacements in one pass")
+  let recv = chain[0].kids[0].kids[0]
+  let b = bw_begin(&g, recv, "")
+  var olds = ""
+  var news: [Str] = []
+  for c in chain:
+    olds += text_of(c.kids[1].kids[0])
+    let n = text_of(c.kids[2].kids[0])
+    news.push("{{(uint8_t *)" + cstr(n) + ", {n.len}, 0}}")
+  let args = "(&(" + b.code + "), {chain.len}, (const uint8_t *)" + cstr(olds) + ", (const vu_str[]){{" + join(news, ", ") + "}})"
+  if count_only: return bw_end(&g, recv, b, "vu_replace_bytes_len" + args, "Int")
+  return bw_end(&g, recv, b, "vu_replace_bytes" + args, "Str")
+
 fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   let name = e.kids[0].name
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
@@ -2708,6 +2746,9 @@ fn text_method(var g: G, e: Node, count_only: Bool, find_only: Bool) -> CT:
   if name == "find" or name == "rfind" or name == "count" or name == "normalize": want = 1
   if name == "replace": want = 2
   if name == "find" and na == 2: return find_from(&g, e)
+  if name == "replace" and na == 2 and not g.lean and not g.workload_off and e.kids[0].kids[0].k == "call":
+    let chain = replace_chain(&g, e)
+    if chain.len > 0: return replace_once(&g, e, chain, count_only)
   if na != want:
     if want == 0: err(g, e.line, "s." + name + "() takes no arguments")
     if want == 1 and name == "find": err(g, e.line, "s.find(sub) takes a Str, and optionally where to start: s.find(sub, start)")
