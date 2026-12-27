@@ -18,6 +18,22 @@ have been. No smaller program that shows it was found. No release had this: 0.4.
 `VU_CLONE` is now on from Clang 15. Checked with the compiler itself, checking `vuc.vu`, vknip, vlint and vgolint:
 Clang 14 crashed on all four at `-O3`, and is right on all four with this change; Clang 15 with its versions is right on
 all four at `-O3`, and 15, 16 and 18 on the first three at `-O1`. gcc, and Clang from 15, get the same C as before.
+## Direct backend: a function named like a built-in method
+
+With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
+function in the direct backend, with no message, where the language means the built-in method ("built-in methods
+come first"). The backend had a list of its own of what's built in, and those names, `ljust`, `rjust`, `normalize`,
+`read_le`, `read_be` and the other `is_` methods weren't in it. A function called `split` made `line.split(",")`
+have that function's type, and the program stopped (`tests/targeted/7401`).
+
+The list is gone. The checker decides whether `x.f(y)` is a function of the program's or a method of x, and the
+backend now gets that decision with the call; a call the checker has kept no decision for goes by the checker's
+own table, and one that even that can't tell is refused. `vu build` wasn't affected.
+
+`names.py`, new and part of `dev.py test`, reads the names from the checker's source: a program for each of 12 kinds
+of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`; one more calls them in generic
+functions, and one has functions with every name the backend compares with. A method that's added to the language
+fails it until it's told how that is called.
 
 ## An index that calls a function runs once (a memory-safety fix)
 

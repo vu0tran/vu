@@ -1,6 +1,7 @@
 """The edit-test loop. Everything that doesn't depend on the backend is built once and kept.
 
-    dev.py test  [NAME...]   quick emitter; cases/ and the bench programs against stock vuc's output
+    dev.py test  [NAME...]   quick emitter; cases/ and the bench programs against stock vuc's output,
+                             and (without a NAME) names.py
     dev.py bench [NAME...]   optimized emitter; the bench programs' speed and memory against LLVM
     dev.py vknip             optimized emitter; builds vknip, check.py, paired.py on $PDF_LIB
     dev.py arm   [NAME...]   test for ARM64 (arm64.vu): natively on an ARM64 machine, else under
@@ -298,4 +299,9 @@ if __name__ == "__main__":
     what, names = sys.argv[1] if len(sys.argv) > 1 else "test", sys.argv[2:]
     if what == "bench" and names[:1] == ["--save"]: sys.exit(bench([], names[1]))
     if what not in ("test", "bench", "vknip", "arm", "accept"): sys.exit(__doc__)
-    sys.exit({"test": lambda: test(names), "bench": lambda: bench(names), "vknip": vknip, "arm": lambda: test(names, True), "accept": accept}[what]())
+    def every():
+        bad = test(names)
+        if names: return bad
+        import names as own_names   # (names.py: functions named like what's built in)
+        return own_names.run() or bad
+    sys.exit({"test": every, "bench": lambda: bench(names), "vknip": vknip, "arm": lambda: test(names, True), "accept": accept}[what]())
