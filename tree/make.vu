@@ -107,19 +107,12 @@ fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
   let exists = branch != "" and said[2].ok
   if exists and w.start != "": fail "the branch {branch} exists already: leave --from out to use it as it is, or take another name"
   tick(os, &clock, "names")
-  # The claim: git itself makes sure that nobody else has the name, the branch or the folder. The branch comes first and
-  # only if there is none: then it is known to be this call's own, should the folder fail.
-  let fresh = branch != "" and not exists
-  if fresh: sys.git(ffi, source, ["update-ref", "--create-reflog", "-m", "branch: Created from {commit}", "refs/heads/" + branch, commit, ""])?
-  var claim = ["worktree", "add", "--no-checkout", "--lock", "--reason", "tree: being made by {sys.own_pid(ffi)}"]
-  if w.detach: claim.push("--detach")
-  claim.push(at + "")
-  claim.push(branch + "" if branch != "" else commit + "")
-  match sys.git(ffi, source, claim):
-    ok(_): fine_so_far()
+  let held = sys.hold(ffi, r.common)
+  match claim(ffi, source, at, branch, exists, commit):
+    ok(_): sys.let_go(ffi, held)
     err(e):
-      if fresh: sys.ask(ffi, source, ["branch", "-D", branch])   # (git refuses when a folder uses it)
-      fail reason(e) + scarce(ffi, main)
+      sys.let_go(ffi, held)
+      fail e + scarce(ffi, main)
   tick(os, &clock, "git worktree add")
   let tmp = path.join(path.dir(at), ".tree-{sys.own_pid(ffi)}-" + path.base(at))
   match build(ffi, fs, os, r, w, source, at, tmp, "" if exists else commit, &clock):
@@ -137,6 +130,28 @@ fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
       sys.ask(ffi, source, ["worktree", "remove", "--force", at])
       if branch != "" and not exists: sys.ask(ffi, source, ["update-ref", "-d", "refs/heads/" + branch, commit])
       fail e + " (nothing was left behind)"
+
+# The claim: from here on the folder and the branch are this call's own, or it has touched nothing. Two git worktree add
+# for one folder can both succeed, and the one that then gives up would take the other's folder away. So the folder is
+# made first, which only one can do, then the branch, only if there is none.
+fn claim(ffi: Ffi, source: Str, at: Str, branch: Str, exists: Bool, commit: Str) -> Bool throws:
+  sys.take_folder(ffi, at)?
+  if branch != "" and not exists:
+    match sys.git(ffi, source, ["update-ref", "--create-reflog", "-m", "branch: Created from {commit}", "refs/heads/" + branch, commit, ""]):
+      ok(_): fine_so_far()
+      err(e):
+        sys.leave_folder(ffi, at)
+        fail reason(e)
+  var add = ["worktree", "add", "--no-checkout", "--lock", "--reason", "tree: being made by {sys.own_pid(ffi)}"]
+  if branch == "": add.push("--detach")
+  add.push(at + "")
+  add.push(branch + "" if branch != "" else commit + "")
+  match sys.git(ffi, source, add):
+    ok(_): return true
+    err(e):
+      if branch != "" and not exists: sys.ask(ffi, source, ["branch", "-D", branch])   # (git refuses when a folder uses it)
+      sys.leave_folder(ffi, at)
+      fail reason(e)
 
 # Git doesn't always say that it was the disk.
 fn scarce(ffi: Ffi, at: Str) -> Str:

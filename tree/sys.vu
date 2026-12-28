@@ -4,6 +4,10 @@ import path
 extern "disk.c":
   fn clone_path(ffi: Ffi, src: Str, dst: Str) throws                    # copy-on-write, a whole folder at once
   fn folder_like(ffi: Ffi, src: Str, dst: Str) throws
+  fn take_folder(ffi: Ffi, at: Str) throws                             # a new one: only one caller gets it
+  fn leave_folder(ffi: Ffi, at: Str)                                    # only when it is empty
+  fn hold(ffi: Ffi, at: Str) -> Int
+  fn let_go(ffi: Ffi, held: Int)
   fn link_to(ffi: Ffi, target: Str, at: Str) throws
   fn link_target(ffi: Ffi, at: Str) -> Str
   fn real_path(ffi: Ffi, at: Str) -> Str                                # "" when it isn't there

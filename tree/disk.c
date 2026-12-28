@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -110,6 +111,27 @@ static bool folder_like(const vu_str *from, const vu_str *to, vu_str *err) {
     if (!ok) *err = t_why("can't make", b);
     free(a); free(b); return ok;
 }
+/* A new folder, of which exactly one caller becomes the owner; and gives it back, if nobody put anything in it. */
+static bool take_folder(const vu_str *at, vu_str *err) {
+    PATH1(a, at)
+    bool ok = mkdir(a, 0777) == 0;
+    if (!ok) *err = t_why("can't make", a);
+    free(a); return ok;
+}
+static void leave_folder(const vu_str *at) {
+    char *a = vu_cstr(at);
+    if (a) rmdir(a);
+    free(a);
+}
+/* Waits until no other tree holds the folder. The lock goes with this process at the latest. -1: this disk has no locks. */
+static int64_t hold(const vu_str *at) {
+    char *a = vu_cstr(at); int f = a ? open(a, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1, r = -1; free(a);
+    if (f < 0) return -1;
+    while ((r = flock(f, LOCK_EX)) && errno == EINTR) { }
+    if (r) { close(f); return -1; }
+    return f;
+}
+static void let_go(int64_t held) { if (held >= 0) close((int)held); }
 static bool link_to(const vu_str *target, const vu_str *at, vu_str *err) {
     PATH2(a, target, b, at)
     bool ok = symlink(a, b) == 0;

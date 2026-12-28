@@ -301,6 +301,12 @@ def new_two_at_once():
     for i, p in enumerate(ps): o, e = p.communicate(); same(p.returncode, 0, e); w = r.parent / f'app-p{i}'; clean(w); same(state(w), before)
     ps = [subprocess.Popen([TREE, 'new', 'same'], cwd=r, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(6)]
     codes = sorted((p.communicate(), p.returncode)[1] for p in ps); same(codes, [0, 1, 1, 1, 1, 1], 'one of them gets the name'); clean(r.parent / 'app-same'); same(state(r.parent / 'app-same'), before); nothing_left(r.parent)
+    git(r, 'branch', 'mine')
+    for a in (['mine'], ['spot', '--detach'], ['mine', 'other']):   # a branch that exists; none at all; one branch, two places
+        for n in range(6):
+            ps = [subprocess.Popen([TREE, 'new', a[0], *(['--detach'] if '--detach' in a else []), '--at', str(r.parent / (f'{a[-1]}{i % 2}' if a[-1] == 'other' else 'place'))], cwd=r, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(6)]
+            said = [(p.communicate(), p.returncode) for p in ps]; won = [o.strip() for (o, e), code in said if code == 0]; same(len(won), 1, said); clean(Path(won[0])); same(state(Path(won[0])), before); same(len(git(r, 'worktree', 'list').splitlines()), 11, said)
+            tree(r, 'done', won[0], '--yes'); same([n for n in os.listdir(r.parent) if n[:5] in ('place', 'other')], [])
 
 
 @test
@@ -441,6 +447,10 @@ def ready_two_takers():
     for p in ps: o, e = p.communicate(); same(p.returncode, 0, e)
     for i in range(5): clean(r.parent / f'app-p{i}'); same(state(r.parent / f'app-p{i}'), before)
     wait_for(r)
+    for n in range(8):
+        ps = [subprocess.Popen([TREE, 'ready'], cwd=r, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(6)]
+        for p in ps: o, e = p.communicate(); same(p.returncode, 0, e)
+        same([x for x in os.listdir(r.parent) if 'ready' in x], ['.app-ready'])
 
 
 # ---- done ----

@@ -21,6 +21,8 @@ against 3.1 s, a Python venv 0.4 s against 3.0 s, a Go project 1.1 s against 1.0
 at once, full disks). `done --yes` and `slim --yes` have run on throwaway repositories only.
 CI runs them on macOS and on Ubuntu with btrfs, XFS and ext4. The first Linux runs found that a folder which can't be read to its end was
 passed over there when a worktree was to be removed, and that `target/.env` counted as part of a package and came along.
+Repeating the tests with several at once found one more of that kind: of two `tree new` for the same name, the loser could take the winner's
+new folder away. Git lets two `worktree add` have the same folder; now only one can make it.
 
 In this repository, with a large checkout beside the sources that git doesn't know, `tree new --from origin/main` took 5 to 6 s, as git
 walked through all of it. It takes 1.0 s now (2,344 files differ; 0.4 to 0.5 s for the folder's own commit) against 1.8 to 2.6 s for

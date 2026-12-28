@@ -86,9 +86,13 @@ fn prepare(ffi: Ffi, fs: Fs, r: repo.Repo, source: Str, c: rules.Config, own p: 
       fail e
     ok(_):
       let old = dir + ".old"
-      if sys.there(ffi, final): sys.move_path(ffi, final, old)?
-      sys.move_path(ffi, dir, final)?
+      # Another process may take the old one, or put its own there, at any moment: that one is as good.
+      let _ = body.moved(ffi, final, old)
+      let placed = body.moved(ffi, dir, final)
       sys.sweep(ffi, old)
+      if not placed:
+        sys.sweep(ffi, dir)
+        if not sys.there(ffi, final): fail "the clone can't be put at {final}"
   return final
 
 fn fill(ffi: Ffi, fs: Fs, dir: Str, source: Str, c: rules.Config, own p: rules.Plan, tracked: Set[Str], now: Int) -> Bool throws:
