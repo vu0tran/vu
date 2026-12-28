@@ -1,0 +1,22 @@
+fn bump(var i: Int) -> Int:
+  i = i + 1
+  return i
+fn fl(var i: Int) -> Float:
+  i += 1
+  return 1.5
+fn yes(var i: Int) -> Bool:
+  i += 1
+  return true
+fn main():
+  var i = 0
+  let a = "{bump(&i):>4}"
+  print("{a} {i}")
+  let b = "{bump(&i)}|"
+  print("{b} {i}")
+  let c = "{bump(&i):04}|{bump(&i):<4}|{fl(&i):.2}|{fl(&i):>8}|{yes(&i):>6}|{fl(&i):.1e}"
+  print("{c} {i}")
+  var s = "z"
+  s += "{bump(&i):>4}"
+  print("{s} {i}")
+  print("{bump(&i):>4} {bump(&i):x}")
+  print("{i}")

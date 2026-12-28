@@ -7,6 +7,7 @@ type N:
   c: [N]
   fits: Bool = false   # the checker proved that the result fits in an Int
   look: Str = ""       # a loop that searches, or is a search of, a list (searches in front.vu)
+  gone: Bool = false   # a variable of a connection, or a struct with one, that gives it away here
 
 # A field of a node's line in the checked tree, which front.vu writes (tree_line there says what's what).
 fn dec(s: Str) -> Str:
@@ -46,6 +47,7 @@ fn parse(src: Str, var pos: Int) -> N:
       'B': n.big = true
       'F': n.a = true
       'G': n.b = true
+      'M': n.gone = true
       'u':
         n.fits = s == "1"
         sure = s == "2"
@@ -101,6 +103,11 @@ type Info:
   # Structs of up to six numbers whose lists hold the fields themselves, one element after another, in
   # place of pointers: a name's number of fields. An element's address is what a pointer to it was.
   flat: {Str: Int} = {}
+  # Connections and listeners close when what owns them ends, so who that is has to be known: these structs
+  # have one in a field (shuts), and these types keep them where this backend frees nothing (keeps: refused).
+  shut: {Str: Bool} = {}
+  kept: {Str: Bool} = {}
+  nets: Bool = false
 
 type Local:
   name, slot, ty: Str
@@ -118,6 +125,7 @@ type Local:
   hi: Int = 9223372036854775807
   given: Bool = false # (with drop) it's given away on some paths: its slot is 0 from then on
   stay: Bool = false  # (with drop) main's: what it holds last lives until the process ends
+  shut: Str = ""      # the type of the connection, or the struct with one, that's closed at the end of its scope
 
 # Integer and pointer results use RAX. Optional and throwing operations also
 # return a status in RDX (zero on success). Float bits use the same slots
@@ -139,6 +147,12 @@ type Index:
   list, work, limit, at: Str
   col: Str      # the field its searches compare, "?" until the first is written
   deep: Int     # how many functions expanded here deep
+
+# if var name = PLACE, a number that may be nil: its slot, the slot of the place's address, and how many
+# locals there are with it
+type Back:
+  name, slot, to: Str
+  locals: Int
 
 # A pure call that a loop repeats: whether its value is known yet, and the value. Slots.
 type Once:
@@ -190,6 +204,7 @@ type Kern:
 type B:
   still: Bool = false   # loops are written as they are (nest)
   lend: Bool = false    # the struct about to be made is only lent to a call: it can be in the frame
+  backs: [Back] = []
   tuples: [Str] = []  # what `let (a, b) = f()` takes apart, made for it: its parts are a's and b's own
   code: Str = ""
   data: Str = ""
@@ -366,6 +381,13 @@ fn typ(g: Info,b: B,e: N) -> Str:
       let t=typ(g,b,e.c[0].c[0])
       if t.startswith("{{") and t.endswith("}}"): return t[t.find(": ")+2..t.len-1]
       if t.startswith("[") and t.endswith("]"): return t[1..t.len-1]
+    # (what's received has no type here but a number that may be nil, which is packed: vague)
+    if e.c[0].k=="field" and n=="recv":
+      let t=typ(g,b,e.c[0].c[0])
+      if t.startswith("Chan[") and vague(t[5..t.len-1]+""): return t[5..t.len-1]
+    if g.nets and e.c[0].k=="field" and typ(g,b,e.c[0].c[0])=="Net":
+      if n=="connect" or n=="accept": return "Conn"
+      if n=="listen": return "Listener"
     if n=="split": return "[Str]"
     if n=="read" or n=="strip" or n=="str": return "Str"
   return e.ty + ""
@@ -578,12 +600,16 @@ fn kill_path(var b:B,p:Str,inside:Bool):
 fn reads_only(n:Str)->Bool:
   return n in ["len","join","split","chars","startswith","endswith","is_utf8","find","rfind","count","read_le","replace","strip","lstrip","rstrip","lower","upper","read_stdin","get","env","clock","sleep","run","output","exists","read","temp_dir","mkdir","send","recv","close"] or reads_more(n)
 
+# Whether calling the method h leaves what it's called on as it was: the built-in ones above. One of the
+# program's own may have the same name.
+fn leaves(h:N)->Bool: return h.m=="" and reads_only(h.n)
+
 # Drops what running e may change (before a loop: its body has run when it comes round again).
 fn kill_all(g:Info,var b:B,e:N):
   if e.k=="assign" or e.k=="ref":
     let p=path(g,b,e.c[0],true)
     kill(&b,p,false)
-  elif e.k=="call" and e.c[0].k=="field" and not e.c[0].t.startswith("<") and not reads_only(e.c[0].n):
+  elif e.k=="call" and e.c[0].k=="field" and not e.c[0].t.startswith("<") and not leaves(e.c[0]):
     let p=path(g,b,e.c[0].c[0],true)
     kill(&b,p,false)
   elif opens(e): kill(&b,path(g,b,e.c[0],true),false)
@@ -616,7 +642,7 @@ fn bases(g:Info,b:B,e:N,var out:[N],var keys:[Str]):
 fn copy_path(e:N)->N:
   var kids:[N]=[]
   for x in e.c: kids.push(copy_path(x))
-  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids,e.fits,e.look+"")
+  return N(e.k+"",e.n+"",e.m+"",e.o+"",e.v+"",e.ty+"",e.ret+"",e.t+"",e.ns+"",e.line,e.id,e.num,e.prec,e.big,e.a,e.b,kids,e.fits,e.look+"",e.gone)
 
 # In front of a loop: drops what its body may change, and loads the lengths and storage of the lists
 # it leaves alone. A row whose index is out of bounds gives an empty list here: the loop's own access
@@ -773,6 +799,7 @@ fn scalar(g:Info,b:B,e:N) -> Str:
   if e.k=="name":
     let i=lookup(b,e.n)
     if i>=0:
+      if e.gone: return ""
       if b.locals[i].parts.len>0: return ""
       if not b.locals[i].ref: return b.locals[i].slot+""
       return hit(b,b.locals[i].slot)
@@ -1295,7 +1322,7 @@ fn put_text(var b:B,at:Str,x:Str,off:Int):
 # Whether all e changes is numbers in locals: the texts it reads stay as they are.
 fn counts_only(g:Info,b:B,e:N)->Bool:
   if e.k=="ref": return e.c[0].k=="name" and typ(g,b,e.c[0])=="Int"
-  if e.k=="call" and (e.c[0].k=="field" and not reads_only(e.c[0].n)): return false
+  if e.k=="call" and (e.c[0].k=="field" and not leaves(e.c[0])): return false
   for x in e.c:
     if not counts_only(g,b,x): return false
   return true
@@ -1508,7 +1535,7 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
 fn plain(g:Info,t:Str)->Bool:
   if not (t in g.rec) or g.items[g.rec[t]].c.len==0: return false
   for f in g.items[g.rec[t]].c:
-    if f.ty=="Str" or f.ty=="Str?" or f.ty.startswith("[") or f.ty.startswith("{{") or (f.ty in g.rec and not plain(g,f.ty)): return false
+    if f.ty=="Str" or f.ty=="Str?" or f.ty.startswith("[") or f.ty.startswith("{{") or (f.ty in g.rec and not plain(g,f.ty)) or shuts(g,f.ty): return false
   return true
 
 # A struct of numbers and Bools only: no field is a block of its own.
@@ -1680,13 +1707,32 @@ fn harmless(g:Info,e:N)->Bool:
 
 # Whether running e changes any variable.
 fn impure(e:N)->Bool:
-  if e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not reads_only(e.c[0].n)): return true
+  if e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not leaves(e.c[0])): return true
   for x in e.c:
     if impure(x): return true
   return false
 
+# Whether a value of type t is held by its address, and what's there can change.
+fn copied_whole(g:Info,t:Str)->Bool: return tabled(t) and t.find("?")<0 and t!="Str" and owning(g,t)
+
+# The value x of the place e, as something that what changes the place next leaves alone: a text grows where it is, and
+# a list or a map does, or goes when the place gets another.
+fn as_it_was(g:Info,var b:B,e:N,x:Str)->Str:
+  let t=typ(g,b,e)
+  if t=="Str":
+    b.code+=" mov {x},%rax\n"
+    keep_value(g,&b,e)
+  else:
+    let of=shape(&b,t)
+    call(&b,"Vdxdup",[of,x])
+  return save(&b)
+
 # e's value, taken now: a variable's own slot won't do when what runs next changes it.
 fn early(g:Info,var b:B,e:N,next:N)->Str:
+  if is_place(b,e) and impure(next) and (root(e)=="" or changes(next,root(e))) and (typ(g,b,e)=="Str" or copied_whole(g,typ(g,b,e))):
+    expr(g,&b,e)
+    let x=save(&b)
+    return as_it_was(g,&b,e,x)
   if e.k=="name" and changes(next,e.n):
     expr(g,&b,e)
     return save(&b)
@@ -1757,6 +1803,11 @@ fn expr(g:Info,var b:B,e:N):
   if k!="slice":
     b.view=false
     if not b.peek or not cuts(g,b,e): b.peek=false
+  if e.gone and k=="name" and lookup(b,e.n)>=0 and not b.locals[lookup(b,e.n)].ref:
+    # (who takes it closes it)
+    let slot=b.locals[lookup(b,e.n)].slot+""
+    b.code+=" mov {slot},%rax\n movq $0,{slot}\n"
+    return
   let raw=b.raw
   b.raw=false
   if not raw and vague(typ(g,b,e)) and stored(b,e):
@@ -1934,7 +1985,7 @@ fn expr(g:Info,var b:B,e:N):
         if x.k!="pair" or not t.startswith("{{"):
           missed(&b,e,"map of "+x.k)
           break
-        let key=argval(g,&b,x.c[0])
+        let key=early(g,&b,x.c[0],x.c[1])
         let v=storeval(g,&b,x.c[1])
         call(&b,"Vdxentry",[p,key,flag(t.startswith("{{Str:")),"$1"])
         b.code+=" mov {v},%rcx\n mov %rcx,(%rax)\n"
@@ -1985,6 +2036,7 @@ fn expr(g:Info,var b:B,e:N):
         let t=typ(g,b,e.c[0])
         let elem=t[1..max(1,t.len-1)]+""
         if plain(g,elem): b.code+=" mov %rax,%rdi\n mov ${g.items[g.rec[elem]].c.len},%rsi\n call Vdxownrec\n"
+  elif k=="orelse" and memo_else(g,&b,e): return
   elif k=="orelse" or k=="try":
     if stored(b,e.c[0]) or e.c[0].k=="ifx": optional(g,&b,e.c[0])
     else: expr(g,&b,e.c[0])
@@ -1998,9 +2050,10 @@ fn expr(g:Info,var b:B,e:N):
       if c.k=="call" and c.c[0].n in g.fun and lookup(b,c.c[0].n)<0 and g.items[g.fun[c.c[0].n]].m!=b.fails:
         if b.fails!="": missed(&b,e,"error type")
         else: as_message(&b,g.items[g.fun[c.c[0].n]].m)
+      shut_from(&b,0)
       let out=leave(&b)
       b.code += out
-    elif e.a: stmt(g,&b,e.c[1])
+    elif e.a or e.c[1].k=="assign": stmt(g,&b,e.c[1])
     elif e.t.endswith("?"): optional(g,&b,e.c[1])
     else: expr(g,&b,e.c[1])
     forget(&b,sure)
@@ -2483,6 +2536,7 @@ fn dropname(t:Str)->Str: return "DT"+t.hex()
 
 # The table of a type dropped: 1 a list, 2 a map (with their elements' table), 3 a struct.
 fn droptable(g:Info,t:Str,var more:[Str])->Str:
+  if t.startswith("~"): return shut_table(g,t[1..t.len]+"",&more)
   if t.startswith("="): return shapetable(g,t[1..t.len]+"",&more)
   var words=""
   var parts:[Str]=[]
@@ -2646,12 +2700,228 @@ fn dropvalue(var b:B,t:Str,slot:Str):
   b.drops[t]=1
   b.code+=" mov ${dropname(t)},%rdi\n mov {slot},%rsi\n call Vdxdrop\n"
 
+# ---- connections and listeners (Info.shut)
+
+# Whether t is a connection or a listener, or a struct that has one: it's closed when its owner ends.
+fn shuts(g:Info,t:Str)->Bool:
+  if not g.nets: return false
+  let of=t[0..t.len-1]+"" if t.endswith("?") else t+""
+  return of=="Conn" or of=="Listener" or of in g.shut
+
+# The type of e where it matters whether that's one of these.
+fn net_typ(g:Info,var b:B,e:N)->Str:
+  if not g.nets: return ""
+  var t=typ(g,b,e)
+  if t=="" and e.k=="orelse":
+    t=net_typ(g,&b,e.c[0])
+    if t.endswith("?"): t=t[0..t.len-1]+""
+  if t=="" and e.k=="ifx": t=net_typ(g,&b,e.c[1])
+  if t=="" and makes_shut(g,b,e): missed(&b,e,"a connection of no type")
+  return t
+
+fn makes_shut(g:Info,b:B,e:N)->Bool:
+  if e.k=="name" or e.k=="call":
+    if shuts(g,typ(g,b,e)): return true
+    if e.k=="name": return false
+    let f=typ(g,b,e.c[0])
+    if not f.startswith("<"): return false
+    let of=fn_types(f)
+    return shuts(g,of[of.len-1])
+  if not (e.k=="try" or e.k=="orelse" or e.k=="ifx" or e.k=="wrap"): return false
+  for x in e.c:
+    if makes_shut(g,b,x): return true
+  return false
+
+# Whether a value of type t has one somewhere else: in a list, a map, a channel, a Shared, an enum.
+fn keeps(g:Info,t:Str)->Bool:
+  if not g.nets: return false
+  let of=t[0..t.len-1]+"" if t.endswith("?") else t+""
+  if of in g.kept: return true
+  if not of.endswith("]") and not of.endswith("}}"): return false
+  var word=""
+  for i in 0..of.len:
+    if is_name(of[i]): word+=chr(int(of[i]))
+    else:
+      if word=="Conn" or word=="Listener" or word in g.shut or word in g.kept: return true
+      word=""
+  return false
+
+fn is_name(c:Byte)->Bool: return (c>='a' and c<='z') or (c>='A' and c<='Z') or (c>='0' and c<='9') or c=='_'
+
+fn field_types(e:N,var out:[Str]):
+  if e.ty!="": out.push(e.ty+"")
+  for x in e.c: field_types(x,&out)
+
+fn find_shut(var g:Info):
+  var nets=false
+  for x in g.items:
+    if x.k=="fn" and x.n=="main":
+      for p in x.c[0].c:
+        if p.ty=="Net": nets=true
+  g.nets=nets
+  var more=nets
+  while more:
+    more=false
+    for i in 0..g.items.len:
+      if g.items[i].k!="type" and g.items[i].k!="enum": continue
+      let record=g.items[i].k=="type"
+      let name=g.items[i].n+""
+      var types:[Str]=[]
+      for f in g.items[i].c: field_types(f,&types)
+      for t in types:
+        if record and shuts(g,t) and not (name in g.shut):
+          g.shut[name]=true
+          more=true
+        if (keeps(g,t) or (not record and shuts(g,t))) and not (name in g.kept):
+          g.kept[name]=true
+          more=true
+  # (a function with one of its own isn't expanded where it's called)
+  var names:[Str]=[]
+  if g.nets:
+    for f in g.items:
+      if f.k=="fn" and has_shut(g,f): names.push(f.n+"")
+  for n in names: g.keep[n+""]=true
+
+fn has_shut(g:Info,e:N)->Bool:
+  if shuts(g,e.t) or shuts(g,e.ty) or shuts(g,e.ret): return true
+  for x in e.c:
+    if has_shut(g,x): return true
+  return false
+
+# What the value of e is to who takes it: 1 its own from now on, 0 a look at something that stays where it is,
+# 3 nil, 2 one or the other, or not known.
+fn gives(e:N)->Int:
+  if e.k=="name": return 1 if e.gone else 0
+  if e.k=="nil": return 3
+  if e.k=="field" or e.k=="index": return 0
+  if e.k=="try" or e.k=="wrap" or e.k=="arg": return gives(e.c[0])
+  if e.k=="orelse":
+    if e.a or e.c[1].k=="assign": return gives(e.c[0])
+    return one_of(gives(e.c[0]),gives(e.c[1]))
+  if e.k=="ifx": return one_of(gives(e.c[1]),gives(e.c[2]))
+  return 1 if e.k=="call" else 2
+
+fn one_of(x,y:Int)->Int:
+  if x==3: return y
+  return x if y==3 or x==y else 2
+
+# Refuses what would leave a connection open or close it twice: e's place takes over what it gives (ok) or not.
+fn placed(g:Info,var b:B,e:N,ok:Bool):
+  let t=e.ty+"" if e.k=="let" or e.k=="param" else e.t+""
+  if g.nets and e.k=="call" and typ(g,b,e)=="" and makes_shut(g,b,e): missed(&b,e,"a connection of no type")
+  # (a name given away where the checker's mark didn't reach this node: two would close it)
+  if ok and e.k=="name" and not e.gone and shuts(g,typ(g,b,e)): missed(&b,e,"a connection that moves unmarked")
+  if t!="" and keeps(g,t): missed(&b,e,"a connection in "+t)
+  if e.k=="call" and not ok:
+    let of=typ(g,b,e)
+    if shuts(g,of) and gives(e)==1: missed(&b,e,"a connection that nothing keeps")
+  let pass=e.k=="try" or e.k=="wrap" or e.k=="arg" or e.k=="orelse" or e.k=="ifx"
+  var owns=""   # a function's type: which of its parameters are own
+  var f=-1
+  let made=e.k=="call" and e.c[0].k=="name" and e.c[0].n in g.rec
+  if e.k=="call" and e.c[0].k=="name" and e.c[0].n in g.fun: f=g.fun[e.c[0].n]
+  elif e.k=="call": owns=e.c[0].t+""
+  var ps:[Str]=[]
+  if owns.startswith("<("): ps=owned(owns)
+  if f>=0 and g.items[f].ns!="":
+    for i in 1..e.c.len:
+      if shuts(g,typ(g,b,e.c[i])): missed(&b,e,"a connection in a generic function")
+  var given=false
+  for i in 0..e.c.len:
+    var takes=false
+    if e.k=="let" or e.k=="return" or e.k=="exprstmt" or e.k=="spawn": takes=true
+    elif e.k=="match" or (e.k=="if" and e.b) or e.k=="letand": takes=i==0 and e.c[0].k!="name"
+    elif e.k=="assign": takes=i==1 and e.o=="="
+    elif pass: takes=ok and not (e.k=="ifx" and i==0)
+    elif e.k=="call" and i>0:
+      if made: takes=true
+      elif f>=0: takes=i<=g.items[f].c[0].c.len and g.items[f].c[0].c[i-1].b
+      elif i<=ps.len: takes=ps[i-1].startswith("^")
+      # (what was given to an argument is lost when a later one fails)
+      if given and stops(e.c[i]): missed(&b,e,"a connection given beside what may fail")
+      if gone_in(e.c[i],"") or (takes and e.c[i].c.len>0 and shuts(g,typ(g,b,e.c[i].c[0]))): given=true
+    placed(g,&b,e.c[i],takes)
+
+# The parameters written in a function's type, those that are own with ^ before them.
+fn owned(t:Str)->[Str]:
+  var out:[Str]=[]
+  var depth=0
+  var from=2
+  for i in 2..t.len:
+    let c=t[i]
+    if depth==0 and (c==',' or c==')'):
+      out.push(t[from..i].strip()+"")
+      from=i+1
+      if c==')': break
+    elif c=='(' or c=='[' or c=='{': depth+=1
+    elif c==')' or c==']' or c=='}': depth-=1
+  return out
+
+# Whether e gives away the variable name ("": any).
+fn gone_in(e:N,name:Str)->Bool:
+  if e.k=="name" and e.gone and (name=="" or e.n==name): return true
+  for x in e.c:
+    if gone_in(x,name): return true
+  return false
+
+fn shut_name(t:Str)->Str:
+  return "ST"+(t[0..t.len-1] if t.endswith("?") else t).hex()
+
+# Closes what's in a slot, which is empty then.
+fn shut_slot(var b:B,t,slot:Str):
+  b.drops["~"+(t[0..t.len-1] if t.endswith("?") else t)]=1
+  b.code+=" mov ${shut_name(t)},%rdi\n mov {slot},%rsi\n movq $0,{slot}\n call Vdxshut\n"
+
+# The same for the locals from depth on, keeping %rax and %rdx.
+fn shut_from(var b:B,depth:Int):
+  var any=false
+  for i in depth..b.locals.len:
+    if b.locals[i].shut!="": any=true
+  if not any: return
+  let value=save(&b)
+  let status=tmp(&b)
+  b.code+=" mov %rdx,{status}\n"
+  var i=b.locals.len
+  while i>depth:
+    i-=1
+    if b.locals[i].shut=="": continue
+    let t=b.locals[i].shut+""
+    let slot=b.locals[i].slot+""
+    shut_slot(&b,t,slot)
+  b.code+=" mov {value},%rax\n mov {status},%rdx\n"
+
+# The local just made of e's value owns what's in it, if e gives that.
+fn shut_last(g:Info,var b:B,t:Str,e:N):
+  if not shuts(g,t): return
+  let what=gives(e)
+  if what==2: missed(&b,e,"a connection that may be another's")
+  elif what!=0:
+    let at=b.locals.len-1
+    b.locals[at].shut=t+""
+
+fn shut_table(g:Info,t:Str,var more:[Str])->Str:
+  if t=="Conn" or t=="Listener": return ".balign 8\n{shut_name(t)}: .quad 1\n"
+  let r=g.items[g.rec[t]]
+  var words=""
+  var n=0
+  for i in 0..r.c.len:
+    if not shuts(g,r.c[i].ty): continue
+    let of=r.c[i].ty[0..r.c[i].ty.len-1]+"" if r.c[i].ty.endswith("?") else r.c[i].ty+""
+    words+=",{i},"+shut_name(of)
+    more.push("~"+of)
+    n+=1
+  return ".balign 8\n{shut_name(t)}: .quad 2,{n}{words}\n"
+
 fn drop_from(var b:B,depth:Int): drop_but(&b,depth,-1)
 
 fn drop_but(var b:B,depth:Int,keep:Int):
   var i=b.locals.len
   while i>depth:
     i-=1
+    if i!=keep and b.locals[i].shut!="":
+      let t=b.locals[i].shut+""
+      let slot=b.locals[i].slot+""
+      shut_slot(&b,t,slot)
     if i!=keep and b.locals[i].drop!="" and not b.locals[i].stay:
       let t=b.locals[i].drop+""
       let s=b.locals[i].slot+""
@@ -2659,7 +2929,7 @@ fn drop_but(var b:B,depth:Int,keep:Int):
 
 fn any_drop(b:B)->Bool:
   for x in b.locals:
-    if x.drop!="" and not x.stay: return true
+    if (x.drop!="" and not x.stay) or x.shut!="": return true
   return false
 
 fn ends(e:N)->Bool:
@@ -2671,6 +2941,7 @@ fn own_params(g:Info,var b:B,f:N):
   for i in 0..f.c[0].c.len:
     let x=f.c[0].c[i]
     if x.b and not x.a: b.locals[b.locals.len-f.c[0].c.len+i].own=true
+    if x.b and not x.a and shuts(g,x.ty): b.locals[b.locals.len-f.c[0].c.len+i].shut=x.ty+""
     if b.leak: continue
     if x.b and not x.a and owning(g,x.ty) and (x.ty=="Str" or not escapes(g,f.c[1],x.n)):
       let at=b.locals.len-f.c[0].c.len+i
@@ -2841,17 +3112,20 @@ fn expand(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int]):
   swap(&b.texts,&texts)
   swap(&b.dead,&dead)
   swap(&b.moves,&moves)
-  # (and what the statement of the caller this stands in was told)
+  # (and what the statement of the caller this stands in was told, or still has to do)
   let copied=b.copied
   b.copied=false
   let grows=b.grows
   b.grows=false
+  var backs:[Back]=[]
+  swap(&b.backs,&backs)
   var tuples:[Str]=[]
   swap(&b.tuples,&tuples)
   begin_texts(g,&b,f)
   stmt(g,&b,f.c[1])
   b.copied=copied
   b.grows=grows
+  swap(&b.backs,&backs)
   swap(&b.tuples,&tuples)
   swap(&b.texts,&texts)
   swap(&b.dead,&dead)
@@ -2873,7 +3147,7 @@ fn expand(g:Info,var b:B,f:N,p:[Str],e:N,at:[Int]):
 
 # Whether e may change the variable called name.
 fn changes(e:N,name:Str)->Bool:
-  if e.k=="assign" or e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not reads_only(e.c[0].n)):
+  if e.k=="assign" or e.k=="ref" or (e.k=="call" and e.c[0].k=="field" and not leaves(e.c[0])):
     if root(e.c[0])==name: return true
   if opens(e) and root(e.c[0])==name: return true
   for x in e.c:
@@ -2994,7 +3268,7 @@ fn invoke(g:Info,var b:B,e:N):
     else: drop_temp(g,&b,e.c[1].c[0],done,true)
   refs(g,&b,e)
   let h=e.c[0]
-  if h.k=="field" and not h.t.startswith("<") and not reads_only(h.n):
+  if h.k=="field" and not h.t.startswith("<") and not leaves(h):
     let p=path(g,b,h.c[0],true)
     # (a list grows or shrinks where it is; reserving a string gives its owner a new one)
     kill(&b,p,typ(g,b,h.c[0])!="Str")
@@ -3062,6 +3336,14 @@ fn gets_from_map(g:Info)->Bool:
     if ps.c.len==3 and (ps.c[0].ty=="" or ps.c[0].ty.startswith("{{") or g.items[i].ns!=""): return true
   return false
 
+# Whether an argument of the call e, from the one at `from`, may change x, which is evaluated before it.
+fn changed_later(g:Info,b:B,x:N,e:N,from:Int)->Bool:
+  if not is_place(b,x): return false
+  let name=root(x)
+  for i in from..e.c.len:
+    if impure(e.c[i]) and (name=="" or changes(e.c[i],name)): return true
+  return false
+
 fn invoke1(g:Info,var b:B,e:N):
   let lend=b.lend
   b.lend=false
@@ -3083,9 +3365,14 @@ fn invoke1(g:Info,var b:B,e:N):
   var t = ""
   var indirect = false
   var dest = ""
+  var held=false
   if method and not h.t.startswith("<"):
     t = typ(g,b,h.c[0])
-    let recv = argval(g,&b,h.c[0])
+    var recv = argval(g,&b,h.c[0])
+    if (t=="Str" or (leaves(h) and copied_whole(g,t))) and not recv.startswith("$") and changed_later(g,b,h.c[0],e,1):
+      # (s.f(change(&s)): s as it was before)
+      recv=as_it_was(g,&b,h.c[0],recv)
+      held=true
     p.push(recv)
   elif not method and lookup(b,n)>=0 and b.locals[lookup(b,n)].lam>=0:
     melt_call(g,&b,e,"",false)
@@ -3139,7 +3426,7 @@ fn invoke1(g:Info,var b:B,e:N):
     let depth=b.locals.len
     let d=e.c[2].c[0]
     var m=copy_path(h.c[0])
-    if calls(m):
+    if held or calls(m) or (indexed(m) and impure(d)):
       # (the map is computed already, once)
       let name=newlabel(&b)
       b.locals.push(Local(name+"",p[0]+"",t+"",false))
@@ -3159,6 +3446,7 @@ fn invoke1(g:Info,var b:B,e:N):
       if scalar(g,b,key)=="" or key.k=="name":
         let of=typ(g,b,key)
         expr(g,&b,key)
+        if of=="Str" and changed_later(g,b,key,e,2): keep_value(g,&b,key)
         let name=newlabel(&b)
         let kept=bind(&b,name,of,false)
         key=node("name",name,"",of,e,[])
@@ -3220,6 +3508,8 @@ fn invoke1(g:Info,var b:B,e:N):
     if (a.k!="call" and plain(g,typ(g,b,a))) or (is_place(b,a) and mixes(g,typ(g,b,a),a)):
       for j in i+1..e.c.len:
         if impure(e.c[j]): later=true
+    # (a text grows where it is: what it was needs a place of its own)
+    if (typ(g,b,a)=="Str" or typ(g,b,a)=="Str?") and changed_later(g,b,a,e,i+1): later=true
     if (next or later) and not v.startswith("$"):
       b.code+=" mov {v},%rax\n"
       if later: keep_value(g,&b,a)
@@ -3436,7 +3726,7 @@ fn invoke1(g:Info,var b:B,e:N):
       call(&b,"vu_fs_exists",p)
       b.code += " movzbq %al,%rax\n"
     elif n=="read" or n=="temp_dir": throwing(&b,"vu_fs_"+n,p,"Str")
-    elif n=="mkdir" or n=="remove": throwing(&b,"vu_fs_"+n,p,"~void")
+    elif n=="mkdir" or n=="remove" or (n=="rename" and t=="Fs"): throwing(&b,"vu_fs_"+n,p,"~void")
     elif n=="write":
       b.code += " mov {z},%rcx\n mov (%rcx),%rax\n"
       let a = save(&b)
@@ -3454,11 +3744,36 @@ fn invoke1(g:Info,var b:B,e:N):
     elif n=="close":
       guard(g,&b,"close() on a channel",e.line)
       call(&b,"vu_chan_close",[x,"$1"])
+    elif n=="signals":
+      guard(g,&b,"os.signals()",e.line)
+      call(&b,"vu_os_signals",[x,"${e.line % 1000000}"])
+    elif n=="stdin_ready":
+      b.code+=" mov {y},%rax\n movq %rax,%xmm0\n"
+      call(&b,"vu_os_stdin_ready",[x])
+      b.code+=" movzbq %al,%rax\n"
+    elif n=="list" and t=="Fs":
+      let items=tmp(&b)
+      let count=tmp(&b)
+      let err=alloc(&b,3)
+      b.code+=" lea {items},%rax\n"
+      let to=save(&b)
+      b.code+=" lea {count},%rax\n"
+      let many=save(&b)
+      call(&b,"vu_fs_list",[x,y,to,many,err])
+      let bad=newlabel(&b)
+      b.code+=" mov {err},%rdx\n test %al,%al\n jz {bad}\n"
+      call(&b,"Vdxlisted",[items,count])
+      b.code+=" xor %edx,%edx\n{bad}:\n"
+    elif n=="closed" and t.startswith("Chan["):
+      call(&b,"vu_chan_closed",[x])
+      b.code+=" movzbq %al,%rax\n"
     else: missed(&b,h,"method "+t)
     return
   if more_calls(g,&b,e,p): return
   if n=="swap": b.code+=" mov {x},%rdi\n mov {y},%rsi\n mov (%rdi),%rax\n mov (%rsi),%rcx\n mov %rcx,(%rdi)\n mov %rax,(%rsi)\n"
   elif n=="chan": call(&b,"vu_chan_new",[x,"$8","$0","$1"])
+  elif n=="shared_map": call(&b,"vu_smap_new",[])
+  elif n=="memo": call(&b,"vu_memo_new",["$0"])
   elif n=="Ffi": b.code += " xor %eax,%eax\n"
   elif n=="panic": b.code+=" mov {x},%rcx\n mov (%rcx),%rsi\n mov 8(%rcx),%rdx\n mov ${e.line % 1000000},%edi\n call vu_panic\n"
   elif n=="print" or n=="write" or n=="eprint":
@@ -3508,7 +3823,12 @@ fn invoke1(g:Info,var b:B,e:N):
       if not cuts(g,b,e.c[1].c[0]): b.done=x+""
     elif n=="float": b.code += " mov {x},%rax\n cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
     elif a=="Float":
-      if not b.trusted: b.code+=" mov {x},%rcx\n shr $52,%rcx\n and $2047,%rcx\n cmp $1086,%rcx\n jae .Lbounds\n"
+      if not b.trusted:
+        # (of what is that large only the lowest Int itself is one)
+        let far=newlabel(&b)
+        let back=newlabel(&b)
+        b.code+=" mov {x},%rcx\n shr $52,%rcx\n and $2047,%rcx\n cmp $1086,%rcx\n jae {far}\n{back}:\n"
+        aside(&b,far," mov {x},%rax\n movabs $-4332462841530417152,%rcx\n cmp %rcx,%rax\n jne .Lbounds\n",back)
       b.code += " movq {x},%xmm0\n cvttsd2siq %xmm0,%rax\n"
     elif n=="byte": b.code += " mov {x},%rax\n cmp $255,%rax\n ja .Lbounds\n"
     else: b.code += " mov {x},%rax\n"
@@ -3845,6 +4165,9 @@ fn while_skips(g:Info,var b:B,e:N,begin,end:Str):
   let i=last.c[0].n+""
   let at=lookup(b,i)
   if at<0 or b.locals[at].ref or b.locals[at].ty!="Int" or not b.locals[at].slot.startswith("-"): return
+  # (the number of an `if var` goes back to its place with each statement that changes it: none of these does)
+  for x in b.backs:
+    if x.name==i: return
   var test:[N]=[]
   var under=copy_path(e.c[0])
   if before:
@@ -4629,26 +4952,60 @@ fn arms(g:Info,var b:B,e:N):
   let depth = b.locals.len
   var sel = ""
   var cells:[Str]=[]
+  var numbers:[Int]=[]   # what vu_select calls each arm
   var cellof=""   # match var: where the value is kept
   if choice:
+    # (an arm that sits out, one with an if that's false, is kind 4. A timeout isn't an arm to the runtime)
     sel=alloc(&b,e.c.len*4)
+    var count=0
+    var limit=""
+    var limited="$0"
     for i in 0..e.c.len:
       let a = e.c[i]
-      if a.c.len==0 or a.c[0].c.len==0 or a.c[0].c[0].c.len==0:
-        missed(&b,a,"an arm of select like this")
-        return
       let v = tmp(&b)
       cells.push(v+"")
-      expr(g,&b,a.c[0].c[0].c[0])
+      numbers.push(-1 if a.o=="timeout" else count)
+      var takes=""
+      if a.a:
+        expr(g,&b,a.c[2])
+        b.code+=" movzbq %al,%rax\n"
+        takes=save(&b)
+      if a.o=="timeout":
+        expr(g,&b,a.c[0])
+        if typ(g,b,a.c[0])=="Int": b.code+=" cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
+        limit=save(&b)
+        limited=takes+"" if takes!="" else "$1"
+        continue
       let does=a.c[0].c[0].n+"" if a.c[0].k=="call" else ""
-      let kind = 0 if a.o=="recv" else 1 if does=="send" else 2
+      if a.o!="recv" and does=="readable" and typ(g,b,a.c[0].c[0].c[0])=="Net":
+        # (no connection: the arm sits out)
+        expr(g,&b,a.c[0].c[1].c[0])
+        let none=newlabel(&b)
+        let at=count*32
+        b.code+=" mov {sel},%rcx\n movq $4,{at}(%rcx)\n mov %rax,{at+24}(%rcx)\n test %rax,%rax\n jz {none}\n"
+        if takes!="": b.code+=" cmpq $0,{takes}\n je {none}\n"
+        b.code+=" movq $3,{at}(%rcx)\n{none}:\n"
+        count+=1
+        continue
       if a.o!="recv" and does!="send" and does!="closed": missed(&b,a,"select {does}{a.o}")
+      let of=typ(g,b,a.c[0].c[0].c[0])
+      if a.o=="recv" and vague(of[5..max(5,of.len-1)]+""): missed(&b,a,"select recv {of}")
+      let kind = 0 if a.o=="recv" else 1 if does=="send" else 2
+      expr(g,&b,a.c[0].c[0].c[0])
       if kind==1:
         let ch=save(&b)
         let x=storeval(g,&b,a.c[0].c[1].c[0])
         b.code+=" mov {x},%rax\n mov %rax,{v}\n mov {ch},%rax\n"
-      b.code += " mov {sel},%rcx\n movq ${kind},{i*32}(%rcx)\n mov %rax,{i*32+8}(%rcx)\n lea {v},%rax\n mov %rax,{i*32+16}(%rcx)\n"
-    call(&b,"vu_select",[sel,"$"+strint(e.c.len),"$0","$1"])
+      let at=count*32
+      b.code += " mov {sel},%rcx\n movq ${kind},{at}(%rcx)\n mov %rax,{at+8}(%rcx)\n lea {v},%rax\n mov %rax,{at+16}(%rcx)\n"
+      if takes!="":
+        let on=newlabel(&b)
+        b.code+=" cmpq $0,{takes}\n jne {on}\n movq $4,{at}(%rcx)\n{on}:\n"
+      count+=1
+    for i in 0..numbers.len:
+      if numbers[i]<0: numbers[i]=count
+    if limit!="": b.code+=" movq {limit},%xmm0\n"
+    call(&b,"vu_select",[sel,"${count}",limited,"${e.line % 1000000}"])
   elif e.a and stored(b,e.c[0]):
     place(g,&b,e.c[0],true)
     cellof=save(&b)
@@ -4670,7 +5027,7 @@ fn arms(g:Info,var b:B,e:N):
     let a = e.c[i]
     let skip = newlabel(&b)
     if choice:
-      b.code += " cmp ${i},%eax\n jne {skip}\n"
+      b.code += " cmp ${numbers[i]},%eax\n jne {skip}\n"
       if a.n!="": b.locals.push(Local(a.n+"",cells[i]+"","",false))
     elif a.n=="ok" or a.n=="err":
       if a.n=="ok": b.code += " test %rdx,%rdx\n jnz {skip}\n"
@@ -4698,7 +5055,14 @@ fn arms(g:Info,var b:B,e:N):
           if names[j]=="_": continue
           b.code+=" mov {value},%rax\n {"lea" if cellof!="" else "mov"} {8+8*j}(%rax),%rax\n"
           let item = bind(&b,names[j],field_type(g,kind_of,a.n,j),cellof!="")
-    stmt(g,&b,a.c[a.c.len-1])
+    if a.n=="ok" and not choice and g.nets:
+      let of=net_typ(g,&b,e.c[0])
+      if shuts(g,of): shut_last(g,&b,of,e.c[0])
+    if a.n=="_" and not choice and g.nets and i>0:
+      if shuts(g,typ(g,b,e.c[0])) and gives(e.c[0])!=0: missed(&b,e,"a connection an arm doesn't name")
+    let does=1 if choice else a.c.len-1
+    stmt(g,&b,a.c[does])
+    if not ends(a.c[does]): shut_from(&b,depth)
     forget(&b,sure)
     scope(&b,depth)
     b.code += " jmp {end}\n{skip}:\n"
@@ -4717,7 +5081,34 @@ fn stmt(g:Info,var b:B,e:N):
     swap(&b.moves,&moves)
   if opens(e): kill(&b,path(g,b,e.c[0],true),false)
   stmt1(g,&b,e)
+  if b.backs.len>0: write_back(&b,e)
   if opens(e): kill(&b,path(g,b,e.c[0],true),false)
+
+# After the statement e: the numbers of `if var` that it changed go back to their places.
+fn write_back(var b:B,e:N):
+  while b.backs.len>0 and b.backs[b.backs.len-1].locals>b.locals.len: b.backs.pop()
+  for i in 0..b.backs.len:
+    let name=b.backs[i].name+""
+    let at=lookup(b,name)
+    if at<0 or b.locals[at].slot!=b.backs[i].slot or not changes(e,name): continue
+    if e.k=="block": continue
+    if e.k in ["assign","exprstmt","let"]:
+      if gives_up(e): missed(&b,e,"if var {name} beside a return")
+      let slot=b.backs[i].slot+""
+      let to=b.backs[i].to+""
+      b.code+=" mov {slot},%rax\n"
+      pack(&b)
+      b.code+=" mov {to},%rcx\n mov %rax,(%rcx)\n"
+    else:
+      # (what's inside has seen to its own)
+      for x in e.c:
+        if not (x.k in ["block","if","arm","sarm"]) and changes(x,name): missed(&b,e,"if var {name} in {e.k}")
+
+fn gives_up(e:N)->Bool:
+  if e.k in ["try","return","break","continue","fail"]: return true
+  for x in e.c:
+    if gives_up(x): return true
+  return false
 
 # Whether e speaks of the map called name only as name.len.
 fn just_len(e:N,name:Str)->Bool:
@@ -4939,6 +5330,13 @@ fn stmt1(g:Info,var b:B,e:N):
       if part and x.c[0].n==strint(x.num-1):
         # (all its parts are taken)
         let at=lookup(b,root(x.c[0]))
+        if b.locals[at].shut!="":
+          let of=b.locals[at].shut+""
+          let slot=b.locals[at].slot+""
+          b.code+=" mov {slot},%rax\n"
+          let whole=save(&b)
+          shut_slot(&b,of,whole)
+          b.locals[at].shut=""
         b.code+=" mov {b.locals[at].slot},%rdi\n mov ${x.num*8},%esi\n call Vdxfree\n"
       if x.n.startswith("tup__") and fresh(g,x.c[0]) and b.locals[b.locals.len-1].slot.startswith("-"): b.tuples.push(x.n+"")
       if t=="Str":
@@ -4980,6 +5378,11 @@ fn stmt1(g:Info,var b:B,e:N):
         let p=save(&b)
         cat(g,&b,p,e.c[0])
         b.code+=" mov {p},%rax\n"
+    elif e.o=="take" and shuts(g,typ(g,b,e.c[0])):
+      # (out of the tuple, which closes what's left in it)
+      if lookup(b,root(e.c[0]))<0 or b.locals[lookup(b,root(e.c[0]))].shut=="": missed(&b,e,"a connection in a tuple")
+      place(g,&b,e.c[0],true)
+      b.code+=" mov %rax,%rcx\n mov (%rcx),%rax\n movq $0,(%rcx)\n"
     else: word(g,&b,e.c[0])
     b.view=false
     let t = e.ty+"" if e.ty!="" else typ(g,b,e.c[0])
@@ -4996,13 +5399,45 @@ fn stmt1(g:Info,var b:B,e:N):
       let s=bind(&b,e.n,t,false)
     let at=b.locals.len-1
     b.locals[at].own=true
+    if e.o=="take" and shuts(g,t): b.locals[at].shut=t+""
+    let of=(e.ty+"" if e.ty!="" else net_typ(g,&b,e.c[0])) if g.nets else ""
+    if of!="" and e.o!="take": shut_last(g,&b,of,e.c[0])
+    if e.n=="_" and e.o=="take" and b.locals[at].shut!="":
+      let kind=b.locals[at].shut+""
+      let slot=b.locals[at].slot+""
+      shut_slot(&b,kind,slot)
+      b.locals[at].shut=""
     if not is_place(b,e.c[0]): b.locals[at].mine=true
   elif k=="exprstmt" and e.c[0].k=="call" and e.c[0].c[0].k=="field" and e.c[0].c[0].n=="pop" and loose(g,b,e.c[0]): pop_flat(g,&b,e.c[0].c[0],width(g,typ(g,b,e.c[0].c[0].c[0])))
-  elif k=="exprstmt": expr(g,&b,e.c[0])
+  elif k=="exprstmt" and pushed_first(g,b,e.c[0]):
+    # (as value_first: what's pushed is computed before the list is looked for)
+    let of=e.c[0]
+    var kids=[copy_path(of.c[0])]
+    for i in 1..of.c.len:
+      var put=copy_path(of.c[i])
+      if scalar(g,b,of.c[i].c[0])=="" or of.c[i].c[0].k=="name":
+        put.c[0]=held_now(g,&b,of.c[i].c[0])
+        if of.c[0].n=="push": b.moves.push(put.c[0].n+"")
+        elif typ(g,b,of.c[i].c[0])=="Str" and not b.leak: b.locals[b.locals.len-1].drop="Str"
+      kids.push(put)
+    let to=settled(g,&b,kids[0].c[0])
+    if calls(to): missed(&b,e,"a call in the place of "+of.c[0].n)
+    kids[0].c[0]=to
+    stmt1(g,&b,node("exprstmt","","","",e,[node("call",of.n,of.o,of.t,of,kids)]))
+    drop_from(&b,depth)
+    scope(&b,depth)
+  elif k=="exprstmt":
+    expr(g,&b,e.c[0])
+    let t=net_typ(g,&b,e.c[0])
+    if t!="" and shuts(g,t):
+      if gives(e.c[0])!=1 or e.c[0].k=="orelse": missed(&b,e,"a connection as a statement")
+      let v=save(&b)
+      shut_slot(&b,t,v)
   elif k=="fail":
     expr(g,&b,e.c[0])
     b.code += " mov %rax,%rdx\n xor %eax,%eax\n"
     if b.fails=="" and typ(g,b,e.c[0]) in g.enums: as_message(&b,typ(g,b,e.c[0]))
+    shut_from(&b,0)
     let out=leave(&b)
     b.code += out
   elif k=="return":
@@ -5046,25 +5481,43 @@ fn stmt1(g:Info,var b:B,e:N):
   elif k=="if":
     let no = newlabel(&b)
     let end = newlabel(&b)
-    if e.b and e.a and stored(b,e.c[0]):
-      let t=typ(g,b,e.c[0])
-      if vague(t): missed(&b,e,"stored "+t)
-      place(g,&b,e.c[0],true)
+    # (if v = what and cond: a "letand" of the two)
+    let more=e.c[0].k=="letand"
+    let what=copy_path(e.c[0].c[0]) if more else copy_path(e.c[0])
+    if e.b and e.a and stored(b,what):
+      let t=typ(g,b,what)
+      place(g,&b,what,true)
       let at=save(&b)
       b.code+=" mov (%rax),%rax\n test %rax,%rax\n jz {no}\n"
       b.sure=b.seen.len
-      b.locals.push(Local(e.n+"",at+"",t[0..max(0,t.len-1)]+"",true))
+      if vague(t):
+        # (a number in the place isn't its own word there: e.n is a variable of its own, written back after
+        # each statement that changes it)
+        unpack(&b,t)
+        let v=bind(&b,e.n,t[0..t.len-1],false)
+        b.backs.push(Back(e.n+"",v+"",at+"",b.locals.len))
+      else: b.locals.push(Local(e.n+"",at+"",t[0..max(0,t.len-1)]+"",true))
     elif e.b:
-      expr(g,&b,e.c[0])
-      if stored(b,e.c[0]) and not vague(typ(g,b,e.c[0])):
+      expr(g,&b,what)
+      if stored(b,what) and not vague(typ(g,b,what)):
         # a stored optional: nil is a null pointer, so numbers can't be told from it
         b.code+=" xor %edx,%edx\n test %rax,%rax\n sete %dl\n"
       b.code += " test %rdx,%rdx\n jnz {no}\n"
       b.sure=b.seen.len
       let v = bind(&b,e.n,"",false)
-    else: cond(g,&b,e.c[0],no,false)
+      let of=net_typ(g,&b,what)
+      if of!="" and shuts(g,of):
+        if more: missed(&b,e,"if a connection and more")
+        shut_last(g,&b,of,what)
+    else: cond(g,&b,what,no,false)
+    if more:
+      if b.backs.len>0 and changes(e.c[0].c[1],e.n): missed(&b,e,"if var {e.n} and a test that changes it")
+      let known=b.sure
+      cond(g,&b,e.c[0].c[1],no,false)
+      b.sure=min(b.sure,known)
     let sure=b.sure
     stmt(g,&b,e.c[1])
+    if not ends(e.c[1]): shut_from(&b,depth)
     forget(&b,sure)
     scope(&b,depth)
     if e.c.len>2:
@@ -5080,6 +5533,18 @@ fn stmt1(g:Info,var b:B,e:N):
     call(&b,"vu_par_mark",[was])
   elif k=="while" or k=="range" or k=="each": loopstmt(g,&b,e)
   elif k=="match" or k=="select": arms(g,&b,e)
+  elif k=="assign" and value_first(g,&b,e):
+    var rhs=copy_path(e.c[1])
+    if calls(rhs):
+      let t=typ(g,b,rhs)
+      rhs=held_now(g,&b,rhs)
+      if e.o=="=": b.moves.push(rhs.n+"")
+      elif t=="Str" and not b.leak: b.locals[b.locals.len-1].drop="Str"
+    let to=settled(g,&b,e.c[0])
+    if calls(to): missed(&b,e,"a call in the place of "+e.o)
+    else: stmt1(g,&b,node("assign","",e.o,"",e,[to,rhs]))
+    drop_from(&b,depth)
+    scope(&b,depth)
   elif k=="assign":
     var old=""
     let lhs=e.c[0]
@@ -5093,7 +5558,15 @@ fn stmt1(g:Info,var b:B,e:N):
         old=save(&b)
     b.stored=""
     b.cell=""
+    var open=""
+    let kind=typ(g,b,lhs) if g.nets and e.o=="=" else ""
+    if kind!="" and shuts(g,kind):
+      if gives(e.c[1])!=1 and gives(e.c[1])!=3: missed(&b,e,"a connection that may be another's")
+      if gone_in(e.c[1],root(lhs)): missed(&b,e,"a connection made of the old one")
+      expr(g,&b,lhs)
+      open=save(&b)
     assign(g,&b,e)
+    if open!="": shut_slot(&b,kind,open)
     let at=b.cell+""
     b.cell=""
     let stored=b.stored+""
@@ -5173,6 +5646,43 @@ fn in_place(e:N)->Bool:
   let rhs=e.c[1]
   return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
 
+# The value of e, computed now, as a variable nothing else names: a var, which has a copy of its own of
+# a struct or a text that's somewhere already (or only a view of one).
+fn held_now(g:Info,var b:B,e:N)->N:
+  let t=typ(g,b,e)
+  let name="$"+newlabel(&b)
+  var what=node("let",name,"","",e,[copy_path(e)])
+  what.ty=t+""
+  what.a=true
+  stmt(g,&b,what)
+  return node("name",name,"",t,e,[])
+
+fn indexed(e:N)->Bool:
+  if e.k=="index": return true
+  return e.c.len>0 and (e.k=="field" or e.k=="index") and indexed(e.c[0])
+
+# (The other methods that change what they're called on look for it before their arguments, in vuc too.)
+fn pushed_first(g:Info,b:B,e:N)->Bool:
+  if e.k!="call" or e.c.len<2 or e.c[0].k!="field" or not (e.c[0].n in ["push","write","write_le","write_be"]): return false
+  if e.c[0].t.startswith("<") or own_method(g,e): return false
+  let to=e.c[0].c[0]
+  for i in 1..e.c.len:
+    if (indexed(to) and impure(e.c[i].c[0])) or (calls(to) and calls(e.c[i].c[0])): return true
+  return false
+
+# Whether the statement place op= value needs its value before its place is looked for (that's vuc's order,
+# and it shows when the value changes what an index reads), and its place looked for once.
+fn value_first(g:Info,var b:B,e:N)->Bool:
+  let lhs=e.c[0]
+  if indexed(lhs) and impure(e.c[1]): return true
+  # (xs = change(&xs): the old value to let go is the one that's there afterwards)
+  if e.o=="=" and not b.leak and impure(e.c[1]) and (root(lhs)=="" or changes(e.c[1],root(lhs))) and owning(g,typ(g,b,lhs)): return true
+  if e.o!="=": return calls(lhs)
+  # (else assign() goes by that order, but for the old value, which has to be let go)
+  if not calls(lhs) or b.leak or in_place(e): return false
+  if lhs.k=="index" and width(g,typ(g,b,lhs.c[0]))>0: return false
+  return owning(g,typ(g,b,lhs))
+
 # The place e with each index that calls something computed, once, into a variable nothing else names.
 fn settled(g:Info,var b:B,e:N)->N:
   var out=copy_path(e)
@@ -5187,13 +5697,6 @@ fn settled(g:Info,var b:B,e:N)->N:
   return out
 
 fn assign(g:Info,var b:B,e:N):
-    if e.o!="=" and calls(e.c[0]):
-      let depth=b.locals.len
-      let to=settled(g,&b,e.c[0])
-      if calls(to): missed(&b,e,"a call in the place of "+e.o)
-      else: assign(g,&b,node("assign","",e.o,"",e,[to,copy_path(e.c[1])]))
-      scope(&b,depth)
-      return
     let lhs = e.c[0]
     let rhs = e.c[1]
     let t = typ(g,b,lhs)
@@ -5363,8 +5866,13 @@ fn closure(g:Info,var b:B,e:N):
     let name = b.locals[i].name+""
     if not uses(e,name) or lookup(b,name)!=i: continue
     let slot = b.locals[i].slot+""
+    if g.nets and shuts(g,b.locals[i].ty):
+      if not task: missed(&b,e,"a closure with a connection")
+      elif not gone_in(e,name): missed(&b,e,"a task that only looks at a connection")
     b.code += " mov {slot},%rcx\n"
     if b.locals[i].ref: b.code += " mov (%rcx),%rcx\n"
+    # (a connection the task takes over)
+    if task and gone_in(e,name) and not b.locals[i].ref: b.code += " movq $0,{slot}\n"
     # (what outlives this function keeps the text, and has a struct of plain values of its own)
     if (task or e.b) and b.locals[i].ty=="Str": give_up(&b,"%rcx")
     if (task or e.b) and plain(g,b.locals[i].ty):
@@ -5378,8 +5886,26 @@ fn closure(g:Info,var b:B,e:N):
   if task: expr(g,&sub,e.c[0])
   else:
     params(&sub,e.c[0])
-    closure_value(g,&sub,e)
-    sub.code += " leave\n ret\n"
+    if e.c[1].k=="block":
+      # (one with statements: as any function, see main)
+      sub.status=fallible(e)
+      sub.both=e.a and e.ret.endswith("?")
+      sub.ret=e.ret+""
+      sub.generic=b.generic
+      for x in b.names: sub.names.push(x+"")
+      own_params(g,&sub,e)
+      begin_texts(g,&sub,e)
+      stmt(g,&sub,e.c[1])
+      if not ends(e.c[1]): drop_from(&sub,0)
+      if sub.unsure: b.unsure=true
+      sub.code+=" xor %eax,%eax\n xor %edx,%edx\n leave\n ret\n"
+    else:
+      for i in 0..e.c[0].c.len:
+        let x=e.c[0].c[i]
+        if x.b and not x.a and shuts(g,x.ty): sub.locals[sub.locals.len-e.c[0].c.len+i].shut=x.ty+""
+      closure_value(g,&sub,e)
+      shut_from(&sub,0)
+      sub.code += " leave\n ret\n"
   b.id=sub.id
   swap(&sub.lits,&b.lits)
   b.aux += body(sub,label)
@@ -8046,6 +8572,7 @@ fn main(fs:Fs) throws:
     let e=copy_path(g.items[i])
     held_types(&g,e,false)
   g.known_held=true
+  find_shut(&g)
   var again=true
   while again:
     again=false
@@ -8071,6 +8598,7 @@ fn main(fs:Fs) throws:
       params(&b,f.c[0])
       own_params(g,&b,f)
       begin_texts(g,&b,f)
+      if g.nets: placed(g,&b,f.c[1],true)
       stmt(g,&b,f.c[1])
       if not ends(f.c[1]): drop_from(&b,0)
       for key,v in b.drops: drops[key]=v
@@ -8123,87 +8651,6 @@ fn starts_threads(e:N)->Bool:
     if starts_threads(x): return true
   return false
 
-# Whether value changes a variable that finds the place at.
-fn shifts_place(value,at:N)->Bool:
-  if at.k=="name": return changes(value,at.n)
-  for x in at.c:
-    if shifts_place(value,x): return true
-  return false
-
-# An assignment computes its value, then finds the place (SPEC.md); so do .push and .write. Whether it can be told
-# from finding the place first.
-fn value_first(g:Info,at,value:N)->Bool:
-  # (an index can't change a variable: the checker sees to that)
-  if value.k in ["int","float","bool","char","nil","name"]: return false
-  return shifts_place(value,at) or (calls(at) and not trade_places([ending(g,at,0),ending(g,value,0)]))
-
-# The place e with each index that calls something in a variable made before it, in out.
-fn index_first(var e:N,var out:[N],var id:Int):
-  if not calls(e) or e.c.len==0: return
-  index_first(&e.c[0],&out,&id)
-  if e.k=="index" and e.c[1].t!="" and calls(e.c[1]):
-    id+=1
-    out.push(node("let","$i{id}","","",e,[copy_path(e.c[1])]))
-    e.c[1]=node("name","$i{id}","",e.c[1].t,e,[])
-
-# v in a variable made before it, in out.
-fn held_value(var v:N,var out:[N],var id:Int):
-  if v.t=="": return
-  id+=1
-  out.push(node("let","$i{id}","","",v,[copy_path(v)]))
-  v=node("name","$i{id}","",v.t,v,[])
-
-# x and its fields and elements, with each index in a variable made before it.
-fn indexes_held(var e:N,var out:[N],var id:Int):
-  if e.k!="field" and e.k!="index": return
-  indexes_held(&e.c[0],&out,&id)
-  if e.k=="index" and e.c[1].k!="int": held_value(&e.c[1],&out,&id)
-
-# x.f(a, b) of a method the language has: x, a and b in the order they're written. That can be told where a later
-# one changes a variable that an earlier one reads: then what's before it gets variables, in a `seq`.
-fn as_written(var e:N,var id:Int):
-  for i in 0..e.c.len: as_written(&e.c[i],&id)
-  if e.k!="call" or e.c.len<2 or e.c[0].k!="field" or e.c[0].m!="" or e.c[0].t.startswith("<"): return
-  if not reads_only(e.c[0].n) and e.c[0].n!="remove": return
-  let t=e.c[0].c[0].t+""
-  if t!="Str" and not t.startswith("{{"): return
-  var last=0   # (0 is x)
-  for j in 1..e.c.len:
-    if shifts_place(e.c[j].c[0],e.c[0].c[0]): last=j
-    for i in 1..j:
-      if shifts_place(e.c[j].c[0],e.c[i].c[0]): last=j
-  if last==0: return
-  var out:[N]=[]
-  if t!="Str": indexes_held(&e.c[0].c[0],&out,&id)
-  elif not istext(e.c[0].c[0]): held_value(&e.c[0].c[0],&out,&id)
-  for i in 1..last:
-    let k=e.c[i].c[0].k+""
-    if k!="int" and k!="lambda" and k!="ref" and not istext(e.c[i].c[0]): held_value(&e.c[i].c[0],&out,&id)
-  if out.len==0: return
-  out.push(copy_path(e))
-  e=node("seq","","",e.t,e,out)
-
-# The statements below find a place first, or look at what it holds before they compute what goes there. Where
-# that can be told, the value and the indexes get variables of their own, in the order the language has.
-fn in_order(g:Info,var e:N,var id:Int):
-  for i in 0..e.c.len: in_order(g,&e.c[i],&id)
-  if e.k!="block": return
-  var out:[N]=[]
-  for i in 0..e.c.len:
-    var x=copy_path(e.c[i])
-    if x.k=="assign" and x.c[0].k!="name":
-      let scalar=x.c[0].t in ["Int","Float","Bool","Byte"]
-      if x.o!="=" or not scalar or in_place(x):
-        if value_first(g,x.c[0],x.c[1]): held_value(&x.c[1],&out,&id)
-        index_first(&x.c[0],&out,&id)
-    elif x.k=="exprstmt" and x.c[0].k=="call" and x.c[0].c[0].k=="field" and x.c[0].c[0].m=="" and x.c[0].c[0].n in ["push","write","write_le","write_be"]:
-      var first=false
-      for j in 1..x.c[0].c.len: first=first or value_first(g,x.c[0].c[0].c[0],x.c[0].c[j].c[0])
-      if first:
-        for j in 1..x.c[0].c.len: held_value(&x.c[0].c[j].c[0],&out,&id)
-    out.push(x)
-  if out.len>e.c.len: e.c=out
-
 # A pass over the program before any of it is written out: what's another way to say something this file
 # knows already becomes that. (A `seq` is made here: a call after lets of the arguments it's given.)
 fn simplify(var g:Info,own:Int):
@@ -8213,8 +8660,6 @@ fn simplify(var g:Info,own:Int):
   for i in own..g.items.len:
     if g.items[i].o=="extern": continue
     var e=copy_path(g.items[i])
-    in_order(g,&e,&id)
-    as_written(&e,&id)
     simpler(g,&e,&id)
     if e.k=="fn":
       in_parts(g,&e,&id)
@@ -8702,12 +9147,12 @@ fn overlap(a,b:{Str:Bool},but:Str)->Bool:
   return false
 
 # Whether e leaves the loop it's the body of, or its function.
-fn leaves(e:N,inner:Bool)->Bool:
+fn gets_out(e:N,inner:Bool)->Bool:
   if e.k=="return" or e.k=="try" or e.k=="fail": return true
   if not inner and (e.k=="break" or e.k=="continue"): return true
   let more=inner or e.k in ["while","range","each"]
   for x in e.c:
-    if leaves(x,more): return true
+    if gets_out(x,more): return true
   return false
 
 # e is LIST.push(x), of the list `name` or of a field of it (a struct of lists: one for each field)
@@ -8831,7 +9276,7 @@ fn pour_one(g:Info,var e:N,at:Int)->Bool:
     if not poured(&body,name,i,of,values): return false
     then.c.push(body)
   else:
-    if second!="each" or e.c[to].a or e.c[to].m!="" or e.c[to].c.len!=2 or e.c[to].c[0].k!="name" or e.c[to].n=="_" or given.len!=1: return false
+    if second!="each" or e.c[to].a or e.c[to].m!="" or e.c[to].c.len!=2 or e.c[to].c[0].k!="name" or e.c[to].c[0].n!=name or e.c[to].n=="_" or given.len!=1: return false
     if count_uses(e.c[to],name)!=1 or given[0].c[0].c[0].k!="name": return false
     let t=e.c[to].c[0].t+""
     if not t.startswith("[") or not t.endswith("]"): return false
@@ -8843,7 +9288,7 @@ fn pour_one(g:Info,var e:N,at:Int)->Bool:
     x.ty=of+""
     then.c.push(x)
     then.c.push(copy_path(e.c[to].c[last]))
-  if leaves(e.c[to].c[last],false): return false
+  if gets_out(e.c[to].c[last],false): return false
   # what runs in another order
   var made1:{Str:Bool}={}
   var touched1:{Str:Bool}={}
@@ -8853,11 +9298,11 @@ fn pour_one(g:Info,var e:N,at:Int)->Bool:
   var said2:{Str:Bool}={}
   names_of(e.c[from],&made1,&touched1,&said1)
   var ends=[ending(g,e.c[from],0),ending(g,e.c[to],0),0]
-  if leaves(e.c[from],true): return false
+  if gets_out(e.c[from],true): return false
   names_of(e.c[to],&made2,&touched2,&said2)
   for j in from+1..to:
     names_of(e.c[j],&made2,&touched2,&said2)
-    if leaves(e.c[j],true): return false
+    if gets_out(e.c[j],true): return false
     ends[2]=max(ends[2],ending(g,e.c[j],0))
   if not trade_places(ends): return false
   if overlap(touched1,said2,name) or overlap(made1,said2,name) or overlap(touched2,said1,name) or overlap(made2,said1,name) or overlap(made1,made2,name): return false
@@ -8912,7 +9357,7 @@ fn unrolled(var e:N,var id:Int):
   let n=e.c[0].c.len
   let t=e.c[0].t+""
   if n<1 or n>8 or not t.startswith("[") or not one_word(t[1..max(1,t.len-1)]): return
-  if n*size_of(e.c[1])>420 or leaves(e.c[1],false) or replaced(e.c[1],e.n): return
+  if n*size_of(e.c[1])>420 or gets_out(e.c[1],false) or replaced(e.c[1],e.n): return
   let of=t[1..t.len-1]+""
   var kids:[N]=[]
   var each_one:[N]=[]
@@ -9125,7 +9570,7 @@ fn stepping(g:Info,f:N)->Int:
   for i in 0..n-2:
     if body.c[i].k!="let" or body.c[i].o!="" or not (body.c[i].c[0].t in ["Int","Bool"]) or not simple(body.c[i].c[0]): return 0
   let w=body.c[n-2]
-  if loops_in(w.c[1]) or leaves(w.c[1],false) or not only_looks(g,w,""): return 0
+  if loops_in(w.c[1]) or gets_out(w.c[1],false) or not only_looks(g,w,""): return 0
   # (its variables are all it changes)
   if not own_names(w,body,n-2): return 0
   if not simple(body.c[n-1].c[0]): return 0
@@ -9267,7 +9712,7 @@ fn sided(var g:Info,var e:N,var id:Int):
   for i in 0..e.c.len: sided(&g,&e.c[i],&id)
   if e.k!="each" or e.a or e.m!="" or e.o!="" or e.look!="" or e.c[0].k!="name" or e.c[0].t!="[Int]" or e.c[1].k!="block" or e.c[1].c.len==0: return
   let body=copy_path(e.c[1])
-  if leaves(body,false) or loops_in(body) or uses(body,e.c[0].n): return
+  if gets_out(body,false) or loops_in(body) or uses(body,e.c[0].n): return
   var calls:[N]=[]
   sure_call(g,body.c[0],&calls)
   if calls.len==0: return
@@ -9367,7 +9812,7 @@ fn blocked(g:Info,var e:N,var id:Int):
   let last=e.c.len-1
   if e.c[last].k!="block" or e.c[last].c.len==0: return
   let body=copy_path(e.c[last])
-  if leaves(body,false) or loops_in(body): return
+  if gets_out(body,false) or loops_in(body): return
   var of="Int"
   if e.k=="each":
     if e.c[0].k!="name" or not e.c[0].t.startswith("["): return
@@ -9805,14 +10250,14 @@ fn only_param(e:N,p:Str)->Bool:
 # The closure's value for x
 fn key_at(key,x:N)->N:
   var body=copy_path(key.c[1])
-  placed(&body,key.c[0].c[0].n,x)
+  set_down(&body,key.c[0].c[0].n,x)
   return body
 
-fn placed(var e:N,name:Str,x:N):
+fn set_down(var e:N,name:Str,x:N):
   if e.k=="name" and e.n==name:
     e=copy_path(x)
     return
-  for i in 0..e.c.len: placed(&e.c[i],name,x)
+  for i in 0..e.c.len: set_down(&e.c[i],name,x)
 
 # ---- lists of small numbers
 
@@ -10256,7 +10701,7 @@ fn mapped(g:Info,var e:N,var id:Int):
 fn fanned(g:Info,var e:N,var id:Int):
   for i in 0..e.c.len: fanned(g,&e.c[i],&id)
   if e.k!="range" or e.o!="par" or e.c.len!=3 or e.a: return
-  if ending(g,e.c[2],0)>2 or leaves(e.c[2],false) or not apart_writes(e.c[2],e.n): return
+  if ending(g,e.c[2],0)>2 or gets_out(e.c[2],false) or not apart_writes(e.c[2],e.n): return
   id+=1
   let lo=node("name","$p{id}","","Int",e,[])
   let hi=node("name","$q{id}","","Int",e,[])
@@ -10331,7 +10776,7 @@ fn without(b,e:N,var up:[N],var on:Bool)->N:
     rest.push(copy_path(x))
     # (as far as nothing before it leaves the turn, or can be seen)
     if x.k!="let" and x.k!="assign" and x.k!="if": on=false
-    elif shows(x) or (x.k!="let" and leaves(x,false)): on=false
+    elif shows(x) or (x.k!="let" and gets_out(x,false)): on=false
   var y=copy_path(b)
   y.c=rest
   return y
@@ -10907,8 +11352,9 @@ fn both(g:Info,b:B,e0:N)->Str:
   if h.t.startswith("<!("):
     let of=fn_types("<"+h.t[2..h.t.len])
     return of[of.len-1]+"" if of[of.len-1].endswith("?") else ""
-  if h.k=="field" and h.n=="recv" and h.c[0].t.startswith("Chan["):
-    let t=h.c[0].t[5..h.c[0].t.len-1]+""
+  if h.k=="field" and h.n=="recv" and typ(g,b,h.c[0]).startswith("Chan["):
+    let of=typ(g,b,h.c[0])
+    let t=of[5..of.len-1]+""
     return t if t.endswith("?") else ""
   if built(g,e,"from_json"): return e.c[2].c[0].ty+"" if e.c[2].c[0].ty.endswith("?") else ""
   let n=h.m+"" if h.k=="field" else h.n+""
@@ -11204,6 +11650,127 @@ fn sort_by_key(g:Info,var b:B,e:N,x:Str,p:[Str],from,w:Int)->Bool:
   return true
 
 # p[0] is what the method is called on.
+# Asks the Memo in m for the key in k: what the runtime keeps for it in %rax, two words with the value in
+# the second, and the flags of whether that's there. When it isn't, it's this thread's to compute: the slot
+# given back holds the runtime's name for it.
+fn memo_claim(var b:B,t,m,k,line:Str)->Str:
+  let entry=tmp(&b)
+  var from=""
+  var size="$8"
+  if t.startswith("Memo[{{Str:"):
+    b.code+=" mov {k},%rcx\n mov 8(%rcx),%rax\n"
+    size=save(&b)
+    b.code+=" mov (%rcx),%rax\n"
+    from=save(&b)
+  else: from=address(&b,k)
+  b.code+=" lea {entry},%rax\n"
+  let to=save(&b)
+  call(&b,"vu_memo_claim",[m,from,size,to,line])
+  b.code+=" test %rax,%rax\n"
+  return entry
+
+# The value in %rax, computed, is what the Memo has from now on.
+fn memo_fill(var b:B,m,entry:Str):
+  let v=save(&b)
+  let cell=alloc(&b,2)
+  b.code+=" movq $1,(%rax)\n mov {v},%rcx\n mov %rcx,8(%rax)\n"
+  call(&b,"vu_memo_fill",[m,entry,cell])
+  b.code+=" mov {cell},%rax\n"
+
+# m.get(key) else VALUE
+fn memo_else(g:Info,var b:B,e:N)->Bool:
+  let get=e.c[0]
+  if e.k!="orelse" or get.k!="call" or get.c.len!=2 or get.c[0].k!="field" or get.c[0].n!="get" or get.c[0].c.len==0: return false
+  let t=typ(g,b,get.c[0].c[0])
+  if not t.startswith("Memo["): return false
+  expr(g,&b,get.c[0].c[0])
+  let m=save(&b)
+  expr(g,&b,get.c[1].c[0])
+  let k=save(&b)
+  let entry=memo_claim(&b,t,m,k,"${e.line % 1000000}")
+  let known=newlabel(&b)
+  let sure=b.seen.len
+  b.code+=" jnz {known}\n"
+  if vague(typ(g,b,e.c[1])) or (t.endswith("?}}]") and e.c[1].k=="nil"): word(g,&b,e.c[1])
+  elif t.endswith("?}}]"): missed(&b,e,t+" else")
+  else: expr(g,&b,e.c[1])
+  keep_value(g,&b,e.c[1])
+  if t.endswith(": Str}}]"): give_up(&b,"%rax")
+  memo_fill(&b,m,entry)
+  forget(&b,sure)
+  b.code+="{known}:\n mov 8(%rax),%rax\n"
+  return true
+
+# net.NAME(...). A Conn and a Listener are the runtime's own sockets.
+fn net_method(g:Info,var b:B,e:N,n:Str,p:[Str])->Bool:
+  var limit=""
+  var plain=[p[0]+""]
+  for i in 1..e.c.len:
+    if e.c[i].n=="": plain.push(p[i]+"")
+    elif e.c[i].n!="timeout": return false
+    else:
+      b.code+=" mov {p[i]},%rax\n"
+      if typ(g,b,e.c[i].c[0])!="Float": b.code+=" cvtsi2sdq %rax,%xmm0\n movq %xmm0,%rax\n"
+      limit=save(&b)
+  let line="${e.line % 1000000}"
+  let has="$0" if limit=="" else "$1"
+  if n=="port":
+    call(&b,"vu_net_port",plain)
+    return true
+  if n=="peer":
+    sret(&b,"vu_net_peer",plain)
+    return true
+  if not (n in ["listen","accept","connect","recv","send","resolve"]): return false
+  guard(g,&b,"net."+n+"()",e.line)
+  var side=""
+  if n=="send":
+    # (a [Byte] has a word for each: a text is made of it first)
+    let from=typ(g,b,e.c[2].c[0])
+    if from=="[Byte]":
+      call(&b,"dxbytes",[plain[2]])
+      side=save(&b)
+      plain.pop()
+      plain.push(side+"")
+    elif from!="Str": return false
+    b.code+=" mov {plain[2]},%rcx\n mov (%rcx),%rax\n"
+    let data=save(&b)
+    b.code+=" mov 8(%rcx),%rax\n"
+    let size=save(&b)
+    plain.pop()
+    plain.push(data+"")
+    plain.push(size+"")
+  let made=tmp(&b)
+  let many=tmp(&b)
+  let err=alloc(&b,3)
+  var all:[Str]=[]
+  for x in plain: all.push(x+"")
+  if n!="listen": all.push(has+"")
+  var text=""
+  if n=="recv": text=alloc(&b,3)
+  b.code+=" lea {made},%rax\n"
+  let to=save(&b)
+  if n=="recv": all.push(text+"")
+  elif n!="send": all.push(to+"")
+  if n=="resolve":
+    b.code+=" lea {many},%rax\n"
+    let count=save(&b)
+    all.push(count+"")
+  all.push(err+"")
+  all.push(line+"")
+  if limit!="": b.code+=" mov {limit},%rax\n movq %rax,%xmm0\n"
+  call(&b,"vu_net_"+n,all)
+  if side!="":
+    let sent=save(&b)
+    b.code+=" mov {side},%rdi\n call dxdropstr\n mov {sent},%rax\n"
+  let bad=newlabel(&b)
+  b.code+=" mov {err},%rdx\n test %al,%al\n jz {bad}\n"
+  if n=="resolve": call(&b,"Vdxlisted",[made,many])
+  elif n=="recv": b.code+=" mov {text},%rax\n"
+  elif n=="send": b.code+=" xor %eax,%eax\n"
+  else: b.code+=" mov {made},%rax\n"
+  b.code+=" xor %edx,%edx\n{bad}:\n"
+  return true
+
 fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
   let h=e.c[0]
   let n=h.n+""
@@ -11219,6 +11786,7 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
       call(&b,"vu_f32_bits",[])
     else: return false
     return true
+  if t=="Net": return net_method(g,&b,e,n,p)
   if t=="Str":
     if n=="codes": call(&b,"Vdxcodes",[x])
     elif n=="char_count": call(&b,"vu_char_count",[x])
@@ -11249,6 +11817,31 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
     guard(g,&b,n+"() on a channel",e.line)
     if n=="send": throwing(&b,"vu_chan_send_t",[x,value,"$1"],"~void")
     else: throwing(&b,"vu_chan_recv",[x,"$1"],"Int")
+    return true
+  if t.startswith("Memo["):
+    if n=="share": b.code+=" mov {x},%rax\n"
+    elif n=="len": call(&b,"vu_memo_len",[x])
+    elif n=="get" and p.len==3 and not t.endswith("?}}]"):
+      let cell=memo_claim(&b,t,x,y,line)
+      let known=newlabel(&b)
+      let sure=b.seen.len
+      b.code+=" jnz {known}\n mov {z},%r10\n"
+      call(&b,"*(%r10)",[y])
+      if t.endswith(": Str}}]"): give_up(&b,"%rax")
+      memo_fill(&b,x,cell)
+      forget(&b,sure)
+      b.code+="{known}:\n mov 8(%rax),%rax\n"
+    else: missed(&b,e,t+" "+n)
+    return true
+  if t.startswith("SharedMap["):
+    if n=="share": b.code+=" mov {x},%rax\n"
+    elif n=="len": call(&b,"vu_smap_len",[x])
+    elif n=="get" or n=="add": call(&b,"vu_smap_{n}_{"s" if t.startswith("SharedMap[{{Str:") else "i"}",[x,y,z])
+    else: return false
+    return true
+  # (a channel is never freed, so another handle to it needn't be counted)
+  if t.startswith("Chan[") and n=="share":
+    b.code+=" mov {x},%rax\n"
     return true
   if t.startswith("Shared[") and n=="share":
     b.code+=" mov {x},%rax\n"
@@ -11309,14 +11902,14 @@ fn styled(g:Info,var b:B,p:Str,e:N,x,t:Str)->Bool:
     bare.v=""
     bare.n=""
     bare.m=""
-    # (x has the value already: what gives it runs once)
-    let depth=b.locals.len
-    if calls(bare.c[0]):
+    let had=b.locals.len
+    if calls(e.c[0]):
+      # (computed already, once)
       let name=newlabel(&b)
       b.locals.push(Local(name+"",x+"",t+"",false))
       bare.c[0]=node("name",name,"",t,e,[])
     cat(g,&b,p,bare)
-    scope(&b,depth)
+    scope(&b,had)
   if not padded: return true
   let side="<" if e.v=="" and t=="Str" else ">" if e.v=="" else e.v[0..1]+""
   let fill=int(e.v[1]) if e.v.len>1 else 48 if e.n=="0" else 32

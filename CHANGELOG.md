@@ -7,6 +7,17 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## No versions for newer CPUs under Clang 14
+
+The compiler built with Clang 14 (Ubuntu 22.04's) for a plain x86-64 CPU stopped with a segmentation fault on
+any larger program. Found in the release's dry run, where the profile-guided build crashed and the package was
+built with gcc instead, which works. Clang 14 is the first with `target_clones`, which the "Versions for newer CPUs"
+round uses, and in `parse_mods` one version read a static variable of its own where its parameter should
+have been. No smaller program that shows it was found. No release had this: 0.4.0 came before the versions.
+
+`VU_CLONE` is now on from Clang 15. Checked with the compiler itself, checking `vuc.vu`, vknip, vlint and vgolint:
+Clang 14 crashed on all four at `-O3`, and is right on all four with this change; Clang 15 with its versions is right on
+all four at `-O3`, and 15, 16 and 18 on the first three at `-O1`. gcc, and Clang from 15, get the same C as before.
 ## Searches of a struct's list by a key that changes skip what can't match
 
 `for i, r in b.rows: if r.name == name: return i` read every element each time: kept scans (below) take a
@@ -69,21 +80,27 @@ variables first, 142 of them with sanitizers too; 27 more are refused at compile
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
-## The direct backend: the value first, then its place; arguments in the order written
+## Direct backend: what an argument was before the next one changes it
 
-The two rules above, followed by `compiler/x64/direct` too. `xs[i].s += text(&i)`, `.push` and the `.write` methods found their place
-before the value had run, and `m.get(i, next(&i))` and the Str methods read what a later argument had changed. **Two were memory
-bugs, older than the rules**: `xs[i].s = text(&i)` freed the text of the element at the old `i` and stored into the one at the new
-(test 7413 ended with a segmentation fault), and an index that runs a function ran twice, once for what's freed. And `"{f():>4}"` ran `f` twice.
+`s.center(grow(&s).len)`, `t.replace(s, grow(&s))`, `m.get(s, grow(&s))` and `s == grow(&s)` read `s` after `grow`
+had changed it when they were built by the direct backend: a text that has room grows where it is, and only its
+address was kept. It now keeps the text as it was (arguments are evaluated in the order written, SPEC). Found by main's
+test 7414. 99 forms, each with a text that has room, are in `cases/args_in_order.vu`; they give what
+vuc's own build gives, but for two where that itself reads late (below).
 
-The order is settled in the function's tree before anything else looks at it (`in_order` and `as_written` in emit.vu): what must
-come first gets a variable, only where the difference can be told. Of 273 programs of bench/, 5 get other code.
+**More of it**: `fuzz_order.py`, new, writes random lines in which a later part changes what an earlier one reads (texts,
+lists, maps, records, optionals, fields, elements and views, by functions, methods, closures and prints), and compares
+each with the same line spelled out step by step. It found that `xs = f(&xs)`, where f gives xs another list, let the old
+list go twice: the program stopped with a segmentation fault or could go on with wrong values. So did a text, a map or a
+record. Also mended: `xs == f(&xs)`, `x in f(&x)`, `m.get(k, f(&m))` and the key of a map written out, which were read
+after the change. `cases/args_changed.vu` has these.
 
-- Also: `m[k] = m.get(k, d) + v` in a program with a `get` of its own was refused since the entry on method names below (13 tests),
-  and four programs with `timeout` in a `select` stopped the compiler with a panic; they're refused with a message now.
-- Checks: 7411 to 7414, and `cases/value_then_place.vu`, `args_as_written.vu` and `padded_once.vu` against stock vuc; 185 of 185 tests on
-  x86-64 and as ARM64 under qemu; `sweep.py tests`, of 2,334 programs 2,117 right, 217 refused, none wrong; three fuzzers,
-  none different. Not run: Graviton since these changes.
+Both faults were in the direct backend from its first merge on (#269), without a message where the value was wrong.
+`vu build` has neither the double free nor the wrong arguments; in five kinds of line it doesn't go from left to right
+itself: `"{s}{f(&s)}"`, `{f(&s): g(&s)}`, `x in [f(&x)]`, `xs == f(&xs)` and `m.get(k, f(&m))`. There the direct backend
+and `vu build` differ until that's mended.
+
+460 programs of `fuzz_order.py` (19,506 lines, each in both memory layouts, on ARM64 Linux): none differs.
 
 ## Direct backend: a function named like a built-in method
 
@@ -97,10 +114,15 @@ The list is gone. The checker decides whether `x.f(y)` is a function of the prog
 backend now gets that decision with the call; a call the checker has kept no decision for goes by the checker's
 own table, and one that even that can't tell is refused. `vu build` wasn't affected.
 
+**Later**: that refused `m[k] = m.get(k, 0) + 5` in programs with a function `get` of their own (13 of the repository's
+tests): the checker does such a line in one step and keeps nothing for the call. The second m now has the first one's type.
+
 `names.py`, new and part of `dev.py test`, reads the names from the checker's source: a program for each of 12 kinds
 of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`; one more calls them in generic
 functions, and one has functions with every name the backend compares with. A method that's added to the language
 fails it until it's told how that is called.
+
+
 
 ## An index that calls a function runs once (a memory-safety fix)
 
@@ -331,9 +353,9 @@ than twice what LLVM's builds do.
 - Merged with the Mac object files written without an assembler, no program would have been built on a Mac: macho.vu didn't know
   the instructions that take two numbers at a time. It does now, and `macho_check.py` compares it with clang's assembler where
   there is no Mac: 416 programs of cases/ and bench/ give the same object files (32 more aren't compiled).
-- Checks: 181 of 181 tests, on x86-64 and as ARM64 under qemu (177 on Graviton4, before that merge); `sweep.py tests`, of 2,321
-  programs 2,104 right, 217 refused, none wrong; about 300 random programs of the new `fuzz_loops.py` and the older fuzzers, none
-  different.
+- Checks, merged with the entries above: 207 of 207 tests, on x86-64 and as ARM64 under qemu; `sweep.py tests`, of 2,334 programs
+  2,305 right, 29 refused, none wrong; `fuzz_loops.py`, `fuzz_order.py`, `fuzz.py` and the older fuzzers, none different; vknip's
+  reports on pdf-lib the same as LLVM's build's. On Graviton4 177 of 177, before that merge.
 - Not run: vknip and the benchmarks on a Mac, the full gate.
 
 ## The direct backend: six more optimizations the LLVM path has
@@ -389,7 +411,18 @@ missing, so what it printed or where it stops was lost; `f().get(k, d)` called `
 `xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
 
 And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
-was expanded, so a later change of the element changed `d`.
+was expanded, so a later change of the element changed `d`; and `if var x = s.a: x += f(x)` on a number that may be
+nil lost what it wrote.
+
+And the order within a statement, where it can be seen: an assignment (`=`, `+=` and the rest) computes its value
+first, then finds the place, and finds it once, as vuc does it: `xs[i] += f(&i)`, `rs[at(p)].s = f(&p)`. So do
+`.push(v)`, `.write(v)`, `.write_le(v, n)` and `.write_be(v, n)`; other methods find what they're called on first.
+The place came first, so the wrong element was changed when `f` changes what the index reads. (One order stays open:
+in `m[i].get(i, f(&i))` vuc leaves it to the C compiler; the direct backend goes left to right.)
+
+Two more came out of comparing notes on that: `"{f():>4}"`, a value written with an alignment or a fill, called `f`
+twice; and in a program with a function named like a built-in method (`split`), a call of the method was taken to give
+what the function gives, which crashed.
 
 ## CI: a merge asks for the whole gate itself
 
@@ -513,6 +546,30 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## The direct backend: connections, closed when their owner ends
+
+Net without TLS: listen, accept, connect, recv, send, resolve, peer, port, `net.readable` in a select. A connection
+or a listener, also one in a field of a struct, closes where its owner ends: at a block's end, a return, a failure,
+an assignment. The checker says where one moves (its own move_place), so the two can't disagree on it. Where the
+backend can't be sure that exactly one place closes it, it refuses: in lists, maps, channels, enums, closures and
+generic functions. So std's http is refused still: it knows TLS, and its client keeps connections in a list.
+fs.rename() is new too. `sweep.py tests` on an M-series Mac: of 2,296 programs 2,269 right, 27 refused, none wrong.
+
+- **A silent wrong answer, mended**: `[Like()] * 3`, of a plain struct, held the same struct three times: a change to
+  one was seen in all, and overwriting one freed what the others still used. fuzz.py makes such lists now.
+
+## The direct backend: nested functions, Memo, SharedMap, channels' handles
+
+Of the repository's tests (`sweep.py tests`, on an M-series Mac, both ways to an object file compared) 2,257 of 2,296
+are right, 39 refused and none wrong; 209 were refused before. New: functions declared inside functions, `if v = f() and more`, `if var` on a number that may be nil, Memo, SharedMap, a channel's
+share() and closed(), `if` and `timeout` arms of select, comprehensions in closures, sets written where they're
+searched, generic functions as values, arms for several variants, os.signals(), fs.list().
+
+- **Found on the way**: `return (f() else g()) if c else h()` in a function giving an optional could give nil for
+  g()'s value, if g() left something in the register that says so. A silent wrong answer.
+- **And**: a channel of numbers that may be nil gave the packed word, not the number, to `let x = ch.recv()?`, and
+  passing such a number with & passed something else than its place, a crash.
 
 ## The direct backend on a Mac: object files without the assembler
 
@@ -8372,8 +8429,10 @@ stopped compiling: 851 programs of its tests and examples check as before. **The
 `vu check --server` checks a buffer again and again from one process, `vu build --report` says which optimizations a build
 used and where, `vu build --lib --glue` and `-o NAME.o` fit a library into another program's build, and an edit no longer
 compiles a whole program again. `vu speedup` takes `tuple[float, float]` and no longer hangs on inputs that Python never finishes.
-**A wrong answer mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word, and
-`groups[r.city].push(r)` could stop with "key not found". In the repository, not yet in `vu build`:
+**Wrong answers mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word,
+`groups[r.city].push(r)` could stop with "key not found", and `xs[next()].s += "{a}{b}"` ran `next()` for each piece of the
+text, which could put the pieces in different elements and write past the end of one. An assignment now computes its value,
+then finds its place, once: a program whose value changes the index it appends at can do something else than before. In the repository, not yet in `vu build`:
 a backend of Vu's own that needs no LLVM (`compiler/x64/direct`), which built a 30,000-line program in 4.5 s where Clang took 117.
 
 **0.4.0** (2026-12-01): rounds 31 to 34 and the speed rounds after them. Every web route says who may call it (`web.Anyone`,

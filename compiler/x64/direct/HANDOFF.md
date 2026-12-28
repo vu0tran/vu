@@ -20,8 +20,8 @@ runner: the Mac hasn't been timed since. All with overflow and range checks on.
 | the other benchmarks (sweep.py bench), median | 73% | not run |
 | the same, geometric mean | 59% | not run |
 
-**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on x86-64, of 2,334 programs, 2,117 were right,
-217 were refused and none was compiled wrongly. A wrong one is a bug, a refused one isn't. Use JOBS=2 on a small machine. The
+**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on x86-64, of 2,334 programs, 2,305 were right,
+29 were refused and none was compiled wrongly. A wrong one is a bug, a refused one isn't. Use JOBS=2 on a small machine. The
 sweep doesn't use regions (`--scoped`, vknip's build does): after a change to the allocator run vknip on a real project
 (`PDF_LIB=... dev.py vknip`, which compares the reports).
 
@@ -39,8 +39,10 @@ emit.vu needs to know none of it. support.vu's own generic functions stay as the
    of that here: Floats, whole numbers without overflow checks. Next to it: texts put together in a loop (round4/buf_reuse), sorting
    by texts, `sort(by:)`, looking up texts.
    Not the range proofs: tried, they took out no check (RESULTS.md).
-2. What's refused most: spans__pack of unordered loops, functions declared inside functions, memo(), share() of
-   a channel, most of Net. `sweep.py tests` lists them.
+2. What stays refused, on purpose (`sweep.py tests` lists the 27 programs; vuc builds them):
+   * Shared's unique(): handles aren't counted, and counting them wrongly would be a silent wrong ("Shared's `unique`", below).
+   * TLS (tls_connect, tls_listen, start_tls, protocol): the runtime here is built without OpenSSL; std's http needs it.
+   * Connections in channels, lists and maps: nothing is known to close one that is never taken out.
 3. The Mac: assembling is over half of its cold build.
 
 On an ARM64 Linux machine (Graviton), everything runs natively:
@@ -102,6 +104,7 @@ The loop is [dev.py](dev.py), which keeps everything that doesn't depend on the 
     PDF_LIB=... dev.py vknip      vknip: check.py and paired.py. It must stay above 80%
     fuzz.py --seed N --known      a batch of edits; a new seed each time
     fuzz_texts.py --seed N        the same, for texts, numbers, maps, growing lists and closures
+    fuzz_order.py N SEED          N programs whose lines change what they have just read, against their steps one by one
     names.py                      functions of a program's own named like each built-in method (dev.py test runs it)
     stress.py NATIVE REFERENCE    the same
 
@@ -186,6 +189,24 @@ What to try next. The figures are Graviton4's, of LLVM:
 The checked tree (front.vu writes it, emit.vu's parse reads it) has a line for a node: how many children, its
 kind, line and number, then a letter and a value for each field that isn't empty (tree_line in front.vu lists
 them). `front` and `emit` must be of one version.
+
+Shared's `unique` is refused, on purpose: vuc stops the program unless the handle is the only one, and here handles
+aren't counted. What counting would take, so that nobody starts it by accident:
+
+* Only the types on which `unique` is called need it. For them share(), copy() and .share() each add one: the small part.
+* The drops are the work: locals, `own` parameters, fields and elements that are overwritten, and every list, map and
+  struct that contains such a value.
+* What sits in enums, optionals and closures is never freed here, so a handle there would stay counted, and
+  `unique` would stop a right program: those drops have to be written too.
+* The danger is the other way round. One drop too many makes a shared value look like the only one: a silent wrong
+  answer, where a refusal is loud. Every new drop needs its cases for that.
+* The builds that people use come from vuc and LLVM, which count. So it stays out until somebody needs it here.
+
+Connections and listeners close when their owner ends (Info.shut in emit.vu). The checker's own moves say where one
+is given away: front.sh notes in move_place which name it was (g.gone, `M` in the tree). The emitter empties the variable
+there, and closes at each way out of a scope what a variable still holds (Local.shut, Vdxshut); a struct with a connection in
+a field is closed the same way, its memory stays. `placed` refuses every place that isn't known to give or to keep one,
+a name that moves without the mark among them. So a new kind of expression is refused until it's thought through.
 
 Things that cost time to find:
 

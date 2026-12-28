@@ -1,0 +1,71 @@
+# select: arms with an if, with and without a timeout, a closed channel, and a send among them.
+type Job:
+  n: Int
+  name: Str
+
+fn make(own out: Chan[Job], own done: Chan[Int], n: Int):
+  for i in 0..n: out.send(Job(i, "j{i}"))
+  done.send(n)
+
+fn pump(give: Chan[Str], stop: Chan[Int], n: Int) -> Int:
+  var sent = 0
+  var quits = 0
+  while quits == 0:
+    select:
+      give.send("s{sent}") if sent < n: sent += 1
+      let v = stop.recv(): quits = v
+  return sent
+
+fn wait(c: Chan[Int], how: Float) -> Str:
+  select:
+    let v = c.recv(): return "got {v}"
+    timeout how: return "late"
+
+fn main():
+  var out: [Str] = []
+  let jobs: Chan[Job] = chan(2)
+  let done: Chan[Int] = chan(1)
+  spawn make(jobs.share(), done.share(), 5)
+  var sum = 0
+  var names = ""
+  var ended = false
+  while not ended:
+    select:
+      let j = jobs.recv():
+        sum += j.n
+        names += j.name
+      let d = done.recv() if sum == 10:
+        out.push("done {d}")
+        ended = true
+  out.push("{sum} {names}")
+  let c: Chan[Int] = chan(1)
+  out.push(wait(c, 0.01))
+  c.send(7)
+  out.push(wait(c, 5.0))
+  # an arm that sits out, and a timeout that does
+  c.send(8)
+  var on = false
+  select:
+    let v = c.recv() if on: out.push("wrong {v}")
+    timeout 0.01: out.push("off")
+  on = true
+  select:
+    let v = c.recv() if on: out.push("on {v}")
+    timeout 0.0 if not on: out.push("wrong")
+  let texts: Chan[Str] = chan(3)
+  let stop: Chan[Int] = chan(1)
+  texts.send("a")
+  spawn taker(texts.share(), stop.share())
+  out.push("{pump(texts, stop, 4)}")
+  out.push("{texts.closed()}")
+  texts.close()
+  out.push("{texts.closed()}")
+  select:
+    texts.closed(): out.push("closed")
+    timeout 1.0: out.push("open")
+  print(" ".join(out))
+
+fn taker(own from: Chan[Str], own stop: Chan[Int]):
+  var got = ""
+  for i in 0..5: got += from.recv() else "?"
+  stop.send(got.len)

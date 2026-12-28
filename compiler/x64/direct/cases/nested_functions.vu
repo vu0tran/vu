@@ -1,0 +1,30 @@
+# Functions declared inside others (statements, failures, nil, defaults), a generic function as a value, [x for ...] in a closure, x in {a, b}.
+fn ident[T](x: T) -> T: return x
+fn main():
+  let id: fn(Int) -> Int = ident
+  let k = 10
+  let f = fn(n: Int) => [i * n for i in 0..3]
+  let g = fn(n: Int) => [i + k for i in 0..n].len
+  fn h(n: Int, m: Int = 2) -> Str?:
+    if n > 3: return nil
+    var s = "h"
+    for i in 0..n + m: s += "{i}"
+    return s
+  fn t(n: Int) -> Int? throws:
+    if n == 1: fail "one"
+    if n == 2: return nil
+    return n * 3
+  fn show(n: Int):
+    let z = t(n) else -1
+    if v = z: print("t{v}")
+    else: print("tnil")
+  for i in 0..4: show(i)
+  for i in 2..5:
+    if s = h(i, 1): print(s)
+    else: print("none")
+  if s = h(1): print(s)
+  var n = 0
+  for c in bytes("sequoia tree"):
+    if c in {'a', 'e', 'i'}: n += 1
+    if c in {'q', 'r'}: n += 100
+  print("{id(4)} {f(3)[2]} {g(5)} {n}")

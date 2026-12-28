@@ -1,0 +1,39 @@
+# What's put at a place whose index is computed is a copy: changing one place leaves the other alone.
+type Row:
+  id, n: Int
+type In:
+  s: Str
+  rs: [Row]
+  one: Row
+  k: Int
+fn ix(k: Int) -> Int:
+  let z = k & 1
+  return z
+fn nx(var i: Int, k: Int) -> Int:
+  i = (i + 1) & 1
+  return k
+fn go(var p: In, i: Int, j: Int):
+  p.rs[ix(i)] = p.rs[ix(j)]
+  p.rs[ix(i)].id += 10
+  print("{p.rs[0].id} {p.rs[1].id}")
+  p.rs[ix(i)] = p.one
+  p.one.n = 99
+  print("{p.rs[0].n} {p.rs[1].n}")
+fn main():
+  var ins = [In("abcdefghijklmnopqrstuvwxyz", [Row(1, 1), Row(2, 2)], Row(3, 3), 1), In("0123456789012345678901", [Row(5, 5), Row(6, 6)], Row(7, 7), 2)]
+  go(&ins[0], 1, 0)
+  var i = 0
+  ins[ix(i)].one = ins[ix(i + 1)].rs[ix(i)]
+  ins[1].rs[0].id = 50
+  ins[ix(i)].s = ins[ix(i + 1)].s[ix(i)..20]
+  ins[1].s = "gone"
+  ins[ix(i)].s += ins[ix(i)].s[ix(i + 1)..19]
+  ins[ix(i)].rs.push(ins[ix(i + 1)].one)
+  ins[ix(i)].k += nx(&i, 1)
+  ins[1].one.id = 70
+  let r = ins[0].one
+  ins[ix(i)].rs.push(r)
+  ins[1].rs[ins[1].rs.len - 1].n = 8
+  for x in ins:
+    print("{x.s} {x.one.id} {x.k}")
+    for y in x.rs: print("  {y.id} {y.n}")
