@@ -1,0 +1,194 @@
+# From left to right: what a line reads is what was there when its turn came, whatever a later part of the line does to
+# it. Lists, maps, records, optionals, fields, elements and views; own functions, methods, closures and prints.
+type P:
+  a: Int
+  s: Str
+  l: [Int]
+  m: {Str: Int}
+fn both(p: P, n: Int) -> Str: return "{p.a}{p.s}{p.l.len}/{n}"
+fn step(var p: P) -> Int:
+  p.a += 1
+  p.s += "!"
+  p.l.push(p.a)
+  p.m["k{p.a}"] = p.a
+  return p.a
+
+fn grow(var l: [Int]) -> Int:
+  l.push(l.len)
+  l[0] += 10
+  return l.len
+fn other(var l: [Int]) -> [Int]:
+  l = [7, 8]
+  return [1, 2, 3]
+fn gone(var l: [Int]) -> Int:
+  l = []
+  return 0
+fn words(var l: [Str]) -> Str:
+  l = ["new", "words"]
+  return "w"
+fn longer(var s: Str) -> Str:
+  s += "+"
+  return "g"
+fn fresh(var s: Str) -> Str:
+  s = "new{s.len}"
+  return "r{s.len}"
+fn put(var m: {Str: Int}) -> Int:
+  m["z"] = 26
+  m["a"] = 9
+  return m.len
+fn clear(var m: {Str: Int}) -> Int:
+  m = {}
+  return 5
+fn none(var o: Str?) -> Str:
+  o = nil
+  return "n"
+fn some(var o: Int?) -> Int:
+  o = 4
+  return 1
+fn three(l: [Int], n: Int, k: [Int]) -> Str: return "{l.len}:{sum(l)} {n} {k.len}:{sum(k)}"
+fn of(m: {Str: Int}, n: Int) -> Str: return "{m.len} {m.get("a", 0)} {n}"
+fn opt(o: Str?, s: Str) -> Str: return (o else "nil") + s
+fn num(o: Int?, n: Int) -> Str: return "{(o else -1)} {n}"
+fn text(a, b: Str) -> Str: return a + "|" + b
+fn rec(p: P, n: Int) -> Str: return p.both(n)
+
+fn sum(l: [Int]) -> Int:
+  var n = 0
+  for x in l: n += x
+  return n
+fn list() -> [Int]:
+  var l = [1, 2]
+  l.push(3)
+  return l
+fn abc() -> Str:
+  var s = "a"
+  s += "bc"
+  return s
+fn new() -> P: return P(1, abc(), list(), {"a": 1})
+
+fn lists():
+  var l = list()
+  let n = l.len + grow(&l) + l.len
+  print("{n} {l.len}")
+  l = list()
+  let e = l[0] * 100 + grow(&l) + l[0]
+  print("{e}")
+  l = list()
+  l = other(&l)
+  print("{l.len} {sum(l)}")
+  l = list()
+  let k = l == other(&l)
+  print("{k} {sum(l)}")
+  l = list()
+  let f = l[1] + gone(&l) + l.len
+  print("{f}")
+  var w = [abc(), abc() + "d"]
+  let v = w[0] + words(&w) + w[0]
+  print(v)
+  w = [abc(), abc() + "d"]
+  let j = "-".join(w) + words(&w) + "-".join(w)
+  print(j)
+  w = [abc(), abc() + "d"]
+  w[0] = w[1] + words(&w)
+  print("{w[0]} {w[1]}")
+  l = list()
+  l[0] = l[0] + grow(&l) * 100
+  print("{l[0]} {l.len}")
+
+fn texts():
+  var s = abc()
+  s = abc()
+  s = abc()
+  s = fresh(&s)
+  print(s)
+  s = abc()
+  s = s + longer(&s) + s
+  print(s)
+  s = abc()
+  s += fresh(&s)
+  print(s)
+  s = abc()
+  let c = s[1..] + longer(&s) + s[1..]
+  print(c)
+  s = abc()
+  let d = s.replace("b", fresh(&s)) + s
+  print(d)
+  s = abc()
+  let e = s.upper() + fresh(&s) + s.upper()
+  print(e)
+  s = abc()
+  let f = [s, longer(&s), s]
+  print("|".join(f))
+  s = abc()
+  let g = (s, fresh(&s), s)
+  print(g.0 + g.1 + g.2)
+  s = abc()
+  let h = s == longer(&s) or s < fresh(&s)
+  print("{h} {s}")
+  s = abc()
+
+fn maps():
+  var m = {"a": 1, "b": 2}
+  let a = m.len * 100 + put(&m) * 10 + m.get("a", 0)
+  print("{a}")
+  m = {"a": 1, "b": 2}
+  let b = m.get("a", put(&m)) + m.len
+  print("{b}")
+  m = {"a": 1, "b": 2}
+  let c = m.get("z", put(&m)) + m.get("a", 0)
+  print("{c}")
+  m = {"a": 1, "b": 2}
+  let d = m.get("a", clear(&m)) + m.len
+  print("{d}")
+  m = {"a": 1, "b": 2}
+  m["a"] = m.get("a", 0) + put(&m)
+  print("{m.len} {m.get("a", 0)}")
+
+fn records():
+  var p = new()
+  let a = "{p.a}" + p.s + "{step(&p)}" + p.s + "{p.l.len}{p.m.len}"
+  print(a)
+  p = new()
+  p = new()
+  let c = p.l.len + grow(&p.l) * 10 + p.l[0] * 100
+  print("{c}")
+  p = new()
+  let d = p.a * 100 + step(&p) * 10 + p.a
+  print("{d}")
+  p = new()
+  p.s = fresh(&p.s)
+  p.l = other(&p.l)
+  print(p.both(0))
+  var ps = [new(), new()]
+  ps = [new(), new()]
+  let f = ps[1].a * 10 + step(&ps[1]) + ps[1].l.len * 100
+  print("{f}")
+  p = new()
+
+fn optionals():
+  var o: Str? = abc()
+  let a = (o else "nil") + none(&o) + (o else "nil")
+  print(a)
+  var n: Int? = 2
+  let b = (n else 0) * 100 + some(&n) * 10 + (n else 0)
+  print("{b}")
+  o = abc()
+  n = 2
+  o = abc()
+  o = none(&o)
+  print(o else "nil")
+
+fn closures():
+  var s = abc()
+  let twice = fn(x: Str) => x + x
+  let a = twice(s) + fresh(&s) + twice(s)
+  print(a)
+  s = abc()
+
+fn main():
+  lists()
+  texts()
+  maps()
+  records()
+  optionals()
+  closures()

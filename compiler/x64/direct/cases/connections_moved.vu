@@ -1,0 +1,98 @@
+# Connections that move: from a tuple, through functions and structs, out of loops.
+
+type S:
+  name: Str
+  conn: Conn?
+
+type Outer:
+  s: S
+  k: Int
+
+fn state(net: Net, c: Conn) -> Str:
+  match net.recv(c, timeout: 0.05):
+    ok(s): return "closed" if s == "" else s + ""
+    err(e): return "open"
+
+fn go(net: Net, port: Int) -> Conn throws: return net.connect("127.0.0.1", port)?
+
+fn keep(net: Net, own c: Conn, n: Int) -> Int:
+  if n == 3: return 1
+  net.send(c, "k{n}") else return 0
+  return n
+
+fn wrap(net: Net, own c: Conn?) -> S: return S("w", c)
+
+fn put(net: Net, own s: S) -> Outer:
+  let o = Outer(s, 2)
+  return o
+
+fn peek(net: Net, o: Outer) -> Str:
+  if c = o.s.conn:
+    net.send(c, "p{o.k}") else return "?"
+    return o.s.name + ""
+  return "none"
+
+fn twice(net: Net, port: Int, n: Int) -> Int throws:
+  let c = go(net, port)?
+  let d = c
+  if n == 0:
+    let x = keep(net, d, 4)
+    return x
+  if n == 1: fail "one"
+  while n > 1:
+    let e = go(net, port)?
+    if n == 2: return 22
+    net.send(e, "e")?
+    break
+  return keep(net, d, 3)
+
+fn pair(net: Net, l: Listener) -> (Conn, Conn) throws:
+  let c = net.connect("127.0.0.1", net.port(l))?
+  let s = net.accept(l)?
+  return (c, s)
+
+fn main(net: Net) throws:
+  let l = net.listen(0)?
+  let port = net.port(l)
+  for n in 0..4:
+    let r = twice(net, port, n) else -1
+    let s = net.accept(l)?
+    print("{n} {r} " + state(net, s) + " " + state(net, s))
+    if n > 1:
+      let t = net.accept(l)?
+      print(state(net, t) + " " + state(net, t))
+  let a: Conn? = go(net, 1) else (go(net, port) else panic("no"))
+  let sa = net.accept(l)?
+  let w = wrap(net, a)
+  let o = put(net, w)
+  print(peek(net, o) + " " + state(net, sa) + " " + state(net, sa))
+  var v = go(net, port)?
+  let s1 = net.accept(l)?
+  for i in 0..2:
+    v = go(net, port)?
+    let s2 = net.accept(l)?
+    net.send(v, "v{i}")?
+    print(state(net, s2) + " " + state(net, s1))
+  var q: S? = wrap(net, nil)
+  q = S("q", go(net, port)?)
+  let s3 = net.accept(l)?
+  if x = q: print(x.name + " " + state(net, s3))
+  q = nil
+  print(state(net, s3))
+  var c5: Conn? = go(net, port)?
+  var c6: Conn? = nil
+  let s5 = net.accept(l)?
+  swap(&c5, &c6)
+  c5 = nil
+  print(state(net, s5))
+  c6 = nil
+  print(state(net, s5))
+  for i in 0..2:
+    let (a1, b1) = pair(net, l)?
+    net.send(a1, "x{i}")?
+    print(state(net, b1))
+  for i in 0..2:
+    let (a2, _) = pair(net, l)?
+    print(state(net, a2))
+  let (_, c7) = pair(net, l)?
+  print(state(net, c7))

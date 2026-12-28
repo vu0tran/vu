@@ -61,14 +61,33 @@ fn searches(g: G, n: Node, var look: {Int: Str}):
     if names.len > 0 or shape != "": look[n.id] = join(names, ",") + "|" + shape
   for kid in n.kids: searches(g, kid, &look)
 
+# The names, by node, at which a connection or a listener, or a struct with one in a field, moves on.
+fn given_away(g: G) -> {Int: Bool}:
+  var holds = {"Conn": true, "Listener": true}
+  var more = g.gone.len > 0
+  while more:
+    more = false
+    for name, s in g.structs:
+      if name in holds: continue
+      for f in s.fields:
+        if f.ty.strip("?") in holds:
+          holds[name] = true
+          more = true
+          break
+  var out: {Int: Bool} = {}
+  for id, _ in g.gone:
+    if g.ety.get(id, "").strip("?") in holds: out[id] = true
+  return out
+
 # Output the checked tree in pre-order, a line for each node: how many nodes under it follow, its kind,
 # line and number, and then what it has of the rest, each behind a letter. (parse in emit.vu reads them.)
 #   n m o v   name, name2, op, v       t r   the type written there, a function's result
 #   y         the type the checker found   s   names, with commas between them
 #   i p       ival, prec                 B F G   big, flag, flag2
+#   M         a variable of a connection, or a struct that holds one, that gives it away here
 #   u         what's proven: 1, its result fits in an Int; 2, its index is in range
 #   l         what searches found
-fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, var buf: Str):
+fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, gone: {Int: Bool}, var buf: Str):
   buf += "{n.kids.len} {n.k} {n.line} {n.id}"
   text(&buf, " n", n.name)
   text(&buf, " m", n.name2)
@@ -88,11 +107,12 @@ fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, var
   if n.big: buf += " B"
   if n.flag: buf += " F"
   if n.flag2: buf += " G"
+  if n.id in gone: buf += " M"
   let proven = sure.get(n.id, 0)
   if proven != 0: buf += " u{proven}"
   text(&buf, " l", look.get(n.id, ""))
   buf += "\n"
-  for kid in n.kids: tree_line(kid, types, sure, look, &buf)
+  for kid in n.kids: tree_line(kid, types, sure, look, gone, &buf)
 
 # A text as it is; in hex behind a % when it has a space, an end of a line or a % in it.
 fn text(var buf: Str, letter: Str, s: Str):
@@ -136,11 +156,83 @@ fn type_of(var g: G, t: Str, line: Int) -> Str:
 
 # The expression or statement e with every call naming the function it means, and every value that
 # becomes an interface's or an optional number made one where that happens.
+# [x for ...] inside a statement: its list (or map, or set) and the loop that fills it stand before the
+# statement, which has the list's name instead. (The checker has seen to it that nothing the statement does
+# earlier could tell.) One behind a ? in the same statement stays, and emit.vu refuses it: the ? comes first.
+fn spread(var g: G, var st: Node, var out: [Node]):
+  var before: [Node] = []
+  var tried = false
+  let loop = st.k == "if" or st.k == "while" or st.k == "each" or st.k == "range" or st.k == "match"
+  for i in 0..st.kids.len:
+    if loop and (st.kids[i].k == "block" or st.kids[i].k == "arm" or (st.k == "if" and i > 0)): continue
+    lifted(&g, &st.kids[i], &before, &tried)
+  for i in 0..before.len:
+    var one = copy_node(before[i])
+    spread(&g, &one, &out)
+    out.push(one)
+
+fn lifted(var g: G, var e: Node, var out: [Node], var tried: Bool):
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "block": return
+  if e.k == "compr":
+    let t = g.ety.get(e.id, "")
+    if tried or t == "": return
+    let name = e.name + ""
+    let line = e.line
+    var list = named(&g, "let", name, line, "", [copy_node(e.kids[0].kids[0])])
+    list.flag = true
+    list.ty = t + ""
+    out.push(list)
+    out.push(compr_loop(e.kids[1]))
+    e = named(&g, "name", name, line, t, [])
+    return
+  for i in 0..e.kids.len: lifted(&g, &e.kids[i], &out, &tried)
+  if e.k == "try": tried = true
+
+# Whether the expression e has a [x for ...] of its own.
+fn gathers(e: Node) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "block": return false
+  if e.k == "compr": return true
+  for x in e.kids:
+    if gathers(x): return true
+  return false
+
 fn settle(var g: G, var e: Node, var used: {Str: Bool}):
+  if e.k == "block":
+    var out: [Node] = []
+    for i in 0..e.kids.len:
+      var st = copy_node(e.kids[i])
+      spread(&g, &st, &out)
+      out.push(st)
+    e.kids = out
   if e.k == "let" or e.k == "param" or e.k == "typearg": e.ty = type_of(&g, e.ty, e.line)
-  if e.k == "lambda": e.ret = type_of(&g, e.ret, e.line)
+  if e.k == "lambda":
+    let made = g.ety.get(e.id, "")
+    if made != "" and gathers(e.kids[1]):
+      # (the list's loop stands before what's given)
+      if e.ret == "": e.ret = fn_parts(made).ret
+      let line = e.line
+      let what = copy_node(e.kids[1])
+      let gives = made_node(&g, "return", line, "", [what])
+      e.kids[1] = made_node(&g, "block", line, "", [gives])
+    e.ret = type_of(&g, e.ret, e.line)
+  if e.k == "bin" and e.op == "in" and e.kids[1].k == "setlit":
+    # (x in {a, b}: a few comparisons, as for a list)
+    e.kids[1].k = "list"
+    g.ety[e.kids[1].id] = "[" + g.ety.get(e.kids[0].id, "") + "]"
+  # (a generic function as a value: the one of the types it's used at)
+  if e.k == "name" and e.id in g.to: e.name = g.to[e.id] + ""
   if e.id in g.chain: unchain(&g, &e)
-  if e.k == "match": choices(g, &e)
+  if e.k == "match":
+    apart(&e)
+    choices(g, &e)
+  if e.k == "fnstmt":
+    # (a function declared inside another is a variable that holds a closure)
+    let of = copy_node(e.kids[0])
+    let name = of.name + ""
+    e = named(&g, "let", name, e.line, "", [of])
+  if e.k == "assign" and e.kids[0].k == "index" and e.kids[0].kids[0].k == "name":
+    let t = g.ety.get(e.kids[0].kids[0].id, "")
+    if t != "": same_name(&g, e.kids[1], e.kids[0].kids[0].name, t)
   for i in 0..e.kids.len: settle(&g, &e.kids[i], &used)
   if e.k == "call" and e.kids[0].k == "field": whose(g, &e)
   if e.k == "call" and e.id in g.to: meant(&g, &e, &used)
@@ -191,6 +283,23 @@ fn unchain(var g: G, var e: Node):
   e = named(&g, "chain", name, line, result, [x, whole])
   e.flag = changes
 
+# An arm for several variants (Circle(r), Square(r): ...) as one for each: they may keep a name's value in
+# different places.
+fn apart(var e: Node):
+  var arms = [copy_node(e.kids[0])]
+  for i in 1..e.kids.len:
+    var arm = copy_node(e.kids[i])
+    var more: [Node] = []
+    while arm.kids.len > 1 and arm.kids[arm.kids.len - 1].k == "alt": more.push(arm.kids.pop())
+    let body = copy_node(arm.kids[0])
+    arms.push(arm)
+    while more.len > 0:
+      var other = more.pop()
+      other.k = "arm"
+      other.kids = [copy_node(body)]
+      arms.push(other)
+  e.kids = arms
+
 # A match's arms with their variants' whole names: two modules may each have a variant of that name.
 fn choices(g: G, var e: Node):
   var t = g.ety.get(e.kids[0].id, "")
@@ -203,6 +312,13 @@ fn choices(g: G, var e: Node):
     for v in g.enums[t].variants:
       if v.name == name or v.name == bare or (found == "" and v.name.endswith("__" + bare)): found = v.name + ""
     if found != "": e.kids[i].name = found
+
+# m[k] = m.get(k, d) + x: the checker does this in one step and keeps no type for the second m. It's the first
+# one's, a variable of type t.
+fn same_name(var g: G, e: Node, name, t: Str):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "name" and e.name == name and e.id not in g.ety: g.ety[e.id] = t + ""
+  for x in e.kids: same_name(&g, x, name, t)
 
 # x.f(y) that's still written so, with a function f in the program: name2 stays only if f is what the checker
 # took it for. Its own table of what's built in has the last word where it kept nothing; "?" when even that
@@ -483,7 +599,8 @@ fn main(fs: Fs, os: Os) throws:
   if "dxload" not in tables[0].fns: items = settled(&tables[0], items)
   else:
     for i in 0..items.len: all_whose(tables[0], &items[i])
+  let gone = given_away(tables[0])
   for it in items:
     var buf = ""
-    tree_line(it, tables[0].ety, sure, look, &buf)
+    tree_line(it, tables[0].ety, sure, look, gone, &buf)
     write(buf)

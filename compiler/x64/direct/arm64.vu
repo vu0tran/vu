@@ -511,6 +511,9 @@ fn move(var l: L, a: Str, b: Str, size: Int):
     if fa != fb: put(&l, "fmov {fb},{fa}")
   elif fb != "":
     if is_reg(l, a): put(&l, "fmov {fb},{xreg(l, a)}")
+    elif a[0] == '$':
+      immediate(&l, "x15", a)
+      put(&l, "fmov {fb},x15")
     else:
       let m = address(&l, a, 8, "x16")
       put(&l, "ldr {fb},{m}")
@@ -1064,7 +1067,7 @@ fn renamed(s: Str, names: {Str: Bool}) -> Str:
     if name == "":
       if at < s.len and s[at] == '"' or at >= s.len: break
       continue
-    if name in names:
+    if name.startswith(".L") and name in names:
       to += s[from..at - name.len] + "x" + name[1..name.len]
       from = at
   return to + s[from..s.len]

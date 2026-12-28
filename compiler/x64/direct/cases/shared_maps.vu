@@ -1,0 +1,25 @@
+# A SharedMap filled by several tasks, and its kinds of keys and values.
+type Seen:
+  ids: SharedMap[Str, Int]
+  n: Int
+fn work(own m: SharedMap[Int, Int], own s: SharedMap[Str, Int], from: Int, own out: Chan[Int]):
+  var mine = 0
+  for i in from..from + 500:
+    if m.add(i, i * 2) == i * 2: mine += 1
+    let k = s.add("k{i % 50}", i)
+    if k % 50 != i % 50: mine -= 1000
+  out.send(mine)
+fn main():
+  let m: SharedMap[Int, Int] = shared_map()
+  let s: SharedMap[Str, Int] = shared_map()
+  let out: Chan[Int] = chan(4)
+  for t in 0..4: spawn work(m.share(), s.share(), t * 250, out.share())
+  var sum = 0
+  for t in 0..4: sum += out.recv() else 0
+  let f: SharedMap[Str, Float] = shared_map()
+  let b: SharedMap[Byte, Bool] = shared_map()
+  let a = f.add("x", 1.5)
+  let c = f.add("x", 2.5)
+  b.add('q', true)
+  let e = Seen(s.share(), 3)
+  print("{sum} {m.len()} {s.len()} {m.get(600, -1)} {m.get(9999, -1)} {a} {c} {f.get("y", 0.25)} {b.get('q', false)} {b.get('r', false)} {e.ids.len()}")

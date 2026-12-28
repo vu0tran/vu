@@ -1,0 +1,24 @@
+# Memo: get(key) else ..., get(key, f), asked by several tasks at once.
+fn slow(own m: Memo[Int, Str], own out: Chan[Str], i: Int):
+  let v = m.get(i % 3) else "v{i % 3}"
+  out.send(v.value + "")
+fn count(m: Memo[Str, Int], k: Str, var n: Int) -> Int:
+  let v = m.get(k) else tally(&n, k)
+  return v.value
+fn tally(var n: Int, k: Str) -> Int:
+  n += 1
+  return k.len * 100 + n
+fn main():
+  let m: Memo[Int, Str] = memo()
+  let out: Chan[Str] = chan(12)
+  for i in 0..12: spawn slow(m.share(), out.share(), i)
+  var len = 0
+  for i in 0..12: len += (out.recv() else "").len
+  let c: Memo[Str, Int] = memo()
+  var n = 0
+  var all = ""
+  for w in "a bb a ccc bb a".split(" "): all += "{count(c, w, &n)} "
+  let g: Memo[Int, [Int]] = memo()
+  let xs = g.get(4, fn(k: Int) -> [Int] => [i * i for i in 0..k])
+  let ys = g.get(4, fn(k: Int) -> [Int] => [0])
+  print("{len} {m.len()} {all}{n} {xs.value[3]} {ys.value.len} {g.len()}")

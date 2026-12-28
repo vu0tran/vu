@@ -8,10 +8,16 @@ d=compiler/x64/direct
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 [ "$(uname)" != Darwin ] || VU_TARGET=macos
-defs="-w -fwrapv -DVU_MT -DVU_PAR -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
+defs="-w -fwrapv -DVU_MT -DVU_PAR -DVU_MEMO -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
+# (os.signals(): a text is passed on a channel by its address here. Not malloc, the prelude's: that needs
+# a thread of the program's)
+sed -e 's/vu_chan_new(16, sizeof(vu_str), NULL, line)/vu_chan_new(16, sizeof(vu_str *), NULL, line)/' \
+  -e 's/^        vu_chan_offer(vu_sig_chan, &s);/        vu_str *kept = (vu_str *)aligned_alloc(16, 32);\n        if (!kept) continue;\n        *kept = s;\n        vu_chan_offer(vu_sig_chan, \&kept);/' \
+  compiler/rt/tasks.c >"$w/tasks.c"
+[ "$(grep -c 'sizeof(vu_str \*), NULL, line\|vu_sig_chan, &kept' "$w/tasks.c")" = 2 ] || { echo "runtime.sh: os.signals() in tasks.c has changed" >&2; exit 1; }
 parts=
 for f in compiler/rt/runtime.c compiler/rt/case.c compiler/rt/norm.c compiler/rt/pow10.c \
-  compiler/rt/float.c compiler/rt/tasks.c compiler/rt/ffi.c compiler/rt/crypto.c compiler/rt/json.c std/dir_glue.c std/stdio_glue.c; do
+  compiler/rt/float.c compiler/rt/memo.c compiler/rt/smap.c "$w/tasks.c" compiler/rt/ffi.c compiler/rt/crypto.c compiler/rt/json.c std/dir_glue.c std/stdio_glue.c; do
   parts="$parts -include $f"
 done
 # (A function that's always inlined has no code of its own unless something takes its address. These are

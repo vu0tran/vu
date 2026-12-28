@@ -1,0 +1,665 @@
+# What an earlier argument, operand or receiver reads is what it was before a later one changed it. A
+# text that grows does so where it is: each here has room to.
+type P:
+  s: Str
+  t: Str
+type Q:
+  n: Int
+  s: Str
+fn show(p: P) -> Str: return p.s + "/" + p.t
+fn grow(var s: Str) -> Str:
+  s += "a"
+  return s + "b"
+fn g2(var s: Str) -> Str:
+  s += "a"
+  return s + ""
+fn upd(var s: Str?) -> Str:
+  s = "new"
+  return "u"
+fn upl(var l: [Str]) -> Int:
+  l.push("new")
+  return l.len
+fn upi(var l: [Int]) -> [Int]:
+  l[0] += 10
+  l.push(9)
+  return copy(l)
+fn upq(var q: Q) -> Int:
+  q.n += 1
+  q.s += "z"
+  return q.n
+fn sum2(a: [Int], b: [Int]) -> Int: return a[0] * 100 + b[0] * 10 + a.len + b.len
+fn two(a: Str, b: Str) -> Str: return a + "|" + b
+fn bump(var i: Int) -> Int:
+  i += 1
+  return i
+fn b2(s: Str, i: Int) -> Str: return s + "{i}"
+fn len2(l: [Str], s: Str) -> Str: return "{l.len}{s}" + "/".join(l)
+fn f0() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.center(grow(&s).len + 3)
+  return v + " {s}"
+fn f1() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.replace("a", grow(&s))
+  return v + " {s}"
+fn f2() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.join([grow(&s), s])
+  return v + " {s}"
+fn f3() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.join([grow(&s), "k"])
+  return v + " {s}"
+fn f4() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s + grow(&s)
+  return v + " {s}"
+fn f5() -> Str:
+  var s = "a"
+  s += "b"
+  let v = grow(&s) + s
+  return v + " {s}"
+fn f6() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s}{grow(&s)}"
+  return v + " {s}"
+fn f7() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s}-{grow(&s)}-{s}"
+  return v + " {s}"
+fn f8() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s == grow(&s)}"
+  return v + " {s}"
+fn f9() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s < grow(&s)}"
+  return v + " {s}"
+fn f10() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{grow(&s) == s}"
+  return v + " {s}"
+fn f11() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s in grow(&s)}"
+  return v + " {s}"
+fn f12() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.find(grow(&s))}"
+  return v + " {s}"
+fn f13() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.startswith(grow(&s))}"
+  return v + " {s}"
+fn f14() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.count(grow(&s)[0..1])}"
+  return v + " {s}"
+fn f15() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.split(grow(&s)[0..1]).len}"
+  return v + " {s}"
+fn f16() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.strip(grow(&s)[0..1])
+  return v + " {s}"
+fn f17() -> Str:
+  var s = "a"
+  s += "b"
+  let v = P(s, grow(&s)).show()
+  return v + " {s}"
+fn f18() -> Str:
+  var s = "a"
+  s += "b"
+  let m = {"ab": "A", "aba": "B", "abx": "C", "aby": "D"}
+  let v = m.get(s, grow(&s))
+  return v + " {s}"
+fn f19() -> Str:
+  var s = "a"
+  s += "b"
+  let m = {"ab": "A", "aba": "B", "abx": "C", "aby": "D"}
+  let v = m.get(grow(&s), s)
+  return v + " {s}"
+fn f20() -> Str:
+  var s = "a"
+  s += "b"
+  let v = ",".join([s, grow(&s), s])
+  return v + " {s}"
+fn f21() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s if grow(&s).len > 2 else "no"
+  return v + " {s}"
+fn f22() -> Str:
+  var s = "a"
+  s += "b"
+  let v = (s if s.len > 1 else "x") + grow(&s)
+  return v + " {s}"
+fn f23() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.len + grow(&s).len}"
+  return v + " {s}"
+fn f24() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s[0] == grow(&s)[1]}"
+  return v + " {s}"
+fn f25() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.len * 10 + grow(&s).len * s.len}"
+  return v + " {s}"
+fn f26() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.ljust(grow(&s).len + 4, ".")
+  return v + " {s}"
+fn f27() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.rjust(4 + grow(&s).len)
+  return v + " {s}"
+fn f28() -> Str:
+  var s = "a"
+  s += "b"
+  var r = P("ab", "c")
+  r.s += "x"
+  let v = r.s + grow(&r.s)
+  return v + " {s} {r.s}"
+fn f29() -> Str:
+  var s = "a"
+  s += "b"
+  var r = P("ab", "c")
+  r.s += "x"
+  let v = r.s.center(grow(&r.s).len + 3)
+  return v + " {s} {r.s}"
+fn f30() -> Str:
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = l[0] + grow(&l[0])
+  return v + " {l[0]}"
+fn f31() -> Str:
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = l[0].center(grow(&l[0]).len + 5)
+  return v + " {l[0]}"
+fn f32() -> Str:
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = l[0].replace("a", grow(&l[0]))
+  return v + " {l[0]}"
+fn f33() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.endswith(grow(&s))}"
+  return v + " {s}"
+fn f34() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.rfind(grow(&s)[0..1])}"
+  return v + " {s}"
+fn f35() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.upper() + grow(&s) + s.lower()
+  return v + " {s}"
+fn f36() -> Str:
+  var s = "a"
+  s += "b"
+  let v = two(s.strip(), grow(&s))
+  return v + " {s}"
+fn f37() -> Str:
+  var s = "a"
+  s += "b"
+  let v = two(s[0..1], grow(&s))
+  return v + " {s}"
+fn f38() -> Str:
+  var s = "a"
+  s += "b"
+  let v = two(s + "", grow(&s))
+  return v + " {s}"
+fn f39() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s:>9}{grow(&s):<9}{s:.1}"
+  return v + " {s}"
+fn f40() -> Str:
+  var o: Str? = "opt"
+  let v = (o else "z") + upd(&o)
+  return v + " "
+fn f41() -> Str:
+  var o: Str? = "opt"
+  let v = two(o else "z", upd(&o))
+  return v + " "
+fn f42() -> Str:
+  var s = "a"
+  s += "b"
+  let v = {s: grow(&s)}.get("ab", "gone")
+  return v + " {s}"
+fn f43() -> Str:
+  var s = "a"
+  s += "b"
+  let t = "xaby ab aba{s}"
+  let v = t.replace(s, grow(&s))
+  return v + " {s}"
+fn f44() -> Str:
+  var s = "a"
+  s += "b"
+  let t = "xaby ab aba{s}"
+  let v = t.replace(grow(&s)[0..1], s)
+  return v + " {s}"
+fn f45() -> Str:
+  var s = "a"
+  s += "b"
+  var r = P("ab", "c")
+  r.s += "x"
+  let m = {"ab": "A", "aba": "B", "abx": "C", "aby": "D"}
+  let v = m.get(r.s, grow(&r.s))
+  return v + " {s} {r.s}"
+fn f46() -> Str:
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let m = {"ab": "A", "aba": "B", "abx": "C", "aby": "D"}
+  let v = m.get(l[0], grow(&l[0]))
+  return v + " {l[0]}"
+fn f47() -> Str:
+  var i = 0
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = l[i].center(6 + bump(&i)) + "{i}"
+  return v + " {i} {l[0]}"
+fn f48() -> Str:
+  var i = 0
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let m = {"ab": "A", "aba": "B", "abx": "C", "aby": "D"}
+  let v = m.get(l[i], "{bump(&i)}")
+  return v + " {i} {l[0]}"
+fn f49() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.center(grow(&s).len + 3).replace(s, grow(&s))
+  return v + " {s}"
+fn f50() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.replace("a", s.replace("b", grow(&s)))
+  return v + " {s}"
+fn f51() -> Str:
+  var s = "a"
+  s += "b"
+  let m = {"ab": "A", "aba": "B", "abx": "C", "aby": "D"}
+  let v = m.get(s, m.get(grow(&s), s))
+  return v + " {s}"
+fn f52() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.center(grow(&s).len + 3)}{s.rjust(grow(&s).len + 3)}"
+  return v + " {s}"
+fn f53() -> Str:
+  var s = "a"
+  s += "b"
+  let v = (s + "").replace("a", grow(&s))
+  return v + " {s}"
+fn f54() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.strip().replace("a", grow(&s))
+  return v + " {s}"
+fn f55() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.upper().replace("A", grow(&s))
+  return v + " {s}"
+fn f56() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s[1..2].replace("b", grow(&s))
+  return v + " {s}"
+fn f57() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.codes().len + grow(&s).len + s.chars().len}"
+  return v + " {s}"
+fn f58() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.lstrip(grow(&s)[0..1]) + s.rstrip(grow(&s)[0..1])
+  return v + " {s}"
+fn f59() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.is_utf8() and grow(&s).is_utf8()}{s}"
+  return v + " {s}"
+fn f60() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s == g2(&s)}"
+  return v + " {s}"
+fn f61() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s != g2(&s)}"
+  return v + " {s}"
+fn f62() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s < g2(&s)}"
+  return v + " {s}"
+fn f63() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s >= g2(&s)}"
+  return v + " {s}"
+fn f64() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{g2(&s) == s}"
+  return v + " {s}"
+fn f65() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s in g2(&s)}"
+  return v + " {s}"
+fn f66() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{g2(&s) in s}"
+  return v + " {s}"
+fn f67() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s == g2(&s) or s == "zz"}"
+  return v + " {s}"
+fn f68() -> Str:
+  var s = "a"
+  s += "b"
+  var r = P("ab", "c")
+  r.s += "x"
+  let v = "{r.s == g2(&r.s)}"
+  return v + " {s} {r.s}"
+fn f69() -> Str:
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = "{l[0] == g2(&l[0])}"
+  return v + " {l[0]}"
+fn f70() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{[s, g2(&s)] == [g2(&s), s]}"
+  return v + " {s}"
+fn f71() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{(s, g2(&s)) == ("ab", "aba")}"
+  return v + " {s}"
+fn f72() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.find(g2(&s), 0)}"
+  return v + " {s}"
+fn f73() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.startswith(g2(&s))}"
+  return v + " {s}"
+fn f74() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.endswith(g2(&s))}{s.count(g2(&s))}"
+  return v + " {s}"
+fn f75() -> Str:
+  var s = "a"
+  s += "b"
+  let t = "xaby ab aba{s}"
+  let v = "{t.find(s, g2(&s).len)}"
+  return v + " {s}"
+fn f76() -> Str:
+  var s = "a"
+  s += "b"
+  var r = P("ab", "c")
+  r.s += "x"
+  let t = "xaby ab aba{s}"
+  let v = t.replace(r.s, grow(&r.s))
+  return v + " {s} {r.s}"
+fn f77() -> Str:
+  var s = "a"
+  s += "b"
+  let t = "xaby ab aba{s}"
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = t.replace(l[0], grow(&l[0]))
+  return v + " {l[0]} {s}"
+fn f78() -> Str:
+  var s = "a"
+  s += "b"
+  let t = "xaby ab aba{s}"
+  let v = t.center(20, "z") + s.center(g2(&s).len + 4, s[0..1])
+  return v + " {s}"
+fn f79() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s if s == g2(&s) else s + "!"
+  return v + " {s}"
+fn f80() -> Str:
+  var s = "a"
+  s += "b"
+  let v = ",".join([s, g2(&s)]) + ",".join([s.upper(), g2(&s), s])
+  return v + " {s}"
+fn f81() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{P(s, g2(&s)) == P(s, s)}"
+  return v + " {s}"
+fn f82() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s.len == g2(&s).len}"
+  return v + " {s}"
+fn f83() -> Str:
+  var s = "a"
+  s += "b"
+  var r = P("ab", "c")
+  r.s += "x"
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = "{r.s.len + g2(&r.s).len}{l.len + upl(&l)}"
+  return v + " {s} {r.s} {l[0]}"
+fn f84() -> Str:
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = "{l.len == upl(&l)}"
+  return v + " {l[0]}"
+fn f85() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{len2(s.split(","), g2(&s))}"
+  return v + " {s}"
+fn f86() -> Str:
+  var o: Str? = "opt"
+  let v = "{(o else "k") == upd(&o)}"
+  return v + " "
+fn f87() -> Str:
+  var s = "a"
+  s += "b"
+  let v = s.normalize("NFC") + s.ljust(g2(&s).len + 2, "é") + s.hex()
+  return v + " {s}"
+fn f88() -> Str:
+  var s = "a"
+  s += "b"
+  var i = 0
+  let v = b2(s, i) + "{bump(&i)}{b2(s, i)}"
+  return v + " {s} {i}"
+fn f89() -> Str:
+  var s = "a"
+  s += "b"
+  let v = "{s:>9}{g2(&s):>9}{s}"
+  return v + " {s}"
+fn f90() -> Str:
+  var i = 0
+  let v = "{i}{bump(&i)}{i}{bump(&i) + i}{i + bump(&i)}{i - bump(&i) * i}"
+  return v + " {i}"
+fn f91() -> Str:
+  var i = 0
+  var l = ["ab", "aba"]
+  l[0] += "y"
+  let v = "{l[i]}{bump(&i)}{l[i]}"
+  return v + " {i} {l[0]}"
+fn f92() -> Str:
+  var li = [1, 2]
+  li.push(3)
+  let v = "{li == upi(&li)}"
+  return v + " {li.len}{li[0]}"
+fn f93() -> Str:
+  var li = [1, 2]
+  li.push(3)
+  let v = "{li.len + upi(&li).len}{li.len}"
+  return v + " {li.len}{li[0]}"
+fn f94() -> Str:
+  var li = [1, 2]
+  li.push(3)
+  let v = "{li[0] + upi(&li)[0] + li.len}"
+  return v + " {li.len}{li[0]}"
+fn f95() -> Str:
+  var q = Q(1, "a")
+  q.s += "b"
+  let v = "{q.n + upq(&q)}"
+  return v + " {q.n}{q.s}"
+fn f96() -> Str:
+  var s = "a"
+  s += "b"
+  var q = Q(1, "a")
+  q.s += "b"
+  let v = "{q.s + "{upq(&q)}"}"
+  return v + " {s} {q.n}{q.s}"
+fn f97() -> Str:
+  var s = "a"
+  s += "b"
+  var q = Q(1, "a")
+  q.s += "b"
+  let v = q.s.center(upq(&q) + 6)
+  return v + " {s} {q.n}{q.s}"
+fn f98() -> Str:
+  var s = "a"
+  s += "b"
+  var q = Q(1, "a")
+  q.s += "b"
+  let v = "{(q.s, q.n, upq(&q)) == ("ab", 1, 2)}"
+  return v + " {s} {q.n}{q.s}"
+fn main():
+  print("0 {f0()}")
+  print("1 {f1()}")
+  print("2 {f2()}")
+  print("3 {f3()}")
+  print("4 {f4()}")
+  print("5 {f5()}")
+  print("6 {f6()}")
+  print("7 {f7()}")
+  print("8 {f8()}")
+  print("9 {f9()}")
+  print("10 {f10()}")
+  print("11 {f11()}")
+  print("12 {f12()}")
+  print("13 {f13()}")
+  print("14 {f14()}")
+  print("15 {f15()}")
+  print("16 {f16()}")
+  print("17 {f17()}")
+  print("18 {f18()}")
+  print("19 {f19()}")
+  print("20 {f20()}")
+  print("21 {f21()}")
+  print("22 {f22()}")
+  print("23 {f23()}")
+  print("24 {f24()}")
+  print("25 {f25()}")
+  print("26 {f26()}")
+  print("27 {f27()}")
+  print("28 {f28()}")
+  print("29 {f29()}")
+  print("30 {f30()}")
+  print("31 {f31()}")
+  print("32 {f32()}")
+  print("33 {f33()}")
+  print("34 {f34()}")
+  print("35 {f35()}")
+  print("36 {f36()}")
+  print("37 {f37()}")
+  print("38 {f38()}")
+  print("39 {f39()}")
+  print("40 {f40()}")
+  print("41 {f41()}")
+  print("42 {f42()}")
+  print("43 {f43()}")
+  print("44 {f44()}")
+  print("45 {f45()}")
+  print("46 {f46()}")
+  print("47 {f47()}")
+  print("48 {f48()}")
+  print("49 {f49()}")
+  print("50 {f50()}")
+  print("51 {f51()}")
+  print("52 {f52()}")
+  print("53 {f53()}")
+  print("54 {f54()}")
+  print("55 {f55()}")
+  print("56 {f56()}")
+  print("57 {f57()}")
+  print("58 {f58()}")
+  print("59 {f59()}")
+  print("60 {f60()}")
+  print("61 {f61()}")
+  print("62 {f62()}")
+  print("63 {f63()}")
+  print("64 {f64()}")
+  print("65 {f65()}")
+  print("66 {f66()}")
+  print("67 {f67()}")
+  print("68 {f68()}")
+  print("69 {f69()}")
+  print("70 {f70()}")
+  print("71 {f71()}")
+  print("72 {f72()}")
+  print("73 {f73()}")
+  print("74 {f74()}")
+  print("75 {f75()}")
+  print("76 {f76()}")
+  print("77 {f77()}")
+  print("78 {f78()}")
+  print("79 {f79()}")
+  print("80 {f80()}")
+  print("81 {f81()}")
+  print("82 {f82()}")
+  print("83 {f83()}")
+  print("84 {f84()}")
+  print("85 {f85()}")
+  print("86 {f86()}")
+  print("87 {f87()}")
+  print("88 {f88()}")
+  print("89 {f89()}")
+  print("90 {f90()}")
+  print("91 {f91()}")
+  print("92 {f92()}")
+  print("93 {f93()}")
+  print("94 {f94()}")
+  print("95 {f95()}")
+  print("96 {f96()}")
+  print("97 {f97()}")
+  print("98 {f98()}")

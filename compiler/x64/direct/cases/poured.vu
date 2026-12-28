@@ -80,3 +80,15 @@ fn between(n: Int) -> Int:
 fn main():
   print("{grouped(1000)} {some(100)} {stops(20)} {shared(20)} {twice(10)} {between(50)} {grouped(0)}")
   printed(2)
+  # (the second loop goes over another list, and looks into this one)
+  var rows: [[Str]] = []
+  for i in 0..20: rows.push(["r{i}", "of 20"])
+  var n5 = 0
+  for k in [3, 1, 2]:
+    for t in rows[k]: n5 += t.len
+  let some = [4, 0, 4]
+  var sizes: [Int] = []
+  for i in 0..9: sizes.push(i * i)
+  var n6 = 0
+  for k in some: n6 += sizes[k]
+  print("{n5} {n6}")
