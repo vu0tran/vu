@@ -1,0 +1,17 @@
+# What os.run and os.output are given is only read: the lists and texts made for one call go with it.
+fn words(k: Int) -> [Str]:
+  var w = ["echo"]
+  for i in 0..k % 4: w.push("w{i + k}")
+  return w
+
+fn main(os: Os) throws:
+  var n = 0
+  for k in 0..60:
+    let w = words(k)
+    n += os.output(w)?.len
+    n += os.output(words(k + 1))?.len
+    let s = "a{k}b"
+    n += os.output(["echo", s, "{k}{s}"])?.len
+    n += os.run(["test", "{k % 2}", "=", "0"])?
+    n += w.len + s.len
+  print("{n}")

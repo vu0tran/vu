@@ -1,0 +1,32 @@
+# net.send of a [Byte], write of one, JSON with them: the bytes, whatever each takes in the list
+type R:
+  a: Int
+  b: [Byte]
+  o: [Byte]? = nil
+  l: [[Byte]] = []
+
+fn pair(net: Net) -> (Conn, Conn) throws:
+  let l = net.listen(0)?
+  let c = net.connect("127.0.0.1", net.port(l))?
+  let s = net.accept(l)?
+  return (c, s)
+
+fn main(net: Net) throws:
+  let (c, s) = pair(net)?
+  var b: [Byte] = []
+  for i in 0..600: b.push(byte((i * 7) & 255))
+  net.send(s, b)?
+  net.send(s, "end")?
+  var got = ""
+  while got.len < 603:
+    let more = net.recv(c)?
+    got += more
+  var h = 0
+  for i in 0..got.len: h = (h * 31 + int(got[i])) % 1000003
+  print("{got.len} {h} {got[600..]}")
+  let r = from_json("{{\"a\": 3, \"b\": [1, 255, 7], \"o\": [9], \"l\": [[], [4, 5]]}}", R)?
+  print(to_json(r))
+  let bad = from_json("[1, 300]", [Byte]) else [byte(77)]
+  print(to_json(bad))
+  write(bad)
+  write(bytes("\n"))

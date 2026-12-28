@@ -145,6 +145,20 @@ variables first, 142 of them with sanitizers too; 27 more are refused at compile
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
+## Direct backend: a byte for a byte
+
+`compiler/x64/direct` only. A `[Byte]` took eight bytes for each element; it takes one now, also in fields, lists,
+maps and slices, and C gets the list's own storage and no copy. A list of 24 million bytes, filled, read and
+copied backwards: 377 MB before, 49 MB now (stock vuc 48.6 MB), with 7% more instructions (ARM64 Linux). A program that
+takes the address of an element (`&xs[i]`, `for var`) keeps a word for each byte.
+
+Two older faults, mended:
+
+- `fs.write(path, xs)` with a `[Byte]` wrote one byte in eight and zeros between, without a message.
+- Never freed until now: what `fs.write`, `net.send`, `os.run` and `os.output` were given, each text from `net.recv` and most from
+  `take_str`, what `from_json` gave, and the records of numbers that `truncate` cut off. A server grew with every message.
+  Still kept: what `from_json` had read when it finds a mistake.
+
 ## Direct backend: memory is freed
 
 Programs built by the direct backend kept most of what they had allocated until they ended. Now a value goes at the end of

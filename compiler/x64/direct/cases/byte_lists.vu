@@ -1,0 +1,134 @@
+# a [Byte] has a byte for each element: everything a list of bytes can be asked to do, alone and in fields,
+# lists, maps, optionals, enums, closures and tasks
+type Buf:
+  name: Str
+  data: [Byte]
+  more: [[Byte]] = []
+  opt: [Byte]? = nil
+
+type Msg:
+  Empty
+  Data(b: [Byte])
+
+const TABLE: [Byte] = [7, 1, 255, 0, 9]
+
+const LOW = 12
+const HIGH = 255
+
+fn show(b: [Byte]) -> Str:
+  var o = "{b.len}:"
+  for x in b: o += "{int(x)},"
+  return o
+
+fn make(n: Int, k: Int) -> [Byte]:
+  var b: [Byte] = []
+  for i in 0..n: b.push(byte((i * k + 3) & 255))
+  return b
+
+fn sum(b: [Byte]) -> Int:
+  var s = 0
+  for i in 0..b.len: s += int(b[i])
+  return s
+
+fn fill(var b: [Byte], x: Byte):
+  for i in 0..b.len: b[i] = x
+
+fn first(b: [Byte]) -> Byte throws:
+  if b.len == 0: fail "empty"
+  return b[0]
+
+fn send_sum(own c: Chan[Int], own b: [Byte]): c.send(sum(b))
+
+fn pass(own b: [Byte]) -> [Byte]: return b
+
+fn main():
+  var a = make(20, 7)
+  print(show(a) + " {sum(a)}")
+  a[3] = 200
+  a[4] += 5
+  a[5] -= 1
+  a.swap(0, 19)
+  print("{int(a.pop())} {show(a)}")
+  var c = a[2..9]
+  c.push(255)
+  let end = a[17..]
+  let none = a[5..5]
+  print("{show(c)} {show(end)} {show(none)}")
+  c.sort()
+  print(show(c))
+  c.sort(reverse: true)
+  print(show(c))
+  c.sort(key: fn(x) => int(x) % 10)
+  print(show(c))
+  print("{int(min(c))} {int(max(c))} {show(sorted(a))}")
+  print("{byte(255) in c} {byte(1) in c} {c == copy(c)} {c == a}")
+  var z = [byte(0)] * 5
+  z.write("hey")
+  let two = c[0..2]
+  z.write(two)
+  z.write_le(258, 4)
+  z.write_be(258, 3)
+  print("{show(z)} {z.read_le(10, 4)} {z.read_be(14, 3)}")
+  z.copy_within(0, 5, 3)
+  var three = z[0..3]
+  three.push(33)
+  print("{str(three)} {show([byte(9)] * 3)}")
+  z.truncate(3)
+  z.reserve(100)
+  print("{z.take_str()} {z.len}")
+  z.write(make(3, 1))
+  z.write(copy(z))
+  print(show(z))
+  fill(&z, 65)
+  print(str(z))
+  print("{show(TABLE)} {int(TABLE[2])}")
+  let few: [Byte] = [1, 2, byte(a.len)]
+  print(show(few))
+  var r = Buf("n", bytes("abc"))
+  r.data.push('d')
+  r.data[0] = 'x'
+  r.more.push(make(2, 2))
+  r.more.push([])
+  r.more[1].push(5)
+  r.more[0][1] = 77
+  r.opt = make(4, 1)
+  if o = r.opt: print("{str(r.data)} {show(r.more[0])} {show(r.more[1])} {show(o)}")
+  let r2 = copy(r)
+  r.data[1] = 'y'
+  print("{str(r2.data)} {str(r.data)} {r2.data == r.data}")
+  print(to_json(r2.data))
+  var m: {Str: [Byte]} = {}
+  for i in 0..4: m["k{i}"] = make(i, 3)
+  m["k2"].push(9)
+  m["k3"][1] = 100
+  for k, v in m: print("{k} {show(v)}")
+  for q in [Data(make(3, 9)), Empty]:
+    match q:
+      Data(b): print(show(b))
+      Empty: print("-")
+  print("{int(first(a) else 0)} {int(first([]) else 1)}")
+  let w = pass(make(3, 3))
+  let f = fn(i: Int) => int(w[i])
+  print("{f(0) + f(2)}")
+  let ch: Chan[Int] = chan(1)
+  spawn send_sum(ch.share(), make(1000, 1))
+  print("{ch.recv() else 0}")
+  var big = make(300000, 1)
+  for i in 0..100000: big.push(byte(i & 255))
+  print("{sum(big)} {big.len} {int(big[299999])} {int(big[399999])}")
+  var par_out = [0] * 8
+  par for i in 0..8: par_out[i] = sum(make(100 + i, i))
+  print("{par_out[0]} {par_out[7]}")
+  for i, x in few: print("{i} {int(x)}")
+  var grid = [[byte(1), byte(2)], [byte(3)]]
+  var g = 0
+  for row in grid:
+    for x in row: g = g * 10 + int(x)
+  grid[1] = make(2, 4)
+  print("{g} {show(grid[1])}")
+  var places = [LOW, HIGH]
+  if big.len > 5: places = [HIGH, LOW, HIGH]
+  var some = [byte(1)]
+  if big.len > 6: some = [byte(LOW), 200, 3]
+  some.push(byte(9))
+  print("{places[0] + places.len} {int(some[0]) + int(some[1])} {some.len} {int(some[3])}")

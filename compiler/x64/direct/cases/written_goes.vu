@@ -1,0 +1,34 @@
+# What fs.write and net.send are given is only read: lists of bytes and texts made for one round go with it.
+fn made(k: Int) -> [Byte]:
+  var b: [Byte] = []
+  for i in 0..k: b.push(byte(97 + (i + k) % 26))
+  return b
+
+fn main(fs: Fs, net: Net) throws:
+  let dir = fs.temp_dir()?
+  let l = net.listen(0)?
+  let c = net.connect("127.0.0.1", net.port(l))?
+  let s = net.accept(l)?
+  var n = 0
+  for k in 0..300:
+    var b: [Byte] = []
+    for i in 0..k * 3: b.push(byte(65 + i % 26))
+    let path = "{dir}/written_{k % 3}"
+    fs.write(path, b)?
+    n += fs.read(path)?.len
+    fs.write(path, made(k))?
+    fs.write(path, str(b) + "x")?
+    fs.write("{dir}/written_{k % 3}", str(made(k + 1)))?
+    let whole = "{k} {str(b)}"
+    fs.write(path, whole)?
+    n += fs.read(path)?.len
+    let word = made(20)
+    net.send(c, word)?
+    net.send(c, "{k + 100}")?
+    var got = ""
+    while got.len < 23:
+      let more = net.recv(s)?
+      got += more
+    n += ord(got[k % 23..k % 23 + 1])
+    if fs.exists(path): fs.remove(path)?
+  print("{n}")

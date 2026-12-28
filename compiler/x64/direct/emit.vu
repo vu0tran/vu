@@ -108,6 +108,7 @@ type Info:
   # Structs of up to six numbers whose lists hold the fields themselves, one element after another, in
   # place of pointers: a name's number of fields. An element's address is what a pointer to it was.
   flat: {Str: Int} = {}
+  bytes: Bool = false        # a [Byte] has a byte for each element (packs), not a word
   # Connections and listeners close when what owns them ends, so who that is has to be known: these structs
   # have one in a field (shuts), and these types keep them where this backend frees nothing (keeps: refused).
   shut: {Str: Bool} = {}
@@ -266,6 +267,8 @@ type B:
   cold: Str = ""      # what's seldom run: it goes behind the function's code
   lams: [Lam] = []    # closures that are expanded where they're called
   parts: [[Str]] = [] # structs passed to a function expanded here, a slot for each field
+  wide: Bool = false    # something here can't be done with a byte for each element of a [Byte]
+  why: Str = ""         # what that was, and where
   unsure: Bool = false  # something here can't be done with lists of g.flat's structs
   names: [Str] = []     # a generic function's own types
   generic: Bool = false # a generic function: types may be unknown
@@ -365,7 +368,7 @@ fn typ(g: Info,b: B,e: N) -> Str:
   if k=="bool": return "Bool"
   if k=="list":
     let x=typ(g,b,e.c[0]) if e.c.len>0 else ""
-    return "[{x}]" if x in g.flat else "[?]"
+    return "[{x}]" if x in g.flat or (x=="Byte" and g.bytes) else "[?]"
   if k=="bin" or k=="slice" or k=="ref" or k=="try": return typ(g,b,e.c[0])
   if k=="name":
     let i = lookup(b,e.n)
@@ -390,6 +393,7 @@ fn typ(g: Info,b: B,e: N) -> Str:
     # (x.f(y) means the program's own f only where the checker said so)
     if e.c[0].k!="field":
       if n in g.fun: return g.items[g.fun[n]].ret + ""
+      if e.ty=="" and e.c.len>2 and built(g,e,"from_json"): return e.c[2].c[0].ty+""
     elif own_method(g,e): return g.items[g.fun[e.c[0].m]].ret + ""
     elif e.c[0].t.startswith("<"): return e.ty + ""
     if e.c[0].k=="field" and (n=="get" or n=="pop"):
@@ -403,6 +407,7 @@ fn typ(g: Info,b: B,e: N) -> Str:
     if g.nets and e.c[0].k=="field" and typ(g,b,e.c[0].c[0])=="Net":
       if n=="connect" or n=="accept": return "Conn"
       if n=="listen": return "Listener"
+      if n=="recv": return "Str"
     if n=="split": return "[Str]"
     # (what's looped over: the checker reads it as it goes, and says nothing of a list)
     if e.c[0].k=="field" and (n=="chars" or n=="codes") and typ(g,b,e.c[0].c[0])=="Str": return "[Str]" if n=="chars" else "[Int]"
@@ -416,8 +421,18 @@ fn width(g:Info,t:Str)->Int:
   if t.len<3 or t[0]!='[' or t[t.len-1]!=']': return 0
   return g.flat.get(t[1..t.len-1],0)
 
+# Whether a list of type t has its elements a byte each. Its storage is still whole words: its cap, in bytes, is
+# a multiple of 8. Where a list's type isn't known, or an element's address is wanted, b.wide says so, and the
+# program is compiled again with a word for each.
+fn widen(var b:B,e:N):
+  if not b.wide: b.why="{b.func}:{e.line % 1048576} {e.k} {e.n} {e.o}"
+  b.wide=true
+
+fn packs(g:Info,t:Str)->Bool: return g.bytes and t=="[Byte]"
+
 # The list e's width, where the type must be known.
 fn width_of(g:Info,var b:B,e:N)->Int:
+  if g.bytes and not b.generic and typ(g,b,e) in ["","[?]"]: widen(&b,e)
   if g.flat.len==0: return 0
   let t=typ(g,b,e)
   if not b.generic and (t=="" or t.startswith("[?")): b.unsure=true
@@ -497,7 +512,10 @@ fn constlist(g:Info,var b:B,e:N)->Str:
       if not v.startswith("$"): return ""
       words+=v[1..v.len]
   let l=newlabel(&b)
-  b.data+=".balign 8\n{l}: .quad {l}e_,{e.c.len},0\n{l}e_: .quad {words}\n"
+  if g.bytes and typ(g,b,e) in ["","[?]"] and not istext(e.c[0]) and e.c[0].k!="list": widen(&b,e)
+  let packed=packs(g,typ(g,b,e))
+  b.data+=".balign 8\n{l}: .quad {l}e_,{e.c.len},0\n{l}e_: .{"byte" if packed else "quad"} {words}\n"
+  if packed: b.data+=".balign 8\n"
   return "$"+l
 
 # Path caching. Vu's rules make this sound without alias analysis: a `var` parameter is the only way
@@ -1234,8 +1252,9 @@ fn place(g:Info,var b:B,e:N,put:Bool):
       let w=width_of(g,&b,e.c[0])
       # (a place holds a pointer: here there is none)
       if w>0: b.unsure=true
+      if packs(g,t): widen(&b,e)
       element(g,&b,e)
-      if t=="Str": b.code += " add %rcx,%rax\n"
+      if t=="Str" or packs(g,t): b.code += " add %rcx,%rax\n"
       else: b.code += " lea (%rcx,%rax,8),%rax\n"
   else: missed(&b,e,"place")
 
@@ -1436,9 +1455,12 @@ fn cat(g:Info,var b:B,p:Str,e:N):
     if not cut: drop_temp(g,&b,e,x,false)
 
 # w: the width of a list that is repeated
-fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
+fn binary(g:Info,var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
   let over=b.over
   b.over=false
+  if op=="*" and packs(g,e.t):
+    call(&b,"Vdxrepeatb",[x,y])
+    return
   if op=="*" and w>0:
     call(&b,"Vdxrepeatw",[x,y,"${w}"])
     return
@@ -1463,6 +1485,7 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
     else:
       let k=index_for(&b,y,"") if b.index.len>0 and key_kind(t)>=0 else -1
       if k>=0: seek(&b,k,y,x,key_kind(t))
+      elif packs(g,u): call(&b,"Vdxhasb",[y,x])
       else: call(&b,"Vdxhas",[y,x,"$2" if t=="Float" else flag(t=="Str")])
     return
   var cc = ""
@@ -1961,7 +1984,7 @@ fn expr(g:Info,var b:B,e:N):
     else:
       let w=width_of(g,&b,e.c[0])
       element(g,&b,e)
-      if t=="Str": b.code+=" movzbq (%rcx,%rax),%rax\n"
+      if t=="Str" or packs(g,t): b.code+=" movzbq (%rcx,%rax),%rax\n"
       elif w>0: at_width(&b,w)
       else: b.code+=" mov (%rcx,%rax,8),%rax\n"
       note(&b,path(g,b,e,false))
@@ -2037,6 +2060,11 @@ fn expr(g:Info,var b:B,e:N):
       b.code+=" cmp {x},%rax\n je {same}\n"
     forget(&b,sure)
     b.code+=" xor %eax,%eax\n jmp {done}\n{same}:\n mov $1,%eax\n{done}:\n"
+  elif k=="bin" and g.bytes and e.o=="*" and e.c[0].k=="list" and e.c[0].t=="" and e.t.startswith("["):
+    # (the checker says what [0] * n is, not what [0] is)
+    var ask=copy_path(e)
+    ask.c[0].t=e.t+""
+    expr(g,&b,ask)
   elif k=="bin" and (e.o=="==" or e.o=="!=" or e.o=="in") and comparable(g,b,e) and deep_equal(g,&b,e): return
   elif k=="bin":
     let x = early(g,&b,e.c[0],e.c[1])
@@ -2060,10 +2088,10 @@ fn expr(g:Info,var b:B,e:N):
       if e.c[1].k=="nil" or e.c[0].k=="nil":
         # (only whether there is one was asked)
         let made=asked(g,b,e.c[0])+asked(g,b,e.c[1])
-        binary(&b,e,e.o,t,u,x,y,width(g,t))
+        binary(g,&b,e,e.o,t,u,x,y,width(g,t))
         if made!="": drop_asked(&b,made,x if e.c[1].k=="nil" else y)
         return
-      binary(&b,e,e.o,t,u,x,y,width(g,t))
+      binary(g,&b,e,e.o,t,u,x,y,width(g,t))
       if e.o=="in" and u.startswith("["): looked_at(g,&b,e.c[1],y)
       if t=="Str" and e.o in ["==","!=","<",">","<=",">=","in"]:
         if only_here(g,b,e.c[0],x,false): drop_temp(g,&b,e.c[0],x,true)
@@ -2101,7 +2129,16 @@ fn expr(g:Info,var b:B,e:N):
       let fs=fields_in(g,&b,e.c[i],w)
       for j in 0..w: b.code+=" mov {fs[j]},%rax\n mov {a},%rcx\n mov %rax,{8*(i*w+j)}(%rcx)\n"
     b.code+=" mov {p},%rax\n"
+  elif k=="list" and e.c.len>0 and packs(g,typ(g,b,e)):
+    let p=alloc(&b,3)
+    let a=alloc(&b,(e.c.len+7)/8)
+    b.code+=" mov {p},%rcx\n mov %rax,(%rcx)\n movq ${e.c.len},8(%rcx)\n movq ${(e.c.len+7)/8*8},16(%rcx)\n"
+    for i in 0..e.c.len:
+      let v=argval(g,&b,e.c[i])
+      b.code+=" mov {v},%rdx\n mov {a},%rcx\n mov %dl,{i}(%rcx)\n"
+    b.code+=" mov {p},%rax\n"
   elif k=="list" or k=="map":
+    if k=="list" and e.c.len>0 and g.bytes and not b.generic and typ(g,b,e)=="[?]" and typ(g,b,e.c[0]) in ["","Byte","Int"]: widen(&b,e)
     if e.c.len>0 and g.flat.len>0 and not b.generic and typ(g,b,e).startswith("[?") and typ(g,b,e.c[0])=="": b.unsure=true
     let p = alloc(&b,6 if k=="map" else 3)
     if k=="map" and e.c.len>0:
@@ -2159,6 +2196,9 @@ fn expr(g:Info,var b:B,e:N):
       let w=width(g,typ(g,b,e.c[0]))
       call(&b,"Vdxslicew",[p,lo,hi,"${w}"])
       if not b.view: b.code+=" mov %rax,%rdi\n mov ${w},%rsi\n call Vdxownw\n"
+    elif packs(g,typ(g,b,e.c[0])):
+      call(&b,"Vdxsliceb",[p,lo,hi])
+      if not b.view: b.code+=" mov %rax,%rdi\n call Vdxownb\n"
     else:
       call(&b,"Vdxslice",[p,lo,hi])
       # a list of its own, unless it's only read while its source is frozen (let, for)
@@ -2601,7 +2641,7 @@ fn descriptor(g:Info,var b:B,t:Str)->Str:
 
 # declared in support.vu for the checker only: the emitter supplies them
 fn intrinsic(n:Str)->Bool:
-  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxhandle","dxtwin","dxpart","dxhandles","dxwords","dxmemchr","dxload1","dxpiece","dxpin","dxask","dxsays","dxregrow","dxtext","dxload4s","dxlanes4","dxlanesless4","dxlanes","dxlanesless"] or n.startswith("dxc_")
+  return n in ["dxload","dxstore","dxnew","dxcopy","dxhash","dxequal","dxcat","dxcmp","dxstrclone","dxfree","dxfail","dxdropstr","dxdropkey","dxfind","dxfill","dxrehash","dxload4","dxstore4","dxctz","dxfetch","dxraw","dxhandle","dxtwin","dxpart","dxhandles","dxwords","dxmemchr","dxload1","dxpiece","dxpin","dxask","dxsays","dxregrow","dxtext","dxload4s","dxlanes4","dxlanesless4","dxlanes","dxlanesless","dxcopyb","dxmoveb","dxfillb","dxsameb","dxstore1"] or n.startswith("dxc_")
 
 # Freeing what a local owns. Lists, maps and structs are never copied implicitly in Vu, so one held
 # by a local that nothing takes from it (no move, no closure) is reachable only through that local.
@@ -2645,9 +2685,10 @@ fn droptable(g:Info,t:Str,var more:[Str])->Str:
     if goes: more.push(x+"")
     return ".balign 8\n{dropname(t)}: .quad 9,0,{dropname(x) if goes else "0"}\n"
   if t.startswith("["):
-    # (the last word is how many an element takes)
+    # (the last word is how many an element takes, 0 for a byte)
     let x=t[1..t.len-1]+""
     if width(g,t)>0: return ".balign 8\n{dropname(t)}: .quad 1,0,{width(g,t)}\n"
+    if packs(g,t): return ".balign 8\n{dropname(t)}: .quad 1,0,0\n"
     if owning(g,x): more.push(x+"")
     return ".balign 8\n{dropname(t)}: .quad 1,{dropname(x) if owning(g,x) else "0"},1\n"
   elif t.startswith("Shared["):
@@ -2685,11 +2726,11 @@ fn fresh(g:Info,e:N)->Bool:
   let h=e.c[0]
   if h.k=="field": return h.n in ["recv","split","chars","codes"] or (h.n=="pop" and h.c[0].t.startswith("[")) or (h.n=="share" and tallied(g,h.c[0].t))
   if h.n in g.variants and h.n.find("__as__")>=0: return own_box(g,e)
-  if h.n in g.rec or h.n in g.variants or built(g,e,"copy") or built(g,e,"bytes") or built(g,e,"share") or built(g,e,"chan") or built(g,e,"shared_map") or built(g,e,"sorted"): return true
+  if h.n in g.rec or h.n in g.variants or built(g,e,"copy") or built(g,e,"bytes") or built(g,e,"from_json") or built(g,e,"share") or built(g,e,"chan") or built(g,e,"shared_map") or built(g,e,"sorted"): return true
   return h.n in g.fun and g.items[g.fun[h.n]].o!="extern" and not h.n.startswith("dx")
 
 # The methods that always give a text of their own.
-const new_texts = ["lower","upper","replace","join","hex","normalize","ljust","rjust","center"]
+const new_texts = ["lower","upper","replace","join","hex","normalize","ljust","rjust","center","take_str"]
 
 fn fresh_text(g:Info,b:B,e:N)->Bool:
   if e.k=="str": return not istext(e)
@@ -3351,6 +3392,29 @@ fn apart_each(g:Info,var b:B,t,p:Str):
   copy_struct(g,&b,t[1..t.len-1]+"")
   b.code+=" mov %rax,%rdx\n mov {p},%rax\n mov (%rax),%rax\n mov {i},%rcx\n mov %rdx,(%rax,%rcx,8)\n add $1,%rcx\n mov %rcx,{i}\n jmp {loop}\n{done}:\n"
 
+# xs[i] = v and xs[i] op= v in a [Byte]
+fn store_byte(g:Info,var b:B,e:N):
+  let lhs=e.c[0]
+  if e.o=="=":
+    let v=argval(g,&b,e.c[1])
+    element(g,&b,lhs)
+    b.code+=" add %rcx,%rax\n mov {v},%rdx\n mov %dl,(%rax)\n"
+    b.stored=tmp(&b)
+    b.code+=" mov %rdx,{b.stored}\n"
+    return
+  if changes(e.c[1],root(lhs)):
+    assign_after(g,&b,e)
+    return
+  element(g,&b,lhs)
+  b.code+=" add %rcx,%rax\n"
+  let addr=save(&b)
+  b.code+=" movzbq (%rax),%rax\n"
+  let x=save(&b)
+  let y=argval(g,&b,e.c[1])
+  let op=e.o[0..e.o.len-1]+""
+  binary(g,&b,e,op,"Byte","Byte",x,y)
+  b.code+=" cmp $255,%rax\n ja .Lbounds\n mov {addr},%rcx\n mov %rax,%rdx\n mov %dl,(%rcx)\n"
+
 fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
   if width_of(g,&b,lhs)>0: b.unsure=true
   let v=argval(g,&b,rhs.c[0].c[0])
@@ -3382,6 +3446,12 @@ fn invoke(g:Info,var b:B,e:N):
   b.code+=" mov {x},%rax\n mov {y},%rdx\n"
 
 fn invoke0(g:Info,var b:B,e:N):
+  # (str([65, 66]): the checker leaves that list without its type)
+  if g.bytes and e.c.len==2 and e.c[0].k=="name" and e.c[0].n=="str" and lookup(b,"str")<0 and not ("str" in g.fun) and e.c[1].c[0].k=="list" and typ(g,b,e.c[1].c[0])!="[Byte]":
+    var ask=copy_path(e)
+    ask.c[1].c[0].t="[Byte]"
+    invoke0(g,&b,ask)
+    return
   if b.tally.len>0 and byte_counted(e)>=0:
     let byte=byte_counted(e)
     for k in 0..b.tally.len:
@@ -3470,6 +3540,13 @@ fn drop_args(g:Info,var b:B,e:N,p:[Str],at,framed_args:[Int],f:Int):
       continue
     drop_temp(g,&b,e.c[at[i]].c[0],p[i],true)
 
+# The same after a method that only reads what it's given.
+fn drop_given(g:Info,var b:B,e:N,p:[Str]):
+  var at=[-1]
+  for i in 1..e.c.len: at.push(i)
+  let framed:[Int]=[]
+  drop_args(g,&b,e,p,at,framed,-1)
+
 fn melt_call(g:Info,var b:B,e:N,l:Str,yes:Bool):
   var q:[Str]=[]
   for i in 1..e.c.len:
@@ -3516,6 +3593,46 @@ fn changed_later(g:Info,b:B,x:N,e:N,from:Int)->Bool:
   for i in from..e.c.len:
     if impure(e.c[i]) and (name=="" or changes(e.c[i],name)): return true
   return false
+
+fn as_numbers(e:N,name:Str)->N:
+  return node("name",name,"","[Int]",e,[])
+
+# What a [Byte], which is at x, is asked to do. The sorts work on a copy with a word for each element.
+fn byte_method(g:Info,var b:B,e:N,x:Str):
+  let h=e.c[0]
+  let n=h.n+""
+  let m=mirrored(b,h.c[0])
+  if n=="push":
+    let y=argval(g,&b,e.c[1].c[0])
+    let slow=newlabel(&b)
+    let done=newlabel(&b)
+    b.code+=" mov {x},%rax\n mov 8(%rax),%rcx\n cmp 16(%rax),%rcx\n jae {slow}\n mov {y},%rdx\n add (%rax),%rcx\n mov %dl,(%rcx)\n addq $1,8(%rax)\n{done}:\n"
+    aside(&b,slow," mov {x},%rdi\n mov {y},%rsi\n call Vdxpushb\n",done)
+  elif n=="pop":
+    b.code+=" mov {x},%rcx\n mov 8(%rcx),%rdx\n sub $1,%rdx\n js .Lbounds\n mov %rdx,8(%rcx)\n mov (%rcx),%rcx\n movzbq (%rcx,%rdx),%rax\n"
+    if m>=0:
+      let v=save(&b)
+      reload(&b,m)
+      b.code+=" mov {v},%rax\n"
+    return
+  elif n=="swap":
+    let i=argval(g,&b,e.c[1].c[0])
+    let j=argval(g,&b,e.c[2].c[0])
+    call(&b,"Vdxswapb",[x,i,j])
+  elif n=="reserve":
+    let i=argval(g,&b,e.c[1].c[0])
+    call(&b,"Vdxreserveb",[x,i])
+  else:
+    let depth=b.locals.len
+    call(&b,"Vdxwide",[x])
+    let name=newlabel(&b)
+    let slot=bind(&b,name,"[Int]",false)
+    var ask=copy_path(e)
+    ask.c[0].c[0]=as_numbers(e,name)
+    invoke1(g,&b,ask)
+    call(&b,"Vdxnarrow",[x,slot])
+    scope(&b,depth)
+  reload(&b,m)
 
 fn invoke1(g:Info,var b:B,e:N):
   let lend=b.lend
@@ -3588,6 +3705,9 @@ fn invoke1(g:Info,var b:B,e:N):
       if order=="" and sort_by_key(g,&b,e,x,p,1,w): return
       if order=="": missed(&b,h,"sort")
       else: call(&b,"Vdxsortw",[x,order,"${w}",back])
+    return
+  if method and packs(g,t) and n in ["push","pop","swap","reserve","sort","sift_up","sift_down"]:
+    byte_method(g,&b,e,p[0]+"")
     return
   if method and n=="push" and flat_record(g,e.c[1].c[0]):
     push_record(g,&b,p[0],e.c[1].c[0])
@@ -3839,8 +3959,7 @@ fn invoke1(g:Info,var b:B,e:N):
       if not t.startswith("[") or t[1..max(1,t.len-1)].strip("?") in g.rec: b.code += " movq $0,(%rcx,%rdx,8)\n"
     elif n=="truncate":
       let of=t[1..max(1,t.len-1)]+"" if t.startswith("[") else ""
-      # (push_record fills the blocks of what was cut off, when they have nothing more to free)
-      if of!="" and not b.leak and owning(g,of) and not block_only(g,of).startswith("#"):
+      if of!="" and not b.leak and owning(g,of) and not (of in g.flat):
         b.drops[t]=1
         let l=newlabel(&b)
         b.code+=" mov {x},%rcx\n mov {y},%rax\n cmp %rax,8(%rcx)\n jle {l}\n"
@@ -3894,6 +4013,7 @@ fn invoke1(g:Info,var b:B,e:N):
     elif n=="find" and p.len==3: call(&b,"vu_str_find_from",p)
     elif n=="find": call(&b,"Vdxfindtext",p)
     elif n=="rfind" or n=="count": call(&b,"vu_str_"+n,p)
+    elif n=="read_le" and packs(g,t): call(&b,"Vdxreadlistb",[x,y,"$8","$0"])
     elif n=="read_le":
       b.code += " mov {x},%rcx\n mov {y},%rax\n add $8,%rax\n cmp 8(%rcx),%rax\n ja .Lbounds\n mov (%rcx),%rcx\n mov -8(%rcx,%rax),%rax\n"
     elif n=="replace":
@@ -3954,19 +4074,32 @@ fn invoke1(g:Info,var b:B,e:N):
       b.code += " mov {y},%rax\n mov 8(%rax),%rax\n"
       let size = save(&b)
       throwing(&b,"vu_os_"+n,[x,a,size],"Str" if n=="output" else "Int")
+      let had=save(&b)
+      let fault=tmp(&b)
+      b.code+=" mov %rdx,{fault}\n"
+      call(&b,"Vdxflatgone",[a,size])
+      b.code+=" mov {had},%rax\n mov {fault},%rdx\n"
     elif n=="exists":
       call(&b,"vu_fs_exists",p)
       b.code += " movzbq %al,%rax\n"
     elif n=="read" or n=="temp_dir":
       throwing(&b,"vu_fs_"+n,p,"Str")
-      if n=="read" and p.len==2: drop_temp(g,&b,e.c[1].c[0],p[1],true)
     elif n=="mkdir" or n=="remove" or (n=="rename" and t=="Fs"): throwing(&b,"vu_fs_"+n,p,"~void")
     elif n=="write":
-      b.code += " mov {z},%rcx\n mov (%rcx),%rax\n"
+      # (a [Byte] with a word for each: a text is made of it)
+      let made=typ(g,b,e.c[2].c[0])=="[Byte]" and not g.bytes
+      var text=z+""
+      if made:
+        call(&b,"dxbytes",[z])
+        text=save(&b)
+      b.code += " mov {text},%rcx\n mov (%rcx),%rax\n"
       let a = save(&b)
       b.code += " mov 8(%rcx),%rax\n"
       let size = save(&b)
       throwing(&b,"vu_fs_write",[x,y,a,size],"~void")
+      if made:
+        let fault=tmp(&b)
+        b.code+=" mov %rdx,{fault}\n mov {text},%rdi\n call dxdropstr\n mov {fault},%rdx\n"
     elif (n=="send" and p.len>2) or (n=="recv" and p.len>1): missed(&b,h,"timeout")
     elif n=="send":
       let a = address(&b,y)
@@ -4003,6 +4136,7 @@ fn invoke1(g:Info,var b:B,e:N):
       call(&b,"vu_chan_closed",[x])
       b.code+=" movzbq %al,%rax\n"
     else: missed(&b,h,"method "+t)
+    if t=="Fs" or (t=="Os" and (n=="run" or n=="output")): drop_given(g,&b,e,p)
     return
   if more_calls(g,&b,e,p): return
   if n=="swap": call(&b,"dxswap",p)
@@ -4033,7 +4167,7 @@ fn invoke1(g:Info,var b:B,e:N):
   elif n=="sqrt": b.code+=" movq {x},%xmm0\n sqrtsd %xmm0,%xmm0\n movq %xmm0,%rax\n"
   elif n=="exit": call(&b,"vu_exit",p)   # (one of several at once: the others wait for the end)
   elif n=="str":
-    call(&b,"dxbytes",p)
+    call(&b,"Vdxtextofb" if g.bytes else "dxbytes",p)
     looked_at(g,&b,e.c[1].c[0],x)
   elif n=="chr": sret(&b,"vu_chr",[x,"$1"])
   elif n=="int" or n=="float" or n=="byte":
@@ -4168,7 +4302,7 @@ fn hunt(g:Info,var b:B,e:N,xs:N,list,i,n:Str)->Hunt:
   elif pair: x=copy_path(test.c[0].c[side])
   else: x=copy_path(test.c[side])
   let t=typ(g,b,xs)
-  if not t.startswith("["): return h
+  if not t.startswith("[") or packs(g,t): return h
   var kt=t[1..t.len-1]+""
   if part[3]!="":
     if not (kt in g.rec) or not (kt+"."+part[3] in g.fields): return h
@@ -5117,7 +5251,10 @@ fn loop1(g:Info,var b:B,e:N):
       # unless it's given a new value whole)
       let elem=t[1..t.len-1]+"" if t.startswith("[") else "Str"
       let where=e.a and (not (elem in g.rec) or replaced(e.c[1],e.m if e.m!="" else e.n))
-      if w>0:
+      if packs(g,t):
+        if where: widen(&b,e)
+        b.code+=" movzbq (%rcx,%rax),%rax\n"
+      elif w>0:
         if where: b.unsure=true
         at_width(&b,w)
       elif where: b.code+=" lea (%rcx,%rax,8),%rax\n"
@@ -5459,7 +5596,7 @@ fn framed(g:Info,var b:B,e:N,i:Int)->Bool:
   let t=typ(g,b,x.c[0])
   let w=width(g,t)
   let words=many.num*max(w,1)
-  if words>64 or (w==0 and not (t in ["[Int]","[Float]","[Bool]","[Byte]"])): return false
+  if words>64 or (w==0 and not (t in ["[Int]","[Float]","[Bool]"])): return false
   if w>0 and (of.c[0].k!="call" or of.c[0].c.len!=w+1 or not plain(g,t[1..t.len-1])): return false
   if w>0:
     for j in 1..w+1:
@@ -5935,7 +6072,7 @@ fn appended(e:N,name:Str)->Bool:
 fn in_place(e:N)->Bool:
   let rhs=e.c[1]
   # (only numbers: what has a block of its own is another one in each place, and the old ones have to go)
-  return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and (rhs.t in ["[Int]","[Float]","[Bool]","[Byte]"]) and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
+  return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and (rhs.t in ["[Int]","[Float]","[Bool]"]) and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
 
 # The value of e, computed now, as a variable nothing else names: a var, which has a copy of its own of
 # a struct or a text that's somewhere already (or only a view of one).
@@ -5993,6 +6130,12 @@ fn assign(g:Info,var b:B,e:N):
     let lhs = e.c[0]
     let rhs = e.c[1]
     let t = typ(g,b,lhs)
+    if g.bytes and e.o=="=" and rhs.k=="list" and rhs.t=="" and rhs.c.len>0 and t.startswith("[") and t.find("?")<0:
+      # (xs = [A, B]: the checker says what xs is, not what the list is)
+      var said=copy_path(e)
+      said.c[1].t=t+""
+      assign(g,&b,said)
+      return
     if e.o!="=" and is_set(t):
       let into=argval(g,&b,lhs)
       let with=argval(g,&b,rhs)
@@ -6038,7 +6181,7 @@ fn assign(g:Info,var b:B,e:N):
         if t=="Int" or t=="Float":
           let y=argval(g,&b,rhs)
           b.over=t=="Int" and not e.fits and spills(g,b,e.o[0..e.o.len-1],span_of(g,b,lhs,false),span_of(g,b,rhs,false))
-          binary(&b,e,e.o[0..e.o.len-1],t,t,slot,y)
+          binary(g,&b,e,e.o[0..e.o.len-1],t,t,slot,y)
           b.code+=" mov %rax,{slot}\n"
           return
     if lhs.k=="field" and (e.o=="=" or (t=="Int" and e.o in ["+=","-="])):
@@ -6071,6 +6214,9 @@ fn assign(g:Info,var b:B,e:N):
       element(g,&b,lhs)
       at_width(&b,w)
       for i in 0..w: b.code+=" mov {fs[i]},%rdx\n mov %rdx,{8*i}(%rax)\n"
+      return
+    if lhs.k=="index" and packs(g,typ(g,b,lhs.c[0])):
+      store_byte(g,&b,e)
       return
     if e.o=="=":
       let v = storeval(g,&b,rhs)
@@ -6118,10 +6264,11 @@ fn assign(g:Info,var b:B,e:N):
         else: cat_all(g,&b,x,rhs)
       else:
         let y = argval(g,&b,rhs)
-        if t.startswith("["): call(&b,"Vdxappend",[x,y])
+        if packs(g,t): call(&b,"Vdxappendb",[x,y])
+        elif t.startswith("["): call(&b,"Vdxappend",[x,y])
         else:
           b.over=t=="Int" and not e.fits and spills(g,b,e.o[0..e.o.len-1],Span(),span_of(g,b,rhs,false))
-          binary(&b,e,e.o[0..e.o.len-1],t,t,x,y)
+          binary(g,&b,e,e.o[0..e.o.len-1],t,t,x,y)
           if t=="Byte": b.code+=" cmp $255,%rax\n ja .Lbounds\n"
           narrow(&b,t)
           b.code += " mov {addr},%rcx\n mov %rax,(%rcx)\n"
@@ -7142,6 +7289,24 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool,alone:Bool,maps:[Str])
   print("Vdxnew:")
   print(" mov $8,%esi")
   print(" jmp dxalloc")
+  # (n bytes: copied, copied where the two may overlap, set to x, compared)
+  print("Vdxcopyb:")
+  print(" jmp memcpy")
+  print("Vdxmoveb:")
+  print(" jmp memmove")
+  print("Vdxfillb:")
+  print(" jmp memset")
+  print("Vdxsameb:")
+  print(" sub $8,%rsp")
+  print(" call memcmp")
+  print(" add $8,%rsp")
+  print(" test %eax,%eax")
+  print(" sete %al")
+  print(" movzbq %al,%rax")
+  print(" ret")
+  print("Vdxstore1:")
+  print(" mov %dl,(%rdi,%rsi)")
+  print(" ret")
   print("Vdxcopy:")
   print(" shl $3,%rdx")
   print(" jmp memcpy")
@@ -8702,7 +8867,10 @@ fn instances(var g:Info,var b:B,var e:N,var todo:[Int]):
     var known=true
     for v in vals:
       if v=="" or v.find("?")>=0 or v.find("~")>=0: known=false
-    if not known: b.unsure=true
+    if not known:
+      b.unsure=true
+      for v in vals:
+        if v=="" or v.find("Byte")>=0: widen(&b,e)
     else:
       let name="{e.c[0].n}__{"_".join(vals).hex()}"
       if not (name in g.fun):
@@ -8717,7 +8885,9 @@ fn instances(var g:Info,var b:B,var e:N,var todo:[Int]):
       if e.t=="": e.t=g.items[g.fun[name]].ret+""
   if e.k=="lambda" or e.k=="fn":
     for x in e.c[0].c: b.locals.push(Local(x.n+"","-0",x.ty+"",false))
+  elif e.k=="name" and lookup(b,e.n)<0 and e.n in g.fun and g.items[g.fun[e.n]].ns!="": widen(&b,e)
   for i in 0..e.c.len:
+    if i==0 and e.k=="call" and e.c[0].k=="name": continue
     instances(&g,&b,&e.c[i],&todo)
     if i==0 and e.k=="each":
       let t=typ(g,b,e.c[0])
@@ -8747,10 +8917,25 @@ fn methods(g:Info,e:N)->Bool:
     if methods(g,x): return true
   return false
 
-fn flatten(var g:Info,own:Int,lists:Bool):
+# Whether e uses a generic type of the program's with bytes in it: its [T] is read without knowing what T is.
+fn byte_generic(g:Info,e:N)->Bool:
+  for t in [e.t,e.ty,e.ret]:
+    if t.find("Byte")<0: continue
+    for name,i in g.rec:
+      if g.items[i].ns!="" and t.find(name+"[")>=0: return true
+    for name,i in g.enums:
+      if t.find(name+"[")>=0: return true
+  for x in e.c:
+    if byte_generic(g,x): return true
+  return false
+
+fn flatten(var g:Info,own:Int,lists,packed,say:Bool):
   for i in own..g.items.len:
     if not lists or g.items[i].k!="type" or g.items[i].ns!="" or g.items[i].c.len>6: continue
     if numbers(g,g.items[i].n): g.flat[g.items[i].n+""]=g.items[i].c.len
+  g.bytes=packed
+  for i in own..g.items.len:
+    if g.bytes and byte_generic(g,g.items[i]): g.bytes=false
   var some=false
   for i in own..g.items.len:
     if g.items[i].k=="fn" and (g.items[i].ns!="" or methods(g,g.items[i])): some=true
@@ -8764,7 +8949,11 @@ fn flatten(var g:Info,own:Int,lists:Bool):
     var b=B()
     instances(&g,&b,&f,&todo)
     if b.unsure: g.flat={}
+    if b.wide:
+      if say and g.bytes: eprint("a word for each byte: {b.why}")
+      g.bytes=false
     if g.items.len>own+3000:
+      g.bytes=false
       g.flat={}
       break
     g.items[i]=f
@@ -8831,7 +9020,7 @@ fn foreign_call(g:Info,var b:B,f:N,p:[Str],e:N):
       if x.a:
         b.code+=" mov {at},%rax\n mov (%rax),%rax\n"
         at=save(&b)
-      if x.ty=="[Byte]":
+      if x.ty=="[Byte]" and not g.bytes:
         # (a list holds a byte in each word: C gets them side by side)
         call(&b,"Vdxpack",[at])
         packed.push(save(&b))
@@ -8897,7 +9086,7 @@ fn foreign_call(g:Info,var b:B,f:N,p:[Str],e:N):
     aside(&b,null," mov {name}b_,%rdi\n mov ${e.line%1000000},%esi\n call vu_ffi_null,2\n",null+"back")
     b.code+="{null}back:\n"
 
-fn main(fs:Fs) throws:
+fn main(fs:Fs, os:Os) throws:
   var av:[Str]=[]
   var arm=false
   var mac=false
@@ -8951,7 +9140,8 @@ fn main(fs:Fs) throws:
   simplify(&g,own)
   # Lists of small structs hold them (g.flat), unless something in the program can't work with that: then
   # everything is compiled again with pointers.
-  flatten(&g,own,scopes.len==0)
+  # And a [Byte] has a byte for each element (g.bytes), with the same way back.
+  flatten(&g,own,scopes.len==0,scopes.len==0 and os.env("VU_X64_BYTES")!="0",os.env("VU_X64_BYTES")=="say")
   for i in own..g.items.len:
     let e=copy_path(g.items[i])
     held_types(&g,e,false)
@@ -8967,6 +9157,7 @@ fn main(fs:Fs) throws:
   while again:
     again=false
     var unsure=false
+    var wide=false
     for f in g.items:
       if f.k!="fn" or f.o=="extern": continue
       if intrinsic(f.n) or f.n in g.unused: continue
@@ -8996,6 +9187,9 @@ fn main(fs:Fs) throws:
       swap(&b.lits,&lits)
       errors+=b.errors.len
       if b.unsure: unsure=true
+      if b.wide:
+        if g.bytes and not wide and os.env("VU_X64_BYTES")=="say": eprint("a word for each byte: {b.why}")
+        wide=true
       b.data+=".balign 8\nClos{f.n}: .quad {label_of(f.n)},0\n"
       var suffix="_slow" if f.n=="dxpush" or f.n=="dxrepeat" else ""
       if f.n in scopes:
@@ -9003,8 +9197,9 @@ fn main(fs:Fs) throws:
         scoped(g,f,scopes[f.n],arm)
       let j=job(b,label_of(f.n)+suffix)
       jobs.push(j)
-    if unsure and g.flat.len>0:
-      g.flat={}
+    if (unsure and g.flat.len>0) or (wide and g.bytes):
+      if unsure: g.flat={}
+      if wide: g.bytes=false
       drops={}
       lits={}
       errors=0
@@ -10027,7 +10222,7 @@ fn looping(e:N,f:Str,ps:N,moves:[Bool])->N:
 
 # The lists, other than the one gone through, that e reads at element k whatever happens.
 fn reads_at(e:N,k:Str,var out:[N]):
-  if (e.k=="index" or e.k=="uindex") and e.c[1].k=="name" and e.c[1].n==k and e.c[0].t in ["[Int]","[Float]","[Bool]","[Byte]"]:
+  if (e.k=="index" or e.k=="uindex") and e.c[1].k=="name" and e.c[1].n==k and e.c[0].t in ["[Int]","[Float]","[Bool]"]:
     let l=copy_path(e.c[0])
     if l.k=="name" or (l.k=="field" and l.c[0].k=="name"):
       var known=false
@@ -11457,7 +11652,7 @@ fn shapetable(g:Info,t:Str,var more:[Str])->Str:
   elif t.startswith("["):
     let x=t[1..t.len-1]+""
     more.push("="+x)
-    words="5,{shapename(x)},{width(g,t)}"
+    words="5,{shapename(x)},{-1 if packs(g,t) else width(g,t)}"
   elif t.startswith("{{"):
     let cut=t.find(": ")
     let k=t[1..cut]+""
@@ -11522,7 +11717,7 @@ fn deep_equal(g:Info,var b:B,e:N)->Bool:
   let x=look_at(g,&b,e.c[0],e.c[1])
   let y=look_at(g,&b,e.c[1],e.c[1])
   let of=shape(&b,t)
-  if e.o=="in": call(&b,"Vdxamong",[of,y,x,"${width(g,u)}"])
+  if e.o=="in": call(&b,"Vdxamong",[of,y,x,"${-1 if packs(g,u) else width(g,u)}"])
   else: call(&b,"Vdxsame",[of,x,y])
   if not_eq: b.code+=" xor $1,%rax\n"
   looked_at(g,&b,e.c[0],x)
@@ -11564,6 +11759,26 @@ fn more_calls(g:Info,var b:B,e:N,p:[Str])->Bool:
   let z=p[2]+"" if p.len>2 else "$0"
   let a=copy_path(e.c[1].c[0]) if e.c.len>1 else copy_path(e)
   let t=typ(g,b,a) if e.c.len>1 else ""
+  if packs(g,t) and (n=="sorted" or ((n=="min" or n=="max") and p.len==1)):
+    # (as a list of numbers)
+    let depth=b.locals.len
+    call(&b,"Vdxwide",[x])
+    let name=newlabel(&b)
+    let slot=bind(&b,name,"[Int]",false)
+    var ask=copy_path(e)
+    ask.c[1].c[0]=as_numbers(e,name)
+    ask.t="[Int]" if n=="sorted" else "Int"
+    var q=[slot+""]
+    for i in 1..p.len: q.push(p[i]+"")
+    if not more_calls(g,&b,ask,q): return false
+    var got=save(&b)
+    if n=="sorted":
+      call(&b,"Vdxnarrowed",[got])
+      got=save(&b)
+    call(&b,"Vdxfreewide",[slot])
+    b.code+=" mov {got},%rax\n"
+    scope(&b,depth)
+    return true
   if (n=="min" or n=="max") and p.len==1:
     if not tabled(t) or width(g,t)>0: return false
     call(&b,"Vdxpick",[x,order_of(t[1..t.len-1]+""),flag(n=="max")])
@@ -11609,12 +11824,14 @@ fn more_calls(g:Info,var b:B,e:N,p:[Str])->Bool:
     let ys=save(&b)
     call(&b,"Vdxsort",[ys,order_of(t[1..t.len-1]+""),y])
     b.code+=" mov {ys},%rax\n"
+  elif n=="write" and packs(g,t):
+    b.code+=" mov {x},%rax\n mov 8(%rax),%rsi\n mov (%rax),%rdi\n call vu_write\n"
   elif n=="write" and t=="[Byte]":
     call(&b,"dxbytes",[x])
     let s=save(&b)
     b.code+=" mov 8(%rax),%rsi\n mov (%rax),%rdi\n call vu_write\n mov {s},%rdi\n call dxdropstr\n"
   elif n=="bytes":
-    call(&b,"Vdxbytelist",[x])
+    call(&b,"Vdxbytelistb" if g.bytes else "Vdxbytelist",[x])
     if not cuts(g,b,e.c[1].c[0]): drop_temp(g,&b,e.c[1].c[0],x,true)
   elif n=="ord":
     call(&b,"vu_ord",[x,line])
@@ -11758,12 +11975,12 @@ fn net_method(g:Info,var b:B,e:N,n:Str,p:[Str])->Bool:
   if n=="send":
     # (a [Byte] has a word for each: a text is made of it first)
     let from=typ(g,b,e.c[2].c[0])
-    if from=="[Byte]":
+    if from=="[Byte]" and not g.bytes:
       call(&b,"dxbytes",[plain[2]])
       side=save(&b)
       plain.pop()
       plain.push(side+"")
-    elif from!="Str": return false
+    elif from!="Str" and from!="[Byte]": return false
     b.code+=" mov {plain[2]},%rcx\n mov (%rcx),%rax\n"
     let data=save(&b)
     b.code+=" mov 8(%rcx),%rax\n"
@@ -11801,7 +12018,13 @@ fn net_method(g:Info,var b:B,e:N,n:Str,p:[Str])->Bool:
   elif n=="recv": b.code+=" mov {text},%rax\n"
   elif n=="send": b.code+=" xor %eax,%eax\n"
   else: b.code+=" mov {made},%rax\n"
-  b.code+=" xor %edx,%edx\n{bad}:\n"
+  b.code+=" xor %edx,%edx\n"
+  if n=="recv":
+    # (nothing came: its three words aren't anybody's)
+    let end=newlabel(&b)
+    b.code+="{end}:\n"
+    aside(&b,bad," mov {text},%rdi\n mov $24,%esi\n call Vdxfree\n mov {err},%rdx\n xor %eax,%eax\n",end)
+  else: b.code+="{bad}:\n"
   return true
 
 fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
@@ -11819,7 +12042,10 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
       call(&b,"vu_f32_bits",[])
     else: return false
     return true
-  if t=="Net": return net_method(g,&b,e,n,p)
+  if t=="Net":
+    if not net_method(g,&b,e,n,p): return false
+    if n=="send": drop_given(g,&b,e,p)
+    return true
   if t=="Str":
     if n=="codes": call(&b,"Vdxcodes",[x])
     elif n=="char_count": call(&b,"vu_char_count",[x])
@@ -11889,6 +12115,10 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
     return true
   if not t.startswith("["): return false
   let w=width(g,t)
+  let packed=packs(g,t)
+  if packed and n=="copy_within":
+    call(&b,"Vdxwithinb",[x,y,z,p[3]])
+    return true
   if n=="sort": return sort_by_key(g,&b,e,x,p,1,w)
   if n=="sift_up" or n=="sift_down": call(&b,"Vdxsift",[x,y,z,"${w}",flag(n=="sift_down")])
   elif n=="copy_within":
@@ -11897,15 +12127,16 @@ fn more_methods(g:Info,var b:B,e:N,t:Str,p:[Str])->Bool:
     if w==0 and made(g,of): table=shape(&b,of)
     call(&b,"Vdxwithin",[x,y,z,p[3],"${max(1,w)}",table])
   elif t!="[Byte]": return false
-  elif n=="read_le" or n=="read_be": call(&b,"Vdxreadlist",[x,y,z,flag(n=="read_be")])
-  elif n=="write_le" or n=="write_be": call(&b,"Vdxwriteint",[x,y,z,flag(n=="write_be")])
+  elif n=="read_le" or n=="read_be": call(&b,"Vdxreadlistb" if packed else "Vdxreadlist",[x,y,z,flag(n=="read_be")])
+  elif n=="write_le" or n=="write_be": call(&b,"Vdxwriteintb" if packed else "Vdxwriteint",[x,y,z,flag(n=="write_be")])
   elif n=="write":
     let given=typ(g,b,e.c[1].c[0])
-    call(&b,"Vdxwritebytes",[x,y,flag(given=="Str")])
+    if packed: call(&b,"Vdxappendb",[x,y])
+    else: call(&b,"Vdxwritebytes",[x,y,flag(given=="Str")])
     if given=="Str": drop_temp(g,&b,e.c[1].c[0],y,false)
     else: looked_at(g,&b,e.c[1].c[0],y)
   elif n=="take_str":
-    call(&b,"dxbytes",[x])
+    call(&b,"Vdxtextofb" if packed else "dxbytes",[x])
     b.code+=" mov {x},%rcx\n movq $0,8(%rcx)\n"
   else: return false
   return true
@@ -12213,12 +12444,14 @@ fn runtime_text(g:Info,b:B,e:N)->Int:
   if e.k!="call": return 0
   let h=e.c[0]
   if h.k=="field":
+    if h.n=="recv": return 2 if typ(g,b,h.c[0])=="Net" else 0
     if h.n=="read" and e.c.len>1 or h.n=="temp_dir": return 2 if typ(g,b,h.c[0])=="Fs" else 0
     if h.n=="output" or h.n=="read_stdin": return 2 if typ(g,b,h.c[0])=="Os" else 0
     return 0
   if h.k!="name" or h.n in g.fun or h.n in g.rec or h.n in g.variants or lookup(b,h.n)>=0: return 0
   if h.n in ["chr","to_json","b64encode","sha256","sha1","hmac_sha256","pbkdf2_sha256","random_bytes"]: return 1
   if h.n=="str" and e.c.len==2: return 1 if typ(g,b,e.c[1].c[0])=="[Byte]" else 0
+  if h.n=="from_json": return 2 if e.c.len>2 and e.c[2].c[0].ty=="Str" else 0
   return 2 if h.n=="b64decode" or h.n=="from_hex" else 0
 
 # Whether e, a choice or an else, gives a text that nothing else holds: one side makes it, and what the
@@ -12379,6 +12612,7 @@ fn fails_as(g:Info,b:B,e:N)->Str:
     let n=c.c[0].n
     if of.startswith("Chan["): return "Str" if n=="recv" or n=="send" else ""
     if of=="Fs": return "Str" if n in ["read","temp_dir","mkdir","remove","rename","write"] else ""
+    if of=="Net": return "Str" if n=="recv" or n=="send" else ""
     return "Str" if of=="Os" and n=="read_stdin" else ""
   if c.c[0].k!="name" or lookup(b,c.c[0].n)>=0: return ""
   if not (c.c[0].n in g.fun): return "Str" if c.c[0].n in ["int","float","byte","from_json","b64decode","from_hex"] else ""
@@ -12454,6 +12688,10 @@ fn drop_asked(var b:B,t,slot:Str):
 # Whether the call e only reads what it's given: nothing keeps an argument, or gives it back.
 fn only_reads(g:Info,e:N)->Bool:
   let h=e.c[0]
+  # (files: paths and what's written are only read; net.send reads what it sends)
+  if h.k=="field" and h.c[0].t=="Fs": return h.n in ["read","write","mkdir","remove","rename","list","exists"]
+  if h.k=="field" and h.c[0].t=="Os" and (h.n=="run" or h.n=="output"): return true
+  if h.k=="field" and h.c[0].t=="Net": return h.n=="send"
   if h.k=="field": return h.n=="write" and h.t.startswith("[") and e.c.len==2
   if h.k!="name" or h.n in g.fun or h.n in g.rec or h.n in g.variants: return false
   return h.n in ["str","print","eprint","write","ord","int","float","byte","sorted","to_json","sha256","sha1","hmac_sha256","pbkdf2_sha256","b64encode","b64decode","from_hex"]

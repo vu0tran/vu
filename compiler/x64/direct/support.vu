@@ -483,6 +483,11 @@ fn dxsplit1(out,s,c,root: Int):
 
 fn dxmemchr(p,c,n: Int) -> Int: return 0
 fn dxload1(p,i: Int) -> Int: return 0
+fn dxstore1(p,i,x: Int): return
+fn dxcopyb(p,q,n: Int): return
+fn dxmoveb(p,q,n: Int): return
+fn dxfillb(p,x,n: Int): return
+fn dxsameb(p,q,n: Int) -> Bool: return false
 fn dxlanes(p,n,out: Int): return
 fn dxlanesless(p,n,out,c: Int): return
 
@@ -804,6 +809,9 @@ fn dxflat(p:Int) -> Int:
     dxcopy(a+24*i,dxload(dxload(p,0),i),3)
   return a
 
+fn dxflatgone(a,n:Int):
+  if n>0: dxfree(a,24*n)
+
 fn dxrepeat(p,n0:Int)->Int:
   let n=max(0,n0)
   let r=dxnew(3)
@@ -996,7 +1004,8 @@ fn dxdropin(d,p,deep,q0: Int) -> Int:
         # (structs that were cut off and stayed for the next ones)
         if dxload(e,0)==3:
           for j in dxload(p,1)..cap: q=dxdropin(e,dxload(a,j),deep+1,q)
-    dxfree(a,cap*8*dxload(d,2))
+    # (0 words: a byte each)
+    dxfree(a,cap*8*dxload(d,2) if dxload(d,2) > 0 else cap)
     dxfree(p,24)
     return q
   if e!=0:
@@ -1078,6 +1087,7 @@ fn dxsame(s,x,y: Int) -> Bool:
     let w = dxload(s,2)
     let p = dxload(x,0)
     let q = dxload(y,0)
+    if w < 0: return n == 0 or dxsameb(p,q,n)
     for i in 0..n:
       if w > 0:
         if not dxsame(of,p+8*i*w,q+8*i*w): return false
@@ -1111,6 +1121,7 @@ fn dxsame(s,x,y: Int) -> Bool:
 # x in list p, of elements of type s that take w words of it (0: one that holds the value)
 fn dxamong(s,p,x,w: Int) -> Bool:
   let a = dxload(p,0)
+  if w < 0: return dxhasb(p,x)
   for i in 0..dxload(p,1):
     if dxsame(s,x,a+8*i*w if w > 0 else dxload(a,i)): return true
   return false
@@ -1124,6 +1135,9 @@ fn dxdup(s,x: Int) -> Int:
     let n = dxload(x,1)
     if n == 0: return r
     let of = dxload(s,1)
+    if dxload(s,2) < 0:
+      dxappendb(r,x)
+      return r
     let w = max(1,dxload(s,2))
     let from = dxload(x,0)
     let d = dxnew(n*w)
@@ -1474,6 +1488,150 @@ fn dxwriteint(p,x,n,big: Int):
   for i in 0..n: dxstore(a,len+i,(x >>> (8*(n-1-i if big != 0 else i))) & 255)
   dxstore(p,1,len+n)
 
+# ---- lists of bytes with a byte for each (emit.vu's packs). The cap is in bytes, a multiple of 8
+
+fn dxreserveb(p,n: Int):
+  let had = dxload(p,2)
+  if n <= had: return
+  let cap = (max(n,max(16,had*2))+7) & -8
+  let same = dxregrow(dxload(p,0),had,cap)
+  if same != 0:
+    dxstore(p,0,same)
+    dxstore(p,2,cap)
+    return
+  let a = dxnew(cap/8)
+  if dxload(p,1) > 0: dxcopyb(a,dxload(p,0),dxload(p,1))
+  dxfree(dxload(p,0),had)
+  dxstore(p,0,a)
+  dxstore(p,2,cap)
+
+fn dxpushb(p,x: Int):
+  let n = dxload(p,1)
+  dxreserveb(p,n+1)
+  dxstore1(dxload(p,0),n,x)
+  dxstore(p,1,n+1)
+
+# q: a list or a text, p itself too
+fn dxappendb(p,q: Int):
+  let n = dxload(p,1)
+  let m = dxload(q,1)
+  if m == 0: return
+  dxreserveb(p,n+m)
+  dxcopyb(dxload(p,0)+n,dxload(q,0),m)
+  dxstore(p,1,n+m)
+
+fn dxbytelistb(s: Int) -> Int:
+  let r = dxnew(3)
+  dxappendb(r,s)
+  return r
+
+fn dxtextofb(p: Int) -> Int:
+  let n = dxload(p,1)
+  if n == 0: return dxstrclone(p)
+  let s = dxtext(n)
+  dxcopyb(dxload(s,0),dxload(p,0),n)
+  dxstore(s,1,n)
+  return s
+
+fn dxsliceb(p,i,j: Int) -> Int:
+  if i < 0 or j < i or j > dxload(p,1): dxfail()
+  let q = dxnew(3)
+  dxstore(q,0,dxload(p,0)+i)
+  dxstore(q,1,j-i)
+  return q
+
+fn dxownb(q: Int) -> Int:
+  let n = dxload(q,1)
+  let from = dxload(q,0)
+  dxstore(q,0,0)
+  if n == 0: return q
+  let cap = (n+7) & -8
+  let d = dxnew(cap/8)
+  dxcopyb(d,from,n)
+  dxstore(q,0,d)
+  dxstore(q,2,cap)
+  return q
+
+fn dxswapb(p,i,j: Int):
+  let n = dxload(p,1)
+  if i < 0 or j < 0 or i >= n or j >= n: dxfail()
+  let a = dxload(p,0)
+  let x = dxload1(a,i)
+  dxstore1(a,i,dxload1(a,j))
+  dxstore1(a,j,x)
+
+fn dxrepeatb(p,n0: Int) -> Int:
+  let n = max(0,n0)
+  let m = dxload(p,1)
+  let r = dxnew(3)
+  if n == 0 or m == 0: return r
+  let cap = (n*m+7) & -8
+  let d = dxnew(cap/8)
+  let from = dxload(p,0)
+  if m == 1:
+    if dxload1(from,0) != 0: dxfillb(d,dxload1(from,0),n)
+  else:
+    for i in 0..n: dxcopyb(d+i*m,from,m)
+  dxstore(r,0,d)
+  dxstore(r,1,n*m)
+  dxstore(r,2,cap)
+  return r
+
+fn dxhasb(p,x: Int) -> Bool:
+  let a = dxload(p,0)
+  for i in 0..dxload(p,1):
+    if dxload1(a,i) == x: return true
+  return false
+
+fn dxwithinb(p,to,from,n: Int):
+  let len = dxload(p,1)
+  if n < 0 or to < 0 or from < 0 or to > len-n or from > len-n: dxfail()
+  if n > 0: dxmoveb(dxload(p,0)+to,dxload(p,0)+from,n)
+
+fn dxreadlistb(p,at,n,big: Int) -> Int:
+  if n < 1 or n > 8 or at < 0 or at > dxload(p,1)-n: dxfail()
+  let a = dxload(p,0)
+  if n == 8 and big == 0: return dxload(a+at,0)
+  var x = 0
+  for i in 0..n: x = (x << 8) | dxload1(a,at+i if big != 0 else at+n-1-i)
+  return x
+
+fn dxwriteintb(p,x,n,big: Int):
+  if n < 1 or n > 8: dxfail()
+  let len = dxload(p,1)
+  dxreserveb(p,len+n)
+  let a = dxload(p,0)
+  for i in 0..n: dxstore1(a,len+i,(x >>> (8*(n-1-i if big != 0 else i))) & 255)
+  dxstore(p,1,len+n)
+
+# The same list with a word for each element, that one's elements put back (it goes), and a new list of its own.
+fn dxwide(p: Int) -> Int:
+  let n = dxload(p,1)
+  let r = dxnew(3)
+  dxreserve(r,n)
+  let a = dxload(p,0)
+  let d = dxload(r,0)
+  for i in 0..n: dxstore(d,i,dxload1(a,i))
+  dxstore(r,1,n)
+  return r
+
+fn dxnarrow(p,q: Int):
+  let a = dxload(p,0)
+  let d = dxload(q,0)
+  for i in 0..dxload(q,1): dxstore1(a,i,dxload(d,i))
+  dxfreewide(q)
+
+fn dxnarrowed(q: Int) -> Int:
+  let r = dxnew(3)
+  dxreserveb(r,dxload(q,1))
+  dxstore(r,1,dxload(q,1))
+  dxnarrow(r,q)
+  return r
+
+fn dxfreewide(q: Int):
+  dxfree(dxload(q,0),dxload(q,2)*8)
+  dxfree(q,24)
+
 # The code point of each character of text s; U+FFFD for bytes that aren't one.
 fn dxcodes(s: Int) -> Int:
   let r = dxnew(3)
@@ -1521,7 +1679,7 @@ fn dxenc(o,s,x,c: Int):
     dxputs(o,91,1,c)
     for i in 0..dxload(x,1):
       if i > 0: dxputs(o,44,1,c)
-      dxenc(o,of,dxload(x,0)+8*i*w if w > 0 else dxload(dxload(x,0),i),c)
+      dxenc(o,of,dxload(x,0)+8*i*w if w > 0 else dxload1(dxload(x,0),i) if w < 0 else dxload(dxload(x,0),i),c)
     dxputs(o,93,1,c)
   elif k == 6:
     let tuple = dxload(s,2) != 0
@@ -1570,8 +1728,13 @@ fn dxfromjson(s,text: Int) -> Int:
   if not dxc_jdone(j,1 if ok else 0,e):
     dxstore(r,0,0)
     dxstore(r,1,e)
+  else: dxfree(e,24)
   dxfree(j,88)
   return r
+
+# The C runtime says -1 of a text whose bytes are a constant's: its three words are ours all the same.
+fn dxours(q: Int):
+  if dxload(q,2) < 0: dxstore(q,2,0)
 
 # Reads a value of the type of table s where the parser j is; its word goes to `at`.
 fn dxdec(j,s,at: Int) -> Bool:
@@ -1584,7 +1747,10 @@ fn dxdec(j,s,at: Int) -> Bool:
   if k == 8: return dxc_jdec_I32(j,at)
   if k == 4:
     let q = dxnew(3)
-    if not dxc_jdec_Str(j,q): return false
+    if not dxc_jdec_Str(j,q):
+      dxfree(q,24)
+      return false
+    dxours(q)
     dxstore(at,0,q)
     return true
   if k == 9:
@@ -1639,6 +1805,7 @@ fn dxdeclist(j,s,at: Int) -> Bool:
       dxcopy(dxload(p,0)+8*n*w,x,w)
       dxstore(p,1,n+1)
       dxfree(x,8*w)
+    elif w < 0: dxpushb(p,x)
     else: dxpush(p,x)
     i += 1
   dxfree(c,8)
@@ -1653,13 +1820,17 @@ fn dxdecmap(j,s,at: Int) -> Bool:
   while true:
     let key = dxnew(3)
     let r = dxsigned(dxc_jobj_next(j,first,key))
-    if r == 0: break
+    if r == 0:
+      dxfree(key,24)
+      break
     if r < 0: return false
     first = 0
     if not dxdec(j,dxload(s,3),c):
       dxc_jpath(j,dxload(key,0),dxload(key,1),0)
       return false
     dxstore(dxentry(p,key,1,1),0,dxload(c,0))
+    dxours(key)
+    dxdropstr(key)
   dxfree(c,8)
   dxstore(at,0,p)
   return true
@@ -1684,6 +1855,7 @@ fn dxdecfields(j,s,p: Int) -> Bool:
     else:
       for i in 0..n:
         if f < 0 and dxequal(key,dxload(s,4+4*i)): f = i
+    dxours(key)
     dxdropstr(key)
     if f < 0:
       if not dxc_jskip(j): return false
@@ -1711,6 +1883,8 @@ fn dxdecenum(j,s,at: Int) -> Bool:
     for t in 0..n:
       if dxload(s,8+4*t) == 0 and dxequal(key,dxload(s,7+4*t)):
         dxstore(at,0,dxload(s,10+4*t))
+        dxours(key)
+        dxdropstr(key)
         return true
     dxstore(j,1,a)
     return dxc_jfail(j,dxload(s,2))
@@ -1732,6 +1906,9 @@ fn dxdecenum(j,s,at: Int) -> Bool:
     if e > 0: return dxc_jfail(j,dxload(s,6))
     if e < 0: return false
     dxstore(at,0,v)
+    dxours(key)
+    dxdropstr(key)
+    dxfree(after,24)
     return true
   return dxc_jfail(j,dxload(s,4))
 
