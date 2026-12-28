@@ -1,0 +1,109 @@
+# let x = names[i]: a text that stays where it's read from needs no place of its own (stays_there), one whose place is
+# changed, given away or emptied later on does; and structs of plain values made for a call that only reads them
+type R:
+  name: Str
+  tags: [Str]
+  id: Int
+
+type P:
+  x, y, z: Int
+
+fn both(a: Str, b: Str) -> Str: return a + "/" + b
+fn same(a: Str) -> Str: return a
+fn first(xs: [Str]) -> Str:
+  let x = xs[0]
+  return x
+
+fn last(own xs: [Str]) -> Str:
+  let x = xs[xs.len - 1]
+  xs.push(x)
+  return x
+
+fn kept(xs: [Str]) -> [Str]:
+  var out: [Str] = []
+  for i in 0..xs.len:
+    let x = xs[i]
+    out.push(x)
+    let y = x
+    out.push(y)
+  return out
+
+fn renamed(var r: R) -> Str:
+  let old = r.name
+  r.name = "new {r.id}"
+  r.name += "!"
+  return old + r.name
+
+fn taken(own xs: [Str]) -> [Str]:
+  let a = xs[0]
+  var ys = xs
+  ys.push(a)
+  ys[0] = "none"
+  return ys
+
+fn emptied(var m: {Str: Str}) -> Str:
+  let v = m["k"]
+  m.remove("k")
+  m["j"] = "another value, as long as it was"
+  return v
+
+fn dist(a: P, b: P) -> Int: return (a.x - b.x) * (a.y - b.y) + a.z * b.z
+fn deep(a: P, n: Int) -> Int: return a.x if n == 0 else deep(P(a.y, a.z, a.x + n), n - 1)
+fn keep(a: P, var ps: [P]): ps.push(a)
+fn pass(a: P) -> P: return a
+
+fn main():
+  let k = arg(1, 3)
+  var names: [Str] = []
+  for i in 0..20: names.push("name number {i * k}, a longer one")
+  var out = ""
+  for i in 0..60:
+    let n = names[i % 20]
+    out += n[0..4] + n[12..14] + ";"
+    if i % 9 == 4:
+      let v = names[i % 20]
+      names[i % 20] += "+"
+      names[(i + 1) % 20] = v
+      out += v[v.len - 3..]
+  print("{out.len} {out[out.len - 30..]}")
+  print(both(first(names), same(names[1])))
+  var some = [names[3], names[4]]
+  print(last(some))
+  let two = names[0..2]
+  print("|".join(kept(two)))
+  var r = R("row", ["t1", "t2"], 7)
+  print(renamed(&r) + renamed(&r) + r.name)
+  print("|".join(taken(["one text", "two texts"])))
+  var m = {"k": "the value under k {k}", "l": "x"}
+  print(emptied(&m) + m["j"])
+  var rs: [R] = []
+  for i in 0..5: rs.push(R("r{i}", ["a{i}", "b{i}"], i))
+  var got: [Str] = []
+  for q in rs:
+    let n = q.name
+    let t = q.tags[1]
+    let u = t
+    got.push(n + u)
+    got.push(t)
+  let f = fn(s: Str) -> Str => s + names[0][0..2]
+  let w = names[2]
+  got.push(f(w))
+  let gone = rs[4].name
+  while rs.len > 0:
+    let top = rs[rs.len - 1].name
+    got.push(top)
+    rs.pop()
+  print(",".join(got) + gone)
+  var ps: [P] = []
+  var s = 0
+  for i in 0..50:
+    s += dist(P(i, 2, k), P(3, i, 1))
+    let p = P(i, i + 1, k)
+    s += dist(p, pass(P(1, 2, 3))) + deep(p, 5) + deep(P(i, 1, 2), i % 4)
+    keep(P(i, s % 100, 1), &ps)
+    let q = pass(P(4, 5, i))
+    ps.push(q)
+    let g = fn(a: P) -> Int => a.x * 2 + a.z
+    s += g(P(i, 0, k)) + g(p)
+  for p in ps: s = (s * 31 + p.x + p.y * 3 + p.z * 7) % 1000003
+  print("{s} {ps.len}")

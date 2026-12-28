@@ -1,0 +1,21 @@
+# A constant map is made once, and copies of it are their own.
+const IDS: {Str: Int} = {"width": 0, "height": 1, "min": 2, "max": 3, "a": 4, "b": 5, "c": 6, "d": 7, "e": 8, "f": 9, "g": 10}
+const NUM = {3: "x", 4: "yy"}
+fn id(s: Str) -> Int: return IDS.get(s, -1)
+fn both(s: Str) -> Int:
+  if s in IDS and IDS[s] > 2: return IDS[s] * 2
+  return id(s)
+fn main():
+  var t = 0
+  for i in 0..200000:
+    t += both("width" if i % 3 == 0 else "e") + NUM.get(i % 5, "").len
+    if 4 in NUM: t += NUM[3].len
+  var own = copy(IDS)
+  own["new"] = 5
+  var more = 0
+  for k, v in IDS: more += v * k.len
+  var sums = [0] * 8
+  par for i in 0..8: sums[i] = both("f") + id("max") * i
+  for x in sums: more += x
+  let o = copy(NUM)
+  print("{t} {own.len} {IDS.len} {more} {o.len} {"new" in IDS}")

@@ -1,0 +1,33 @@
+# A part of a text keeps the whole one, and only as long as the part is kept itself.
+type Doc:
+  body: Str
+  head: Str = ""
+fn page(k: Int) -> Str: return "".join(["<p>row {i} of page {k}</p>" for i in 0..400])
+fn body_of(s: Str) -> Str:
+  let at = s.find("row 7 ")
+  return s[at..s.len - 4]
+fn tail(own d: Doc) -> Str:
+  let v = d.body[10..40]
+  return v.strip("<>p/ ")
+fn main():
+  var h = 0
+  var kept: [Str] = []
+  var seen: {Str: Int} = {}
+  for k in 0..arg(1, 3000):
+    let whole = page(k)
+    let part = body_of(whole)
+    var d = Doc(part[5..part.len], whole[0..12])
+    let again = d.head[3..6]
+    if kept.len > 5: kept.truncate(1)
+    kept.push(again)
+    kept.push(part[k % 50..k % 50 + 9].strip())
+    seen[part[k % 9..k % 9 + 3]] = k
+    d.head = d.body[0..k % 30]
+    var grown = d.head
+    grown += again
+    grown += kept[k % kept.len]
+    h = (h * 31 + part.len + grown.len + int(grown[grown.len - 1]) + d.head.len) % 1000003
+    let t = tail(d)
+    h = (h * 31 + t.len + int(t[0])) % 1000003
+  for x in kept: h = (h * 31 + x.len + int(x[0])) % 1000003
+  print("{h} {seen.len} {kept[1]}")

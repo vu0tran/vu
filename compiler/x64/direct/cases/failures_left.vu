@@ -1,0 +1,31 @@
+type Call:
+  this: Int
+  list: [Int]
+type Vm:
+  sum: Int = 0
+type Bad:
+  Odd(n: Int)
+  Even
+fn told(var vm: Vm, c: Call) -> Int throws Bad:
+  vm.sum += c.list.len
+  if c.this % 2 == 1: fail Odd(c.this)
+  if vm.sum < 0: return told(&vm, c)?
+  return c.this
+fn in_place(var vm: Vm, i: Int) -> Int throws Bad:
+  if vm.sum < 0: return in_place(&vm, i)?
+  let c = Call(i, [i, i])
+  return told(&vm, Call(i, [i, i]))? + told(&vm, c)?
+fn text(i: Int) -> Int throws:
+  let s = "number {i}"
+  let words = [s, s + "x"]
+  if i % 3 == 0: fail s
+  if i % 3 == 1: fail words[1]
+  return words[1].len
+fn main():
+  var vm = Vm()
+  for i in 0..5000: vm.sum += (in_place(&vm, i) else 5) % 3
+  for i in 0..5000:
+    match text(i):
+      ok(n): vm.sum += n
+      err(m): vm.sum += m.len + (1 if m.endswith("x") else 0)
+  print("{vm.sum}")

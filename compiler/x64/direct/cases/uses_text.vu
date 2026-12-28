@@ -1,0 +1,860 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn text_mk(i: Int) -> Str: return "some text {i}"
+fn text_may(i: Int) -> Str?:
+  if i % 5 == 4: return nil
+  return text_mk(i)
+fn text_err(i: Int) -> Str throws Bad:
+  if i % 5 == 4: fail Odd(i)
+  return text_mk(i)
+fn text_both(i: Int) -> Str? throws Bad:
+  if i % 5 == 4: fail Even
+  if i % 5 == 3: return nil
+  return text_mk(i)
+fn text_see(v: Str) -> Int: return v.len
+fn text_take(own v: Str) -> Int: return v.len
+fn text_seemay(v: Str?) -> Int:
+  if w = v: return w.len
+  return 0
+type Htext:
+  v: Str
+  n: Int
+fn text_held(i: Int) -> Htext: return Htext(text_mk(i), i)
+fn text_let(i: Int) -> Int:
+  if i > 900: return text_let(i - 1)
+  let v = text_mk(i)
+  return v.len
+
+fn text_var(i: Int) -> Int:
+  if i > 900: return text_var(i - 1)
+  var v = text_mk(i)
+  v = text_mk(i + 1)
+  if i % 2 == 0: v = text_mk(i + 2)
+  return v.len
+
+fn text_seen(i: Int) -> Int:
+  if i > 900: return text_seen(i - 1)
+  return text_see(text_mk(i))
+
+fn text_taken(i: Int) -> Int:
+  if i > 900: return text_taken(i - 1)
+  return text_take(text_mk(i))
+
+fn text_stmt(i: Int) -> Int:
+  if i > 900: return text_stmt(i - 1)
+  text_mk(i)
+  return 1
+
+fn text_under(i: Int) -> Int:
+  if i > 900: return text_under(i - 1)
+  let _ = text_mk(i)
+  return 1
+
+fn text_maysee(i: Int) -> Int:
+  if i > 900: return text_maysee(i - 1)
+  return text_seemay(text_may(i))
+
+fn text_maysee2(i: Int) -> Int:
+  if i > 900: return text_maysee2(i - 1)
+  return text_seemay(text_mk(i))
+
+fn text_isnil(i: Int) -> Int:
+  if i > 900: return text_isnil(i - 1)
+  return 1 if text_may(i) == nil else 2
+
+fn text_notnil(i: Int) -> Int:
+  if i > 900: return text_notnil(i - 1)
+  if text_may(i) != nil: return 3
+  return 1
+
+fn text_nilor(i: Int) -> Int:
+  if i > 900: return text_nilor(i - 1)
+  let z = text_may(i) == nil or i > 40
+  return 3 if z else 4
+
+fn text_ifv(i: Int) -> Int:
+  if i > 900: return text_ifv(i - 1)
+  if v = text_may(i): return v.len
+  return 0
+
+fn text_ifvand(i: Int) -> Int:
+  if i > 900: return text_ifvand(i - 1)
+  if v = text_may(i) and v.len > 6: return v.len
+  return 0
+
+fn text_elifv(i: Int) -> Int:
+  if i > 900: return text_elifv(i - 1)
+  if i > 60: return 1
+  elif v = text_may(i): return v.len
+  else: return 0
+
+fn text_letmay(i: Int) -> Int:
+  if i > 900: return text_letmay(i - 1)
+  let v = text_may(i)
+  if v == nil: return 0
+  if w = v: return w.len
+  return 1
+
+fn text_elsev(i: Int) -> Int:
+  if i > 900: return text_elsev(i - 1)
+  let v = text_may(i) else text_mk(3)
+  return v.len
+
+fn text_elsesee(i: Int) -> Int:
+  if i > 900: return text_elsesee(i - 1)
+  return text_see(text_may(i) else text_mk(3))
+
+fn text_tryv(i: Int) -> Int throws Bad:
+  if i > 900: return text_tryv(i - 1)?
+  let v = text_err(i)?
+  return v.len
+
+fn text_trysee(i: Int) -> Int throws Bad:
+  if i > 900: return text_trysee(i - 1)?
+  return text_see(text_err(i)?)
+
+fn text_trystmt(i: Int) -> Int throws Bad:
+  if i > 900: return text_trystmt(i - 1)?
+  text_err(i)?
+  return 1
+
+fn text_tryelse(i: Int) -> Int:
+  if i > 900: return text_tryelse(i - 1)
+  let v = text_err(i) else text_mk(2)
+  return v.len
+
+fn text_tryelsesee(i: Int) -> Int:
+  if i > 900: return text_tryelsesee(i - 1)
+  return text_see(text_err(i) else text_mk(2))
+
+fn text_bothif(i: Int) -> Int throws Bad:
+  if i > 900: return text_bothif(i - 1)?
+  if v = text_both(i)?: return v.len
+  return 0
+
+fn text_bothifand(i: Int) -> Int throws Bad:
+  if i > 900: return text_bothifand(i - 1)?
+  if v = text_both(i)? and i % 2 == 0: return v.len
+  return 0
+
+fn text_bothnil(i: Int) -> Int throws Bad:
+  if i > 900: return text_bothnil(i - 1)?
+  return 1 if text_both(i)? == nil else 2
+
+fn text_bothlet(i: Int) -> Int throws Bad:
+  if i > 900: return text_bothlet(i - 1)?
+  let v = text_both(i)?
+  if w = v: return w.len
+  return 1
+
+fn text_bothelse(i: Int) -> Int:
+  if i > 900: return text_bothelse(i - 1)
+  let v = text_both(i) else nil
+  if w = v: return w.len
+  return 1
+
+fn text_ifx(i: Int) -> Int:
+  if i > 900: return text_ifx(i - 1)
+  let v = text_mk(i) if i % 2 == 0 else text_mk(i + 1)
+  return v.len
+
+fn text_ifxsee(i: Int) -> Int:
+  if i > 900: return text_ifxsee(i - 1)
+  return text_see(text_mk(i) if i % 2 == 0 else text_mk(i + 1))
+
+fn text_early(i: Int) -> Int:
+  if i > 900: return text_early(i - 1)
+  let v = text_mk(i)
+  if i % 2 == 0: return 1
+  let w = text_mk(i)
+  if i % 3 == 0: return w.len
+  return v.len
+
+fn text_loop(i: Int) -> Int:
+  if i > 900: return text_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = text_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += v.len
+  return n
+
+fn text_failing(i: Int) -> Int throws Bad:
+  if i > 900: return text_failing(i - 1)?
+  let v = text_mk(i)
+  if i % 2 == 0: fail Odd(v.len)
+  return v.len
+
+fn text_inheld(i: Int) -> Int:
+  if i > 900: return text_inheld(i - 1)
+  let h = text_held(i)
+  return h.v.len + h.n
+
+fn text_heldn(i: Int) -> Int:
+  if i > 900: return text_heldn(i - 1)
+  return text_held(i).n
+
+fn text_heldset(i: Int) -> Int:
+  if i > 900: return text_heldset(i - 1)
+  var h = text_held(i)
+  h.v = text_mk(i + 1)
+  if i % 2 == 0: h = text_held(2)
+  return h.v.len
+
+fn text_push(i: Int) -> Int:
+  if i > 900: return text_push(i - 1)
+  var xs: [Str] = []
+  xs.push(text_mk(i))
+  xs.push(text_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn text_popped(i: Int) -> Int:
+  if i > 900: return text_popped(i - 1)
+  var xs = [text_mk(i), text_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return v.len + xs.len
+
+fn text_setitem(i: Int) -> Int:
+  if i > 900: return text_setitem(i - 1)
+  var xs = [text_mk(i), text_mk(2)]
+  xs[0] = text_mk(5)
+  xs.swap(0, 1)
+  return xs[0].len
+
+fn text_foreach(i: Int) -> Int:
+  if i > 900: return text_foreach(i - 1)
+  var n = 0
+  for v in [text_mk(i), text_mk(2)]: n += v.len
+  return n
+
+fn text_mapset(i: Int) -> Int:
+  if i > 900: return text_mapset(i - 1)
+  var m: {Int: Str} = {}
+  m[i] = text_mk(i)
+  m[i] = text_mk(i + 1)
+  m[3] = text_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn text_mapget(i: Int) -> Int:
+  if i > 900: return text_mapget(i - 1)
+  var m: {Int: Str} = {}
+  m[i] = text_mk(i)
+  return m[i].len + (1 if i in m else 0)
+
+fn text_tuple(i: Int) -> Int:
+  if i > 900: return text_tuple(i - 1)
+  let (v, w) = (text_mk(i), text_mk(2))
+  return v.len + w.len
+
+fn text_field(i: Int) -> Int:
+  if i > 900: return text_field(i - 1)
+  let v = text_held(i).v
+  return v.len
+
+fn text_optfield(i: Int) -> Int:
+  if i > 900: return text_optfield(i - 1)
+  var o: Str? = nil
+  o = text_mk(i)
+  if i % 2 == 0: o = nil
+  if i % 3 == 0: o = text_may(i)
+  if w = o: return w.len
+  return 0
+
+fn text_copy(i: Int) -> Int:
+  if i > 900: return text_copy(i - 1)
+  let v = text_mk(i)
+  var w = copy(v)
+  return w.len + v.len
+
+fn text_copytmp(i: Int) -> Int:
+  if i > 900: return text_copytmp(i - 1)
+  return text_see(copy(text_mk(i)))
+
+fn text_closure(i: Int) -> Int:
+  if i > 900: return text_closure(i - 1)
+  let v = text_mk(i)
+  let g = own fn(x: Int) => x + v.len
+  return g(1)
+
+fn text_eq(i: Int) -> Int:
+  if i > 900: return text_eq(i - 1)
+  let z = text_mk(i) == text_mk(2)
+  if text_mk(i) != text_mk(i): return 9
+  return 1 if z else 0
+
+fn text_eqv(i: Int) -> Int:
+  if i > 900: return text_eqv(i - 1)
+  let v = text_mk(2)
+  return 1 if v == text_mk(i) else 0
+
+fn text_inlist(i: Int) -> Int:
+  if i > 900: return text_inlist(i - 1)
+  let v = text_mk(i)
+  return 1 if v in [text_mk(1), text_mk(2)] else 0
+
+fn text_plus(i: Int) -> Int:
+  if i > 900: return text_plus(i - 1)
+  let v = text_mk(i) + "x" + text_mk(2)
+  return v.len
+
+fn text_plusin(i: Int) -> Int:
+  if i > 900: return text_plusin(i - 1)
+  var v = text_mk(i)
+  v += text_mk(2)
+  v += "z{i}"
+  return v.len
+
+fn text_write(i: Int) -> Int:
+  if i > 900: return text_write(i - 1)
+  let s = text_mk(i)
+  var b: [Byte] = []
+  b.write(s[0..4])
+  b.write(text_mk(i))
+  b.write(s)
+  b.write(s.upper())
+  b.write("q{i}")
+  return b.len
+
+fn text_meth0(i: Int) -> Int:
+  if i > 900: return text_meth0(i - 1)
+  let s = text_mk(i)
+  return s.find(s[2..4])
+
+fn text_meth1(i: Int) -> Int:
+  if i > 900: return text_meth1(i - 1)
+  let s = text_mk(i)
+  return s.count("e{i}")
+
+fn text_meth2(i: Int) -> Int:
+  if i > 900: return text_meth2(i - 1)
+  let s = text_mk(i)
+  return (1 if s.startswith(s[0..2]) else 0)
+
+fn text_meth3(i: Int) -> Int:
+  if i > 900: return text_meth3(i - 1)
+  let s = text_mk(i)
+  return (1 if s[0..3].endswith("{i}") else 0)
+
+fn text_meth4(i: Int) -> Int:
+  if i > 900: return text_meth4(i - 1)
+  let s = text_mk(i)
+  return s.upper().len
+
+fn text_meth5(i: Int) -> Int:
+  if i > 900: return text_meth5(i - 1)
+  let s = text_mk(i)
+  return s.replace("e", "{i}").len
+
+fn text_meth6(i: Int) -> Int:
+  if i > 900: return text_meth6(i - 1)
+  let s = text_mk(i)
+  return s.strip().len
+
+fn text_meth7(i: Int) -> Int:
+  if i > 900: return text_meth7(i - 1)
+  let s = text_mk(i)
+  return text_mk(3)[1..4].find("m")
+
+fn text_meth8(i: Int) -> Int:
+  if i > 900: return text_meth8(i - 1)
+  let s = text_mk(i)
+  return text_mk(3).lower().strip("s{i}").len
+
+fn text_meth9(i: Int) -> Int:
+  if i > 900: return text_meth9(i - 1)
+  let s = text_mk(i)
+  return s.rfind(text_mk(2))
+
+fn text_split0(i: Int) -> Int:
+  if i > 900: return text_split0(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  for w in s.split(" "): n += w.len
+  return n
+
+fn text_split1(i: Int) -> Int:
+  if i > 900: return text_split1(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  for w in text_mk(2).split("{i}"): n += w.len
+  return n
+
+fn text_split2(i: Int) -> Int:
+  if i > 900: return text_split2(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  let ps = s.split(" ")
+  n += ps.len + ps[0].len
+  return n
+
+fn text_split3(i: Int) -> Int:
+  if i > 900: return text_split3(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  n += s.split(" ")[1].len
+  return n
+
+fn text_split4(i: Int) -> Int:
+  if i > 900: return text_split4(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  n += text_mk(4).split(" ")[1].len
+  return n
+
+fn text_split5(i: Int) -> Int:
+  if i > 900: return text_split5(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  n += text_mk(4).split("me").len
+  return n
+
+fn text_split6(i: Int) -> Int:
+  if i > 900: return text_split6(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  for w in s.split(): n += w.len
+  return n
+
+fn text_split7(i: Int) -> Int:
+  if i > 900: return text_split7(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  for w in s.split("e"):
+    if w.len > 3: break
+    n += 1
+  return n
+
+fn text_split8(i: Int) -> Int:
+  if i > 900: return text_split8(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  for w in text_mk(2).split("e"):
+    if w.len > 3: return 4
+    n += 1
+  return n
+
+fn text_split9(i: Int) -> Int:
+  if i > 900: return text_split9(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  var ps = text_mk(2).split("t")
+  ps.push("a{i}")
+  let q = ps.pop()
+  n += q.len + ps[1].len
+  return n
+
+fn text_split10(i: Int) -> Int:
+  if i > 900: return text_split10(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  var kept: [Str] = []
+  for w in text_mk(i).split(" "): kept.push(w)
+  n += kept[2].len
+  return n
+
+fn text_split11(i: Int) -> Int:
+  if i > 900: return text_split11(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  var m: {Str: Int} = {}
+  for w in text_mk(i).split(" "): m[w] = m.get(w, 0) + 1
+  n += m.len
+  return n
+
+fn text_join0(i: Int) -> Int:
+  if i > 900: return text_join0(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  let t = " ".join([text_mk(i), "x{i}"])
+  n = t.len
+  return n
+
+fn text_join1(i: Int) -> Int:
+  if i > 900: return text_join1(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  n = "-{i}".join(["a", "b"]).len
+  return n
+
+fn text_join2(i: Int) -> Int:
+  if i > 900: return text_join2(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  n = ",".join(s.split(" ")).len
+  return n
+
+fn text_join3(i: Int) -> Int:
+  if i > 900: return text_join3(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  n = " ".join([s, s]).len
+  return n
+
+fn text_join4(i: Int) -> Int:
+  if i > 900: return text_join4(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  let xs = [s + "", "b"]
+  n = " ".join(xs).len
+  return n
+
+fn text_join5(i: Int) -> Int:
+  if i > 900: return text_join5(i - 1)
+  let s = text_mk(i)
+  var n = 0
+  let xs = [s + "", "b"]
+  let t = " ".join(xs)
+  n = t.len
+  return n
+
+fn text_nums0(i: Int) -> Int:
+  if i > 900: return text_nums0(i - 1)
+  return int("{i}") else 3
+
+fn text_nums1(i: Int) -> Int:
+  if i > 900: return text_nums1(i - 1)
+  return int("x{i}") else 4
+
+fn text_nums2(i: Int) -> Int:
+  if i > 900: return text_nums2(i - 1)
+  let f = float("{i}.5") else 1.0
+  return int(f)
+
+fn text_concat0(i: Int) -> Int:
+  if i > 900: return text_concat0(i - 1)
+  return text_mk(i)[0..3].len
+
+fn text_concat1(i: Int) -> Int:
+  if i > 900: return text_concat1(i - 1)
+  return (text_mk(i) + "x")[2..4].len
+
+fn text_concat2(i: Int) -> Int:
+  if i > 900: return text_concat2(i - 1)
+  return ("{i}" + text_mk(1)).len
+
+fn text_cmp0(i: Int) -> Int:
+  if i > 900: return text_cmp0(i - 1)
+  return 1 if text_mk(i) < text_mk(2) else 2
+
+fn text_cmq0(i: Int) -> Int:
+  if i > 900: return text_cmq0(i - 1)
+  let z = text_mk(i) < text_mk(2)
+  if text_mk(i) < text_mk(2): return 5
+  return 1 if z else 2
+
+fn text_cmp1(i: Int) -> Int:
+  if i > 900: return text_cmp1(i - 1)
+  return 1 if text_mk(i)[0..3] == "som" else 2
+
+fn text_cmq1(i: Int) -> Int:
+  if i > 900: return text_cmq1(i - 1)
+  let z = text_mk(i)[0..3] == "som"
+  if text_mk(i)[0..3] == "som": return 5
+  return 1 if z else 2
+
+fn text_cmp2(i: Int) -> Int:
+  if i > 900: return text_cmp2(i - 1)
+  return 1 if text_mk(i)[0..3] in text_mk(2) else 2
+
+fn text_cmq2(i: Int) -> Int:
+  if i > 900: return text_cmq2(i - 1)
+  let z = text_mk(i)[0..3] in text_mk(2)
+  if text_mk(i)[0..3] in text_mk(2): return 5
+  return 1 if z else 2
+
+fn text_cmp3(i: Int) -> Int:
+  if i > 900: return text_cmp3(i - 1)
+  return 1 if "som" in text_mk(2) else 2
+
+fn text_cmq3(i: Int) -> Int:
+  if i > 900: return text_cmq3(i - 1)
+  let z = "som" in text_mk(2)
+  if "som" in text_mk(2): return 5
+  return 1 if z else 2
+
+fn text_cmp4(i: Int) -> Int:
+  if i > 900: return text_cmp4(i - 1)
+  return 1 if text_mk(i) in ["a", "b{i}"] else 2
+
+fn text_cmq4(i: Int) -> Int:
+  if i > 900: return text_cmq4(i - 1)
+  let z = text_mk(i) in ["a", "b{i}"]
+  if text_mk(i) in ["a", "b{i}"]: return 5
+  return 1 if z else 2
+
+fn text_cmp5(i: Int) -> Int:
+  if i > 900: return text_cmp5(i - 1)
+  return 1 if text_mk(i)[0..4] in ["some", "b"] else 2
+
+fn text_cmq5(i: Int) -> Int:
+  if i > 900: return text_cmq5(i - 1)
+  let z = text_mk(i)[0..4] in ["some", "b"]
+  if text_mk(i)[0..4] in ["some", "b"]: return 5
+  return 1 if z else 2
+
+fn text_cmp6(i: Int) -> Int:
+  if i > 900: return text_cmp6(i - 1)
+  return 1 if text_mk(i) == text_mk(2)[0..5] else 2
+
+fn text_cmq6(i: Int) -> Int:
+  if i > 900: return text_cmq6(i - 1)
+  let z = text_mk(i) == text_mk(2)[0..5]
+  if text_mk(i) == text_mk(2)[0..5]: return 5
+  return 1 if z else 2
+
+fn text_cmp7(i: Int) -> Int:
+  if i > 900: return text_cmp7(i - 1)
+  return 1 if text_mk(i) != text_mk(2) and i > 3 else 2
+
+fn text_cmq7(i: Int) -> Int:
+  if i > 900: return text_cmq7(i - 1)
+  let z = text_mk(i) != text_mk(2) and i > 3
+  if text_mk(i) != text_mk(2) and i > 3: return 5
+  return 1 if z else 2
+
+fn text_interp(i: Int) -> Int:
+  if i > 900: return text_interp(i - 1)
+  return "{text_mk(i)} {i} {text_mk(2)[0..2]} {1.5}".len
+
+fn text_matchs(i: Int) -> Int:
+  if i > 900: return text_matchs(i - 1)
+  match text_mk(i % 3):
+    "some text 1": return 1
+    "some text 2": return 2
+    _: return 3
+
+fn text_key0(i: Int) -> Int:
+  if i > 900: return text_key0(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  m[text_mk(i)] = 1
+  return n + m.len
+
+fn text_key1(i: Int) -> Int:
+  if i > 900: return text_key1(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  m[text_mk(i)[0..4]] = 2
+  return n + m.len
+
+fn text_key2(i: Int) -> Int:
+  if i > 900: return text_key2(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  m["{i}"] = m.get(text_mk(i), 5)
+  return n + m.len
+
+fn text_key3(i: Int) -> Int:
+  if i > 900: return text_key3(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  m["a"] = 1
+  m.remove(text_mk(i))
+  return n + m.len
+
+fn text_key4(i: Int) -> Int:
+  if i > 900: return text_key4(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  n = 1 if text_mk(2) in m else 0
+  return n + m.len
+
+fn text_key5(i: Int) -> Int:
+  if i > 900: return text_key5(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  n = m["some text 7"]
+  return n + m.len
+
+fn text_key6(i: Int) -> Int:
+  if i > 900: return text_key6(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  n = m.get(text_mk(i)[0..4], 3)
+  return n + m.len
+
+fn text_key8(i: Int) -> Int:
+  if i > 900: return text_key8(i - 1)
+  var m: {Str: Int} = {}
+  m["some text 7"] = 5
+  var n = 0
+  m.remove("some text 7")
+  m[text_mk(7)] = 4
+  return n + m.len
+
+fn text_getdef(i: Int) -> Int:
+  if i > 900: return text_getdef(i - 1)
+  var m: {Int: Str} = {}
+  m[2] = "a{i}"
+  let s = m.get(i % 4, "none{i}")
+  return s.len + m.get(2, "x{i}").len
+
+fn text_chr(i: Int) -> Int:
+  if i > 900: return text_chr(i - 1)
+  let s = chr(65 + i % 9) + chr(200) + "{i > 3}"
+  return s.len
+
+fn text_keyed(i: Int) -> Int:
+  if i > 900: return text_keyed(i - 1)
+  var m: {Str: Int} = {}
+  m[text_mk(i)] = 1
+  m[text_mk(i)[0..4]] = 2
+  m["{i}"] = m.get(text_mk(i), 5)
+  m.remove(text_mk(i))
+  return m.len + (1 if text_mk(2) in m else 0)
+
+fn text_ords(i: Int) -> Int:
+  if i > 900: return text_ords(i - 1)
+  return ord(text_mk(i)[0..1]) + int(text_mk(i)[1])
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += text_let(i)
+    n += text_var(i)
+    n += text_seen(i)
+    n += text_taken(i)
+    n += text_stmt(i)
+    n += text_under(i)
+    n += text_maysee(i)
+    n += text_maysee2(i)
+    n += text_isnil(i)
+    n += text_notnil(i)
+    n += text_nilor(i)
+    n += text_ifv(i)
+    n += text_ifvand(i)
+    n += text_elifv(i)
+    n += text_letmay(i)
+    n += text_elsev(i)
+    n += text_elsesee(i)
+    n += (text_tryv(i) else 1)
+    n += (text_trysee(i) else 1)
+    n += (text_trystmt(i) else 1)
+    n += text_tryelse(i)
+    n += text_tryelsesee(i)
+    n += (text_bothif(i) else 1)
+    n += (text_bothifand(i) else 1)
+    n += (text_bothnil(i) else 1)
+    n += (text_bothlet(i) else 1)
+    n += text_bothelse(i)
+    n += text_ifx(i)
+    n += text_ifxsee(i)
+    n += text_early(i)
+    n += text_loop(i)
+    n += (text_failing(i) else 1)
+    n += text_inheld(i)
+    n += text_heldn(i)
+    n += text_heldset(i)
+    n += text_push(i)
+    n += text_popped(i)
+    n += text_setitem(i)
+    n += text_foreach(i)
+    n += text_mapset(i)
+    n += text_mapget(i)
+    n += text_tuple(i)
+    n += text_field(i)
+    n += text_optfield(i)
+    n += text_copy(i)
+    n += text_copytmp(i)
+    n += text_closure(i)
+    n += text_eq(i)
+    n += text_eqv(i)
+    n += text_inlist(i)
+    n += text_plus(i)
+    n += text_plusin(i)
+    n += text_write(i)
+    n += text_meth0(i)
+    n += text_meth1(i)
+    n += text_meth2(i)
+    n += text_meth3(i)
+    n += text_meth4(i)
+    n += text_meth5(i)
+    n += text_meth6(i)
+    n += text_meth7(i)
+    n += text_meth8(i)
+    n += text_meth9(i)
+    n += text_split0(i)
+    n += text_split1(i)
+    n += text_split2(i)
+    n += text_split3(i)
+    n += text_split4(i)
+    n += text_split5(i)
+    n += text_split6(i)
+    n += text_split7(i)
+    n += text_split8(i)
+    n += text_split9(i)
+    n += text_split10(i)
+    n += text_split11(i)
+    n += text_join0(i)
+    n += text_join1(i)
+    n += text_join2(i)
+    n += text_join3(i)
+    n += text_join4(i)
+    n += text_join5(i)
+    n += text_nums0(i)
+    n += text_nums1(i)
+    n += text_nums2(i)
+    n += text_concat0(i)
+    n += text_concat1(i)
+    n += text_concat2(i)
+    n += text_cmp0(i)
+    n += text_cmq0(i)
+    n += text_cmp1(i)
+    n += text_cmq1(i)
+    n += text_cmp2(i)
+    n += text_cmq2(i)
+    n += text_cmp3(i)
+    n += text_cmq3(i)
+    n += text_cmp4(i)
+    n += text_cmq4(i)
+    n += text_cmp5(i)
+    n += text_cmq5(i)
+    n += text_cmp6(i)
+    n += text_cmq6(i)
+    n += text_cmp7(i)
+    n += text_cmq7(i)
+    n += text_key0(i)
+    n += text_key1(i)
+    n += text_key2(i)
+    n += text_key3(i)
+    n += text_key4(i)
+    n += text_key5(i)
+    n += text_key6(i)
+    n += text_key8(i)
+    n += text_getdef(i)
+    n += text_chr(i)
+    n += text_keyed(i)
+    n += text_ords(i)
+  print("{n}")

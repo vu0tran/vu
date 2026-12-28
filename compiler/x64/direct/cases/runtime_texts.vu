@@ -1,0 +1,22 @@
+# Texts that the C runtime makes: kept, thrown away, failing, chosen, passed on.
+fn both(a: Str) -> Str throws:
+  let x = from_hex("{a.len + 10}{a.len + 10}")?
+  return b64encode(a) + x
+fn main():
+  var total = 0
+  var kept: [Str] = []
+  var last = ""
+  for i in 0..200:
+    let s = "text {i}"
+    total += b64encode(s).len + sha256("{i}").hex().len + sha1(s).len
+    total += (from_hex("6{i % 10}62") else "none").len + (from_hex("zz{i}") else "none").len
+    let back = b64decode(b64encode(s)) else "?"
+    if back != s: print("wrong at {i}")
+    match b64decode("{i}!"):
+      ok(x): total += x.len
+      err(e): total += e.len
+    last = b64encode(last + "{i % 7}") if i % 9 != 0 else "start"
+    if i % 40 == 0: kept.push(b64encode(s))
+    total += (both(s) else "").len
+    total += (b64decode("YQ==") else back).len
+  print("{total} {last.len} {",".join(kept)}")

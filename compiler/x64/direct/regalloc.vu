@@ -209,7 +209,7 @@ fn val_of(s: Str) -> Int: return int(s[1..s.len]) else 0
 
 # How many arguments the prelude's functions read, for the calls emit.vu writes without a count.
 fn arity(name: Str) -> Int:
-  if name in ["dxsmall", "dxstrnew", "dxdup", "dxmutable", "dxdropstr", "Vdxstrclone", "Vdxown"]: return 1
+  if name in ["dxsmall", "dxstrnew", "dxdup", "dxmutable", "dxgrown", "dxdropstr", "Vdxstrclone", "Vdxown"]: return 1
   if name in ["dxput", "dxputint", "dxcat", "dxcatint", "dxalloc", "dxwide", "Vdxpush_slow", "Vdxfree", "Vdxdrop", "Vdxequal"]: return 2
   return -1
 

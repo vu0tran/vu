@@ -1,0 +1,32 @@
+# Texts made to be used once: each is given back, however it's asked for (left.py counts them).
+type H:
+  s: Str
+  n: Int
+fn pad(n: Int, len: Int) -> Str:
+  var s = "{n}"
+  while s.len < len: s += "abcdefg"[s.len % 7..s.len % 7 + 1]
+  return s
+fn turn(i: Int, var m: {Str: Int}) -> Int:
+  var n = pad(i, i % 23).len
+  m[pad(i % 40, 9)] = i
+  var h = H("a", i)
+  while h.s.len < 9: h.s += "b{h.s.len}"
+  n += h.s.len + "abcd{i}".hex().len
+  let x = "é{i}".hex() if i % 2 == 0 else "k"
+  let j = "ab{i}".ljust(9, "x") + "c".rjust(5, " ")
+  n += x.len + j.len + "ab{i}".center(9, "x").len + "é{i}".normalize("NFD").len
+  let w = "a{i}"
+  n += "<{w:<8}|{w + "x":>9}|{(w + "yy"):.2}>".len
+  if "ab{i}".rjust(7, " ") == "   ab12": n += 1
+  if "{i}".is_digit() and "é{i}".char_count() == 3: n += 1
+  for c in "y{i}é".chars(): n += c.len
+  for c in "z{i}é".codes(): n += c
+  n += str(bytes("q{i}")).len
+  return n
+fn main():
+  var m: {Str: Int} = {}
+  var n = 0
+  for i in 0..1000: n += turn(i, &m)
+  var t = "ab"
+  t += t[1..2] + t + "{t.len}"
+  print("{n} {m.len} {t} {"é".rjust(3, "-")} {"é".normalize("NFD").hex()}")

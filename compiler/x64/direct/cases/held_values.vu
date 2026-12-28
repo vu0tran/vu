@@ -1,0 +1,44 @@
+# Values computed before their place is looked for move into it, or go.
+type R:
+  k: Int
+  s: Str
+  ys: [Int] = []
+type H:
+  at: Int = 0
+  rows: [R] = []
+  texts: [Str] = []
+  lists: [[Int]] = []
+  m: {Int: R} = {}
+fn next(var h: H) -> Int:
+  h.at = (h.at + 1) % 5
+  return h.at
+fn row(var h: H, i: Int) -> R:
+  h.at = (h.at + 2) % 5
+  return R(i, "row {i}", [i, h.at])
+fn text(var h: H, i: Int) -> Str:
+  h.at = (h.at + 3) % 5
+  return "text {i} at {h.at}"
+fn ints(var h: H, i: Int) -> [Int]:
+  h.at = (h.at + 1) % 5
+  return [i, h.at, 3]
+fn main():
+  var h = H()
+  for i in 0..5:
+    h.rows.push(R(i, "r{i}"))
+    h.texts.push("t{i}")
+    h.lists.push([i])
+  var t = 0
+  for i in 0..arg(1, 100000):
+    h.rows[h.at] = row(&h, i)
+    h.texts[h.at] = text(&h, i)
+    h.lists[h.at] = ints(&h, i)
+    h.lists[h.at].push(next(&h))
+    h.m[h.at] = row(&h, i)
+    let s = text(&h, i)
+    h.texts[h.at] = s + ""
+    h.texts[h.at] += text(&h, i)
+    h.rows[h.at].s += "x{next(&h)}"
+    t = (t * 31 + h.rows[i % 5].k + h.rows[i % 5].s.len + h.texts[i % 5].len + h.lists[i % 5].len + s.len) % 1000003
+    if h.texts[i % 5].len > 60: h.texts[i % 5] = ""
+    if h.rows[i % 5].s.len > 60: h.rows[i % 5].s = "" + s
+  print("{t} {h.m.len}")

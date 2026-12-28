@@ -1,0 +1,56 @@
+# A shared value goes with its last handle, in structs, lists, maps and optionals, and never before.
+type Data:
+  attrs: {Str: Str}
+  names: [Str]
+  n: Int
+type Node:
+  tag: Str
+  data: Shared[Data]
+  shared: Bool
+type Tree:
+  nodes: [Node] = []
+  blank: Shared[Data]? = nil
+  kinds: {Str: Shared[Data]} = {}
+fn empty(var t: Tree) -> Shared[Data]:
+  if t.blank == nil: t.blank = share(Data({}, [], 0))
+  if b = t.blank: return b.share()
+  return share(Data({}, [], 0))
+fn issue(var t: Tree, own tag: Str, own data: Shared[Data], shared: Bool) -> Int:
+  if tag == "": return issue(&t, "x", data, shared)
+  t.nodes.push(Node(tag, data, shared))
+  return t.nodes.len - 1
+fn made(k: Int) -> Data: return Data({"class": "c{k}", "id": "i{k}"}, ["c{k}", "d"], k)
+fn size(d: Shared[Data]) -> Int:
+  if d.value.n < 0: return size(d) + 1
+  return d.value.attrs.len + d.value.names.len + d.value.n
+fn build(k: Int) -> Int:
+  var t = Tree()
+  for i in 0..300:
+    if i % 3 == 0:
+      let d = empty(&t)
+      issue(&t, "p", d, true)
+    elif i % 3 == 1:
+      let d = share(made(i))
+      issue(&t, "q", d, false)
+      if i % 9 == 1: t.kinds["k{i % 5}"] = d.share()
+    else:
+      issue(&t, "r", share(made(i + k)), false)
+  var s = 0
+  for i in 0..t.nodes.len:
+    s += size(t.nodes[i].data)
+    if i % 7 == 0: t.nodes[i].data = t.nodes[(i * 3) % t.nodes.len].data.share()
+    if i % 11 == 0 and not t.nodes[i].shared:
+      let e = share(made(3))
+      t.nodes[i].data = e
+  for name, d in t.kinds: s += d.value.n + name.len
+  t.nodes.truncate(100)
+  let last = t.nodes.pop()
+  s += size(last.data)
+  let m = copy(t.nodes[5])
+  s += size(m.data)
+  for n in t.nodes: s = (s * 7 + size(n.data)) % 1000003
+  return s
+fn main():
+  var s = 0
+  for k in 0..2000: s = (s + build(k)) % 1000003
+  print("{s}")

@@ -1,0 +1,70 @@
+# A record made to be lent to a function value goes when the call is over, unless the function gives it back or keeps
+# a copy of it.
+type Item:
+  id, price, qty: Int
+type Named:
+  name: Str
+  tags: [Str]
+type Rule:
+  test: fn(Named) -> Bool
+fn count_if[T](xs: [T], p: fn(T) -> Bool) -> Int:
+  var n = 0
+  for x in xs:
+    if p(x): n += 1
+  return n
+fn best_by[T](xs: [T], better: fn(T, T) -> Bool) -> Int:
+  var b = 0
+  for i in 1..xs.len:
+    if better(xs[i], xs[b]): b = i
+  return b
+fn each(xs: [Item], f: fn(Item)):
+  for x in xs: f(x)
+fn made(n: Int, p: fn(Named) -> Bool) -> Int:
+  var k = 0
+  for i in 0..n:
+    let x = Named("n{i}", ["t{i}", "u"])
+    if p(x): k += 1
+  return k
+fn names(n: Int, f: fn(Named) -> Str) -> Str:
+  var out = ""
+  for i in 0..n:
+    let x = Named("n{i}", ["t{i}"])
+    let s = f(x)
+    if i % 100 == 7: out += s
+  return out
+fn same(n: Int, f: fn(Item) -> Item) -> Int:
+  var k = 0
+  for i in 0..n:
+    let x = Item(i, 1, 2)
+    let y = f(x)
+    k += y.id + x.id
+  return k
+fn ruled(r: Rule, n: Int) -> Int:
+  var k = 0
+  for i in 0..n:
+    let x = Named("r{i}", [])
+    if r.test(x) and x.name.len > 2: k += 1
+  return k
+fn main() throws:
+  var items: [Item] = []
+  for i in 0..100: items.push(Item(i, i % 7, i % 5))
+  var total = 0
+  let c: Chan[Item] = chan(400)
+  for r in 0..4:
+    let k = r % 3
+    total += count_if(items, fn(it) => it.price == k)
+    total += best_by(items, fn(a, b) => a.qty < b.qty)
+    each(items, fn(it) => c.send(Item(it.id, it.price, r)))
+  c.close()
+  var sum = 0
+  while true:
+    let x = c.recv() else Item(-1, 0, 0)
+    if x.id < 0: break
+    sum += x.id * (x.qty + 1) + x.price
+  print("{total} {sum}")
+  let word = "n1"
+  print("{made(300, fn(x) => x.name.startswith(word) and x.tags[0].len > 2)}")
+  print(names(300, fn(x) => x.name + x.tags[0]))
+  print(names(300, fn(x) => x.name + ""))
+  print("{same(100, fn(x) => Item(x.id + 1, x.price, x.qty))}")
+  print("{ruled(Rule(fn(x) => x.name.endswith("5")), 200)}")

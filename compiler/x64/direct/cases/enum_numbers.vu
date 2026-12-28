@@ -1,0 +1,99 @@
+# Enums of numbers and plain structs are copies wherever they're stored: each place has its own, changes it
+# and frees it alone.
+type P:
+  x, y: Int
+type Op:
+  Push(v: Int)
+  Move(p: P, f: Float)
+  In(k: Kind)
+  Stop
+type Kind:
+  Low(n: Int)
+  High
+type Cell:
+  op: Op
+  n: Int
+fn next(o: Op) -> Op:
+  match o:
+    Push(v):
+      if v > 5: return Move(P(v, v + 1), 0.5)
+      return Push(v + 1)
+    Move(p, f):
+      if p.x > 9: return In(Low(p.x))
+      return Move(P(p.x + 1, p.y), f + 1.0)
+    In(k):
+      match k:
+        Low(n): return In(High) if n == 10 else Stop
+        High: return Stop
+    Stop: return Push(0)
+fn worth(o: Op) -> Int:
+  match o:
+    Push(v): return v
+    Move(p, f): return p.x * 100 + p.y + int(f)
+    In(k):
+      match k:
+        Low(n): return -n
+        High: return -1
+    Stop: return 7
+fn same(o: Op) -> Op: return o
+fn put(own o: Op, var xs: [Op]): xs.push(o)
+fn reset(var o: Op, to: Op): o = to
+fn main():
+  var o = Push(0)
+  var n = 0
+  for i in 0..400:
+    o = next(o)
+    n += worth(o)
+  print("{n}")
+  # one changed, the other not
+  var a = Move(P(1, 2), 3.0)
+  let b = a
+  var c = same(a)
+  match var a:
+    Move(p, f):
+      p.x = 50
+      f = 9.0
+    _: print("no")
+  reset(&c, Push(4))
+  print("{worth(a)} {worth(b)} {worth(c)}")
+  # an arm that gives the variable another value and reads the old one's struct
+  match a:
+    Move(p, f):
+      a = Push(1)
+      let other = Move(P(8, 8), 1.0)
+      print("{p.x} {p.y} {f} {worth(a)} {worth(other)}")
+    _: print("no")
+  # in lists, maps, fields and optionals
+  var xs: [Op] = []
+  for i in 0..8:
+    o = next(o)
+    xs.push(o)
+    put(copy(o), &xs)
+  let part = copy(xs)
+  xs[0] = xs[3]
+  xs[3] = Stop
+  for var x in xs:
+    match var x:
+      Push(v): v += 1000
+      _: x = Push(1)
+  var s = ""
+  for x in xs: s += "{worth(x)} "
+  s += "|"
+  for x in part: s += " {worth(x)}"
+  print(s)
+  var m: {Int: Op} = {}
+  for i in 0..30:
+    m[i % 4] = xs[i % 8]
+    m[i % 3] = Move(P(i, i), 0.0)
+  var cells = [Cell(m[i], i) for i in 0..4]
+  let kept = cells[1]
+  cells[1].op = Stop
+  cells.push(kept)
+  var last: Op? = nil
+  for x in cells:
+    if x.n != 2: last = x.op
+  s = ""
+  for x in cells: s += "{worth(x.op)}/{x.n} "
+  if x = last: s += "{worth(x)}"
+  print(s)
+  print("{Push(3) == Push(3)} {In(High) == In(Low(1))} {b == same(b)}")

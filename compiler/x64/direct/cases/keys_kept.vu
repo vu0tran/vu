@@ -1,0 +1,27 @@
+# A map's keys, and parts of them, are read after the map is gone.
+type G:
+  keys: [Str]
+  parts: [Str]
+  one: Str
+fn group(n: Int) -> G:
+  var t: {Str: Int} = {}
+  for i in 0..n: t["key number {i}"] = i
+  var keys: [Str] = []
+  var parts: [Str] = []
+  var one = ""
+  for k in t:
+    keys.push(k)
+    parts.push(k[4..k.len])
+    let v = k[2..6]
+    if v == "y nu": parts.push(v)
+    one = k.strip("k")
+  return G(keys, parts, one)
+fn main():
+  var gs: [G] = []
+  for i in 0..30: gs.push(group(20 + i))
+  var h = 0
+  for g in gs:
+    for k in g.keys: h = (h * 31 + k.len + int(k[k.len - 1])) % 1000003
+    for k in g.parts: h = (h * 31 + k.len + int(k[k.len - 1]) + int(k[0])) % 1000003
+    h += int(g.one[0]) + g.one.len
+  print("{h} {gs[3].keys[5]} {gs[3].parts[9]} {gs[7].one}")

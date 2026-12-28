@@ -1,0 +1,37 @@
+# A variant without fields beside one that has some: chosen, a fallback, a first value, an argument.
+type T:
+  Word(s: Str)
+  List(l: [Int])
+  Empty
+type V:
+  Num(n: Int)
+  Zero
+fn size(t: T) -> Int:
+  match t:
+    Word(s): return s.len
+    List(l): return l.len * 100
+    Empty: return 1
+fn val(v: V) -> Int:
+  match v:
+    Num(n): return n
+    Zero: return 0
+fn pick(i: Int) -> T: return Word("w{i}") if i % 3 == 0 else (List([i, i]) if i % 3 == 1 else Empty)
+fn may(i: Int) -> T throws:
+  if i % 2 == 0: fail "no {i}"
+  return pick(i)
+fn main():
+  var n = 0
+  for i in 0..300:
+    let a = Word("a{i}") if i % 2 == 0 else Empty
+    var b = Empty
+    for j in 0..3: b = Empty if j == 1 else pick(i + j)
+    let c = may(i) else Empty
+    let d = Num(i) if i % 5 == 0 else Zero
+    var e = d
+    if i % 7 == 0: e = Zero
+    n += size(a) + size(b) + size(c) + size(pick(i)) + size(Empty) + val(d) + val(e)
+  print("{n}")
+  let ts = [pick(i) if i > 2 else Empty for i in 0..8]
+  var s = ""
+  for t in ts: s += "{size(t)} "
+  print(s)

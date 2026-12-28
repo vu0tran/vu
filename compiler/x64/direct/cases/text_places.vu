@@ -1,0 +1,54 @@
+# A text in several places goes with the last of them.
+type Piece:
+  text: Str
+  at: Int
+type Kept:
+  key: Str
+  pieces: [Piece] = []
+type Plan:
+  pieces: [Piece] = []
+  kept: {Int: Kept} = {}
+  names: [Piece] = []
+type Made:
+  text: Str
+  wide: Bool = false
+fn from_text(s: Str) -> Made:
+  if s.len > 60: return Made(s.upper(), true)
+  return Made(s + "")
+fn new_name(var p: Plan, own m: Made) -> Int:
+  p.names.push(Piece(m.text, m.text.len))
+  return p.names.len - 1
+fn cut(var out: [Piece], input: Str):
+  var at = 0
+  while at < input.len:
+    var end = input.find(" ", at)
+    if end < 0: end = input.len
+    out.push(Piece(input[at..end] + "", at))
+    at = end + 1
+fn remember(var p: Plan, node: Int, input: Str):
+  var k = Kept(input + "")
+  for x in p.pieces: k.pieces.push(copy(x))
+  p.kept[node % 7] = k
+fn row(var p: Plan, node: Int, input: Str) -> Int:
+  if input == "": return 0
+  cut(&p.pieces, input)
+  remember(&p, node, input)
+  return new_name(&p, from_text("get " + input))
+fn walk(var p: Plan, texts: [Piece], i: Int) -> Int:
+  var n = 0
+  for t in texts: n += row(&p, i, t.text + "")
+  let first = texts[i % texts.len].text
+  n += row(&p, i, first + "")
+  return n
+fn main():
+  var p = Plan()
+  let texts = [Piece("a few words of it", 1), Piece("some more, and a longer text than the others are here", 2), Piece("x", 3)]
+  var h = 0
+  for i in 0..arg(1, 30000):
+    p.pieces.truncate(0)
+    p.names.truncate(0)
+    h = (h + walk(&p, texts, i)) % 1000003
+    for x in p.pieces: h = (h * 31 + x.text.len + int(x.text[0])) % 1000003
+    for x in p.names: h = (h * 31 + x.text.len + int(x.text[x.text.len - 1])) % 1000003
+    for k, v in p.kept: h = (h * 31 + v.key.len + v.pieces[v.pieces.len - 1].text.len) % 1000003
+  print("{h}")

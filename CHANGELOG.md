@@ -145,6 +145,28 @@ variables first, 142 of them with sanitizers too; 27 more are refused at compile
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
+## Direct backend: memory is freed
+
+Programs built by the direct backend kept most of what they had allocated until they ended. Now a value goes at the end of
+its block, at each way out, when its place gets another value, and with the list, map, struct, enum, closure, task or
+channel that holds it: texts, lists, maps, structs, optionals, enums, interface values, closures, errors, handles.
+`left.py`, new, counts what a program still holds at its end and who made it; `cases/left.txt` says for each case that keeps
+more than 4,096 bytes how much and why.
+
+`bench/design/hof2.vu` takes 12 MB instead of 10 GB: what is lent to a function value is freed after the call now, when that gives a number.
+
+A constant list or map is made once in each thread now, not at each use; a field's default that is a constant, or is made of
+constants, still gives every value its own (`cases/const_defaults.vu`).
+
+Found on the way, there since #269: with `exit()` called by two threads at once, what the program had printed was lost in 5 of
+3,000 runs; in none of 1,500 now (`cases/exit_by_two.vu`).
+
+#283, merged before this, freed memory by another rule and kept more. There is one rule now, this one; HANDOFF.md says who
+frees what. What else #283 brought is all there. `let x = names[i]` doesn't count the text any more where nothing changes its place.
+
+`m[k] += f()` where k isn't in the map ran f only after it had looked for k: what f prints was missing when the program stopped. Found
+by `fuzz_order.py`.
+
 ## Direct backend: what an argument was before the next one changes it
 
 `s.center(grow(&s).len)`, `t.replace(s, grow(&s))`, `m.get(s, grow(&s))` and `s == grow(&s)` read `s` after `grow`

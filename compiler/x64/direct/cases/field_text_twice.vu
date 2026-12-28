@@ -1,0 +1,28 @@
+# s.t += s.t after s.t was read: the text that is appended is the one there now
+type S:
+  n: Int
+  t: Str
+  xs: [Str]
+  sm: {Str: Int}
+fn mk(k: Int) -> S:
+  var m: {Str: Int} = {}
+  return S(k, "t{k}", ["a{k}", "bc"], m)
+fn main():
+  var h = 0
+  for k in 0..300:
+    var a = mk(k)
+    var b = mk(k + 5)
+    b.sm[a.t[0..min(2, a.t.len)]] = b.n
+    a.t += a.t
+    b.sm[b.xs[1][0..1]] = 3
+    b.xs[1] += b.xs[1]
+    b.sm[b.t] = 4
+    b.t += "{b.t}-{a.t}"
+    b.xs[0] += b.xs[0][1..] + b.xs[0][0..1]
+    a.t.reserve(40 + a.t.len)
+    a.t += a.t + a.xs[0]
+    a.sm["k"] = k
+    let o = "{a.t} {b.t} {b.xs[0]} {b.xs[1]} {b.sm.len}"
+    if k > 297: print(o)
+    for i in 0..o.len: h = (h * 31 + int(o[i])) % 1000003
+  print("{h}")

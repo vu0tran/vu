@@ -1,0 +1,61 @@
+# Values of an interface: made, moved into lists, maps and fields, lent to functions, replaced and thrown away.
+interface Shape:
+  fn area(s: Self) -> Int
+  fn grow(var s: Self, more: Int)
+  fn called(s: Self) -> Str
+type Square:
+  side: Int
+type Many:
+  name: Str
+  sides: [Int]
+type Room:
+  s: Shape
+  n: Int
+impl Shape for Square:
+  fn area(s: Square) -> Int: return s.side * s.side
+  fn grow(var s: Square, more: Int): s.side += more
+  fn called(s: Square) -> Str: return "square"
+impl Shape for Many:
+  fn area(s: Many) -> Int:
+    var sum = 0
+    for x in s.sides: sum += x
+    return sum
+  fn grow(var s: Many, more: Int):
+    s.sides.push(more)
+    s.name += "+"
+  fn called(s: Many) -> Str: return s.name
+fn tell(s: Shape) -> Str: return s.called() + "{s.area()}"
+fn make(i: Int) -> Shape:
+  if i % 2 == 0: return Square(i)
+  return Many("many{i}", [i, i])
+fn hold(own s: Shape, n: Int) -> Room: return Room(s, n)
+fn main():
+  var n = 0
+  var s = ""
+  for i in 0..200:
+    let q = Square(i)
+    let m = Many("m{i}", [i])
+    n += tell(q).len + tell(m).len + tell(Many("x", [i, 1])).len + tell(make(i)).len
+    n += m.sides.len + m.name.len + q.side
+    var r = hold(make(i), i)
+    r.s.grow(3)
+    n += r.s.area()
+    r.s = make(i + 1)
+    n += r.s.area() + r.n
+  print("{n}")
+  var all: [Shape] = []
+  for i in 0..6: all.push(make(i))
+  let moved = Many("moved", [1, 2, 3])
+  all.push(moved)
+  all[0] = Many("first", [9])
+  for var x in all: x.grow(1)
+  all.truncate(6)
+  let last = all.pop()
+  for x in all: s += tell(x) + " "
+  print(s + tell(last))
+  var kinds: {Str: Shape} = {}
+  for i in 0..20: kinds["k{i % 3}"] = make(i)
+  kinds.remove("k1")
+  s = ""
+  for k, v in kinds: s += k + tell(v) + " "
+  print(s)

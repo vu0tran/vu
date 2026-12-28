@@ -1,0 +1,446 @@
+# Every use of one kind of value, a function each: what they make has to be gone afterwards (left.py).
+type R:
+  a: Int
+  b: Int
+type D:
+  s: Str
+  xs: [Int]
+  r: R
+type E:
+  A(n: Int, s: Str)
+  B(xs: [Int])
+  C
+type Bad:
+  Odd(n: Int)
+  Even
+fn size(e: E) -> Int:
+  match e:
+    A(n, s): return n % 2 + s.len
+    B(xs): return xs.len
+    C: return 1
+
+fn recs_mk(i: Int) -> [R]: return [R(i, 1), R(2, i)]
+fn recs_may(i: Int) -> [R]?:
+  if i % 5 == 4: return nil
+  return recs_mk(i)
+fn recs_err(i: Int) -> [R] throws Bad:
+  if i % 5 == 4: fail Odd(i)
+  return recs_mk(i)
+fn recs_both(i: Int) -> [R]? throws Bad:
+  if i % 5 == 4: fail Even
+  if i % 5 == 3: return nil
+  return recs_mk(i)
+fn recs_see(v: [R]) -> Int: return v.len + v[0].a
+fn recs_take(own v: [R]) -> Int: return v.len + v[0].a
+fn recs_seemay(v: [R]?) -> Int:
+  if w = v: return w.len + w[0].a
+  return 0
+type Hrecs:
+  v: [R]
+  n: Int
+fn recs_held(i: Int) -> Hrecs: return Hrecs(recs_mk(i), i)
+fn recs_let(i: Int) -> Int:
+  if i > 900: return recs_let(i - 1)
+  let v = recs_mk(i)
+  return v.len + v[0].a
+
+fn recs_var(i: Int) -> Int:
+  if i > 900: return recs_var(i - 1)
+  var v = recs_mk(i)
+  v = recs_mk(i + 1)
+  if i % 2 == 0: v = recs_mk(i + 2)
+  return v.len + v[0].a
+
+fn recs_seen(i: Int) -> Int:
+  if i > 900: return recs_seen(i - 1)
+  return recs_see(recs_mk(i))
+
+fn recs_taken(i: Int) -> Int:
+  if i > 900: return recs_taken(i - 1)
+  return recs_take(recs_mk(i))
+
+fn recs_stmt(i: Int) -> Int:
+  if i > 900: return recs_stmt(i - 1)
+  recs_mk(i)
+  return 1
+
+fn recs_under(i: Int) -> Int:
+  if i > 900: return recs_under(i - 1)
+  let _ = recs_mk(i)
+  return 1
+
+fn recs_maysee(i: Int) -> Int:
+  if i > 900: return recs_maysee(i - 1)
+  return recs_seemay(recs_may(i))
+
+fn recs_maysee2(i: Int) -> Int:
+  if i > 900: return recs_maysee2(i - 1)
+  return recs_seemay(recs_mk(i))
+
+fn recs_isnil(i: Int) -> Int:
+  if i > 900: return recs_isnil(i - 1)
+  return 1 if recs_may(i) == nil else 2
+
+fn recs_notnil(i: Int) -> Int:
+  if i > 900: return recs_notnil(i - 1)
+  if recs_may(i) != nil: return 3
+  return 1
+
+fn recs_nilor(i: Int) -> Int:
+  if i > 900: return recs_nilor(i - 1)
+  let z = recs_may(i) == nil or i > 40
+  return 3 if z else 4
+
+fn recs_ifv(i: Int) -> Int:
+  if i > 900: return recs_ifv(i - 1)
+  if v = recs_may(i): return v.len + v[0].a
+  return 0
+
+fn recs_ifvand(i: Int) -> Int:
+  if i > 900: return recs_ifvand(i - 1)
+  if v = recs_may(i) and v.len + v[0].a > 6: return v.len + v[0].a
+  return 0
+
+fn recs_elifv(i: Int) -> Int:
+  if i > 900: return recs_elifv(i - 1)
+  if i > 60: return 1
+  elif v = recs_may(i): return v.len + v[0].a
+  else: return 0
+
+fn recs_letmay(i: Int) -> Int:
+  if i > 900: return recs_letmay(i - 1)
+  let v = recs_may(i)
+  if v == nil: return 0
+  if w = v: return w.len + w[0].a
+  return 1
+
+fn recs_elsev(i: Int) -> Int:
+  if i > 900: return recs_elsev(i - 1)
+  let v = recs_may(i) else recs_mk(3)
+  return v.len + v[0].a
+
+fn recs_elsesee(i: Int) -> Int:
+  if i > 900: return recs_elsesee(i - 1)
+  return recs_see(recs_may(i) else recs_mk(3))
+
+fn recs_tryv(i: Int) -> Int throws Bad:
+  if i > 900: return recs_tryv(i - 1)?
+  let v = recs_err(i)?
+  return v.len + v[0].a
+
+fn recs_trysee(i: Int) -> Int throws Bad:
+  if i > 900: return recs_trysee(i - 1)?
+  return recs_see(recs_err(i)?)
+
+fn recs_trystmt(i: Int) -> Int throws Bad:
+  if i > 900: return recs_trystmt(i - 1)?
+  recs_err(i)?
+  return 1
+
+fn recs_tryelse(i: Int) -> Int:
+  if i > 900: return recs_tryelse(i - 1)
+  let v = recs_err(i) else recs_mk(2)
+  return v.len + v[0].a
+
+fn recs_tryelsesee(i: Int) -> Int:
+  if i > 900: return recs_tryelsesee(i - 1)
+  return recs_see(recs_err(i) else recs_mk(2))
+
+fn recs_bothif(i: Int) -> Int throws Bad:
+  if i > 900: return recs_bothif(i - 1)?
+  if v = recs_both(i)?: return v.len + v[0].a
+  return 0
+
+fn recs_bothifand(i: Int) -> Int throws Bad:
+  if i > 900: return recs_bothifand(i - 1)?
+  if v = recs_both(i)? and i % 2 == 0: return v.len + v[0].a
+  return 0
+
+fn recs_bothnil(i: Int) -> Int throws Bad:
+  if i > 900: return recs_bothnil(i - 1)?
+  return 1 if recs_both(i)? == nil else 2
+
+fn recs_bothlet(i: Int) -> Int throws Bad:
+  if i > 900: return recs_bothlet(i - 1)?
+  let v = recs_both(i)?
+  if w = v: return w.len + w[0].a
+  return 1
+
+fn recs_bothelse(i: Int) -> Int:
+  if i > 900: return recs_bothelse(i - 1)
+  let v = recs_both(i) else nil
+  if w = v: return w.len + w[0].a
+  return 1
+
+fn recs_ifx(i: Int) -> Int:
+  if i > 900: return recs_ifx(i - 1)
+  let v = recs_mk(i) if i % 2 == 0 else recs_mk(i + 1)
+  return v.len + v[0].a
+
+fn recs_ifxsee(i: Int) -> Int:
+  if i > 900: return recs_ifxsee(i - 1)
+  return recs_see(recs_mk(i) if i % 2 == 0 else recs_mk(i + 1))
+
+fn recs_early(i: Int) -> Int:
+  if i > 900: return recs_early(i - 1)
+  let v = recs_mk(i)
+  if i % 2 == 0: return 1
+  let w = recs_mk(i)
+  if i % 3 == 0: return w.len + w[0].a
+  return v.len + v[0].a
+
+fn recs_loop(i: Int) -> Int:
+  if i > 900: return recs_loop(i - 1)
+  var n = 0
+  for j in 0..4:
+    let v = recs_mk(j)
+    if j == 1: continue
+    if j == 3: break
+    n += v.len + v[0].a
+  return n
+
+fn recs_failing(i: Int) -> Int throws Bad:
+  if i > 900: return recs_failing(i - 1)?
+  let v = recs_mk(i)
+  if i % 2 == 0: fail Odd(v.len + v[0].a)
+  return v.len + v[0].a
+
+fn recs_inheld(i: Int) -> Int:
+  if i > 900: return recs_inheld(i - 1)
+  let h = recs_held(i)
+  return h.v.len + h.v[0].a + h.n
+
+fn recs_heldn(i: Int) -> Int:
+  if i > 900: return recs_heldn(i - 1)
+  return recs_held(i).n
+
+fn recs_heldset(i: Int) -> Int:
+  if i > 900: return recs_heldset(i - 1)
+  var h = recs_held(i)
+  h.v = recs_mk(i + 1)
+  if i % 2 == 0: h = recs_held(2)
+  return h.v.len + h.v[0].a
+
+fn recs_push(i: Int) -> Int:
+  if i > 900: return recs_push(i - 1)
+  var xs: [[R]] = []
+  xs.push(recs_mk(i))
+  xs.push(recs_mk(i + 1))
+  if i % 2 == 0: xs.pop()
+  if i % 3 == 0: xs.truncate(1)
+  if i % 5 == 0: xs.truncate(0)
+  return xs.len
+
+fn recs_popped(i: Int) -> Int:
+  if i > 900: return recs_popped(i - 1)
+  var xs = [recs_mk(i), recs_mk(2)]
+  let v = xs.pop()
+  xs.pop()
+  return v.len + v[0].a + xs.len
+
+fn recs_setitem(i: Int) -> Int:
+  if i > 900: return recs_setitem(i - 1)
+  var xs = [recs_mk(i), recs_mk(2)]
+  xs[0] = recs_mk(5)
+  xs.swap(0, 1)
+  return xs[0].len + xs[0][0].a
+
+fn recs_foreach(i: Int) -> Int:
+  if i > 900: return recs_foreach(i - 1)
+  var n = 0
+  for v in [recs_mk(i), recs_mk(2)]: n += v.len + v[0].a
+  return n
+
+fn recs_mapset(i: Int) -> Int:
+  if i > 900: return recs_mapset(i - 1)
+  var m: {Int: [R]} = {}
+  m[i] = recs_mk(i)
+  m[i] = recs_mk(i + 1)
+  m[3] = recs_mk(2)
+  if i % 2 == 0: m.remove(3)
+  return m.len
+
+fn recs_mapget(i: Int) -> Int:
+  if i > 900: return recs_mapget(i - 1)
+  var m: {Int: [R]} = {}
+  m[i] = recs_mk(i)
+  return m[i].len + m[i][0].a + (1 if i in m else 0)
+
+fn recs_tuple(i: Int) -> Int:
+  if i > 900: return recs_tuple(i - 1)
+  let (v, w) = (recs_mk(i), recs_mk(2))
+  return v.len + v[0].a + w.len + w[0].a
+
+fn recs_optfield(i: Int) -> Int:
+  if i > 900: return recs_optfield(i - 1)
+  var o: [R]? = nil
+  o = recs_mk(i)
+  if i % 2 == 0: o = nil
+  if i % 3 == 0: o = recs_may(i)
+  if w = o: return w.len + w[0].a
+  return 0
+
+fn recs_copy(i: Int) -> Int:
+  if i > 900: return recs_copy(i - 1)
+  let v = recs_mk(i)
+  var w = copy(v)
+  return w.len + w[0].a + v.len + v[0].a
+
+fn recs_copytmp(i: Int) -> Int:
+  if i > 900: return recs_copytmp(i - 1)
+  return recs_see(copy(recs_mk(i)))
+
+fn recs_closure(i: Int) -> Int:
+  if i > 900: return recs_closure(i - 1)
+  let v = recs_mk(i)
+  let g = own fn(x: Int) => x + v.len + v[0].a
+  return g(1)
+
+fn recs_eq(i: Int) -> Int:
+  if i > 900: return recs_eq(i - 1)
+  let z = recs_mk(i) == recs_mk(2)
+  if recs_mk(i) != recs_mk(i): return 9
+  return 1 if z else 0
+
+fn recs_eqv(i: Int) -> Int:
+  if i > 900: return recs_eqv(i - 1)
+  let v = recs_mk(2)
+  return 1 if v == recs_mk(i) else 0
+
+fn recs_inlist(i: Int) -> Int:
+  if i > 900: return recs_inlist(i - 1)
+  let v = recs_mk(i)
+  return 1 if v in [recs_mk(1), recs_mk(2)] else 0
+
+fn recs_lenof(i: Int) -> Int:
+  if i > 900: return recs_lenof(i - 1)
+  return recs_mk(i).len
+
+fn recs_slicelet(i: Int) -> Int:
+  if i > 900: return recs_slicelet(i - 1)
+  let xs = recs_mk(i)
+  let v = xs[0..1]
+  return v.len
+
+fn recs_slicevar(i: Int) -> Int:
+  if i > 900: return recs_slicevar(i - 1)
+  let xs = recs_mk(i)
+  var v = xs[0..1]
+  v.push(recs_mk(3)[0])
+  return v.len
+
+fn recs_sliceeach(i: Int) -> Int:
+  if i > 900: return recs_sliceeach(i - 1)
+  let xs = recs_mk(i)
+  var n = 0
+  for x in xs[0..1]: n += 1
+  return n
+
+fn recs_eachof(i: Int) -> Int:
+  if i > 900: return recs_eachof(i - 1)
+  var n = 0
+  for x in recs_mk(i): n += 1
+  return n
+
+fn recs_eachbreak(i: Int) -> Int:
+  if i > 900: return recs_eachbreak(i - 1)
+  for x in recs_mk(i):
+    if i % 2 == 0: break
+    return 5
+  return 1
+
+fn recs_eachidx(i: Int) -> Int:
+  if i > 900: return recs_eachidx(i - 1)
+  var n = 0
+  for j, x in recs_mk(i): n += j
+  return n
+
+fn recs_index(i: Int) -> Int:
+  if i > 900: return recs_index(i - 1)
+  let x = recs_mk(i)[0]
+  return 1 if x == recs_mk(2)[0] else 0
+
+fn recs_inof(i: Int) -> Int:
+  if i > 900: return recs_inof(i - 1)
+  return 1 if recs_mk(2)[0] in recs_mk(i) else 0
+
+fn recs_times(i: Int) -> Int:
+  if i > 900: return recs_times(i - 1)
+  let v = [recs_mk(i)[0]] * 3
+  return v.len
+
+fn recs_comp(i: Int) -> Int:
+  if i > 900: return recs_comp(i - 1)
+  let v = [x for x in recs_mk(i)]
+  return v.len
+
+fn recs_comp2(i: Int) -> Int:
+  if i > 900: return recs_comp2(i - 1)
+  let v = [i for x in recs_mk(i) if i % 2 == 0]
+  return v.len
+
+fn main():
+  var n = 0
+  for i in 0..50:
+    n += recs_let(i)
+    n += recs_var(i)
+    n += recs_seen(i)
+    n += recs_taken(i)
+    n += recs_stmt(i)
+    n += recs_under(i)
+    n += recs_maysee(i)
+    n += recs_maysee2(i)
+    n += recs_isnil(i)
+    n += recs_notnil(i)
+    n += recs_nilor(i)
+    n += recs_ifv(i)
+    n += recs_ifvand(i)
+    n += recs_elifv(i)
+    n += recs_letmay(i)
+    n += recs_elsev(i)
+    n += recs_elsesee(i)
+    n += (recs_tryv(i) else 1)
+    n += (recs_trysee(i) else 1)
+    n += (recs_trystmt(i) else 1)
+    n += recs_tryelse(i)
+    n += recs_tryelsesee(i)
+    n += (recs_bothif(i) else 1)
+    n += (recs_bothifand(i) else 1)
+    n += (recs_bothnil(i) else 1)
+    n += (recs_bothlet(i) else 1)
+    n += recs_bothelse(i)
+    n += recs_ifx(i)
+    n += recs_ifxsee(i)
+    n += recs_early(i)
+    n += recs_loop(i)
+    n += (recs_failing(i) else 1)
+    n += recs_inheld(i)
+    n += recs_heldn(i)
+    n += recs_heldset(i)
+    n += recs_push(i)
+    n += recs_popped(i)
+    n += recs_setitem(i)
+    n += recs_foreach(i)
+    n += recs_mapset(i)
+    n += recs_mapget(i)
+    n += recs_tuple(i)
+    n += recs_optfield(i)
+    n += recs_copy(i)
+    n += recs_copytmp(i)
+    n += recs_closure(i)
+    n += recs_eq(i)
+    n += recs_eqv(i)
+    n += recs_inlist(i)
+    n += recs_lenof(i)
+    n += recs_slicelet(i)
+    n += recs_slicevar(i)
+    n += recs_sliceeach(i)
+    n += recs_eachof(i)
+    n += recs_eachbreak(i)
+    n += recs_eachidx(i)
+    n += recs_index(i)
+    n += recs_inof(i)
+    n += recs_times(i)
+    n += recs_comp(i)
+    n += recs_comp2(i)
+  print("{n}")

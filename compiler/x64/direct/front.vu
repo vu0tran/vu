@@ -79,15 +79,26 @@ fn given_away(g: G) -> {Int: Bool}:
     if g.ety.get(id, "").strip("?") in holds: out[id] = true
   return out
 
+# The names, by node, at which a list, a map, a struct or an enum's value moves on.
+fn moved_on(g: G) -> {Int: Bool}:
+  var out: {Int: Bool} = {}
+  for id, _ in g.gone:
+    let t = g.ety.get(id, "")
+    if t.endswith("?"): continue
+    if t.startswith("[") or t.startswith("{{") or t.startswith("Shared[") or t.startswith("Chan[") or t.startswith("SharedMap[") or t.startswith("<(") or t.startswith("<!(") or t in g.structs: out[id] = true
+    elif t in g.enums and not g.enums[t].copy: out[id] = true
+  return out
+
 # Output the checked tree in pre-order, a line for each node: how many nodes under it follow, its kind,
 # line and number, and then what it has of the rest, each behind a letter. (parse in emit.vu reads them.)
 #   n m o v   name, name2, op, v       t r   the type written there, a function's result
 #   y         the type the checker found   s   names, with commas between them
 #   i p       ival, prec                 B F G   big, flag, flag2
 #   M         a variable of a connection, or a struct that holds one, that gives it away here
+#   W         a variable of a list, a map or a struct that moves on here: nothing reads it any more
 #   u         what's proven: 1, its result fits in an Int; 2, its index is in range
 #   l         what searches found
-fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, gone: {Int: Bool}, var buf: Str):
+fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, gone: {Int: Bool}, moved: {Int: Bool}, var buf: Str):
   buf += "{n.kids.len} {n.k} {n.line} {n.id}"
   text(&buf, " n", n.name)
   text(&buf, " m", n.name2)
@@ -108,11 +119,12 @@ fn tree_line(n: Node, types: {Int: Str}, sure: {Int: Int}, look: {Int: Str}, gon
   if n.flag: buf += " F"
   if n.flag2: buf += " G"
   if n.id in gone: buf += " M"
+  elif n.id in moved: buf += " W"
   let proven = sure.get(n.id, 0)
   if proven != 0: buf += " u{proven}"
   text(&buf, " l", look.get(n.id, ""))
   buf += "\n"
-  for kid in n.kids: tree_line(kid, types, sure, look, gone, &buf)
+  for kid in n.kids: tree_line(kid, types, sure, look, gone, moved, &buf)
 
 # A text as it is; in hex behind a % when it has a space, an end of a line or a % in it.
 fn text(var buf: Str, letter: Str, s: Str):
@@ -600,7 +612,8 @@ fn main(fs: Fs, os: Os) throws:
   else:
     for i in 0..items.len: all_whose(tables[0], &items[i])
   let gone = given_away(tables[0])
+  let moved = moved_on(tables[0])
   for it in items:
     var buf = ""
-    tree_line(it, tables[0].ety, sure, look, gone, &buf)
+    tree_line(it, tables[0].ety, sure, look, gone, moved, &buf)
     write(buf)

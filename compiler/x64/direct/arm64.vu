@@ -705,10 +705,24 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       call(&l, a)
     "jmp": tail(&l, a)
     "lock":
-      # xadd reg,name(%rip)
+      # xadd reg,name(%rip) or xadd reg,(base)
       let m = memory(l, b)
       let r = xreg(l, a.split(" ")[1])
-      symbol(&l, "x16", m.sym)
+      if a.startswith("cmpxchg "):
+        # cmpxchg reg,n(base): reg goes there if it holds %rax; %rax is what it held, and the flags say whether
+        put(&l, "add x16,{m.base},#{m.off}")
+        l.n += 1
+        l.out.push(".Lk{l.n}:\n")
+        put(&l, "ldaxr x13,[x16]")
+        put(&l, "cmp x13,x9")
+        put(&l, "b.ne .Lk{l.n}e")
+        put(&l, "stlxr w15,{r},[x16]")
+        put(&l, "cbnz w15,.Lk{l.n}")
+        l.out.push(".Lk{l.n}e:\n")
+        put(&l, "mov x9,x13")
+        return
+      if m.sym != "": symbol(&l, "x16", m.sym)
+      else: put(&l, "mov x16,{m.base}")
       l.n += 1
       l.out.push(".Lk{l.n}:\n")
       put(&l, "ldaxr x13,[x16]")

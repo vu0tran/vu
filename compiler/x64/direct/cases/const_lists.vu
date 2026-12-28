@@ -1,0 +1,57 @@
+# A constant list of pairs, structs or lists is made once in each thread; nothing that's made from it changes it.
+type R:
+  name: Str
+  n: Int
+  l: [Int]
+const PAIRS = [("one", "-1"), ("two", "[]")]
+const LISTS = [[1, 2], [3, 4, 5]]
+const NAMES = ["a", "b"]
+const MIXED = [("x", 1, 2.5), ("y", 2, 0.5)]
+type Holder:
+  p: (Str, Str)
+  all: [(Str, Str)]
+fn total(l: [(Str, Str)]) -> Int:
+  var n = 0
+  for p in l: n += p.0.len * 10 + p.1.len
+  return n
+fn grown(k: Int) -> [(Str, Str)]:
+  var l: [(Str, Str)] = []
+  for p in PAIRS: l.push((p.0 + "{k}", p.1 + ""))
+  l.push((PAIRS[k % 2].0 + "", PAIRS[0].1 + ""))
+  l[0] = ("changed", "too")
+  return l
+fn held(k: Int) -> Int:
+  let h = Holder((PAIRS[k % 2].0 + "!", "x"), copy(PAIRS))
+  var c = copy(PAIRS)
+  c.push(("c", "d"))
+  c[0] = ("q", "r{k}")
+  return h.all.len * 100 + c.len * 10 + h.p.0.len
+fn lists(k: Int) -> Int:
+  var l = copy(LISTS)
+  l[0].push(k)
+  l[1][0] = 100
+  var one = copy(LISTS[1])
+  one.push(9)
+  var n = 0
+  for x in LISTS: n += x.len
+  return n * 1000 + l[0].len * 100 + one.len * 10 + LISTS[1][0]
+fn mixed(name: Str) -> Float:
+  for m in MIXED:
+    if m.0 == name: return m.2 + float(m.1)
+  return -1.0
+fn main():
+  var n = 0
+  for i in 0..300:
+    n += total(PAIRS) + total(grown(i)) + held(i) + lists(i)
+    for p in PAIRS: n += p.1.len
+    for j in 0..PAIRS.len: n += PAIRS[j].0.len
+    if ("two", "[]") in PAIRS and ("two", "x") not in PAIRS: n += 1
+    if PAIRS == copy(PAIRS): n += 1
+  print("{n}")
+  print("{PAIRS[0].0}{PAIRS[1].1} {PAIRS.len} {LISTS[0].len} {LISTS[1][0]} {"-".join(NAMES)}")
+  print("{mixed("x")} {mixed("y")} {mixed("z")}")
+  var each = [0] * 64
+  par for i in 0..64: each[i] = total(PAIRS) + LISTS[i % 2].len
+  var t = 0
+  for x in each: t += x
+  print("{t}")

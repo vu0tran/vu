@@ -1,0 +1,61 @@
+# Channels and shared maps are freed with their last handle: local, passed on, in a struct, a list, a task,
+# a closure, given back, sent through another channel.
+type Pool:
+  name: Str
+  jobs: Chan[Int]
+fn make(n: Int) -> Chan[Int]:
+  let c: Chan[Int] = chan(n)
+  return c
+fn fill(own c: Chan[Int], n: Int):
+  for i in 0..n: c.send(i)
+  c.close()
+fn sum(c: Chan[Int]) -> Int:
+  var t = 0
+  while true:
+    let x = c.recv() else -1
+    if x < 0: return t
+    t += x
+fn count(own m: SharedMap[{Int: Int}], own done: Chan[Int], i: Int):
+  m.add(i % 5, i % 5)
+  done.send(i)
+fn answer(own to: Chan[Chan[Int]]):
+  let c: Chan[Int] = chan(2)
+  c.send(7)
+  to.send(c.share())
+  c.send(8)
+  c.close()
+fn main() throws:
+  var total = 0
+  for r in 0..100:
+    let c = make(4)
+    spawn fill(c, 10)
+    total += sum(c)
+    let p = Pool("p{r}", chan(3))
+    fill(p.jobs.share(), 3)
+    total += sum(p.jobs) + p.name.len
+    let many = [make(1), make(2), make(3)]
+    for i in 0..3: many[i].send(i + r)
+    for i in 0..3: total += many[i].recv()?
+    let m: SharedMap[{Int: Int}] = shared_map()
+    let done: Chan[Int] = chan(8)
+    for i in 0..10: spawn count(m, done, i)
+    for i in 0..10: total += done.recv()?
+    total += m.get(3, 0) + m.len()
+    let back: Chan[Chan[Int]] = chan(1)
+    spawn answer(back)
+    let got = back.recv()?
+    total += sum(got)
+    let q: SharedMap[{Int: Int}] = shared_map()
+    q.add(r, 2)
+    let f = own fn(x: Int) => q.get(x, 0) + x
+    total += f(r)
+    # (what nobody took goes with the channel)
+    let rest: Chan[Str] = chan(4)
+    for i in 0..3: rest.send("left {i} in {r}")
+    total += (rest.recv() else "").len
+    let lists: Chan[[Str]] = chan(3)
+    lists.send(["a{r}", "b"])
+    lists.send([])
+    let pools: Chan[Pool] = chan(1)
+    pools.send(Pool("in{r}", make(2)))
+  print("{total}")

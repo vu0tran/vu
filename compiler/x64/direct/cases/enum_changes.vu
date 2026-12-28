@@ -1,0 +1,59 @@
+# match var on a value with one owner changes it where it is, and what it held before goes. A value of
+# numbers and plain structs is a copy wherever it's stored: nobody frees it for the others.
+type Shape:
+  Text(s: Str, n: Int)
+  Rows(xs: [[Int]])
+  Bare
+type Plain:
+  At(p: Pos)
+  Num(v: Int)
+  No
+type Pos:
+  x, y: Int
+type Both:
+  a: Shape
+  b: Plain
+fn change(var s: Shape, i: Int):
+  match var s:
+    Text(t, n):
+      t = "changed{i}" + t
+      n += 1
+    Rows(xs):
+      xs.push([i, i + 1])
+      xs[0] = [i]
+    Bare: print("bare")
+fn say(s: Shape) -> Str:
+  match s:
+    Text(t, n): return "{t}{n}"
+    Rows(xs): return "|".join([",".join(["{v}" for v in x]) for x in xs])
+    Bare: return "-"
+fn plain(p: Plain) -> Int:
+  match p:
+    At(q): return q.x * 10 + q.y
+    Num(v): return v
+    No: return 0
+fn same(p: Plain) -> Plain: return p
+fn main():
+  var a = Text("t", 0)
+  var b = Rows([[1], [2]])
+  for i in 0..5:
+    change(&a, i)
+    change(&b, i)
+  print(say(a) + say(b))
+  change(&b, 9)
+  swap(&a, &b)
+  print(say(a) + say(b))
+  var p = At(Pos(1, 2))
+  let q = p
+  match var p:
+    At(o): o.x = 7
+    Num(v): v = 1
+    No: print("no")
+  print("{plain(p)} {plain(q)} {plain(same(q))}")
+  var w = [Both(Text("w{i}", i), At(Pos(i, i))) for i in 0..4]
+  for var x in w:
+    change(&x.a, 3)
+    x.b = Num(5 if x.a == Text("changed3w1", 2) else 6)
+  var r = ""
+  for x in w: r += say(x.a) + "{plain(x.b)} "
+  print(r)

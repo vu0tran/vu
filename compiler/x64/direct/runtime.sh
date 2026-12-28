@@ -35,6 +35,15 @@ static void vu_par_guard(const vu_str *what, int64_t line) {
                      what->data[what->len - 1] == 'h' ? "called" : "used");
     vu_panic(line, m, n);
 }
+/* What's still in a channel, taken out by whoever has its last handle: one value (its address), false when
+   there's none, or when somebody else has the channel too. */
+static bool vu_chan_left(vu_chan *c, int64_t *out) {
+    if (__atomic_load_n(&c->refs, __ATOMIC_ACQUIRE) > 1 || c->len == 0 || c->esz != 8) return false;
+    memcpy(out, c->buf + (size_t)vu_chan_at(c, 0) * 8, 8);
+    c->head = vu_chan_at(c, 1);
+    c->len--;
+    return true;
+}
 static void vu_word_cat_float(vu_str *s, const double *p) { vu_str_cat_float(s, *p); }
 #if defined(__linux__)
 /* A program without tasks and par loops: main gets its big stack without a second thread, as in C builds of one

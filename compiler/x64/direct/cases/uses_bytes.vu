@@ -1,0 +1,39 @@
+# bytes(), .chars() and .codes(): looped over, asked for their length, kept, given to a call, moved into a list, and returned.
+type H:
+  cs: [Str]
+  ns: [Int]
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+fn made(s: Str) -> [Str]: return s.chars()
+fn turn(i: Int) -> Int:
+  if i > 9000: return turn(i - 1)
+  let s = "ab\né{i}"
+  var n = 0
+  for c in bytes("abc{i}"): n += int(c)
+  for c in s.chars(): n += c.len
+  for c in "x{i}".codes(): n += c
+  n += bytes(s).len + s.chars().len + s.codes().len + total(s.codes())
+  n += int(bytes(s)[1]) + s.chars()[3].len + "y{i}".codes()[0]
+  let cs = "k{i}".chars()
+  let first = cs[0] + cs[cs.len - 1]
+  var ns = s.codes()
+  ns.push(i)
+  var b = bytes(s)
+  b.push('z')
+  n += first.len + ns.len + str(b).len + str(bytes(s)).len + "-".join(s.chars()).len
+  var held: [[Str]] = []
+  held.push(s.chars())
+  held.push(made("q{i}"))
+  held[0] = "w{i}".chars()
+  let h = H("m{i}".chars(), s.codes())
+  n += held[0].len + held[1][0].len + h.cs.len + h.ns.len
+  for c in made("r{i}"): n += c.len
+  let kept = "t{i}".chars()[0]
+  let e = s.chars() if i % 2 == 0 else "u".chars()
+  return n + kept.len + e.len
+fn main():
+  var t = 0
+  for i in 0..2000: t += turn(i)
+  print("{t}")

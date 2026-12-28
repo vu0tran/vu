@@ -1,0 +1,62 @@
+# The texts calls fail with: named, kept, passed on, thrown away, of the program's own functions and of
+# the built-in ones; and what the built-in ones give when they go well.
+type Row:
+  name: Str
+  n: Int
+fn part(i: Int) -> Int throws:
+  if i % 3 == 1: fail "bad part {i}"
+  if i % 3 == 2: fail "always the same"
+  return i
+fn passed(i: Int) -> Int throws: return part(i)? + 1
+fn told(i: Int) -> Str:
+  match passed(i):
+    ok(n): return "{n}"
+    err(e): return e
+fn again(i: Int) -> Int throws:
+  match passed(i):
+    ok(n): return n
+    err(e): fail e
+fn more(i: Int) -> Int throws:
+  match again(i):
+    ok(n): return n
+    err(e): fail "again: " + e
+fn number(s: Str) -> Str:
+  match int(s):
+    ok(n): return "{n}"
+    err(e): return "[" + e + "]"
+fn main():
+  var all: [Str] = []
+  var n = 0
+  for i in 0..60:
+    all.push(told(i))
+    n += passed(i) else -1
+    n += int("{i}x") else 2
+    n += int("{i}") else 1000
+    n += int(float("{i}.5") else 0.0)
+    match more(i):
+      ok(x): n += x
+      err(e):
+        let twice = e + e
+        all.push(e)
+        all.push(twice)
+        n += e.len
+  print("{n} {all.len} {all[1]} {all[2]} {all[3]} {all[4]} {all[5]}")
+  print(number("12") + number("a") + number("99999999999999999999") + number(""))
+  var last = ""
+  for i in 0..4:
+    match part(i):
+      ok(_): last += "."
+      err(e): last = e
+  print(last)
+  match from_json("[{{\"name\": \"a\", \"n\": 1}}]", [Row]):
+    ok(rows): print(rows[0].name)
+    err(e): print(e)
+  match from_json("[{{\"name\": 5}}]", [Row]):
+    ok(rows): print(rows[0].name)
+    err(e): print(e)
+  let ch: Chan[Int] = chan(4)
+  for i in 0..4: ch.send(i)
+  ch.close()
+  var sum = 0
+  for i in 0..6: sum += ch.recv() else 100
+  print("{sum}")

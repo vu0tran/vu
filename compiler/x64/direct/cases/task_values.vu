@@ -1,0 +1,36 @@
+# What tasks are started with, by the hundred: texts, structs of numbers, lists that move in, enums; the
+# starter goes on using its own.
+type P:
+  x, y: Int
+type Job:
+  Add(ns: [Int])
+  Say(s: Str)
+  Num(p: P)
+  Stop
+fn work(own name: Str, own p: P, own xs: [Int], own job: Job, own out: Chan[Int]):
+  var n = name.len + p.x * p.y
+  for x in xs: n += x
+  match job:
+    Add(ns):
+      for x in ns: n += x
+    Say(s): n += s.len
+    Num(q): n += q.x - q.y
+    Stop: n += 1000
+  out.send(n)
+fn made(i: Int) -> Job:
+  if i % 4 == 0: return Add([i, 1])
+  if i % 4 == 1: return Say("say {i}")
+  if i % 4 == 2: return Num(P(i, 2))
+  return Stop
+fn main() throws:
+  let out: Chan[Int] = chan(64)
+  var total = 0
+  var texts = 0
+  for i in 0..300:
+    let name = "task {i}"
+    let p = P(i, 2)
+    texts += p.x
+    spawn work(name, p, [i, i + 1], made(i), out)
+    texts += name.len
+    total += out.recv()?
+  print("{total} {texts}")

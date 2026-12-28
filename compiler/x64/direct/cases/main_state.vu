@@ -1,0 +1,38 @@
+# Variables of main itself that get new values in its loops, and calls of the runtime that fail: nothing stays.
+type State:
+  n: Int
+  name: Str
+  seen: [Int]
+type Op:
+  Push(n: Int)
+  Stop
+fn step(s: State) -> State: return State(s.n + 1, "state {s.n}", [s.n, s.seen.len])
+fn turn(o: Op) -> Op:
+  match o:
+    Push(n): return Stop if n % 3 == 2 else Push(n + 1)
+    Stop: return Push(0)
+fn main():
+  var s = State(0, "none", [])
+  var o = Push(0)
+  var text = ""
+  var last: [Str] = []
+  var places: {Str: Int} = {}
+  var total = 0
+  let c: Chan[Int] = chan(2)
+  c.close()
+  for i in 0..300:
+    s = step(s)
+    o = turn(o)
+    text = "{i}" + s.name
+    last = [text, s.name]
+    places = {text: i}
+    total += s.seen.len + last.len + places.len + text.len
+    match o:
+      Push(n): total += n
+      Stop: total += 100
+    total += c.recv() else 3
+    match c.recv():
+      ok(x): total += x
+      err(e): total += e.len
+    total += (from_hex("zz{i}") else "none").len
+  print("{total} {s.n} {s.name} {text} {last[0]} {places.len}")

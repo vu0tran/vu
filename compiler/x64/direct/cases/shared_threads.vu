@@ -1,0 +1,19 @@
+# Handles counted by several tasks at once.
+type D:
+  xs: [Int]
+  s: Str
+fn total(d: Shared[D], i: Int) -> Int:
+  let e = d.share()
+  let all = [d.share(), e]
+  if i < 0: return total(d, i + 1)
+  return all[i % 2].value.xs[i % 3] + all.len + d.value.s.len
+fn main():
+  let d = share(D([1, 2, 3], "abc"))
+  var sums = [0] * 40000
+  for r in 0..3:
+    par for i in 0..sums.len: sums[i] = total(d, i)
+  var t = 0
+  for x in sums: t += x
+  let m = [d.share(), share(D([9], "z"))]
+  let c = copy(m)
+  print("{t} {d.value.s} {c[1].value.xs[0]}")

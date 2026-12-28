@@ -1,0 +1,66 @@
+# [x] * n into a field: each place has its own copy, and what was there goes
+type Row:
+  id, n: Int
+type Ev:
+  Zero
+  Num(v: Int)
+  At(r: Row, k: Int)
+type S:
+  v: Ev
+  vs: [Ev]
+  r: Row
+  rs: [Row]
+  t: Str
+  ts: [Str]
+  xs: [Int]
+  fs: [Float]
+  bs: [Bool]
+
+fn ev(k: Int) -> Ev:
+  if k % 3 == 0: return Zero
+  return Num(k) if k % 3 == 1 else At(Row(k, 1), k)
+fn mk(k: Int) -> S:
+  return S(ev(k), [ev(k + 1), ev(k + 2)], Row(k, 2), [Row(k, 3), Row(1, k)], "t{k}", ["u{k}", "v"], [k, 1], [0.5, 2.0], [true])
+fn show(v: Ev) -> Str:
+  match v:
+    Zero: return "z"
+    Num(x): return "n{x}"
+    At(r, k): return "a{r.id}:{r.n},{k}"
+
+fn all(b: S) -> Str:
+  var o = ""
+  for v in b.vs: o += show(v) + " "
+  for x in b.rs: o += "{x.id}:{x.n} "
+  for x in b.ts: o += x
+  for x in b.xs: o += " {x}"
+  for x in b.fs: o += " {x}"
+  for x in b.bs: o += " {x}"
+  return o
+
+fn main():
+  var h = 0
+  for k in 0..400:
+    var a = mk(k)
+    var b = mk(k + 5)
+    let n = k % 4
+    b.vs = [a.v] * n
+    b.rs = [a.r] * n
+    b.xs = [k] * n
+    b.fs = [1.5] * n
+    b.bs = [k % 2 == 0] * n
+    a.v = ev(k + 1)
+    a.r.n += 7
+    a.t += "?"
+    if n > 1:
+      b.rs[0].n += 9
+      b.ts[0] += "+"
+      b.vs[0] = ev(k + 2)
+    let o = all(b) + all(a) + show(a.v) + a.t
+    for i in 0..o.len: h = (h * 31 + int(o[i])) % 1000003
+    if k > 395: print(o)
+    b.vs = [ev(k)] * 2
+    b.rs = [Row(k, k)] * 3
+    b.vs[0] = Num(4)
+    b.rs[1].id = 8
+    h = (h * 7 + all(b).len) % 1000003
+  print("{h}")

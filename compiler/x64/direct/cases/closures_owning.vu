@@ -1,0 +1,66 @@
+# Functions that own what they use: returned, stored, replaced, moved, called, and freed with their holder.
+type P:
+  x, y: Int
+type Rule:
+  name: Str
+  test: fn(Int) -> Bool
+  say: fn(Str) -> Str
+type Kind:
+  Calls(f: fn(Int) -> Int)
+  Fixed(n: Int)
+fn above(n: Int, own word: Str, own xs: [Int]) -> fn(Int) -> Bool:
+  return own fn(x: Int) => x + word.len > n + xs.len
+fn hello(own a: Str) -> fn(Str) -> Str: return own fn(b: Str) => a + b + a
+fn echo(s: Str) -> Str: return s + ""
+fn odd(x: Int) -> Bool: return x % 2 == 1
+fn both(own f: fn(Int) -> Int, own g: fn(Int) -> Int) -> fn(Int) -> Int: return own fn(x: Int) => f(g(x))
+fn use_it(f: fn(Int) -> Int, n: Int) -> Int: return f(n) + f(n + 1)
+fn use_up(own f: fn(Int) -> Int) -> Int: return f(3)
+fn main():
+  var n = 0
+  var s = ""
+  for i in 0..200:
+    let word = "w{i % 7}"
+    let p = P(i, 1)
+    let f = own fn(x: Int) => x + p.x + word.len
+    n += f(1) + use_it(f, i)
+    n += use_up(own fn(x: Int) => x * i)
+    let g = both(f, own fn(x: Int) => x * 2 + word.len)
+    n += use_it(g, 2) + word.len + p.y
+    let t = above(5, "abc{i}", [1, 2])
+    if t(i): n += 1
+    let h = hello("h{i}")
+    if i % 50 == 0: s += h("-") + " "
+  print("{n} {s}")
+  var rules: [Rule] = []
+  for i in 0..6:
+    rules.push(Rule("r{i}", above(i, "ab", []), hello("{i}")))
+    rules.push(Rule("s{i}", odd, echo))
+    rules.push(Rule("t{i}", fn(x) => x > 3, fn(x) => x + "!"))
+  rules[0].test = odd
+  rules[1].say = hello("new")
+  rules[2] = Rule("two", above(1, "", [4]), echo)
+  rules.truncate(15)
+  s = ""
+  n = 0
+  for r in rules:
+    for x in 0..5:
+      if r.test(x): n += 1
+    s += r.say(r.name) + " "
+  print("{n} {s}")
+  var named: {Str: fn(Str) -> Str} = {}
+  for i in 0..12: named["k{i % 5}"] = hello("m{i}")
+  named["k0"] = echo
+  s = ""
+  for k, f in named: s += f(k) + " "
+  print(s)
+  var ks: [Kind] = []
+  for i in 0..5:
+    let times = i
+    ks.push(Calls(own fn(x: Int) => x * times) if i % 2 == 0 else Fixed(i))
+  n = 0
+  for k in ks:
+    match k:
+      Calls(f): n += f(10)
+      Fixed(m): n += m
+  print("{n}")

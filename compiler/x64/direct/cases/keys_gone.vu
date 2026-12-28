@@ -1,0 +1,25 @@
+# A key written twice in a map, keys taken out of small and large maps, and repeated lists.
+fn t(i: Int) -> [Str]: return ["a{i}", "b"]
+fn m1(i: Int) -> Int:
+  if i > 900: return m1(i - 1)
+  let m = {7: t(i), i: t(2), 9: ["x"]}
+  return m.len + m[i].len
+fn m2(i: Int) -> Int:
+  if i > 900: return m2(i - 1)
+  let k = "k{i}"
+  var m = {k: "v{i}", "k3": "w{i}", "k3": "{i}x", "z": k + "y"}
+  m.remove("k3")
+  m.remove("k{i}")
+  m["k3"] = "n"
+  for j in 0..20: m["q{j}"] = "{j}"
+  for j in 0..20:
+    if j % 3 != 0: m.remove("q{j}")
+  m["q1"] = "back"
+  return m.len + m["q1"].len
+fn m3(i: Int) -> Int:
+  if i > 900: return m3(i - 1)
+  return ([i] * 4).len + ([1.5] * i).len
+fn main():
+  var n = 0
+  for i in 0..50: n += m1(i) + m2(i) + m3(i)
+  print("{n}")
