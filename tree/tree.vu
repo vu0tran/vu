@@ -1,0 +1,261 @@
+# tree: git worktrees that are ready at once and take no space until something in them changes.
+import cli
+import path
+import sys
+import repo
+import rules
+import make
+import ready
+import finished
+import slim
+import overview
+
+const HELP = """
+  tree: git worktrees that are ready at once and take next to no space.
+
+    tree new NAME        a new worktree ../PROJECT-NAME on a new branch NAME, with everything
+                         that was built or installed here, sharing its blocks
+    tree list            all worktrees: branch, unsaved work, what runs there, size
+    tree done NAME       what ending a worktree would remove, or why it must stay; --yes does it
+    tree slim NAME...    space to win: equal files that could share blocks, and what builds left
+                         in finished folders; --yes does it
+    tree ready           for very many files: prepares the next clone beforehand
+
+    tree COMMAND --help  says more about one of them
+
+  No file is needed for any of it. A project may have a .treeconfig with lines like
+    leave PATH    don't bring it         bring PATH    bring it, though it looks like a secret
+    share PATH    a link, no clone       paths PATH    texts in it name this folder: rewrite them
+    output PATH   made by builds: may go when a worktree is finished
+  """
+
+fn main(ffi: Ffi, fs: Fs, os: Os):
+  sys.own_git(ffi)
+  let argv = args()
+  let command = argv[1] if argv.len > 1 else "help"
+  var rest = ["tree " + command]
+  for i in 2..max(argv.len, 2): rest.push(argv[i] + "")
+  match run(ffi, fs, os, command, rest):
+    ok(code): exit(code)
+    err(e):
+      eprint("tree: " + e)
+      exit(1)
+
+fn run(ffi: Ffi, fs: Fs, os: Os, command: Str, rest: [Str]) -> Int throws:
+  match command:
+    "new": return new(ffi, fs, os, rest)?
+    "list", "ls": return list(ffi, fs, os, rest)?
+    "done": return done(ffi, fs, os, rest)?
+    "slim": return trim(ffi, fs, os, rest)?
+    "ready": return prepare(ffi, fs, os, rest)?
+    "help", "--help", "-h":
+      print(HELP)
+      return 0
+    _: fail "there is no command {command} (tree help)"
+
+fn parsed(p: cli.Parser, rest: [Str]) -> cli.Args throws:
+  let a = cli.parse(p, rest)?
+  if a.help:
+    print(cli.usage(p))
+    exit(0)
+  return a
+
+fn seconds_of(a: cli.Args) -> Float throws:
+  let s = float(cli.get(a, "seconds")) else fail "--seconds needs a number"
+  return s
+
+fn new(ffi: Ffi, fs: Fs, os: Os, rest: [Str]) -> Int throws:
+  var p = cli.parser("tree new", "Makes a worktree with everything the source folder has built and installed. Writes its path.")
+  cli.positional(&p, "name", "its name, and its branch's")
+  cli.option(&p, "from", "f", "", "the commit or branch to start from (the source's commit)")
+  cli.option(&p, "like", "l", "", "the worktree to clone (the one you are in)")
+  cli.option(&p, "at", "", "", "where to put it (beside the main folder)")
+  cli.flag(&p, "detach", "d", "no branch")
+  cli.flag(&p, "secrets", "s", "bring files that may hold secrets, such as .env")
+  cli.flag(&p, "copy", "", "on a disk that can't share blocks: make whole copies")
+  cli.flag(&p, "plain", "", "don't take the prepared clone")
+  cli.flag(&p, "quiet", "q", "write nothing but the path")
+  cli.flag(&p, "time", "", "say how long each step took")
+  let start = os.clock()
+  let a = parsed(p, rest)?
+  let r = repo.open(ffi, ".")?
+  let had = sys.there(ffi, ready.place_of(r))
+  let w = make.Want(cli.get(a, "name"), cli.get(a, "from"), cli.get(a, "like"), cli.get(a, "at"), cli.has(a, "detach"), cli.has(a, "secrets"), cli.has(a, "copy"), cli.has(a, "plain"), cli.has(a, "quiet"), cli.has(a, "time"))
+  if w.name.strip() == "": fail "a name is needed"
+  let m = make.new(ffi, fs, os, r, w)?
+  let next = not w.plainly and ready.due(ffi, fs, r, m.source, m.files, had)
+  if next: again(ffi, os, m.source)
+  if not w.quiet: make.report(m, os.clock() - start, next)
+  print(m.at)
+  return 0
+
+# The next one is prepared by a process of its own, which ends when it is there. All of it must let go of our output,
+# the shell in between too: whoever reads that would wait for the clone.
+fn again(ffi: Ffi, os: Os, source: Str):
+  let me = args()[0]
+  let program = sys.real_path(ffi, me) if "/" in me else me + ""
+  sys.ask_run(ffi, ["sh", "-c", "(cd \"$1\" && exec nohup nice -n 10 \"$0\" ready --quiet) >/dev/null 2>&1 </dev/null &", program, source])
+
+fn prepare(ffi: Ffi, fs: Fs, os: Os, rest: [Str]) -> Int throws:
+  var p = cli.parser("tree ready", "Prepares a clone of this folder beforehand: the next tree new only has to move it and fetch what changed. After that, and always from {ready.MANY} files on, the next one is prepared by itself.")
+  cli.flag(&p, "off", "", "remove it, and never prepare one by itself")
+  cli.flag(&p, "quiet", "q", "write nothing")
+  let a = parsed(p, rest)?
+  let r = repo.open(ffi, ".")?
+  let final = ready.place_of(r)
+  if cli.has(a, "off"):
+    fs.write(ready.never(r), "tree ready --off was asked for\n")?
+    if sys.there(ffi, final): sys.remove_all(ffi, final)?
+    if not cli.has(a, "quiet"): print("no clone is prepared any more")
+    return 0
+  let start = os.clock()
+  if r.here == "": fail "tree ready is for a folder with files: go to one"
+  let source = r.here
+  # (quiet: tree new started it)
+  let asked = not cli.has(a, "quiet")
+  if asked: sys.sweep(ffi, ready.never(r))
+  if ready.makers(ffi, r)? > 0 and not asked: return 0
+  var s = make.study(ffi, fs, r, source, false, [])?
+  let at = ready.prepare(ffi, fs, r, source, s.config, copy(s.plan), s.tracked, make.now_ns(os))?
+  if sys.there(ffi, ready.never(r)): sys.sweep(ffi, at)      # --off came meanwhile
+  let d = os.clock() - start
+  if asked: print("{at}: prepared in {d:.1} s")
+  return 0
+
+fn list(ffi: Ffi, fs: Fs, os: Os, rest: [Str]) -> Int throws:
+  var p = cli.parser("tree list", "Shows all worktrees.")
+  cli.rest(&p, "names", "only these")
+  cli.flag(&p, "size", "s", "measure what each folder holds for itself (looks at every file)")
+  cli.option(&p, "seconds", "", "5", "how long to measure one folder at most")
+  cli.flag(&p, "md", "", "as a Markdown table")
+  let a = parsed(p, rest)?
+  let r = repo.open(ffi, ".")?
+  var only: [Int] = []
+  for n in cli.all(a, "names"): only.push(repo.find(ffi, r, n)?)
+  if only.len == 0: only = [i for i in 0..r.trees.len]
+  let main = repo.trunk(ffi, r)
+  let seconds = seconds_of(a)?
+  let rows = overview.rows(ffi, os, r, only, main, cli.has(a, "size"), seconds)?
+  write(overview.table(rows, cli.has(a, "md")))
+  let spare = ready.place_of(r)
+  if sys.there(ffi, spare): print("\na prepared clone: {spare}")
+  var left: [Str] = []
+  for x in overview.leftovers(ffi, r):
+    if not overview.set_aside(x): left.push(x + "")
+    else:
+      let name = path.base(x)
+      let i = name.find("-gone-") + 6
+      let back = path.join(path.dir(x), name[i..])
+      print("\nset aside by a tree done that was cut off, and maybe still with work in it: {x}\n  to have it back: mv \"{x}\" \"{back}\" && git -C \"{back}\" worktree repair")
+  if left.len > 0: print("\nleft by a tree that was cut off, nobody's work: {", ".join(left)}")
+  return 0
+
+fn done(ffi: Ffi, fs: Fs, os: Os, rest: [Str]) -> Int throws:
+  var p = cli.parser("tree done", "Ends a worktree. Without --yes it only says what would go. The branch always stays.")
+  cli.positional(&p, "name", "the worktree: its folder, name or branch")
+  cli.flag(&p, "yes", "y", "do it")
+  cli.option(&p, "drop", "", "", "an ignored or untracked path that may go too (may be repeated)")
+  cli.flag(&p, "unmerged", "", "though its commits are only in its own branch")
+  cli.option(&p, "seconds", "", "120", "how long to look through it at most")
+  let a = parsed(p, rest)?
+  let r = repo.open(ffi, ".")?
+  let i = repo.find(ffi, r, cli.get(a, "name"))?
+  let at = r.trees[i].at
+  if finished.unfinished(ffi, r.trees[i]):
+    if not cli.has(a, "yes"):
+      print("{at} was never finished, and nobody's work is in it. --yes removes it.")
+      return 0
+    finished.clean_unfinished(ffi, r, r.trees[i])?
+    print("removed what was left of {at}")
+    return 0
+  var drops: [Str] = []
+  for d in cli.all(a, "drop"):
+    if d != "": drops.push(path.clean(d))
+  let seconds = seconds_of(a)?
+  let ask = finished.Ask(drops, cli.has(a, "unmerged"), true, seconds)
+  let f = finished.judge(ffi, fs, r, r.trees[i], at, ask, sys.uses(ffi, true))
+  if f.reasons.len > 0:
+    print("{at} stays:")
+    for x in f.reasons: print("  - " + x)
+    return 1
+  print("{at}: {sys.count_text(f.files)} files, {sys.bytes_text(f.own)} that only it holds")
+  for o in f.outputs:
+    if o.own >= 1000000: print("  {sys.bytes_text(o.own):>8}  {o.at}")
+  for n in f.notes: print("  " + n)
+  if r.trees[i].branch != "": print("  the branch {r.trees[i].branch} stays")
+  if not cli.has(a, "yes"):
+    print("Nothing was done. --yes removes the folder for good.")
+    return 0
+  finished.remove(ffi, fs, os, r, f, ask)?
+  print("removed {at}")
+  return 0
+
+fn trim(ffi: Ffi, fs: Fs, os: Os, rest: [Str]) -> Int throws:
+  var p = cli.parser("tree slim", "Shows what space can be won in worktrees. Without --yes it changes nothing. Equal files keep their contents, names and times and only share blocks; built files go only in finished folders.")
+  cli.rest(&p, "names", "the worktrees to look at (equal files are looked for among them)")
+  cli.flag(&p, "all", "", "all of them")
+  cli.flag(&p, "equal", "e", "only equal files")
+  cli.flag(&p, "built", "b", "only what builds left in finished folders")
+  cli.flag(&p, "yes", "y", "do it")
+  cli.option(&p, "least", "", "256", "the smallest file to compare, in KB")
+  cli.option(&p, "seconds", "", "60", "how long to look through one folder at most")
+  let a = parsed(p, rest)?
+  let r = repo.open(ffi, ".")?
+  var only: [Int] = []
+  for n in cli.all(a, "names"): only.push(repo.find(ffi, r, n)?)
+  if cli.has(a, "all"): only = [i for i in 0..r.trees.len if not r.trees[i].gone and not r.trees[i].bare]
+  if only.len == 0: fail "which worktrees? Give their names, or --all"
+  let yes = cli.has(a, "yes")
+  let seconds = seconds_of(a)?
+  let uses = sys.uses(ffi, true)
+  if not cli.has(a, "equal"): built(ffi, fs, r, only, uses, yes, seconds)?
+  if not cli.has(a, "built"):
+    let least = int(cli.get(a, "least")) else fail "--least needs a number"
+    alike(ffi, r, only, uses, yes, max(least, 1) * 1000, seconds)?
+  if not yes: print("Nothing was changed. --yes does it.")
+  return 0
+
+fn built(ffi: Ffi, fs: Fs, r: repo.Repo, only: [Int], uses: [sys.Use], yes: Bool, seconds: Float) throws:
+  var total = 0
+  for i in only:
+    if i == 0: continue
+    let at = r.trees[i].at
+    let ask = finished.Ask([], false, true, seconds)
+    let f = finished.judge(ffi, fs, r, r.trees[i], at, ask, uses)
+    if f.reasons.len > 0:
+      print("{path.base(at)}: not finished ({f.reasons[0]})")
+      continue
+    print("{path.base(at)}: finished, {sys.bytes_text(f.own)} of its own")
+    # Looked at once more right before something goes: the first look may be minutes old by now.
+    if yes:
+      let again = finished.judge(ffi, fs, r, r.trees[i], at, ask, sys.uses(ffi, true))
+      if again.reasons.len > 0:
+        print("  something changed just now, so it stays: {again.reasons[0]}")
+        continue
+    for o in f.outputs:
+      if o.own < 1000000: continue
+      total += o.own
+      print("  {sys.bytes_text(o.own):>8}  {o.at}")
+      if yes:
+        # Out of the way in one step, so that no build finds half of it.
+        let aside = path.join(path.dir(at), ".tree-{sys.own_pid(ffi)}-gone")
+        sys.move_path(ffi, path.join(at, o.at), aside)?
+        sys.remove_all(ffi, aside)?
+  print("built files in finished folders: {sys.bytes_text(total)}{" removed" if yes else ""}")
+
+fn alike(ffi: Ffi, r: repo.Repo, only: [Int], uses: [sys.Use], yes: Bool, least: Int, seconds: Float) throws:
+  var folders: [Str] = []
+  var busy: Set[Str] = {}
+  for i in only:
+    folders.push(r.trees[i].at + "")
+    for u in uses:
+      if sys.inside(u.at, r.trees[i].at): busy.add(r.trees[i].at)
+  let f = slim.equal(ffi, folders, busy, least, seconds)?
+  for k, x in f.pairs:
+    if k == 12: print("  and {f.pairs.len - 12} more")
+    if k < 12: print("  {sys.bytes_text(x.own):>8}  {x.other}\n            = {x.keep}")
+  print("equal files that don't share blocks yet: {sys.count_text(f.pairs.len)}, {sys.bytes_text(f.bytes)}")
+  if busy.len > 0: print("  ({busy.len} folders are in use: nothing is exchanged in them)")
+  if yes:
+    let (n, got) = slim.apply(ffi, f.pairs)
+    print("  {sys.count_text(n)} of them share blocks now: {sys.bytes_text(got)} less")

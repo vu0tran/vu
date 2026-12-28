@@ -1,0 +1,290 @@
+# The contents of a new worktree: clones of the source folder's, made to stand on their own.
+import path
+import sys
+import rules
+
+# A folder with texts that name the source folder.
+type Bound:
+  at: Str
+  kind: Str           # "venv", "build" or "paths"
+
+type Found:
+  bound: [Bound]
+  links: [Str]        # links with the whole path of something in the source
+  left: [rules.Left]  # taken out again
+  named: [Str]        # files in bound folders that name the source
+
+type Body:
+  at: Str
+  since: Int          # when the cloning began, by the clock files get their times from (ns)
+  found: Found
+
+const NO_SHARING = "can't share blocks here"
+const FULL = "the disk is full"
+
+fn clone_error(ffi: Ffi, src: Str, dst: Str) -> Str:
+  match sys.clone_path(ffi, src, dst):
+    ok: return ""
+    err(e): return e + ""
+
+# Clones what the plan wants of one entry of the source; a folder in one piece where the plan allows it.
+fn place(ffi: Ffi, source: Str, body: Str, at: Str, kind: Byte, var p: rules.Plan) throws:
+  let src = path.join(source, at)
+  let dst = path.join(body, at)
+  let want = rules.wanted(p, at)
+  if kind == 'd' and at in p.through:
+    if not want and at not in p.toward: return
+    sys.folder_like(ffi, src, dst)?
+    place_inside(ffi, source, body, at, &p)?
+    return
+  if not want or kind == 'o': return
+  let e = clone_error(ffi, src, dst)
+  if e == "": return
+  if e.endswith(NO_SHARING) or e.endswith(FULL): fail e
+  if not sys.there(ffi, src): return                         # gone meanwhile: a build is running there
+  sys.sweep(ffi, dst)
+  if kind != 'd':
+    p.left.push(rules.Left(at + "", "unreadable"))
+    return
+  # Something in the folder can't be cloned: the rest of it still can.
+  sys.folder_like(ffi, src, dst)?
+  place_inside(ffi, source, body, at, &p)?
+
+fn place_inside(ffi: Ffi, source: Str, body: Str, at: Str, var p: rules.Plan) throws:
+  let names = sys.names_in(ffi, path.join(source, at)) else ""
+  if names == "" and sys.kind(ffi, path.join(source, at)) == "d" and not readable(ffi, path.join(source, at)):
+    p.left.push(rules.Left(at + "", "unreadable"))
+  for n in sys.unlist(names):
+    if at == "" and n[1..] == ".git": continue
+    place(ffi, source, body, path.join(at, n[1..]) if at != "" else n[1..], n[0], &p)?
+
+fn readable(ffi: Ffi, at: Str) -> Bool:
+  match sys.names_in(ffi, at):
+    ok(_): return true
+    err(_): return false
+
+fn under_any(p: Str, tops: [Str]) -> Bool:
+  for t in tops:
+    if sys.inside(p, t): return true
+  return false
+
+# What the clone shows only once it is there: checkouts inside it that belong to others, sockets, secrets in
+# ignored folders, texts and links that lead back to the source, files that were being written.
+fn look(ffi: Ffi, source: Str, body: Str, roots: [Str], tracked: Set[Str], c: rules.Config, secrets: Bool, since: Int, var found: Found) -> Int throws:
+  var files = 0
+  var gone: [Str] = []
+  var recent: [Str] = []
+  var asked = [".git", "pyvenv.cfg", "CMakeCache.txt", "config.status", "build.ninja", "meson-private"]
+  for x in rules.secret_asks(): asked.push(x)
+  for root in roots:
+    let w = sys.walk(ffi, path.join(body, root) if root != "" else body, sys.Look(asked: copy(asked), since: since - 2 * sys.SECOND, by_mtime: true))
+    files += w.files
+    for e in w.seen:
+      let at = e.at if root == "" else root if e.at == "" else root + "/" + e.at
+      if under_any(at, gone): continue
+      let name = path.base(at)
+      let up = path.dir(at)
+      if e.kind == 'o':
+        sys.remove_all(ffi, path.join(body, at))?
+      elif name == ".git" and e.kind == 'f' and up != "":
+        # Its .git file names a place in the other repository: used from here, git would change the original's index.
+        drop(ffi, body, up, "a checkout of another repository", &gone, &found)?
+      elif name == "meson-private" and e.kind == 'd' and up != "":
+        drop(ffi, body, up, "a meson build folder can't be moved", &gone, &found)?
+      elif at in tracked: continue
+      elif e.kind == 'd' and rules.secret(name) and holds_tracked(at, tracked): continue
+      elif e.asked and rules.secret(name) and not secrets and not rules.in_packages(at) and not under_any(at, c.bring):
+        drop(ffi, body, at, rules.SECRET, &gone, &found)?
+      elif e.asked and name == "pyvenv.cfg": found.bound.push(Bound(up + "", "venv"))
+      elif e.asked and e.kind == 'f' and (name == "CMakeCache.txt" or name == "config.status" or name == "build.ninja"):
+        var known = false
+        for b in found.bound:
+          if sys.inside(up, b.at): known = true
+        if not known: found.bound.push(Bound(up + "", "build"))
+      elif e.kind == 'l':
+        let to = sys.link_target(ffi, path.join(body, at))
+        if sys.inside(to, source) or sys.inside(to, short(source)): found.links.push(at + "")
+      elif e.fresh and e.kind == 'f': recent.push(at + "")
+  if recent.len > 0: half_written(ffi, source, body, recent, &found)?
+  return files
+
+fn holds_tracked(at: Str, tracked: Set[Str]) -> Bool:
+  for x in tracked:
+    if x.startswith(at + "/"): return true
+  return false
+
+fn drop(ffi: Ffi, body: Str, at: Str, why: Str, var gone: [Str], var found: Found) throws:
+  sys.remove_all(ffi, path.join(body, at))?
+  gone.push(at + "")
+  found.left.push(rules.Left(at + "", why + ""))
+
+# A build that ran in the source while it was cloned may have left half a file here with a time that says it is
+# finished. Without the file it is made again.
+fn half_written(ffi: Ffi, source: Str, body: Str, recent: [Str], var found: Found) throws:
+  let a = sys.stats(ffi, source, recent)
+  let b = sys.stats(ffi, body, recent)
+  var writing: Set[Str] = {}
+  for u in sys.uses(ffi, true):
+    if u.how == 'w' and u.at.startswith(source + "/"): writing.add(u.at[source.len + 1..])
+  for k, at in recent:
+    let i = k * sys.STATS
+    if b[i] == 0: continue
+    var same = a[i] != 0 and a[i + sys.SIZE] == b[i + sys.SIZE] and a[i + sys.MTIME] == b[i + sys.MTIME]
+    # Some disks keep whole seconds only.
+    if a[i + sys.MTIME + 1] != b[i + sys.MTIME + 1] and b[i + sys.MTIME + 1] != 0: same = false
+    if same and at not in writing: continue
+    sys.remove_all(ffi, path.join(body, at))?
+    found.left.push(rules.Left(at + "", "was being written"))
+
+# macOS has /tmp, /var and /etc in /private; programs write either.
+fn short(p: Str) -> Str:
+  return p[8..] if p.startswith("/private/") else p + ""
+
+fn name_byte(b: Byte) -> Bool:
+  return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' or b == '-' or b == '.' or b >= 128
+
+# text with the folder `old` called `new`. /x/app doesn't mean /x/app2, nor /y/x/app.
+fn renamed(text: Str, old: Str, new: Str) -> Str:
+  var out = ""
+  var p = 0
+  while true:
+    let i = text.find(old, p)
+    if i < 0: break
+    let q = i + old.len
+    let ends = q == text.len or not name_byte(text[q])
+    # In -I/x/app the path begins after the I; in /y/x/app it began before.
+    var b = i
+    while b > 0 and name_byte(text[b - 1]): b -= 1
+    let starts = b == i or b == 0 or text[b - 1] != '/'
+    out += text[p..i]
+    out += new if ends and starts else old
+    p = q
+  if p == 0: return text + ""
+  return out + text[p..]
+
+fn plain(p: Str) -> Bool:
+  for i in 0..p.len:
+    let b = p[i]
+    if not (name_byte(b) or b == '/' or b == '+' or b == '@' or b == ','): return false
+  return true
+
+const BINARY = [".o", ".a", ".so", ".dylib", ".exe", ".obj", ".lib", ".dll", ".pch", ".gch", ".gcm", ".pcm", ".zip", ".gz", ".jar", ".png", ".jpg", ".whl"]
+
+fn inside_bound(at: Str, bound: [Bound]) -> Bool:
+  for b in bound:
+    if b.at == "" or sys.inside(at, b.at): return true
+  return false
+
+fn venv_text(at: Str) -> Bool:
+  let name = path.base(at)
+  return at.startswith("bin/") or at.startswith("Scripts/") or at == "pyvenv.cfg" or name.endswith(".pth") or name == "direct_url.json" or name.startswith("__editable__") or name.endswith(".egg-link")
+
+# Each folder once: a second pass could take the new name for the old one.
+fn bounds(c: rules.Config, found: Found) -> [Bound]:
+  var out: [Bound] = []
+  for b in found.bound:
+    if not inside_bound(b.at, out): out.push(copy(b))
+  for p in c.paths:
+    if not inside_bound(p, out): out.push(Bound(p + "", "paths"))
+  return out
+
+# The files at or below `root`, a part of the bound folder b, that are texts by their names and sizes.
+fn texts(ffi: Ffi, body: Str, root: Str, b: Bound, tracked: Set[Str]) -> [Str]:
+  var out: [Str] = []
+  let whole = path.join(body, root) if root != "" else body + ""
+  if not sys.there(ffi, whole): return out
+  let w = sys.walk(ffi, whole, sys.Look(since: 0))
+  for e in w.seen:
+    let at = root if e.at == "" else e.at if root == "" else root + "/" + e.at
+    if e.kind != 'f' or e.size > 32000000 or e.size == 0 or at in tracked or path.ext(at) in BINARY: continue
+    if b.kind == "venv":
+      let rest = at if b.at == "" else at[min(b.at.len + 1, at.len)..at.len]
+      if not venv_text(rest): continue
+    out.push(at)
+  return out
+
+fn is_text(s: Str) -> Bool:
+  return s[..min(s.len, 8000)].find("\0") < 0
+
+# Which of these files name the source folder. Builds have thousands of texts, so all cores read.
+fn naming(fs: Fs, body: Str, source: Str, files: [Str]) -> [Str]:
+  let other = short(source)
+  var hit = [false] * files.len
+  par for i in 0..files.len:
+    let text = fs.read(path.join(body, files[i])) else ""
+    hit[i] = (source in text or other in text) and is_text(text)
+  return [files[i] + "" for i in 0..files.len if hit[i]]
+
+# The same for all bound folders of a new clone.
+fn all_naming(ffi: Ffi, fs: Fs, source: Str, body: Str, tracked: Set[Str], c: rules.Config, found: Found) -> [Str]:
+  var files: [Str] = []
+  for b in bounds(c, found):
+    for x in texts(ffi, body, b.at, b, tracked): files.push(x + "")
+  return naming(fs, body, source, files)
+
+# And for one that was prepared (`old` was found then) and brought up to date: only the paths `again` are new in it.
+fn naming_now(ffi: Ffi, fs: Fs, source: Str, body: Str, tracked: Set[Str], c: rules.Config, old: Found, found: Found, again: [Str]) -> [Str]:
+  let before = bounds(c, old)
+  var files: Set[Str] = {}
+  for x in old.named: files.add(x)
+  for b in bounds(c, found):
+    var known = false
+    for o in before:
+      if o.at == b.at and o.kind == b.kind: known = true
+    if not known:
+      for x in texts(ffi, body, b.at, b, tracked): files.add(x)
+      continue
+    for a in again:
+      let root = a + "" if b.at == "" or sys.inside(a, b.at) else b.at + "" if sys.inside(b.at, a) else ""
+      if root == "" and b.at != "": continue
+      for x in texts(ffi, body, root, b, tracked): files.add(x)
+  var all: [Str] = []
+  for x in files: all.push(x + "")
+  return naming(fs, body, source, all)
+
+# Makes what names the source name the new folder. Returns what was done, a line for each folder.
+fn settle(ffi: Ffi, fs: Fs, source: Str, body: Str, final: Str, c: rules.Config, var found: Found) -> [Str] throws:
+  var done: [Str] = []
+  let names = copy(found.named)
+  for b in bounds(c, found):
+    let root = path.join(body, b.at) if b.at != "" else body + ""
+    if not sys.there(ffi, root): continue
+    if b.kind != "paths" and b.at != "" and not (plain(source) and plain(final)):
+      # Every tool writes a space or a quote its own way: made again is safer than guessed.
+      sys.remove_all(ffi, root)?
+      found.left.push(rules.Left(b.at + "", "names its folder, and one of the two has special characters"))
+      continue
+    var n = 0
+    let mine = [x + "" for x in names if b.at == "" or sys.inside(x, b.at)]
+    let s = sys.stats(ffi, body, mine)
+    for i, at in mine:
+      let file = path.join(body, at)
+      let text = fs.read(file) else continue
+      var new = renamed(text, source, final)
+      if short(source) != source: new = renamed(new, short(source), final)
+      if new == text: continue
+      fs.write(file, new)?
+      # Builds compare times: a rewritten file is no newer than it was. Python keeps compiled files by time and
+      # size, which may both stay the same: there the new time is wanted.
+      if b.kind != "venv": sys.set_time(ffi, file, s[i * sys.STATS + sys.MTIME] * sys.SECOND + s[i * sys.STATS + sys.MTIME + 1])?
+      n += 1
+    if n > 0: done.push("{b.at if b.at != "" else "."} ({n} files)")
+  var links = 0
+  for l in found.links:
+    let file = path.join(body, l)
+    let to = sys.link_target(ffi, file)
+    let old = source + "" if sys.inside(to, source) else short(source)
+    if not sys.inside(to, old): continue
+    let rest = to[old.len..]
+    # To something that didn't come along the link stays as it is: it still leads somewhere.
+    if rest != "" and not sys.there(ffi, body + rest): continue
+    sys.remove_all(ffi, file)?
+    sys.link_to(ffi, final + rest, file)?
+    links += 1
+  if links > 0: done.push("{links} links")
+  return done
+
+fn moved(ffi: Ffi, src: Str, dst: Str) -> Bool:
+  match sys.move_path(ffi, src, dst):
+    ok: return true
+    err(_): return false

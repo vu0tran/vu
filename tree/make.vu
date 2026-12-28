@@ -1,0 +1,379 @@
+# tree new
+import path
+import sys
+import index
+import repo
+import rules
+import body
+import ready
+
+type Want:
+  name: Str
+  start: Str          # the commit or branch to start from, "" for the source's
+  like: Str           # the folder to clone, "" for this one
+  at: Str             # where to put it, "" beside the main folder
+  detach, secrets, full, plainly, quiet, timed: Bool
+
+type Clock:
+  t0, last: Float
+  shown: Bool
+
+fn tick(os: Os, var c: Clock, what: Str):
+  let now = os.clock()
+  let d = now - c.last
+  if c.shown: eprint("  {d:.3} s  {what}")
+  c.last = now
+
+fn now_ns(os: Os) -> Int:
+  return int(os.time() * 1000000.0) * 1000
+
+# What a source folder holds, as git sees it.
+type Source:
+  at: Str
+  head: Str
+  fresh: Str          # an index of its commit that says nothing of files
+  old: Str            # its own index
+  written: Int        # when that was written
+  tracked: Set[Str]
+  config: rules.Config
+  plan: rules.Plan
+
+# `mine`: folders of this very call, in case they lie in the source.
+fn study(ffi: Ffi, fs: Fs, r: repo.Repo, at: Str, secrets: Bool, mine: [Str]) -> Source throws:
+  let c = rules.config(fs, at)?
+  let tmp = path.join(r.common, "tree-{sys.own_pid(ffi)}.index")
+  # Never --ignored: git then walks through every folder it doesn't know, though nothing of it is wanted. The two lists
+  # name such a folder once. What only the second names is ignored, or a folder with nothing but ignored files.
+  let said = sys.runs(ffi, [["git", "-C", at, "rev-parse", "-q", "--verify", "HEAD^{{commit}}"], ["git", "-C", at, "rev-parse", "--path-format=absolute", "--git-path", "index"], ["env", "GIT_INDEX_FILE=" + tmp, "git", "-C", at, "-c", "core.splitIndex=false", "-c", "index.version=2", "-c", "index.sparse=false", "read-tree", "HEAD"], ["git", "-C", at, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"], ["git", "-C", at, "ls-files", "-z", "--others", "--directory", "--no-empty-directory"]])
+  let head = said[0].text.strip()
+  if not said[0].ok or not said[2].ok or not said[3].ok or not said[4].ok:
+    sys.sweep(ffi, tmp)
+    if not said[0].ok: fail "{at} has no commit yet"
+    if not said[2].ok: fail "git read-tree: " + said[2].text
+    if not said[3].ok: fail said[3].text + ""
+    fail said[4].text + ""
+  let index_at = said[1].text.strip()
+  var status = said[3].text + ""
+  var unknown: Set[Str] = {}
+  for x in sys.unlist(status):
+    if x.startswith("?? "): unknown.add(x[3..])
+  for x in sys.unlist(said[4].text):
+    if x not in unknown: status += "!! " + x + "\0"
+  let fresh = fs.read(tmp)?
+  sys.sweep(ffi, tmp)
+  var old = ""
+  var written = 0
+  for _ in 0..5:
+    # The text and its time must belong together: somebody may be committing there.
+    written = sys.mtime_of(ffi, index_at)
+    old = fs.read(index_at) else ""
+    if sys.mtime_of(ffi, index_at) == written: break
+  let x = index.read(fresh, r.hash)?
+  var tracked: Set[Str] = {}
+  for e in x.entries: tracked.add(e.name)
+  let others = [t.at + "" for t in r.trees]
+  var p = rules.from_status(status, at, others, index.submodules(fresh, x), c, secrets)
+  for m in mine:
+    if sys.inside(m, at): rules.say(&p, m[at.len + 1..], false)
+  return Source(at + "", head, fresh, old, written, tracked, c, p)
+
+fn fine_so_far():
+  return
+
+type Made:
+  at: Str
+  branch: Str
+  commit: Str
+  brought: [Str]
+  left: [rules.Left]
+  settled: [Str]
+  kept, asked: Int
+  how: Str
+  source: Str
+  files: Int          # looked at in a new clone
+
+fn new(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want) -> Made throws:
+  var clock = Clock(os.clock(), os.clock(), w.timed)
+  let source = source_of(ffi, r, w)?
+  let branch = "" if w.detach else repo.branch_name(w.name)
+  let said = sys.runs(ffi, [["git", "-C", source, "log", "-1", "--no-show-signature", "--no-color", "--format=%H %h %s", (w.start if w.start != "" else "HEAD") + "^{{commit}}", "--"], ["git", "-C", source, "check-ref-format", "--branch", branch if branch != "" else "none"], ["git", "-C", source, "rev-parse", "-q", "--verify", "refs/heads/" + branch]])
+  let line = said[0].text.strip()
+  let space = line.find(" ")
+  if not said[0].ok or space < 40: fail "there is no commit called {w.start if w.start != "" else "HEAD"}"
+  let commit = line[..space]
+  let main = r.trees[0].at
+  let at = place_for(ffi, main, w)?
+  if not said[1].ok: fail "{branch} can't be the name of a branch"
+  let exists = branch != "" and said[2].ok
+  if exists and w.start != "": fail "the branch {branch} exists already: leave --from out to use it as it is, or take another name"
+  tick(os, &clock, "names")
+  let held = sys.hold(ffi, r.common)
+  match claim(ffi, source, at, branch, exists, commit):
+    ok(_): sys.let_go(ffi, held)
+    err(e):
+      sys.let_go(ffi, held)
+      fail e + scarce(ffi, main)
+  tick(os, &clock, "git worktree add")
+  let tmp = path.join(path.dir(at), ".tree-{sys.own_pid(ffi)}-" + path.base(at))
+  match build(ffi, fs, os, r, w, source, at, tmp, "" if exists else commit, &clock):
+    ok(m):
+      var out = m
+      out.branch = branch + ""
+      out.commit = sys.ask(ffi, at, ["log", "-1", "--no-show-signature", "--no-color", "--format=%h %s"]) if exists else line[space + 1..]
+      return out
+    err(e):
+      # Everything here was made a moment ago by this very call.
+      sys.sweep(ffi, tmp)
+      sys.sweep(ffi, tmp + ".claimed")
+      sys.sweep(ffi, at)
+      sys.ask(ffi, source, ["worktree", "unlock", at])
+      sys.ask(ffi, source, ["worktree", "remove", "--force", at])
+      if branch != "" and not exists: sys.ask(ffi, source, ["update-ref", "-d", "refs/heads/" + branch, commit])
+      fail e + " (nothing was left behind)"
+
+# The claim: from here on the folder and the branch are this call's own, or it has touched nothing. Two git worktree add
+# for one folder can both succeed, and the one that then gives up would take the other's folder away. So the folder is
+# made first, which only one can do, then the branch, only if there is none.
+fn claim(ffi: Ffi, source: Str, at: Str, branch: Str, exists: Bool, commit: Str) -> Bool throws:
+  sys.take_folder(ffi, at)?
+  if branch != "" and not exists:
+    match sys.git(ffi, source, ["update-ref", "--create-reflog", "-m", "branch: Created from {commit}", "refs/heads/" + branch, commit, ""]):
+      ok(_): fine_so_far()
+      err(e):
+        sys.leave_folder(ffi, at)
+        fail reason(e)
+  var add = ["worktree", "add", "--no-checkout", "--lock", "--reason", "tree: being made by {sys.own_pid(ffi)}"]
+  if branch == "": add.push("--detach")
+  add.push(at + "")
+  add.push(branch + "" if branch != "" else commit + "")
+  match sys.git(ffi, source, add):
+    ok(_): return true
+    err(e):
+      if branch != "" and not exists: sys.ask(ffi, source, ["branch", "-D", branch])   # (git refuses when a folder uses it)
+      sys.leave_folder(ffi, at)
+      fail reason(e)
+
+# Git doesn't always say that it was the disk.
+fn scarce(ffi: Ffi, at: Str) -> Str:
+  let n = sys.free_bytes(ffi, at)
+  return " (only {sys.bytes_text(n)} are free on this disk)" if n < 50000000 else ""
+
+# Of all that git said, the line that says why it failed.
+fn reason(said: Str) -> Str:
+  for start in ["fatal: ", "error: "]:
+    for line in said.split("\n"):
+      if line.startswith(start): return line[start.len..]
+  return sys.first_line(said)
+
+fn source_of(ffi: Ffi, r: repo.Repo, w: Want) -> Str throws:
+  if w.like != "":
+    let i = repo.find(ffi, r, w.like)?
+    if r.trees[i].bare or r.trees[i].gone: fail "{w.like} has no files to clone"
+    return r.trees[i].at + ""
+  if r.here != "": return r.here + ""
+  for t in r.trees:
+    if not t.bare and not t.gone: return t.at + ""
+  fail "this repository has no folder with files yet: git worktree add makes the first"
+
+fn place_for(ffi: Ffi, main: Str, w: Want) -> Str throws:
+  var at = path.join(path.dir(main), path.base(main).replace(".git", "") + "-" + repo.slug(w.name))
+  if w.at != "":
+    at = w.at + ""
+    if not path.is_abs(at): at = path.join(sys.real_path(ffi, "."), at)
+    at = path.clean(at)
+  let up = sys.real_path(ffi, path.dir(at))
+  if up == "": fail "{path.dir(at)} isn't there"
+  let final = path.join(up, path.base(at))
+  if sys.there(ffi, final): fail "{final} exists already"
+  return final
+
+fn build(ffi: Ffi, fs: Fs, os: Os, r: repo.Repo, w: Want, source: Str, at: Str, tmp: Str, commit: Str, var clock: Clock) -> Made throws:
+  let now = now_ns(os)
+  let s = study(ffi, fs, r, source, w.secrets, [at + "", tmp + "", tmp + ".claimed"])?
+  var plan = copy(s.plan)
+  tick(os, &clock, "looked at the source")
+  var found = body.Found([], [], [], [])
+  var how = ""
+  var files = 0
+  let spare = ready.place_of(r)
+  if not w.plainly and ready.is_for(fs, spare, source):
+    # Claimed by a rename: of two at once only one gets it.
+    let mine = tmp + ".claimed"
+    if body.moved(ffi, spare, mine):
+      if a = ready.about(fs, mine):
+        found = copy(a.found)
+        let fine = ready.refresh(ffi, fs, source, path.join(mine, "body"), a, s.config, &plan, s.tracked, now, &found) else false
+        if fine:
+          sys.move_path(ffi, path.join(mine, "body"), tmp)?
+          how = "prepared"
+          if w.secrets: bring_secrets(ffi, source, tmp, &plan, &found)?
+        else: found = body.Found([], [], [], [])
+      sys.sweep(ffi, mine)
+      tick(os, &clock, "took the prepared clone")
+  if how == "":
+    match clone_all(ffi, source, tmp, &plan):
+      ok(_): how = "cloned"
+      err(e):
+        sys.sweep(ffi, tmp)
+        if not e.endswith(body.NO_SHARING): fail e
+        how = "written"
+    tick(os, &clock, "cloned")
+    if how == "cloned":
+      files = body.look(ffi, source, tmp, [""], s.tracked, s.config, w.secrets, now, &found)?
+      found.named = body.all_naming(ffi, fs, source, tmp, s.tracked, s.config, found)
+      tick(os, &clock, "looked at the clone")
+  if how == "written": return written(ffi, fs, os, w, source, at, s, now, &clock)?
+  for l in plan.links: share_one(ffi, source, tmp, l)?
+  let settled = body.settle(ffi, fs, source, tmp, at, s.config, &found)?
+  tick(os, &clock, "paths")
+  let proven = index.prove(ffi, s.fresh, s.old, s.written, r.hash, source, tmp)?
+  tick(os, &clock, "index")
+  let pointer = fs.read(path.join(at, ".git"))?
+  let admin = repo.admin(ffi, fs, at)?
+  fs.write(path.join(admin, "index"), proven.text)?
+  fs.write(path.join(tmp, ".git"), pointer)?
+  let kept = compared(ffi, fs, r.hash, tmp, admin) if proven.kept < proven.asked else proven.kept
+  tick(os, &clock, "compared")
+  # When every file is proven and the commit is the source's, there is nothing to write; stray looks whether that is so.
+  let whole = kept == proven.asked and commit == s.head
+  if not whole: checkout(ffi, tmp, admin)?
+  tick(os, &clock, "git reset")
+  var left = copy(plan.left)
+  for l in found.left: left.push(copy(l))
+  if not stray(ffi, tmp, admin, plan.links, &left)? and whole:
+    checkout(ffi, tmp, admin)?
+    stray(ffi, tmp, admin, plan.links, &left)?
+  tick(os, &clock, "looked for strays")
+  # One step: until now the folder held nothing but its .git file, from now on it is whole.
+  sys.remove_all(ffi, path.join(at, ".git"))?
+  sys.move_path(ffi, tmp, at)?
+  finish(ffi, fs, source, at, admin)?
+  tick(os, &clock, "in place")
+  return Made(at + "", "", "", brought(ffi, at, plan), left, settled, kept, proven.asked, how, source + "", files)
+
+fn clone_all(ffi: Ffi, source: Str, tmp: Str, var p: rules.Plan) -> Bool throws:
+  sys.folder_like(ffi, source, tmp)?
+  body.place_inside(ffi, source, tmp, "", &p)?
+  return true
+
+# Files the source's index said nothing sure of: git reads them, and those that are what the commit has stay as they
+# are, with their times, so that no build does them again. Says how many files needn't be written in all.
+fn compared(ffi: Ffi, fs: Fs, hash: Int, at: Str, admin: Str) -> Int:
+  # Its exit code only says that some files differ, which is no fault.
+  sys.ask(ffi, at, ["--git-dir=" + admin, "--work-tree=" + at, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "update-index", "-q", "--refresh"])
+  let text = fs.read(path.join(admin, "index")) else ""
+  let x = index.read(text, hash) else index.Index([], true)
+  var n = 0
+  for e in x.entries:
+    if text.read_be(e.at + 8, 4) != 0: n += 1
+  return n
+
+# Writes what the index doesn't vouch for, and takes out what the commit doesn't have.
+# Git is told outright which worktree it works on: looking for one from here, it could find another repository above.
+fn checkout(ffi: Ffi, at: Str, admin: Str) throws:
+  match sys.git(ffi, at, ["--git-dir=" + admin, "--work-tree=" + at, "-c", "checkout.workers=0", "-c", "core.fsmonitor=false", "reset", "-q", "--hard"]):
+    ok(_): return
+    err(e): fail "git couldn't write the files: " + reason(e) + scarce(ffi, at)
+
+# What git doesn't know in a folder that was just made can only be somebody's work that slipped in while the source
+# was cloned, or something only the source's commit ignores. It is still in the source, and belongs there.
+fn stray(ffi: Ffi, at: Str, admin: Str, links: [Str], var left: [rules.Left]) -> Bool throws:
+  var clean = true
+  # First the quick question, which reads no file. The long one follows only where that names something.
+  let git = ["git", "-C", at, "--git-dir=" + admin, "--work-tree=" + at, "-c", "core.fsmonitor=false"]
+  let quick = sys.runs(ffi, [sys.joined(git, ["ls-files", "-z", "--others", "--exclude-standard", "--directory", "--no-empty-directory"]), sys.joined(git, ["diff-index", "--cached", "--quiet", "HEAD"])])
+  if quick[0].ok and quick[0].text == "": return quick[1].ok
+  # (git ls-files --others --directory would also name folders that hold only ignored files: those are wanted)
+  for x in sys.unlist(sys.git(ffi, at, ["--git-dir=" + admin, "--work-tree=" + at, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=all"])?):
+    if not x.startswith("?? "):
+      clean = false
+      continue
+    let p = x[3..].rstrip("/")
+    if p in links: continue
+    sys.remove_all(ffi, path.join(at, p))?
+    left.push(rules.Left(p, "not saved in git"))
+  return clean
+
+fn share_one(ffi: Ffi, source: Str, at: Str, l: Str) throws:
+  let there = path.join(source, l)
+  if not sys.there(ffi, there): return
+  let real = sys.real_path(ffi, there)
+  let to = path.join(at, l)
+  if sys.there(ffi, to): sys.remove_all(ffi, to)?
+  if not sys.there(ffi, path.dir(to)): return
+  sys.link_to(ffi, real if real != "" else there, to)?
+
+fn bring_secrets(ffi: Ffi, source: Str, at: Str, var p: rules.Plan, var found: body.Found) throws:
+  var still: [rules.Left] = []
+  for l in found.left:
+    if l.why != rules.SECRET: still.push(copy(l))
+    else:
+      let k = sys.kind(ffi, path.join(source, l.at))
+      if k != "": body.place(ffi, source, at, l.at, k[0], &p)?
+  found.left = still
+  for x, want in p.answer:
+    if want and rules.secret(path.base(x)) and not sys.there(ffi, path.join(at, x)):
+      let k = sys.kind(ffi, path.join(source, x))
+      if k != "" and sys.there(ffi, path.dir(path.join(at, x))): sys.clone_path(ffi, path.join(source, x), path.join(at, x))?
+
+fn finish(ffi: Ffi, fs: Fs, source: Str, at: Str, admin: Str) throws:
+  # From this moment on, what changes in the folder is somebody's work (tree done looks at that).
+  fs.write(path.join(admin, "tree.made"), source + "\n")?
+  # (what git worktree unlock does)
+  sys.remove_all(ffi, path.join(admin, "locked"))?
+
+# A disk that can't share blocks (ext4, HFS+, another disk than the source's): git writes the sources as ever, and
+# the rest stays away unless whole copies are asked for.
+fn written(ffi: Ffi, fs: Fs, os: Os, w: Want, source: Str, at: Str, s: Source, now: Int, var clock: Clock) -> Made throws:
+  let admin = repo.admin(ffi, fs, at)?
+  checkout(ffi, at, admin)?
+  var left = copy(s.plan.left)
+  var found = body.Found([], [], [], [])
+  var copied: [Str] = []
+  for x, want in s.plan.answer:
+    if not want or x in s.tracked or not sys.there(ffi, path.join(source, x)): continue
+    if not w.full:
+      left.push(rules.Left(x + "", "this disk can't share blocks: --copy makes a whole copy"))
+      continue
+    let to = path.join(at, x)
+    if sys.there(ffi, to): continue
+    fs.mkdir(path.dir(to))?
+    sys.run(ffi, ["cp", "-Rp", path.join(source, x), to])?
+    copied.push(x + "")
+  if copied.len > 0: body.look(ffi, source, at, copied, s.tracked, s.config, w.secrets, now, &found)?
+  found.named = body.all_naming(ffi, fs, source, at, s.tracked, s.config, found)
+  for l in s.plan.links: share_one(ffi, source, at, l)?
+  let settled = body.settle(ffi, fs, source, at, at, s.config, &found)?
+  for l in found.left: left.push(copy(l))
+  finish(ffi, fs, source, at, admin)?
+  tick(os, &clock, "written")
+  return Made(at + "", "", "", brought(ffi, at, s.plan), left, settled, 0, s.tracked.len, "written", source + "", 0)
+
+fn brought(ffi: Ffi, at: Str, p: rules.Plan) -> [Str]:
+  var out: [Str] = []
+  for x, want in p.answer:
+    if want and sys.there(ffi, path.join(at, x)): out.push(x + "")
+  for x in p.links:
+    if sys.there(ffi, path.join(at, x)): out.push(x + " (a link)")
+  return out
+
+# Up to n of them, and how many more.
+fn some(xs: [Str], n: Int) -> Str:
+  if xs.len <= n: return ", ".join(xs)
+  return ", ".join([xs[i] for i in 0..n]) + " and {xs.len - n} more"
+
+fn report(m: Made, seconds: Float, next: Bool):
+  let b = "branch " + m.branch if m.branch != "" else "no branch"
+  eprint("{m.at}: ready in {seconds:.2} s ({b}, at {m.commit})")
+  if m.brought.len > 0: eprint("  brought along: " + some(m.brought, 8))
+  var sorted_out: {Str: [Str]} = {}
+  for l in m.left:
+    if l.why not in sorted_out: sorted_out[l.why] = []
+    let w = l.why + ""
+    sorted_out[w].push(l.at)
+  for why, xs in sorted_out: eprint("  not brought, {why}: " + some(xs, 6))
+  if rules.SECRET in sorted_out: eprint("    (--secrets brings them, or a line \"bring PATH\" in {rules.FILE})")
+  if m.settled.len > 0: eprint("  now names this folder: " + some(m.settled, 5))
+  if m.how == "written": eprint("  this disk can't share blocks between files: git wrote {m.asked} files of its own")
+  elif m.asked > m.kept: eprint("  written anew by git: {m.asked - m.kept} of {m.asked} files")
+  if next: eprint("  many files here: a clone for the next one is being prepared in the background (tree ready --off: never)")

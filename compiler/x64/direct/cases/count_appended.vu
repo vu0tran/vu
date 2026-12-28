@@ -1,0 +1,37 @@
+# A byte counted on every pass in a text that only grows: after the appends, between them, before any, a text
+# that starts empty or not, passes that append nothing; and loops that also cut, replace or keep the text.
+fn grows(n: Int) -> Int:
+  var s = "a,b"
+  var t = 0
+  for i in 0..n:
+    s += "x,{i},"
+    let c = s.count(",")
+    t = (t * 31 + c) % 1000003
+    if i % 3 == 0: t += 1
+  return t + s.count(",")
+fn some(n: Int, start: Str) -> Int:
+  var s = start + ""
+  var t = 0
+  for i in 0..n:
+    if i % 4 == 1: t += 2
+    s += "" if i % 3 == 0 else ";;"
+    t += s.count(";")
+    s += "é;"
+  return t
+fn cut(n: Int) -> Int:
+  var s = ""
+  var t = 0
+  for i in 0..n:
+    s += "q,"
+    t += s.count(",")
+    if s.len > 40: s = s[7..s.len] + ""
+  return t
+fn inner(n: Int) -> Int:
+  var t = 0
+  for k in 0..n:
+    var s = ""
+    for i in 0..k:
+      s += "z"
+      t += s.count("z")
+  return t
+fn main(): print("{grows(0)} {grows(400)} {some(50, "")} {some(50, ";;a;")} {cut(200)} {inner(40)}")

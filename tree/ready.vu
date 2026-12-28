@@ -1,0 +1,186 @@
+# The prepared clone, for folders with so many files that even cloning takes seconds. It lies beside the main folder,
+# is renamed into place when a worktree is wanted, and costs what its files' names and times take on disk, plus
+# whatever the source has replaced since. Nothing runs to keep it fresh: when it is taken, only what changed in the
+# source since it was made is cloned again. That is known from the times of change, which no program can set back,
+# and from the folders' own numbers (a folder moved into another's place brings old times with it).
+import path
+import sys
+import rules
+import body
+import repo
+
+type About:
+  source: Str
+  config: Str
+  since: Int
+  left: [rules.Left]
+  links: [Str]
+  found: body.Found
+  dirs: {Str: Int}
+
+const TOO_MANY = 30000    # changes from which on a new clone is quicker
+
+const MANY = 20000         # files from which on one is always prepared: cloning them takes about half a second
+const ROOM = 10000000000  # and only while this much of the disk is free
+
+fn never(r: repo.Repo) -> Str:
+  return path.join(r.common, "tree-no-ready")
+
+# Those who are making one now, by their folders; what killed ones left is removed. The names are ours, and nothing
+# but clones was ever in them.
+fn makers(ffi: Ffi, r: repo.Repo) -> Int throws:
+  let start = path.base(place_of(r)) + "."
+  let up = path.dir(place_of(r))
+  var n = 0
+  for x in sys.unlist(sys.names_in(ffi, up)?):
+    let name = x[1..]
+    if x[0] != 'd' or not name.startswith(start): continue
+    var digits = name[start.len..]
+    if digits.endswith(".old"): digits = digits[..digits.len - 4]
+    let pid = int(digits) else continue
+    if pid == sys.own_pid(ffi): continue
+    if sys.alive(ffi, pid): n += 1
+    else: sys.sweep(ffi, path.join(up, name))
+  return n
+
+# Whether the next one should be prepared now, after a worktree was made of `source` with `files` files.
+fn due(ffi: Ffi, fs: Fs, r: repo.Repo, source: Str, files: Int, had: Bool) -> Bool:
+  if is_for(fs, place_of(r), source) or not (had or files >= MANY) or sys.there(ffi, never(r)): return false
+  if sys.free_bytes(ffi, path.dir(place_of(r))) < ROOM: return false
+  return (makers(ffi, r) else 1) == 0
+
+fn place_of(r: repo.Repo) -> Str:
+  return path.join(path.dir(r.trees[0].at), "." + path.base(r.trees[0].at) + "-ready")
+
+fn about(fs: Fs, dir: Str) -> About?:
+  let text = fs.read(path.join(dir, "about.json")) else return nil
+  let a = from_json(text, About) else return nil
+  return a
+
+# Whether one is there, and of this folder: another's stays for that one.
+fn is_for(fs: Fs, dir: Str, source: Str) -> Bool:
+  if a = about(fs, dir): return a.source == source
+  return false
+
+fn unwanted(p: rules.Plan) -> [Str]:
+  var out = [".git"]
+  for at, want in p.answer:
+    if not want and at not in p.toward: out.push(at + "")
+  return out
+
+fn folders(ffi: Ffi, source: Str, p: rules.Plan) -> {Str: Int}:
+  var out: {Str: Int} = {}
+  let w = sys.walk(ffi, source, sys.Look(skip: unwanted(p), dirs: true))
+  for e in w.seen:
+    if e.kind == 'd' and rules.wanted(p, e.at): out[e.at] = e.inode
+  return out
+
+# Makes one, beside an older one until it is whole.
+fn prepare(ffi: Ffi, fs: Fs, r: repo.Repo, source: Str, c: rules.Config, own p: rules.Plan, tracked: Set[Str], now: Int) -> Str throws:
+  let final = place_of(r)
+  let dir = "{final}.{sys.own_pid(ffi)}"
+  sys.remove_all(ffi, dir)?
+  match fill(ffi, fs, dir, source, c, p, tracked, now):
+    err(e):
+      sys.sweep(ffi, dir)
+      fail e
+    ok(_):
+      let old = dir + ".old"
+      # One at a time: between the two moves another's could get there, and be taken by a third before it is seen here.
+      let held = sys.hold(ffi, r.common)
+      let _ = body.moved(ffi, final, old)      # (or a tree new took it just now)
+      let placed = body.moved(ffi, dir, final)
+      sys.let_go(ffi, held)
+      sys.sweep(ffi, old)
+      if not placed:
+        sys.sweep(ffi, dir)
+        if not sys.there(ffi, final): fail "the clone can't be put at {final}"
+  return final
+
+fn fill(ffi: Ffi, fs: Fs, dir: Str, source: Str, c: rules.Config, own p: rules.Plan, tracked: Set[Str], now: Int) -> Bool throws:
+  fs.mkdir(dir)?
+  let at = path.join(dir, "body")
+  # Before the clone: a folder that changes meanwhile then counts as changed.
+  let dirs = folders(ffi, source, p)
+  sys.folder_like(ffi, source, at)?
+  body.place_inside(ffi, source, at, "", &p)?
+  var found = body.Found([], [], [], [])
+  body.look(ffi, source, at, [""], tracked, c, false, now, &found)?
+  found.named = body.all_naming(ffi, fs, source, at, tracked, c, found)
+  fs.write(path.join(dir, "about.json"), to_json(About(source + "", c.text + "", now, copy(p.left), copy(p.links), found, dirs)))?
+  return true
+
+# Brings a claimed one up to date. False: better make a new clone.
+fn refresh(ffi: Ffi, fs: Fs, source: Str, at: Str, a: About, c: rules.Config, var p: rules.Plan, tracked: Set[Str], now: Int, var found: body.Found) -> Bool throws:
+  if a.source != source or a.config != c.text: return false
+  let w = sys.walk(ffi, source, sys.Look(skip: unwanted(p), since: a.since - 2 * sys.SECOND, dirs: true))
+  if w.late: return false
+  var again: [Str] = []             # to be cloned again, whole
+  var kinds: {Str: Byte} = {}
+  var opened: [Str] = [""]          # folders whose list of names may have changed
+  for e in w.seen:
+    if e.kind == 'd':
+      # A walk names a folder before what is in it, so what lies in one of `again` is known by its name.
+      let known = e.at in a.dirs and a.dirs[e.at] == e.inode
+      if known and not e.fresh: continue
+      if e.at in p.through: opened.push(e.at + "")      # only parts of it are wanted: looked at one by one
+      elif not known and not covered(e.at, kinds):
+        again.push(e.at + "")
+        kinds[e.at] = e.kind
+      elif known: opened.push(e.at + "")
+    elif e.fresh and not covered(e.at, kinds):
+      again.push(e.at + "")
+      kinds[e.at] = e.kind
+    if again.len > TOO_MANY: return false
+  for x, want in p.answer:
+    if not want and x not in p.toward: sys.remove_all(ffi, path.join(at, x))?
+  for d in opened:
+    if covered(d, kinds) or (d != "" and not rules.wanted(p, d) and d not in p.toward): continue
+    compare(ffi, source, at, d, p, &again, &kinds)?
+  for x in again:
+    let gone = path.join(at, x)
+    if x in p.through:
+      # Only parts of it are wanted: they have entries of their own.
+      if not sys.there(ffi, gone): body.place(ffi, source, at, x, kinds[x], &p)?
+      continue
+    sys.remove_all(ffi, gone)?
+    if sys.there(ffi, path.dir(gone)): body.place(ffi, source, at, x, kinds[x], &p)?
+  body.look(ffi, source, at, again, tracked, c, false, now, &found)?
+  found.named = body.naming_now(ffi, fs, source, at, tracked, c, a.found, found, again)
+  return true
+
+fn covered(at: Str, kinds: {Str: Byte}) -> Bool:
+  var up = at + ""
+  while up != "" and up != ".":
+    if up in kinds: return true
+    up = path.dir(up)
+  return false
+
+# The names of one folder, there and here.
+fn compare(ffi: Ffi, source: Str, at: Str, dir: Str, p: rules.Plan, var again: [Str], var kinds: {Str: Byte}) throws:
+  var there: {Str: Byte} = {}
+  let from_text = sys.names_in(ffi, path.join(source, dir) if dir != "" else source) else return
+  for n in sys.unlist(from_text): there[n[1..]] = n[0]
+  if not sys.there(ffi, path.join(at, dir) if dir != "" else at): return
+  var here: {Str: Byte} = {}
+  for n in sys.unlist(sys.names_in(ffi, path.join(at, dir) if dir != "" else at)?): here[n[1..]] = n[0]
+  for n, k in here:
+    if n not in there: sys.remove_all(ffi, path.join(path.join(at, dir) if dir != "" else at, n))?
+  var files: [Str] = []
+  for n, k in there:
+    if dir == "" and n == ".git": continue
+    let x = path.join(dir, n) if dir != "" else n + ""
+    if k == 'o' or covered(x, kinds) or (not rules.wanted(p, x) and x not in p.toward): continue
+    if n not in here or here[n] != k:
+      again.push(x + "")
+      kinds[x] = k
+    elif k == 'f': files.push(x)
+  let a = sys.stats(ffi, source, files)
+  let b = sys.stats(ffi, at, files)
+  for i, x in files:
+    var same = true
+    for j in [sys.THERE, sys.MODE, sys.SIZE, sys.MTIME, sys.MTIME + 1]:
+      if a[i * sys.STATS + j] != b[i * sys.STATS + j]: same = false
+    if not same:
+      again.push(x + "")
+      kinds[x] = 'f'

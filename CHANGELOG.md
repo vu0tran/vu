@@ -27,6 +27,27 @@ work, and a 16-core ARM64 Linux machine):
 The 0.05 ms left on Linux is the kernel's timer slack. A wait of a second or more keeps `kevent`'s timeout on macOS
 (2 ms late at a second), which lets the system wake for several at once. `os.stdin_ready(seconds)` still counts in milliseconds.
 
+## tree: git worktrees that are ready at once
+
+`tree/` is a new program: `tree new NAME` makes a git worktree with what is installed and built in the folder you're in, as clones that
+share their blocks with it (APFS; btrfs and XFS on Linux). `tree list`, `tree done` and `tree slim` look after the folders and refuse to
+remove anybody's unsaved work. About 2,700 lines of Vu and C, no set-up in the project.
+
+To the first finished build, against `git worktree add` (a busy Mac, best of a few runs): 30,004 small files as npm leaves them 1.6 s and
+10 MB against 18.1 s and 159 MB (3.6 s and 19 MB the first time), a Rust project 0.6 s and 0.8 MB against 6.2 s and 135 MB, C with CMake 0.5 s
+against 3.1 s, a Python venv 0.4 s against 3.0 s, a Go project 1.1 s against 1.0 s: that one is slower.
+
+`tree/tests/test.py` has 58 tests; most of them try to make it lose a byte somebody wrote (writers during the clone, kills in the middle, two
+at once, full disks). `done --yes` and `slim --yes` have run on throwaway repositories only.
+CI runs them on macOS and on Ubuntu with btrfs, XFS and ext4. The first Linux runs found that a folder which can't be read to its end was
+passed over there when a worktree was to be removed, and that `target/.env` counted as part of a package and came along.
+Repeating the tests with several at once found one more of that kind: of two `tree new` for the same name, the loser could take the winner's
+new folder away. Git lets two `worktree add` have the same folder; now only one can make it.
+
+In this repository, with a large checkout beside the sources that git doesn't know, `tree new --from origin/main` took 5 to 6 s, as git
+walked through all of it. It takes 1.0 s now (2,344 files differ; 0.4 to 0.5 s for the folder's own commit) against 1.8 to 2.6 s for
+`git worktree add`.
+
 ## A text read before a later part of its expression replaces it
 
 `"{s}|{change(&s)}"` kept the bytes of `s` while the call ran; when the call replaced `s`, they were freed, and
@@ -58,6 +79,7 @@ have been. No smaller program that shows it was found. No release had this: 0.4.
 `VU_CLONE` is now on from Clang 15. Checked with the compiler itself, checking `vuc.vu`, vknip, vlint and vgolint:
 Clang 14 crashed on all four at `-O3`, and is right on all four with this change; Clang 15 with its versions is right on
 all four at `-O3`, and 15, 16 and 18 on the first three at `-O1`. gcc, and Clang from 15, get the same C as before.
+
 ## Searches of a struct's list by a key that changes skip what can't match
 
 `for i, r in b.rows: if r.name == name: return i` read every element each time: kept scans (below) take a
@@ -362,6 +384,41 @@ alike. Nothing in the language changes.
   ASan/UBSan/LSan and, for the two programs with tasks, TSan. Comparing two with `==`, JSON, and replacing one while it's borrowed
   are compile errors, as before. No fault found in the first round but one waste: the stack check above was
   made for every last drop. Tests 7396-7398, 7403, 7404.
+
+## The direct backend: loops merged, memory freed
+
+`compiler/x64/direct` only; stock vuc is unchanged. Two aims: the benchmarks furthest behind LLVM's builds, slowest first,
+and the memory it never gave back.
+
+- A list made in one loop only to be read in another is never made; loops over a few values are written out; a text, list or
+  map made at every turn keeps its storage; pieces, words and characters of a text are walked without a list; one that's sorted
+  and read at its front keeps only that many.
+- `par for` runs on the runtime's pool of threads (it ran on one). Calls that work something out in a loop go there too when
+  that's sooner. Searches down a tree or along links run 32 side by side where a timing says so.
+- Loop nests in row order, in tiles, two numbers at a time; sums and counts of whole numbers two at a time; lists whose numbers
+  all fit in 32 bits take 4 bytes each; sorting by a number is a radix sort, texts go by their first 8 bytes; maps with small keys
+  are tables; finding, replacing and comparing texts goes 8 bytes at a time.
+- Freed now: what main's variables held before, enums, trees, interfaces' values, lists made for one call, values given away on
+  some paths only, blocks of any size up to 256 KB.
+
+Graviton4 (c8g.xlarge), of LLVM's speed: the 208 others of bench/: median 73%, geometric mean
+59% (57 and 43% on the 164 that ran before; LLVM's builds changed in between too). The 33 programs of dev.py: median 85%,
+geometric mean 82% (83 and 78%). vknip: 87.9% on pdf-lib, 106% on 1,002 files, cold build 3.5 s. Memory (x86-64): mem/grid
+1,266 to 66 MB, design/hof2 2,061 to 28, intent/topk 600 to 155, intent/groupsum 322 to 33; six benchmarks still take more
+than twice what LLVM's builds do.
+
+- Slower: mem/recs, 88% to 47%. It frees its memory now (210 to 79 MB, LLVM's build 60), and that costs time.
+- Found on the way, older than this: an error that left main was silent (exit code and all).
+- One mistake got past the tests, the sweep and the fuzzers: vknip crashed on pdf-lib, and the timing showed it as 8 times faster
+  than LLVM's. A region's freed blocks went to the lists of the whole program. paired.py now compares the reports before it times
+  anything.
+- Merged with the Mac object files written without an assembler, no program would have been built on a Mac: macho.vu didn't know
+  the instructions that take two numbers at a time. It does now, and `macho_check.py` compares it with clang's assembler where
+  there is no Mac: 416 programs of cases/ and bench/ give the same object files (32 more aren't compiled).
+- Checks, merged with the entries above: 207 of 207 tests, on x86-64 and as ARM64 under qemu; `sweep.py tests`, of 2,334 programs
+  2,305 right, 29 refused, none wrong; `fuzz_loops.py`, `fuzz_order.py`, `fuzz.py` and the older fuzzers, none different; vknip's
+  reports on pdf-lib the same as LLVM's build's. On Graviton4 177 of 177, before that merge.
+- Not run: vknip and the benchmarks on a Mac, the full gate.
 
 ## The direct backend: six more optimizations the LLVM path has
 

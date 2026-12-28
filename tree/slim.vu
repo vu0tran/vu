@@ -1,0 +1,77 @@
+# tree slim: space back without losing a thing. Files with the same bytes come to share them; what builds made in
+# finished folders can go.
+import path
+import sys
+import repo
+import finished
+
+type Pair:
+  keep, other: Str    # the same bytes; `other` would share those of `keep`
+  own: Int
+
+type Group:
+  files: [Str]
+  owns: [Int]
+  free: [Bool]        # nobody works in its folder: it may be exchanged
+
+type Found:
+  pairs: [Pair]
+  bytes: Int
+  read: Int           # bytes that had to be compared
+
+# Files of at least `least` bytes git doesn't track, with the same contents, in all the folders given.
+fn equal(ffi: Ffi, folders: [Str], busy: Set[Str], least: Int, seconds: Float) -> Found throws:
+  var sizes: {Int: Group} = {}
+  for f in folders:
+    var tracked: Set[Str] = {}
+    for x in sys.unlist(sys.git(ffi, f, ["ls-files", "-z"])?): tracked.add(x)
+    let w = sys.walk(ffi, f, sys.Look(skip: [".git"], big: least, sizes: true, seconds: seconds))
+    if w.late: fail "{f} is too big to be looked through in {seconds:.0} s (--seconds N)"
+    for e in w.seen:
+      if e.kind != 'f' or e.size < least or e.at in tracked or "/.git/" in e.at: continue
+      let n = e.size
+      if n not in sizes: sizes[n] = Group([], [], [])
+      sizes[n].files.push(path.join(f, e.at))
+      sizes[n].owns.push(e.own)
+      sizes[n].free.push(f not in busy)
+  var out = Found([], 0, 0)
+  for size, g in sizes:
+    if g.files.len < 2 or not worth(g): continue
+    # Those that share already come first: the others then join them, not the other way round.
+    var order = [i for i in 0..g.files.len]
+    order.sort(key: fn(i) => g.owns[i])
+    var kinds: [Int] = []     # one file for each different content
+    for i in order:
+      var same = -1
+      for k in kinds:
+        out.read += size
+        if sys.equal_files(ffi, g.files[k], g.files[i]):
+          same = k
+          break
+      if same < 0: kinds.push(i)
+      elif g.owns[i] > 0 and g.free[i]:
+        out.pairs.push(Pair(g.files[same] + "", g.files[i] + "", g.owns[i]))
+        out.bytes += g.owns[i]
+  out.pairs.sort(key: fn(p) => -p.own)
+  return out
+
+# Whether any of them could give blocks back: else their contents needn't be read.
+fn worth(g: Group) -> Bool:
+  for i in 0..g.files.len:
+    if g.owns[i] > 0 and g.free[i]: return true
+  return false
+
+# Shares them for good. A file that somebody opened or changed meanwhile stays as it is.
+fn apply(ffi: Ffi, pairs: [Pair]) -> (Int, Int):
+  var files = 0
+  var got = 0
+  var open: Set[Str] = {}
+  for u in sys.uses(ffi, true):
+    if u.how == 'w' or u.how == 'r' or u.how == 'x': open.add(u.at)
+  for p in pairs:
+    if p.other in open: continue
+    let done = sys.share_equal(ffi, p.keep, p.other) else false
+    if done:
+      files += 1
+      got += p.own
+  return files, got

@@ -1,0 +1,30 @@
+# loops along the fields of structs in a list, 512 at a time (lined), and fetching ahead (gathered)
+type P:
+  x, y, vx, vy, ax, ay: Float
+  id: Int
+
+fn step(var ps: [P], dt: Float):
+  for i in 0..ps.len:
+    ps[i].vx += ps[i].ax * dt
+    ps[i].vy += ps[i].ay * dt
+    ps[i].x += ps[i].vx * dt
+    ps[i].y = ps[i].y + ps[i].vy * dt - ps[i].x / 8.0
+
+fn main():
+  for n in [0, 1, 7, 9, 511, 512, 513, 1300]:
+    var ps: [P] = []
+    for i in 0..n:
+      let f = float(i) * 0.25
+      ps.push(P(f, 1.0 - f, 0.0, 1.0, f * 0.5, -f, i))
+    for r in 0..3: step(&ps, 0.125)
+    var s = 0.0
+    for p in ps: s += p.x * 3.0 + p.y - p.vx + p.vy
+    if n > 3: s += ps[3].x
+    print("{n} {s:.6}")
+  var ids: [Int] = []
+  var price: [Int] = []
+  for i in 0..200: price.push(i * i)
+  for i in 0..500: ids.push((i * 37) % 200)
+  var t = 0
+  for k in ids: t +%= price[k]
+  print("{t}")

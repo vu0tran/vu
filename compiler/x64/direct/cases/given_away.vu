@@ -1,0 +1,54 @@
+# values given away on some paths only, and freed on the others
+type Rec:
+  id: Int
+  tags: [Int]
+
+type Tree:
+  Leaf(v: Int)
+  Fork(kids: [Tree])
+
+fn made(i: Int) -> Rec: return Rec(i, [i, i * 2, i * 3])
+fn keep(own r: Rec, var to: [Rec]): to.push(r)
+fn sum(r: Rec) -> Int: return r.tags[0] + r.tags[2]
+fn grow(d: Int) -> Tree:
+  if d == 0: return Leaf(1)
+  let a = grow(d - 1)
+  let b = grow(d - 1)
+  if d == 3: return a
+  var kids: [Tree] = []
+  kids.push(a)
+  if d % 2 == 0: kids.push(b)
+  return Fork(kids)
+fn count(t: Tree) -> Int:
+  match t:
+    Leaf(v): return v
+    Fork(kids):
+      var n = 1
+      for k in kids: n += count(k)
+      return n
+
+fn main():
+  var all: [Rec] = []
+  for i in 0..60: all.push(made(i))
+  var out: [Rec] = []
+  var s = 0
+  while all.len > 0:
+    let r = all.pop()
+    if r.id % 4 == 0: out.push(r)
+    elif r.id % 4 == 1: keep(r, &out)
+    else: s += sum(r)
+  for i in 0..20:
+    let r = made(i)
+    if i == 7: continue
+    if i % 3 == 0:
+      out.push(r)
+      continue
+    if i == 17: break
+    s += sum(r)
+    var xs: [Int] = []
+    for j in 0..i: xs.push(j)
+    if i % 2 == 0: out.push(Rec(i, xs))
+    else: s += xs.len
+  var t = 0
+  for r in out: t = t * 7 % 1000003 + r.id + r.tags.len
+  print("{s} {t} {out.len} {count(grow(6))}")

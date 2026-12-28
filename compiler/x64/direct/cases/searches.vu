@@ -1,0 +1,72 @@
+# searches side by side (sided) and calls of itself that are the last thing (looped)
+type Node:
+  key: Int
+  left, right: Node?
+
+fn has(t: Node?, key: Int) -> Bool:
+  if n = t:
+    if key < n.key: return has(n.left, key)
+    elif key > n.key: return has(n.right, key)
+    else: return true
+  return false
+
+fn key_or(t: Node?, key: Int, other: Int) -> Int:
+  if n = t:
+    if key < n.key: return key_or(n.left, key, other)
+    elif key > n.key: return key_or(n.right, key, other + 1)
+    else: return n.key
+  return -other
+
+fn build(lo: Int, hi: Int) -> Node?:
+  if lo >= hi: return nil
+  let m = lo + (hi - lo) / 2
+  return Node(m * 3, build(lo, m), build(m + 1, hi))
+
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn find(parent: [Int], x: Int) -> Int:
+  var r = x
+  while parent[r] != r: r = parent[r]
+  return r
+
+fn gcd(a: Int, b: Int) -> Int:
+  if b == 0: return a
+  return gcd(b, a % b)
+
+fn swapped(a: Int, b: Int, n: Int) -> Int:
+  if n == 0: return a * 10 + b
+  return swapped(b, a, n - 1)
+
+fn main():
+  let root = build(0, 2000)
+  var qs: [Int] = []
+  for i in 0..3000: qs.push((i * 7919) % 6100)
+  var hits = 0
+  for k in qs:
+    if has(root, k): hits += 1
+  var found: [Int] = []
+  var misses = 0
+  for k in qs:
+    found.push(key_or(root, k, 1))
+    if found[found.len - 1] < 0: misses += 1
+  var h = 0
+  for v in found: h = (h * 31 + v + 700) % 1000000007
+  var next: [Int] = []
+  var parent: [Int] = []
+  for i in 0..6100:
+    next.push((i * 17 + 3) % 6100)
+    parent.push(i / 2 if i > 10 else i)
+  var a = 0
+  for q in qs: a += walk(next, q, 9)
+  var b = 0
+  for q in qs: b += find(parent, q)
+  var none: [Int] = []
+  for q in none:
+    if has(root, q): a += 1
+  print("{hits} {misses} {h} {a} {b} {gcd(1071, 462)} {swapped(1, 2, 7)} {swapped(1, 2, 8)}")

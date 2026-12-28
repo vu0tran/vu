@@ -8,7 +8,7 @@ d=compiler/x64/direct
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
 [ "$(uname)" != Darwin ] || VU_TARGET=macos
-defs="-w -fwrapv -DVU_MT -DVU_MEMO -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
+defs="-w -fwrapv -DVU_MT -DVU_PAR -DVU_MEMO -DVU_NO_LIB -DVU_NO_CARVE -DVU_MALLOC -DVU_NO_CLONES"
 # (os.signals(): a text is passed on a channel by its address here. Not malloc, the prelude's: that needs
 # a thread of the program's)
 sed -e 's/vu_chan_new(16, sizeof(vu_str), NULL, line)/vu_chan_new(16, sizeof(vu_str *), NULL, line)/' \
@@ -36,6 +36,37 @@ static void vu_par_guard(const vu_str *what, int64_t line) {
     vu_panic(line, m, n);
 }
 static void vu_word_cat_float(vu_str *s, const double *p) { vu_str_cat_float(s, *p); }
+#if defined(__linux__)
+/* A program without tasks and par loops: main gets its big stack without a second thread, as in C builds of one
+   thread (vu_start, VU_ONE_THREAD). It starts 0.2 ms sooner, and malloc takes no locks. */
+#include <ucontext.h>
+#include <sys/mman.h>
+static ucontext_t dx_uc_main, dx_uc_vu;
+static void dx_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
+static int dx_start(int argc, char **argv, int (*fn)(void), const char *const *files) {
+    size_t guard = 1 << 16;
+    char *mem = (char *)mmap(NULL, VU_MAIN_STACK + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+    if (mem == MAP_FAILED || mprotect(mem, guard, PROT_NONE) != 0 || getcontext(&dx_uc_vu) != 0) return vu_start(argc, argv, fn, files);
+    vu_argc = argc;
+    vu_argv = argv;
+    vu_files = files;
+    const char *pj = getenv("VU_PANIC");
+    vu_json = pj && strcmp(pj, "json") == 0;
+    vu_seed_init();
+    if (!isatty(1)) { vu_ocap = VU_OBUF; atexit(vu_oflush_atexit); }
+    vu_guard_init(__builtin_frame_address(0));
+    vu_main_fn = fn;
+    vu_t_lo = (uintptr_t)(mem + guard);
+    vu_t_hi = (uintptr_t)(mem + guard + VU_MAIN_STACK);
+    vu_t_guarded = true;
+    dx_uc_vu.uc_stack.ss_sp = mem + guard;
+    dx_uc_vu.uc_stack.ss_size = VU_MAIN_STACK;
+    dx_uc_vu.uc_link = &dx_uc_main;
+    makecontext(&dx_uc_vu, (void (*)(void))dx_main_on_stack, 0);
+    swapcontext(&dx_uc_main, &dx_uc_vu);
+    return vu_main_rc;
+}
+#endif
 END
 parts="$parts -include $w/keep.h"
 out=$1

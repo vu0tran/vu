@@ -1,0 +1,71 @@
+# A struct handed to a function that pushes, stores, returns or wraps it: what's kept is a copy, whatever
+# happens to the caller's afterwards.
+type P:
+  a, b: Int
+type W:
+  p: P
+  n: Int
+type S:
+  name: Str
+  p: P
+fn push1(p: P, var out: [P]) -> Int:
+  out.push(p)
+  return out.len
+fn push2(p: P, var out: [P]) -> Int:
+  let q = p
+  out.push(q)
+  return out.len
+fn set(p: P, var out: [P]) -> Int:
+  out[0] = p
+  return out.len
+fn same(p: P) -> P: return p
+fn one(p: P) -> [P]: return [p]
+fn wrap(p: P) -> W: return W(p, 5)
+fn named(p: P) -> S: return S("s{p.a}", p)
+fn put(p: P, var m: {Int: P}): m[p.a] = p
+fn maybe(p: P) -> P?: return p if p.a % 2 == 0 else nil
+fn each(ps: [P], f: fn(P) -> Int) -> Int:
+  var t = 0
+  for p in ps: t = t * 7 % 1000003 + f(p)
+  return t
+fn pick(ps: [P], f: fn(P) -> P) -> [P]:
+  var out: [P] = []
+  for p in ps: out.push(f(p))
+  return out
+fn main():
+  var ps = [P(0, 0)]
+  var m: {Int: P} = {}
+  var h = 0
+  var ws: [W] = []
+  var ss: [S] = []
+  for i in 0..50:
+    var x = P(i, i * 2)
+    h += push1(x, &ps) + push2(x, &ps) + set(x, &ps)
+    let y = same(x)
+    var l = one(x)
+    let w = wrap(x)
+    let s = named(x)
+    put(x, &m)
+    let o = maybe(x)
+    x.a = -100
+    x.b = -200
+    l[0].b += y.a
+    h = (h * 31 + y.a + l[0].b + w.p.b + s.p.a + (o?.a else 7)) % 1000003
+    ws.push(wrap(P(i, 1)))
+    let z = same(P(i, 4))
+    let z2 = same(P(i + 1, 5))
+    var l2 = one(P(i, 6))
+    for k in 0..2: l2.push(same(P(k, i)))
+    let o2 = maybe(P(i, 8))
+    h = (h * 31 + z.a * 5 + z2.b + z.b + l2[0].b + l2[1].a + l2[2].b + (o2?.b else 3)) % 1000003
+    ss.push(named(P(i, 3)))
+    h += push1(P(i, 9), &ps) + set(P(i, i), &ps)
+    put(P(i + 100, i), &m)
+  for w in ws: h = (h * 31 + w.p.a + w.p.b) % 1000003
+  for s in ss: h = (h * 31 + s.p.a + s.name.len) % 1000003
+  for k, p in m: h = (h * 31 + k + p.a + p.b) % 1000003
+  for p in ps: h = (h * 31 + p.a * 3 + p.b) % 1000003
+  let qs = pick(ps, fn(p) => p)
+  let rs = pick(ps, fn(p) => P(p.b, p.a))
+  for i in 0..qs.len: h = (h * 31 + qs[i].a - rs[i].a) % 1000003
+  print("{h} {each(ps, fn(p) => p.a + p.b)} {ps.len} {m.len}")
