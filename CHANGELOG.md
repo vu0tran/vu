@@ -76,6 +76,18 @@ had changed it when they were built by the direct backend: a text that has room 
 address was kept. It now keeps the text as it was (arguments are evaluated in the order written, SPEC). Found by main's
 test 7414. 99 forms, each with a text that has room, are in `cases/args_in_order.vu`; all give what vuc's own build gives.
 
+**More of it**: `fuzz_order.py`, new, writes random lines in which a later part changes what an earlier one reads (texts,
+lists, maps, records, optionals, fields, elements and views, by functions, methods, closures and prints), and compares
+each with the same line spelled out step by step. It found that `xs = f(&xs)`, where f gives xs another list, let the old
+list go twice: the program stopped with a segmentation fault or could go on with wrong values. So did a text, a map or a
+record. Also mended: `xs == f(&xs)`, `x in f(&x)`, `m.get(k, f(&m))` and the key of a map written out, which were read
+after the change. `cases/args_changed.vu` has these.
+
+Both faults were in the direct backend from its first merge on (#269), without a message where the value was wrong.
+`vu build` has neither the double free nor the wrong arguments; in five kinds of line it doesn't go from left to right
+itself: `"{s}{f(&s)}"`, `{f(&s): g(&s)}`, `x in [f(&x)]`, `xs == f(&xs)` and `m.get(k, f(&m))`. There the direct backend
+and `vu build` differ until that's mended.
+
 ## Direct backend: a function named like a built-in method
 
 With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
