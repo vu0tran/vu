@@ -29,6 +29,31 @@ fn dxpush(p,x: Int):
   dxstore(dxload(p,0),n,x)
   dxstore(p,1,n+1)
 
+# A [Str] of n texts that C has laid side by side at p, three words each. (p itself isn't freed.)
+fn dxlisted(p,n: Int) -> Int:
+  let xs = dxnew(3)
+  dxreserve(xs,n)
+  for i in 0..n:
+    let s = dxnew(3)
+    dxcopy(s,p+24*i,3)
+    dxpush(xs,s)
+  return xs
+
+fn dxc_sock_drop(s: Int): return
+
+# Closes the connections in p by its type's table: 1 is one itself, else 2, how many of a struct's fields have
+# one, and for each its place and its table. The places are empty afterwards. The memory stays.
+fn dxshut(t,p: Int):
+  if p == 0: return
+  if dxload(t,0) == 1:
+    dxc_sock_drop(p)
+    return
+  for i in 0..dxload(t,1):
+    let at = dxload(t,2+2*i)
+    let q = dxload(p,at)
+    dxstore(p,at,0)
+    dxshut(dxload(t,3+2*i),q)
+
 fn dxslice(p,i,j: Int) -> Int:
   if i < 0 or j < i or j > dxload(p,1): dxfail()
   let q = dxnew(3)

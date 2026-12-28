@@ -1,0 +1,51 @@
+# Channels and var parameters of numbers that may be nil.
+fn set(var o: Int?, n: Int): o = n if n > 0 else nil
+fn swap2(var a: Float?, var b: Float?):
+  let t = a else -7.0
+  a = b else 0.5
+  b = t
+fn pass(var o: Int?): set(&o, 5)
+fn get(ch: Chan[Float?]) -> Float?: return ch.recv() else 9.5
+fn numbers() throws:
+  var p: Int? = nil
+  set(&p, 4)
+  print("{p else -1}")
+  set(&p, 0)
+  print("{p else -1}")
+  pass(&p)
+  print("{p else -1}")
+  var x: Float? = 1.5
+  var y: Float? = nil
+  swap2(&x, &y)
+  print("{x else -1.0} {y else -1.0}")
+  let ch: Chan[Float?] = chan(4)
+  ch.send(2.5)
+  ch.send(nil)
+  ch.send(3.5)
+  print("{get(ch) else 0.0} {get(ch) else 0.0}")
+  match ch.recv():
+    ok(v): print("{v else 0.0}")
+    err(e): print(e)
+  ch.close()
+  match ch.recv():
+    ok(v): print("{v else 0.0}")
+    err(e): print(e)
+  print("{get(ch) else 0.0}")
+fn bools() throws:
+  let ch: Chan[Bool?] = chan(8)
+  ch.send(true)
+  ch.send(nil)
+  ch.send(false)
+  ch.send(true)
+  let a = ch.recv()?
+  let b = ch.recv() else true
+  let c = ch.recv(timeout: 1.0) else nil
+  print("{a == nil} {b == nil} {c == nil} {a else false} {c else true}")
+  if v = ch.recv()?: print("{v}")
+  ch.close()
+  let d = ch.recv() else nil
+  let e = ch.recv() else true
+  print("{d == nil} {e == nil}")
+fn main() throws:
+  numbers()?
+  bools()?

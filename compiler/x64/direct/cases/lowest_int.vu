@@ -1,0 +1,8 @@
+# The lowest Int is a Float too, and the only one that large which is an Int.
+fn cut(x: Float) -> Int: return int(x)
+fn main():
+  let all = [0.0, -0.0, 1.9, -1.9, 9007199254740992.0, -9223372036854774784.0, 9223372036854774784.0, -9223372036854775808.0]
+  for x in all: print("{cut(x)}")
+  var sum = 0
+  for x in all: sum = (sum ^ int(x)) >> 1
+  print("{sum}")
