@@ -230,6 +230,16 @@ fn dxcounted(p,key: Int) -> Bool:
     if dxload(dxload(p,0),i*4) != i: return false
   return true
 
+# A key and a value that go into a big map a little later, when the key's slot is in the cache (batched in emit.vu).
+# How many are waiting now, or -1: this map has no slots.
+fn dxlater(p,b,n,key,v: Int) -> Int:
+  let slots = dxload(p,3)
+  if slots == 0 or slots & 1 != 0: return -1
+  dxfetch(slots+8*(dxinthash(key) & (dxload(p,2)-1)))
+  dxstore(b,2*n,key)
+  dxstore(b,2*n+1,v)
+  return n + 1
+
 # The map's entries in new memory with room for cap, the removed ones left out. Keys that are all numbers from 0 to
 # 2 * cap get no hashed slots but a table of that many numbers in their place, each key's entry (and 1) under the key
 # itself: the slots' address has 1 added then.
@@ -267,7 +277,9 @@ fn dxrebuildas(p,cap,strings,direct: Int):
   elif direct != 0:
     for i in 0..n: dxstore4(slots,dxload(a,i*4),i+1)
   else:
-    for i in 0..n: dxslot(slots,cap,dxinthash(dxload(a,i*4)),i)
+    for i in 0..n:
+      if cap >= 65536 and i+16 < n: dxfetch(slots+8*(dxinthash(dxload(a,i*4+64)) & (cap-1)))
+      dxslot(slots,cap,dxinthash(dxload(a,i*4)),i)
   dxfree(from,was*32)
   if old != 0: dxfree(old,was*8)
   dxstore(p,0,a)

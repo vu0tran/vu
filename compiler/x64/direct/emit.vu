@@ -8230,6 +8230,7 @@ fn simplify(var g:Info,own:Int):
       mapped(g,&e,&id)
       fanned(g,&e,&id)
       lined(g,&e,&id)
+      batched(g,&e,&id)
       gathered(&e,&id)
       slim(&e,&id)
     g.items[i]=e
@@ -8520,6 +8521,86 @@ fn by_keys(g:Info,var e:N,var id:Int):
 
 # A variable, or a field of a field of one.
 fn ending_place(e:N)->Bool: return e.k=="name" or (e.k=="field" and ending_place(e.c[0]))
+
+# ---- a loop that puts something in a map at its end: 16 turns' keys and values first, then the map
+
+# Whether e is m.get(key, a number written out).
+fn got_from(e:N,m:Str,key:N)->Bool:
+  return e.k=="call" and e.c.len==3 and e.c[0].k=="field" and e.c[0].n=="get" and e.c[0].c[0].k=="name" and e.c[0].c[0].n==m and same_tree(e.c[1].c[0],key) and e.c[2].c[0].k in ["int","float","bool"]
+
+fn batched(g:Info,var e:N,var id:Int):
+  for i in 0..e.c.len: batched(g,&e.c[i],&id)
+  if (e.k!="range" and e.k!="each") or e.o!="" or e.a or e.b or e.look!="" or e.c[e.c.len-1].k!="block": return
+  let body=copy_path(e.c[e.c.len-1])
+  if body.c.len==0 or leaves(body,false) or opaque(body): return
+  let last=copy_path(body.c[body.c.len-1])
+  if last.k!="assign" or not (last.o in ["=","+=","-="]) or last.c[0].k!="index" or last.c[0].c[0].k!="name" or not last.c[0].c[0].t.startswith("{{Int: "): return
+  let m=last.c[0].c[0].n+""
+  let whole_t=last.c[0].c[0].t+""
+  let t=whole_t[6..whole_t.len-1]+""
+  if not (t in ["Int","Float","Bool"]): return
+  let key=copy_path(last.c[0].c[1])
+  if key.t!="Int" or key.k=="int" or uses(key,m) or (key.k=="name" and key.n==e.n): return
+  # (what's worked out before: all of the value, or what's added to the one that's there)
+  var value=copy_path(last.c[1])
+  let adds=value.k=="bin" and (value.o=="+" or value.o=="-") and got_from(value.c[0],m,key)
+  if adds: value=copy_path(last.c[1].c[1])
+  if value.t!=t or uses(value,m): return
+  for i in 0..e.c.len-1:
+    if uses(e.c[i],m): return
+  if e.n==m or e.m==m: return
+  if ending(g,key,0)>1 or ending(g,value,0)>1: return
+  for i in 0..body.c.len-1:
+    if uses(body.c[i],m) or declares(body.c[i],m) or ending(g,body.c[i],0)>1: return
+  id+=1
+  let b=node("name","$b{id}","","Int",e,[])
+  let n=node("name","$n{id}","","Int",e,[])
+  let j=node("name","$j{id}","","Int",e,[])
+  let k=node("name","$k{id}","","Int",e,[])
+  let v=node("name","$v{id}","",t,e,[])
+  let map=copy_path(last.c[0].c[0])
+  # (the last statement, with the key and the value of one that waited)
+  var one=copy_path(last)
+  one.c[0].c[1]=copy_path(k)
+  if adds:
+    one.c[1].c[0].c[1].c[0]=copy_path(k)
+    one.c[1].c[1]=copy_path(v)
+  else: one.c[1]=copy_path(v)
+  let place=node("bin","","*%","Int",e,[int_node(2,e),copy_path(j)])
+  var word=support_call("dxload",[copy_path(b),node("bin","","+%","Int",e,[copy_path(place),int_node(1,e)])],"Int",e)
+  if t!="Int":
+    let plain_word=copy_path(word)
+    word=node("raw","","",t,e,[plain_word])
+  let all=node("range",j.n,"","",e,[int_node(0,e),copy_path(n),node("block","","","",e,[let_of(k.n,"Int",support_call("dxload",[copy_path(b),place],"Int",e)),let_of(v.n,t,word),copy_path(one)])])
+  let none=node("assign","","=","",e,[copy_path(n),int_node(0,e)])
+  var raw=copy_path(v)
+  if t!="Int": raw=node("raw","","","Int",e,[copy_path(v)])
+  let later=node("assign","","=","",e,[copy_path(n),support_call("dxlater",[copy_path(map),copy_path(b),copy_path(n),copy_path(k),raw],"Int",e)])
+  let full=node("if","","","",e,[node("bin","","==","Bool",e,[copy_path(n),int_node(16,e)]),node("block","","","",e,[copy_path(all),copy_path(none)])])
+  # (a map that has turned into a table of its keys has no slots: what waits first)
+  let was=node("name","$w{id}","","Int",e,[])
+  var back=copy_path(all)
+  back.c[1]=copy_path(was)
+  let gone=node("if","","","",e,[node("bin","","<","Bool",e,[copy_path(n),int_node(0,e)]),node("block","","","",e,[back,copy_path(none),copy_path(one)]),node("block","","","",e,[full])])
+  let big=node("bin","",">=","Bool",e,[support_call("dxload",[copy_path(map),int_node(2,e)],"Int",e),int_node(65536,e)])
+  var turn:[N]=[]
+  for i in 0..body.c.len-1: turn.push(copy_path(body.c[i]))
+  turn.push(let_of(k.n,"Int",key))
+  turn.push(let_of(v.n,t,value))
+  turn.push(node("if","","","",e,[big,node("block","","","",e,[let_of(was.n,"Int",n),later,gone]),node("block","","","",e,[copy_path(one)])]))
+  var loop=copy_path(e)
+  loop.c[e.c.len-1]=node("block","","","",e,turn)
+  var count=let_of(n.n,"Int",int_node(0,e))
+  count.a=true
+  let made=let_of(b.n,"Int",support_call("dxnew",[int_node(32,e)],"Int",e))
+  let free=node("exprstmt","","","",e,[support_call("dxfree",[copy_path(b),int_node(256,e)],"~void",e)])
+  let done=node("block","","","",e,[made,count,loop,all,free])
+  e=done
+
+fn let_of(name,t:Str,v:N)->N:
+  var l=node("let",name,"","",v,[copy_path(v)])
+  l.ty=t+""
+  return l
 
 # ---- a list made in one loop only to be read in another
 

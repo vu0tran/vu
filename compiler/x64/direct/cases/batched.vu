@@ -1,0 +1,52 @@
+# attack: maps that loops fill, large enough to be filled 16 keys at a time: the same key again within the 16, sums of what's
+# there, keys that turn out to be dense, few turns, no turn, values that are Floats and Bools, a loop in a loop, and the
+# order the entries end up in
+fn mix(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 30
+
+fn sum(m: {Int: Int}) -> Int:
+  var h = m.len
+  for k, v in m: h = h *% 31 +% (k *% 7 +% v)
+  return h
+
+fn main():
+  var s = 1
+  var out = ""
+  for n in [0, 1, 15, 16, 17, 60000, 140000, 300000]:
+    var a: {Int: Int} = {}
+    for i in 0..n:
+      let k = mix(&s)
+      a[k] = i
+    var b: {Int: Int} = {}
+    for i in 0..n:
+      let k = mix(&s) % (n / 2 + 1)
+      b[k] = b.get(k, 5) + i
+    var c: {Int: Int} = {}
+    for i in 0..n: c[(i * 7919) % 300007] = i
+    for i in 0..n / 3: c[(i * 7919) % 300007] += i * 2
+    var d: {Int: Int} = {}
+    for i in 0..n:
+      let r = mix(&s) & 7
+      d[r + (i / 4) *% 1000003] = i
+    out += "{sum(a)} {sum(b)} {sum(c)} {sum(d)}\n"
+    var keys: [Int] = []
+    for k, v in a: keys.push(k)
+    for k in keys: a[k ^ 1] = k & 255
+    for k in keys: a[k >> 3] = a.get(k >> 3, 0) - 1
+    out += "{sum(a)}\n"
+  var f: {Int: Float} = {}
+  var g: {Int: Bool} = {}
+  for i in 0..100000:
+    let k = mix(&s)
+    f[k] = float(i) * 0.5
+  for i in 0..100000:
+    let r = mix(&s) % 90000
+    g[r - 40000] = i % 3 == 0
+  var x = 0.0
+  for k, v in f: x += v * float(k % 10)
+  var y = 0
+  for k, v in g: y = y *% 3 +% (k if v else 1)
+  for i in 0..300:
+    for j in 0..500: g[i * 100003 + j * j] = j > i
+  print(out + "{x} {y} {g.len}")
