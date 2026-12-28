@@ -2145,9 +2145,10 @@ fn same_tree(x:N,y:N)->Bool:
   return true
 
 # if c: xs.push(v), of numbers, where c could be anything (one that's == is taken to be rare): v goes behind the last
-# one every time, and the length grows by c. No branch to guess wrong.
+# one every time, and the length grows by c. No branch to guess wrong. Only where the loop doesn't use xs otherwise
+# (filters marks it): what's popped from a stack would have to wait for c, where a guess goes on.
 fn pushed_if(g:Info,var b:B,e:N)->Bool:
-  if e.a or e.b or e.c.len!=2 or e.c[1].k!="block" or e.c[1].c.len!=1 or e.c[1].c[0].k!="exprstmt": return false
+  if e.look!="filter" or e.a or e.b or e.c.len!=2 or e.c[1].k!="block" or e.c[1].c.len!=1 or e.c[1].c[0].k!="exprstmt": return false
   let call=e.c[1].c[0].c[0]
   if call.k!="call" or call.c.len!=2 or call.c[0].k!="field" or call.c[0].n!="push" or call.c[0].m!="" or call.c[0].c[0].k!="name": return false
   let list=call.c[0].c[0]
@@ -8238,6 +8239,7 @@ fn simplify(var g:Info,own:Int):
     if g.items[i].k!="fn": continue
     var f=copy_path(g.items[i])
     looped(g,&f)
+    filters(&f)
     g.items[i]=f
 
 # ---- a short list that never leaves its block, as variables
@@ -8521,6 +8523,19 @@ fn by_keys(g:Info,var e:N,var id:Int):
 
 # A variable, or a field of a field of one.
 fn ending_place(e:N)->Bool: return e.k=="name" or (e.k=="field" and ending_place(e.c[0]))
+
+# Marks each `if c: xs.push(v)` in a loop that has nothing else to do with xs (pushed_if).
+fn filters(var e:N):
+  for i in 0..e.c.len: filters(&e.c[i])
+  if e.k in ["while","range","each"] and e.c.len>0 and e.c[e.c.len-1].k=="block":
+    let all=copy_path(e)
+    for i in 0..e.c[e.c.len-1].c.len: mark_filter(&e.c[all.c.len-1].c[i],all)
+
+fn mark_filter(var x:N,all:N):
+  if x.k!="if" or x.look!="" or x.c.len!=2 or x.c[1].k!="block" or x.c[1].c.len!=1 or x.c[1].c[0].k!="exprstmt": return
+  let call=copy_path(x.c[1].c[0].c[0])
+  if call.k!="call" or call.c.len!=2 or call.c[0].k!="field" or call.c[0].n!="push" or call.c[0].c[0].k!="name": return
+  if count_uses(all,call.c[0].c[0].n)==1: x.look="filter"
 
 # ---- a loop that puts something in a map at its end: 16 turns' keys and values first, then the map
 

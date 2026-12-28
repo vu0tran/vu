@@ -126,9 +126,12 @@ call out of `simplify` (or `simpler`) and run the program again.
 
 | pass | what it does | case |
 |---|---|---|
+| `in_order`, `as_written` | what the language runs first gets a variable where a later pass or the code would run it second | `value_then_place`, `args_as_written` |
 | `memoized` | a pure recursion that meets the same arguments again gets a cache | `memo_recursion` |
 | `one_piece`, `same_letters`, `looked_into` | `s.split(",")[2] == "x"`, `s.split(",").len`, `s[a..b] == "x"` and `s.lower() == "x"` without the list or the copy; a list made only to look into is freed at once | `pieces` |
 | `unrolled` | `for d in [-1, 1, w]` written out | `unrolled` |
+| `in_parts` | `var w = [0] * 8` and the short loops over it: the loops written out, the list 8 variables | `short_lists` |
+| `by_keys` | `sort(by: fn(a, b) => a.x < b.x or (a.x == b.x and a.y > b.y))`: a sort by each key, the last one first (over 64 elements, no NaN: asked as it runs) | `sort_chain` |
 | `topped` | a list that's sorted by a number and read at its front keeps only that many | `top_few` |
 | `piecewise` | `for line in text.split("\n")` without the list | `pieces` |
 | `blocked`, `made_once` | calls of functions that loop: 4,096 turns' worth in a par loop first; the same call at every turn made once | `once` |
@@ -138,6 +141,7 @@ call out of `simplify` (or `simpler`) and run the program again.
 | `sided` | searches down a tree or along links, 32 side by side when that's sooner (timed as it runs) | `searches` |
 | `mapped`, `fanned` | `par for`, and loops that push what a function with a loop gives, on the runtime's pool of threads | `once` |
 | `lined` | several assignments along lists of Floats, 512 turns at a time, so that `nest` can do two at a time | `lines` |
+| `batched` | a loop that ends with `m[k] = v`: once the map has 65,536 slots, 16 turns' keys wait until their slots are in the cache | `batched` |
 | `gathered` | `for k in ids: ... prices[k]` fetches 32 turns ahead | `lines` |
 | `slim` | a list whose numbers all fit in 32 bits, used in one function: 4 bytes each | `slim`, `slim_fn` |
 | `looped` | a function that calls itself last is a loop | `searches` |
@@ -162,6 +166,10 @@ it instruction by instruction, the prelude too. Its header has the register map.
 * dev.py's VU_X64_OBJECT: `own` (the default on a Mac), `text`, or `both`: both ways, and every section of the
   object files and of the linked programs compared, byte for byte. sweep.py counts a difference as wrong. Run it
   that way after a change to macho.vu or a new instruction in emit.vu. Without a Mac: `python3 macho_check.py` (needs clang).
+
+* Loads side by side become one `ldp`, but never a list's or text's place, length and capacity: one of them has often
+  just been stored, and the pair waits for that to reach the cache (a few percent in loops that push: mem/recs 48 to 52%).
+* Raw routines in the prelude can't use %rsp as an address: the lowering has its own way with the stack.
 
 What to try next. The figures are Graviton4's, of LLVM:
 
