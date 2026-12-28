@@ -22,6 +22,8 @@
 
 import macho
 
+const APART = true
+
 type L:
   since: Int = 0  # where in out the function's first check since the last failures() is
   out: [Str] = []
@@ -218,13 +220,16 @@ fn magic(k: Int, var after: Int) -> Int:
   after = p - 64
   return q2 +% 1
 
-# d = d / k or d % k for a constant k > 0
-fn divide(var l: L, d: Str, k: Int, rest: Bool):
+# d = d / k or d % k for a constant k > 0. whole: d isn't negative.
+fn divide(var l: L, d: Str, k: Int, rest, whole: Bool):
   l.flags = ""
   if k == 1:
     if rest: put(&l, "mov {d},#0")
     return
   if k & (k - 1) == 0:
+    if rest and whole:
+      put(&l, "and {d},{d},#{k - 1}")
+      return
     if rest:
       put(&l, "negs x13,{d}")
       put(&l, "and x14,{d},#{k - 1}")
@@ -233,6 +238,9 @@ fn divide(var l: L, d: Str, k: Int, rest: Bool):
       return
     var s = 0
     while (1 << s) < k: s += 1
+    if whole:
+      put(&l, "lsr {d},{d},#{s}")
+      return
     put(&l, "asr x13,{d},#63")
     put(&l, "add x13,{d},x13,lsr #{64 - s}")
     put(&l, "asr {d},x13,#{s}")
@@ -244,9 +252,10 @@ fn divide(var l: L, d: Str, k: Int, rest: Bool):
   if m < 0: put(&l, "add x13,x13,{d}")
   if s > 0: put(&l, "asr x13,x13,#{s}")
   if rest:
-    put(&l, "add x13,x13,x13,lsr #63")
+    if not whole: put(&l, "add x13,x13,x13,lsr #63")
     constant(&l, "x14", k)
     put(&l, "msub {d},x13,x14,{d}")
+  elif whole: put(&l, "mov {d},x13")
   else: put(&l, "add {d},x13,x13,lsr #63")
 
 fn shift(scale: Int) -> Str:
@@ -624,8 +633,8 @@ fn lower(var l: L, op: Str, a: Str, b: Str):
       put(&l, "umulh x13,x9,{s}")
       put(&l, "mul x9,x9,{s}")
       put(&l, "mov x2,x13")
-    "divk": divide(&l, xreg(l, b), num(a[1..a.len]), false)
-    "modk": divide(&l, xreg(l, b), num(a[1..a.len]), true)
+    "divk", "divkn": divide(&l, xreg(l, b), num(a[1..a.len]), false, op == "divkn")
+    "modk", "modkn": divide(&l, xreg(l, b), num(a[1..a.len]), true, op == "modkn")
     "divr", "modr":
       let s = source(&l, a, 8, "x14")
       let d = xreg(l, b)
@@ -1008,6 +1017,9 @@ fn polish(var out: [Str]):
     let ob = plain(b[cb + 1..b.len], &bb)
     if ba == "" or ba != bb or oa % 8 != 0 or ob % 8 != 0: continue
     if load and (ra == rb or ra == ba): continue
+    # (a list's or a text's length and capacity, 8 and 16: one of them has often just been stored, and a load of both
+    # waits until that's in the cache. The same for where it is and its length.)
+    if load and ba != "sp" and ba != "x29" and (min(oa, ob) == 8 or (min(oa, ob) == 0 and APART)): continue
     let name = "ldp" if load else "stp"
     if ob == oa + 8 and oa >= -512 and oa <= 504: out[j] = " {name} {ra},{rb},[{ba},#{oa}]\n"
     elif oa == ob + 8 and ob >= -512 and ob <= 504: out[j] = " {name} {rb},{ra},[{ba},#{ob}]\n"

@@ -1,0 +1,37 @@
+# attack: texts that share a start of any length, some of them nothing but it, zero bytes, bytes over 127, the same ones
+# many times; few and many; both ways; the order of the same ones kept
+type T:
+  s: Str
+  id: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn main():
+  var s = 5
+  var bad = 0
+  var h = 0
+  let long = "a start that all of them have in common"
+  for n in [2, 3, 100, 255, 256, 257, 700, 4000]:
+    for shared in [0, 1, 7, 8, 9, 16, 23, 39]:
+      for kind in 0..4:
+        var ts: [T] = []
+        for i in 0..n:
+          var t = long[0..shared] + ""
+          let more = next(&s) % (3 if kind == 0 else 12)
+          for k in 0..more:
+            if kind == 1: t += chr(next(&s) % 3)
+            elif kind == 2: t += chr(120 + next(&s) % 16)
+            else: t += chr(97 + next(&s) % 3)
+          if kind == 3: t += "same end of all of them"
+          ts.push(T(t, i))
+        ts.sort(key: fn(t) => t.s)
+        for i in 1..n:
+          if ts[i].s < ts[i - 1].s or (ts[i].s == ts[i - 1].s and ts[i].id < ts[i - 1].id): bad += 1
+        for t in ts: h = h *% 31 +% t.id
+        ts.sort(key: fn(t) => t.s, reverse: true)
+        for i in 1..n:
+          if ts[i].s > ts[i - 1].s or (ts[i].s == ts[i - 1].s and ts[i].id > ts[i - 1].id and false): bad += 1
+        for t in ts: h = h *% 31 +% t.id
+  print("{bad} {h}")

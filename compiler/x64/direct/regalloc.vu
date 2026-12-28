@@ -163,7 +163,7 @@ fn classify(var v: Vars, var x: Ins):
   elif op.startswith("cmp") or op.startswith("test") or op.startswith("ucomis"):
     read_operand(&v, x.a, &u)
     read_operand(&v, x.b, &u)
-  elif op in ["add","sub","imul","addo","subo","imulo","addqo","subqo","and","or","xor","shl","sar","shr","addq","subq","btc","btr","addsd","subsd","mulsd","divsd","sqrtsd","negsd","abssd","divk","modk","divr","modr"]:
+  elif op in ["add","sub","imul","addo","subo","imulo","addqo","subqo","and","or","xor","shl","sar","shr","addq","subq","btc","btr","addsd","subsd","mulsd","divsd","sqrtsd","negsd","abssd","divk","modk","divkn","modkn","divr","modr"]:
     read_operand(&v, x.a, &u)
     read_operand(&v, x.b, &u)
     write_operand(&v, x.b, false, &u, &d)
@@ -517,7 +517,7 @@ fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
           again = true
           continue
       # mov S,%rax; add T,%rax; mov %rax,D -> mov S,D; add T,D
-      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor" or op == "imul" or op == "addo" or op == "subo" or op == "imulo" or op == "divk" or op == "modk" or op == "divr" or op == "modr") and code[j].b == dst:
+      if (op == "add" or op == "sub" or op == "and" or op == "or" or op == "xor" or op == "imul" or op == "addo" or op == "subo" or op == "imulo" or op == "divk" or op == "modk" or op == "divkn" or op == "modkn" or op == "divr" or op == "modr") and code[j].b == dst:
         let k = next_live(code, j, end)
         if k < end and (code[k].op == "mov" or code[k].op == "movq") and code[k].a == dst and not live_after(after, k - start, t):
           let d = code[k].b + ""

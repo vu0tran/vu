@@ -210,6 +210,7 @@ type B:
   status: Bool = true # whether the function can fail or give nil: a caller reads %rdx then
   base: Int = 0       # the locals outside the innermost loop
   fails: Str = ""     # the type of error the function fails with ("": a message)
+  whole: Bool = false   # what binary divides isn't negative
   over: Bool = false    # the next sum or product (binary) may be past what an Int holds
   trusted: Bool = false # support.vu's own functions: nothing in them is checked
   index: [Index] = []   # of the loops around this code
@@ -1332,6 +1333,10 @@ fn cat_short(var b:B,p:Str,s:Str):
   let l=literal(&b,s)
   aside(&b,slow," mov {p},%rdi\n mov {l},%rsi\n call dxcat\n",done)
 
+# Whether e is chr(x), the language's.
+fn is_letter(g:Info,b:B,e:N)->Bool:
+  return e.k=="call" and e.c.len==2 and e.c[0].k=="name" and e.c[0].n=="chr" and lookup(b,"chr")<0 and not ("chr" in g.fun) and typ(g,b,e.c[1].c[0])=="Int"
+
 fn cat(g:Info,var b:B,p:Str,e:N):
   if istext(e) or e.k=="text":
     let s=textbytes(e) if istext(e) else e.v+""
@@ -1371,6 +1376,12 @@ fn cat(g:Info,var b:B,p:Str,e:N):
       b.code += " mov {a},%rax\n mov {z},%rsi\n mov {x},%rcx\n test %rcx,%rcx\n cmovne %rax,%rsi\n mov {p},%rdi\n call dxcat\n"
     elif e.o=="x": call(&b,"vu_str_cat_hexw",[p,x,"${width}",flag(e.n=="0")])
     else: call(&b,"dxcatint",[p,x])
+  elif is_letter(g,b,e):
+    let x=argval(g,&b,e.c[1].c[0])
+    let slow=newlabel(&b)
+    let done=newlabel(&b)
+    b.code+=" mov {x},%rdx\n cmp $127,%rdx\n ja {slow}\n mov {p},%rax\n mov 8(%rax),%rcx\n cmp 16(%rax),%rcx\n jge {slow}\n mov (%rax),%rsi\n mov %dl,(%rsi,%rcx)\n add $1,%rcx\n mov %rcx,8(%rax)\n{done}:\n"
+    aside(&b,slow," mov {p},%rdi\n mov {x},%rsi\n call dxputchr\n",done)
   else:
     let cut=cuts(g,b,e)
     b.peek=cut
@@ -1382,6 +1393,8 @@ fn cat(g:Info,var b:B,p:Str,e:N):
 fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
   let over=b.over
   b.over=false
+  let whole=b.whole
+  b.whole=false
   if op=="*" and w>0:
     call(&b,"Vdxrepeatw",[x,y,"${w}"])
     return
@@ -1446,7 +1459,7 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
   else:
     # (arm64.vu turns these into a multiplication)
     if b.arm and (op=="/" or op=="%") and y.startswith("$") and val(y[1..y.len])>0:
-      b.code+=" mov {x},%rax\n {"divk" if op=="/" else "modk"} {y},%rax\n"
+      b.code+=" mov {x},%rax\n {"divk" if op=="/" else "modk"}{"n" if whole else ""} {y},%rax\n"
       return
     if op=="/" or op=="%":
       # (the lowest Int / -1 doesn't fit: ARM64 gives the lowest again, an x86 traps)
@@ -1463,6 +1476,9 @@ fn binary(var b:B,e:N,op:Str,t:Str,u:Str,x:Str,y:Str,w:Int=0):
       if over: b.code+="{done}:\n"
       return
     if cc!="" and y.startswith("$"): b.code += " mov {x},%rax\n cmp {y},%rax\n"
+    elif op in ["<<",">>",">>>"] and y.startswith("$") and val(y[1..y.len])>=0 and val(y[1..y.len])<64:
+      b.code+=" mov {x},%rax\n {"shl" if op=="<<" else "sar" if op==">>" else "shr"} {y},%rax\n"
+      return
     else: b.code += " mov {x},%rax\n mov {y},%rcx\n"
     if cc!="" and y.startswith("$"): b.code += ""
     elif cc!="": b.code += " cmp %rcx,%rax\n"
@@ -1849,7 +1865,7 @@ fn expr(g:Info,var b:B,e:N):
     b.code+=" {ins[e.o]}{o} {v},%rax\n"
   elif k=="bin" and b.arm and e.t=="Int" and (e.o=="/" or e.o=="%") and known(g,b,e.c[1])>2147483647 and known(g,b,e.c[1])<4611686018427387904:
     expr(g,&b,e.c[0])
-    b.code+=" {"divk" if e.o=="/" else "modk"} ${known(g,b,e.c[1])},%rax\n"
+    b.code+=" {"divk" if e.o=="/" else "modk"}{"n" if span_of(g,b,e.c[0],false).lo>=0 else ""} ${known(g,b,e.c[1])},%rax\n"
   elif k=="bin" and e.o=="%" and e.t=="Int" and wraps(b,e.c[0],e.c[1]):
     expr(g,&b,e.c[0])
     b.code+=" mov %rax,%rcx\n sub {local_slot(b,e.c[1])},%rcx\n cmovns %rcx,%rax\n"
@@ -1878,6 +1894,7 @@ fn expr(g:Info,var b:B,e:N):
       var t=typ(g,b,e.c[0])
       if (u=="Float" or e.t=="Float") and e.o!="in": t="Float"
       b.over=checked(g,b,e)
+      b.whole=b.arm and (e.o=="/" or e.o=="%") and t=="Int" and span_of(g,b,e.c[0],false).lo>=0
       binary(&b,e,e.o,t,u,x,y,width(g,t))
       if e.o=="*" and b.generic and e.t.startswith("[") and open_type(b,e.t[1..e.t.len-1]+""): missed(&b,e,"a repeated list in a generic function")
       if e.o=="*" and e.t.startswith("[") and plain(g,e.t[1..e.t.len-1]+""):
@@ -2127,6 +2144,34 @@ fn same_tree(x:N,y:N)->Bool:
     if not same_tree(x.c[i],y.c[i]): return false
   return true
 
+# if c: xs.push(v), of numbers, where c could be anything (one that's == is taken to be rare): v goes behind the last
+# one every time, and the length grows by c. No branch to guess wrong.
+fn pushed_if(g:Info,var b:B,e:N)->Bool:
+  if e.a or e.b or e.c.len!=2 or e.c[1].k!="block" or e.c[1].c.len!=1 or e.c[1].c[0].k!="exprstmt": return false
+  let call=e.c[1].c[0].c[0]
+  if call.k!="call" or call.c.len!=2 or call.c[0].k!="field" or call.c[0].n!="push" or call.c[0].m!="" or call.c[0].c[0].k!="name": return false
+  let list=call.c[0].c[0]
+  let t=typ(g,b,list)
+  if (t!="[Int]" and t!="[Float]") or e.c[0].k!="bin" or not (e.c[0].o in ["<",">","<=",">=","!="]): return false
+  let m=mirrored(b,list)
+  if m<0 or not ready(g,b,call.c[1].c[0]) or not flat(g,b,e.c[0],true): return false
+  if typ(g,b,call.c[1].c[0])!=t[1..t.len-1]: return false
+  let y=argval(g,&b,call.c[1].c[0])
+  expr(g,&b,e.c[0])
+  let c=save(&b)
+  let x=argval(g,&b,list)
+  let slow=newlabel(&b)
+  let done=newlabel(&b)
+  let len=b.locals[m].len+""
+  let data=b.locals[m].data+""
+  b.code+=" mov {x},%rax\n mov {len},%rcx\n cmp 16(%rax),%rcx\n jae {slow}\n mov {data},%rdx\n"
+  if y.startswith("$"): b.code+=" movq {y},(%rdx,%rcx,8)\n"
+  else: b.code+=" mov {y},%rsi\n mov %rsi,(%rdx,%rcx,8)\n"
+  b.code+=" mov {c},%rcx\n add %rcx,{len}\n mov {len},%rcx\n mov %rcx,8(%rax)\n{done}:\n"
+  aside(&b,slow," mov {c},%rcx\n test %rcx,%rcx\n jz {done}\n mov {x},%rdi\n mov {y},%rsi\n call Vdxpush_slow\n mov {x},%rcx\n mov 8(%rcx),%rdx\n mov %rdx,{len}\n mov (%rcx),%rcx\n mov %rcx,{data}\n",done)
+  kill(&b,path(g,b,list,true),false)
+  return true
+
 # if c: x = a else: x = b, as x = a if c else b
 fn one_target(g:Info,var b:B,e:N)->Bool:
   if e.b or e.c.len!=3: return false
@@ -2207,6 +2252,14 @@ fn span_of(g:Info,b:B,e:N,free:Bool)->Span:
   let y=span_of(g,b,e.c[1],free)
   if e.o=="+" and within(float(x.lo)+float(y.lo)) and within(float(x.hi)+float(y.hi)): return Span(x.lo+y.lo,x.hi+y.hi)
   if e.o=="-" and within(float(x.lo)-float(y.hi)) and within(float(x.hi)-float(y.lo)): return Span(x.lo-y.hi,x.hi-y.lo)
+  # (one that's past what an Int holds stops the program, so that the other side of it still says something)
+  if not b.trusted and (e.o=="+" or e.o=="-"):
+    let low=float(x.lo)+float(y.lo) if e.o=="+" else float(x.lo)-float(y.hi)
+    let high=float(x.hi)+float(y.hi) if e.o=="+" else float(x.hi)-float(y.lo)
+    var out=Span()
+    if within(low): out.lo=x.lo+y.lo if e.o=="+" else x.lo-y.hi
+    if within(high): out.hi=x.hi+y.hi if e.o=="+" else x.hi-y.lo
+    return out
   if e.o=="*":
     let p=float(x.lo)*float(y.lo)
     let q=float(x.lo)*float(y.hi)
@@ -2218,6 +2271,7 @@ fn span_of(g:Info,b:B,e:N,free:Bool)->Span:
       let m=x.hi*y.lo
       let n=x.hi*y.hi
       return Span(min(min(i,j),min(m,n)),max(max(i,j),max(m,n)))
+    if not b.trusted and x.lo>=0 and y.lo>=0: return Span(0,9223372036854775807)
   if e.o=="%" and y.lo>0:
     let top=y.hi-1
     return Span(0 if x.lo>=0 else max(x.lo,0-top),min(top,max(x.hi,0)))
@@ -3306,7 +3360,7 @@ fn invoke1(g:Info,var b:B,e:N):
         call(&b,"vu_sort_f64" if t=="[Float]" else "vu_sort_i64",[data,len,back])
       else: call(&b,"Vdxsorttexts" if cmp=="$.Lstrlt" else "Vdxsort",[x,cmp,back])
     elif n=="swap":
-      b.code += " mov {x},%rax\n mov {y},%rcx\n mov {z},%rdx\n cmp 8(%rax),%rcx\n jae .Lbounds\n cmp 8(%rax),%rdx\n jae .Lbounds\n mov (%rax),%rax\n lea (%rax,%rcx,8),%rdi\n lea (%rax,%rdx,8),%rsi\n call dxswap\n"
+      b.code += " mov {x},%rax\n mov {y},%rcx\n mov {z},%rdx\n cmp 8(%rax),%rcx\n jae .Lbounds\n cmp 8(%rax),%rdx\n jae .Lbounds\n mov (%rax),%rax\n lea (%rax,%rcx,8),%rdi\n lea (%rax,%rdx,8),%rsi\n mov (%rdi),%rax\n mov (%rsi),%rcx\n mov %rcx,(%rdi)\n mov %rax,(%rsi)\n"
     elif n=="split" or n=="chars":
       var only= -1
       if n=="split" and e.c.len==2 and istext(e.c[1].c[0]) and textbytes(e.c[1].c[0]).len==1: only=int(textbytes(e.c[1].c[0])[0])
@@ -3402,7 +3456,7 @@ fn invoke1(g:Info,var b:B,e:N):
     else: missed(&b,h,"method "+t)
     return
   if more_calls(g,&b,e,p): return
-  if n=="swap": call(&b,"dxswap",p)
+  if n=="swap": b.code+=" mov {x},%rdi\n mov {y},%rsi\n mov (%rdi),%rax\n mov (%rsi),%rcx\n mov %rcx,(%rdi)\n mov %rax,(%rsi)\n"
   elif n=="chan": call(&b,"vu_chan_new",[x,"$8","$0","$1"])
   elif n=="Ffi": b.code += " xor %eax,%eax\n"
   elif n=="panic": b.code+=" mov {x},%rcx\n mov (%rcx),%rsi\n mov 8(%rcx),%rdx\n mov ${e.line % 1000000},%edi\n call vu_panic\n"
@@ -3428,7 +3482,13 @@ fn invoke1(g:Info,var b:B,e:N):
   elif n=="sqrt": b.code+=" movq {x},%xmm0\n sqrtsd %xmm0,%xmm0\n movq %xmm0,%rax\n"
   elif n=="exit": call(&b,"exit",p)
   elif n=="str": call(&b,"dxbytes",p)
-  elif n=="chr": sret(&b,"vu_chr",[x,"$1"])
+  elif n=="chr":
+    # (one of ASCII is there already, for good)
+    let l=newlabel(&b)
+    let done=newlabel(&b)
+    b.code+=" mov {x},%rcx\n cmp $127,%rcx\n ja {l}\n lea (%rcx,%rcx,2),%rcx\n mov $dxletters,%eax\n lea (%rax,%rcx,8),%rax\n jmp {done}\n{l}:\n"
+    sret(&b,"vu_chr",[x,"$1"])
+    b.code+="{done}:\n"
   elif n=="int" or n=="float" or n=="byte":
     let a = typ(g,b,e.c[1].c[0])
     if a=="Str":
@@ -4981,6 +5041,7 @@ fn stmt1(g:Info,var b:B,e:N):
     b.code += " jmp "+b.cont+"\n"
   elif k=="if" and one_target(g,&b,e): return
   elif k=="if" and counted(g,&b,e): return
+  elif k=="if" and pushed_if(g,&b,e): return
   elif k=="if":
     let no = newlabel(&b)
     let end = newlabel(&b)
@@ -6075,6 +6136,10 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool,alone:Bool):
   print(".Lnull:")
   for i in 0..variants: print(".quad {i},0")
   print(".Lnotext: .quad .Lnotext,0,0")
+  print("dxletters:")
+  for i in 0..128: print(".quad dxletterb+{2*i},1,0")
+  print("dxletterb:")
+  for i in 0..128: print(".byte {i},0")
   print(".Lwhy: .ascii \"{WHY}\"")
   print(".balign 8")
   print(".Lstrlt: .quad dxstrlt")
@@ -6569,6 +6634,36 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool,alone:Bool):
   # dxcat(s, t): s += t, up to 32 bytes where s has room for them
   # (up to 16 bytes, most often: 16 are copied whatever the length, where both sides have them. Those
   # past the end of t are garbage behind the end of s; the check keeps them on t's own page. An empty t may have no address)
+  # dxputchr(text, n): text += chr(n)
+  print("dxputchr:")
+  print(" cmp $127,%rsi")
+  print(" ja 1f")
+  print(" lea (%rsi,%rsi,2),%rsi")
+  print(" mov $dxletters,%eax")
+  print(" lea (%rax,%rsi,8),%rsi")
+  print(" jmp dxcat")
+  print("1:")
+  print(" push %rbx")
+  print(" push %r12")
+  print(" sub $8,%rsp")
+  print(" mov %rdi,%rbx")
+  print(" mov %rsi,%r12")
+  print(" mov $24,%edi")
+  print(" call dxsmall")
+  print(" mov %r12,%rsi")
+  print(" mov %rax,%r12")
+  print(" mov %rax,%rdi")
+  print(" mov $1,%edx")
+  print(" call "+("sret:" if arm else "")+"vu_chr")
+  print(" mov %rbx,%rdi")
+  print(" mov %r12,%rsi")
+  print(" call dxcat")
+  print(" mov %r12,%rdi")
+  print(" call dxdropstr")
+  print(" add $8,%rsp")
+  print(" pop %r12")
+  print(" pop %rbx")
+  print(" ret")
   print("dxcat:")
   print("Vdxcat:")
   print(" mov 8(%rsi),%rdx")

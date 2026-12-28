@@ -1,0 +1,50 @@
+# attack: numbers pushed where a condition holds, without a branch: the list growing in the middle, what's known of it
+# after, conditions that call, the value the condition is about, Floats, two lists, one that's emptied; divisions and
+# remainders of what can't be negative, and of what can; shifts by numbers and by variables; swaps
+fn half(x: Int) -> Int: return x / 2
+
+fn main():
+  let n = arg(1, 1000)
+  var a: [Int] = []
+  var b: [Int] = []
+  var f: [Float] = []
+  var s = 0
+  for i in 0..n:
+    let v = (i * 7 + 3) % 11
+    if v != 3: a.push(v)
+    if v > 5: b.push(i)
+    if half(v) <= 2: a.push(-v)
+    let x = float(v) * 0.5
+    if x < 2.5: f.push(x)
+    s += a.len * 3 + b.len
+    if a.len > 0: s += a[a.len - 1]
+    if i % 300 == 299:
+      b.truncate(0)
+      if v >= 0: b.push(7)
+      s += b[0] + b.len
+  var t = 0
+  for x in a: t = t *% 31 +% x
+  for x in b: t = t *% 31 +% x
+  var g = 0.0
+  for x in f: g += x
+  var u = 0
+  for i in -40..40:
+    let w = i * 1234567
+    u = u *% 31 +% (w / 8 + w % 8 + w / 7 + w % 7 + (w >> 3) + (w >>> 60) + (w << 2) + w / 1000 + w % 1000)
+    let p = abs(w) + 1
+    u = u *% 31 +% (p / 8 + p % 8 + p / 7 + p % 7 + (p + i * i) % 64 + (p * 3) / 13 + (p - 5) % 16 + (p - 5) / 4)
+    let k = i & 31
+    u = u *% 31 +% ((w >> k) ^ (w << k) ^ (w >>> k))
+  let big = 9223372036854775807 - (n - 1000)
+  u = u *% 31 +% (big / 3 + big % 1000 + big / 4096 + big % 4096)
+  var c = [1, 2, 3]
+  var d = [4, 5]
+  swap(&c, &d)
+  swap(&c[0], &d[2])
+  c.swap(0, 1)
+  print("{a.len} {b.len} {f.len} {s} {t} {g} {u} {c[0]}{c[1]}{d[0]}{d[1]}{d[2]}")
+  if n < 0: a.push(1)
+  var few: [Int] = []
+  for i in 0..3:
+    if i != 1: few.push(i)
+  print("{few[1]} {few[n - 999]}")
