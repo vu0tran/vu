@@ -7,6 +7,17 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## No versions for newer CPUs under Clang 14
+
+The compiler built with Clang 14 (Ubuntu 22.04's) for a plain x86-64 CPU stopped with a segmentation fault on
+any larger program. Found in the release's dry run, where the profile-guided build crashed and the package was
+built with gcc instead, which works. Clang 14 is the first with `target_clones`, which the "Versions for newer CPUs"
+round uses, and in `parse_mods` one version read a static variable of its own where its parameter should
+have been. No smaller program that shows it was found. No release had this: 0.4.0 came before the versions.
+
+`VU_CLONE` is now on from Clang 15. Checked with the compiler itself, checking `vuc.vu`, vknip, vlint and vgolint:
+Clang 14 crashed on all four at `-O3`, and is right on all four with this change; Clang 15 with its versions is right on
+all four at `-O3`, and 15, 16 and 18 on the first three at `-O1`. gcc, and Clang from 15, get the same C as before.
 ## Searches of a struct's list by a key that changes skip what can't match
 
 `for i, r in b.rows: if r.name == name: return i` read every element each time: kept scans (below) take a
@@ -75,6 +86,18 @@ of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gc
 had changed it when they were built by the direct backend: a text that has room grows where it is, and only its
 address was kept. It now keeps the text as it was (arguments are evaluated in the order written, SPEC). Found by main's
 test 7414. 99 forms, each with a text that has room, are in `cases/args_in_order.vu`; all give what vuc's own build gives.
+
+**More of it**: `fuzz_order.py`, new, writes random lines in which a later part changes what an earlier one reads (texts,
+lists, maps, records, optionals, fields, elements and views, by functions, methods, closures and prints), and compares
+each with the same line spelled out step by step. It found that `xs = f(&xs)`, where f gives xs another list, let the old
+list go twice: the program stopped with a segmentation fault or could go on with wrong values. So did a text, a map or a
+record. Also mended: `xs == f(&xs)`, `x in f(&x)`, `m.get(k, f(&m))` and the key of a map written out, which were read
+after the change. `cases/args_changed.vu` has these.
+
+Both faults were in the direct backend from its first merge on (#269), without a message where the value was wrong.
+`vu build` has neither the double free nor the wrong arguments; in five kinds of line it doesn't go from left to right
+itself: `"{s}{f(&s)}"`, `{f(&s): g(&s)}`, `x in [f(&x)]`, `xs == f(&xs)` and `m.get(k, f(&m))`. There the direct backend
+and `vu build` differ until that's mended.
 
 ## Direct backend: a function named like a built-in method
 
@@ -8368,8 +8391,10 @@ stopped compiling: 851 programs of its tests and examples check as before. **The
 `vu check --server` checks a buffer again and again from one process, `vu build --report` says which optimizations a build
 used and where, `vu build --lib --glue` and `-o NAME.o` fit a library into another program's build, and an edit no longer
 compiles a whole program again. `vu speedup` takes `tuple[float, float]` and no longer hangs on inputs that Python never finishes.
-**A wrong answer mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word, and
-`groups[r.city].push(r)` could stop with "key not found". In the repository, not yet in `vu build`:
+**Wrong answers mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word,
+`groups[r.city].push(r)` could stop with "key not found", and `xs[next()].s += "{a}{b}"` ran `next()` for each piece of the
+text, which could put the pieces in different elements and write past the end of one. An assignment now computes its value,
+then finds its place, once: a program whose value changes the index it appends at can do something else than before. In the repository, not yet in `vu build`:
 a backend of Vu's own that needs no LLVM (`compiler/x64/direct`), which built a 30,000-line program in 4.5 s where Clang took 117.
 
 **0.4.0** (2026-12-01): rounds 31 to 34 and the speed rounds after them. Every web route says who may call it (`web.Anyone`,

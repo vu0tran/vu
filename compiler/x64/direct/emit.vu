@@ -1646,13 +1646,27 @@ fn impure(e:N)->Bool:
     if impure(x): return true
   return false
 
+# Whether a value of type t is held by its address, and what's there can change.
+fn copied_whole(g:Info,t:Str)->Bool: return tabled(t) and t.find("?")<0 and t!="Str" and owning(g,t)
+
+# The value x of the place e, as something that what changes the place next leaves alone: a text grows where it is, and
+# a list or a map does, or goes when the place gets another.
+fn as_it_was(g:Info,var b:B,e:N,x:Str)->Str:
+  let t=typ(g,b,e)
+  if t=="Str":
+    b.code+=" mov {x},%rax\n"
+    keep_value(g,&b,e)
+  else:
+    let of=shape(&b,t)
+    call(&b,"Vdxdup",[of,x])
+  return save(&b)
+
 # e's value, taken now: a variable's own slot won't do when what runs next changes it.
 fn early(g:Info,var b:B,e:N,next:N)->Str:
-  if typ(g,b,e)=="Str" and is_place(g,b,e) and impure(next) and (root(e)=="" or changes(next,root(e))):
-    # (a text grows where it is)
+  if is_place(g,b,e) and impure(next) and (root(e)=="" or changes(next,root(e))) and (typ(g,b,e)=="Str" or copied_whole(g,typ(g,b,e))):
     expr(g,&b,e)
-    keep_value(g,&b,e)
-    return save(&b)
+    let x=save(&b)
+    return as_it_was(g,&b,e,x)
   if e.k=="name" and changes(next,e.n):
     expr(g,&b,e)
     return save(&b)
@@ -1979,7 +1993,7 @@ fn expr(g:Info,var b:B,e:N):
         if x.k!="pair" or not t.startswith("{{"):
           missed(&b,e,"map of "+x.k)
           break
-        let key=argval(g,&b,x.c[0])
+        let key=early(g,&b,x.c[0],x.c[1])
         let v=storeval(g,&b,x.c[1])
         call(&b,"Vdxentry",[p,key,flag(t.startswith("{{Str:")),"$1"])
         if e.c.len==1 or b.leak or not owning(g,map_value(t)) or keys_apart(e): b.code+=" mov {v},%rcx\n mov %rcx,(%rax)\n"
@@ -3338,14 +3352,14 @@ fn invoke1(g:Info,var b:B,e:N):
   var t = ""
   var indirect = false
   var dest = ""
+  var held=false
   if method and not h.t.startswith("<"):
     t = typ(g,b,h.c[0])
     var recv = argval(g,&b,h.c[0])
-    if t=="Str" and not recv.startswith("$") and changed_later(g,b,h.c[0],e,1):
+    if (t=="Str" or (leaves(h) and copied_whole(g,t))) and not recv.startswith("$") and changed_later(g,b,h.c[0],e,1):
       # (s.f(change(&s)): s as it was before)
-      b.code+=" mov {recv},%rax\n"
-      keep_value(g,&b,h.c[0])
-      recv=save(&b)
+      recv=as_it_was(g,&b,h.c[0],recv)
+      held=true
     p.push(recv)
   elif not method and lookup(b,n)>=0 and b.locals[lookup(b,n)].lam>=0:
     melt_call(g,&b,e,"",false)
@@ -3404,7 +3418,7 @@ fn invoke1(g:Info,var b:B,e:N):
     let new=not b.leak and p[0].startswith("-") and fresh(g,h.c[0]) and (mine or own or not owning(g,map_value(t)))
     let slot=p[0]+""
     var m=copy_path(h.c[0])
-    if calls(m) or m.k=="map" or (indexed(m) and impure(d)):
+    if held or calls(m) or m.k=="map" or (indexed(m) and impure(d)):
       # (the map is computed already, once)
       let name=newlabel(&b)
       b.locals.push(Local(name+"",p[0]+"",t+"",false))
@@ -5099,6 +5113,8 @@ fn pushed_first(g:Info,b:B,e:N)->Bool:
 fn value_first(g:Info,var b:B,e:N)->Bool:
   let lhs=e.c[0]
   if indexed(lhs) and impure(e.c[1]): return true
+  # (xs = change(&xs): the old value to let go is the one that's there afterwards)
+  if e.o=="=" and not b.leak and impure(e.c[1]) and (root(lhs)=="" or changes(e.c[1],root(lhs))) and owning(g,typ(g,b,lhs)): return true
   if e.o!="=": return calls(lhs)
   # (else assign() goes by that order, but for the old value, which has to be let go)
   if not calls(lhs) or b.leak or in_place(e): return false

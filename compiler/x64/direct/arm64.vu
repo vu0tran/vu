@@ -1055,7 +1055,7 @@ fn renamed(s: Str, names: {Str: Bool}) -> Str:
     if name == "":
       if at < s.len and s[at] == '"' or at >= s.len: break
       continue
-    if name in names:
+    if name.startswith(".L") and name in names:
       to += s[from..at - name.len] + "x" + name[1..name.len]
       from = at
   return to + s[from..s.len]
