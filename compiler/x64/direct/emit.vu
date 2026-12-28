@@ -1114,7 +1114,7 @@ fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
     b.sure=b.seen.len
     texteq_once(g,&b,e.c[0],x,member_texts(g,e.c[1]),l,yes,false)
     return
-  if e.k=="bin" and e.o=="in" and typ(g,b,e.c[1]).startswith("{{") and not new_map(g,b,e):
+  if e.k=="bin" and e.o=="in" and typ(g,b,e.c[1]).startswith("{{") and not new_map(g,b,e) and not left_first(g,b,e):
     find_cell(g,&b,e.c[1],e.c[0])
     b.code+=" test %rax,%rax\n {"jnz" if yes else "jz"} {l}\n"
     b.sure=b.seen.len
@@ -2001,6 +2001,16 @@ fn expr(g:Info,var b:B,e:N):
     b.code+=" mov %rax,%rcx\n sub {local_slot(b,e.c[1])},%rcx\n cmovns %rcx,%rax\n"
   elif k=="bin" and (e.o=="and" or e.o=="or"):
     boolean(g,&b,e)
+  elif left_first(g,b,e):
+    let depth=b.locals.len
+    var ask=copy_path(e)
+    ask.c[0]=held_now(g,&b,e.c[0])
+    if typ(g,b,e.c[0])=="Str" and not b.leak and b.locals.len>depth: b.locals[b.locals.len-1].drop="Str"
+    expr(g,&b,ask)
+    let there=save(&b)
+    drop_from(&b,depth)
+    scope(&b,depth)
+    b.code+=" mov {there},%rax\n"
   elif new_map(g,b,e):
     let of=typ(g,b,e.c[1])
     var ask=copy_path(e)
@@ -3350,7 +3360,6 @@ fn repeat_into(g:Info,var b:B,lhs:N,rhs:N):
   let p=save(&b)
   call(&b,"Vdxreserve",[p,n])
   b.code+=" mov {p},%rdi\n mov {n},%rcx\n xor %eax,%eax\n test %rcx,%rcx\n cmovs %rax,%rcx\n mov %rcx,8(%rdi)\n mov (%rdi),%rdi\n mov {v},%rax\n rep stosq\n"
-  apart_each(g,&b,typ(g,b,lhs),p)
 
 # What a call may have changed through its & arguments.
 fn refs(g:Info,var b:B,e:N):
@@ -3842,7 +3851,8 @@ fn invoke1(g:Info,var b:B,e:N):
       if t=="Str":
         place(g,&b,h.c[0],false)
         let slot=save(&b)
-        b.code+=" mov (%rax),%rdi\n call dxmutable\n mov {slot},%rcx\n mov %rax,(%rcx)\n mov %rax,%rdi\n mov {y},%rsi\n mov $1,%edx\n call vu_str_reserve_n\n"
+        let own=newlabel(&b)
+        b.code+=" mov (%rax),%rdi\n mov %rdi,%rax\n cmpq $0,16(%rdi)\n jg {own}\n call dxgrown\n mov {slot},%rcx\n mov %rax,(%rcx)\n{own}:\n mov %rax,%rdi\n mov {y},%rsi\n mov $1,%edx\n call vu_str_reserve_n\n"
       else: call(&b,"Vdxreserve",p)
     elif t.startswith("[") and n!="sort" and n!="swap": missed(&b,h,"method "+t)
     elif n=="join":
@@ -5865,13 +5875,17 @@ fn stmt1(g:Info,var b:B,e:N):
     let n=argval(g,&b,e.c[1])
     b.code+=" mov {at},%rax\n cmp {n},%rax\n jae .Lbounds\n"
   elif k=="fanout":
+    b.env=0
     let does=argval(g,&b,e.c[0])
+    let size=b.env
     let turns=argval(g,&b,e.c[1])
     # (16 pieces for each thread, as in C)
     call(&b,"vu_par_threads",[])
     b.code+=" mov %eax,%ecx\n shl $4,%rcx\n mov {turns},%rax\n cqto\n idiv %rcx\n add $1,%rax\n"
     let piece=save(&b)
     call(&b,"vu_par_run_auto_ck",["$Vdxturns",does,turns,piece,"$0"])
+    # (every turn is done: nobody has what the closure used)
+    if size>0 and e.c[0].k=="lambda" and not b.leak and does.startswith("-"): b.code+=" mov {does},%rdi\n mov ${size},%esi\n call Vdxfree\n"
     # (what it wrote may be anything known here)
     kill_all(g,&b,e.c[0].c[1])
   elif k=="rewind":
@@ -5920,7 +5934,8 @@ fn appended(e:N,name:Str)->Bool:
 # x.f = [v] * n fills the list x.f already has (an optional one may have none)
 fn in_place(e:N)->Bool:
   let rhs=e.c[1]
-  return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and rhs.t.startswith("[") and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
+  # (only numbers: what has a block of its own is another one in each place, and the old ones have to go)
+  return e.o=="=" and rhs.k=="bin" and rhs.o=="*" and (rhs.t in ["[Int]","[Float]","[Bool]","[Byte]"]) and rhs.c[0].k=="list" and rhs.c[0].c.len==1 and e.c[0].k=="field"
 
 # The value of e, computed now, as a variable nothing else names: a var, which has a copy of its own of
 # a struct or a text that's somewhere already (or only a view of one).
@@ -6093,6 +6108,8 @@ fn assign(g:Info,var b:B,e:N):
         let own = newlabel(&b)
         b.code += " cmpq $0,16(%rax)\n jle {own}\n{l}:\n"
         aside(&b,own," mov {x},%rdi\n call dxgrown\n mov {addr},%rcx\n mov %rax,(%rcx)\n mov %rax,{x}\n",l)
+        # (the text read here before, by a slice of it, may be gone now)
+        kill(&b,path(g,b,lhs,true),false)
         if uses(rhs,root(lhs)):
           let part=alloc(&b,3)
           cat(g,&b,part,rhs)
@@ -6592,10 +6609,33 @@ fn prelude(arm:Bool,mac:Bool,variants:Int,throws_out:Bool,alone:Bool,maps:[Str])
   print(" je 9f")
   print(" cmpq $0,%fs:dxdepth@tpoff")
   print(" jne 9f")
+  # (what's new of it is zeroed, as in a new one: push_record and dxdropin look at places past the end. Linux's
+  # malloc says at a block whether it's pages of its own: those come zeroed, but for the word its old end was in)
+  print(" push %rsi")
+  print(" push %rdx")
   print(" mov %rdx,%rsi")
   print(" sub $8,%rsp")
   print(" call __real_realloc")
   print(" add $8,%rsp")
+  print(" pop %rcx")
+  print(" pop %rsi")
+  print(" test %rax,%rax")
+  print(" jz .Lbounds")
+  print(" lea (%rax,%rsi),%rdi")
+  print(" sub %rsi,%rcx")
+  print(" jbe 2f")
+  print(" shr $3,%rcx")
+  if not mac:
+    print(" mov -8(%rax),%rdx")
+    print(" test $2,%rdx")
+    print(" jz 1f")
+    print(" mov $1,%ecx")
+    print("1:")
+  print(" mov %rax,%rsi")
+  print(" xor %eax,%eax")
+  print(" rep stosq")
+  print(" mov %rsi,%rax")
+  print("2:")
   print(" ret")
   print("9:")
   print(" xor %eax,%eax")
@@ -12540,6 +12580,11 @@ fn pins():
   print(" jne 1b")
   print("2:")
   print(" ret")
+
+# x in m: whether x has to be computed before m is (find_cell has the map first, as m[x] wants it).
+fn left_first(g:Info,b:B,e:N)->Bool:
+  if e.k!="bin" or e.o!="in" or not calls(e.c[1]) or not typ(g,b,e.c[1]).startswith("{{"): return false
+  return impure(e.c[0]) or (root(e.c[0])!="" and changes(e.c[1],root(e.c[0])))
 
 # x in f(): whether e asks this of a map that was made for the question.
 fn new_map(g:Info,b:B,e:N)->Bool:

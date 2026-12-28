@@ -1,0 +1,25 @@
+# what a par loop's closure uses goes when the loop is done, however often the loop runs
+fn work(n: Int) -> Int:
+  var x = n % 97 + 2
+  var s = 0
+  while x != 1 and s < 60:
+    x = x / 2 if x % 2 == 0 else 3 * x + 1
+    s += 1
+  return s
+
+fn row(n: Int, k: Int, names: [Str]) -> Int:
+  var a = [0] * n
+  var b = [0.0] * n
+  par for i in 0..n:
+    a[i] = work(i + k) + names[i % names.len].len
+    b[i] = float(a[i]) / 2.0
+  var t = 0
+  for i in 0..n: t = (t * 31 + a[i] + int(b[i])) % 1000003
+  return t
+
+fn main():
+  var names: [Str] = []
+  for i in 0..5: names.push("xxxxx"[0..i])
+  var t = 0
+  for k in 0..2000: t = (t * 7 + row(k % 40, k, names)) % 1000003
+  print("{t}")

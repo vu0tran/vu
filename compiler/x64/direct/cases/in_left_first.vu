@@ -1,0 +1,28 @@
+# x in m: x comes first, also when m is a map made for it or found by a call
+fn say(var log: [Str], s: Str) -> Str:
+  log.push(s + "")
+  return s + ""
+
+fn num(var log: [Str], i: Int) -> Int:
+  log.push("{i}")
+  return i
+
+fn table(var log: [Str], s: Str) -> {Str: Int}:
+  log.push("t" + s)
+  return {s: 1}
+
+fn main():
+  var log: [Str] = []
+  let ms = [{"a": 1}, {"b": 2}]
+  var x = "k"
+  var n = 0
+  for i in 0..3:
+    if say(&log, "a") in {say(&log, "b"): say(&log, "c")}: n += 1
+    if say(&log, "b") not in table(&log, "b"): n += 10
+    if say(&log, "b") in ms[i % 2]: n += 100
+    let both = num(&log, 4) in {num(&log, 4): num(&log, 5)} and say(&log, "z") in table(&log, "y")
+    if both: n += 1000
+    while n < 9 and say(&log, "w") not in ms[(i + 1) % 2]: n += 1
+    if x in table(&log, "k"): n += 10000
+    x += "k"
+  print("{" ".join(log)} {n} {x}")

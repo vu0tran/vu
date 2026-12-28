@@ -126,11 +126,11 @@ fn dxrepeatw(p,n0,w: Int) -> Int:
   let n = max(0,n0)
   let r = dxnew(3)
   let m = dxload(p,1)
-  let d = dxnew(max(1,n*m*w))
+  let d = dxnew(max(1,n*m)*w)
   for i in 0..n: dxcopy(d+8*i*m*w,dxload(p,0),m*w)
   dxstore(r,0,d)
   dxstore(r,1,n*m)
-  dxstore(r,2,max(1,n*m*w)/w)
+  dxstore(r,2,max(1,n*m))
   return r
 
 # Sorted as pointers to the elements, then moved.

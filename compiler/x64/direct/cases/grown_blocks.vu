@@ -1,0 +1,36 @@
+# a big list that grows where it lies has old bytes in what's new: a list of structs looks there
+type R:
+  id: Int
+  tags: [Int]
+
+type K:
+  a, b: Int
+
+fn fill(n: Int) -> Int:
+  var xs: [Int] = []
+  for i in 0..n: xs.push(1234567 + i * 99999999999)
+  return xs[n - 1] % 1000 + xs[n / 2] % 1000
+
+fn owned(n, r: Int) -> Int:
+  var rs: [R] = []
+  for i in 0..n: rs.push(R(i, [i, r]))
+  var h = 0
+  for x in rs: h = (h * 31 + x.id + x.tags[1]) % 1000003
+  return h
+
+fn plain(n, r: Int) -> Int:
+  var ks: [K] = []
+  for i in 0..n: ks.push(K(i, r))
+  var h = 0
+  for k in ks: h = (h * 31 + k.a + k.b) % 1000003
+  return h
+
+fn main():
+  var h = 0
+  for r in 0..3:
+    for n in [30000, 40000, 70000, 140000]:
+      h = (h * 7 + fill(n * 3)) % 1000003
+      h = (h * 7 + owned(n, r)) % 1000003
+      h = (h * 7 + fill(n)) % 1000003
+      h = (h * 7 + plain(n, r)) % 1000003
+  print("{h}")
