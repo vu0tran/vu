@@ -93,8 +93,6 @@ keeps (`own Str`), a list it changes other than numbers' and bytes', or more tha
 A handle of C's (a type in an extern block) isn't freed when its variable ends, so what its drop function does
 doesn't happen. par loops run on one thread.
 
-Values that closures hold are never freed (bench/design/hof2 runs out of memory).
-A text stored in more than one place is never freed, so watch mode and very
-large workspaces still accumulate memory. Avoid
+Some values stay until the program ends (cases/left.txt says which and why). Avoid
 file-changing modes such as --fix, which are untested.
 See RESULTS.md and measurements for timing details.

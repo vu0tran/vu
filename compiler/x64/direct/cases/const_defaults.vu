@@ -1,0 +1,13 @@
+# A field whose default is a constant map or list: every value gets its own.
+const M = {"a": 1}
+const P = [("one", "-1"), ("two", "[]")]
+type O:
+  m: {Str: Int} = M
+  p: [(Str, Str)] = P
+fn main():
+  for i in 0..3:
+    var o = O()
+    o.m["b"] = 2
+    o.p.push(("x", "y"))
+    let q = O()
+    print("{o.m.len} {q.m.len} {M.len} {o.p.len} {q.p.len} {P.len}")

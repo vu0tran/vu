@@ -28,8 +28,11 @@ On x86-64, before optionals, connections and the rest came in, with
 the six optimizations of RESULTS.md, of 2,296: 2,084 right, 209 refused, 3 wrong: 1725 printed -nan for nan and 833
 rounded 4503599627370497.5 down (both mended since: cases/number_texts.vu), and 5847 is right on its own but takes 6 GB.
 A wrong one is
-a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine. design/hof2 runs out of memory
-(closures are never freed).
+a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine.
+
+**Memory**: every value goes when its holder ends (escapes, goes_out, fresh, dropvalue). `left.py` links each case with an account of the
+allocator's blocks and says what is still there at the end: how much, which kind, made by which function. cases/left.txt has a
+bound and a reason for each case that keeps more than 4,096 bytes. A new way to make or to keep a value needs a case for it, and a look with left.py.
 
 **How the checker's work reaches emit.vu** (front.sh, front.vu): the checker decides which function a call
 means and makes every instance of a generic function, struct and interface. Patches in front.sh keep that
@@ -114,6 +117,7 @@ The loop is [dev.py](dev.py), which keeps everything that doesn't depend on the 
     fuzz.py --seed N --known      a batch of edits; a new seed each time
     fuzz_texts.py --seed N        the same, for texts, numbers, maps, growing lists and closures
     fuzz_order.py N SEED          N programs whose lines change what they have just read, against their steps one by one
+    left.py [-v] [NAME|FILE.vu]   what a case or a program still holds when it ends (ARM64)
     names.py                      functions of a program's own named like each built-in method (dev.py test runs it)
     stress.py NATIVE REFERENCE    the same
 
@@ -123,8 +127,8 @@ qemu-aarch64 (correctness only), and fuzz.py takes --arm64.
 
 ## Where to work
 
-1. Memory per file on very large projects (stress.py --memory). A text stored in two places is marked
-   shared (give_up) and then never freed. More moves on a last use (given) would leave fewer of them.
+1. What still stays until the end (cases/left.txt): what's lent to a function value that gives a text, what from_json gives in some uses, a list, map
+   or text copied because a later part of the line changes it (as_it_was), and what a task makes for a shared map.
 2. Parser speed: an allocation and a load for each struct in a list the front end's rewrite leaves alone.
 3. Programs other than vknip: the list under "What to try next" below.
 4. Optimization levels for the emitter itself. VU_RT_OPT covers only the C runtime.
@@ -170,8 +174,7 @@ aren't counted. What counting would take, so that nobody starts it by accident:
 * Only the types on which `unique` is called need it. For them share(), copy() and .share() each add one: the small part.
 * The drops are the work: locals, `own` parameters, fields and elements that are overwritten, and every list, map and
   struct that contains such a value.
-* What sits in enums, optionals and closures is never freed here, so a handle there would stay counted, and
-  `unique` would stop a right program: those drops have to be written too.
+* What stays until the end in some uses (cases/left.txt) would stay counted, and `unique` would stop a right program.
 * The danger is the other way round. One drop too many makes a shared value look like the only one: a silent wrong
   answer, where a refusal is loud. Every new drop needs its cases for that.
 * The builds that people use come from vuc and LLVM, which count. So it stays out until somebody needs it here.

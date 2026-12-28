@@ -111,7 +111,7 @@ type Info:
   shut: {Str: Bool} = {}
   kept: {Str: Bool} = {}
   nets: Bool = false
-  maps: {Str: Bool} = {}     # the constants that are maps, with a place for each thread's
+  maps: {Str: Bool} = {}     # the constants that are maps or lists, with a place for each thread's
   counts: Bool = false        # what share() makes says in front how many handles it has (counted)
 
 type Local:
@@ -1547,11 +1547,24 @@ fn given(g:Info,var b:B,e:N)->Bool:
   kill(&b,slot,false)
   return true
 
+# A constant that each thread makes once, where a value is stored: a field's or an `own` parameter's default. (Everywhere
+# else the checker lets a constant only be read.)
+fn kept_name(g:Info,e:N)->Bool: return e.k=="name" and e.n in g.maps
+
+fn own_copy(g:Info,var b:B,e:N)->Str:
+  let t=g.items[g.con[e.n]].c[0].t+"" if e.t=="" else e.t+""
+  if not tabled(t): missed(&b,e,"a copy of "+t)
+  let x=argval(g,&b,e)
+  let of=shape(&b,t)
+  call(&b,"Vdxdup",[of,x])
+  return save(&b)
+
 fn storeval(g:Info,var b:B,e:N)->Str:
   if given(g,&b,e): return save(&b)
   let v=scalar(g,b,e)
   if v.startswith("$"): return v
   let t=typ(g,b,e)
+  if lookup(b,e.n)<0 and kept_name(g,e): return own_copy(g,&b,e)
   if not is_place(g,b,e) or (t!="Str" and t!="Str?" and not plain(g,t) and not mixes(g,t,e)): return argval(g,&b,e)
   expr(g,&b,e)
   keep_value(g,&b,e)
@@ -1802,7 +1815,7 @@ fn expr(g:Info,var b:B,e:N):
           b.code += " mov (%rax),%rax\n"
           note(&b,x.slot)
     elif e.n in g.con and e.n in g.maps:
-      # (each thread makes a map that's a constant once; not in a scratch region, which ends)
+      # (each thread makes such a constant once; not in a scratch region, which ends)
       let cell="%fs:{kept_map(e.n)}@tpoff"
       let have=newlabel(&b)
       let end=newlabel(&b)
@@ -2599,6 +2612,14 @@ fn drop_temp(g:Info,var b:B,e:N,slot:Str,keep:Bool):
 
 fn escapes(g:Info,e:N,name:Str)->Bool: return goes_out(g,e,name,0)
 
+# Whether t is the type of a function value that gives a number or nothing and owns no argument: what it's lent isn't
+# in what it gives.
+fn lends_only(t:Str)->Bool:
+  if not t.startswith("<(") or t.find("^")>=0 or t.find("&")>=0: return false
+  for x in ["Bool","Int","Float","Byte","void","~void",""]:
+    if t.endswith(")"+x+">"): return true
+  return false
+
 # Whether something in e may keep what the local name holds. how: 1 for a local dropped at each way out
 # but the return of itself, 2 for one that's also a struct of plain values, copied where it's stored.
 fn goes_out(g:Info,e:N,name:Str,how:Int)->Bool:
@@ -2651,6 +2672,14 @@ fn goes_out(g:Info,e:N,name:Str,how:Int)->Bool:
       return false
     # (what join is given, it only reads)
     if h.k=="field" and h.n=="join" and e.c.len==2 and (h.c[0].k=="str" or h.c[0].t=="Str"): return goes_out(g,h.c[0],name,how) or (e.c[1].c[0].k!="name" and goes_out(g,e.c[1].c[0],name,how))
+    if lends_only(h.t):
+      for i in 1..e.c.len:
+        if e.c[i].c[0].k!="name" and goes_out(g,e.c[i].c[0],name,how): return true
+      return h.k!="name" and goes_out(g,h,name,how)
+    # (its bytes are copied)
+    if h.k=="field" and h.n=="write" and h.c[0].t=="[Byte]" and e.c.len==2:
+      let o=e.c[1].c[0]
+      return h.c[0].k!="name" and goes_out(g,h.c[0],name,how) or o.k!="name" and goes_out(g,o,name,how)
     # (another handle)
     if h.k=="field" and h.n=="share" and h.c[0].k=="name" and tallied(g,h.c[0].t): return false
     if how==2 and ((h.k=="name" and (h.n in g.rec or h.n in g.variants)) or (h.k=="field" and h.n=="push" and h.c[0].t.startswith("["))):
@@ -3555,6 +3584,7 @@ fn invoke1(g:Info,var b:B,e:N):
   if indirect:
     b.code += " mov {dest},%r10\n"
     call(&b,"*(%r10)",p)
+    if lends_only(h.t): drop_args(g,&b,e,p,at,-1)
     return
   if not method and n in g.rec:
     let rec = g.items[g.rec[n]]
@@ -3563,6 +3593,9 @@ fn invoke1(g:Info,var b:B,e:N):
       if i<p.len:
         b.code += " mov {p[i]},%rax\n"
         if not p[i].startswith("$") or p[i].len>10: narrow(&b,rec.c[i].ty)
+      elif rec.c[i].c.len>0 and kept_name(g,rec.c[i].c[0]):
+        let v=own_copy(g,&b,rec.c[i].c[0])
+        b.code+=" mov {v},%rax\n"
       elif rec.c[i].c.len>0: word(g,&b,rec.c[i].c[0])
       else:
         missed(&b,h,"missing field "+rec.c[i].n)
@@ -3587,7 +3620,7 @@ fn invoke1(g:Info,var b:B,e:N):
         let param = f.c[0].c[i]
         if param.c.len==0: missed(&b,h,"missing arg")
         else:
-          let v = argval(g,&b,param.c[0])
+          let v = own_copy(g,&b,param.c[0]) if param.b and kept_name(g,param.c[0]) else argval(g,&b,param.c[0])
           p.push(v)
           at.push(-1)
       if whole: expand(g,&b,f,p,e,at)
@@ -3817,7 +3850,7 @@ fn invoke1(g:Info,var b:B,e:N):
   elif n=="abs" and e.t=="Float" and b.arm: b.code+=" movq {x},%xmm0\n abssd %xmm0,%xmm0\n movq %xmm0,%rax\n"
   elif n=="abs" and e.t=="Float": b.code+=" mov {x},%rax\n btr $63,%rax\n"
   elif n=="sqrt": b.code+=" movq {x},%xmm0\n sqrtsd %xmm0,%xmm0\n movq %xmm0,%rax\n"
-  elif n=="exit": call(&b,"exit",p)
+  elif n=="exit": call(&b,"vu_exit",p)   # (one of several at once: the others wait for the end)
   elif n=="str":
     call(&b,"dxbytes",p)
     looked_at(g,&b,e.c[1].c[0],x)
@@ -8979,12 +9012,12 @@ fn shared_only(g:Info,e:N,name:Str)->Bool:
     if not shared_only(g,x,name): return false
   return true
 
-# ---- constants that are maps
+# ---- constants that are maps, or lists that can't be laid out in the program's data (constlist)
 
 fn kept_map(name:Str)->Str: return "DK"+name.hex()
 
 # (nothing can change a constant or move it)
-fn map_const(e:N)->Bool: return e.c[0].k=="map" and e.c[0].c.len>0
+fn map_const(e:N)->Bool: return (e.c[0].k=="map" or e.c[0].k=="list") and e.c[0].c.len>0
 
 # A name that moves on in a statement that reads it somewhere else too (xs[r.i] = r) isn't followed: which
 # comes first is up to the place, and the other must still find it. What it held is kept then. Nor does

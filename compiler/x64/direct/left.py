@@ -4,7 +4,7 @@
 
 Each program is linked with left.c, which keeps an account of the allocator's blocks. A case may leave as much as
 cases/left.txt gives it (its name, bytes for each memory layout, and why), others USUAL bytes. Beyond that it's a
-leak: exit status 1. On ARM64, macOS or Linux."""
+leak: exit status 1. Tasks run on one thread, so that a busy machine counts the same. On ARM64, macOS or Linux."""
 import bisect, collections, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -75,7 +75,7 @@ def left(emit, count, src, soa, tmp):
         subprocess.run(["as", str(exe) + ".arm.s", "-o", str(exe) + ".o"], check=True)
     subprocess.run(["cc", "-w", *([] if dev.MAC else ["-no-pie", dev.WRAP]), str(exe) + ".o", count, dev.runtime(True, own), *libs, *LIBS, "-o", exe], check=True)
     with tempfile.TemporaryDirectory() as cwd:
-        try: r = subprocess.run([exe, *ARGS], env=dict(env, VU_LEFT=str(exe) + ".left"), cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        try: r = subprocess.run([exe, *ARGS], env=dict(env, VU_LEFT=str(exe) + ".left", VU_THREADS="1"), cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
         except subprocess.TimeoutExpired: return "over 120 s"
     want = src.with_suffix(".out")
     if want.exists() and not want.read_text().startswith("stops") and "exit %d\n%s" % (r.returncode, r.stdout.decode(errors="replace")) != want.read_text(errors="replace"):
@@ -120,8 +120,9 @@ def main():
     with ThreadPoolExecutor(int(os.environ.get("JOBS", 0)) or len(dev.CORES)) as pool:
         for (f, soa), got in zip(jobs, pool.map(one, jobs)):
             if isinstance(got, str):
-                bad += got[:5] != "stops"
-                if every or got[:5] != "stops": print(f.stem, soa, got)
+                fine = got[:5] == "stops" or soa and got[:5] == "front"   # (compile.sh takes the other layout then)
+                bad += not fine
+                if every or not fine: print(f.stem, soa, got)
                 continue
             said += 1
             total, bound = sum(x[2] for x in got), may.get(f.stem, (USUAL, USUAL))[soa]
