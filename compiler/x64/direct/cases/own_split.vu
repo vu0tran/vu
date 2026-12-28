@@ -1,0 +1,24 @@
+# functions of the program's own that are called as methods of the language's are
+type R:
+  n: Int
+  name: Str
+  tags: [Str]
+
+fn split(line: Str) -> R:
+  let parts = line.split(",")
+  let r = R(parts.len, parts[0], [parts[2], parts[0]])
+  return r
+
+fn pop(xs: [Int]) -> Str: return "own {xs.len}"
+fn get(m: {Str: Int}) -> [Int]: return [m.len]
+
+fn main():
+  for i in 0..3:
+    let r = split("one{i},two,three")
+    print("{r.n} {r.name} {r.tags.len} {r.tags[0]} {r.tags[1]}")
+  var xs = [1, 2, 3]
+  let last = xs.pop()
+  var m: {Str: Int} = {}
+  m["a"] = 4
+  let v = m.get("a", 0)
+  print("{last} {v} {pop(xs)} {get(m)[0]}")

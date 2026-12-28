@@ -1,0 +1,32 @@
+# attack: a call in a padded part of a text runs once
+fn bump(var i: Int) -> Int:
+  i += 1
+  return i
+fn half(var i: Int) -> Float:
+  i += 1
+  return float(i) / 3.0
+fn word(var i: Int) -> Str:
+  i += 1
+  return "w{i}"
+fn yes(var i: Int) -> Bool:
+  i += 1
+  return i % 2 == 0
+fn main():
+  var i = 0
+  print("{bump(&i):>4},{i}")
+  print("{bump(&i):05},{i}")
+  print("{bump(&i):<4},{i}")
+  print("{bump(&i):^5},{i}")
+  print("{bump(&i):*>5},{i}")
+  print("{half(&i):>8.2},{i}")
+  print("{half(&i):.3},{i}")
+  print("{half(&i):>8},{i}")
+  print("{half(&i):>12.2e},{i}")
+  print("{word(&i):>6},{i}")
+  print("{word(&i):<6},{i}")
+  print("{yes(&i):>6},{i}")
+  print("{bump(&i):>6x},{i}")
+  print("{bump(&i):x},{i}")
+  var s = "a"
+  s += "{bump(&i):>4}{half(&i):>8.1}|{word(&i):^7}|"
+  print("{s} {i}")

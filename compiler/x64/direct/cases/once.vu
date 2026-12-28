@@ -1,0 +1,61 @@
+# calls that give the same each time made once (made_once), in blocks (blocked), and in a par loop (mapped, fanned)
+fn steps(n: Int) -> Int:
+  var x = n
+  var s = 0
+  while x != 1:
+    if x % 2 == 0: x = x / 2
+    else: x = 3 * x + 1
+    s += 1
+  return s
+
+fn weight(w: Str) -> Int:
+  var s = 0
+  for i in 0..w.len: s += int(w[i]) * (i + 1)
+  return s
+
+fn fails(n: Int) -> Int:
+  var s = 0
+  for i in 0..n: s += 100 / (n - 3)
+  return s
+
+fn collatz(n: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 1..n + 1: out.push(steps(i))
+  return out
+
+fn weights(ws: [Str], xs: [Int]) -> Int:
+  var a: [Int] = []
+  for x in xs: a.push(steps(x) * 2 + x)
+  var s = 0
+  for i in 0..a.len: s = s * 7 % 1000003 + a[i]
+  return s
+
+fn main():
+  var s = 0
+  for r in 0..9:
+    for c in 0..5: s = (s * 31 + c * steps(r + 27)) % 1000003
+  # (never reached: it must not be called)
+  for i in 0..3:
+    if i > 5: s += fails(3)
+  var words: [Str] = []
+  for i in 0..5000: words.push("w{i * i % 977}")
+  var total = 0
+  var count = 0
+  for w in words:
+    if weight(w) > 700:
+      total += weight(w)
+      count += 1
+    if w.len % 2 == 0: total += weight(w) % 5
+  let xs = collatz(3000)
+  var h = 0
+  for x in xs: h = (h * 31 + x) % 1000003
+  print("{s} {total} {count} {h} {weights(words, [1, 2, 3, 97])} {collatz(0).len}")
+  var out = [0] * 3000
+  var fl = [0.0] * 3000
+  par for i in 0..3000:
+    out[i] = steps(i + 1) + out[i]
+    fl[i] = float(i) * 0.5
+  var z = 0
+  for i in 0..3000: z = (z * 31 + out[i] + int(fl[i])) % 1000003
+  par for i in 5..5: out[i] = 1
+  print("{z}")

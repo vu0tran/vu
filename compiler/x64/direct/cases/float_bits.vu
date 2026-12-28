@@ -1,0 +1,8 @@
+# literals that an assembler rounds wrong, and NaN in every format
+fn main():
+  let z = 0.0
+  let n = z / z
+  let x = float(arg(1, 4503599627370497)) + 0.5
+  print("{n:.2e} {n:.3} {n} {x:.0} {x:.1} {x}")
+  let y = 4503599627370497.5
+  print("{y:.0} {2.5:.0} {3.5:.0} {0.5:.0}")

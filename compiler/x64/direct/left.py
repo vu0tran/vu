@@ -27,6 +27,8 @@ def counted(s):
     say = lambda f: " cmpq $0,%fs:dxdepth@tpoff\n jne 77f\n call " + f + "\n77:\n"
     r("\ndxsmall:\n", "\ndxsmall:\n push %rdi\n call dxsmall0\n pop %rdi\n" + say("left_took") + " ret\ndxsmall0:\n")
     r("\ndxalloc:\n", "\ndxalloc:\n imul %rsi,%rdi\n jo .Lbounds\n mov $1,%esi\n push %rdi\n call dxalloc0\n pop %rdi\n" + say("left_took") + " ret\ndxalloc0:\n")
+    # (a block that realloc moves would count as two: a new one, then)
+    r("\nVdxregrow:\n", "\nVdxregrow:\n xor %eax,%eax\n ret\n")
     r("\nVdxfree:\n", "\nVdxfree:\n" + say("left_gave"))
     r("\n__wrap_malloc:\n", "\n__wrap_malloc:\n push %rdi\n call dxmalloc0\n pop %rdi\n" + say("left_tookc") + " ret\ndxmalloc0:\n")
     r("\n__wrap_calloc:\n", "\n__wrap_calloc:\n imul %rsi,%rdi\n jo .Lbounds\n mov $1,%esi\n push %rdi\n call dxcalloc0\n pop %rdi\n" + say("left_tookc") + " ret\ndxcalloc0:\n")

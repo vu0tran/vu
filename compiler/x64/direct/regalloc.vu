@@ -154,7 +154,7 @@ fn classify(var v: Vars, var x: Ins):
   if op.startswith("mov") or op == "lea" or op.startswith("cvt") or op == "bsf":
     read_operand(&v, x.a, &u)
     let low = x.b.len > 0 and x.b[0] == '%' and (x.b.endswith("l") or x.b.endswith("b")) and x.b.len == 3
-    write_operand(&v, x.b, low and op != "movzbq", &u, &d)
+    write_operand(&v, x.b, low and op != "movzbq" and op != "movslq", &u, &d)
     if op == "lea" and is_slot(x.a): u = []
   elif op.startswith("cmov"):
     read_operand(&v, x.a, &u)
@@ -204,6 +204,8 @@ fn classify(var v: Vars, var x: Ins):
   x.defs = d
 
 fn pass_(): return
+
+fn val_of(s: Str) -> Int: return int(s[1..s.len]) else 0
 
 # How many arguments the prelude's functions read, for the calls emit.vu writes without a count.
 fn arity(name: Str) -> Int:
@@ -485,7 +487,7 @@ fn forward(var code: [Ins], start: Int, end: Int, var after: [Int]):
             again = true
             continue
         # mov S,%rax; mov 8(%rax),%rax
-        if (op == "mov" or op == "movzbq") and code[j].b == dst and code[j].a.find(p) >= 0:
+        if (op == "mov" or op == "movzbq" or op == "movslq") and code[j].b == dst and code[j].a.find(p) >= 0:
           code[j].a = rebase(code[j].a, dst, s)
           code[i].dead = true
           again = true
@@ -713,7 +715,7 @@ fn prune(var code: [Ins]):
       i -= 1
       if code[i].dead: continue
       # (nothing reads the flags of a xor that only makes 0)
-      if code[i].defs.len == 1 and (live >>> code[i].defs[0]) & 1 == 0 and (code[i].op in ["mov", "movq", "movabs", "movzbq", "lea"] or (code[i].op == "xor" and code[i].a == code[i].b)):
+      if code[i].defs.len == 1 and (live >>> code[i].defs[0]) & 1 == 0 and (code[i].op in ["mov", "movq", "movabs", "movzbq", "movslq", "lea"] or (code[i].op == "xor" and code[i].a == code[i].b)):
         code[i].dead = true
         continue
       for d in code[i].defs: live = live & ((1 << d) ^ -1)
@@ -1026,9 +1028,14 @@ fn floats_of(code: [Ins], v: Vars, depth: [Int], taken: {Str: Bool}) -> [Bool]:
 
 fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var code: [Ins] = []
+  var blocks_at: {Str: Int} = {}
   for line in text.split("\n"):
     var x = parse_line(line)
     if x.op == "ret" and not status: x.a = "$1"
+    if x.op == "frame":
+      # (frame $words,slot: the slot is the first of that many words side by side)
+      blocks_at[x.b] = val_of(x.a)
+      continue
     if not x.dead: code.push(x)
   var v = Vars()
   for i in 0..code.len:
@@ -1057,7 +1064,7 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
           removed = true
           continue
         # a plain load into a register nobody reads
-        if code[i].defs.len == 1 and (code[i].op in ["mov", "movq", "movabs", "movzbq", "lea"]) and code[i].defs[0] < NREG and not has(live, code[i].defs[0]):
+        if code[i].defs.len == 1 and (code[i].op in ["mov", "movq", "movabs", "movzbq", "movslq", "lea"]) and code[i].defs[0] < NREG and not has(live, code[i].defs[0]):
           code[i].dead = true
           removed = true
           continue
@@ -1175,8 +1182,9 @@ fn run(text: Str, name: Str, arm: Bool, status: Bool) -> Result:
   var nslots = 0
   for i in NREG..nv:
     if v.names[i - NREG] in taken:
-      place[i] = nslots
-      nslots += 1
+      # (words above the first are at higher addresses, so nearer to rbp)
+      nslots += blocks_at.get(v.names[i - NREG], 1)
+      place[i] = nslots - 1
   let shared = nslots
   var mark: [Int] = []
   for x in spilled:

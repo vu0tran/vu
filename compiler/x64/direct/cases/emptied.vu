@@ -1,0 +1,51 @@
+# storage kept from one turn of a loop to the next (reused in emit.vu)
+type P:
+  a, b: Int
+
+fn keep(own s: Str, var to: [Str]): to.push(s)
+
+fn main():
+  var total = 0
+  var kept: [Str] = []
+  var lists: [[Int]] = []
+  for i in 0..6:
+    var line = ""
+    for j in 0..i: line += "f{i + j},"
+    total += line.len
+    var given = ""
+    for j in 0..i: given += "{j}"
+    kept.push(given)
+    var other = ""
+    other += "x{i}"
+    if i % 2 == 0: other = "whole"
+    kept.push(other + "")
+    var last = "" 
+    last += "y{i}"
+    keep(last, &kept)
+    var xs: [Int] = []
+    for j in 0..i * 3:
+      if j % 2 == 0: xs.push(j)
+    var ys: [Int] = []
+    ys.push(i)
+    lists.push(ys)
+    var ps: [P] = []
+    for j in 0..i: ps.push(P(j, i))
+    var words: [Str] = []
+    for j in 0..i: words.push("w{j * i}")
+    var m: {Int: Int} = {}
+    for j in 0..i * 5: m[(j * 7) % 13] = j
+    var t: {Str: Int} = {}
+    for w in words: t[w] = t.get(w, 0) + 1
+    if i == 4: continue
+    total += xs.len * 10 + ps.len + words.len + m.len * 100 + t.len * 1000
+    for p in ps: total += p.a * p.b
+    for k, v in m: total += k * v
+    for k, v in t: total += k.len * v
+  for i in 0..3:
+    var big: {Int: Int} = {}
+    let n = 2000 if i == 0 else 3
+    for j in 0..n: big[j * 11] = j
+    if 5 * 11 in big: total += 1
+    total += big.len + big.get(11, 0) + big.get(22, 7)
+  for l in lists: total += l[0]
+  print("{total} {",".join(kept)}")

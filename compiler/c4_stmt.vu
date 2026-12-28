@@ -15427,9 +15427,13 @@ fn append_pieces(var g: G, rhs: Node, target: Str):
     if part.k == "text":
       if part.v.len > 0: ents.push("{{" + cstr(part.v) + ", {part.v.len}}}")
       continue
-    let b = bw_begin(&g, part.kids[0], "")
+    var b = bw_begin(&g, part.kids[0], "")
+    let was = b.gcode + ""
+    for k in pi + 1..rhs.kids.len:
+      if rhs.kids[k].k != "text": bw_hold(&g, &b, part.kids[0], rhs.kids[k].kids[0])
     var key = ""
-    if b.mode == 1: key = "1" + b.gcode
+    if b.gcode != was: key = ""   # (held: another piece naming the same place reads it later)
+    elif b.mode == 1: key = "1" + b.gcode
     elif b.mode == 2: key = "2" + b.code
     var ai = -1
     if key != "":

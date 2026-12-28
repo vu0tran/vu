@@ -1,0 +1,26 @@
+# texts gone through piece by piece, word by word and character by character without a list (piecewise in emit.vu)
+fn fields(s: Str) -> [Str]: return s.split("::")
+fn words(s: Str) -> [Str]: return s.split()
+fn letters(s: Str) -> [Str]: return s.chars()
+fn codes_of(s: Str) -> [Int]: return s.codes()
+
+fn main():
+  let bad = "a" + str([byte(200), byte(65)]) + "z"
+  for t in ["one::two  three\t\n::", "", " ", "::", "hé x€", bad, "no", "\t a b "]:
+    var h = 0
+    for p in fields(t): h = h * 31 % 1000003 + p.len + 1
+    for w in words(t):
+      if w == "two": continue
+      h = h * 31 % 1000003 + w.len
+    for i, w in t.split():
+      if i > 1: break
+      h = h * 31 % 1000003 + w.len * i
+    for i, c in letters(t): h = h * 31 % 1000003 + c.len + i
+    for c in t.chars(): h = h * 31 % 1000003 + int(c[0])
+    for c in codes_of(t): h = h * 31 % 1000003 + c
+    for i, p in t.split(" "): h = h * 31 % 1000003 + p.len * i
+    print("{h}")
+  var kept: [Str] = []
+  for w in words("some words to keep"): kept.push(w)
+  for c in "hé!".chars(): kept.push(c)
+  print("{"|".join(kept)}")

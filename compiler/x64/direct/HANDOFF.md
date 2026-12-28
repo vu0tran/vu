@@ -6,33 +6,44 @@ The backend compiles any Vu program (`sh compile.sh FILE.vu -o OUT`) or says wha
 targets are ARM64: Graviton and Macs. Limits: vknip on pdf-lib at 80% of LLVM's speed or more, and its cold
 build under 7.5 s. Both hold everywhere measured; **the Mac's cold build only just**.
 
-Measured on 2026-12-27 at 5217e3e3 (Graviton4, a c8g.xlarge with nothing else running) and 80e12a2f (GitHub's
-M1 runner). The two differ only in how a Mac loads large constants. All with overflow and range checks on,
-which earlier figures were without: compare nothing with a figure from before that day. A later run on Graviton4
-(1d9a027f, RESULTS.md) has the 33 programs at a median of 83% and a geometric mean of 78%; the Mac wasn't run.
+Measured on 2026-12-27 at 81fcc88c on Graviton4 (a c8g.xlarge with nothing else running), and at 80e12a2f on GitHub's M1
+runner: the Mac hasn't been timed since. All with overflow and range checks on.
 
-| | Graviton4 | Apple M1 |
+| | Graviton4 | Apple M1 (older) |
 |---|---|---|
 | dev.py test, vknip's check.py | all match | all match |
-| vknip, pdf-lib, of LLVM | 88.4% | 90.4% |
-| vknip, 1,002 files, of LLVM | 112.8% | 164.2% |
-| cold vknip build | 2.9 s | 7.1 s (4.1 s of it Apple's assembler) |
-| 33 programs of dev.py, median of LLVM | 85% (86 and 88% in two runs before) | 71% |
-| the same, geometric mean | 72% | 54% |
-| 164 other benchmarks (sweep.py bench), median | 55% | not run |
-| the same, geometric mean | 40% | not run |
+| vknip, pdf-lib, of LLVM | 87.9% | 90.4% |
+| vknip, 1,002 files, of LLVM | 106.2% | 164.2% |
+| cold vknip build | 3.5 s | 7.1 s (4.1 s of it Apple's assembler) |
+| 33 programs of dev.py, median of LLVM | 85% | 71% |
+| the same, geometric mean | 82% | 54% |
+| the other benchmarks (sweep.py bench), median | 73% | not run |
+| the same, geometric mean | 59% | not run |
 
-**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on 2026-12-27, of 2,296 programs, 2,269 were right, 27
-were refused and none was compiled wrongly (ARM64 macOS).
-On x86-64, before optionals, connections and the rest came in, with
-the six optimizations of RESULTS.md, of 2,296: 2,084 right, 209 refused, 3 wrong: 1725 printed -nan for nan and 833
-rounded 4503599627370497.5 down (both mended since: cases/number_texts.vu), and 5847 is right on its own but takes 6 GB.
-A wrong one is
-a bug, a refused one isn't. It takes several GB: JOBS=2 on a small machine.
+**Correctness**: `python3 sweep.py tests` runs the repository's tests through it: on x86-64, of 2,334 programs, 2,305 were right,
+29 were refused and none was compiled wrongly. A wrong one is a bug, a refused one isn't. Use JOBS=2 on a small machine. The
+sweep doesn't use regions (`--scoped`, vknip's build does): after a change to the allocator run vknip on a real project
+(`PDF_LIB=... dev.py vknip`, which compares the reports).
 
 **Memory**: every value goes when its holder ends (escapes, goes_out, fresh, dropvalue). `left.py` links each case with an account of the
 allocator's blocks and says what is still there at the end: how much, which kind, made by which function. cases/left.txt has a
 bound and a reason for each case that keeps more than 4,096 bytes. A new way to make or to keep a value needs a case for it, and a look with left.py.
+
+Every value has one owner, and one rule says who. #283 came with a rule of its own (escapes, given, heavy, owned_part); it was taken out for this one:
+
+| value | who frees it |
+|---|---|
+| a variable's list, map, struct, enum, box, handle | its scope's end, unless goes_out finds a place that may keep it; its slot is emptied when it moves on (hands) |
+| a value made for a call or a comparison | the statement, once the call is done |
+| a text | whoever has it last: each place counts (twin, dxdropstr); the pieces of a split hold the text they lie in (Vdxpin) |
+| what a field, an element, a map or an enum holds | its holder, by the table of its type (droptable: 1 list, 2 and 5 map, 3 struct, 6 Shared, 7 enum, 8 function, 9 channel) |
+| what a closure uses | the call that borrows it (envs), or the variable that owns it |
+| a small list in the frame (framed), a struct of plain values there that is only read and lent (`b.lend`, holds) | nobody: it isn't a block, and can't leave; drop_args skips it |
+| `let x = names[i]`, a text whose place nothing changes or gives away while x is there (stays_there) | the place; x counts nowhere, as a parameter |
+| lists of 4-byte numbers, memo caches, sort buffers, the states of searches side by side | the code that made them (dxfree4, dxmemofree, dxfree): they are numbers to the rule |
+| storage kept from turn to turn (rewind) | the variable, which lives outside the loop now; a text that something else has too gets new storage, and the old goes down by one place |
+
+A word that a rewrite of the tree reads with a dx function, or takes as it is (raw), belongs to where it was read: `fresh` says no to it.
 
 **How the checker's work reaches emit.vu** (front.sh, front.vu): the checker decides which function a call
 means and makes every instance of a generic function, struct and interface. Patches in front.sh keep that
@@ -43,13 +54,10 @@ emit.vu needs to know none of it. support.vu's own generic functions stay as the
 
 **What to do next**, by what it would give:
 
-1. Optimizations the LLVM path decides while it writes C. Moved to the checked tree, both backends have them, as
-   with the index for repeated searches (`searches` in front.vu runs c4_stmt.vu's own analysis on the finished
-   tree and marks loops; emit.vu acts on the marks). Done since: repeated pure calls, searches by two fields and
-   by a text's start or end, split pieces, a set asked only for its size, loops that look for one byte. Next, by
-   how far behind they are on Graviton4: next/delta (3%), design/tmpstruct and tmplist (4 and 6%),
-   round4/narrow_lists/sort (4%), memo/memo (6%), intent/distinct and groupsum (7 and 10%: LLVM's builds don't
-   make the rows), round4/tiling/mm (8%).
+1. What's furthest behind is mostly what LLVM's builds do several numbers at a time: design/tmplist and tmpstruct, workloads/par_tasks
+   and par_nested (loops with a test to leave them), round4/fusion/grid, design/soa_branchy. `nest` and `lined` are the start
+   of that here: Floats, whole numbers without overflow checks. Next to it: texts put together in a loop (round4/buf_reuse), sorting
+   by texts, `sort(by:)`, looking up texts.
    Not the range proofs: tried, they took out no check (RESULTS.md).
 2. What stays refused, on purpose (`sweep.py tests` lists the 27 programs; vuc builds them):
    * Shared's unique(): handles aren't counted, and counting them wrongly would be a silent wrong ("Shared's `unique`", below).
@@ -134,6 +142,33 @@ qemu-aarch64 (correctness only), and fuzz.py takes --arm64.
 4. Optimization levels for the emitter itself. VU_RT_OPT covers only the C runtime.
 5. The language gaps in [README.md](README.md), Limits.
 
+## Rewrites of the tree (`simplify` in `emit.vu`)
+
+Before any code is written each function goes through these, in this order. Each one is a function of its own with
+a comment on when it applies, and a program in `cases/` that attacks it. To see whether one is at fault, take its
+call out of `simplify` (or `simpler`) and run the program again.
+
+| pass | what it does | case |
+|---|---|---|
+| `memoized` | a pure recursion that meets the same arguments again gets a cache | `memo_recursion` |
+| `one_piece`, `same_letters`, `looked_into` | `s.split(",")[2] == "x"`, `s.split(",").len`, `s[a..b] == "x"` and `s.lower() == "x"` without the list or the copy; a list made only to look into is freed at once | `pieces` |
+| `unrolled` | `for d in [-1, 1, w]` written out | `unrolled` |
+| `topped` | a list that's sorted by a number and read at its front keeps only that many | `top_few` |
+| `piecewise` | `for line in text.split("\n")` without the list | `pieces` |
+| `blocked`, `made_once` | calls of functions that loop: 4,096 turns' worth in a par loop first; the same call at every turn made once | `once` |
+| `pour` | a list made in one loop only to be read in another is never made | `poured` |
+| `kept_storage` | `var line = ""` in a loop's body keeps its storage from turn to turn | `emptied` |
+| `sum_loops` | sums and counts of whole numbers, two at a time | `lanes` |
+| `sided` | searches down a tree or along links, 32 side by side when that's sooner (timed as it runs) | `searches` |
+| `mapped`, `fanned` | `par for`, and loops that push what a function with a loop gives, on the runtime's pool of threads | `once` |
+| `lined` | several assignments along lists of Floats, 512 turns at a time, so that `nest` can do two at a time | `lines` |
+| `gathered` | `for k in ids: ... prices[k]` fetches 32 turns ahead | `lines` |
+| `slim` | a list whose numbers all fit in 32 bits, used in one function: 4 bytes each | `slim`, `slim_fn` |
+| `looped` | a function that calls itself last is a loop | `searches` |
+
+`ending` says whether running something can stop the program or be seen from outside: what moves code to another
+place asks it, and lets at most one of the parts that change places be able to stop.
+
 ## ARM64: how it works
 
 emit.vu and regalloc.vu still write their small subset of x86-64 text, and [arm64.vu](arm64.vu) lowers
@@ -150,7 +185,7 @@ it instruction by instruction, the prelude too. Its header has the register map.
   it names and stops. Without --object: the text, as before, to read or to give to `cc -c`.
 * dev.py's VU_X64_OBJECT: `own` (the default on a Mac), `text`, or `both`: both ways, and every section of the
   object files and of the linked programs compared, byte for byte. sweep.py counts a difference as wrong. Run it
-  that way after a change to macho.vu or a new instruction in emit.vu.
+  that way after a change to macho.vu or a new instruction in emit.vu. Without a Mac: `python3 macho_check.py` (needs clang).
 
 What to try next. The figures are Graviton4's, of LLVM:
 

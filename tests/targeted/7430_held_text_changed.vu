@@ -1,0 +1,28 @@
+# attack: a text read by one part of an expression and replaced by a later part was read after it was freed
+# expect: output ab|r|a new text longer than the first one was 2;   ab|  r|a n; abra new text longer than the first one was 2; false true; ar; ab-r-a new text longer than the first one was 2
+fn rs(var s: Str) -> Str:
+  s = "a new text longer than the first one was {s.len}"
+  return "r"
+
+fn main():
+  var out: [Str] = []
+  var s = ""
+  s = "a"
+  s += "b"
+  out.push("{s}|{rs(&s)}|{s}")
+  s = "a"
+  s += "b"
+  out.push("{s:>4}|{rs(&s):>3}|{s:.3}")
+  s = "a"
+  s += "b"
+  out.push(s + rs(&s) + s)
+  s = "a"
+  s += "b"
+  out.push("{s == rs(&s)} {s < "b"}")
+  s = "a"
+  s += "b"
+  out.push(s.replace("b", rs(&s)))
+  s = "a"
+  s += "b"
+  out.push("-".join([s, rs(&s), s]))
+  print("; ".join(out))

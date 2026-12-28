@@ -1,0 +1,5 @@
+# The sum overflows deep inside: the program stops there, cached or not.
+fn f(n: Int, m: Int) -> Int: return 1 if n < 2 else f(n - 1, m) * m + f(n - 2, m)
+fn main():
+  print("{f(20, 9)}")
+  print("{f(22, 9)}")

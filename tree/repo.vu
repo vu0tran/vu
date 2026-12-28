@@ -1,0 +1,97 @@
+# A repository and its worktrees, as git tells them.
+import path
+import sys
+
+type Tree:
+  at: Str
+  head: Str
+  branch: Str         # "" when no branch is checked out
+  lock: Str?          # why it is locked
+  gone: Bool          # its folder isn't there any more
+  bare: Bool
+
+type Repo:
+  here: Str           # the top folder of the worktree the command was given in, "" outside of one
+  common: Str         # the .git folder all worktrees share
+  hash: Int           # bytes in the name of an object
+  trees: [Tree]       # the main one first
+
+fn open(ffi: Ffi, at: Str) -> Repo throws:
+  let said = sys.runs(ffi, [["git", "-C", at, "rev-parse", "--path-format=absolute", "--show-object-format", "--git-common-dir", "--show-toplevel"], ["git", "-C", at, "worktree", "list", "--porcelain", "-z"]])
+  if said[0].ok and said[1].ok:
+    let xs = said[0].text.split("\n")
+    if xs.len == 4: return Repo(sys.real_path(ffi, xs[2]), sys.real_path(ffi, xs[1]), 32 if xs[0] == "sha256" else 20, read(ffi, said[1].text))
+  # In a bare repository, or none; or a line break in the folder's name.
+  let common = sys.first_line(git_or(ffi, at, ["rev-parse", "--path-format=absolute", "--git-common-dir"], "this is no git repository: ")?)
+  let form = sys.ask(ffi, at, ["rev-parse", "--show-object-format"])
+  let here = sys.ask(ffi, at, ["rev-parse", "--path-format=absolute", "--show-toplevel"])
+  let all = trees(ffi, at)?
+  return Repo(sys.real_path(ffi, here) if here != "" else "", sys.real_path(ffi, common), 32 if form == "sha256" else 20, all)
+
+fn git_or(ffi: Ffi, at: Str, argv: [Str], why: Str) -> Str throws:
+  match sys.git(ffi, at, argv):
+    ok(s): return s + ""
+    err(e): fail why + sys.first_line(e)
+
+fn trees(ffi: Ffi, at: Str) -> [Tree] throws:
+  let text = git_or(ffi, at, ["worktree", "list", "--porcelain", "-z"], "git worktree list -z (git 2.36 or later is needed): ")?
+  return read(ffi, text)
+
+fn read(ffi: Ffi, text: Str) -> [Tree]:
+  var out: [Tree] = []
+  for line in text.split("\0"):
+    if line.startswith("worktree "):
+      let p = line[9..]
+      let r = sys.real_path(ffi, p)
+      out.push(Tree(r if r != "" else p, "", "", nil, r == "", false))
+    elif out.len > 0:
+      let i = out.len - 1
+      if line.startswith("HEAD "): out[i].head = line[5..]
+      elif line.startswith("branch refs/heads/"): out[i].branch = line[18..]
+      elif line == "bare": out[i].bare = true
+      elif line == "locked": out[i].lock = ""
+      elif line.startswith("locked "): out[i].lock = line[7..]
+  return out
+
+# The worktree a person means: by its folder, its folder's name, its name without the repository's, or its branch.
+fn find(ffi: Ffi, r: Repo, name: Str) -> Int throws:
+  let real = sys.real_path(ffi, name)
+  for i, t in r.trees:
+    if real != "" and t.at == real: return i
+    if t.at == name: return i
+  var hits: [Int] = []
+  let prefix = path.base(r.trees[0].at) + "-"
+  for i, t in r.trees:
+    let b = path.base(t.at)
+    if b == name or b == prefix + name or b == prefix + slug(name) or t.branch == name: hits.push(i)
+  if hits.len == 1: return hits[0]
+  if hits.len == 0: fail "no worktree is called {name} (tree list shows them)"
+  fail "{name} could be " + " or ".join([r.trees[i].at for i in hits]) + ": give the whole path"
+
+# A name as part of a folder's name.
+fn slug(name: Str) -> Str:
+  return name.replace("/", "-")
+
+# A name as a branch.
+fn branch_name(name: Str) -> Str:
+  return "-".join(name.split())
+
+# The branch everything ends up in: what origin calls its own, else main, master or trunk, else the main folder's.
+fn trunk(ffi: Ffi, r: Repo) -> Str:
+  let at = r.trees[0].at
+  let named = sys.ask(ffi, at, ["config", "--get", "tree.main"])
+  if named != "": return named
+  let origin = sys.ask(ffi, at, ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+  if origin.startswith("origin/"):
+    let b = origin[7..]
+    if sys.ask(ffi, at, ["rev-parse", "-q", "--verify", "refs/heads/" + b]) != "": return b
+  for b in ["main", "master", "trunk"]:
+    if sys.ask(ffi, at, ["rev-parse", "-q", "--verify", "refs/heads/" + b]) != "": return b + ""
+  return r.trees[0].branch + ""
+
+# Where a worktree keeps its own HEAD and index.
+fn admin(ffi: Ffi, fs: Fs, at: Str) -> Str throws:
+  let text = fs.read(path.join(at, ".git"))?
+  if not text.startswith("gitdir: "): fail "{at}/.git isn't a worktree's"
+  let p = text[8..].strip()
+  return p if path.is_abs(p) else path.clean(path.join(at, p))

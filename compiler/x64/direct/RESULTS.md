@@ -1,5 +1,54 @@
 # Results
 
+## Loops merged and memory freed, 2026-12-27
+
+What each pass does and the program in `cases/` that attacks it: HANDOFF.md, "Rewrites of the tree". Graviton4 (c8g.xlarge), of
+LLVM's speed, before (1d9a027f) and after (81fcc88c):
+
+| | Before | After |
+|---|---:|---:|
+| next/delta | 3.1% | 167% |
+| design/tmpstruct | 3.5% | 8.5% |
+| round4/narrow_lists/sort | 3.8% | 56% |
+| design/tmplist | 5.5% | 9.3% |
+| memo/memo | 5.9% | 98% |
+| intent/distinct | 7.0% | 30% |
+| round4/tiling/mm | 8.3% | 91% |
+| intent/groupsum | 10% | 26% |
+| lib/idmap | 11% | 34% |
+| round4/tiling/mms | 11% | 92% |
+| cold/text_consumers | 11% | 44% |
+| round4/buf_reuse/ts | 11% | 20% |
+| round4/buf_reuse/tl | 13% | 18% |
+| round4/fusion/grid | 13% | 29% |
+| workloads/par_tasks | 13% | 13% |
+| intent/join | 14% | 39% |
+| cold/case_match | 17% | 21% |
+| workloads/par_skew | 19% | 72% |
+| round4/par_map/pm | 20% | 66% |
+| design/tree_search | 20% | 68% |
+| interleave/bst | 20% | 68% |
+| round4/fusion/walk | 22% | 87% |
+| interleave/chain | 23% | 56% |
+| the 164 that ran before, the 208 now: median | 57% | 73% |
+| the same, geometric mean | 43% | 59% |
+
+The 33 programs of dev.py: median 83 to 85%, geometric mean 78 to 82%. Slower: mem/recs, 88 to 47%, which now frees its memory.
+C's runtime at -O2 instead of -O1 changed none of 13 text programs by more than the noise and took 8.3 s to build, not 4.7 (x86-64).
+
+Peak memory, MB, x86-64:
+
+| | Before | After | LLVM's |
+|---|---:|---:|---:|
+| design/hof2 | 2,061 | 28 | 27 |
+| mem/grid | 1,266 | 66 | 64 |
+| intent/topk | 600 | 155 | 33 |
+| intent/groupsum | 322 | 33 | 33 |
+| workloads/hof | 392 | 122 | 110 |
+| rtscan/reslice | 251 | 252 | 32 |
+| lib/idmap | 178 | 163 | 33 |
+
+
 ## Five more of the LLVM path's optimizations, 2026-12-27
 
 What each does here, with the LLVM path's own analysis where it has one that works on the checked tree

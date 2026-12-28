@@ -1,0 +1,44 @@
+# Pure functions that call themselves on overlapping arguments: numbers, a text and a list passed on, three
+# keys, a call in a loop, negative arguments, a Bool; and ones that change something, can't repeat or stop.
+fn fib(n: Int) -> Int: return n if n < 2 else (fib(n - 1) + fib(n - 2)) % 1000000007
+fn part(n: Int, k: Int) -> Int:
+  if n == 0: return 1
+  if n < 0 or k == 0: return 0
+  return (part(n, k - 1) + part(n - k, k)) % 1000000007
+fn ed(a: Str, b: Str, i: Int, j: Int) -> Int:
+  if i == a.len: return b.len - j
+  if j == b.len: return a.len - i
+  if a[i] == b[j]: return ed(a, b, i + 1, j + 1)
+  let x = ed(a, b, i + 1, j)
+  let y = ed(a, b, i, j + 1)
+  return min(x, min(y, ed(a, b, i + 1, j + 1))) + 1
+fn ways(coins: [Int], left: Int, from: Int) -> Int:
+  if left == 0: return 1
+  var t = 0
+  for i in from..coins.len:
+    if coins[i] <= left: t = (t + ways(coins, left - coins[i], i)) % 1000003
+  return t
+fn grid(x: Int, y: Int, z: Int) -> Int:
+  if x < 0 or y < 0 or z < 0: return 0
+  if x + y + z == 0: return 1
+  return (grid(x - 1, y, z) + grid(x, y - 1, z) + grid(x, y, z - 1)) % 1000003
+fn win(n: Int, k: Int) -> Bool:
+  if n <= 0: return false
+  return not win(n - 1, k) or not win(n - k, k) or not win(n - 5, k)
+fn halves(lo: Int, hi: Int) -> Int:
+  if hi - lo < 2: return lo
+  let mid = (lo + hi) / 2
+  return (halves(lo, mid) + halves(mid, hi)) % 1000003
+fn noisy(n: Int, var log: [Int]) -> Int:
+  log.push(n)
+  if n < 2: return n
+  return noisy(n - 1, &log) + noisy(n - 2, &log)
+fn main():
+  var log: [Int] = []
+  print("{fib(24)} {fib(1)} {part(26, 26)} {part(9, 3)} {ed("kitten sit", "sitting ki", 0, 0)} {ed("", "abc", 0, 0)}")
+  print("{ways([1, 5, 10, 25, 50], 60, 0)} {ways([2], 7, 0)} {grid(5, 4, 5)} {win(24, 3)} {win(25, 4)} {halves(0, 5000)} {noisy(12, &log)} {log.len}")
+  var h = 0
+  for i in 0..20:
+    let s = "abcdefghij"[i % 7..10] + "xyz"
+    h = (h * 31 + ed(s, "acegikxz", 0, 0) + fib(i)) % 1000003
+  print("{h}")

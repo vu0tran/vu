@@ -1,0 +1,8 @@
+# a sum that leaves 64 bits on the way, though not at its end
+fn main():
+  var xs: [Int] = []
+  for i in 0..32: xs.push(4611686018427387904 if i < 16 else -4611686018427387904)
+  var s = 0
+  print("start")
+  for x in xs: s += x
+  print("{s}")

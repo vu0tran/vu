@@ -1,0 +1,8 @@
+# An index past the end of a small list stops the program.
+fn at(i: Int) -> Int:
+  var w = [7] * 4
+  w[2] = i
+  return w[i]
+fn main():
+  print("{at(2)}")
+  print("{at(4)}")

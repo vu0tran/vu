@@ -1,0 +1,45 @@
+# sorting by a number (dxsortnumbers), stable both ways, and the first few of many (dxfirst)
+type R:
+  k, id: Int
+  f: Float
+
+fn made(n: Int, m: Int) -> [R]:
+  var out: [R] = []
+  var x = 7
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    out.push(R((x >>> 33) % m - m / 2, i, float((x >>> 40) % 9 - 4) / 2.0))
+  return out
+
+fn show(xs: [R]) -> Int:
+  var s = 0
+  for r in xs: s = s *% 1000003 +% r.id
+  return s
+
+fn main():
+  for n in [0, 1, 40, 49, 300, 3000]:
+    for m in [1, 5, 100000]:
+      var a = made(n, m)
+      a.sort(key: fn(r) => r.k)
+      var b = made(n, m)
+      b.sort(key: fn(r) => r.k, reverse: true)
+      var c = made(n, m)
+      c.sort(key: fn(r) => r.f)
+      var d = made(n, m)
+      d.sort(key: fn(r) => -r.f, reverse: true)
+      print("{n} {m} {show(a)} {show(b)} {show(c)} {show(d)}")
+  var e = made(500, 50)
+  e.sort(key: fn(r) => r.k)
+  e.truncate(20)
+  var f = made(500, 50)
+  f.sort(key: fn(r) => r.k, reverse: true)
+  f.truncate(20)
+  print("{show(e)} {e.len} {show(f)} {f.len}")
+  var far: [Int] = [9223372036854775807, -9223372036854775807, 0, 5, -1]
+  for i in 0..60: far.push(i * 1000000007 * (1 if i % 2 == 0 else -1))
+  far.sort(key: fn(x) => x)
+  print("{far[0]} {far[1]} {far[63]} {far[64]}")
+  var words = ["pear", "fig", "apple", "kiwi", "plum", "date"]
+  for i in 0..60: words.push("w{i * 7 % 60}")
+  words.sort(key: fn(w) => w.len)
+  print(",".join(words))

@@ -65,20 +65,21 @@ def program(r):
 def main():
     count, seed = int((sys.argv + ["60"])[1]) if len(sys.argv) > 1 else 60, int(sys.argv[2]) if len(sys.argv) > 2 else 1
     emit = dev.emitter(True); dev.runtime()
-    ran = refused = bad = 0
+    ran = refused = bad = stops = 0
     with tempfile.TemporaryDirectory() as t:
         for i in range(count):
             d = Path(t) / str(i); d.mkdir()
             src = d / "p.vu"; src.write_text(program(random.Random(seed * 100003 + i)))
             want = subprocess.run([dev.VUC, "run", src], env=dev.ENV, capture_output=True)
-            if want.returncode: print(i, "stock:", want.stderr.decode()[:200]); continue
+            if want.returncode not in (0, 101): print(i, "stock:", want.stderr.decode()[:200]); continue
             why = dev.build(emit, src, d / "p", tree=None)
             if why: refused += 1; print(i, "refused", str(why)[:120]); continue
             got = subprocess.run([d / "p"], capture_output=True, timeout=120)
             ran += 1
-            if (got.returncode, got.stdout) != (0, want.stdout):
+            stops += want.returncode == 101
+            if (got.returncode, got.stdout) != (want.returncode, want.stdout):
                 bad += 1; keep = Path(tempfile.gettempdir()) / f"search_{seed}_{i}.vu"; keep.write_text(src.read_text())
                 print("DIFFERS", keep, got.returncode, got.stdout[:80], want.stdout[:80])
-    print(f"{ran} run, {bad} differ, {refused} refused"); sys.exit(bad > 0)
+    print(f"{ran} run, {bad} differ, {refused} refused, {stops} stop as they should"); sys.exit(bad > 0)
 
 if __name__ == "__main__": main()

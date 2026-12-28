@@ -5,6 +5,11 @@ runs, so slow spells of a shared machine cancel. Also prints CPU time, which ben
 import os, statistics as S, subprocess, sys, time
 project, bins, n = sys.argv[1], sys.argv[2:], 60
 env = dict(PATH="/usr/bin:/bin", LANG="C", LC_ALL="C", HOME="/tmp", VKNIP_COMPAT="6.44", VU_REQUIRE_UPSTREAM="0")
+# (a build that stops early would look fast)
+said = [subprocess.run([os.path.abspath(b), "--reporter", "json"], cwd=project, env=env, capture_output=True) for b in bins]
+for b, r in zip(bins, said):
+    if (r.returncode, r.stdout) != (said[0].returncode, said[0].stdout):
+        sys.exit(f"{os.path.basename(b)}: another report than {os.path.basename(bins[0])}'s: exit {r.returncode} {r.stderr[-200:]!r}")
 runs = {b: [] for b in bins}
 for i in range(n):
     for b in bins if i % 2 else bins[::-1]:
