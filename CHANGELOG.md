@@ -85,7 +85,8 @@ of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gc
 `s.center(grow(&s).len)`, `t.replace(s, grow(&s))`, `m.get(s, grow(&s))` and `s == grow(&s)` read `s` after `grow`
 had changed it when they were built by the direct backend: a text that has room grows where it is, and only its
 address was kept. It now keeps the text as it was (arguments are evaluated in the order written, SPEC). Found by main's
-test 7414. 99 forms, each with a text that has room, are in `cases/args_in_order.vu`; all give what vuc's own build gives.
+test 7414. 99 forms, each with a text that has room, are in `cases/args_in_order.vu`; they give what
+vuc's own build gives, but for two where that itself reads late (below).
 
 **More of it**: `fuzz_order.py`, new, writes random lines in which a later part changes what an earlier one reads (texts,
 lists, maps, records, optionals, fields, elements and views, by functions, methods, closures and prints), and compares
@@ -98,6 +99,8 @@ Both faults were in the direct backend from its first merge on (#269), without a
 `vu build` has neither the double free nor the wrong arguments; in five kinds of line it doesn't go from left to right
 itself: `"{s}{f(&s)}"`, `{f(&s): g(&s)}`, `x in [f(&x)]`, `xs == f(&xs)` and `m.get(k, f(&m))`. There the direct backend
 and `vu build` differ until that's mended.
+
+460 programs of `fuzz_order.py` (19,506 lines, each in both memory layouts, on ARM64 Linux): none differs.
 
 ## Direct backend: a function named like a built-in method
 
