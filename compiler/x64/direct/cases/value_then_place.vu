@@ -1,0 +1,123 @@
+# attack: assignments, .push and .write whose value moves the place, whose index does something, or both: the value runs
+# first, then the place is found, once, and what's freed is what that place held
+type In:
+  t: Str
+  ys: [Int]
+
+type R:
+  s: Str
+  n: Int
+  ws: [Str]
+  q: In
+  o: Str?
+  m: {Str: [Int]}
+
+type E:
+  Leaf(v: Int)
+  Node(kids: [E])
+  Text(s: Str)
+
+fn mk(k: Int) -> R: return R("row {k} with a text that isn't short", k, ["w{k}", "x{k} which is also a long one"], In("in{k} and more than sixteen", [k, k + 1]), nil, {"k": [k]})
+
+fn nm(var i: Int) -> Str:
+  i += 1
+  return "n{i} a longer text than sixteen"
+
+fn li(var i: Int) -> [Int]:
+  i += 1
+  return [i, i * 2, i * 3]
+
+fn row(var i: Int) -> R:
+  i += 1
+  return mk(100 + i)
+
+fn en(var i: Int) -> E:
+  i += 1
+  return Node([Leaf(i), Text("leaf {i} of a tree, a long one")])
+
+fn say(s: Str, v: Int) -> Int:
+  write(s)
+  return v
+
+fn half(x: Int) -> Int: return x / 2
+
+fn sum(e: E) -> Int:
+  match e:
+    Leaf(v): return v
+    Node(kids):
+      var n = 0
+      for k in kids: n += sum(k)
+      return n
+    Text(s): return s.len
+
+fn show(rs: [R]) -> Str:
+  var out = ""
+  for r in rs:
+    out += "|{r.s};{r.n};{r.q.t};" + (r.o else "nil")
+    for w in r.ws: out += "," + w
+    for y in r.q.ys: out += " {y}"
+    for k, v in r.m: out += " {k}:{v.len}"
+  return out
+
+fn over(n: Int) -> Int:
+  # (each turn frees what it replaces, of the element it replaces it in)
+  var rs = [mk(0), mk(1), mk(2), mk(3)]
+  var total = 0
+  for k in 0..n:
+    var i = k % 3
+    rs[i].s = nm(&i)
+    i = k % 3
+    rs[i].q.ys = li(&i)
+    i = k % 3
+    rs[i] = row(&i)
+    i = k % 3
+    rs[i].q = In(nm(&i), li(&i)) if i < 2 else In("none", [])
+    i = k % 3
+    rs[half(i * 2)].ws[half(k % 4)] = nm(&i)
+    i = k % 3
+    rs[i].ws.push(nm(&i))
+    total += rs[i].s.len + rs[i].ws.len + rs[i].q.ys.len
+  return total
+
+fn main():
+  var rs = [mk(0), mk(1), mk(2), mk(3)]
+  var i = 0
+  rs[i].s = nm(&i)
+  rs[i].s += "{nm(&i).len:>4}"
+  i = 0
+  rs[i].q.t = nm(&i) + "!"
+  rs[i].q.ys = li(&i)
+  i = 1
+  rs[i] = row(&i)
+  i = 0
+  rs[i].ws[i] = nm(&i)
+  i = 0
+  rs[i].ws[i] += nm(&i)[0..2]
+  i = 0
+  rs[i].o = nm(&i)
+  i = 0
+  rs[i].m["k"] = li(&i)
+  rs[i].m["k"].push(half(i) + li(&i).len)
+  i = 0
+  rs[i].q.ys = [half(li(&i).len)] * 4
+  print(show(rs))
+  rs[say("a", 0)].s = "s{say("b", 1)}"
+  rs[say("a", 0)].s += "s{say("b", 1)}"
+  rs[say("a", 0)].ws[say("b", 1)] = "x" + "{say("c", 3)}"
+  rs[say("a", 1)] = mk(say("b", 7))
+  rs[say("a", 1)].n += say("b", 7)
+  rs[say("a", 1)].q.ys.push(say("b", 7))
+  rs[say("a", 1)].q.ys = [say("b", 7)] * 3
+  rs[1].m["{say("b", 7)}"] = [say("c", 1)]
+  rs[say("a", 1)].s = "plain"
+  print("")
+  print(show(rs))
+  var es = [Leaf(1), Text("an enum that holds a long text"), Leaf(3), Leaf(4)]
+  i = 0
+  es[i] = en(&i)
+  es[i] = en(&i)
+  es[i] = Leaf(half(8))
+  var all = ""
+  for e in es: all += "{sum(e)} "
+  print(all)
+  print("{over(3000)}")

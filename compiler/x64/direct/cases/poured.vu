@@ -1,0 +1,94 @@
+# a list made in one loop only to be read in another (pour in emit.vu), and what must stay as it is
+type Row:
+  key, val: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn grouped(n: Int) -> Int:
+  var rows: [Row] = []
+  var seed = 42
+  for i in 0..n:
+    let r = next(&seed)
+    rows.push(Row(r % 10, (r >> 24) % 1000))
+  var sums: {Int: Int} = {}
+  for row in rows: sums[row.key] = sums.get(row.key, 0) + row.val
+  var chk = 0
+  for k, s in sums: chk = chk +% k *% 31 +% s
+  return chk +% sums.len
+
+fn some(n: Int) -> Int:
+  # (only some are pushed, and the second loop goes on)
+  var xs: [Int] = []
+  for i in 0..n:
+    if i % 3 == 0: xs.push(i *% 7)
+  var s = 0
+  for x in xs:
+    if x % 2 == 0: continue
+    s = s *% 31 +% x
+  return s
+
+fn stops(n: Int) -> Int:
+  # (it leaves its loop: the first one must run to its end)
+  var xs: [Int] = []
+  var last = 0
+  for i in 0..n:
+    last = i
+    xs.push(i)
+  var s = 0
+  for x in xs:
+    if x > 5: break
+    s += x
+  return s * 100 + last
+
+fn shared(n: Int) -> Int:
+  # (the second loop reads what the first one changes)
+  var xs: [Int] = []
+  var most = 0
+  for i in 0..n:
+    let v = (i * 37) % 11
+    most = max(most, v)
+    xs.push(v)
+  var s = 0
+  for x in xs: s += most - x
+  return s
+
+fn printed(n: Int):
+  var xs: [Int] = []
+  for i in 0..n:
+    print("made {i}")
+    xs.push(i)
+  for x in xs: print("read {x}")
+
+fn twice(n: Int) -> Int:
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i)
+  var s = 0
+  for x in xs: s += x
+  return s + xs.len
+
+fn between(n: Int) -> Int:
+  var rows: [Row] = []
+  for i in 0..n: rows.push(Row(i % 5, i))
+  var w: [Int] = []
+  for k in 0..5: w.push(k * k)
+  var s = 0
+  for r in rows: s += w[r.key] * r.val
+  return s
+
+fn main():
+  print("{grouped(1000)} {some(100)} {stops(20)} {shared(20)} {twice(10)} {between(50)} {grouped(0)}")
+  printed(2)
+  # (the second loop goes over another list, and looks into this one)
+  var rows: [[Str]] = []
+  for i in 0..20: rows.push(["r{i}", "of 20"])
+  var n5 = 0
+  for k in [3, 1, 2]:
+    for t in rows[k]: n5 += t.len
+  let some = [4, 0, 4]
+  var sizes: [Int] = []
+  for i in 0..9: sizes.push(i * i)
+  var n6 = 0
+  for k in some: n6 += sizes[k]
+  print("{n5} {n6}")

@@ -415,12 +415,85 @@ fn memory(var o: Obj, s: Str, i0: Int, head: Int, size: Int, rt: Int):
 
 fn moved(var o: Obj, s: Str, load: Bool):
   var i = 5
+  if s[5] == 'q':
+    # (16 bytes)
+    i = 6
+    let q = counted(s, &i)
+    if s[i] != ',' or s.endswith("@PAGEOFF]\n") or s.endswith("@TLVPPAGEOFF]\n"): bad(s)
+    memory(&o, s, i + 1, 0x3c800000 | ((1 << 22) if load else 0), 4, q)
+    return
   let r = reg(s, &i)
   let dir = (1 << 22) if load else 0
   if r < 32: memory(&o, s, i, 0xf8000000 | dir, 3, r)
   elif r < 64: memory(&o, s, i, 0xb8000000 | dir, 2, r & 31)
   elif r < 96: memory(&o, s, i, 0xfc000000 | dir, 3, r & 31)
   else: bad(s)
+
+# A register's number at i, and i moved behind it.
+fn counted(s: Str, var i: Int) -> Int:
+  let from = i
+  var n = 0
+  while s[i] >= '0' and s[i] <= '9' and i < from + 2:
+    n = n * 10 + int(s[i]) - 48
+    i += 1
+  return bad(s) if i == from or n > 31 else n
+
+# "v3.2d" at i, and i moved behind it and a comma. how: what's to stand behind the point.
+fn vector(s: Str, var i: Int, how: Str) -> Int:
+  if s[i] != 'v': return bad(s)
+  i += 1
+  let n = counted(s, &i)
+  if s[i] != '.' or s[i + 1..min(i + 1 + how.len, s.len)] != how: return bad(s)
+  i += 1 + how.len
+  if s[i] == ',': i += 1
+  return n
+
+# Two numbers at a time (how: "2d"), or 16 bytes ("16b"), of many vectors.
+fn vectors(var o: Obj, s: Str, head: Int, how: Str, many: Int):
+  var i = s.find(" ", 1) + 1
+  let d = vector(s, &i, how)
+  let n = vector(s, &i, how)
+  let m = vector(s, &i, how) if many == 3 else 0
+  done(s, i)
+  o.code.push(head | (m << 16) | (n << 5) | d)
+
+# The instructions that have vectors: true if s was one.
+fn vectored(var o: Obj, s: Str, op: Str) -> Bool:
+  match op:
+    "add": vectors(&o, s, 0x4ee08400, "2d", 3)
+    "sub": vectors(&o, s, 0x6ee08400, "2d", 3)
+    "fadd": vectors(&o, s, 0x4e60d400, "2d", 3)
+    "fsub": vectors(&o, s, 0x4ee0d400, "2d", 3)
+    "fmul": vectors(&o, s, 0x6e60dc00, "2d", 3)
+    "fdiv": vectors(&o, s, 0x6e60fc00, "2d", 3)
+    "fsqrt": vectors(&o, s, 0x6ee1f800, "2d", 2)
+    "zip1": vectors(&o, s, 0x4ec03800, "2d", 3)
+    "zip2": vectors(&o, s, 0x4ec07800, "2d", 3)
+    "and": vectors(&o, s, 0x4e201c00, "16b", 3)
+    "orr": vectors(&o, s, 0x4ea01c00, "16b", 3)
+    "eor": vectors(&o, s, 0x6e201c00, "16b", 3)
+    "mov":
+      var i = 5
+      let d = vector(s, &i, "16b")
+      let n = vector(s, &i, "16b")
+      done(s, i)
+      o.code.push(0x4ea01c00 | (n << 16) | (n << 5) | d)
+    "sxtl":
+      var i = 6
+      let d = vector(s, &i, "2d")
+      let n = vector(s, &i, "2s")
+      done(s, i)
+      o.code.push(0x0f20a400 | (n << 5) | d)
+    "ushr":
+      var i = 6
+      let d = vector(s, &i, "2d")
+      let n = vector(s, &i, "2d")
+      let by_ = imm(s, &i)
+      done(s, i)
+      if by_ < 1 or by_ > 64: bad(s)
+      o.code.push(0x6f000400 | ((128 - by_) << 16) | (n << 5) | d)
+    _: return false
+  return true
 
 fn narrow(var o: Obj, s: Str, load: Bool, size: Int):
   var i = 6
@@ -501,6 +574,9 @@ fn instruction(var o: Obj, s: Str):
     if s != " ret\n": bad(s)
     o.code.push(0xd65f03c0)
     return
+  if s[end + 1] == 'v':
+    if not vectored(&o, s, s[1..end] + ""): bad(s)
+    return
   match s[1..end]:
     "mov": moves(&o, s)
     "ldr": moved(&o, s, true)
@@ -544,6 +620,16 @@ fn instruction(var o: Obj, s: Str):
     "asr": shifts(&o, s, 5, 2)
     "ldrb": narrow(&o, s, true, 0)
     "strb": narrow(&o, s, false, 0)
+    "ldrsw":
+      var i = 7
+      let d = xr(s, &i)
+      memory(&o, s, i, 0xb8800000, 2, d)
+    "sxtw":
+      var i = 6
+      let d = xr(s, &i)
+      let n = wr(s, &i)
+      done(s, i)
+      o.code.push(0x93407c00 | (n << 5) | d)
     "ldrh": narrow(&o, s, true, 1)
     "strh": narrow(&o, s, false, 1)
     "mul": three(&o, s, 0x9b007c00)

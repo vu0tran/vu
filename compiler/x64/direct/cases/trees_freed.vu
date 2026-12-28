@@ -1,0 +1,74 @@
+# values freed with what holds them: enums, structs that may be nil, main's own variables given something else
+type Expr:
+  Num(v: Int)
+  Var(name: Str)
+  Bin(op: Byte, kids: [Expr])
+
+type Cell:
+  v: Int
+  next: Cell?
+
+type Wrap:
+  e: Expr
+  names: [Str]
+  one: Str?
+
+fn made(d: Int) -> Expr:
+  if d == 0: return Num(3)
+  if d == 1: return Var("x{d}")
+  return Bin('+', [made(d - 1), made(d - 2)])
+
+fn value(e: Expr) -> Int:
+  match e:
+    Num(v): return v
+    Var(name): return name.len
+    Bin(op, kids):
+      var s = 0
+      for k in kids: s += value(k)
+      return s
+
+fn name_of(e: Expr) -> Str:
+  match e:
+    Var(name): return name
+    _: return "?"
+
+fn chain(n: Int) -> Cell?:
+  var l: Cell? = nil
+  for i in 0..n: l = Cell(i, l)
+  return l
+
+fn length(l: Cell?) -> Int:
+  var n = 0
+  if c = l: n = 1 + length(c.next)
+  return n
+
+fn step(g: [[Int]]) -> [[Int]]:
+  var out: [[Int]] = []
+  for r in g:
+    var row: [Int] = []
+    for x in r: row.push((x * 3 + 1) % 101)
+    out.push(row)
+  return out
+
+fn main():
+  var s = 0
+  for i in 0..50:
+    let e = made(i % 9)
+    s += value(e)
+    let w = Wrap(made(3), ["a{i}", "b"], "c{i}" if i % 2 == 0 else nil)
+    s += value(w.e) + w.names[0].len
+    let n = name_of(made(1))
+    s += n.len
+    s += length(chain(i))
+  var g: [[Int]] = [[1, 2], [3, 4]]
+  let first = g[0][0]
+  for _ in 0..20: g = step(g)
+  var t = "start"
+  let was = t + "?"
+  for i in 0..20: t = "{t[0..1]}{i}"
+  var keep: [Str] = []
+  var u = "u"
+  for i in 0..4:
+    keep.push(u)
+    u = "u{i}"
+  print("{s} {g[1][1]} {first} {t} {was} {",".join(keep)} {u}")

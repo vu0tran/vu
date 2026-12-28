@@ -1,0 +1,45 @@
+# the same in functions, freed at every way out, and for Bools
+fn reach(next: [[Int]], from: Int, stop: Int) -> Int:
+  var seen = [false] * next.len
+  var queue: [Int] = [from]
+  seen[from] = true
+  var head = 0
+  while head < queue.len:
+    let u = queue[head]
+    head += 1
+    if u == stop: return -head
+    for w in next[u]:
+      if not seen[w]:
+        seen[w] = true
+        queue.push(w)
+  var n = 0
+  for s in seen:
+    if s: n += 1
+  return n
+
+fn digits(x: Int) -> Int:
+  var d: [Int] = []
+  var y = x
+  if x == 13: return 0
+  while y > 0:
+    d.push(y % 10)
+    y = y / 10
+  if d.len == 0: return 1
+  var s = 0
+  for i in 0..d.len: s = s * 3 + d[d.len - 1 - i]
+  return s + d[0]
+
+fn show(n: Int):
+  var c = [0] * 5
+  for i in 0..n: c[i % 5] = i % 3
+  if n == 3: return
+  print("{n} {c[0]}{c[1]}{c[2]}{c[3]}{c[4]}")
+
+fn main():
+  var next: [[Int]] = []
+  for i in 0..50: next.push([(i * 3) % 50, (i * 7 + 1) % 50])
+  print("{reach(next, 1, -1)} {reach(next, 0, 49)}")
+  var t = 0
+  for i in 0..3000: t += digits(i)
+  print("{t}")
+  for i in 0..8: show(i)

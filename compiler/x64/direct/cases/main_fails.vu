@@ -1,0 +1,7 @@
+# an error that nothing catches: printed, and 1 is what the program exits with
+fn g(i: Int) -> Int throws:
+  if i > 2: fail "too many: {i}"
+  return i
+fn main() throws:
+  print("one {g(1)?}")
+  print("nine {g(9)?}")

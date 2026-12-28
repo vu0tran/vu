@@ -1,0 +1,46 @@
+# attack: arguments of built-in methods where a later one changes what an earlier one, or the text or the index before
+# the dot, reads: in the order written, also in a loop, a condition, a text and an argument of another call
+type R:
+  s: Str
+  m: {Int: Int}
+  w: {Str: Str}
+
+fn bump(var i: Int) -> Int:
+  i += 1
+  return i
+
+fn grow(var s: Str) -> Str:
+  s += "a"
+  return s + "b"
+
+fn two(a: Str, b: Int) -> Str: return "{a}/{b}"
+
+fn mk(k: Int) -> R: return R("row {k} with a longer text", {0: k, 1: k + 1, 2: k + 2, 3: k + 3}, {"a": "one", "aa": "two", "aab": "three"})
+
+fn main():
+  var rs = [mk(0), mk(10), mk(20), mk(30)]
+  var out: [Str] = []
+  var i = 0
+  var s = "a"
+  for k in 0..3:
+    i = k
+    if k < 3:     out.push("{rs[i].m.get(i, bump(&i))} {i}")
+    i = 0
+    out.push(two("{rs[i].m.get(bump(&i), bump(&i))}", rs[i].m.get(9, bump(&i))) + "{i}")
+    if s.replace("a", grow(&s)).len > s.find(grow(&s)): out.push("yes " + s)
+    out.push(s.join([grow(&s), s, "c"]) + s)
+    out.push(rs[k].w.get(s[0..1], grow(&s)) + rs[k].w.get(s, grow(&s)))
+    out.push("{s.startswith(grow(&s))} {s.count("a")} {"xaay".find(s[0..2], bump(&i) - 3)}")
+    i = k
+    rs[i].m.remove(bump(&i))
+    rs[k].s = rs[k].s.replace("row", rs[k].w.get("aa", grow(&s)))
+  var n = 0
+  while "aaaaaaaaaaaaaaaaaaaaaaaa".find(s, bump(&n)) >= 0 and n < 4: s += "a"
+  for r in rs: out.push("{r.s} {r.m.len}")
+  # (a text of its own each turn)
+  var total = 0
+  var t = "a"
+  for k in 0..20000:
+    if t.len > 40: t = "b"
+    total += t.replace("a", grow(&t)).len + t.count(grow(&t))
+  print(" | ".join(out) + " {n} {s.len} {total}")

@@ -1,0 +1,8 @@
+# an element past the end of a list of small numbers
+fn main():
+  var xs: [Int] = []
+  for i in 0..10: xs.push(i % 7)
+  var s = 0
+  print("start")
+  for i in 0..11: s += xs[i] * 2
+  print("{s}")

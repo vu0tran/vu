@@ -1,0 +1,80 @@
+# Loop nests around one assignment, made by fuzz_nests.py: reordered, tiled and two numbers at a time.
+fn rowsF(n: Int, w: Int, s: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  for i in 0..n:
+    var row: [Float] = []
+    for j in 0..w: row.push(float((i * 37 + j * 11 + s) % 101) * 0.125 - 3.0)
+    m.push(row)
+  return m
+fn rowsI(n: Int, w: Int, s: Int) -> [[Int]]:
+  var m: [[Int]] = []
+  for i in 0..n:
+    var row: [Int] = []
+    for j in 0..w: row.push((i * 37 + j * 11 + s) * 1000003 % 100019 - 50000)
+    m.push(row)
+  return m
+fn sumF(c: [[Float]], y: [Float]) -> Int:
+  var h = 7
+  for row in c:
+    for v in row: h = (h * 31 + (v.bits() >>> 7) % 1000003) % 1000003
+  for v in y: h = (h * 31 + (v.bits() >>> 7) % 1000003) % 1000003
+  return h
+fn sumI(c: [[Int]], y: [Int]) -> Int:
+  var h = 7
+  for row in c:
+    for v in row: h = (h * 31 + (v >>> 3) % 1000003) % 1000003
+  for v in y: h = (h * 31 + (v >>> 3) % 1000003) % 1000003
+  return h
+fn f0(a: [[Int]], b: [[Int]], var c: [[Int]], x: [Int], var y: [Int], n: Int, w: Int, d: Int, m: Int, q: Float):
+  for i in 2..n - 2:
+    for j in 2..n - d - 1:
+      for k in 1..n - 2:
+        c[i][k] = x[2]
+fn f1(a: [[Int]], b: [[Int]], var c: [[Int]], x: [Int], var y: [Int], n: Int, w: Int, d: Int, m: Int, q: Float):
+  for i in 2..n - 1:
+    for j in 2..n - 2:
+      y[j * w + i] = (a[j][j + d] & x[j - 1])
+fn f2(a: [[Float]], b: [[Float]], var c: [[Float]], x: [Float], var y: [Float], n: Int, w: Int, d: Int, m: Int, q: Float):
+  for i in 1..a.len:
+    for j in 0..n - 1:
+      y[j * w + i] -= x[i - 1]
+fn f3(a: [[Int]], b: [[Int]], var c: [[Int]], x: [Int], var y: [Int], n: Int, w: Int, d: Int, m: Int, q: Float):
+  for i in 1..n - 2:
+    for j in 2..n - d - 1:
+      c[j][j] -%= ((a[d][j - 1] +% b[i][d + i]) & (a[i][i] +% x[d + 1 * w + i + d]))
+fn f4(a: [[Int]], b: [[Int]], var c: [[Int]], x: [Int], var y: [Int], n: Int, w: Int, d: Int, m: Int, q: Float):
+  for i in 2..n - 1:
+    c[d][i] = a[i - 1][2 + d]
+fn main():
+  var h = 7
+  for n in 15..20:
+    let w = n
+    let aF = rowsF(n, w, 1)
+    let bF = rowsF(n, w, 5)
+    var cF = rowsF(n, w, 9)
+    var xF: [Float] = []
+    var yF: [Float] = []
+    for row in aF:
+      for v in row:
+        xF.push(v)
+        yF.push(v + 1.0)
+    let aI = rowsI(n, w, 1)
+    let bI = rowsI(n, w, 5)
+    var cI = rowsI(n, w, 9)
+    var xI: [Int] = []
+    var yI: [Int] = []
+    for row in aI:
+      for v in row:
+        xI.push(v)
+        yI.push(v +% 1)
+    f0(aI, bI, &cI, xI, &yI, n, w, n % 3, n * 7919 - 50, 0.75)
+    h = (h * 31 + sumI(cI, yI)) % 1000003
+    f1(aI, bI, &cI, xI, &yI, n, w, n % 3, n * 7919 - 50, 0.75)
+    h = (h * 31 + sumI(cI, yI)) % 1000003
+    f2(aF, bF, &cF, xF, &yF, n, w, n % 3, n * 7919 - 50, 0.75)
+    h = (h * 31 + sumF(cF, yF)) % 1000003
+    f3(aI, bI, &cI, xI, &yI, n, w, n % 3, n * 7919 - 50, 0.75)
+    h = (h * 31 + sumI(cI, yI)) % 1000003
+    f4(aI, bI, &cI, xI, &yI, n, w, n % 3, n * 7919 - 50, 0.75)
+    h = (h * 31 + sumI(cI, yI)) % 1000003
+    print("{n} {h}")
