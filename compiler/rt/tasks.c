@@ -50,18 +50,18 @@ static int epoll_ctl(int ep, int op, int fd, struct epoll_event *ev) {
    late, so that the system wakes for several waits at once; a wait under a second gets a timer marked critical
    instead, set in the same call. One left over from a wait that an event ended is set again by the next, or
    passed over when it fires. */
+VU_G int vu_ep_refused;   /* no such timer here */
 static int vu_ep_wait(int ep, struct epoll_event *out, int max, int64_t ns) {
-    static int refused;
     struct kevent k[256], t;
     if (max > 256) max = 256;
     struct timespec ts, *tp = NULL;
     if (ns >= 0) { ts.tv_sec = ns / 1000000000; ts.tv_nsec = (long)(ns % 1000000000); tp = &ts; }
-    bool timer = ns > 0 && ns < 1000000000 && !__atomic_load_n(&refused, __ATOMIC_RELAXED);
+    bool timer = ns > 0 && ns < 1000000000 && !__atomic_load_n(&vu_ep_refused, __ATOMIC_RELAXED);
     if (timer) EV_SET(&t, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (intptr_t)ns, NULL);
     int n = kevent(ep, timer ? &t : NULL, timer, k, max, timer ? NULL : tp), m = 0;
     for (int i = 0; i < n; i++) {
         if (k[i].filter == EVFILT_TIMER) {
-            if (k[i].flags & EV_ERROR) __atomic_store_n(&refused, 1, __ATOMIC_RELAXED);
+            if (k[i].flags & EV_ERROR) __atomic_store_n(&vu_ep_refused, 1, __ATOMIC_RELAXED);
             continue;
         }
         uint32_t e = k[i].filter == EVFILT_READ ? EPOLLIN : EPOLLOUT;
@@ -271,15 +271,15 @@ VU_G __thread uint8_t vu_iobuf[65536];
    epoll_pwait2 (Linux 5.11), called by number since a C library may not have it yet; where the kernel or a
    sandbox refuses it, and under ThreadSanitizer, which doesn't see a call by number, ppoll on the epoll
    descriptor, which has nanoseconds too, and then a look. */
+VU_G int vu_ep_refused;   /* no epoll_pwait2 here */
 static int vu_ep_wait(int ep, struct epoll_event *out, int max, int64_t ns) {
     if (ns <= 0) return epoll_wait(ep, out, max, ns < 0 ? -1 : 0);
 #ifndef VU_TSAN_FIBERS
-    static int refused;
-    if (!__atomic_load_n(&refused, __ATOMIC_RELAXED)) {
+    if (!__atomic_load_n(&vu_ep_refused, __ATOMIC_RELAXED)) {
         struct { int64_t s, n; } t = {ns / 1000000000, ns % 1000000000};
         long n = syscall(441 /* epoll_pwait2, the same on all of them but Alpha */, ep, out, max, &t, NULL, (size_t)0);
         if (n >= 0 || (errno != ENOSYS && errno != EPERM)) return (int)n;
-        __atomic_store_n(&refused, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&vu_ep_refused, 1, __ATOMIC_RELAXED);
     }
 #endif
     struct timespec ts = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
