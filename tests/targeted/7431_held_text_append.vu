@@ -1,0 +1,26 @@
+# attack: += with several pieces, one of which replaces a text that others read
+# expect: output xab|r|a new text longer than the first one was 2; xab-ab-r-a new text longer than the first one was 2-a new text longer than the first one was 2-a new text longer than the first one was 2; xabra new text longer than the first one was 2
+fn rs(var s: Str) -> Str:
+  s = "a new text longer than the first one was {s.len}"
+  return "r"
+
+fn main():
+  var out: [Str] = []
+  var s = ""
+  var v = ""
+  s = "a"
+  s += "b"
+  v = "x"
+  v += "{s}|{rs(&s)}|{s}"
+  out.push(v + "")
+  s = "a"
+  s += "b"
+  v = "x"
+  v += "{s}-{s}-{rs(&s)}-{s}-{s}-{s}"
+  out.push(v + "")
+  s = "a"
+  s += "b"
+  v = "x"
+  v += s + rs(&s) + s
+  out.push(v + "")
+  print("; ".join(out))

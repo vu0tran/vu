@@ -635,18 +635,29 @@ fn bw_hold(var g: G, var b: Bw, e: Node, later: Node):
   if not reads_changed(&g, e, later) and not (b.mode == 2 and order_shows(&g, e, later)): return
   if b.ty == "Str": b.gcode = "vu_str_copy(&" + b.gcode + ")"
   elif not is_copy(g, b.ty):
-    # (rs[i].m.get(k, next(&i)): the map found first, and read in place)
-    if b.mode == 2 and b.p.ok and not b.p.is_name:
-      let pv = tmp(&g)
-      b.tv = pv + ""
-      b.code = "(*" + pv + ")"
-      b.mode = 1
-    return
+    # (values that can't be copied can't be compared or looked up either)
+    var seen: {Str: Bool} = {}
+    if b.p.ok and root_changed(&g, b.p.root, later) and eq_bad(g, b.ty, true, &seen) == "":
+      b.gcode = cp_expr(&g, b.ty, "&(" + b.gcode + ")")
+    else:
+      # (rs[i].m.get(k, next(&i)): the map found first, and read in place)
+      if b.mode == 2 and b.p.ok and not b.p.is_name:
+        let pv = tmp(&g)
+        b.tv = pv + ""
+        b.code = "(*" + pv + ")"
+        b.mode = 1
+      return
   let tv = tmp(&g)
   b.tv = tv + ""
   b.code = tv + ""
   b.mode = 3
   b.p = no_place()
+
+# Whether evaluating later may change variable v.
+fn root_changed(var g: G, v: Int, later: Node) -> Bool:
+  var roots: {Int: Bool} = {}
+  mutated_roots(&g, later, &roots)
+  return v in roots
 
 # The same for the values cs of the arguments es: the C that puts them into variables, in order, when it can
 # show ("" when not).
@@ -896,7 +907,10 @@ fn sized_run(var g: G, e: Node, lo: Int, hi: Int, sv: Str, nv: Str) -> [Str]:
     let x = part.kids[0]
     let pv = tmp(&g)
     if probe_type(&g, x) == "Str":
-      let b = bw_begin(&g, x, "")
+      # (a later piece that changes the text would free the bytes kept here)
+      var b = bw_begin(&g, x, "")
+      for k in pi + 1..hi:
+        if e.kids[k].k != "text": bw_hold(&g, &b, x, e.kids[k].kids[0])
       let w = bw_end(&g, x, b, "\0", "~void").code
       let at = w.find("\0")
       pre += w[0..at] + "vu_str " + pv + " = (" + b.code + "); "
@@ -2519,6 +2533,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if in_lit_ok(&g, e.kids[1]): return in_lit(&g, e)
     slice_view_ok(&g, e.kids[1], e)
     slice_view_ok(&g, e.kids[0], e)
+    if order_shows(&g, e.kids[0], e.kids[1]): return in_ordered(&g, e)
     let bm = bw_begin(&g, e.kids[1], "")
     if bm.ty == "Str":
       # sub in s: whether s contains sub
@@ -2697,6 +2712,26 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   else: x = "(" + l + " " + op + " " + r + ")"
   if pre.len > 0: x = "({{ " + join(pre, " ") + " " + x + "; }})"
   return CT(x, res)
+
+# x in y where the order in which they're computed can show: x is made first and held, then y, and the
+# test is that of x's value, under a hidden name, in y.
+fn in_ordered(var g: G, e: Node) -> CT:
+  var b = bw_begin(&g, e.kids[0], "")
+  bw_hold(&g, &b, e.kids[0], e.kids[1])
+  let qv = tmp(&g)
+  let ty = b.ty + ""
+  push_scope(&g, false)
+  let hv = new_var(&g, "$" + qv, ty, qv, "ref", false, true, e.line)
+  declare(&g, hv)
+  var x = synth_node(&g, "name", e.line)
+  x.name = "$" + qv
+  var t = synth_node(&g, "bin", e.line)
+  t.op = "in"
+  t.kids.push(x)
+  t.kids.push(copy_node(e.kids[1]))
+  let r = g_bin(&g, t, "Bool")
+  pop_scope(&g)
+  return bw_end(&g, e.kids[0], b, "({{ " + ct(g, ty) + " *" + qv + " = &(" + b.code + "); " + r.code + "; }})", "Bool")
 
 # [a, b] * n -> a new list holding n copies of the elements (plain-data elements only).
 fn repeat(var g: G, e: Node, expect: Str) -> CT:
@@ -2969,6 +3004,15 @@ fn g_map(var g: G, e: Node, expect0: Str) -> CT:
   let m = mg(g, mt)
   var sl: [Str] = []
   for pair in e.kids:
+    if order_shows(&g, pair.kids[0], pair.kids[1]):
+      # (the key first, held while the value is made)
+      var hb = key_begin(&g, pair.kids[0], key)
+      let hc = value(&g, pair.kids[1], val)
+      bw_hold(&g, &hb, pair.kids[0], pair.kids[1])
+      let ht = tmp(&g)
+      let hp = bw_end(&g, pair.kids[0], hb, ct(g, val) + " " + ht + " = " + hc.code + "; vu_mset_" + m + "(&" + tv + ", " + key_ptr(g, hb, key) + ", " + ht + ", {lnc(e.line)})", "~void")
+      sl.push("{{ " + hp.code + "; }}")
+      continue
     let vc = value(&g, pair.kids[1], val)
     let vt = tmp(&g)
     let kb = key_begin(&g, pair.kids[0], key)
@@ -3046,8 +3090,9 @@ fn set_op(var g: G, e: Node, t: Str) -> CT:
   let op = e.op
   let rt = probe_type(&g, e.kids[1])
   if rt != t: err(g, e.line, "'" + op + "' combines two sets of the same type; this is " + tn(t) + " " + op + " " + tn(rt))
-  let ab = bw_begin(&g, e.kids[0], "")
+  var ab = bw_begin(&g, e.kids[0], "")
   let bb = bw_begin(&g, e.kids[1], t)
+  bw_hold(&g, &ab, e.kids[0], e.kids[1])
   let code = set_op_code(&g, op, t, ab.code, bb.code, e.line)
   let inner = bw_end(&g, e.kids[1], bb, code, t)
   return bw_end(&g, e.kids[0], ab, inner.code, t)

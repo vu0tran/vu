@@ -818,6 +818,9 @@ match parse_digit(b):                # inspect it
 
 - `call() else log(...)`, with a call that returns nothing, is a statement too: the other call runs
   when the first fails.
+- The parts of an expression are computed from left to right, each keeping the value it had then: operands
+  (the left side of `in` too), arguments, the pieces of a text, the elements of a literal, and in a map
+  literal each key before its value: `"{s}{change(&s)}"` starts with the `s` from before `change`.
 - An assignment (`=`, `+=` and the rest) computes its value first, then finds the place, and finds it
   once: `xs[next()].s += line()` calls `line()`, then `next()`, each once, and `xs[i] = take(&i)`
   stores into the element at the `i` that `take` left. So do `.push(v)`, `.write(v)`, `.write_le(v, n)` and

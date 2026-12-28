@@ -7,6 +7,26 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A text read before a later part of its expression replaces it
+
+`"{s}|{change(&s)}"` kept the bytes of `s` while the call ran; when the call replaced `s`, they were freed, and
+the text was made from freed memory: two zero bytes instead of `ab`, with no message, in debug and `--release`.
+Each piece is now copied first when a later piece changes the variable it stands in, and only then. The same was
+missing for `+=` with several pieces, for maps, lists and structs that a later part changes (`rs[0].m.get(k, grow(&rs))`,
+`l == other(&l)`), for a few built-ins (`fs.write`, `hmac_sha256`, `a | b` on sets), and two places ran their parts in
+another order: a map literal made each value before its key, and `x in y` made `y` first. All parts go from left to
+right now, each with the value it had then (SPEC.md). A `m.get(k, change(&m))` therefore
+copies `m` first; compute the later part into a variable before it where `m` is large.
+
+Attack round 1, 33 forms, each as written and spelled out step by step, under ASan/UBSan and with `--release`: the
+compiler before was wrong in 15 of them (freed memory read in 5), this one in none. Round 2, 120 random programs of
+calls, operators and literals whose later parts change what earlier ones read (4,119 lines; 1,770 also spelled out):
+no freed memory, the same answers with `--release`, and three lines that differ from their steps, all three the
+generator's fault (`i % 3` with `a + b` put in for `i`, without parentheses).
+Speed: of 3,056 programs in the repository, 2,446 compile to the same C as before and 596 are refused by both.
+Of the 14 that differ, four are new tests of this change, two had read freed memory unnoticed (tests 11 and
+2304), and the rest compute two calls or literals in the new order, without a copy.
+
 ## No versions for newer CPUs under Clang 14
 
 The compiler built with Clang 14 (Ubuntu 22.04's) for a plain x86-64 CPU stopped with a segmentation fault on

@@ -34,8 +34,9 @@ fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
     if n != 2: err(g, e.line, "fs.rename(from, to) takes two paths")
     let a1 = e.kids[1].kids[0]
     let a2 = e.kids[2].kids[0]
-    let b1 = bw_begin(&g, a1, "")
+    var b1 = bw_begin(&g, a1, "")
     let b2 = bw_begin(&g, a2, "")
+    bw_hold(&g, &b1, a1, a2)
     if b1.ty != "Str" or b2.ty != "Str": err(g, e.line, "file paths are Str values")
     let vt2 = reg(&g, "!~void")
     let r2 = tmp(&g)
@@ -52,9 +53,10 @@ fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
   if n != 2: err(g, e.line, "fs.write(path, data) takes a path and a Str or [Byte]")
   let pa = e.kids[1].kids[0]
   let da = e.kids[2].kids[0]
-  let bp = bw_begin(&g, pa, "")
+  var bp = bw_begin(&g, pa, "")
   if bp.ty != "Str": err(g, e.line, "a file path is a Str, not " + tn(bp.ty))
   let bd = bw_begin(&g, da, "")
+  bw_hold(&g, &bp, pa, da)
   if bd.ty != "Str" and bd.ty != "[Byte]": err(g, e.line, "fs.write writes a Str or [Byte], not " + tn(bd.ty))
   let rt = reg(&g, "!~void")
   let r = tmp(&g)
@@ -1856,16 +1858,18 @@ fn b_crypto(var g: G, e: Node, n: Str) -> CT:
     if c.ty != "Int": err(g, e.line, "random_bytes(n) takes an Int count, not " + tn(c.ty))
     return CT("vu_random_bytes(" + c.code + ", {lnc(e.line)})", "Str")
   let a = e.kids[1].kids[0]
-  let b = bw_begin(&g, a, "")
+  var b = bw_begin(&g, a, "")
   if b.ty != "Str": err(g, e.line, n + "() takes Str values (bytes), not " + tn(b.ty))
+  for k in 2..want + 1: bw_hold(&g, &b, a, e.kids[k].kids[0])
   if want == 1:
     var f = "vu_sha256"
     if n == "b64encode": f = "vu_b64encode"
     if n == "sha1": f = "vu_sha1"
     return bw_end(&g, a, b, f + "(&(" + b.code + "))", "Str")
   let a2 = e.kids[2].kids[0]
-  let b2 = bw_begin(&g, a2, "")
+  var b2 = bw_begin(&g, a2, "")
   if b2.ty != "Str": err(g, e.line, n + "() takes Str values (bytes), not " + tn(b2.ty))
+  if want == 3: bw_hold(&g, &b2, a2, e.kids[3].kids[0])
   if want == 2:
     let inner = bw_end(&g, a2, b2, "vu_hmac_sha256(&(" + b.code + "), &(" + b2.code + "))", "Str")
     return bw_end(&g, a, b, inner.code, inner.ty)
@@ -4215,8 +4219,9 @@ fn struct_eq(var g: G, e: Node) -> CT:
     if (k == "struct" and not is_tuple_name(lt)) or k == "enum": hint = ", or give " + tn(lt) + " its own fn ==(a: " + tn(lt) + ", b: " + tn(lt) + ") -> Bool"
     err(g, e.line, "can't compare " + tn(lt) + " values with '" + op + "': " + bad_text(lt, bad) + ", which can't be compared; compare the parts you mean" + hint)
   if rt != "" and rt != lt: err(g, e.line, "can't compare " + tn(lt) + " with " + tn(rt) + " using '" + op + "'")
-  let ab = bw_begin(&g, e.kids[0], lt)
+  var ab = bw_begin(&g, e.kids[0], lt)
   let bb = bw_begin(&g, e.kids[1], lt)
+  bw_hold(&g, &ab, e.kids[0], e.kids[1])
   if bb.ty != ab.ty: err(g, e.line, "can't compare " + tn(ab.ty) + " with " + tn(bb.ty) + " using '" + op + "'")
   var pre = ""
   var pa = "&(" + ab.code + ")"
