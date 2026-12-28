@@ -86,9 +86,11 @@ fn prepare(ffi: Ffi, fs: Fs, r: repo.Repo, source: Str, c: rules.Config, own p: 
       fail e
     ok(_):
       let old = dir + ".old"
-      # Another process may take the old one, or put its own there, at any moment: that one is as good.
-      let _ = body.moved(ffi, final, old)
+      # One at a time: between the two moves another's could get there, and be taken by a third before it is seen here.
+      let held = sys.hold(ffi, r.common)
+      let _ = body.moved(ffi, final, old)      # (or a tree new took it just now)
       let placed = body.moved(ffi, dir, final)
+      sys.let_go(ffi, held)
       sys.sweep(ffi, old)
       if not placed:
         sys.sweep(ffi, dir)

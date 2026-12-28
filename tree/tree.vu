@@ -146,7 +146,7 @@ fn list(ffi: Ffi, fs: Fs, os: Os, rest: [Str]) -> Int throws:
       let name = path.base(x)
       let i = name.find("-gone-") + 6
       let back = path.join(path.dir(x), name[i..])
-      print("\nset aside by a tree done that was cut off, and maybe still with work in it: {x}\n  to have it back: mv \"{x}\" \"{back}\" && git -C \"{back}\" status")
+      print("\nset aside by a tree done that was cut off, and maybe still with work in it: {x}\n  to have it back: mv \"{x}\" \"{back}\" && git -C \"{back}\" worktree repair")
   if left.len > 0: print("\nleft by a tree that was cut off, nobody's work: {", ".join(left)}")
   return 0
 

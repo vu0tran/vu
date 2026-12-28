@@ -627,7 +627,11 @@ def done_cut_off():
         if w.exists(): same(state(w), before); clean(w); continue
         for n in [n for n in os.listdir(r.parent) if n.startswith('.tree-')]:
             aside += 1; o = tree(r, 'list').stdout; assert 'to have it back' in o and n in o, o
-            if state(r.parent / n) == before: os.rename(r.parent / n, w); clean(w); same(state(w), before); goes(r, f'k{turn}')
+            if state(r.parent / n) == before:
+                # Git's note of the place may be the new one already: always here, as that is rarely hit. What is printed must do.
+                note = r / f'.git/worktrees/app-k{turn}/gitdir'; assert note.exists(); note.write_text(f'{r.parent / n}/.git\n')
+                line = next(l for l in o.splitlines() if 'to have it back: ' in l and n in l); subprocess.run(['sh', '-c', line.split('to have it back: ')[1]], check=True, capture_output=True, env=ENV)
+                assert str(w) + '\n' in git(r, 'worktree', 'list', '--porcelain') and 'prunable' not in git(r, 'worktree', 'list', '--porcelain'); clean(w); same(state(w), before); goes(r, f'k{turn}')
             else: shutil.rmtree(r.parent / n)  # git was removing it, after the second look
     assert aside, 'never caught in the middle'
 
