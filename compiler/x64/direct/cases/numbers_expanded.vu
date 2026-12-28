@@ -1,0 +1,58 @@
+type Place:
+  line, col: Int
+type Node:
+  kind: Int
+  pos: Place
+type S:
+  a: Int?
+  xs: [Node]
+  f: Float?
+fn step(k: Int) -> Int:
+  let q = k * 2
+  return q + 1
+fn half(x: Float) -> Float:
+  let y = x / 2.0
+  return y
+fn first(xs: [Node], k: Int) -> Int:
+  let n = xs[k]
+  var c = n.pos
+  c.line += 1
+  return c.line
+fn two(k: Int) -> (Int, Str):
+  let s = "t{k}"
+  return (k + 1, s + "!")
+fn pair(k: Int) -> Int:
+  let (a, b) = two(k)
+  return a + b.len
+fn name(k: Int) -> Str:
+  var s = "n"
+  s += "{k}"
+  return s
+fn main():
+  var s = S(1, [Node(1, Place(1, 1)), Node(2, Place(2, 2))], 3.0)
+  if var x = s.a:
+    x += step(x)
+    x = x + step(2)
+  print("{s.a else -1}")
+  if var y = s.f: y = half(y) + 1.0
+  print("{s.f else -1.0}")
+  var o: Int? = 5
+  if var x = o:
+    x = step(x)
+    if step(x) > 3: x += 1
+    let z = step(x)
+    x += z
+  print("{o else -1}")
+  let (a, b) = two(pair(3))
+  let (c, d) = two(4)
+  print("{a} {b} {c} {d} {pair(9)}")
+  var t = name(step(1))
+  t += name(2)
+  let u = name(3) + t
+  t += name(step(4))
+  print(t + u)
+  for i in 0..2:
+    let n = s.xs[step(i) % 2]
+    s.xs[step(i) % 2].pos.line += 10
+    s.xs[step(i) % 2].pos.col = first(s.xs, i)
+    print("{n.pos.line} {n.pos.col} {s.xs[1].pos.line} {s.xs[1].pos.col}")

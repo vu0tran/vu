@@ -1,0 +1,27 @@
+# attack: a map literal's value ran before its key, and what's right of `in` before what's left of it
+# expect: output abcd; abc; abc; abc; abc; ab; 2 false true false false false
+fn say(var log: [Str], s: Str) -> Str:
+  log.push(s + "")
+  return s + ""
+fn all(var log: [Str]) -> Str:
+  let t = "".join(log)
+  log.truncate(0)
+  return t
+
+fn main():
+  var out: [Str] = []
+  var log: [Str] = []
+  let m = {say(&log, "a"): say(&log, "b"), say(&log, "c"): say(&log, "d")}
+  out.push(all(&log))
+  let i = say(&log, "a") in [say(&log, "b"), say(&log, "c")]
+  out.push(all(&log))
+  let j = say(&log, "a") not in {say(&log, "b"): say(&log, "c")}
+  out.push(all(&log))
+  let k = say(&log, "a") in {say(&log, "b"), say(&log, "c")}
+  out.push(all(&log))
+  let l = say(&log, "a") in say(&log, "b") + say(&log, "c")
+  out.push(all(&log))
+  let n = say(&log, "a") == say(&log, "b")
+  out.push(all(&log))
+  out.push("{m.len} {i} {j} {k} {l} {n}")
+  print("; ".join(out))

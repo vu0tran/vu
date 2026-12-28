@@ -27,6 +27,26 @@ work, and a 16-core ARM64 Linux machine):
 The 0.05 ms left on Linux is the kernel's timer slack. A wait of a second or more keeps `kevent`'s timeout on macOS
 (2 ms late at a second), which lets the system wake for several at once. `os.stdin_ready(seconds)` still counts in milliseconds.
 
+## A text read before a later part of its expression replaces it
+
+`"{s}|{change(&s)}"` kept the bytes of `s` while the call ran; when the call replaced `s`, they were freed, and
+the text was made from freed memory: two zero bytes instead of `ab`, with no message, in debug and `--release`.
+Each piece is now copied first when a later piece changes the variable it stands in, and only then. The same was
+missing for `+=` with several pieces, for maps, lists and structs that a later part changes (`rs[0].m.get(k, grow(&rs))`,
+`l == other(&l)`), for a few built-ins (`fs.write`, `hmac_sha256`, `a | b` on sets), and two places ran their parts in
+another order: a map literal made each value before its key, and `x in y` made `y` first. All parts go from left to
+right now, each with the value it had then (SPEC.md). A `m.get(k, change(&m))` therefore
+copies `m` first; compute the later part into a variable before it where `m` is large.
+
+Attack round 1, 33 forms, each as written and spelled out step by step, under ASan/UBSan and with `--release`: the
+compiler before was wrong in 15 of them (freed memory read in 5), this one in none. Round 2, 120 random programs of
+calls, operators and literals whose later parts change what earlier ones read (4,119 lines; 1,770 also spelled out):
+no freed memory, the same answers with `--release`, and three lines that differ from their steps, all three the
+generator's fault (`i % 3` with `a + b` put in for `i`, without parentheses).
+Speed: of 3,056 programs in the repository, 2,446 compile to the same C as before and 596 are refused by both.
+Of the 14 that differ, four are new tests of this change, two had read freed memory unnoticed (tests 11 and
+2304), and the rest compute two calls or literals in the new order, without a copy.
+
 ## No versions for newer CPUs under Clang 14
 
 The compiler built with Clang 14 (Ubuntu 22.04's) for a plain x86-64 CPU stopped with a segmentation fault on
@@ -100,6 +120,28 @@ variables first, 142 of them with sanitizers too; 27 more are refused at compile
 there the reference runs a call from an `if`, an `else` or a comprehension once, beforehand. On the compiler before, 17
 of the second set of 142 differed, now 3. 66 targeted tests, 7414 among them; gcc 14 with the gate's flags reports nothing.
 
+## Direct backend: what an argument was before the next one changes it
+
+`s.center(grow(&s).len)`, `t.replace(s, grow(&s))`, `m.get(s, grow(&s))` and `s == grow(&s)` read `s` after `grow`
+had changed it when they were built by the direct backend: a text that has room grows where it is, and only its
+address was kept. It now keeps the text as it was (arguments are evaluated in the order written, SPEC). Found by main's
+test 7414. 99 forms, each with a text that has room, are in `cases/args_in_order.vu`; they give what
+vuc's own build gives, but for two where that itself reads late (below).
+
+**More of it**: `fuzz_order.py`, new, writes random lines in which a later part changes what an earlier one reads (texts,
+lists, maps, records, optionals, fields, elements and views, by functions, methods, closures and prints), and compares
+each with the same line spelled out step by step. It found that `xs = f(&xs)`, where f gives xs another list, let the old
+list go twice: the program stopped with a segmentation fault or could go on with wrong values. So did a text, a map or a
+record. Also mended: `xs == f(&xs)`, `x in f(&x)`, `m.get(k, f(&m))` and the key of a map written out, which were read
+after the change. `cases/args_changed.vu` has these.
+
+Both faults were in the direct backend from its first merge on (#269), without a message where the value was wrong.
+`vu build` has neither the double free nor the wrong arguments; in five kinds of line it doesn't go from left to right
+itself: `"{s}{f(&s)}"`, `{f(&s): g(&s)}`, `x in [f(&x)]`, `xs == f(&xs)` and `m.get(k, f(&m))`. There the direct backend
+and `vu build` differ until that's mended.
+
+460 programs of `fuzz_order.py` (19,506 lines, each in both memory layouts, on ARM64 Linux): none differs.
+
 ## Direct backend: a function named like a built-in method
 
 With a function of its own called `center`, `char_count` or `is_digit`, a program's `"ab".center(6)` called that
@@ -112,10 +154,15 @@ The list is gone. The checker decides whether `x.f(y)` is a function of the prog
 backend now gets that decision with the call; a call the checker has kept no decision for goes by the checker's
 own table, and one that even that can't tell is refused. `vu build` wasn't affected.
 
+**Later**: that refused `m[k] = m.get(k, 0) + 5` in programs with a function `get` of their own (13 of the repository's
+tests): the checker does such a line in one step and keeps nothing for the call. The second m now has the first one's type.
+
 `names.py`, new and part of `dev.py test`, reads the names from the checker's source: a program for each of 12 kinds
 of value has a function of every such name, called as `x.f(y)` and as `f(x, y)`; one more calls them in generic
 functions, and one has functions with every name the backend compares with. A method that's added to the language
 fails it until it's told how that is called.
+
+
 
 ## An index that calls a function runs once (a memory-safety fix)
 
@@ -369,7 +416,18 @@ missing, so what it printed or where it stops was lost; `f().get(k, d)` called `
 `xs[f()].n += 1`. A longer run of `fuzz.py` found the first, looking for its like the others.
 
 And one about functions expanded where they're called: `let d = xs[f(i)]` of a plain struct wasn't a copy when `f`
-was expanded, so a later change of the element changed `d`.
+was expanded, so a later change of the element changed `d`; and `if var x = s.a: x += f(x)` on a number that may be
+nil lost what it wrote.
+
+And the order within a statement, where it can be seen: an assignment (`=`, `+=` and the rest) computes its value
+first, then finds the place, and finds it once, as vuc does it: `xs[i] += f(&i)`, `rs[at(p)].s = f(&p)`. So do
+`.push(v)`, `.write(v)`, `.write_le(v, n)` and `.write_be(v, n)`; other methods find what they're called on first.
+The place came first, so the wrong element was changed when `f` changes what the index reads. (One order stays open:
+in `m[i].get(i, f(&i))` vuc leaves it to the C compiler; the direct backend goes left to right.)
+
+Two more came out of comparing notes on that: `"{f():>4}"`, a value written with an alignment or a fill, called `f`
+twice; and in a program with a function named like a built-in method (`split`), a call of the method was taken to give
+what the function gives, which crashed.
 
 ## CI: a merge asks for the whole gate itself
 
@@ -493,6 +551,30 @@ JSON into a tree 3.9% more**. Both causes, found by putting the old C of one fun
 With both, 9 rounds: the tree server 1.009 of before #252 (it was 1.039), the two JSON servers 0.999 and 0.990, jq's
 filters 0.89 to 0.91, Redis 0.986, shellcheck 0.999, grep 0.918. The hello servers 1.002 to 1.030, with 1.2% of
 error of their own: not looked into. `bench/apps/NOTES.md` has the table and what to do next.
+
+## The direct backend: connections, closed when their owner ends
+
+Net without TLS: listen, accept, connect, recv, send, resolve, peer, port, `net.readable` in a select. A connection
+or a listener, also one in a field of a struct, closes where its owner ends: at a block's end, a return, a failure,
+an assignment. The checker says where one moves (its own move_place), so the two can't disagree on it. Where the
+backend can't be sure that exactly one place closes it, it refuses: in lists, maps, channels, enums, closures and
+generic functions. So std's http is refused still: it knows TLS, and its client keeps connections in a list.
+fs.rename() is new too. `sweep.py tests` on an M-series Mac: of 2,296 programs 2,269 right, 27 refused, none wrong.
+
+- **A silent wrong answer, mended**: `[Like()] * 3`, of a plain struct, held the same struct three times: a change to
+  one was seen in all, and overwriting one freed what the others still used. fuzz.py makes such lists now.
+
+## The direct backend: nested functions, Memo, SharedMap, channels' handles
+
+Of the repository's tests (`sweep.py tests`, on an M-series Mac, both ways to an object file compared) 2,257 of 2,296
+are right, 39 refused and none wrong; 209 were refused before. New: functions declared inside functions, `if v = f() and more`, `if var` on a number that may be nil, Memo, SharedMap, a channel's
+share() and closed(), `if` and `timeout` arms of select, comprehensions in closures, sets written where they're
+searched, generic functions as values, arms for several variants, os.signals(), fs.list().
+
+- **Found on the way**: `return (f() else g()) if c else h()` in a function giving an optional could give nil for
+  g()'s value, if g() left something in the register that says so. A silent wrong answer.
+- **And**: a channel of numbers that may be nil gave the packed word, not the number, to `let x = ch.recv()?`, and
+  passing such a number with & passed something else than its place, a crash.
 
 ## The direct backend on a Mac: object files without the assembler
 

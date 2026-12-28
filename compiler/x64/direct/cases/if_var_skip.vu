@@ -1,0 +1,27 @@
+# The number of an `if var` that a loop looking for a byte moves on: the place it came from has it too.
+type P:
+  n: Int?
+fn run(var p: P, s: Str) -> Int:
+  var steps = 0
+  if var i = p.n:
+    while i < s.len and s[i] != ',': i += 1
+    steps = i
+  return steps
+fn all(var p: P, s: Str, c: Byte) -> Int:
+  var h = 0
+  if var i = p.n:
+    while i < s.len:
+      if s[i] == c: h = h * 7 + i
+      i += 1
+  return h
+fn main():
+  var text = ""
+  for k in 0..100: text += "a"
+  for from in [0, 3, 90, 100, 101]:
+    var p = P(from)
+    let s = text + "," + text
+    let at = run(&p, s)
+    print("{at} {p.n else -1}")
+    print("{all(&p, s, ',')} {p.n else -1}")
+  var q = P(nil)
+  print("{run(&q, ",")} {q.n else -1}")
