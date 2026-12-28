@@ -7,6 +7,26 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Waits as short as they're asked for
+
+`c.recv(timeout: 0.0001)` waited over a millisecond: the scheduler turned a deadline into whole milliseconds,
+for `epoll_wait`, and added one. It now waits in nanoseconds: on macOS a
+kqueue timer marked critical (`kevent`'s own timeout ends up to 2 ms late), on Linux `epoll_pwait2` (5.11 and
+later), and where that is refused `ppoll` on the epoll descriptor, then a look. No wait ends before its deadline,
+and each is one system call, as before (5,200 waits, 5,200 calls, counted with strace).
+
+Median wait, `recv(timeout:)` and `os.sleep` alike (2,000, 500 and 100 waits of each; a Mac busy with other
+work, and a 16-core ARM64 Linux machine):
+
+| asked | macOS before | after | Linux before | after | Linux, `ppoll` |
+|---|---|---|---|---|---|
+| 0.1 ms | 1.16 ms | 0.12 ms | 1.05 ms | 0.15 ms | 0.15 ms |
+| 1 ms | 2.27 ms | 1.05 ms | 1.05 ms | 1.05 ms | 1.05 ms |
+| 10 ms | 11.8-12.0 ms | 10.1 ms | 10.05 ms | 10.05 ms | 10.05 ms |
+
+The 0.05 ms left on Linux is the kernel's timer slack. A wait of a second or more keeps `kevent`'s timeout on macOS
+(2 ms late at a second), which lets the system wake for several at once. `os.stdin_ready(seconds)` still counts in milliseconds.
+
 ## No versions for newer CPUs under Clang 14
 
 The compiler built with Clang 14 (Ubuntu 22.04's) for a plain x86-64 CPU stopped with a segmentation fault on

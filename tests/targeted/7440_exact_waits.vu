@@ -1,0 +1,28 @@
+# attack: a wait of 0.1 ms took over a millisecond (deadlines were rounded up to whole milliseconds, and one added); none may end early
+# expect: output early 0, a tenth of a millisecond true true, three in order 1 2 3, nothing came true
+fn after(own c: Chan[Int], own os: Os, seconds: Float, v: Int):
+  os.sleep(seconds)
+  c.send(v)
+
+fn main(os: Os):
+  let c: Chan[Int] = chan(1)
+  var early = 0
+  var best = [9.0, 9.0]
+  for t in [0.0, 0.0001, 0.00025, 0.001, 0.0031]:
+    for i in 0..60:
+      let a = os.clock()
+      os.sleep(t)
+      let b = os.clock()
+      let v = c.recv(timeout: t) else -1
+      let d = os.clock()
+      if b - a < t or d - b < t or v != -1: early += 1
+      if t == 0.0001:
+        best[0] = min(best[0], b - a)
+        best[1] = min(best[1], d - b)
+  let got: Chan[Int] = chan(3)
+  spawn after(got, os, 0.06, 3)
+  spawn after(got, os, 0.0302, 2)
+  spawn after(got, os, 0.0001, 1)
+  let order = [got.recv() else 0, got.recv() else 0, got.recv() else 0]
+  let nothing = (c.recv(timeout: 0.0) else -1) == -1
+  print("early {early}, a tenth of a millisecond {best[0] < 0.0009} {best[1] < 0.0009}, three in order {order[0]} {order[1]} {order[2]}, nothing came {nothing}")
