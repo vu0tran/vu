@@ -1,0 +1,40 @@
+# attack: letters turned and texts found and copied 16 bytes at a time: every length and every place, against a loop
+# that goes byte by byte; a letter that isn't ASCII anywhere; the bytes beside the letters; texts that end at the last byte
+fn low(s: Str) -> Str:
+  var out = ""
+  for i in 0..s.len: out += chr(int(s[i]) + 32) if s[i] >= 'A' and s[i] <= 'Z' else s[i..i + 1]
+  return out
+
+fn seek(s, x: Str) -> Int:
+  for i in 0..s.len - x.len + 1:
+    if s[i..i + x.len] == x: return i
+  return -1
+
+fn main():
+  var all = ""
+  for i in 1..128: all += chr(i)
+  var bad = 0
+  var sum = 0
+  for n in 0..70:
+    for from in 0..58:
+      let s = all[from..from + n] + ""
+      let l = s.lower()
+      if l != low(s) or l.len != n: bad += 1
+      let u = s.upper()
+      if u.lower() != l: bad += 1
+      for i in 0..n: sum = sum *% 31 +% int(u[i])
+  let base = "abcabdabcabcabdabeabcabcabdabcabcabcabdabeabcabdabcabcabdabxabcabcabdabyz"
+  for n in 0..base.len + 1:
+    let s = base[0..n] + ""
+    for x in ["ab", "abe", "bx", "yz", "abcabdabe", "abx", "zz", "cabdabyz", "da", "abcabcabcabdabe"]:
+      let at = s.find(x)
+      if at != seek(s, x): bad += 1
+      sum += at
+      sum += s.count(x) + s.replace(x, "<>").len + s.replace(x, "").len
+      if at >= 0 and s.find(x, at + 1) != -1 and s.find(x, at + 1) <= at: bad += 1
+  for n in 0..40:
+    var s = ""
+    for k in 0..20: s += "Aa"
+    s = s[0..n] + "é" + s[n..40]
+    if s.lower().len != 42 or s.lower()[0] != 'a' or s.upper().find("É") != n: bad += 1
+  print("{bad} {sum}")

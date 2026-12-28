@@ -1,0 +1,7 @@
+# attack: a short loop past the end of a short list still stops, after what comes before it
+fn main():
+  let n = arg(1, 50)
+  var z = [0] * 3
+  for k in 0..4:
+    if n > 0: z[k] = k
+  print("not here {z[0]}")

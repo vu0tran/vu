@@ -8189,10 +8189,10 @@ fn opaque(e:N)->Bool:
   return false
 
 # The loops in the block e that use the list w written out, a block for each turn. False: one can't be.
-fn turns_out(var e:N,w:Str,n:Int,var room:Int)->Bool:
+fn turns_out(var e:N,w,of:Str,n:Int,var room:Int)->Bool:
   if e.k!="block": 
     for i in 0..e.c.len:
-      if uses(e.c[i],w) and not turns_out(&e.c[i],w,n,&room): return false
+      if uses(e.c[i],w) and not turns_out(&e.c[i],w,of,n,&room): return false
     return true
   var out:[N]=[]
   for i in 0..e.c.len:
@@ -8208,18 +8208,18 @@ fn turns_out(var e:N,w:Str,n:Int,var room:Int)->Bool:
         var one=copy_path(x.c[body])
         if x.k=="range": with_number(&one,x.n,x.c[0].num+k)
         else:
-          let at=node("index","","u",x.c[0].t[1..x.c[0].t.len-1],x,[copy_path(x.c[0]),whole(k,x)])
+          let at=node("index","","u",of,x,[copy_path(x.c[0]),whole(k,x)])
           var l=node("let",x.n,"","",x,[at])
-          l.ty=x.c[0].t[1..x.c[0].t.len-1]+""
+          l.ty=of+""
           var kids:[N]=[l]
           for y in one.c: kids.push(copy_path(y))
           one.c=kids
-        if not turns_out(&one,w,n,&room): return false
+        if not turns_out(&one,w,of,n,&room): return false
         if bare and x.k=="range":
           for y in one.c: out.push(copy_path(y))
         else: out.push(one)
     else:
-      if uses(x,w) and not turns_out(&x,w,n,&room): return false
+      if uses(x,w) and not turns_out(&x,w,of,n,&room): return false
       out.push(x)
   e.c=out
   return true
@@ -8287,7 +8287,7 @@ fn in_parts(g:Info,var e:N,var id:Int):
     for i in p..e.c.len: tail.c.push(copy_path(e.c[i]))
     if not uses(tail,l.n) or declares(tail,l.n): continue
     var room=700
-    if not turns_out(&tail,l.n,n,&room) or not as_parts(&tail,l.n,n,fields): continue
+    if not turns_out(&tail,l.n,of,n,&room) or not as_parts(&tail,l.n,n,fields): continue
     var kids:[N]=[]
     for i in 0..p-1: kids.push(copy_path(e.c[i]))
     # (what goes in it, once, in the order written)

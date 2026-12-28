@@ -1,0 +1,70 @@
+# attack: a short list that stays in its block and the short loops over it, as variables: read before it's set, set
+# in part, in branches, inner loops, two at once, of structs, looped over, and the ones that must stay lists
+type P:
+  a, b: Int
+  f: Float
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn say(s: Str, v: Int) -> Int:
+  write(s)
+  return v
+
+fn main():
+  let n = arg(1, 50)
+  var out = 0
+  for i in 0..n:
+    var w = [i % 5] * 6
+    for k in 1..5: w[k] += w[k - 1] * 2 - k
+    if i % 3 == 0:
+      for k in 0..3: w[k * 2] = w[5 - k] + i
+    else: w[0] = -w[0]
+    for x in w: out = out *% 31 +% x
+    out = out +% w.len
+    let c = [i, i * i, 7 - i]
+    var best = c[0]
+    for k in 1..3:
+      if c[k] > best: best = c[k]
+    out = out *% 7 +% best
+    var ps = [P(i, 2 * i, 0.5)] * 4
+    for k in 0..4:
+      ps[k].b += k * ps[3 - k].a
+      ps[k].f = ps[k].f * 1.5 + float(k)
+    var f = 0.0
+    for k in 0..4: f += ps[k].f * float(ps[k].b)
+    out = out +% int(f)
+    var m = [0] * 9
+    for r in 0..3:
+      for q in 0..3: m[r * 3 + q] = r * 10 + q + i
+    var t = 0
+    for r in 0..3:
+      for q in 0..3: t = t *% 3 +% m[q * 3 + r]
+    out = out +% t
+    var sm = 0
+    for x in c: sm += x * x
+    for x in w:
+      let y = x + 1
+      sm = sm *% 3 +% y
+    out = out +% sm
+    # (these stay lists)
+    var u = [1] * 4
+    u[i % 4] = 9
+    out = out +% total(u) + u[0]
+    var v = [2] * 3
+    for k in 0..3:
+      if v[k] == i: break
+      v[k] = 5
+    out = out +% v[0] * 100 + v[2]
+    var g = [3] * 3
+    g.push(4)
+    for k in 0..4: out = out +% g[k]
+  var e = [say("x", 4)] * 3
+  for k in 0..3: e[k] += k
+  var h = [say("a", 1), say("b", 2), say("c", 3)]
+  h[1] = h[2] + h[0]
+  var fl = [true, false]
+  fl[1] = not fl[1]
+  print("{out} {e[0]}{e[1]}{e[2]} {h[0]}{h[1]}{h[2]} {fl[0]} {fl[1]}")

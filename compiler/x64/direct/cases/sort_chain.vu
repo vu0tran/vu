@@ -1,0 +1,68 @@
+# attack: a comparison by several keys as a sort by each: ties at every level, both ways, numbers and texts, NaN and -0.0,
+# few and many, a list in a field, comparisons that only look like one; texts with few different ones, and many
+type R:
+  s: Str
+  n: Int
+  f: Float
+  b: Byte
+  id: Int
+
+type Box:
+  rs: [R]
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn mk(n, kinds: Int, odd: Bool) -> [R]:
+  var out: [R] = []
+  var s = 11
+  let words = ["", "a", "aa", "the same start of a text, 1", "the same start of a text, 2", "the same start", "zz", "Zz"]
+  for i in 0..n:
+    let k = next(&s) % kinds
+    var f = float(next(&s) % 9) - 4.0
+    if f == 0.0 and next(&s) % 2 == 0: f = -f
+    if odd and next(&s) % 50 == 0: f = 0.0 / 0.0
+    out.push(R(words[k % 8] + ("" if k < 8 else "{k}"), next(&s) % 7 - 3, f, byte(next(&s) % 3 + 65), i))
+  return out
+
+fn sum(rs: [R]) -> Int:
+  var h = 7
+  for r in rs: h = h *% 1000003 +% r.id
+  return h
+
+fn all(n, kinds: Int) -> Str:
+  var out = ""
+  var a = mk(n, kinds, false)
+  a.sort(by: fn(p, b) => p.s < b.s or (p.s == b.s and (p.n > b.n or (p.n == b.n and p.f < b.f))))
+  out += "{sum(a)}"
+  a.sort(by: fn(x, y) => y.n < x.n or (y.n == x.n and x.b < y.b))
+  out += " {sum(a)}"
+  a.sort(by: fn(x, y) => x.f > y.f or (x.f == y.f and x.id > y.id))
+  out += " {sum(a)}"
+  a.sort(by: fn(x, y) => x.s > y.s)
+  out += " {sum(a)}"
+  a.sort(by: fn(x, y) => x.n % 2 < y.n % 2 or (x.n % 2 == y.n % 2 and x.s < y.s))
+  out += " {sum(a)}"
+  # (not a chain as it's written: three in one)
+  a.sort(by: fn(x, y) => x.n < y.n or (x.n == y.n and x.b < y.b) or (x.n == y.n and x.b == y.b and x.id < y.id))
+  out += " {sum(a)}"
+  var c = Box(mk(n, kinds, false))
+  c.rs.sort(by: fn(x, y) => x.b < y.b or (x.b == y.b and (x.s < y.s or (x.s == y.s and x.id > y.id))))
+  out += " {sum(c.rs)}"
+  var d = mk(n, kinds, true)
+  d.sort(by: fn(x, y) => x.n < y.n or (x.n == y.n and x.id > y.id))
+  out += " {sum(d)}"
+  var ts: [Str] = []
+  for r in a: ts.push(r.s)
+  ts.sort()
+  var h = 0
+  for t in ts: h = h *% 31 +% t.len
+  ts.sort(reverse: true)
+  for t in ts: h = h *% 31 +% t.len
+  a.sort(key: fn(r) => r.s, reverse: true)
+  return out + " {h} {sum(a)}"
+
+fn main():
+  for n in [0, 1, 2, 63, 64, 65, 300, 511, 512, 5000]:
+    for k in [1, 3, 8, 40, 100000]: print(all(n, k))
