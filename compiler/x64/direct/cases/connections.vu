@@ -1,0 +1,113 @@
+# Connections close when what owns them ends: the other side sees it.
+type Site:
+  name: Str
+  conn: Conn? = nil
+  hits: Int = 0
+
+type Both:
+  a: Conn
+  b: Conn
+
+fn pair(net: Net, l: Listener) -> (Conn, Conn) throws:
+  let c = net.connect("127.0.0.1", net.port(l))?
+  let s = net.accept(l)?
+  return (c, s)
+
+# "open", or "closed" when the other end has gone.
+fn state(net: Net, c: Conn) -> Str:
+  match net.recv(c, timeout: 0.05):
+    ok(s): return "closed" if s == "" else s + ""
+    err(e): return "open"
+
+fn keep(net: Net, own c: Conn):
+  net.send(c, "kept") else return
+
+fn back(own c: Conn) -> Conn: return c
+
+fn early(net: Net, port: Int, stop: Bool) -> Int throws:
+  let c = net.connect("127.0.0.1", port)?
+  if stop: return 1
+  net.send(c, "went on")?
+  if port > 0: fail "no more"
+  return 2
+
+fn give(net: Net, port: Int) -> Conn throws:
+  let c = net.connect("127.0.0.1", port)?
+  net.send(c, "given")?
+  return c
+
+fn fill(net: Net, var s: Site, port: Int) throws:
+  s.conn = net.connect("127.0.0.1", port)?
+  s.hits += 1
+
+fn task(net: Net, own c: Conn, own done: Chan[Int]):
+  net.send(c, "task") else return
+  done.send(1)
+
+fn main(net: Net) throws:
+  let l = net.listen(0)?
+  let port = net.port(l)
+  var out: [Str] = []
+  # the end of a block, a return, a failure
+  for i in 0..3:
+    let c = net.connect("127.0.0.1", port)?
+    let s = net.accept(l)?
+    if i == 1: continue
+    out.push(state(net, s))
+  out.push("{early(net, port, true)?}")
+  let s1 = net.accept(l)?
+  out.push(state(net, s1))
+  let r = early(net, port, false) else -1
+  let s2 = net.accept(l)?
+  out.push("{r} " + state(net, s2) + " " + state(net, s2))
+  # given to a function, back from one
+  let c3 = net.connect("127.0.0.1", port)?
+  let s3 = net.accept(l)?
+  keep(net, c3)
+  out.push(state(net, s3) + " " + state(net, s3))
+  let c4 = back(give(net, port)?)
+  let s4 = net.accept(l)?
+  out.push(state(net, s4) + " " + state(net, s4))
+  # an optional variable
+  var o: Conn? = net.connect("127.0.0.1", port)?
+  let s5 = net.accept(l)?
+  out.push(state(net, s5))
+  o = net.connect("127.0.0.1", port)?
+  let s6 = net.accept(l)?
+  out.push(state(net, s5) + " " + state(net, s6))
+  o = nil
+  out.push(state(net, s6))
+  # a struct's field
+  var site = Site("a")
+  fill(net, &site, port)?
+  let s7 = net.accept(l)?
+  out.push(state(net, s7))
+  fill(net, &site, port)?
+  let s8 = net.accept(l)?
+  out.push(state(net, s7) + " " + state(net, s8))
+  if c = site.conn: net.send(c, "by field")?
+  out.push(state(net, s8))
+  site = Site("b")
+  out.push(state(net, s8) + " {site.hits}")
+  let x = net.connect("127.0.0.1", port)?
+  let sx = net.accept(l)?
+  let y = net.connect("127.0.0.1", port)?
+  let sy = net.accept(l)?
+  if port > 0:
+    let both = Both(x, y)
+    net.send(both.b, "both")?
+    out.push(state(net, sx) + " " + state(net, sy))
+  out.push(state(net, sx) + " " + state(net, sy))
+  # match, and a task
+  match net.connect("127.0.0.1", port):
+    ok(c):
+      let s = net.accept(l)?
+      out.push(state(net, s))
+    err(e): out.push(e)
+  let done: Chan[Int] = chan(1)
+  let c9 = net.connect("127.0.0.1", port)?
+  let s9 = net.accept(l)?
+  spawn task(net, c9, done.share())
+  let _ = done.recv() else 0
+  out.push(state(net, s9) + " " + state(net, s9))
+  for i in 0..out.len: print("{i} " + out[i])

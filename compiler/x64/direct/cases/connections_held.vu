@@ -1,0 +1,71 @@
+# Connections in structs that hold one another, and a server that runs as a task.
+type Node:
+  conn: Conn
+  next: Node?
+  name: Str
+
+type Deep:
+  l: Listener?
+  n: Node
+
+fn state(net: Net, c: Conn) -> Str:
+  match net.recv(c, timeout: 0.05):
+    ok(s): return "closed" if s == "" else s + ""
+    err(e): return "open"
+
+fn node(net: Net, port: Int, own next: Node?, name: Str) -> Node throws:
+  let c = net.connect("127.0.0.1", port)?
+  return Node(c, next, name + "!")
+
+fn count(net: Net, n: Node) -> Int:
+  net.send(n.conn, n.name) else return -1
+  if m = n.next: return 1 + count(net, m)
+  return 1
+
+fn serve(net: Net, own l: Listener, own got: Chan[Str]):
+  var served = 0
+  while true:
+    let c = net.accept(l) else continue
+    let s = net.recv(c) else ""
+    served += 1
+    if s == "stop":
+      got.send("served {served}")
+      return
+    if s == "skip": continue
+    net.send(c, "re:" + s) else break
+
+fn ask(net: Net, port: Int, own s: Str) -> Str throws:
+  let c = net.connect("127.0.0.1", port, timeout: 2)?
+  net.send(c, s)?
+  return net.recv(c, timeout: 2)?
+
+fn main(net: Net) throws:
+  let l = net.listen(0)?
+  let port = net.port(l)
+  if port > 0:
+    let a: Node? = node(net, port, nil, "a")?
+    let b = node(net, port, a, "b")?
+    let s1 = net.accept(l)?
+    let s2 = net.accept(l)?
+    let d = Deep(net.listen(0)?, b)
+    print("{count(net, d.n)} " + state(net, s1) + " " + state(net, s2))
+    var e = node(net, port, nil, "e")?
+    let s3 = net.accept(l)?
+    e.next = node(net, port, nil, "f")?
+    let s4 = net.accept(l)?
+    print("{count(net, e)} " + state(net, s3) + " " + state(net, s4))
+    e.next = nil
+    print(state(net, s3) + " " + state(net, s4))
+    e = node(net, port, nil, "g")?
+    let s5 = net.accept(l)?
+    print(state(net, s3) + " " + state(net, s5))
+  let l2 = net.listen(0)?
+  let p2 = net.port(l2)
+  let got: Chan[Str] = chan(1)
+  spawn serve(net, l2, got.share())
+  print(ask(net, p2, "one")? + "|" + ask(net, p2, "skip")? + "|" + ask(net, p2, "two")?)
+  let _ = ask(net, p2, "stop")?
+  print(got.recv()?)
+  match net.connect("127.0.0.1", p2):
+    ok(c): print("still open")
+    err(e): print("refused")
