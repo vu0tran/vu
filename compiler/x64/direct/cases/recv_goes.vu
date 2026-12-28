@@ -1,0 +1,40 @@
+# Texts from net.recv: kept in a list, dropped, cut, too late, and none when the other side has gone.
+fn pair(net: Net) -> (Conn, Conn) throws:
+  let l = net.listen(0)?
+  let c = net.connect("127.0.0.1", net.port(l))?
+  let s = net.accept(l)?
+  return (c, s)
+
+fn next(net: Net, c: Conn) -> Str throws:
+  let s = net.recv(c)?
+  return s
+
+fn run(net: Net) throws:
+  var n = 0
+  var all: [Str] = []
+  for round in 0..20:
+    let (c, s) = pair(net)?
+    for k in 0..15:
+      net.send(s, "message {k} of round {round}, long enough for a block of its own")?
+      let got = net.recv(c)?
+      n += got.len
+      if k % 5 == 0: all.push(got)
+      net.send(s, [byte(65), byte(k)])?
+      let again = next(net, c)?
+      n += int(again[1])
+      match net.recv(c, timeout: 0.0001):
+        ok(t): n += 1000000 + t.len
+        err(e): n += 1 if e.len > 0 else 0
+      net.send(s, "x{k}")?
+      let short = net.recv(c, timeout: 2.0) else "late"
+      n += short.len
+    all.push(all[0][0..7] + "{round}")
+    drop_it(s)
+    let last = net.recv(c) else "gone"
+    n += last.len
+  print("{n} {all.len} {all[3]} {all[79]}")
+
+fn drop_it(own c: Conn): return
+
+fn main(net: Net) throws:
+  run(net)?

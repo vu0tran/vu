@@ -1,0 +1,82 @@
+# What from_json gives is the caller's: numbers, texts, records, enums, sets and maps, used, kept, changed, given away or refused.
+# (What was read before a mistake was found stays: a few rounds only.)
+type Kind:
+  Plain
+  Named(name: Str, all: [Int])
+
+type Part:
+  x, y: Int
+
+type R:
+  a: Int
+  b: Str
+  c: [Int]
+  part: Part
+  kind: Kind
+  o: Str? = nil
+  l: [[Str]]? = nil
+
+type Holder:
+  last: R
+  all: [R] = []
+
+fn text(k: Int, bad: Bool) -> Str:
+  let kind = "\"Plain\"" if k % 2 == 0 else "{{\"Named\": {{\"name\": \"some name that is long enough {k}\", \"all\": [{k}]}}}}"
+  let more = ", \"o\": \"there, and long enough as well\", \"l\": [[\"p\"], [], [\"q {k} and a long tail to it\", \"r\"]]" if k % 3 == 0 else ""
+  let end = "" if bad else "}}"
+  return "{{\"a\": {k}, \"b\": \"a text long enough for a block of its own \\u00e9\", \"c\": [1, 2, {k}], \"part\": {{\"x\": 1, \"y\": {k}}}, \"kind\": {kind}{more}{end}"
+
+fn size(r: R) -> Int:
+  var n = r.a + r.b.len + r.c.len + r.part.y
+  match r.kind:
+    Plain: n += 1
+    Named(name, all): n += name.len + all[0]
+  if o = r.o: n += o.len
+  if l = r.l:
+    for x in l: n += x.len
+  return n
+
+fn parsed(k: Int) -> R throws:
+  let r = from_json(text(k, false), R)?
+  return r
+
+fn numbers(k: Int) -> Int throws:
+  let x = from_json("[1, 2, {k}]", [Int])?
+  return x[2] + x.len
+
+fn run(rounds: Int) -> Int throws:
+  var n = 0
+  var h = Holder(parsed(0)?)
+  var by_name: {Str: [Int]} = {}
+  for k in 0..rounds:
+    n += numbers(k)?
+    n += size(parsed(k)?)
+    let r = from_json(text(k, false), R)?
+    n += size(r)
+    h.last = r
+    h.all.push(parsed(k + 1)?)
+    if h.all.len > 5: h.all = []
+    let y = from_json("[1, {k}" + ("" if k % 40 == 1 else "]"), [Int]) else [k]
+    n += y.len
+    match from_json(text(k, k % 40 == 0), R):
+      ok(x):
+        n += size(x)
+        h.last = x
+      err(e): n += e.len
+    var m = from_json("{{\"one\": [1, {k}], \"two\": [], \"three and a long name to it\": [3]}}", {Str: [Int]})?
+    m["four"] = [k]
+    for key, v in m: n += key.len + v.len
+    by_name["k{k % 7}"] = from_json("[{k}, 5]", [Int]) else []
+    let s = from_json("\"a text of its own, long enough {k}\"", Str)?
+    n += s.len
+    let t = from_json("[\"a text long enough {k}\", \"b\", \"\"]", [Str]) else []
+    for w in t: n += w.len
+    let b = from_json("[1, 2, 255]", [Byte]) else []
+    n += b.len + int(b[2])
+    let p = from_json("[{{\"x\": {k}, \"y\": 2}}, {{\"x\": 1, \"y\": 2}}]", [Part]) else []
+    n += p[0].x + p.len
+  for key, v in by_name: n += v[0] + key.len
+  return n + size(h.last) + h.all.len
+
+fn main() throws:
+  print("{run(120)?}")

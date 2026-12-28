@@ -1,0 +1,13 @@
+# fs.write of a [Byte]: its bytes, whatever each takes in the list
+fn main(fs: Fs) throws:
+  let dir = fs.temp_dir()?
+  var n = 0
+  for k in 0..20:
+    var b: [Byte] = []
+    for i in 0..k * 20: b.push(byte(65 + i % 26))
+    fs.write("{dir}/a", b)?
+    let s = fs.read("{dir}/a")?
+    if s == str(b): n += 1
+    if k == 1: print(s)
+  fs.remove("{dir}/a")?
+  print("{n}")

@@ -135,12 +135,26 @@ qemu-aarch64 (correctness only), and fuzz.py takes --arm64.
 
 ## Where to work
 
-1. What still stays until the end (cases/left.txt): what's lent to a function value that gives a text, what from_json gives in some uses, a list, map
+1. What still stays until the end (cases/left.txt): what's lent to a function value that gives a text, what from_json had read when it finds a mistake, a list, map
    or text copied because a later part of the line changes it (as_it_was), and what a task makes for a shared map.
 2. Parser speed: an allocation and a load for each struct in a list the front end's rewrite leaves alone.
 3. Programs other than vknip: the list under "What to try next" below.
 4. Optimization levels for the emitter itself. VU_RT_OPT covers only the C runtime.
 5. The language gaps in [README.md](README.md), Limits.
+
+## Lists of bytes
+
+A `[Byte]` has a byte for each element (`g.bytes`, `packs`), and every other list words. Its head is as any
+list's; its cap is in bytes and a multiple of 8, so its storage comes from and goes back to the same
+allocator. The functions for it in `support.vu` end in b (`dxpushb`, `dxsliceb` and so on); a table of a type says
+-1 (`shapetable`) or 0 (`droptable`) where another list has its elements' words. The sorts work on a
+copy with words (`dxwide`, `dxnarrow`).
+
+Code that reads such a list as words, or the other way round, gives a wrong result without a message. So where a
+list's type isn't known, or an element's address is wanted (`&xs[i]`, `for var`), the emitter calls `widen`, and
+the whole program is compiled again with a word for each byte, as before. `VU_X64_BYTES=say` prints where that was,
+`VU_X64_BYTES=0` asks for it. What takes or gives a `[Byte]` has to do so in both modes (`cases/write_bytes`, `cases/send_bytes`). A new use of a list has to ask `packs` or call `widen`; `fuzz_bytes.py` compares random
+programs that do everything a `[Byte]` can be asked with stock vuc.
 
 ## Rewrites of the tree (`simplify` in `emit.vu`)
 
