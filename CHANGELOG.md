@@ -28,6 +28,18 @@ In this repository, with a large checkout beside the sources that git doesn't kn
 walked through all of it. It takes 1.0 s now (2,344 files differ; 0.4 to 0.5 s for the folder's own commit) against 1.8 to 2.6 s for
 `git worktree add`.
 
+## No versions for newer CPUs under Clang 14
+
+The compiler built with Clang 14 (Ubuntu 22.04's) for a plain x86-64 CPU stopped with a segmentation fault on
+any larger program. Found in the release's dry run, where the profile-guided build crashed and the package was
+built with gcc instead, which works. Clang 14 is the first with `target_clones`, which the "Versions for newer CPUs"
+round uses, and in `parse_mods` one version read a static variable of its own where its parameter should
+have been. No smaller program that shows it was found. No release had this: 0.4.0 came before the versions.
+
+`VU_CLONE` is now on from Clang 15. Checked with the compiler itself, checking `vuc.vu`, vknip, vlint and vgolint:
+Clang 14 crashed on all four at `-O3`, and is right on all four with this change; Clang 15 with its versions is right on
+all four at `-O3`, and 15, 16 and 18 on the first three at `-O1`. gcc, and Clang from 15, get the same C as before.
+
 ## Searches of a struct's list by a key that changes skip what can't match
 
 `for i, r in b.rows: if r.name == name: return i` read every element each time: kept scans (below) take a
@@ -8342,8 +8354,10 @@ stopped compiling: 851 programs of its tests and examples check as before. **The
 `vu check --server` checks a buffer again and again from one process, `vu build --report` says which optimizations a build
 used and where, `vu build --lib --glue` and `-o NAME.o` fit a library into another program's build, and an edit no longer
 compiles a whole program again. `vu speedup` takes `tuple[float, float]` and no longer hangs on inputs that Python never finishes.
-**A wrong answer mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word, and
-`groups[r.city].push(r)` could stop with "key not found". In the repository, not yet in `vu build`:
+**Wrong answers mended**, reason enough to update: in 0.4.0 `xs[r.i] = r` could write to the wrong element without a word,
+`groups[r.city].push(r)` could stop with "key not found", and `xs[next()].s += "{a}{b}"` ran `next()` for each piece of the
+text, which could put the pieces in different elements and write past the end of one. An assignment now computes its value,
+then finds its place, once: a program whose value changes the index it appends at can do something else than before. In the repository, not yet in `vu build`:
 a backend of Vu's own that needs no LLVM (`compiler/x64/direct`), which built a 30,000-line program in 4.5 s where Clang took 117.
 
 **0.4.0** (2026-12-01): rounds 31 to 34 and the speed rounds after them. Every web route says who may call it (`web.Anyone`,

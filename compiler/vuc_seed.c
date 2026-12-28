@@ -4824,10 +4824,12 @@ VU_G VU_TL int vu_draining;
    builds for x86-64-v2), is built in three versions, for that CPU, x86-64-v3 (AVX2) and x86-64-v4
    (AVX-512), and glibc's ifunc picks one at startup (__builtin_cpu_supports). Only with glibc on
    x86-64 Linux, and in a program built as one C file (clang refuses target_clones on a hidden
-   function, as a split build's are); VU_NO_CLONES turns it off. (CHANGELOG "Versions for newer CPUs") */
+   function, as a split build's are); VU_NO_CLONES turns it off. (CHANGELOG "Versions for newer CPUs")
+   Not under clang 14 (Ubuntu 22.04's): it has target_clones, but the compiler built with them crashes,
+   and one built without them, or with clang 15, 16 or 18, doesn't. */
 #if !defined(VU_NO_CLONES) && !defined(VU_PART) && !defined(VU_PART0) && defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__) && \
     !defined(__AVX2__) && !defined(__SANITIZE_ADDRESS__) && \
-    ((defined(__clang__) && __clang_major__ >= 14) || (!defined(__clang__) && __GNUC__ >= 12))
+    ((defined(__clang__) && __clang_major__ >= 15) || (!defined(__clang__) && __GNUC__ >= 12))
 #if defined(VU_CLONE_V3)
 #define VU_CLONE __attribute__((target_clones("default", "arch=x86-64-v3")))
 #else
@@ -180839,4 +180841,4 @@ VU_FN VU_CLONE T_CT fn_builtin(T_G *restrict v_g, T_Node *restrict v_e, vu_str *
     #line 14975 "vuc.vu"
     __builtin_unreachable();
 }
-#include "vuc_seed_tail.h" /* 1252938260 */
+#include "vuc_seed_tail.h" /* 623048685 */
