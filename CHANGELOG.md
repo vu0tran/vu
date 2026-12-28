@@ -7,6 +7,23 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## A text read before a later part of its expression replaces it
+
+`"{s}|{change(&s)}"` kept the bytes of `s` while the call ran; when the call replaced `s`, they were freed, and
+the text was made from freed memory: two zero bytes instead of `ab`, with no message, in debug and `--release`.
+Each piece is now copied first when a later piece changes the variable it stands in, and only then. The same was
+missing for `+=` with several pieces, for maps, lists and structs that a later part changes (`rs[0].m.get(k, grow(&rs))`,
+`l == other(&l)`), for a few built-ins (`fs.write`, `hmac_sha256`, `a | b` on sets), and two places ran their parts in
+another order: a map literal made each value before its key, and `x in y` made `y` first. All parts go from left to
+right now, each with the value it had then (SPEC.md). A `m.get(k, change(&m))` therefore
+copies `m` first; compute the later part into a variable before it where `m` is large.
+
+Attack round 1, 33 forms, each as written and spelled out step by step, under ASan/UBSan and with `--release`: the
+compiler before was wrong in 15 of them (freed memory read in 5), this one in none.
+Speed: of 3,056 programs in the repository, 2,446 compile to the same C as before and 596 are refused by both.
+Of the 14 that differ, four are new tests of this change, two had read freed memory unnoticed (tests 11 and
+2304), and the rest compute two calls or literals in the new order, without a copy.
+
 ## No versions for newer CPUs under Clang 14
 
 The compiler built with Clang 14 (Ubuntu 22.04's) for a plain x86-64 CPU stopped with a segmentation fault on
@@ -8598,7 +8615,7 @@ Every run is also checked under AddressSanitizer, LeakSanitizer and UBSan, with 
 allocators. That includes the error paths, where `?` unwinds through recursive frames
 holding half-built trees.
 
-**Speed** on a 50 MB file of 160,000 records, parsing into a generic tree and counting the
+Speed** on a 50 MB file of 160,000 records, parsing into a generic tree and counting the
 nodes, single-threaded. Times are ranges over interleaved runs on a noisy machine:
 
 | | time | memory |
@@ -8768,7 +8785,7 @@ copies had drifted apart, at the cost of writing every feature twice. The compil
 `vuc`. The edge cases from those rounds stay as tests, with their results recorded in
 `tests/selfhost/expected.tsv`. `vu.py` is in `attic/`, retired.
 
-**Speed.** The front end (everything except gcc):
+Speed.** The front end (everything except gcc):
 
 | Input | `vu.py` | `vuc` |
 |---|---|---|
@@ -9656,7 +9673,7 @@ same bytes. In the gate's run, 2,400 cases, and 800 more under ASan and UBSan, a
 4,600 more while it was written), and every error message was zlib's (cases with a size limit aside: there std/zlib stops at the limit, before the damage zlib
 reports).
 
-**Speed**, `bench/zlib/compare.sh`: zlib-format decompression of 40 MB of Python source (text),
+Speed**, `bench/zlib/compare.sh`: zlib-format decompression of 40 MB of Python source (text),
 40 MB of /usr/bin (binary) and 8 MB of random bytes, median of 5 runs, each result checked:
 
 | | C zlib | Rust (flate2, pure Rust) | Go | **Vu** | Vu, versioning off | Python (C zlib) |
@@ -15127,7 +15144,7 @@ x's length with a memcmp per literal of that length: 523M, 497M, 1938M, 1950M (t
 2.5%). Numbers and consts stay with in_lit (Int: 1874M both ways; Int literals 1894M chain, 1875M
 scan), as do Str lists past 64. Test 1521.
 
-**Speed check** (M1 Max, other sessions running; each built by origin/main's compiler and by this
+Speed check** (M1 Max, other sessions running; each built by origin/main's compiler and by this
 branch's, 2 alternating runs, median instructions retired and best wall, `/usr/bin/time -l`):
 
 | benchmark | origin/main | integrated | wall main / integrated |
@@ -26036,7 +26053,7 @@ On top of vgl-bcup (the go/ssa port) and vgl-gosec (gosec's AST rules).
 - Default linters plus unparam and bodyclose: x/net, x/crypto, x/tools text the same; JSON differs
   only by staticcheck's suggested fixes, which vgolint doesn't emit.
 
-**Speed** (instructions retired, `/usr/bin/time -l`, `--no-cache`, cold golangci-lint cache):
+Speed** (instructions retired, `/usr/bin/time -l`, `--no-cache`, cold golangci-lint cache):
 
 | | before (vgl-bcup + vgl-gosec) | now | golangci-lint |
 |---|---:|---:|---:|
@@ -26134,7 +26151,7 @@ limits off; each linter by default and with its settings changed):
   5,976 (std with d1). The same, but for golangci-lint's own nondeterminism (below).
 - The 34 other than varnamelen together: x/tools 5,447 issues, std 6,888, redis 1,460, the same; the seven batch-2 linters with every setting on: x/tools 1,224, the same.
 
-**Speed** (instructions retired; vgolint `--no-cache` against golangci-lint with an empty cache;
+Speed** (instructions retired; vgolint `--no-cache` against golangci-lint with an empty cache;
 M1, 2026-12-11): all 35 together on x/tools 11.9G against 47.1G, on std 7.3G against 42.3G; the 7
 linters on the shared SSA build add about 0.4G on x/tools (1.4G against 1.0G for nonamedreturns
 alone; golangci-lint 26.6G); spancheck alone 4.0G (it builds each
@@ -26227,7 +26244,7 @@ The settings variants match as well. Some of them:
 With all 54 linters on at once, the output is the same on all five corpora (7823, 7520, 4076,
 146876 and 1636 issues), apart from the cases listed under "Known differences".
 
-**Speed** (all 54 linters at once, no cache, golangci-lint with an empty cache; instructions
+Speed** (all 54 linters at once, no cache, golangci-lint with an empty cache; instructions
 retired from `/usr/bin/time -l`; the machine was busy, so wall times are rough):
 
 | | golangci-lint | vgolint |
@@ -27017,7 +27034,7 @@ the tests. Sizes against `zstd -1`: the compiler's sources 963,686 vs 927,796 by
 +12%, `vuc_seed.c` +14%, the `vuc` binary 2,850,846 vs 3,112,268 (-8.4%), zeros and short patterns
 smaller than zstd's.
 
-**Speed**, decoding 80 MB of the repository's sources (`.vu .c .py .md .ts .go .js .sh .h` files
+Speed**, decoding 80 MB of the repository's sources (`.vu .c .py .md .ts .go .js .sh .h` files
 joined, repeated to 80 MiB) in memory, 10 times in one process for vuzstd, `zstd -b -d -i3` for
 zstd (MB/s of output; Apple M1 Max shared with other work, load about 25; instructions from
 `/usr/bin/time -l`, one decode each, vuzstd's including reading the file and an 80 MB output buffer):
@@ -27105,7 +27122,7 @@ group to skip: byte-identical; a message missing a required field fails to decod
 
 Found nothing more after round 3.
 
-**Speed** (`proto/bench/run.sh`: a 1,024-byte message of nested, repeated and string fields, 200,000
+Speed** (`proto/bench/run.sh`: a 1,024-byte message of nested, repeated and string fields, 200,000
 times; instructions retired per message on an Apple M1 Max; the machine was loaded, so no wall times):
 encoding 16,200 (protoc's C++ 18,700; C written by hand for this message 9,500), decoding 33,500
 (C++ 85,700; the hand-written C 52,300, most of it malloc and free for every string).
@@ -27204,7 +27221,7 @@ CRLF, a byte-order mark, context edge cases and the literal prefilters: 100 of 1
 four argument sets, and the `--san` build over the whole checkout with five) and ThreadSanitizer
 (`--tsan`, two runs over the checkout): no reports; the C audit: no warnings.
 
-**Speed** (`grep/tests/bench.sh`: the two tools' runs interleaved, medians of 11; M1 Max, 10 cores,
+Speed** (`grep/tests/bench.sh`: the two tools' runs interleaved, medians of 11; M1 Max, 10 cores,
 the machine shared with other sessions at a load average of 15 to 30, so the absolute times moved
 between runs; rg 14.1.1). The whole checkout (8,400 files searched, 92 MB), measured before `-v`/`-o`/`-m` and the types were
 added (they don't touch this path):

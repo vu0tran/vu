@@ -1,0 +1,39 @@
+# attack: an element of a list (a text, a list, a map) read by one part of an expression while a later part grows the list and replaces the element
+# expect: output r7|g|zero; true 1; true 1; false; true 41; 4; true 2; true
+type R:
+  s: Str
+  l: [Int]
+  m: {Str: Int}
+fn grow(var rs: [R]) -> Str:
+  for i in 0..40: rs.push(R("p{i}", [i], {"k": i}))
+  rs[0] = R("zero", [0], {"z": 0})
+  return "g"
+fn gl(var rs: [R]) -> [Int]: return [grow(&rs).len, 2]
+fn gm(var rs: [R]) -> {Str: Int}: return {"k": grow(&rs).len + 3}
+fn more(var rs: [R]) -> [R]:
+  rs = one()
+  rs.push(R("q", [], {}))
+  return one()
+fn one() -> [R]: return [R("r{one_()}", [1, 2], {"k": 4})]
+fn one_() -> Int: return 7
+
+fn main():
+  var out: [Str] = []
+  var r: [R] = []
+  r = one()
+  out.push("{r[0].s}|{grow(&r)}|{r[0].s}")
+  r = one()
+  out.push("{r[0].l == gl(&r)} {r[0].l.len}")
+  r = one()
+  out.push("{r[0].m == gm(&r)} {r[0].m.len}")
+  r = one()
+  out.push("{r[0].l != gl(&r)}")
+  r = one()
+  out.push("{r[0].s in [grow(&r), "r7"]} {r.len}")
+  r = one()
+  out.push("{r[0].m.get("k", grow(&r).len)}")
+  r = one()
+  out.push("{r == more(&r)} {r.len}")
+  r = one()
+  out.push("{r[0].s in grow(&r) + "r7"}")
+  print("; ".join(out))
