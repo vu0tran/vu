@@ -209,6 +209,7 @@ type B:
   grows: Bool = false   # the text it declares is appended to later on
   cell: Str = ""      # the slot holding the address in a map the assignment just emitted wrote to
   arm: Bool = false   # arm64.vu reads this next: the few places where the machines' calls differ
+  anew: Bool = false  # constants are built here, not taken from where the thread keeps them: what is made gets an owner
   peek: Bool = false  # the text slice about to be emitted is only compared
   view: Bool = false  # the slice about to be emitted may share its source's storage
   done: Str = ""      # what the call just emitted was made on, when it keeps nothing of it
@@ -1547,24 +1548,19 @@ fn given(g:Info,var b:B,e:N)->Bool:
   kill(&b,slot,false)
   return true
 
-# A constant that each thread makes once, where a value is stored: a field's or an `own` parameter's default. (Everywhere
-# else the checker lets a constant only be read.)
-fn kept_name(g:Info,e:N)->Bool: return e.k=="name" and e.n in g.maps
-
-fn own_copy(g:Info,var b:B,e:N)->Str:
-  let t=g.items[g.con[e.n]].c[0].t+"" if e.t=="" else e.t+""
-  if not tabled(t): missed(&b,e,"a copy of "+t)
-  let x=argval(g,&b,e)
-  let of=shape(&b,t)
-  call(&b,"Vdxdup",[of,x])
-  return save(&b)
+# The default of a field, in %rax. (The only places where a constant is stored are defaults and other constants:
+# everywhere else the checker lets it only be read. So the constants in it, at any depth, are built once more.)
+fn built_anew(g:Info,var b:B,e:N):
+  let anew=b.anew
+  b.anew=true
+  word(g,&b,e)
+  b.anew=anew
 
 fn storeval(g:Info,var b:B,e:N)->Str:
   if given(g,&b,e): return save(&b)
   let v=scalar(g,b,e)
   if v.startswith("$"): return v
   let t=typ(g,b,e)
-  if lookup(b,e.n)<0 and kept_name(g,e): return own_copy(g,&b,e)
   if not is_place(g,b,e) or (t!="Str" and t!="Str?" and not plain(g,t) and not mixes(g,t,e)): return argval(g,&b,e)
   expr(g,&b,e)
   keep_value(g,&b,e)
@@ -1814,14 +1810,14 @@ fn expr(g:Info,var b:B,e:N):
         if x.ref:
           b.code += " mov (%rax),%rax\n"
           note(&b,x.slot)
-    elif e.n in g.con and e.n in g.maps:
+    elif e.n in g.con and e.n in g.maps and not b.anew:
       # (each thread makes such a constant once; not in a scratch region, which ends)
       let cell="%fs:{kept_map(e.n)}@tpoff"
       let have=newlabel(&b)
       let end=newlabel(&b)
       b.code+=" cmpq $0,{cell}\n jne {have}\n"
       let sure=b.seen.len
-      expr(g,&b,g.items[g.con[e.n]].c[0])
+      built_anew(g,&b,g.items[g.con[e.n]].c[0])
       forget(&b,sure)
       b.code+=" cmpq $0,%fs:dxdepth@tpoff\n jne {end}\n mov %rax,{cell}\n{have}:\n mov {cell},%rax\n{end}:\n"
     elif e.n in g.con: expr(g,&b,g.items[g.con[e.n]].c[0])
@@ -3593,10 +3589,7 @@ fn invoke1(g:Info,var b:B,e:N):
       if i<p.len:
         b.code += " mov {p[i]},%rax\n"
         if not p[i].startswith("$") or p[i].len>10: narrow(&b,rec.c[i].ty)
-      elif rec.c[i].c.len>0 and kept_name(g,rec.c[i].c[0]):
-        let v=own_copy(g,&b,rec.c[i].c[0])
-        b.code+=" mov {v},%rax\n"
-      elif rec.c[i].c.len>0: word(g,&b,rec.c[i].c[0])
+      elif rec.c[i].c.len>0: built_anew(g,&b,rec.c[i].c[0])
       else:
         missed(&b,h,"missing field "+rec.c[i].n)
         continue
@@ -3620,7 +3613,10 @@ fn invoke1(g:Info,var b:B,e:N):
         let param = f.c[0].c[i]
         if param.c.len==0: missed(&b,h,"missing arg")
         else:
-          let v = own_copy(g,&b,param.c[0]) if param.b and kept_name(g,param.c[0]) else argval(g,&b,param.c[0])
+          let anew=b.anew
+          b.anew=param.b or anew
+          let v = argval(g,&b,param.c[0])
+          b.anew=anew
           p.push(v)
           at.push(-1)
       if whole: expand(g,&b,f,p,e,at)

@@ -90,10 +90,11 @@ more than 4,096 bytes how much and why.
 
 `bench/design/hof2.vu` takes 12 MB instead of 10 GB: what is lent to a function value is freed after the call now, when that gives a number.
 
-Found on the way, both in the direct backend before this too:
-- a field whose default is a constant map (`m: {Str: Int} = M`) got the constant itself, so changing one value's map changed every
-  other's and the constant (`cases/const_defaults.vu`)
-- with `exit()` called by two threads at once, what the program had printed was lost in 1 of 600 runs; none of 1,500 now
+A constant list or map is made once in each thread now, not at each use; a field's default that is a constant, or is made of
+constants, still gives every value its own (`cases/const_defaults.vu`).
+
+Found on the way, there since #269: with `exit()` called by two threads at once, what the program had printed was lost in 5 of
+3,000 runs; in none of 1,500 now (`cases/exit_by_two.vu`).
 
 ## Direct backend: what an argument was before the next one changes it
 

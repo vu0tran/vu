@@ -1,13 +1,58 @@
-# A field whose default is a constant map or list: every value gets its own.
+# A field whose default is a constant, or is made of constants: every value gets its own map, list, set or struct,
+# at every depth, and the constant stays as it is.
+type Inner:
+  tags: [Str]
+  ks: {Str: [Int]}
 const M = {"a": 1}
 const P = [("one", "-1"), ("two", "[]")]
+const N = {"x": [1, 2], "y": [3]}
+const L = [[1, 2], [3]]
+const W = ["a", "b"]
+const S = {"p", "q"}
+const Q = [Inner(["t"], {"k": [1]})]
 type O:
   m: {Str: Int} = M
   p: [(Str, Str)] = P
+  n: {Str: [Int]} = N
+  l: [[Int]] = L
+  w: [Str] = W
+  s: Set[Str] = S
+  q: [Inner] = Q
+  i: Inner = Inner(W, N)
+  both: [[Str]] = [W, W]
+  o: [Int]? = nil
+type Outer:
+  a: O = O()
+  b: O = O()
+fn show(o: O) -> Str:
+  var t = "{o.m.len}{o.p.len}{o.n.len}{o.n["x"].len}{o.l.len}{o.l[0].len}{o.w.len}{o.s.len}{o.q.len}{o.q[0].tags.len}"
+  t += "{o.q[0].ks["k"].len}{o.i.tags.len}{o.i.ks["x"].len}{o.both[0].len}{o.both[1].len}"
+  return t + " " + o.p[0].0 + o.w[0] + "{o.l[0][0]}"
+fn change(var o: O):
+  o.m["b"] = 2
+  o.p.push(("x", "y"))
+  o.p[0] = ("z", "z")
+  o.n["x"].push(9)
+  o.n["z"] = []
+  o.l[0].push(9)
+  o.l[0][0] = 7
+  o.w.push("c")
+  o.w[0] = "z"
+  o.s.add("r")
+  o.q[0].tags.push("u")
+  o.q[0].ks["k"].push(2)
+  o.i.tags.push("u")
+  o.i.ks["x"].push(2)
+  o.both[0].push("c")
 fn main():
   for i in 0..3:
     var o = O()
-    o.m["b"] = 2
-    o.p.push(("x", "y"))
+    change(&o)
     let q = O()
-    print("{o.m.len} {q.m.len} {M.len} {o.p.len} {q.p.len} {P.len}")
+    print("{show(o)} | {show(q)} | {M.len} {P.len} {N.len} {N["x"].len} {L[0].len} {L[0][0]} {W.len} {S.len} {Q[0].tags.len}")
+    var u = Outer()
+    change(&u.a)
+    print("{show(u.a)} | {show(u.b)}")
+    var many = [O(), O()]
+    change(&many[1])
+    print("{show(many[0])} | {show(many[1])}")
