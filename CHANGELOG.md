@@ -323,6 +323,31 @@ alike. Nothing in the language changes.
   are compile errors, as before. No fault found in the first round but one waste: the stack check above was
   made for every last drop. Tests 7396-7398, 7403, 7404.
 
+## The direct backend: short lists, sorts by several keys, texts 16 bytes at a time
+
+`compiler/x64/direct` only; stock vuc is unchanged. The benchmarks furthest behind, again, this time by what `perf` said on Graviton4.
+
+- `var w = [0] * 8` and the short loops over it become 8 variables. `sort(by:)` that compares several fields is a sort by each
+  field, the last one first. Texts are sorted behind the start they share, 8 bytes at a time by radix; where each is there 16 times
+  or more on average, only the different ones are sorted.
+- Letters are turned, and texts found, 16 bytes at a time; ends shorter than that at once and not byte by byte.
+- A loop that fills a big map works out 16 keys first, so that their slots are in the cache.
+- `/` and `%` by a constant take fewer instructions where the number can't be negative; shifts by a constant are one instruction.
+- `chr()` of ASCII makes nothing (it leaked 24 bytes each time): round4/pure_hoist/worst takes 111 MB, not 499.
+- `if c: xs.push(v)` has no branch where the loop only fills xs.
+
+Graviton4 (c8g.xlarge), of LLVM's speed: the 208 others of bench/, median 73 to 75%, geometric mean 59 to 62%; the 33 programs of
+dev.py, median 85 to 87%, geometric mean 82 to 83%; vknip 87% on pdf-lib, 104% on 1,002 files. interleave/ins 35 to 61%, mp 44 to 68%,
+group_str 36 to 91%, round4/pure_hoist/worst 34 to 48%, workloads/sortrecs 26 to 131%, lib/sort 38 to 143%, auto/dict_sort 16 to 62%.
+
+- Tried first and wrong: a push without a branch everywhere. A list used as a stack then waits for each push (round4/fusion/walk, 86 to
+  39%); only loops that don't use the list otherwise have it now (87%).
+- Slower while maps of dense numbers were batched too: lib/idmap 27 to 19%, lib/intmap 39 to 29%. They aren't any more; not timed on
+  Graviton4 since.
+- Attacked by `cases/short_lists.vu`, `short_list_past.vu`, `sort_chain.vu`, `sort_texts.vu`, `long_texts.vu`, `letters.vu`, `filtered.vu` and
+  `batched.vu`. 215 of 215 tests, on x86-64 and as ARM64 under qemu; `sweep.py tests`: of 2334 programs 2305 right, 29 refused, none wrong; the fuzzers, none different.
+- Not run: a Mac, the full gate.
+
 ## The direct backend: loops merged, memory freed
 
 `compiler/x64/direct` only; stock vuc is unchanged. Two aims: the benchmarks furthest behind LLVM's builds, slowest first,

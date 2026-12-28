@@ -8716,7 +8716,7 @@ fn with_number(var e:N,name:Str,n:Int):
 
 # How many turns a loop from one number to another has that can be written out, or 0. (Of a list w: over w too.)
 fn short_turns(e:N,w:Str,n:Int)->Int:
-  if e.c.len==0 or e.c[e.c.len-1].k!="block" or leaves(e.c[e.c.len-1],false) or e.a or e.m!="" or e.o!="": return 0
+  if e.c.len==0 or e.c[e.c.len-1].k!="block" or gets_out(e.c[e.c.len-1],false) or e.a or e.m!="" or e.o!="": return 0
   let body=e.c.len-1
   if replaced(e.c[body],e.n) or declares(e.c[body],e.n) or opaque(e.c[body]): return 0
   if e.k=="each" and e.c.len==2 and e.c[0].k=="name" and e.c[0].n==w and not changes(e.c[1],w): return n
@@ -8992,7 +8992,7 @@ fn batched(g:Info,var e:N,var id:Int):
   for i in 0..e.c.len: batched(g,&e.c[i],&id)
   if (e.k!="range" and e.k!="each") or e.o!="" or e.a or e.b or e.look!="" or e.c[e.c.len-1].k!="block": return
   let body=copy_path(e.c[e.c.len-1])
-  if body.c.len==0 or leaves(body,false) or opaque(body): return
+  if body.c.len==0 or gets_out(body,false) or opaque(body): return
   let last=copy_path(body.c[body.c.len-1])
   if last.k!="assign" or not (last.o in ["=","+=","-="]) or last.c[0].k!="index" or last.c[0].c[0].k!="name" or not last.c[0].c[0].t.startswith("{{Int: "): return
   let m=last.c[0].c[0].n+""
@@ -9042,7 +9042,12 @@ fn batched(g:Info,var e:N,var id:Int):
   var back=copy_path(all)
   back.c[1]=copy_path(was)
   let gone=node("if","","","",e,[node("bin","","<","Bool",e,[copy_path(n),int_node(0,e)]),node("block","","","",e,[back,copy_path(none),copy_path(one)]),node("block","","","",e,[full])])
-  let big=node("bin","",">=","Bool",e,[support_call("dxload",[copy_path(map),int_node(2,e)],"Int",e),int_node(65536,e)])
+  # (over 65,535 slots, and not a table of the keys themselves, whose address is odd, nor a map without either)
+  let slots=support_call("dxload",[copy_path(map),int_node(3,e)],"Int",e)
+  let wide=node("bin","",">=","Bool",e,[support_call("dxload",[copy_path(map),int_node(2,e)],"Int",e),int_node(65536,e)])
+  let there_are=node("bin","","!=","Bool",e,[copy_path(slots),int_node(0,e)])
+  let hashed=node("bin","","==","Bool",e,[node("bin","","&","Int",e,[slots,int_node(1,e)]),int_node(0,e)])
+  let big=node("bin","","and","Bool",e,[wide,node("bin","","and","Bool",e,[there_are,hashed])])
   var turn:[N]=[]
   for i in 0..body.c.len-1: turn.push(copy_path(body.c[i]))
   turn.push(let_of(k.n,"Int",key))
