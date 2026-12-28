@@ -1,0 +1,125 @@
+# tree list
+import path
+import sys
+import repo
+import finished
+
+type Row:
+  name, branch, state: Str
+  age: Int            # seconds since its last commit
+  subject: Str
+  merged: Bool
+  unsaved: Int        # -1: git couldn't say
+  running: Int
+  own: Int            # -1: not measured
+  complete: Bool
+
+fn row(ffi: Ffi, os: Os, t: repo.Tree, first: Bool, main: Str, uses: [sys.Use], sizes: Bool, seconds: Float) -> Row:
+  var w = Row(path.base(t.at), t.branch if t.branch != "" else "(" + t.head[..min(t.head.len, 9)] + ")", "", 0, "", false, 0, 0, -1, true)
+  if t.gone:
+    w.state = "folder is gone"
+    return w
+  if t.bare:
+    w.state = "bare"
+    return w
+  if finished.unfinished(ffi, t): w.state = "unfinished"
+  elif l = t.lock: w.state = "being made" if l.startswith("tree: being made") else "locked"
+  if first: w.state = "main folder"
+  let last = sys.ask(ffi, t.at, ["log", "-1", "--format=%ct %s"])
+  let k = last.find(" ")
+  if k > 0:
+    w.age = int(os.time()) - (int(last[..k]) else 0)
+    w.subject = last[k + 1..]
+  w.merged = main != "" and sys.ask(ffi, t.at, ["rev-list", "--count", "HEAD", "--not", "refs/heads/" + main]) == "0"
+  match sys.git(ffi, t.at, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames"]):
+    ok(s): w.unsaved = sys.unlist(s).len
+    err(_): w.unsaved = -1
+  var pids: Set[Int] = {}
+  for u in uses:
+    if sys.inside(u.at, t.at): pids.add(u.pid)
+  w.running = pids.len
+  if sizes:
+    let s = sys.walk(ffi, t.at, sys.Look(sizes: true, seconds: seconds))
+    w.own = s.own
+    w.complete = not s.late
+  return w
+
+fn worker(ffi: Ffi, os: Os, own jobs: Chan[Int], own out: Chan[(Int, Row)], own trees: Shared[[repo.Tree]], own uses: Shared[[sys.Use]], own main: Str, sizes: Bool, seconds: Float):
+  while true:
+    let i = jobs.recv() else return
+    out.send((i, row(ffi, os, trees.value[i], i == 0, main, uses.value, sizes, seconds)))
+
+# All rows, a few folders at a time: each costs a few calls of git.
+fn rows(ffi: Ffi, os: Os, r: repo.Repo, only: [Int], main: Str, sizes: Bool, seconds: Float) -> [Row] throws:
+  let jobs: Chan[Int] = chan(only.len + 1)
+  let out: Chan[(Int, Row)] = chan(only.len + 1)
+  let trees = share(copy(r.trees))
+  # A folder that holds another worktree isn't used by what runs in that one: the longest folder counts.
+  var uses: [sys.Use] = []
+  for u in sys.uses(ffi, false):
+    var best = -1
+    for i, t in r.trees:
+      if sys.inside(u.at, t.at) and (best < 0 or t.at.len > r.trees[best].at.len): best = i
+    if best >= 0: uses.push(copy(u))
+  let used = share(uses)
+  for _ in 0..4: spawn worker(ffi, os, jobs, out, trees, used, main + "", sizes, seconds)
+  for i in only: jobs.send(i)
+  jobs.close()
+  var got: {Int: Row} = {}
+  for _ in only:
+    let (i, w) = out.recv()?
+    got[i] = w
+  return [copy(got[i]) for i in only]
+
+fn ago(s: Int) -> Str:
+  if s < 3600: return "{max(s, 0) / 60} min"
+  if s < 172800: return "{s / 3600} h"
+  return "{s / 86400} days"
+
+fn table(rows: [Row], md: Bool) -> Str:
+  var lines: [[Str]] = [["folder", "branch", "last commit", "in main", "unsaved", "running", "own size", "state", "subject"]]
+  for w in rows:
+    let size = "" if w.own < 0 else (">" if not w.complete else "") + sys.bytes_text(w.own)
+    let there = w.state != "folder is gone" and w.state != "bare"
+    lines.push([w.name + "", w.branch + "", ago(w.age) if there else "", ("yes" if w.merged else "no") if there else "", ("?" if w.unsaved < 0 else "{w.unsaved}") if there else "", "{w.running}" if there else "", size, w.state + "", w.subject.replace("|", "/")])
+  var out = ""
+  if md:
+    for i, l in lines:
+      out += "| " + " | ".join(l) + " |\n"
+      if i == 0: out += "|" + "".join(["---|" for _ in l]) + "\n"
+    return out
+  var wide = [0] * lines[0].len
+  for l in lines:
+    for i, x in l: wide[i] = max(wide[i], x.char_count())
+  for l in lines:
+    var line = ""
+    for i, x in l:
+      if i == l.len - 1: line += x[..min(x.len, 60)] if x[..min(x.len, 60)].is_utf8() else ""
+      elif wide[i] > 0: line += (x.rjust(wide[i]) if i == 4 or i == 5 or i == 6 else x.ljust(wide[i])) + "  "
+    out += line.rstrip() + "\n"
+  return out
+
+# Folders a cut-off tree new or tree done left beside the worktrees; only those whose maker is gone.
+fn leftovers(ffi: Ffi, r: repo.Repo) -> [Str]:
+  var out: [Str] = []
+  var seen: Set[Str] = {}
+  for t in r.trees:
+    let up = path.dir(t.at)
+    if not seen.add(up): continue
+    let spare = "." + path.base(r.trees[0].at) + "-ready."
+    for n in sys.unlist(sys.names_in(ffi, up) else ""):
+      let name = n[1..]
+      var rest = ""
+      if n[0] == 'd' and name.startswith(".tree-"): rest = name[6..]
+      elif n[0] == 'd' and name.startswith(spare): rest = name[spare.len..]
+      var k = 0
+      while k < rest.len and rest[k] >= '0' and rest[k] <= '9': k += 1
+      let pid = int(rest[..k]) else 0
+      if pid > 0 and not sys.alive(ffi, pid): out.push(path.join(up, name))
+  return out
+
+# One that tree done had moved out of the way when it was cut off: maybe not looked at a second time, so maybe with
+# work in it.
+fn set_aside(at: Str) -> Bool:
+  let words = path.base(at).split("-")
+  return words.len > 3 and words[2] == "gone"

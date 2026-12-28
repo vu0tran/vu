@@ -7,6 +7,27 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## tree: git worktrees that are ready at once
+
+`tree/` is a new program: `tree new NAME` makes a git worktree with what is installed and built in the folder you're in, as clones that
+share their blocks with it (APFS; btrfs and XFS on Linux). `tree list`, `tree done` and `tree slim` look after the folders and refuse to
+remove anybody's unsaved work. About 2,700 lines of Vu and C, no set-up in the project.
+
+To the first finished build, against `git worktree add` (a busy Mac, best of a few runs): 30,004 small files as npm leaves them 1.6 s and
+10 MB against 18.1 s and 159 MB (3.6 s and 19 MB the first time), a Rust project 0.6 s and 0.8 MB against 6.2 s and 135 MB, C with CMake 0.5 s
+against 3.1 s, a Python venv 0.4 s against 3.0 s, a Go project 1.1 s against 1.0 s: that one is slower.
+
+`tree/tests/test.py` has 58 tests; most of them try to make it lose a byte somebody wrote (writers during the clone, kills in the middle, two
+at once, full disks). `done --yes` and `slim --yes` have run on throwaway repositories only.
+CI runs them on macOS and on Ubuntu with btrfs, XFS and ext4. The first Linux runs found that a folder which can't be read to its end was
+passed over there when a worktree was to be removed, and that `target/.env` counted as part of a package and came along.
+Repeating the tests with several at once found one more of that kind: of two `tree new` for the same name, the loser could take the winner's
+new folder away. Git lets two `worktree add` have the same folder; now only one can make it.
+
+In this repository, with a large checkout beside the sources that git doesn't know, `tree new --from origin/main` took 5 to 6 s, as git
+walked through all of it. It takes 1.0 s now (2,344 files differ; 0.4 to 0.5 s for the folder's own commit) against 1.8 to 2.6 s for
+`git worktree add`.
+
 ## A text read before a later part of its expression replaces it
 
 `"{s}|{change(&s)}"` kept the bytes of `s` while the call ran; when the call replaced `s`, they were freed, and
@@ -38,6 +59,7 @@ have been. No smaller program that shows it was found. No release had this: 0.4.
 `VU_CLONE` is now on from Clang 15. Checked with the compiler itself, checking `vuc.vu`, vknip, vlint and vgolint:
 Clang 14 crashed on all four at `-O3`, and is right on all four with this change; Clang 15 with its versions is right on
 all four at `-O3`, and 15, 16 and 18 on the first three at `-O1`. gcc, and Clang from 15, get the same C as before.
+
 ## Searches of a struct's list by a key that changes skip what can't match
 
 `for i, r in b.rows: if r.name == name: return i` read every element each time: kept scans (below) take a

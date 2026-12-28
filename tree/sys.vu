@@ -1,0 +1,237 @@
+# What the system can do (disk.c), as Vu functions. A path is text; lists of them are ended by zero bytes.
+import path
+
+extern "disk.c":
+  fn clone_path(ffi: Ffi, src: Str, dst: Str) throws                    # copy-on-write, a whole folder at once
+  fn folder_like(ffi: Ffi, src: Str, dst: Str) throws
+  fn take_folder(ffi: Ffi, at: Str) throws                             # a new one: only one caller gets it
+  fn leave_folder(ffi: Ffi, at: Str)                                    # only when it is empty
+  fn hold(ffi: Ffi, at: Str) -> Int
+  fn let_go(ffi: Ffi, held: Int)
+  fn link_to(ffi: Ffi, target: Str, at: Str) throws
+  fn link_target(ffi: Ffi, at: Str) -> Str
+  fn real_path(ffi: Ffi, at: Str) -> Str                                # "" when it isn't there
+  fn move_path(ffi: Ffi, src: Str, dst: Str) throws
+  fn set_time(ffi: Ffi, at: Str, ns: Int) throws
+  fn remove_all(ffi: Ffi, at: Str) throws
+  fn equal_files(ffi: Ffi, a: Str, b: Str) -> Bool
+  fn share_equal(ffi: Ffi, src: Str, dst: Str) -> Bool throws
+  fn names_in(ffi: Ffi, dir: Str) -> Str throws
+  fn stats_of(ffi: Ffi, root: Str, paths: Str, var out: [Int])
+  fn walk_under(ffi: Ffi, root: Str, skip: Str, asked: Str, since: Int, by_mtime: Bool, dirs: Bool, big: Int, sizes: Bool, seconds: Float) -> Str
+  fn processes(ffi: Ffi, files: Bool) -> Str
+  fn alive(ffi: Ffi, pid: Int) -> Bool
+  fn own_pid(ffi: Ffi) -> Int
+  fn nap(ffi: Ffi, ms: Int)
+  fn free_bytes(ffi: Ffi, at: Str) -> Int
+  fn own_git(ffi: Ffi)
+  fn run_command(ffi: Ffi, argv: Str, input: Str) -> Str throws
+  fn run_several(ffi: Ffi, argv: Str, counts: [Int]) -> Str
+
+# The ten numbers of stats_of.
+const THERE = 0
+const MODE = 1
+const SIZE = 2
+const MTIME = 3
+const CTIME = 5
+const DEVICE = 7
+const INODE = 8
+const OWNER = 9
+const STATS = 10
+const SECOND = 1000000000
+
+# One entry that stood out on a walk.
+type Seen:
+  kind: Byte          # d, f, l, or o: a socket, a pipe
+  fresh: Bool         # changed after the moment asked about
+  asked: Bool         # its name was asked for
+  mtime: Int
+  size: Int
+  own: Int            # bytes no other file shares
+  inode: Int
+  at: Str             # below the root; "" for the root itself
+
+type Walk:
+  files, own, all, newest: Int
+  late: Bool          # time ran out: the numbers are too small
+  blind: Int          # folders that couldn't be looked into
+  seen: [Seen]
+
+type Look:
+  skip: [Str] = []
+  asked: [Str] = []
+  since: Int = -1
+  by_mtime: Bool = false
+  dirs: Bool = false
+  big: Int = -1
+  sizes: Bool = false
+  seconds: Float = 120.0
+
+fn list(xs: [Str]) -> Str:
+  var out = ""
+  for x in xs: out += x + "\0"
+  return out
+
+fn unlist(s: Str) -> [Str]:
+  var out: [Str] = []
+  for x in s.split("\0"):
+    if x != "": out.push(x)
+  return out
+
+fn walk(ffi: Ffi, root: Str, look: Look) -> Walk:
+  let text = walk_under(ffi, root, list(look.skip), list(look.asked), look.since, look.by_mtime, look.dirs, look.big, look.sizes, look.seconds)
+  var w = Walk(0, 0, 0, 0, false, 0, [])
+  var first = true
+  var p = 0
+  while p < text.len:
+    var z = text.find("\0", p)
+    if z < 0: z = text.len
+    if first:
+      let n = text[p..z].split(" ")
+      w.files = int(n[0]) else 0
+      w.own = int(n[1]) else 0
+      w.all = int(n[2]) else 0
+      w.newest = int(n[3]) else 0
+      w.late = n[4] == "1"
+      w.blind = int(n[5]) else 0
+      first = false
+    else:
+      var q = p + 4
+      let mtime = number(text, &q)
+      let size = number(text, &q)
+      let mine = number(text, &q)
+      let inode = number(text, &q)
+      w.seen.push(Seen(text[p], text[p + 1] == 'n', text[p + 2] == 'a', mtime, size, mine, inode, text[q..z]))
+    p = z + 1
+  # Threads found them in any order: by name, a folder comes before what is in it.
+  w.seen.sort(key: fn(e) => e.at)
+  return w
+
+# The number at q, and q after the space behind it.
+fn number(s: Str, var q: Int) -> Int:
+  var n = 0
+  let minus = s[q] == '-'
+  if minus: q += 1
+  while s[q] != ' ':
+    n = n * 10 + int(s[q]) - 48
+    q += 1
+  q += 1
+  return -n if minus else n
+
+fn stats(ffi: Ffi, root: Str, paths: [Str]) -> [Int]:
+  var out = [0] * (paths.len * STATS)
+  if paths.len > 0: stats_of(ffi, root, list(paths), &out)
+  return out
+
+# "d", "f", "l", "o", or "" for nothing there.
+fn kind(ffi: Ffi, at: Str) -> Str:
+  var s = [0] * STATS
+  stats_of(ffi, path.dir(at), path.base(at) + "\0", &s)
+  if s[THERE] == 0: return ""
+  let k = s[MODE] & 0xF000
+  return "d" if k == 0x4000 else "f" if k == 0x8000 else "l" if k == 0xA000 else "o"
+
+fn there(ffi: Ffi, at: Str) -> Bool:
+  return kind(ffi, at) != ""
+
+fn mtime_of(ffi: Ffi, at: Str) -> Int:
+  var s = [0] * STATS
+  stats_of(ffi, path.dir(at), path.base(at) + "\0", &s)
+  return s[MTIME] * SECOND + s[MTIME + 1]
+
+fn run(ffi: Ffi, argv: [Str]) -> Str throws:
+  return run_command(ffi, list(argv), "")?
+
+fn git(ffi: Ffi, dir: Str, argv: [Str]) -> Str throws:
+  let all = list(["git", "-C", dir]) + list(argv)
+  # Another git worktree add writes its entry in several steps, and git gives up on one that is half there, before it has
+  # done anything itself. A moment later it is whole.
+  for _ in 0..40:
+    match run_command(ffi, all, ""):
+      ok(text): return text
+      err(e):
+        if "failed to read" not in e or "/worktrees/" not in e: fail e
+        nap(ffi, 25)
+  return run_command(ffi, all, "")?
+
+fn joined(a: [Str], b: [Str]) -> [Str]:
+  var out = [x + "" for x in a]
+  for x in b: out.push(x + "")
+  return out
+
+type Said:
+  ok: Bool
+  text: Str           # what it wrote, or why it failed
+
+# Several commands at once (eight at most), for those that don't wait for each other.
+fn runs(ffi: Ffi, calls: [[Str]]) -> [Said]:
+  var all = ""
+  var counts: [Int] = []
+  for c in calls:
+    let one = list(c)
+    all += one
+    counts.push(one.len)
+  let text = run_several(ffi, all, counts)
+  var out: [Said] = []
+  var p = 0
+  while p < text.len:
+    let good = text[p] == '1'
+    var q = p + 2
+    let n = number(text, &q)
+    out.push(Said(good, text[q..q + n]))
+    p = q + n
+  return out
+
+# Git's answer as one line, "" when it has none.
+fn ask(ffi: Ffi, dir: Str, argv: [Str]) -> Str:
+  return (git(ffi, dir, argv) else "").strip()
+
+fn first_line(s: Str) -> Str:
+  let t = s.strip()
+  let n = t.find("\n")
+  return t if n < 0 else t[..n]
+
+# Whether p is folder or something in it.
+fn inside(p: Str, folder: Str) -> Bool:
+  return p == folder or p.startswith(folder + "/")
+
+type Use:
+  pid: Int
+  how: Byte           # c: works in it, x: its program is there, r and w: has a file of it open
+  at: Str
+
+fn uses(ffi: Ffi, files: Bool) -> [Use]:
+  var out: [Use] = []
+  let me = own_pid(ffi)
+  for line in unlist(processes(ffi, files)):
+    let a = line.find(" ")
+    if a < 0 or a + 3 > line.len: continue
+    let pid = int(line[..a]) else continue
+    if pid != me: out.push(Use(pid, line[a + 1], line[a + 3..]))
+  return out
+
+fn bytes_text(n: Int) -> Str:
+  if n < 1000000: return "{n / 1000} KB"
+  if n < 10000000:
+    let m = float(n) / 1000000.0
+    return "{m:.1} MB"
+  if n < 10000000000: return "{n / 1000000} MB"
+  let g = float(n) / 1000000000.0
+  return "{g:.1} GB"
+
+fn count_text(n: Int) -> Str:
+  let s = "{n}"
+  var out = ""
+  for i in 0..s.len:
+    if i > 0 and (s.len - i) % 3 == 0: out += ","
+    out += s[i..i + 1]
+  return out
+
+# Removes what this program made itself; if it can't, says so and goes on.
+fn sweep(ffi: Ffi, at: Str):
+  match remove_all(ffi, at):
+    ok: return
+    err(e): eprint("tree: " + e)
+
+fn ask_run(ffi: Ffi, argv: [Str]) -> Str:
+  return run(ffi, argv) else ""
