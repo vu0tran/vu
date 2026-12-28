@@ -9157,18 +9157,29 @@ fn bw_hold(var g: G, var b: Bw, e: Node, later: Node):
   if not reads_changed(&g, e, later) and not (b.mode == 2 and order_shows(&g, e, later)): return
   if b.ty == "Str": b.gcode = "vu_str_copy(&" + b.gcode + ")"
   elif not is_copy(g, b.ty):
-    # (rs[i].m.get(k, next(&i)): the map found first, and read in place)
-    if b.mode == 2 and b.p.ok and not b.p.is_name:
-      let pv = tmp(&g)
-      b.tv = pv + ""
-      b.code = "(*" + pv + ")"
-      b.mode = 1
-    return
+    # (values that can't be copied can't be compared or looked up either)
+    var seen: {Str: Bool} = {}
+    if b.p.ok and root_changed(&g, b.p.root, later) and eq_bad(g, b.ty, true, &seen) == "":
+      b.gcode = cp_expr(&g, b.ty, "&(" + b.gcode + ")")
+    else:
+      # (rs[i].m.get(k, next(&i)): the map found first, and read in place)
+      if b.mode == 2 and b.p.ok and not b.p.is_name:
+        let pv = tmp(&g)
+        b.tv = pv + ""
+        b.code = "(*" + pv + ")"
+        b.mode = 1
+      return
   let tv = tmp(&g)
   b.tv = tv + ""
   b.code = tv + ""
   b.mode = 3
   b.p = no_place()
+
+# Whether evaluating later may change variable v.
+fn root_changed(var g: G, v: Int, later: Node) -> Bool:
+  var roots: {Int: Bool} = {}
+  mutated_roots(&g, later, &roots)
+  return v in roots
 
 # The same for the values cs of the arguments es: the C that puts them into variables, in order, when it can
 # show ("" when not).
@@ -9418,7 +9429,10 @@ fn sized_run(var g: G, e: Node, lo: Int, hi: Int, sv: Str, nv: Str) -> [Str]:
     let x = part.kids[0]
     let pv = tmp(&g)
     if probe_type(&g, x) == "Str":
-      let b = bw_begin(&g, x, "")
+      # (a later piece that changes the text would free the bytes kept here)
+      var b = bw_begin(&g, x, "")
+      for k in pi + 1..hi:
+        if e.kids[k].k != "text": bw_hold(&g, &b, x, e.kids[k].kids[0])
       let w = bw_end(&g, x, b, "\0", "~void").code
       let at = w.find("\0")
       pre += w[0..at] + "vu_str " + pv + " = (" + b.code + "); "
@@ -11041,6 +11055,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if in_lit_ok(&g, e.kids[1]): return in_lit(&g, e)
     slice_view_ok(&g, e.kids[1], e)
     slice_view_ok(&g, e.kids[0], e)
+    if order_shows(&g, e.kids[0], e.kids[1]): return in_ordered(&g, e)
     let bm = bw_begin(&g, e.kids[1], "")
     if bm.ty == "Str":
       # sub in s: whether s contains sub
@@ -11219,6 +11234,26 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   else: x = "(" + l + " " + op + " " + r + ")"
   if pre.len > 0: x = "({{ " + join(pre, " ") + " " + x + "; }})"
   return CT(x, res)
+
+# x in y where the order in which they're computed can show: x is made first and held, then y, and the
+# test is that of x's value, under a hidden name, in y.
+fn in_ordered(var g: G, e: Node) -> CT:
+  var b = bw_begin(&g, e.kids[0], "")
+  bw_hold(&g, &b, e.kids[0], e.kids[1])
+  let qv = tmp(&g)
+  let ty = b.ty + ""
+  push_scope(&g, false)
+  let hv = new_var(&g, "$" + qv, ty, qv, "ref", false, true, e.line)
+  declare(&g, hv)
+  var x = synth_node(&g, "name", e.line)
+  x.name = "$" + qv
+  var t = synth_node(&g, "bin", e.line)
+  t.op = "in"
+  t.kids.push(x)
+  t.kids.push(copy_node(e.kids[1]))
+  let r = g_bin(&g, t, "Bool")
+  pop_scope(&g)
+  return bw_end(&g, e.kids[0], b, "({{ " + ct(g, ty) + " *" + qv + " = &(" + b.code + "); " + r.code + "; }})", "Bool")
 
 # [a, b] * n -> a new list holding n copies of the elements (plain-data elements only).
 fn repeat(var g: G, e: Node, expect: Str) -> CT:
@@ -11491,6 +11526,15 @@ fn g_map(var g: G, e: Node, expect0: Str) -> CT:
   let m = mg(g, mt)
   var sl: [Str] = []
   for pair in e.kids:
+    if order_shows(&g, pair.kids[0], pair.kids[1]):
+      # (the key first, held while the value is made)
+      var hb = key_begin(&g, pair.kids[0], key)
+      let hc = value(&g, pair.kids[1], val)
+      bw_hold(&g, &hb, pair.kids[0], pair.kids[1])
+      let ht = tmp(&g)
+      let hp = bw_end(&g, pair.kids[0], hb, ct(g, val) + " " + ht + " = " + hc.code + "; vu_mset_" + m + "(&" + tv + ", " + key_ptr(g, hb, key) + ", " + ht + ", {lnc(e.line)})", "~void")
+      sl.push("{{ " + hp.code + "; }}")
+      continue
     let vc = value(&g, pair.kids[1], val)
     let vt = tmp(&g)
     let kb = key_begin(&g, pair.kids[0], key)
@@ -11568,8 +11612,9 @@ fn set_op(var g: G, e: Node, t: Str) -> CT:
   let op = e.op
   let rt = probe_type(&g, e.kids[1])
   if rt != t: err(g, e.line, "'" + op + "' combines two sets of the same type; this is " + tn(t) + " " + op + " " + tn(rt))
-  let ab = bw_begin(&g, e.kids[0], "")
+  var ab = bw_begin(&g, e.kids[0], "")
   let bb = bw_begin(&g, e.kids[1], t)
+  bw_hold(&g, &ab, e.kids[0], e.kids[1])
   let code = set_op_code(&g, op, t, ab.code, bb.code, e.line)
   let inner = bw_end(&g, e.kids[1], bb, code, t)
   return bw_end(&g, e.kids[0], ab, inner.code, t)
@@ -13117,8 +13162,9 @@ fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
     if n != 2: err(g, e.line, "fs.rename(from, to) takes two paths")
     let a1 = e.kids[1].kids[0]
     let a2 = e.kids[2].kids[0]
-    let b1 = bw_begin(&g, a1, "")
+    var b1 = bw_begin(&g, a1, "")
     let b2 = bw_begin(&g, a2, "")
+    bw_hold(&g, &b1, a1, a2)
     if b1.ty != "Str" or b2.ty != "Str": err(g, e.line, "file paths are Str values")
     let vt2 = reg(&g, "!~void")
     let r2 = tmp(&g)
@@ -13135,9 +13181,10 @@ fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
   if n != 2: err(g, e.line, "fs.write(path, data) takes a path and a Str or [Byte]")
   let pa = e.kids[1].kids[0]
   let da = e.kids[2].kids[0]
-  let bp = bw_begin(&g, pa, "")
+  var bp = bw_begin(&g, pa, "")
   if bp.ty != "Str": err(g, e.line, "a file path is a Str, not " + tn(bp.ty))
   let bd = bw_begin(&g, da, "")
+  bw_hold(&g, &bp, pa, da)
   if bd.ty != "Str" and bd.ty != "[Byte]": err(g, e.line, "fs.write writes a Str or [Byte], not " + tn(bd.ty))
   let rt = reg(&g, "!~void")
   let r = tmp(&g)
@@ -14939,16 +14986,18 @@ fn b_crypto(var g: G, e: Node, n: Str) -> CT:
     if c.ty != "Int": err(g, e.line, "random_bytes(n) takes an Int count, not " + tn(c.ty))
     return CT("vu_random_bytes(" + c.code + ", {lnc(e.line)})", "Str")
   let a = e.kids[1].kids[0]
-  let b = bw_begin(&g, a, "")
+  var b = bw_begin(&g, a, "")
   if b.ty != "Str": err(g, e.line, n + "() takes Str values (bytes), not " + tn(b.ty))
+  for k in 2..want + 1: bw_hold(&g, &b, a, e.kids[k].kids[0])
   if want == 1:
     var f = "vu_sha256"
     if n == "b64encode": f = "vu_b64encode"
     if n == "sha1": f = "vu_sha1"
     return bw_end(&g, a, b, f + "(&(" + b.code + "))", "Str")
   let a2 = e.kids[2].kids[0]
-  let b2 = bw_begin(&g, a2, "")
+  var b2 = bw_begin(&g, a2, "")
   if b2.ty != "Str": err(g, e.line, n + "() takes Str values (bytes), not " + tn(b2.ty))
+  if want == 3: bw_hold(&g, &b2, a2, e.kids[3].kids[0])
   if want == 2:
     let inner = bw_end(&g, a2, b2, "vu_hmac_sha256(&(" + b.code + "), &(" + b2.code + "))", "Str")
     return bw_end(&g, a, b, inner.code, inner.ty)
@@ -17298,8 +17347,9 @@ fn struct_eq(var g: G, e: Node) -> CT:
     if (k == "struct" and not is_tuple_name(lt)) or k == "enum": hint = ", or give " + tn(lt) + " its own fn ==(a: " + tn(lt) + ", b: " + tn(lt) + ") -> Bool"
     err(g, e.line, "can't compare " + tn(lt) + " values with '" + op + "': " + bad_text(lt, bad) + ", which can't be compared; compare the parts you mean" + hint)
   if rt != "" and rt != lt: err(g, e.line, "can't compare " + tn(lt) + " with " + tn(rt) + " using '" + op + "'")
-  let ab = bw_begin(&g, e.kids[0], lt)
+  var ab = bw_begin(&g, e.kids[0], lt)
   let bb = bw_begin(&g, e.kids[1], lt)
+  bw_hold(&g, &ab, e.kids[0], e.kids[1])
   if bb.ty != ab.ty: err(g, e.line, "can't compare " + tn(ab.ty) + " with " + tn(bb.ty) + " using '" + op + "'")
   var pre = ""
   var pa = "&(" + ab.code + ")"
@@ -33560,9 +33610,13 @@ fn append_pieces(var g: G, rhs: Node, target: Str):
     if part.k == "text":
       if part.v.len > 0: ents.push("{{" + cstr(part.v) + ", {part.v.len}}}")
       continue
-    let b = bw_begin(&g, part.kids[0], "")
+    var b = bw_begin(&g, part.kids[0], "")
+    let was = b.gcode + ""
+    for k in pi + 1..rhs.kids.len:
+      if rhs.kids[k].k != "text": bw_hold(&g, &b, part.kids[0], rhs.kids[k].kids[0])
     var key = ""
-    if b.mode == 1: key = "1" + b.gcode
+    if b.gcode != was: key = ""   # (held: another piece naming the same place reads it later)
+    elif b.mode == 1: key = "1" + b.gcode
     elif b.mode == 2: key = "2" + b.code
     var ai = -1
     if key != "":
