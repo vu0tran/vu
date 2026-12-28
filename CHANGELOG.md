@@ -7,6 +7,28 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Waits as short as they're asked for
+
+`c.recv(timeout: 0.0001)` waited over a millisecond: the scheduler turned a deadline into whole milliseconds,
+for `epoll_wait`, and added one. It now waits in nanoseconds: on macOS a
+kqueue timer marked critical (`kevent`'s own timeout ends up to 2 ms late), on Linux `epoll_pwait2` (5.11 and
+later), and where that is refused `ppoll` on the epoll descriptor, then a look. No wait ends before its deadline,
+and each is one system call, as before (5,200 waits, 5,200 calls, counted with strace).
+The tests of tasks under ThreadSanitizer (`run_mt.sh`) pass. The gate found one fault: a static variable in the new
+function, of which each part of a split build would have had its own; it is one global now.
+
+Median wait, `recv(timeout:)` and `os.sleep` alike (2,000, 500 and 100 waits of each; a Mac busy with other
+work, and a 16-core ARM64 Linux machine):
+
+| asked | macOS before | after | Linux before | after | Linux, `ppoll` |
+|---|---|---|---|---|---|
+| 0.1 ms | 1.16 ms | 0.12 ms | 1.05 ms | 0.15 ms | 0.15 ms |
+| 1 ms | 2.27 ms | 1.05 ms | 1.05 ms | 1.05 ms | 1.05 ms |
+| 10 ms | 11.8-12.0 ms | 10.1 ms | 10.05 ms | 10.05 ms | 10.05 ms |
+
+The 0.05 ms left on Linux is the kernel's timer slack. A wait of a second or more keeps `kevent`'s timeout on macOS
+(2 ms late at a second), which lets the system wake for several at once. `os.stdin_ready(seconds)` still counts in milliseconds.
+
 ## tree: git worktrees that are ready at once
 
 `tree/` is a new program: `tree new NAME` makes a git worktree with what is installed and built in the folder you're in, as clones that
@@ -43,7 +65,8 @@ Attack round 1, 33 forms, each as written and spelled out step by step, under AS
 compiler before was wrong in 15 of them (freed memory read in 5), this one in none. Round 2, 120 random programs of
 calls, operators and literals whose later parts change what earlier ones read (4,119 lines; 1,770 also spelled out):
 no freed memory, the same answers with `--release`, and three lines that differ from their steps, all three the
-generator's fault (`i % 3` with `a + b` put in for `i`, without parentheses).
+generator's fault (`i % 3` with `a + b` put in for `i`, without parentheses). Round 3, 200 more with that mended (6,858 lines, 2,984 spelled out): no
+difference.
 Speed: of 3,056 programs in the repository, 2,446 compile to the same C as before and 596 are refused by both.
 Of the 14 that differ, four are new tests of this change, two had read freed memory unnoticed (tests 11 and
 2304), and the rest compute two calls or literals in the new order, without a copy.

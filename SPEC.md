@@ -1192,7 +1192,9 @@ covers the rest of the outside world:
 - `os.clock()` returns seconds from a monotonic clock, as a Float, for timing.
 - `os.time()` returns the wall-clock time: seconds since 1970-01-01 00:00 UTC, as a Float (see
   the `time` module for dates).
-- `os.sleep(seconds)` waits; other tasks run meanwhile.
+- `os.sleep(seconds)` waits; other tasks run meanwhile. It never returns early, and
+  within about 0.1 ms of the time on an idle machine (2 ms on macOS for a second or more); so do
+  the `timeout:`s below.
 
 The network capability `Net` (`fn main(net: Net)`) makes TCP servers and clients. It's built on
 tasks (see Tasks and channels below), so each connection usually gets its own task, and code waits

@@ -46,20 +46,31 @@ static int epoll_ctl(int ep, int op, int fd, struct epoll_event *ev) {
     if (ev->events & EPOLLOUT) { EV_SET(&k[n], fd, EVFILT_WRITE, fl, 0, 0, ev->data.ptr); n++; }
     return kevent(ep, k, n, NULL, 0, NULL) < 0 ? -1 : 0;
 }
-static int epoll_wait(int ep, struct epoll_event *out, int max, int timeout_ms) {
-    struct kevent k[256];
+/* epoll_wait for ns nanoseconds (-1: until something happens). kevent's own timeout may end up to 2 ms
+   late, so that the system wakes for several waits at once; a wait under a second gets a timer marked critical
+   instead, set in the same call. One left over from a wait that an event ended is set again by the next, or
+   passed over when it fires. */
+VU_G int vu_ep_refused;   /* no such timer here */
+static int vu_ep_wait(int ep, struct epoll_event *out, int max, int64_t ns) {
+    struct kevent k[256], t;
     if (max > 256) max = 256;
     struct timespec ts, *tp = NULL;
-    if (timeout_ms >= 0) { ts.tv_sec = timeout_ms / 1000; ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000; tp = &ts; }
-    int n = kevent(ep, NULL, 0, k, max, tp);
+    if (ns >= 0) { ts.tv_sec = ns / 1000000000; ts.tv_nsec = (long)(ns % 1000000000); tp = &ts; }
+    bool timer = ns > 0 && ns < 1000000000 && !__atomic_load_n(&vu_ep_refused, __ATOMIC_RELAXED);
+    if (timer) EV_SET(&t, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (intptr_t)ns, NULL);
+    int n = kevent(ep, timer ? &t : NULL, timer, k, max, timer ? NULL : tp), m = 0;
     for (int i = 0; i < n; i++) {
+        if (k[i].filter == EVFILT_TIMER) {
+            if (k[i].flags & EV_ERROR) __atomic_store_n(&vu_ep_refused, 1, __ATOMIC_RELAXED);
+            continue;
+        }
         uint32_t e = k[i].filter == EVFILT_READ ? EPOLLIN : EPOLLOUT;
         if (k[i].flags & EV_EOF) e |= k[i].filter == EVFILT_READ ? EPOLLRDHUP : EPOLLHUP;
         if (k[i].flags & EV_ERROR) e |= EPOLLERR;
-        out[i].events = e;
-        out[i].data.ptr = k[i].udata;
+        out[m].events = e;
+        out[m++].data.ptr = k[i].udata;
     }
-    return n;
+    return n < 0 ? n : m;
 }
 VU_G int vu_efd_w[65536];   /* an eventfd's stand-in: the write end of the pipe whose read end it is */
 static void vu_fd_flags(int fd) {
@@ -255,6 +266,28 @@ VU_FTL(vu_sched, vu_sch)
 #define vu_nstack_pool (vu_sch_p()->nstack_pool)
 VU_G __thread uint8_t vu_iobuf[65536];
 
+#ifndef __APPLE__
+/* epoll_wait for ns nanoseconds (-1: until something happens). Its own timeout counts whole milliseconds, so
+   epoll_pwait2 (Linux 5.11), called by number since a C library may not have it yet; where the kernel or a
+   sandbox refuses it, and under ThreadSanitizer, which doesn't see a call by number, ppoll on the epoll
+   descriptor, which has nanoseconds too, and then a look. */
+VU_G int vu_ep_refused;   /* no epoll_pwait2 here */
+static int vu_ep_wait(int ep, struct epoll_event *out, int max, int64_t ns) {
+    if (ns <= 0) return epoll_wait(ep, out, max, ns < 0 ? -1 : 0);
+#ifndef VU_TSAN_FIBERS
+    if (!__atomic_load_n(&vu_ep_refused, __ATOMIC_RELAXED)) {
+        struct { int64_t s, n; } t = {ns / 1000000000, ns % 1000000000};
+        long n = syscall(441 /* epoll_pwait2, the same on all of them but Alpha */, ep, out, max, &t, NULL, (size_t)0);
+        if (n >= 0 || (errno != ENOSYS && errno != EPERM)) return (int)n;
+        __atomic_store_n(&vu_ep_refused, 1, __ATOMIC_RELAXED);
+    }
+#endif
+    struct timespec ts = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
+    struct pollfd p = {ep, POLLIN, 0};
+    int n = ppoll(&p, 1, &ts, NULL);
+    return n > 0 ? epoll_wait(ep, out, max, 0) : n;
+}
+#endif
 static int64_t vu_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -707,10 +740,11 @@ static void vu_poll(void) {
     /* values made on one thread and freed on another would pile up on the freeing thread's free lists */
     if ((++vu_polls & 255) == 0 && __atomic_load_n(&vu_nloops, __ATOMIC_RELAXED) > 1) vu_share_free();
 #endif
-    int timeout = -1;
+    int64_t timeout = -1;
     if (vu_nheap) {
-        int64_t d = vu_heap[0]->deadline - vu_now_ns();
-        timeout = d <= 0 ? 0 : (d / 1000000 + 1 > INT_MAX ? INT_MAX : (int)(d / 1000000 + 1));
+        /* (a year at most: macOS refuses a wait of over 10^8 seconds) */
+        int64_t d = vu_heap[0]->deadline - vu_now_ns(), year = INT64_C(31536000000000000);
+        timeout = d <= 0 ? 0 : d > year ? year : d;
     }
     pthread_mutex_lock(&L->lock);
     bool queued = L->rhead != NULL;
@@ -726,7 +760,7 @@ static void vu_poll(void) {
         return;
     }
     struct epoll_event ev[256];
-    int n = epoll_wait(L->ep, ev, 256, timeout);
+    int n = vu_ep_wait(L->ep, ev, 256, timeout);
     __atomic_sub_fetch(&vu_nsleeping, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&L->sleeping, 0, __ATOMIC_RELAXED);
     vu_poll_wake(ev, n);
@@ -740,7 +774,7 @@ static void vu_look(void) {
     vu_loop *L = vu_my;
     vu_drain();
     struct epoll_event ev[64];
-    int n = epoll_wait(L->ep, ev, 64, 0);
+    int n = vu_ep_wait(L->ep, ev, 64, 0);
     vu_poll_wake(ev, n);
 }
 /* The current task has put itself on a wait list (or is finished): run others until it is woken. */
