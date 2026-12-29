@@ -1,0 +1,93 @@
+# What is made only for a test, an if var or a map's key is freed there: left.py counts what stays (4,096 bytes at most).
+type Box:
+  a, b, c: Float = 0.0
+  n: Int = 0
+type Found:
+  name: Str = ""
+  at: Int = 0
+
+fn box(xs: [Float], i: Int) -> Box: return Box(xs[i], 1.0, 2.0, i)
+fn over(b: Box, k: Float) -> Bool: return b.a > k
+fn long(s: Str, n: Int) -> Bool: return s.len > n
+fn both(b: Box, s: Str) -> Bool: return b.n > 0 and s.len > 2
+fn alone(xs: [Float], i: Int) -> Bool:
+  if xs[i] < 90.0: return i != 5 and i >= 0 and over(box(xs, i), xs[i] - 1.0)
+  return false
+
+fn find(k: Int) -> Found?:
+  if k % 5 == 0: return nil
+  return Found("name {k}", k)
+
+fn side(k: Int) -> Str: return "left" if k % 2 == 0 else "right"
+fn key(k: Int, s: Str) -> Str: return "border-" + side(k) + "-" + s
+
+fn add(var b: Box, xs: [Box], i: Int): b.n = b.n | xs[i].n
+
+# (a variable that was changed in place goes back as it is, not as a copy)
+fn sum(xs: [Box], k: Int) -> Box:
+  if k == 7: return Box()
+  var out = xs[0]
+  add(&out, xs, k % xs.len)
+  if k % 3 == 0: return out
+  out.a += 1.0
+  return out
+fn maybe(xs: [Box], k: Int) -> Box?:
+  if k % 4 == 0: return nil
+  var out = xs[1]
+  add(&out, xs, k % xs.len)
+  return out
+fn try_sum(xs: [Box], k: Int) -> Box throws:
+  if k % 4 == 0: fail "four"
+  var out = xs[1]
+  add(&out, xs, k % xs.len)
+  return out
+fn show(b: Box, n: Int) -> Float: return b.a + float(b.n % 8 + n)
+
+# (one side is somewhere already, the other new)
+fn down(b: Box, depth: Int) -> Float:
+  let at = Box(b.a, b.b + 1.0, b.c, b.n + depth)
+  let more = down(at, depth + 1) if depth < 3 else 0.0
+  let far = at if depth != 2 else Box(1.0, 2.0, 3.0, depth)
+  return more + show(at if depth != 1 else Box(9.0, 2.0, 3.0, depth), depth) + show(far, 1)
+
+fn main():
+  let xs = [1.0, 50.0, 95.0, 3.0]
+  var n = 0
+  for k in 0..500:
+    if alone(xs, k % 4): n += 1
+    if long("{k}" + "ab", 4): n += 1
+    if not both(box(xs, k % 4), side(k) + "{k}"): n += 1
+    while long("x{k}y", 9 + n): n += 1
+  print("{n}")
+  for k in 0..500:
+    if var f = find(k):
+      f.name += "!"
+      if f.at % 7 == 0: continue
+      n += f.name.len
+    if var f = find(k + 1): f = Found("other", 3)
+    else: n += 1
+  print("{n}")
+  var m: {Str: Str} = {}
+  var c: {Str: Int} = {}
+  for k in 0..500:
+    m[key(k, "color")] = "v{k}"
+    m[key(k, "width")] = side(k)
+    c[key(k, "color")] = k
+    m[key(k, "text") + ""] = key(k, "x") + ""
+    let whole = key(k, "y") + ""
+    if whole.len == 3: print(whole)
+  for k, v in m: print(k + "=" + v)
+  for k, v in c: print("{k} {v}")
+  var boxes = [Box(1.0, 2.0, 3.0, 1), Box(2.0, 0.0, 0.0, 2), Box(3.0, 0.0, 0.0, 4)]
+  var f = 0.0
+  for k in 0..500:
+    f += sum(boxes, k).a + down(boxes[k % 3], 0)
+    let whole = sum(boxes, k + 1)
+    if whole.n & 2 != 0: f += whole.b
+    if var x = maybe(boxes, k):
+      x.n += 1
+      f += float(x.n)
+    let sure = try_sum(boxes, k) else Box(0.5, 0.0, 0.0, 0)
+    f += sure.a
+    boxes[k % 3] = sum(boxes, k % 2)
+  print("{f} {boxes[0].n} {boxes[1].n} {boxes[2].n}")

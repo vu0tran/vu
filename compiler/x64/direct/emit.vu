@@ -1077,6 +1077,18 @@ fn resizes(b:B,e:N)->Bool:
     if e.c[i].c[0].k=="ref" and mirrored(b,e.c[i].c[0].c[0])>=0: return true
   return false
 
+# Whether an argument of the call e is a text or a struct made only for it, which goes after the call: a jump out
+# of its condition would skip that.
+fn leaves_temps(g:Info,b:B,e:N)->Bool:
+  if b.leak: return false
+  for i in 1..e.c.len:
+    let a=e.c[i].c[0]
+    if a.k in ["name","int","float","bool","char","ref"]: continue
+    if fresh_text(g,b,a) or cuts(g,b,a): return true
+    let t=typ(g,b,a)
+    if t!="Str" and (t in g.flat or owning(g,t) or plain(g,t)) and fresh(g,a): return true
+  return false
+
 fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
   if e.k=="bool":
     if e.a==yes: b.code+=" jmp {l}\n"
@@ -1084,7 +1096,7 @@ fn cond(g:Info,var b:B,e:N,l:Str,yes:Bool):
     return
   if e.k=="call" and e.c[0].k=="name" and lookup(b,e.c[0].n)<0 and e.c[0].n in g.fun:
     let f=g.items[g.fun[e.c[0].n]]
-    if f.o!="extern" and f.ret=="Bool" and e.c.len-1==f.c[0].c.len and only_return(f) and inlinable(g,b,f) and not resizes(b,e):
+    if f.o!="extern" and f.ret=="Bool" and e.c.len-1==f.c[0].c.len and only_return(f) and inlinable(g,b,f) and not resizes(b,e) and not leaves_temps(g,b,e):
       # branch on the callee's own condition
       var p:[Str]=[]
       var at:[Int]=[]
@@ -1586,6 +1598,7 @@ fn numbers(g:Info,t:Str)->Bool:
 fn is_place(g:Info,b:B,e:N)->Bool:
   if e.k=="name": return lookup(b,e.n)>=0 and b.locals[lookup(b,e.n)].parts.len==0 and not hands(b,e)
   if (e.k=="ifx" or e.k=="orelse") and joined_text(g,b,e): return false
+  if half_new(g,e): return false
   if e.k=="ifx": return is_place(g,b,e.c[1]) or is_place(g,b,e.c[2])
   if e.k=="orelse": return is_place(g,b,e.c[0]) or (not e.a and is_place(g,b,e.c[1]))
   if e.k=="chain": return e.c[1].k=="field"
@@ -1996,6 +2009,10 @@ fn expr(g:Info,var b:B,e:N):
     b.code += " mov {l},%rax\n"
   elif k=="bin" and e.o=="+" and istext(e.c[1]) and textbytes(e.c[1])=="":
     if given(g,&b,e.c[0]): return
+    # (what nothing else holds needs no copy)
+    if not b.leak and fresh_text(g,b,e.c[0]):
+      expr(g,&b,e.c[0])
+      return
     b.peek=e.c[0].k=="slice" and cuts(g,b,e.c[0])
     let cut=b.peek
     expr(g,&b,e.c[0])
@@ -2249,14 +2266,15 @@ fn expr(g:Info,var b:B,e:N):
     let sure=b.sure
     let maybe=e.t.endswith("?")
     let joined=joined_text(g,b,e)
+    let half=half_new(g,e)
     if maybe: optional(g,&b,e.c[1])
     else: expr(g,&b,e.c[1])
-    if joined: keep_value(g,&b,e.c[1])
+    if joined or (half and not fresh(g,e.c[1])): keep_value(g,&b,e.c[1])
     forget(&b,sure)
     b.code += " jmp {end}\n{l}:\n"
     if maybe: optional(g,&b,e.c[2])
     else: expr(g,&b,e.c[2])
-    if joined: keep_value(g,&b,e.c[2])
+    if joined or (half and not fresh(g,e.c[2])): keep_value(g,&b,e.c[2])
     forget(&b,sure)
     b.code += "{end}:\n"
   elif k=="lambda": closure(g,&b,e)
@@ -2710,13 +2728,17 @@ fn droptable(g:Info,t:Str,var more:[Str])->Str:
   return ".balign 8\n{dropname(t)}: .quad {words}\n"
 
 # Whether e makes a value nothing else holds.
+# a if c else b of structs of plain values, one of them just made and the other somewhere: that one is copied,
+# so that the result is always new.
+fn half_new(g:Info,e:N)->Bool: return e.k=="ifx" and plain(g,e.t) and fresh(g,e.c[1])!=fresh(g,e.c[2])
+
 fn fresh(g:Info,e:N)->Bool:
   if e.k=="list" or e.k=="map" or e.k=="nil": return true
   if e.k=="lambda": return e.b
   if e.k=="name": return e.n in g.bare   # (nothing to free, but it may stand beside one that has)
   if e.k=="try": return fresh(g,e.c[0])
   if e.k=="seq": return fresh(g,e.c[e.c.len-1])
-  if e.k=="ifx": return fresh(g,e.c[1]) and fresh(g,e.c[2])
+  if e.k=="ifx": return fresh(g,e.c[1]) and fresh(g,e.c[2]) or half_new(g,e)
   if e.k=="bin" and e.o in ["|","&","-","^"] and is_set(e.t+""): return true
   if e.k=="bin": return e.o=="*" and e.t.startswith("[") and e.c[0].k=="list" and (not owning(g,e.t[1..e.t.len-1]+"") or plain(g,e.t[1..e.t.len-1]+""))
   if e.k=="orelse": return fresh(g,e.c[0]) and (e.a or fresh(g,e.c[1]))
@@ -2783,6 +2805,10 @@ fn lends_only(t:Str)->Bool:
 fn goes_out(g:Info,e:N,name:Str,how:Int)->Bool:
   if e.k=="name": return e.n==name and not (how>0 and e.moved)
   if how==2 and e.k=="let" and e.a and e.c[0].k=="name": return false
+  if how==2 and half_new(g,e):
+    for x in e.c:
+      if x.k!="name" and goes_out(g,x,name,how): return true
+    return false
   if how>0 and e.k=="return" and e.c.len>0 and e.c[0].k=="name": return false
   if how==2 and e.k=="assign" and e.o=="=" and e.c[1].k=="name": return e.c[0].k!="name" and goes_out(g,e.c[0],name,how)
   if e.k=="let" and e.o=="take" and root(e.c[0])==name: return true
@@ -5854,14 +5880,14 @@ fn stmt1(g:Info,var b:B,e:N):
       if b.both:
         word(g,&b,e.c[0])
         let at=lookup(b,e.c[0].n) if e.c[0].k=="name" else -1
-        if at<0 or not b.locals[at].mine: keep_value(g,&b,e.c[0])
+        if at<0 or not (b.locals[at].mine or goes_back(g,b,at)): keep_value(g,&b,e.c[0])
         b.code+=" xor %edx,%edx\n"
       else: optional(g,&b,e.c[0])
     elif e.c.len>0:
       if e.c[0].k=="ifx" and b.status: optional(g,&b,e.c[0])
       else: expr(g,&b,e.c[0])
       let at=lookup(b,e.c[0].n) if e.c[0].k=="name" else -1
-      if at<0 or not b.locals[at].mine: keep_value(g,&b,e.c[0])
+      if at<0 or not (b.locals[at].mine or goes_back(g,b,at)): keep_value(g,&b,e.c[0])
       if stored(b,e.c[0]) and (e.c[0].t.endswith("?") or typ(g,b,e.c[0]).endswith("?")): b.code+=" xor %edx,%edx\n test %rax,%rax\n sete %dl\n"
       elif b.status and e.c[0].k!="nil" and e.c[0].k!="ifx" and not e.c[0].t.endswith("?"): b.code += " xor %edx,%edx\n"
     elif b.status: b.code += " xor %eax,%eax\n xor %edx,%edx\n"
@@ -5937,7 +5963,7 @@ fn stmt1(g:Info,var b:B,e:N):
     stmt(g,&b,e.c[1])
     if not ends(e.c[1]):
       shut_from(&b,depth)
-      if e.b and not e.a: drop_from(&b,depth)
+      if e.b: drop_from(&b,depth)
     forget(&b,sure)
     scope(&b,depth)
     if e.c.len>2:
@@ -6122,7 +6148,10 @@ fn settled(g:Info,var b:B,e:N)->N:
     let t=typ(g,b,e.c[1])
     expr(g,&b,e.c[1])
     let name=newlabel(&b)
+    let mine=t=="Str" and not b.leak and fresh_text(g,b,e.c[1])
     let held=bind(&b,name,t,false)
+    # (a map copies the key it takes)
+    if mine: b.locals[b.locals.len-1].drop="Str"
     out.c[1]=node("name",name,"",t,e,[])
   return out
 
@@ -12247,6 +12276,11 @@ fn hands(b:B,e:N)->Bool:
   if e.k!="name" or not e.moved: return false
   let at=lookup(b,e.n)
   return at>=0 and not b.locals[at].ref and b.locals[at].drop!="" and not b.locals[at].drop.startswith("Str") and b.locals[at].slot.startswith("-")
+
+# Whether the local at `at` is a struct of plain values with a block of its own that its scope's end would free:
+# returned, that block goes to the caller, and no copy is made.
+fn goes_back(g:Info,b:B,at:Int)->Bool:
+  return not b.locals[at].ref and b.locals[at].slot.startswith("-") and b.locals[at].drop!="" and plain(g,b.locals[at].ty) and b.locals[at].drop==block_only(g,b.locals[at].ty)
 
 fn moves_in(e:N,name:Str)->Bool:
   if e.k=="name": return e.moved and e.n==name

@@ -7,6 +7,17 @@ for the language itself, [SPEC.md](SPEC.md).
 
 The first sections (Results through LLM tokens) are the comparison from rounds 1 and 2.
 
+## Direct backend: what is made only for a moment is let go
+
+The direct backend (`compiler/x64/direct`) kept some values that nothing holds: a struct or a text made only as an argument
+in a condition (`if over(box(xs, i), k)`), the value of an `if var`, a text made as a map's key, and a struct variable that a
+function returns, which was copied while its own block stayed. They are freed now where `vuc` frees them, and a returned
+struct goes to the caller without a copy. A long-running program of 170,000 lines grew by 6.1 MB with each round of its work
+and grows by 2.5 MB now (1.4 MB of each is its own data; what the rest is isn't known yet).
+
+New case: `temps_let_go`. The 276 cases pass, and 268 random programs give what `vuc` gives. Of 440 programs one leaves more
+than its bound, `made_lists_move` (4,928 bytes, 4,800 allowed), and it leaves the same without this change. Not run: x86-64, sanitizers.
+
 ## Waits as short as they're asked for
 
 `c.recv(timeout: 0.0001)` waited over a millisecond: the scheduler turned a deadline into whole milliseconds,
